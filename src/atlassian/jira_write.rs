@@ -472,8 +472,8 @@ async fn plan_parent(
         None => plan.warnings.push(read_only_warning("parent")),
         Some(field) if requested.is_empty() && field.required => {
             plan.warnings.push(format!(
-                "`parent` is required for {key} (a sub-task's parent cannot be removed); \
-                 kept {}",
+                "`parent` is required on {key}'s edit screen (as a sub-task's is) and cannot \
+                 be removed; kept {}",
                 preview_str(existing)
             ));
         }
@@ -1794,7 +1794,7 @@ mod tests {
         assert_eq!(
             plan.warnings,
             [
-                r#"`parent` is required for PROJ-1 (a sub-task's parent cannot be removed); kept "PROJ-37""#
+                r#"`parent` is required on PROJ-1's edit screen (as a sub-task's is) and cannot be removed; kept "PROJ-37""#
             ]
         );
 
