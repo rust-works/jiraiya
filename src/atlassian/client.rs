@@ -7808,7 +7808,7 @@ mod tests {
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id": 7, "name": "Board",
                     "columnConfig": {"columns": [
-                        {"name": "Done", "statuses": [{"id": "10009"}]}
+                        {"name": "Done", "statuses": [{"id": "10005"}]}
                     ]}
                 })),
             )
@@ -7824,7 +7824,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let config = client.get_board_configuration(7).await.unwrap();
         let status = &config.columns[0].statuses[0];
-        assert_eq!(status.id, "10009");
+        assert_eq!(status.id, "10005");
         assert_eq!((&status.name, &status.category), (&None, &None));
     }
 
@@ -7861,7 +7861,7 @@ mod tests {
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id": 7, "name": "Board",
                     "columnConfig": {"columns": [
-                        {"name": "Done", "statuses": [{"id": "10009"}]}
+                        {"name": "Done", "statuses": [{"id": "10005"}]}
                     ]}
                 })),
             )
@@ -7871,7 +7871,7 @@ mod tests {
             .and(wiremock::matchers::path("/rest/api/2/status"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                    {"id": "10009", "name": "Done", "statusCategory": {"key": "done"}}
+                    {"id": "10005", "name": "Done", "statusCategory": {"key": "done"}}
                 ])),
             )
             .expect(1)
