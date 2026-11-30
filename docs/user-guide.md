@@ -90,9 +90,9 @@ Delete PROJ-123 (Fix login)? [y/N]
 - `--force` skips the question.
 - `--dry-run` shows what would happen and changes nothing. It wins over
   `--force`. A dry run of `jira delete` or `confluence delete` reads the item to
-  name it, and dry runs of `jira write`, `confluence write` and
-  `confluence comment reanchor` read from the site where there is something to
-  check. So do dry runs of `jira move`, `jira bulk transition` and
+  name it (and `confluence delete` to check its status), and dry runs of
+  `jira write`, `confluence write` and `confluence comment reanchor` read from
+  the site where there is something to check. So do dry runs of `jira move`, `jira bulk transition` and
   `jira bulk edit`, which run `--jql` and read the issue types, transitions,
   fields or statuses they resolve names against, and a dry run of
   `confluence restriction revoke` for a group, which looks the group up. The
@@ -922,6 +922,19 @@ A draft that has never been published is not deleted but discarded, with
 `delete` without `--draft` refuses a draft, and `--draft` refuses any other page.
 Confluence cannot discard the unpublished changes of a published page.
 
+`delete` reads the page first, and the question and `--dry-run` say what the
+delete will do with it: move it to the trash (a current or archived page), move
+it to the trash and then purge it (`--purge` on a page not yet in the trash),
+purge it from the trash, or discard it. A delete that would be refused, such as
+a trashed page without `--purge` or a draft without `--draft`, is refused before
+the question, and its dry run fails with the reason:
+
+```text
+$ jiraiya confluence delete 12345678 --dry-run
+Error: Deleting page 12345678 (Release plan) would be refused
+  Caused by: Page 12345678 is already in the trash; pass --purge (MCP: `purge`) to delete it permanently
+```
+
 ### Drafts, the trash and old versions
 
 ```bash
@@ -978,7 +991,8 @@ the same way. A blog post has no parent page: `blog create` refuses a document
 with a `parent_id`. `blog list` cannot list drafts. A draft blog post that has
 never been published is discarded with `blog delete --draft`, as a draft page
 is with `delete --draft`: it is deleted permanently, and `blog delete` without
-`--draft` refuses it.
+`--draft` refuses it. Its question and dry run say what the delete will do, as
+for a page.
 
 The history, comment and label commands take `--blog` to work on a blog post
 instead of a page; `attachment list` finds a blog post's attachments by itself:

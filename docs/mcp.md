@@ -332,14 +332,34 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
 `jira_create`, `jira_write`, `jira_edit`, `jira_link_create`,
 `jira_link_parent`, `jira_link_remove`, `jira_link_remote_create`,
 `jira_link_remote_delete`, `jira_move`, `jira_bulk_transition`,
-`jira_bulk_edit`, `confluence_create`, `confluence_write`, `confluence_publish`,
-`confluence_restore`, `confluence_blog_create`, `confluence_blog_write` and
+`jira_bulk_edit`, `confluence_create`, `confluence_write`, `confluence_delete`,
+`confluence_publish`, `confluence_restore`, `confluence_blog_create`,
+`confluence_blog_write`, `confluence_blog_delete` and
 `confluence_comment_reanchor`.
 
 A dry run does all local resolution and ADF validation (so malformed JFM or
 ADF still errors) but changes nothing, returning the request it would have sent
 as YAML: `dry_run: true`, the `method` and `path`, and the request `body`. A dry
-run of a link removal or a bulk change does not need `confirm`.
+run of a link removal, a page or blog post delete, or a bulk change does not
+need `confirm`.
+
+A delete can send two requests (a purge of a page not yet in the trash moves it
+there first), so the dry run of `confluence_delete` and `confluence_blog_delete`
+returns an `outcome` sentence and a list of `requests` instead:
+
+```yaml
+dry_run: true
+outcome: Page 12345 would be moved to the trash, then purged (deleted permanently).
+requests:
+- method: DELETE
+  path: /wiki/api/v2/pages/12345
+- method: DELETE
+  path: /wiki/api/v2/pages/12345?purge=true
+```
+
+Where the delete would be refused (a trashed item without `purge`, a draft
+without `draft`, or `draft` on anything else), the dry run fails with
+`Deleting page 12345 would be refused` and the reason.
 
 A dry run also makes the read-only checks the real call makes, so it fails
 where that call would fail before writing. These read from the site:
@@ -354,10 +374,12 @@ where that call would fail before writing. These read from the site:
 | `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps                                                      |
 | `confluence_create`           | the space; the pages that may hold the title; the parent                                                                                            |
 | `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles))                                                         |
+| `confluence_delete`           | the page's status                                                                                                                                   |
 | `confluence_publish`          | the page                                                                                                                                            |
 | `confluence_restore`          | the page                                                                                                                                            |
 | `confluence_blog_create`      | the space                                                                                                                                           |
 | `confluence_blog_write`       | the blog post                                                                                                                                       |
+| `confluence_blog_delete`      | the blog post's status                                                                                                                              |
 | `confluence_comment_reanchor` | the page and its inline comments                                                                                                                    |
 
 The other dry runs make no API calls. Without credentials, `confluence_create`,
