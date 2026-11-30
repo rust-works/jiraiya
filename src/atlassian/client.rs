@@ -23,7 +23,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceUserSearchResponse, ConfluenceUserSearchResult, ConfluenceUserSearchResults,
 };
 use crate::atlassian::convert::adf_to_markdown;
-use crate::atlassian::error::{summarize_body, AtlassianError};
+use crate::atlassian::error::{is_site_unavailable_page, summarize_body, AtlassianError};
 use crate::atlassian::jira_types::{
     AgileBoard, AgileBoardList, AgileBoardListResponse, AgileIssueListResponse, AgileSprint,
     AgileSprintEntry, AgileSprintList, AgileSprintListResponse, CreateMeta, CreateMetaField,
@@ -53,7 +53,7 @@ use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
 use crate::request_log;
 use crate::utils::http::{
-    connect_timeout, read_timeout, retry_429, retry_429_rebuilt, RebuiltError,
+    connect_timeout, read_timeout, send_with_retry, send_with_retry_rebuilt, RetryError,
 };
 
 /// Service used for an authentication probe.
@@ -77,8 +77,9 @@ impl AuthService {
 }
 
 /// Says why a current-user request failed, without quoting the response:
-/// credentials the product refused, or a site or product that is not there.
-fn auth_check_failure(service: AuthService, status: u16) -> String {
+/// credentials the product refused, a site or product that is not there, or a
+/// product that is down for now. `body` is only inspected, never quoted.
+fn auth_check_failure(service: AuthService, status: u16, body: &str) -> String {
     let product = service.product_name();
     match status {
         401 | 403 => format!(
@@ -89,9 +90,17 @@ fn auth_check_failure(service: AuthService, status: u16) -> String {
             "Could not check authentication: HTTP 404: the {product} site was not found or is \
              not accessible. Check the instance URL, and that the site has {product}"
         ),
+        503 if is_site_unavailable_page(body) => format!(
+            "Could not check authentication: HTTP 503: the {product} site was not found or is \
+             not available. Check the instance URL"
+        ),
+        502..=504 => format!(
+            "Could not check authentication: HTTP {status}: {product} is temporarily \
+             unavailable. Try again later"
+        ),
         500..=599 => format!(
-            "Could not check authentication: HTTP {status}: {product} is unavailable at this \
-             address"
+            "Could not check authentication: HTTP {status}: {product} returned a server error. \
+             Try again later"
         ),
         _ => format!("Atlassian authentication failed: HTTP {status}"),
     }
@@ -110,6 +119,17 @@ fn rejected_login(response: &reqwest::Response) -> Option<String> {
         .map(str::trim)
         .find(|reason| matches!(*reason, "AUTHENTICATED_FAILED" | "AUTHENTICATION_DENIED"))
         .map(str::to_string)
+}
+
+/// The error for a request the retry loop could not complete. `what` names
+/// the request in a send failure ("GET", "multipart POST").
+fn transport_error(error: RetryError, what: &str) -> anyhow::Error {
+    match error {
+        RetryError::Build(error) => error,
+        RetryError::Send(error) => anyhow::Error::new(error)
+            .context(format!("Failed to send {what} request to Atlassian API")),
+        RetryError::WaitTooLong(wait) => anyhow::Error::new(wait),
+    }
 }
 
 /// Authenticated identity, allowing Cloud and self-hosted user identifiers.
@@ -296,8 +316,9 @@ fn jira_write_error(status: u16, body: String) -> anyhow::Error {
 /// Authenticates every request with the selected Basic or Bearer header.
 /// The precomputed, sensitive Authorization header is attached to all
 /// outbound calls. Every attempt is written to the request log, a connection or
-/// a stalled read times out, and an HTTP 429 is retried up to three times,
-/// honoring any `Retry-After` header.
+/// a stalled read times out, and an HTTP 429 (or a 502, 503 or 504 carrying
+/// `Retry-After`, for an idempotent method) is retried up to three times,
+/// honoring `Retry-After` and `X-RateLimit-Reset` up to a limit.
 ///
 /// Requests go out only through the transport methods (`get_json`, `post_json`,
 /// `put_json`, `delete`, `post_multipart` and `get_bytes`), which do all of
@@ -8282,7 +8303,7 @@ impl AtlassianClient {
     /// Shared transport method used by both JIRA and Confluence API
     /// implementations.
     pub async fn get_json(&self, url: &str) -> Result<reqwest::Response> {
-        retry_429(
+        send_with_retry(
             || {
                 self.request(Method::GET, url)
                     .header("Accept", "application/json")
@@ -8290,7 +8311,7 @@ impl AtlassianClient {
             |started, result| self.log_request("GET", url, started, result),
         )
         .await
-        .context("Failed to send GET request to Atlassian API")
+        .map_err(|error| transport_error(error, "GET"))
     }
 
     /// Sends an authenticated PUT request with a JSON body and returns the raw response.
@@ -8302,7 +8323,7 @@ impl AtlassianClient {
         url: &str,
         body: &T,
     ) -> Result<reqwest::Response> {
-        retry_429(
+        send_with_retry(
             || {
                 self.request(Method::PUT, url)
                     .header("Content-Type", "application/json")
@@ -8311,7 +8332,7 @@ impl AtlassianClient {
             |started, result| self.log_request("PUT", url, started, result),
         )
         .await
-        .context("Failed to send PUT request to Atlassian API")
+        .map_err(|error| transport_error(error, "PUT"))
     }
 
     /// Sends an authenticated POST request with a JSON body and returns the raw response.
@@ -8320,7 +8341,7 @@ impl AtlassianClient {
         url: &str,
         body: &T,
     ) -> Result<reqwest::Response> {
-        retry_429(
+        send_with_retry(
             || {
                 self.request(Method::POST, url)
                     .header("Content-Type", "application/json")
@@ -8329,7 +8350,7 @@ impl AtlassianClient {
             |started, result| self.log_request("POST", url, started, result),
         )
         .await
-        .context("Failed to send POST request to Atlassian API")
+        .map_err(|error| transport_error(error, "POST"))
     }
 
     /// Sends an authenticated GET request and returns raw bytes.
@@ -8347,12 +8368,12 @@ impl AtlassianClient {
 
     /// Sends an authenticated DELETE request and returns the raw response.
     pub async fn delete(&self, url: &str) -> Result<reqwest::Response> {
-        retry_429(
+        send_with_retry(
             || self.request(Method::DELETE, url),
             |started, result| self.log_request("DELETE", url, started, result),
         )
         .await
-        .context("Failed to send DELETE request to Atlassian API")
+        .map_err(|error| transport_error(error, "DELETE"))
     }
 
     /// Sends an authenticated POST request with a multipart body and returns the raw response.
@@ -8370,7 +8391,7 @@ impl AtlassianClient {
         Fut: Future<Output = Result<reqwest::multipart::Form>> + Send,
     {
         let build_form = &build_form;
-        retry_429_rebuilt(
+        send_with_retry_rebuilt(
             move || async move {
                 let mut request = self
                     .request(Method::POST, url)
@@ -8383,21 +8404,17 @@ impl AtlassianClient {
             |started, result| self.log_request("POST", url, started, result),
         )
         .await
-        .map_err(|error| match error {
-            RebuiltError::Build(error) => error,
-            RebuiltError::Send(error) => anyhow::Error::new(error)
-                .context("Failed to send multipart POST request to Atlassian API"),
-        })
+        .map_err(|error| transport_error(error, "multipart POST"))
     }
 
-    /// Internal: GET with custom Accept header and 429 retry.
+    /// Internal: GET with custom Accept header, retried like the others.
     async fn get_json_raw_accept(&self, url: &str, accept: &str) -> Result<reqwest::Response> {
-        retry_429(
+        send_with_retry(
             || self.request(Method::GET, url).header("Accept", accept),
             |started, result| self.log_request("GET", url, started, result),
         )
         .await
-        .context("Failed to send GET request to Atlassian API")
+        .map_err(|error| transport_error(error, "GET"))
     }
 
     /// Fails with [`AtlassianError::CredentialsRejected`] when Jira says it did
@@ -11468,10 +11485,9 @@ impl AtlassianClient {
         // Auth diagnostics must not echo a remote body containing credentials.
         Self::ensure_credentials_accepted(&response)?;
         if !response.status().is_success() {
-            anyhow::bail!(
-                "{}",
-                auth_check_failure(service, response.status().as_u16())
-            );
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            anyhow::bail!("{}", auth_check_failure(service, status, &body));
         }
         let identity: AuthIdentity = response.json().await.context(
             "Failed to parse authenticated user: check that the instance URL is an Atlassian site",
@@ -11659,7 +11675,15 @@ mod pat_tests {
                 404,
                 "the Confluence site was not found or is not accessible",
             ),
-            (503, "Confluence is unavailable at this address"),
+            (
+                503,
+                "Confluence is temporarily unavailable. Try again later",
+            ),
+            (
+                502,
+                "Confluence is temporarily unavailable. Try again later",
+            ),
+            (500, "Confluence returned a server error. Try again later"),
             (418, "Atlassian authentication failed: HTTP 418"),
         ] {
             let server = MockServer::start().await;
@@ -11682,6 +11706,60 @@ mod pat_tests {
                 "{err}"
             );
         }
+    }
+
+    /// Atlassian Cloud answers an address that serves no site with a 503
+    /// page, which still points at the instance URL.
+    #[tokio::test]
+    async fn a_503_site_unavailable_page_points_at_the_instance_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/user/current"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .set_body_string("<html><title>Site temporarily unavailable</title></html>"),
+            )
+            .mount(&server)
+            .await;
+        let err = bearer(&server.uri())
+            .auth_identity(AuthService::Confluence)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Could not check authentication: HTTP 503: the Confluence site was not found or is \
+             not available. Check the instance URL"
+        );
+    }
+
+    /// A 503 that says when to retry is waited out before it is reported.
+    #[tokio::test]
+    async fn the_probe_retries_a_503_with_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/user/current"))
+            .respond_with(ResponseTemplate::new(503).append_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/user/current"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"displayName": "Alice", "username": "alice"}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let identity = bearer(&server.uri())
+            .auth_identity(AuthService::Confluence)
+            .await
+            .unwrap();
+        assert_eq!(identity.username.as_deref(), Some("alice"));
     }
 
     /// Jira answers rejected credentials as it would an anonymous user, so a
@@ -11981,6 +12059,37 @@ mod transport_tests {
         )
         .await;
         client(&server).get_myself().await.unwrap();
+    }
+
+    /// A server asking for a longer wait than the limit gets an error naming
+    /// the wait, not a hang, whichever transport method sent the request.
+    #[tokio::test]
+    async fn a_wait_beyond_the_limit_is_an_error_naming_it() {
+        let server = MockServer::start().await;
+        Mock::given(path("/x"))
+            .respond_with(ResponseTemplate::new(429).append_header("Retry-After", "86400"))
+            .mount(&server)
+            .await;
+        let url = format!("{}/x", server.uri());
+        let client = client(&server);
+        let errors = [
+            client.get_json(&url).await.unwrap_err(),
+            client.post_json(&url, &1).await.unwrap_err(),
+            client.put_json(&url, &1).await.unwrap_err(),
+            client.delete(&url).await.unwrap_err(),
+            client
+                .post_multipart(&url, || async { Ok(reqwest::multipart::Form::new()) }, &[])
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(
+                error.to_string(),
+                "HTTP 429: the server asked to wait 86400s before retrying, longer than the 60s \
+                 limit. Try again later, or raise JIRAIYA_HTTP_MAX_RETRY_WAIT_SECS"
+            );
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
     }
 
     #[tokio::test]
