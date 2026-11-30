@@ -6,6 +6,7 @@ use clap::Parser;
 use serde::Serialize;
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_types::{JiraChangelogEntry, JiraChangelogItem};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
@@ -45,19 +46,22 @@ impl ChangelogCommand {
 
 /// Fetches and displays changelogs for the given issue keys.
 ///
-/// Every key is read even when an earlier one fails. The read issues are
-/// output; if any key failed, the returned error names each failed key.
+/// A key that cannot be read does not stop the others. The read issues are
+/// output; if any key failed, the returned error names each failed key. An
+/// error that is not about one issue (rejected credentials, an unreachable
+/// site) stops the run at that key, after outputting what was read.
 async fn run_changelog(
     client: &AtlassianClient,
     keys: &[String],
     limit: u32,
     output: &OutputFormat,
 ) -> Result<()> {
-    let all_changelogs = collect_changelogs(client, keys, limit).await;
+    let collected = collect_changelogs(client, keys, limit).await;
+    let all_changelogs = &collected.changelogs;
 
-    if !output_as(&all_changelogs, output)? {
+    if !output_as(all_changelogs, output)? {
         let mut first = true;
-        for changelog in &all_changelogs {
+        for changelog in all_changelogs {
             if let ChangelogOutcome::Read { entries } = &changelog.outcome {
                 if !first {
                     println!();
@@ -68,33 +72,88 @@ async fn run_changelog(
         }
     }
 
-    match failure_error(&all_changelogs) {
+    if let Some(stopped) = collected.stopped {
+        return Err(stopped);
+    }
+    match failure_error(all_changelogs) {
         Some(err) => Err(err),
         None => Ok(()),
     }
 }
 
+/// The outcome of reading several changelogs.
+struct CollectedChangelogs {
+    /// One outcome per key read, in order.
+    changelogs: Vec<IssueChangelog>,
+    /// The error that stopped the run, if one did; its key and the keys after
+    /// it are not in `changelogs`.
+    stopped: Option<anyhow::Error>,
+}
+
 /// Reads the changelog of every key in order, keeping each key's outcome
-/// rather than stopping at the first failure.
+/// rather than stopping at the first failure. Only an error that is not about
+/// the issue itself (see [`stops_the_run`]) stops it.
 async fn collect_changelogs(
     client: &AtlassianClient,
     keys: &[String],
     limit: u32,
-) -> Vec<IssueChangelog> {
-    let mut all_changelogs = Vec::with_capacity(keys.len());
-    for key in keys {
+) -> CollectedChangelogs {
+    let mut changelogs = Vec::with_capacity(keys.len());
+    for (i, key) in keys.iter().enumerate() {
         let outcome = match client.get_changelog(key, limit).await {
             Ok(entries) => ChangelogOutcome::Read { entries },
+            Err(err) if stops_the_run(&err) => {
+                let unread = keys.len() - i - 1;
+                let context = if unread == 0 {
+                    format!("Could not read the changelog of {key}")
+                } else {
+                    format!(
+                        "Could not read the changelog of {key}, so the {unread} key(s) after it \
+                         were not read"
+                    )
+                };
+                return CollectedChangelogs {
+                    changelogs,
+                    stopped: Some(err.context(context)),
+                };
+            }
             Err(err) => ChangelogOutcome::Failed {
                 error: format!("{err:#}"),
             },
         };
-        all_changelogs.push(IssueChangelog {
+        changelogs.push(IssueChangelog {
             key: key.clone(),
             outcome,
         });
     }
-    all_changelogs
+    CollectedChangelogs {
+        changelogs,
+        stopped: None,
+    }
+}
+
+/// Whether `err` would fail every key alike, so reading the rest is pointless:
+/// the request could not be sent or got no response, the credentials were
+/// rejected or missing, or the site answered with an error that is not about
+/// one issue (401, 407, 429 after retries, or a server error).
+///
+/// Anything else, such as a 404 or 403 for an issue that does not exist or
+/// cannot be seen, or a key that is not a valid path segment, concerns that
+/// key alone.
+fn stops_the_run(err: &anyhow::Error) -> bool {
+    if err
+        .chain()
+        .any(<dyn std::error::Error>::is::<reqwest::Error>)
+    {
+        return true;
+    }
+    match err.chain().find_map(|e| e.downcast_ref::<AtlassianError>()) {
+        Some(AtlassianError::ApiRequestFailed { status, .. }) => {
+            matches!(status, 401 | 407 | 429) || *status >= 500
+        }
+        Some(_) => true,
+        None => false,
+    }
 }
 
 /// Builds the error naming every key that could not be read, or `None` if
@@ -120,6 +179,9 @@ fn failure_error(changelogs: &[IssueChangelog]) -> Option<anyhow::Error> {
                 failures.len()
             );
             for (key, error) in &failures {
+                // Keep a multi-line reason (such as a hint after the status)
+                // under its key.
+                let error = error.replace('\n', "\n    ");
                 message.push_str(&format!("\n  {key}: {error}"));
             }
             Some(anyhow::anyhow!(message))
@@ -148,14 +210,16 @@ enum ChangelogOutcome {
     Failed { error: String },
 }
 
-/// Parses a comma-separated list of issue keys.
+/// Parses a comma-separated list of issue keys, dropping repeats (the first
+/// occurrence keeps its place).
 fn parse_keys(input: &str) -> Vec<String> {
-    input
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect()
+    let mut keys: Vec<String> = Vec::new();
+    for key in input.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+    }
+    keys
 }
 
 /// Prints changelog entries for a single issue.
@@ -232,6 +296,14 @@ mod tests {
     #[test]
     fn parse_keys_empty() {
         assert!(parse_keys("").is_empty());
+    }
+
+    #[test]
+    fn parse_keys_drops_repeats_keeping_the_first() {
+        assert_eq!(
+            parse_keys("PROJ-2,PROJ-1, PROJ-2,PROJ-1"),
+            vec!["PROJ-2", "PROJ-1"]
+        );
     }
 
     #[test]
@@ -479,7 +551,9 @@ mod tests {
         mount_changelog(&server, "PROJ-1", 200).await;
 
         let client = mock_client(&server);
-        let changelogs = collect_changelogs(&client, &keys(&["PROJ-404", "PROJ-1"]), 50).await;
+        let collected = collect_changelogs(&client, &keys(&["PROJ-404", "PROJ-1"]), 50).await;
+        assert!(collected.stopped.is_none());
+        let changelogs = collected.changelogs;
 
         let json = serde_json::to_value(&changelogs).unwrap();
         assert_eq!(json[0]["key"], "PROJ-404");
@@ -496,7 +570,129 @@ mod tests {
         assert!(yaml.contains("key: PROJ-1\n  entries:"), "{yaml}");
     }
 
+    #[tokio::test]
+    async fn rejected_credentials_stop_the_run_keeping_what_was_read() {
+        let server = wiremock::MockServer::start().await;
+        mount_changelog(&server, "PROJ-1", 200).await;
+        mount_changelog(&server, "PROJ-2", 401).await;
+        // Not requested: every key would fail alike.
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/rest/api/3/issue/PROJ-3/changelog",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+        let client = mock_client(&server);
+        let keys = keys(&["PROJ-1", "PROJ-2", "PROJ-3"]);
+        let collected = collect_changelogs(&client, &keys, 50).await;
+        assert_eq!(collected.changelogs.len(), 1);
+        assert_eq!(collected.changelogs[0].key, "PROJ-1");
+        let err = collected.stopped.unwrap();
+        assert_eq!(
+            err.to_string(),
+            "Could not read the changelog of PROJ-2, so the 1 key(s) after it were not read"
+        );
+        assert!(format!("{err:#}").contains("HTTP 401"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_server_error_on_the_last_key_names_it() {
+        let server = wiremock::MockServer::start().await;
+        mount_changelog(&server, "PROJ-1", 200).await;
+        mount_changelog(&server, "PROJ-2", 500).await;
+
+        let client = mock_client(&server);
+        let err = run_changelog(
+            &client,
+            &keys(&["PROJ-1", "PROJ-2"]),
+            50,
+            &OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Could not read the changelog of PROJ-2");
+        assert!(format!("{err:#}").contains("HTTP 500"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_site_stops_the_run() {
+        // Nothing listens on port 1, so the request gets no response.
+        let client = AtlassianClient::new("http://127.0.0.1:1", "u@t.com", "tok").unwrap();
+        let collected = collect_changelogs(&client, &keys(&["PROJ-1", "PROJ-2"]), 50).await;
+        assert!(collected.changelogs.is_empty());
+        let err = collected.stopped.unwrap();
+        assert_eq!(
+            err.to_string(),
+            "Could not read the changelog of PROJ-1, so the 1 key(s) after it were not read"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_key_concerns_that_key_alone() {
+        let server = wiremock::MockServer::start().await;
+        mount_changelog(&server, "PROJ-1", 200).await;
+
+        let client = mock_client(&server);
+        let collected = collect_changelogs(&client, &keys(&["BAD/1", "PROJ-1"]), 50).await;
+        assert!(collected.stopped.is_none());
+        let json = serde_json::to_value(&collected.changelogs).unwrap();
+        assert!(json[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid issue key"));
+        assert_eq!(json[1]["entries"][0]["author"], "Alice");
+    }
+
+    // ── stops_the_run ──────────────────────────────────────────────
+
+    fn api_error(status: u16) -> anyhow::Error {
+        AtlassianError::ApiRequestFailed {
+            status,
+            body: String::new(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn stops_the_run_on_errors_that_are_not_about_one_issue() {
+        for status in [401, 407, 429, 500, 502, 503] {
+            assert!(stops_the_run(&api_error(status)), "{status}");
+        }
+        let rejected: anyhow::Error = AtlassianError::CredentialsRejected {
+            status: 200,
+            reason: "AUTHENTICATED_FAILED".to_string(),
+        }
+        .into();
+        assert!(stops_the_run(&rejected.context("reading")));
+        assert!(stops_the_run(&AtlassianError::CredentialsNotFound.into()));
+    }
+
+    #[test]
+    fn keeps_going_on_errors_about_one_issue() {
+        for status in [400, 403, 404, 410] {
+            assert!(!stops_the_run(&api_error(status)), "{status}");
+        }
+        assert!(!stops_the_run(&api_error(404).context("reading")));
+        assert!(!stops_the_run(&anyhow::anyhow!("Invalid issue key")));
+    }
+
     // ── failure_error ──────────────────────────────────────────────
+
+    #[test]
+    fn failure_error_indents_a_multi_line_reason() {
+        let err = failure_error(&[
+            failed("PROJ-8", "HTTP 401: denied\nCheck the credentials"),
+            failed("PROJ-9", "HTTP 404"),
+        ])
+        .unwrap();
+        assert_eq!(
+            err.to_string(),
+            "Could not read the changelog of 2 of 2 issues:\n  PROJ-8: HTTP 401: denied\n    \
+             Check the credentials\n  PROJ-9: HTTP 404"
+        );
+    }
 
     fn read(key: &str) -> IssueChangelog {
         IssueChangelog {
