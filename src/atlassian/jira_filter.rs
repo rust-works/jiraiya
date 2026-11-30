@@ -1165,6 +1165,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn server_dc_favourite_reports_an_unreachable_site() {
+        let client = AtlassianClient::with_auth(
+            "http://127.0.0.1:1",
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        for favourite in [true, false] {
+            let err = client
+                .set_filter_favourite("10000", favourite)
+                .await
+                .unwrap_err();
+            let verb = if favourite { "PUT" } else { "DELETE" };
+            assert!(format!("{err:#}").contains(verb), "{err:#}");
+        }
+    }
+
+    #[tokio::test]
     async fn server_dc_favourite_rejects_a_filter_id_with_a_slash() {
         let server = MockServer::start().await;
         let err = pat(&server)
