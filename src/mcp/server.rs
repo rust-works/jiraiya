@@ -13,6 +13,7 @@ use rmcp::{
     tool_handler, ErrorData as McpError, RoleServer, ServerHandler,
 };
 
+use super::cancel;
 use super::catalogue_cache::CatalogueCache;
 use super::params_check;
 use super::resources;
@@ -106,7 +107,6 @@ impl ServerHandler for JiraiyaServer {
             )
         });
         let registered = registered.is_some();
-        let cancellation = context.ct.clone();
         let ctx = request_log::RequestLogContext::mcp(tool.clone());
         request_log::CTX
             .scope(ctx, async move {
@@ -118,11 +118,7 @@ impl ServerHandler for JiraiyaServer {
                     let tcc =
                         rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
                     let (result, reported) = warnings::collect(self.tool_router.call(tcc)).await;
-                    let cancelled = cancellation.is_cancelled();
-                    (
-                        tool_failure_as_result(result, registered, cancelled),
-                        reported,
-                    )
+                    (tool_failure_as_result(result, registered), reported)
                 };
                 let error = invocation_error(&result);
                 let exit_code = i32::from(error.is_some());
@@ -204,17 +200,21 @@ impl ServerHandler for JiraiyaServer {
 /// one of its argument extractors did, so every such error is the tool's.
 /// The router's error for a tool that is not registered (`tool not found`)
 /// is a protocol error and is returned as it is, and so is the error of a
-/// `cancelled` request, which is about the request rather than the tool.
+/// cancelled request ([`cancel::is_cancelled_error`]), which is about the
+/// request rather than the tool.
 fn tool_failure_as_result(
     result: Result<CallToolResponse, McpError>,
     registered: bool,
-    cancelled: bool,
 ) -> Result<CallToolResponse, McpError> {
     match result {
-        Err(err) if registered && !cancelled => {
+        Err(err) if registered && !cancel::is_cancelled_error(&err) => {
             let mut text = err.message.into_owned();
-            if let Some(data) = err.data {
-                text = format!("{}\n\n{data}", text.trim_end());
+            match err.data {
+                Some(serde_json::Value::String(data)) => {
+                    text = format!("{}\n\n{data}", text.trim_end());
+                }
+                Some(data) => text = format!("{}\n\n{data:#}", text.trim_end()),
+                None => {}
             }
             Ok(CallToolResult::error(vec![Content::text(text)]).into())
         }
@@ -370,7 +370,7 @@ mod tests {
             "Invalid direction\n  Caused by: x",
             None,
         ));
-        let response = tool_failure_as_result(failed, true, false).unwrap();
+        let response = tool_failure_as_result(failed, true).unwrap();
         let CallToolResponse::Complete(done) = &response else {
             panic!("expected a completed call: {response:?}");
         };
@@ -381,8 +381,21 @@ mod tests {
             "bad input\n",
             Some(serde_json::json!({"field": "x"})),
         ));
-        let response = tool_failure_as_result(with_data, true, false).unwrap();
-        assert_eq!(texts(&response), ["bad input\n\n{\"field\":\"x\"}"]);
+        let response = tool_failure_as_result(with_data, true).unwrap();
+        assert_eq!(texts(&response), ["bad input\n\n{\n  \"field\": \"x\"\n}"]);
+
+        let with_text = Err(McpError::invalid_params(
+            "bad input",
+            Some(serde_json::json!("line 1\nline 2")),
+        ));
+        let response = tool_failure_as_result(with_text, true).unwrap();
+        assert_eq!(texts(&response), ["bad input\n\nline 1\nline 2"]);
+
+        // Only the cancellation error itself is passed through: the same
+        // message under another code is the tool's.
+        let other = Err(McpError::invalid_params("request cancelled", None));
+        let response = tool_failure_as_result(other, true).unwrap();
+        assert_eq!(texts(&response), ["request cancelled"]);
     }
 
     /// Issue #152: an unknown tool and a cancelled call stay JSON-RPC
@@ -390,17 +403,14 @@ mod tests {
     #[test]
     fn protocol_errors_and_results_are_passed_through() {
         let not_found = || Err(McpError::invalid_params("tool not found", None));
-        let err = tool_failure_as_result(not_found(), false, false).unwrap_err();
+        let err = tool_failure_as_result(not_found(), false).unwrap_err();
         assert_eq!(err.message, "tool not found");
-        let cancelled = Err(McpError::internal_error("request cancelled", None));
-        let err = tool_failure_as_result(cancelled, true, true).unwrap_err();
+        let cancelled = Err(cancel::cancelled_error());
+        let err = tool_failure_as_result(cancelled, true).unwrap_err();
         assert_eq!(err.message, "request cancelled");
         let ok: Result<CallToolResponse, McpError> =
             Ok(CallToolResult::success(vec![Content::text("done")]).into());
-        assert_eq!(
-            texts(&tool_failure_as_result(ok, true, false).unwrap()),
-            ["done"]
-        );
+        assert_eq!(texts(&tool_failure_as_result(ok, true).unwrap()), ["done"]);
     }
 
     /// Issue #152: a tool error result carries the warnings after its
@@ -408,7 +418,7 @@ mod tests {
     #[test]
     fn a_tool_error_result_carries_its_warnings_after_the_message() {
         let failed = Err(McpError::internal_error("validation failed", None));
-        let result = tool_failure_as_result(failed, true, false);
+        let result = tool_failure_as_result(failed, true);
         let response = with_warnings(result, &["dropped x".to_string()]).unwrap();
         let CallToolResponse::Complete(done) = &response else {
             panic!("expected a completed call: {response:?}");
