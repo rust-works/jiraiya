@@ -1171,6 +1171,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_create_assigns_an_app_account_found_by_name() {
+        // Issue #346: Jira lists no app account in the assignable search by
+        // name, so it is found site-wide and checked by account ID.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/rest/api/3/user/assignable/search",
+        ))
+        .and(wiremock::matchers::query_param("project", "PROJ"))
+        .and(wiremock::matchers::query_param("query", "Deploy Bot"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(10)
+        .mount(&server)
+        .await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/user/search"))
+            .and(wiremock::matchers::query_param("query", "Deploy Bot"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"accountId": "app-id", "displayName": "Deploy Bot", "active": true,
+                     "accountType": "app"}
+                ])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/rest/api/3/user/assignable/search",
+        ))
+        .and(wiremock::matchers::query_param("project", "PROJ"))
+        .and(wiremock::matchers::query_param("accountId", "app-id"))
+        .and(wiremock::matchers::query_param_is_missing("query"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"accountId": "app-id", "displayName": "Deploy Bot", "active": true}
+            ])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {"assignee": {"accountId": "app-id"}}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100", "key": "PROJ-100", "self": "https://x/rest/api/3/issue/100"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut params = sample_params();
+        params.assignee = Some("Deploy Bot".to_string());
+
+        run_create(&mock_client(&server.uri()), &params)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn dry_run_checks_the_assignee() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::path(
@@ -1183,6 +1242,12 @@ mod tests {
         .expect(10)
         .mount(&server)
         .await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/user/search"))
+            .and(wiremock::matchers::query_param("query", "Nobody"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
         let mut params = sample_params();
         params.assignee = Some("Nobody".to_string());
         let client = mock_client(&server.uri());

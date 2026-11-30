@@ -1713,6 +1713,11 @@ mod tests {
         )
         .mount(&server)
         .await;
+        // No one else on the site, for an assignee the search above misses.
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/user/search"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
         crate::test_support::mount_project_priorities(&server, "PROJ", &["Major", "Minor"]).await;
         server
     }
