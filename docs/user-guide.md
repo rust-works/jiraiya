@@ -608,10 +608,12 @@ jiraiya jira bulk create batch.yaml
   `jira bulk transitions` lists them, one group per workflow. It refuses issues
   Jira offers no bulk transition for, naming them.
 - `jira bulk delete` deletes the issues permanently: they cannot be restored.
-  Sub-tasks of the selected issues go with them, as in Jira's own bulk delete
-  (the REST reference does not say so, and jiraiya's tests do not run a real
-  delete). It asks first, saying how many issues the keys or the query
-  selected and how many sub-tasks they have, naming up to ten of each
+  Sub-tasks of the selected issues go with them: Jira deletes a parent that has
+  sub-tasks without refusing it, and the sub-tasks do not count toward the
+  1,000-issue limit, which counts only the issues selected (a live delete of
+  two parents and two sub-tasks reported a task of 2 issues). It asks first,
+  saying how many issues the keys or the query selected and how many
+  sub-tasks they have, naming up to ten of each
   (`Permanently delete the 3 issues the JQL query matches (PROJ-1, PROJ-2,
   PROJ-3) and their 2 sub-tasks (PROJ-4, PROJ-5)? [y/N]`, or `…, which have no
   sub-tasks?`). The sub-tasks are those a `parent in (…) AND issuetype in
@@ -619,7 +621,8 @@ jiraiya jira bulk create batch.yaml
   one the selection names itself is counted once. The issues it asks about are
   the ones it deletes: the query is not run again after the question.
   `--force` skips the question (and the sub-task search), and `--dry-run`
-  shows the same counts and the request without deleting anything.
+  shows the same counts and the request without deleting anything. `--wait`
+  and `jira bulk status` report Jira's count, which leaves the sub-tasks out.
   `--no-notify` sends no bulk change email.
 - `jira bulk watch` and `jira bulk unwatch` add or remove your own watch on
   each issue. They send no email and do not ask; `--dry-run` shows the request.

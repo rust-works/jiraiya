@@ -683,10 +683,12 @@ needs Jira's global bulk change permission.
   with the fields to change (`actions`) taken from it unless given.
 
 - **`jira_bulk_delete`** deletes the issues permanently; they cannot be
-  restored. Sub-tasks of the selected issues go with them, as in Jira's own
-  bulk delete (the REST reference does not say so, and no real delete has been
-  run to confirm it). The tool finds them with a `parent in (…) AND issuetype
-  in subTaskIssueTypes()` search: one the caller cannot browse is not counted,
+  restored. Sub-tasks of the selected issues go with them: Jira deletes a
+  parent that has sub-tasks without refusing it, and the sub-tasks do not count
+  toward the 1,000-issue limit, which counts only the issues selected (a live
+  delete of two parents and two sub-tasks reported a task of 2 issues). The
+  tool finds them with a `parent in (…) AND issuetype in subTaskIssueTypes()`
+  search: one the caller cannot browse is not counted,
   and one the selection names itself is counted once. Its dry run returns an
   `outcome` sentence naming up to ten of the selected issues and of their
   sub-tasks, `issue_count` (the selected issues and their sub-tasks together)
@@ -712,7 +714,9 @@ needs Jira's global bulk change permission.
   the issues and their sub-tasks now come to a different number. With `keys`
   it is optional and checked when given, against the same total, so a count of
   the keys alone is refused when they have sub-tasks. The confirmed call's
-  `issue_count` is that total too.
+  `issue_count` is that total too, while the `total_issue_count` in its
+  `progress` (and in `jira_bulk_status`) is Jira's count, which leaves the
+  sub-tasks out.
 - **`jira_bulk_watch`** and **`jira_bulk_unwatch`** add or remove the caller's
   watch on each issue. They send no email and need no `confirm`; their dry
   runs return `issue_count` and `outcome` too. Jira's task
