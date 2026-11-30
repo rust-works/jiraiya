@@ -10,7 +10,8 @@ use serde::Deserialize;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
 
-/// Parameters for `atlassian_auth_status` (none).
+/// Parameters for `atlassian_auth_status`: none of its own; the server adds
+/// `profile` and `instance` (issue #176, see [`super::call_target`]).
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct AtlassianAuthStatusParams {}
 
@@ -29,8 +30,10 @@ impl JiraiyaServer {
                        that URL would be refused (no scheme, a path on a Cloud site, or http://); \
                        configuration_state reports presence only and does not reflect it. Checks local configuration only; it does NOT call the Atlassian \
                        API, read secret files, or run credential helpers to validate the credentials (unlike `jiraiya auth status`, \
-                       which signs in and prints the authenticated user). Takes no arguments. \
-                       Read-only. Output is YAML.",
+                       which signs in and prints the authenticated user). `profiles` lists every \
+                       settings.json profile, any of which the Jira and Confluence tools' `profile` \
+                       parameter can select; given `profile` or `instance`, the first scope \
+                       reports that selection. Read-only. Output is YAML.",
         annotations(
             title = "Show credential status",
             read_only_hint = true,

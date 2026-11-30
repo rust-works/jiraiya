@@ -13,12 +13,13 @@ use rmcp::{
     tool_handler, ErrorData as McpError, RoleServer, ServerHandler,
 };
 
+use super::call_target;
 use super::cancel;
 use super::catalogue_cache::CatalogueCache;
 use super::params_check;
 use super::resources;
 use super::warnings_yaml::warnings_block;
-use crate::atlassian::warnings;
+use crate::atlassian::{auth, warnings};
 use crate::request_log;
 
 /// The jiraiya MCP server.
@@ -55,10 +56,16 @@ impl JiraiyaServer {
             + Self::atlassian_tool_router()
             + Self::config_tool_router()
             + Self::log_tool_router();
-        // Every tool refuses arguments it does not take (#153); say so in the
-        // advertised schema, which `call_tool` then checks against.
+        // Every Jira and Confluence tool takes `profile` and `instance`
+        // (#176), and every tool refuses arguments it does not take (#153);
+        // say both in the advertised schema, which `call_tool` then checks
+        // against. The parameters go in first, so the closed schema has them.
         for route in tool_router.map.values_mut() {
-            params_check::close_input_schema(Arc::make_mut(&mut route.attr.input_schema));
+            let schema = Arc::make_mut(&mut route.attr.input_schema);
+            if call_target::takes_target(&route.attr.name) {
+                call_target::add_target_parameters(schema);
+            }
+            params_check::close_input_schema(schema);
         }
 
         Self {
@@ -94,9 +101,14 @@ impl ServerHandler for JiraiyaServer {
     /// result marked `isError` (#152; see `tool_failure_as_result`), so the
     /// model can read the error and correct itself. Only a call to a tool
     /// that does not exist, or a cancelled one, is a JSON-RPC error.
+    ///
+    /// A Jira or Confluence tool's `profile` and `instance` arguments (#176)
+    /// are taken out of the call and checked first; the tool then runs with
+    /// the selection they make, and its result names it in a last content
+    /// block (see [`call_target`]).
     async fn call_tool(
         &self,
-        request: rmcp::model::CallToolRequestParams,
+        mut request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let tool = request.name.to_string();
@@ -109,18 +121,40 @@ impl ServerHandler for JiraiyaServer {
             )
         });
         let registered = registered.is_some();
+        let target = if registered && call_target::takes_target(&tool) {
+            call_target::take_target(request.arguments.as_mut())
+        } else {
+            Ok(auth::CallTarget::default())
+        };
         let ctx = request_log::RequestLogContext::mcp(tool.clone());
         request_log::CTX
             .scope(ctx, async move {
                 let started = std::time::Instant::now();
-                let (result, reported) = if let Some(message) = rejection {
-                    let result = CallToolResult::error(vec![Content::text(message)]);
-                    (Ok(result.into()), Vec::new())
-                } else {
-                    let tcc =
-                        rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-                    let (result, reported) = warnings::collect(self.tool_router.call(tcc)).await;
-                    (tool_failure_as_result(result, registered), reported)
+                let target = target.and_then(|target| {
+                    let checked = if target.is_empty() || rejection.is_some() {
+                        None
+                    } else {
+                        Some(call_target::check(&target)?)
+                    };
+                    Ok((target, checked))
+                });
+                let (result, reported, checked) = match (rejection, target) {
+                    (Some(message), _) | (None, Err(message)) => {
+                        let result = CallToolResult::error(vec![Content::text(message)]);
+                        (Ok(result.into()), Vec::new(), None)
+                    }
+                    (None, Ok((target, checked))) => {
+                        let tcc = rmcp::handler::server::tool::ToolCallContext::new(
+                            self, request, context,
+                        );
+                        let call = auth::with_call_target(target, self.tool_router.call(tcc));
+                        let (result, reported) = warnings::collect(call).await;
+                        (
+                            tool_failure_as_result(result, registered),
+                            reported,
+                            checked,
+                        )
+                    }
                 };
                 let error = invocation_error(&result);
                 let exit_code = i32::from(error.is_some());
@@ -130,7 +164,15 @@ impl ServerHandler for JiraiyaServer {
                     exit_code,
                     error,
                     duration: started.elapsed(),
+                    context: checked
+                        .as_ref()
+                        .map(call_target::log_context)
+                        .unwrap_or_default(),
                 });
+                let result = match &checked {
+                    Some(checked) => with_target(result, checked),
+                    None => result,
+                };
                 with_warnings(result, &reported)
             })
             .await
@@ -242,6 +284,29 @@ fn with_warnings(
             Ok(CallToolResponse::Complete(done))
         }
         // This server's tools complete their calls; the warnings are logged.
+        Ok(other) => Ok(other),
+        Err(mut err) => {
+            err.message = format!("{}\n\n{block}", err.message.trim_end()).into();
+            Err(err)
+        }
+    }
+}
+
+/// Names the profile and site a call selected (#176) in its result: a last
+/// content block holding a YAML `target:` mapping, after the tool's own
+/// content (or error message, for a tool error result), which is left as it
+/// is. A call answered with a protocol error carries it at the end of its
+/// message.
+fn with_target(
+    result: Result<CallToolResponse, McpError>,
+    target: &auth::CheckedCallTarget,
+) -> Result<CallToolResponse, McpError> {
+    let block = call_target::target_block(target);
+    match result {
+        Ok(CallToolResponse::Complete(mut done)) => {
+            done.content.push(Content::text(block));
+            Ok(CallToolResponse::Complete(done))
+        }
         Ok(other) => Ok(other),
         Err(mut err) => {
             err.message = format!("{}\n\n{block}", err.message.trim_end()).into();

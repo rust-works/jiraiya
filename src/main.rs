@@ -53,6 +53,7 @@ fn main() {
         exit_code,
         error,
         duration: start.elapsed(),
+        context: std::collections::BTreeMap::new(),
     });
 
     match result {
