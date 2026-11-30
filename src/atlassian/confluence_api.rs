@@ -20,6 +20,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::blog_date;
 use crate::atlassian::client::{AtlassianClient, AuthService};
+use crate::atlassian::confluence_deployment::ConfluenceServerDcGap as Gap;
 use crate::atlassian::confluence_task::{
     date_bound_millis, BoundEnd, ConfluenceTask, ConfluenceTaskEntry, TaskFilter, TaskPage,
     TaskQuery, TaskStatus, TaskStatusChange,
@@ -534,6 +535,13 @@ impl ConfluenceApi {
         Self { client }
     }
 
+    /// Refuses a call with no Server/Data Center form under a personal access
+    /// token, before it sends anything. See
+    /// [`AtlassianClient::require_confluence_cloud`].
+    fn require_cloud(&self, what: &'static str, gap: Gap) -> Result<()> {
+        self.client.require_confluence_cloud(what, gap)
+    }
+
     /// The pages or the blog posts of the site, as an [`AtlassianApi`] that
     /// reads and writes their bodies.
     pub fn content(&self, content_type: ConfluenceContentType) -> ConfluenceContent<'_> {
@@ -691,9 +699,10 @@ impl AtlassianApi for ConfluenceApi {
     }
 
     fn verify_auth<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
-        // Reuse the JIRA /myself endpoint — same Atlassian Cloud instance.
+        // Confluence's own current user: Jira's `myself` is another product,
+        // and is refused under a personal access token.
         Box::pin(async move {
-            let user = self.client.get_myself().await?;
+            let user = self.client.auth_identity(AuthService::Confluence).await?;
             Ok(user.display_name)
         })
     }
@@ -717,6 +726,7 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<ContentItem> {
+        self.require_cloud("Reading a Confluence page or blog post", Gap::RichText)?;
         let url = format!(
             "{}?body-format=atlas_doc_format",
             self.content_v2_url(content_type, id)?
@@ -789,6 +799,7 @@ impl ConfluenceApi {
         title: Option<&str>,
         base_version: Option<u32>,
     ) -> Result<()> {
+        self.require_cloud("Writing a Confluence page or blog post", Gap::RichText)?;
         // Fetch the current content to get its status, version number and title.
         let current = self.get_content_of(content_type, id).await?;
         let (current_version, current_status) = match &current.metadata {
@@ -895,14 +906,14 @@ impl ConfluenceApi {
         ))
     }
 
-    /// `{instance}/wiki/rest/api/content/{id}` (the v1 content resource), with
-    /// the ID encoded as one path segment.
+    /// `{instance}/wiki/rest/api/content/{id}` (the v1 content resource), or
+    /// `{instance}/rest/api/content/{id}` on Server and Data Center, with the
+    /// ID encoded as one path segment.
     fn content_url(&self, content_id: &str) -> Result<String> {
-        Ok(format!(
-            "{}/wiki/rest/api/content/{}",
-            self.client.instance_url(),
+        Ok(self.client.confluence_rest_url(&format!(
+            "content/{}",
             path_segment("content ID", content_id)?
-        ))
+        )))
     }
 
     /// The v2 URL of a footer or inline comment.
@@ -926,6 +937,7 @@ impl ConfluenceApi {
 
     /// Resolves a space key to a space ID via the Confluence API.
     pub async fn resolve_space_id(&self, space_key: &str) -> Result<String> {
+        self.require_cloud("Looking up a Confluence space", Gap::V1Form)?;
         Ok(self.resolve_space(space_key).await?.id)
     }
 
@@ -956,6 +968,7 @@ impl ConfluenceApi {
     /// operations along; a list Confluence cut short there is read in full
     /// from `/spaces/{id}/labels` or `/spaces/{id}/operations`.
     pub async fn get_space(&self, space: &str) -> Result<ConfluenceSpaceDetails> {
+        self.require_cloud("Reading a Confluence space", Gap::V1Form)?;
         let space = space.trim();
         let numeric = !space.is_empty() && space.bytes().all(|b| b.is_ascii_digit());
         let found = if numeric {
@@ -1071,6 +1084,7 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ConfluenceSpacePage> {
+        self.require_cloud("Listing Confluence spaces", Gap::V1Form)?;
         let mut url = format!(
             "{}/wiki/api/v2/spaces?limit={}",
             self.client.instance_url(),
@@ -1145,6 +1159,7 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<PageSummaryPage> {
+        self.require_cloud("Listing the pages of a Confluence space", Gap::V1Form)?;
         if status.is_some_and(|s| {
             s.split(',')
                 .any(|one| one.trim().eq_ignore_ascii_case("draft"))
@@ -1257,6 +1272,7 @@ impl ConfluenceApi {
         parent_id: Option<&str>,
         status: PageStatus,
     ) -> Result<String> {
+        self.require_cloud("Creating a Confluence page or blog post", Gap::RichText)?;
         let space_id = self
             .check_new_content(content_type, space_key, title, parent_id, status)
             .await?
@@ -1321,6 +1337,7 @@ impl ConfluenceApi {
         parent_id: Option<&str>,
         status: PageStatus,
     ) -> Result<NewContentCheck> {
+        self.require_cloud("Creating a Confluence page or blog post", Gap::RichText)?;
         if content_type == ConfluenceContentType::BlogPost && parent_id.is_some() {
             anyhow::bail!("A blog post has no parent page: create it without a parent");
         }
@@ -1462,6 +1479,7 @@ impl ConfluenceApi {
         current: &ContentItem,
         title: Option<&str>,
     ) -> Result<()> {
+        self.require_cloud("Renaming a Confluence page or blog post", Gap::V1Form)?;
         let Some(title) = title.filter(|title| *title != current.title) else {
             return Ok(());
         };
@@ -1702,6 +1720,7 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<BlogPostSummaryPage> {
+        self.require_cloud("Listing Confluence blog posts", Gap::V1Form)?;
         if status.is_some_and(|s| {
             s.split(',')
                 .any(|one| one.trim().eq_ignore_ascii_case("draft"))
@@ -1791,6 +1810,7 @@ impl ConfluenceApi {
         position: MovePosition,
         cross_space: CrossSpaceMove,
     ) -> Result<MovedPage> {
+        self.require_cloud("Moving a Confluence page", Gap::CloudOnly)?;
         let url = format!(
             "{}/move/{}/{}",
             self.content_url(page_id)?,
@@ -1946,6 +1966,7 @@ impl ConfluenceApi {
         new_title: &str,
         options: CopyOptions,
     ) -> Result<CopiedPage> {
+        self.require_cloud("Copying a Confluence page", Gap::CloudOnly)?;
         let url = format!("{}/copy", self.content_url(page_id)?);
         if new_title.trim().is_empty() {
             anyhow::bail!("Invalid title {new_title:?}: it must not be empty. Nothing was copied.");
@@ -2000,6 +2021,7 @@ impl ConfluenceApi {
         options: CopyOptions,
         titles: &TitleOptions,
     ) -> Result<String> {
+        self.require_cloud("Copying a Confluence page tree", Gap::CloudOnly)?;
         let url = format!("{}/pagehierarchy/copy", self.content_url(page_id)?);
         path_segment("destination page ID", dest_parent_id)?;
         if titles
@@ -2040,6 +2062,7 @@ impl ConfluenceApi {
     /// Reads a long-running task (`GET /wiki/rest/api/longtask/{id}`), such as
     /// the one a page hierarchy copy starts.
     pub async fn get_long_task(&self, task_id: &str) -> Result<ConfluenceLongTask> {
+        self.require_cloud("Reading a Confluence long-running task", Gap::ResponseShape)?;
         let url = format!(
             "{}/wiki/rest/api/longtask/{}",
             self.client.instance_url(),
@@ -2094,13 +2117,21 @@ impl ConfluenceApi {
     /// Builds the watch URL of a page, space or label, optionally scoped to a
     /// specific user's `accountId` (defaults to the authenticated user when
     /// `None`).
+    ///
+    /// Server and Data Center serve the page and space forms at `/rest/api`,
+    /// but name another user by user name or key, and cannot watch a label,
+    /// so a personal access token refuses those.
     fn watch_url(&self, target: WatchTarget<'_>, account_id: Option<&str>) -> Result<String> {
+        if account_id.is_some() {
+            self.require_cloud("Naming a Confluence watcher by account ID", Gap::AccountIds)?;
+        }
+        if matches!(target, WatchTarget::Label(_)) {
+            self.require_cloud("Watching a Confluence label", Gap::CloudOnly)?;
+        }
         let (kind, what, value) = target.endpoint();
-        let mut url = format!(
-            "{}/wiki/rest/api/user/watch/{kind}/{}",
-            self.client.instance_url(),
-            path_segment(what, value)?
-        );
+        let mut url = self
+            .client
+            .confluence_rest_url(&format!("user/watch/{kind}/{}", path_segment(what, value)?));
         if let Some(id) = account_id {
             url.push_str("?accountId=");
             url.push_str(&query_value(id));
@@ -2166,6 +2197,7 @@ impl ConfluenceApi {
     /// JSON (the restriction model is deeply nested — user/group arrays per
     /// operation — so it is surfaced verbatim rather than reshaped).
     pub async fn get_content_restrictions(&self, content_id: &str) -> Result<serde_json::Value> {
+        self.require_cloud("Reading Confluence page restrictions", Gap::CloudOnly)?;
         let url = format!("{}/restriction", self.content_url(content_id)?);
         let response = self
             .client
@@ -2206,6 +2238,7 @@ impl ConfluenceApi {
         account_id: Option<&str>,
         group: Option<&str>,
     ) -> Result<ResolvedRestriction> {
+        self.require_cloud("Changing Confluence page restrictions", Gap::CloudOnly)?;
         let base = self.restriction_operation_url(content_id, operation)?;
         match (account_id, group) {
             (Some(acc), None) => Ok(ResolvedRestriction {
@@ -2237,6 +2270,7 @@ impl ConfluenceApi {
     ///
     /// `PUT /wiki/rest/api/content/{id}/restriction/byOperation/{op}/{user?accountId=…|byGroupId/…}`.
     pub async fn grant_restriction(&self, restriction: &ResolvedRestriction) -> Result<()> {
+        self.require_cloud("Changing Confluence page restrictions", Gap::CloudOnly)?;
         let response = self
             .client
             .put_json(&restriction.url, &serde_json::json!({}))
@@ -2249,6 +2283,7 @@ impl ConfluenceApi {
     ///
     /// `DELETE /wiki/rest/api/content/{id}/restriction/byOperation/{op}/{user?accountId=…|byGroupId/…}`.
     pub async fn revoke_restriction(&self, restriction: &ResolvedRestriction) -> Result<()> {
+        self.require_cloud("Changing Confluence page restrictions", Gap::CloudOnly)?;
         let response = self.client.delete(&restriction.url).await?;
         AtlassianClient::ensure_success(response).await?;
         Ok(())
@@ -2301,6 +2336,7 @@ impl ConfluenceApi {
         query: &str,
         limit: u32,
     ) -> Result<ConfluenceGroupSearchResults> {
+        self.require_cloud("Searching Confluence groups", Gap::CloudOnly)?;
         let wanted = if limit == 0 {
             usize::MAX
         } else {
@@ -2357,6 +2393,7 @@ impl ConfluenceApi {
     /// Looks a group up by ID: `GET /wiki/rest/api/group/by-id?id=`. Returns
     /// `None` when no group has that ID.
     pub async fn get_group_by_id(&self, id: &str) -> Result<Option<ConfluenceGroup>> {
+        self.require_cloud("Looking up a Confluence group", Gap::CloudOnly)?;
         let url = format!(
             "{}/wiki/rest/api/group/by-id?id={}",
             self.client.instance_url(),
@@ -2521,6 +2558,7 @@ impl ConfluenceApi {
         purge: bool,
         draft: bool,
     ) -> Result<ContentRemoval> {
+        self.require_cloud("Deleting a Confluence page or blog post", Gap::V1Form)?;
         let status = self.content_status(content_type, id).await?;
         ContentRemoval::plan(content_type, id, &status, purge, draft)
     }
@@ -2535,6 +2573,7 @@ impl ConfluenceApi {
         id: &str,
         removal: ContentRemoval,
     ) -> Result<()> {
+        self.require_cloud("Deleting a Confluence page or blog post", Gap::V1Form)?;
         for (i, query) in removal.queries().iter().enumerate() {
             let sent = self.send_content_delete(content_type, id, *query).await;
             if i == 0 {
@@ -2558,6 +2597,10 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<String> {
+        self.require_cloud(
+            "Reading the status of a Confluence page or blog post",
+            Gap::V1Form,
+        )?;
         let response = self
             .client
             .get_json(&self.content_v2_url(content_type, id)?)
@@ -2692,6 +2735,7 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<PageUpdate> {
+        self.require_cloud("Publishing a Confluence draft", Gap::RichText)?;
         let draft = self
             .fetch_content(content_type, id, "?body-format=atlas_doc_format")
             .await?;
@@ -2775,6 +2819,10 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<PageUpdate> {
+        self.require_cloud(
+            "Restoring a Confluence page or blog post from the trash",
+            Gap::RichText,
+        )?;
         let page = self
             .fetch_content(content_type, id, "?body-format=atlas_doc_format")
             .await?;
@@ -2828,6 +2876,7 @@ impl ConfluenceApi {
     /// Sends a planned publish or restore from the trash, to the collection
     /// of its content type.
     pub async fn send_page_update(&self, update: &PageUpdate) -> Result<()> {
+        self.require_cloud("Writing a Confluence page or blog post", Gap::RichText)?;
         let url = self.content_v2_url(update.content_type, &update.page_id)?;
         let response = self
             .client
@@ -2893,6 +2942,10 @@ impl ConfluenceApi {
         message: Option<&str>,
         restore_title: bool,
     ) -> Result<VersionRestore> {
+        self.require_cloud(
+            "Restoring an earlier version of a Confluence page or blog post",
+            Gap::CloudOnly,
+        )?;
         // The body is read for the inline-comment check of the restore.
         let page = self
             .fetch_content(content_type, id, "?body-format=atlas_doc_format")
@@ -2997,6 +3050,10 @@ impl ConfluenceApi {
         id: &str,
         version: u32,
     ) -> Result<Option<String>> {
+        self.require_cloud(
+            "Reading an earlier version of a Confluence page or blog post",
+            Gap::RichText,
+        )?;
         let page = self
             .fetch_content(
                 content_type,
@@ -3013,6 +3070,10 @@ impl ConfluenceApi {
     /// Sends a planned version restore, returning the number of the version
     /// it made.
     pub async fn send_version_restore(&self, restore: &VersionRestore) -> Result<u32> {
+        self.require_cloud(
+            "Restoring an earlier version of a Confluence page or blog post",
+            Gap::CloudOnly,
+        )?;
         let url = format!(
             "{}{}",
             self.client.instance_url(),
@@ -3043,6 +3104,7 @@ impl ConfluenceApi {
     /// `content_id` may name any of those types. A page is assumed, and the
     /// others are tried when there is no such page.
     pub async fn get_children(&self, content_id: &str) -> Result<Vec<ChildPage>> {
+        self.require_cloud("Listing Confluence child pages", Gap::V1Form)?;
         let mut not_found = None;
         for (_, collection) in TREE_COLLECTIONS {
             match self.list_direct_children(collection, content_id).await {
@@ -3063,6 +3125,7 @@ impl ConfluenceApi {
         content_id: &str,
         content_type: &str,
     ) -> Result<Vec<ChildPage>> {
+        self.require_cloud("Listing Confluence child pages", Gap::V1Form)?;
         let Some((_, collection)) = TREE_COLLECTIONS
             .iter()
             .find(|(known, _)| *known == content_type)
@@ -3113,6 +3176,7 @@ impl ConfluenceApi {
         content_id: &str,
         not_a_page: &anyhow::Error,
     ) -> Result<Option<ChildPage>> {
+        self.require_cloud("Finding a Confluence page or folder", Gap::V1Form)?;
         if !is_not_found(not_a_page) {
             return Ok(None);
         }
@@ -3157,6 +3221,10 @@ impl ConfluenceApi {
     /// Lists the top of a space's content tree: the pages with no parent, and
     /// the folders, whiteboards, databases and embeds with none.
     pub async fn get_space_roots(&self, space_key: &str) -> Result<Vec<ChildPage>> {
+        self.require_cloud(
+            "Listing the top-level pages of a Confluence space",
+            Gap::V1Form,
+        )?;
         let space_id = self.resolve_space_id(space_key).await?;
         let mut roots = self.get_space_root_pages(&space_id).await?;
         roots.extend(self.get_space_root_containers(space_key).await?);
@@ -3167,6 +3235,10 @@ impl ConfluenceApi {
     ///
     /// Uses the v2 API endpoint `/wiki/api/v2/spaces/{space-id}/pages?depth=root`.
     pub async fn get_space_root_pages(&self, space_id: &str) -> Result<Vec<ChildPage>> {
+        self.require_cloud(
+            "Listing the top-level pages of a Confluence space",
+            Gap::V1Form,
+        )?;
         let url = format!(
             "{}/wiki/api/v2/spaces/{}/pages?depth=root&limit=50",
             self.client.instance_url(),
@@ -3271,6 +3343,7 @@ impl ConfluenceApi {
         id: &str,
         kind: CommentKind,
     ) -> Result<Vec<ConfluenceComment>> {
+        self.require_cloud("Listing Confluence comments", Gap::RichText)?;
         let url = format!(
             "{}/{}?body-format=atlas_doc_format",
             self.content_v2_url(content_type, id)?,
@@ -3290,6 +3363,7 @@ impl ConfluenceApi {
         comment_id: &str,
         kind: CommentKind,
     ) -> Result<Vec<ConfluenceComment>> {
+        self.require_cloud("Listing the replies to a Confluence comment", Gap::RichText)?;
         let url = format!(
             "{}/children?body-format=atlas_doc_format",
             self.comment_url(comment_id, kind)?
@@ -3442,6 +3516,7 @@ impl ConfluenceApi {
         id: &str,
         body_adf: &ValidatedAdfDocument,
     ) -> Result<Option<String>> {
+        self.require_cloud("Adding a Confluence comment", Gap::RichText)?;
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
 
@@ -3497,6 +3572,7 @@ impl ConfluenceApi {
         body_adf: &ValidatedAdfDocument,
         anchor: &InlineAnchor,
     ) -> Result<Option<String>> {
+        self.require_cloud("Adding an inline Confluence comment", Gap::RichText)?;
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
 
@@ -3555,6 +3631,7 @@ impl ConfluenceApi {
         kind: CommentKind,
         body_adf: &ValidatedAdfDocument,
     ) -> Result<CommentReply> {
+        self.require_cloud("Replying to a Confluence comment", Gap::RichText)?;
         let parent = self
             .get_comment_detail(parent_id, kind)
             .await?
@@ -3716,6 +3793,7 @@ impl ConfluenceApi {
         body_adf: &ValidatedAdfDocument,
         expected_version: Option<u32>,
     ) -> Result<()> {
+        self.require_cloud("Editing a Confluence comment", Gap::RichText)?;
         let (version, _current_body, _parent) =
             self.get_comment_version_and_body(comment_id, kind).await?;
         if let Some(expected) = expected_version.filter(|expected| *expected != version) {
@@ -3762,6 +3840,7 @@ impl ConfluenceApi {
     ///
     /// `DELETE /wiki/api/v2/{segment}/{id}`.
     pub async fn delete_page_comment(&self, comment_id: &str, kind: CommentKind) -> Result<()> {
+        self.require_cloud("Deleting a Confluence comment", Gap::V1Form)?;
         let url = self.comment_url(comment_id, kind)?;
 
         let response = self.client.delete(&url).await?;
@@ -3785,6 +3864,10 @@ impl ConfluenceApi {
         comment_id: &str,
         resolved: bool,
     ) -> Result<()> {
+        self.require_cloud(
+            "Resolving or reopening a Confluence inline comment",
+            Gap::CloudOnly,
+        )?;
         let (version, current_body, parent) = self
             .get_comment_version_and_body(comment_id, CommentKind::Inline)
             .await?;
@@ -3858,6 +3941,7 @@ impl ConfluenceApi {
         anchor_text: &str,
         match_index_1based: Option<usize>,
     ) -> Result<InlineAnchor> {
+        self.require_cloud("Anchoring a Confluence inline comment", Gap::RichText)?;
         let content = self.get_content_of(content_type, id).await?;
 
         let adf: AdfDocument = match content.body_adf {
@@ -3926,6 +4010,7 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<Vec<ConfluenceLabel>> {
+        self.require_cloud("Listing Confluence labels", Gap::V1Form)?;
         let url = format!("{}/labels", self.content_v2_url(content_type, id)?);
         let what = format!("{content_type} labels");
         let labels: Vec<ConfluenceLabelEntry> = self.drain_listing(url, &what).await?;
@@ -4083,6 +4168,7 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<PageMetadata> {
+        self.require_cloud("Reading Confluence page metadata", Gap::V1Form)?;
         let url = self.content_v2_url(content_type, id)?;
 
         let response = self
@@ -4132,6 +4218,10 @@ impl ConfluenceApi {
         since: Option<&SinceFilter>,
         limit: u32,
     ) -> Result<(Vec<PageVersion>, bool)> {
+        self.require_cloud(
+            "Listing the versions of a Confluence page or blog post",
+            Gap::V1Form,
+        )?;
         // Page size: cap at 100 per the v2 API; otherwise size to `limit`.
         let page_size = if limit == 0 { 100 } else { limit.min(100) };
         let mut url = format!(
@@ -4221,6 +4311,7 @@ impl ConfluenceApi {
         comment: Option<&str>,
         minor_edit: bool,
     ) -> Result<ConfluenceAttachment> {
+        self.require_cloud("Uploading a Confluence attachment", Gap::V1Form)?;
         // Attachment creation is v1-only: the v2 API has no
         // attachment-creation endpoint, and POSTing to
         // `/wiki/api/v2/pages/{id}/attachments` returns HTTP 405.
@@ -4283,6 +4374,7 @@ impl ConfluenceApi {
         comment: Option<&str>,
         minor_edit: bool,
     ) -> Result<ConfluenceAttachment> {
+        self.require_cloud("Updating a Confluence attachment", Gap::V1Form)?;
         let url = format!(
             "{}/child/attachment/{}/data",
             self.content_url(page_id)?,
@@ -4449,6 +4541,7 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ConfluenceAttachmentPage> {
+        self.require_cloud("Listing Confluence attachments", Gap::V1Form)?;
         let mut not_found = None;
         for collection in ATTACHMENT_COLLECTIONS {
             match self
@@ -4536,6 +4629,7 @@ impl ConfluenceApi {
     /// When `purge` is true, permanently purges (requires space admin);
     /// otherwise the attachment is moved to trash.
     pub async fn delete_attachment(&self, attachment_id: &str, purge: bool) -> Result<()> {
+        self.require_cloud("Deleting a Confluence attachment", Gap::V1Form)?;
         let mut url = self.attachment_url(attachment_id)?;
         if purge {
             url.push_str("?purge=true");
@@ -4554,6 +4648,7 @@ impl ConfluenceApi {
     /// [`ConfluenceApi::list_attachments`], including the `download_url`
     /// needed by [`ConfluenceApi::download_attachment_bytes`].
     pub async fn get_attachment(&self, attachment_id: &str) -> Result<ConfluenceAttachment> {
+        self.require_cloud("Reading a Confluence attachment", Gap::V1Form)?;
         Ok(self.get_attachment_entry(attachment_id).await?.into())
     }
 
@@ -4584,6 +4679,7 @@ impl ConfluenceApi {
         &self,
         attachment: &ConfluenceAttachment,
     ) -> Result<Vec<u8>> {
+        self.require_cloud("Downloading a Confluence attachment", Gap::V1Form)?;
         let link = attachment.download_url.as_deref().ok_or_else(|| {
             anyhow::anyhow!(
                 "Attachment {} ({}) has no download URL",
@@ -4605,6 +4701,7 @@ impl ConfluenceApi {
         &self,
         attachment_id: &str,
     ) -> Result<(ConfluenceAttachment, Vec<u8>)> {
+        self.require_cloud("Downloading a Confluence attachment", Gap::V1Form)?;
         let attachment = self.get_attachment(attachment_id).await?;
         let bytes = self.download_attachment_bytes(&attachment).await?;
         Ok((attachment, bytes))
@@ -4628,6 +4725,10 @@ impl ConfluenceApi {
         id: &str,
         version: u32,
     ) -> Result<ContentItem> {
+        self.require_cloud(
+            "Reading an earlier version of a Confluence page or blog post",
+            Gap::RichText,
+        )?;
         let url = format!(
             "{}?body-format=atlas_doc_format&version={}",
             self.content_v2_url(content_type, id)?,
@@ -4697,6 +4798,10 @@ impl ConfluenceApi {
     /// The account ID of the authenticated user, from Confluence's
     /// current-user API (so it works on a site without Jira).
     pub async fn current_account_id(&self) -> Result<String> {
+        self.require_cloud(
+            "Naming the current Confluence user by account ID",
+            Gap::AccountIds,
+        )?;
         let identity = self.client.auth_identity(AuthService::Confluence).await?;
         identity
             .account_id
@@ -4708,6 +4813,7 @@ impl ConfluenceApi {
     /// dates first, so a bad one fails before any request, then resolves `me`
     /// (once, however many filters use it) and the space key.
     pub async fn resolve_task_query(&self, query: &TaskQuery) -> Result<TaskFilter> {
+        self.require_cloud("Listing Confluence tasks", Gap::CloudOnly)?;
         let bound = |raw: &Option<String>, end: BoundEnd, what: &str| -> Result<Option<i64>> {
             raw.as_deref()
                 .map(|raw| date_bound_millis(raw, end).with_context(|| format!("Invalid {what}")))
@@ -4773,6 +4879,7 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<TaskPage> {
+        self.require_cloud("Listing Confluence tasks", Gap::CloudOnly)?;
         let mut url = format!(
             "{}/wiki/api/v2/tasks?body-format=atlas_doc_format&limit={}",
             self.client.instance_url(),
@@ -4821,6 +4928,7 @@ impl ConfluenceApi {
 
     /// Fetches one task by ID.
     pub async fn get_task(&self, task_id: &str) -> Result<ConfluenceTask> {
+        self.require_cloud("Reading a Confluence task", Gap::CloudOnly)?;
         let url = format!("{}?body-format=atlas_doc_format", self.task_url(task_id)?);
         let response = self
             .client
@@ -4844,6 +4952,7 @@ impl ConfluenceApi {
         task_id: &str,
         status: TaskStatus,
     ) -> Result<ConfluenceTask> {
+        self.require_cloud("Completing or reopening a Confluence task", Gap::CloudOnly)?;
         let url = format!("{}?body-format=atlas_doc_format", self.task_url(task_id)?);
         let body = serde_json::json!({ "status": status.as_str() });
         let response = self
@@ -4870,6 +4979,7 @@ impl ConfluenceApi {
         task_id: &str,
         status: TaskStatus,
     ) -> Result<TaskStatusChange> {
+        self.require_cloud("Completing or reopening a Confluence task", Gap::CloudOnly)?;
         let task = self.get_task(task_id).await?;
         if task.status.eq_ignore_ascii_case(status.as_str()) {
             return Ok(TaskStatusChange {
@@ -4910,6 +5020,7 @@ impl ConfluenceApi {
         title: &str,
         parent_id: Option<&str>,
     ) -> Result<NewFolder> {
+        self.require_cloud("Creating a Confluence folder", Gap::CloudOnly)?;
         if title.trim().is_empty() {
             anyhow::bail!(
                 "Invalid folder title {title:?}: it must not be blank. Nothing was created."
@@ -4948,6 +5059,7 @@ impl ConfluenceApi {
     /// as Confluence reports it. Without a parent, Confluence puts the folder
     /// under the space's home page.
     pub async fn create_folder(&self, folder: &NewFolder) -> Result<ConfluenceFolder> {
+        self.require_cloud("Creating a Confluence folder", Gap::CloudOnly)?;
         let url = format!("{}{}", self.client.instance_url(), NewFolder::PATH);
         let response = self
             .client
@@ -4976,6 +5088,7 @@ impl ConfluenceApi {
     /// A trashed folder has no place in the tree, so its ancestors are not
     /// read.
     pub async fn get_folder(&self, folder_id: &str) -> Result<ConfluenceFolder> {
+        self.require_cloud("Reading a Confluence folder", Gap::CloudOnly)?;
         let mut folder = self.read_folder(folder_id).await?;
         if !folder.space_id.is_empty() {
             folder.space_key = Some(self.resolve_space_key(&folder.space_id).await?);
@@ -5110,6 +5223,7 @@ impl ConfluenceApi {
     /// only a current folder is moved to the trash. A trashed one is refused
     /// because jiraiya never purges a folder.
     pub async fn plan_folder_delete(&self, folder_id: &str) -> Result<ConfluenceFolder> {
+        self.require_cloud("Deleting a Confluence folder", Gap::CloudOnly)?;
         let folder = self.read_folder(folder_id).await?;
         match folder.status.as_str() {
             "current" => Ok(folder),
@@ -5134,6 +5248,7 @@ impl ConfluenceApi {
     /// (see [`Self::plan_folder_delete`]), so a folder already in the trash is
     /// never sent a second `DELETE`.
     pub async fn delete_folder(&self, folder_id: &str) -> Result<ConfluenceFolder> {
+        self.require_cloud("Deleting a Confluence folder", Gap::CloudOnly)?;
         let folder = self.plan_folder_delete(folder_id).await?;
         let response = self
             .client
@@ -7362,7 +7477,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .and(wiremock::matchers::path("/wiki/rest/api/user/current"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "displayName": "Alice",
@@ -16825,7 +16940,7 @@ mod tests {
     async fn the_blog_post_api_verifies_auth_like_the_page_api() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .and(wiremock::matchers::path("/wiki/rest/api/user/current"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(
                     serde_json::json!({"displayName": "Alice", "accountId": "abc123"}),
