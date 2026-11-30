@@ -106,7 +106,8 @@ take (`jira_write`'s `assignee`, the watcher tools and `jira_user_get` over
 MCP). A key is left out when there is no such person, as for an unassigned
 issue. A user-valued custom field under `custom_fields:` (a user picker) is a
 mapping of the person's `name` and `account_id`; see
-[Reading Custom Fields](#reading-custom-fields).
+[Reading Custom Fields](#reading-custom-fields). It is set by its `account_id`;
+see [Setting User Fields](#setting-user-fields).
 
 ### Confluence Frontmatter Fields
 
@@ -414,8 +415,48 @@ sent, including those of read-only fields such as comments. A user value with an
 `account_id` is compared by that ID alone, and its `name` is ignored, so a display
 name that changed in Jira since the read is not a change; one written by name only
 is compared by display name. Keep a read's quotes around an all-digit
-`account_id`. A user value that does change is skipped with a warning, as below:
-a document cannot set a user-valued field.
+`account_id`. A user value that does change is set by its account ID; see below.
+
+### Setting User Fields
+
+A user-valued custom field is set by account ID, in a document written back
+(`jira write`, `jira_write`) or created from (`jira create`, `jira_create`), and
+with `--set-field` or the MCP field maps (`jira_edit`'s `fields`, `jira_create`'s
+and `jira_transition`'s `custom_fields`). A user picker is sent as
+`{"accountId": ...}`, and a multi-user picker as a list of those. The ID comes
+from any of these:
+
+- the `account_id` of a mapping, as a read writes it (its `name` is ignored), or
+  Jira's own `accountId`;
+- the ID alone: `Reviewer: 123456:00000000-0000-0000-0000-00000000000a`, or
+  `--set-field "Reviewer=123456:00000000-0000-0000-0000-00000000000a"`;
+- for a multi-user picker, a list of either, or IDs separated by commas
+  (`--set-field "Approvers=<id>,<id>"`). A single user is a list of one.
+
+```yaml
+custom_fields:
+  Reviewer:
+    name: Bob Example        # ignored; the account ID decides
+    account_id: 123456:00000000-0000-0000-0000-00000000000b
+  Approvers:
+  - 123456:00000000-0000-0000-0000-00000000000a
+  - 123456:00000000-0000-0000-0000-00000000000b
+```
+
+Find an account ID with `jira user search` (MCP: `jira_user_search`). An ID is
+checked before anything is sent, as `assignee_account_id` is: letters, digits,
+`:`, `-` and `_`, with at least one digit. A user is never looked up by display
+name. A value that gives no account ID (a display name, or a mapping with a
+`name` and no `account_id`) is refused. From `--set-field` or an MCP field map
+that is an error. From a document it is skipped with a warning, so a document
+read before account IDs were given, whose names went stale, still writes the
+rest. `null` or an empty value clears the field (an empty list for a
+multi-user picker).
+
+The assignee and reporter are not set this way: use `assignee_account_id`,
+`--assignee` and `--reporter`. With a personal access token (Jira Server or
+Data Center), which names users by user name, setting a user field is refused
+before anything is sent.
 
 ### Writing a JIRA Document Back
 
@@ -479,8 +520,9 @@ parent: when the edit screen marks the field required, the removal is reported
 and the parent kept. `instance` is compared as for a
 [Confluence write](#writing-a-confluence-document-back). A changed
 `custom_fields` value for a field that is not on the edit screen, or whose type a
-document cannot express (comments, worklogs, attachments, issue links, users,
-time tracking and similar), is skipped with a warning. An unknown field name is
+document cannot express (comments, worklogs, attachments, issue links, the
+assignee or reporter under `custom_fields:`, time tracking and similar), is
+skipped with a warning. An unknown field name is
 an error.
 
 Values are checked before anything is sent, so a dry run fails where the write
@@ -562,8 +604,8 @@ looked up.
 An empty value is the same as an absent one. A document read with
 `--all-fields` carries many fields a new issue cannot be given. A
 `custom_fields` entry or body section whose field is not on the create screen, or
-whose type a document cannot express (attachments, comments, users and similar),
-is skipped with a warning, as is a `parent` the create screen does not have. A
+whose type a document cannot express (attachments, comments and similar), or a
+user named without an account ID, is skipped with a warning, as is a `parent` the create screen does not have. A
 name that is no field's is an error, as are two entries setting one field.
 `--set-field` values (and the `custom_fields` parameter without a document) are
 explicit: they must apply, and take precedence over the document. The
