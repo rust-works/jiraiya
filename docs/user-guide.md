@@ -884,6 +884,12 @@ with no frontmatter at all. A frontmatter key the document format does not have
 is refused before anything is sent, `--dry-run` included, with the key it most
 likely means: `parent: 42` names `parent_id`.
 
+A document whose `instance` names another site than the one the page is
+created on is refused when it gives the parent, since a page ID names a page
+only on its own site: pass `--parent`, or change or remove the `instance` and
+`parent_id` lines. Without a parent from the document it is created, with a
+warning. A `--dry-run` that cannot reach the site does not check this.
+
 Before a create, jiraiya checks the title and the parent as Confluence would,
 and `--dry-run` makes the same checks: a title over 255 characters, or one that
 another current or archived page of the space has (ignoring case), is refused,
