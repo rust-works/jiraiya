@@ -106,12 +106,7 @@ impl RestoreCommand {
     ) -> Result<()> {
         let Some(version) = self.version else {
             let update = api
-                .hint_content_type(
-                    api.plan_trash_restore_of(content_type, &self.id).await,
-                    content_type,
-                    &self.id,
-                    RESTORE_CLI,
-                )
+                .plan_trash_restore_of(content_type, &self.id, Some(RESTORE_CLI))
                 .await?;
             print_write_warnings(update.unchecked.as_slice());
             let what = format!(
@@ -126,18 +121,13 @@ impl RestoreCommand {
         };
 
         let restore = api
-            .hint_content_type(
-                api.plan_version_restore_of(
-                    content_type,
-                    &self.id,
-                    version,
-                    self.message.as_deref(),
-                    self.restore_title,
-                )
-                .await,
+            .plan_version_restore_of(
                 content_type,
                 &self.id,
-                RESTORE_CLI,
+                version,
+                self.message.as_deref(),
+                self.restore_title,
+                Some(RESTORE_CLI),
             )
             .await?;
         let on_detach = if self.detach_comments {

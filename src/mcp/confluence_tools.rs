@@ -5038,12 +5038,7 @@ pub(super) async fn publish_text(
     dry_run: bool,
 ) -> Result<String> {
     let update = api
-        .hint_content_type(
-            api.plan_publish_of(content_type, id).await,
-            content_type,
-            id,
-            PUBLISH_MCP,
-        )
+        .plan_publish_of(content_type, id, Some(PUBLISH_MCP))
         .await?;
     let warnings = update.unchecked.as_slice();
     if dry_run {
@@ -5090,12 +5085,7 @@ pub(super) async fn restore_text(
     let id = params.id.as_str();
     let Some(version) = params.version else {
         let update = api
-            .hint_content_type(
-                api.plan_trash_restore_of(content_type, id).await,
-                content_type,
-                id,
-                RESTORE_MCP,
-            )
+            .plan_trash_restore_of(content_type, id, Some(RESTORE_MCP))
             .await?;
         let warnings = update.unchecked.as_slice();
         if params.dry_run {
@@ -5115,18 +5105,13 @@ pub(super) async fn restore_text(
     };
 
     let restore = api
-        .hint_content_type(
-            api.plan_version_restore_of(
-                content_type,
-                id,
-                version,
-                params.message.as_deref(),
-                params.restore_title,
-            )
-            .await,
+        .plan_version_restore_of(
             content_type,
             id,
-            RESTORE_MCP,
+            version,
+            params.message.as_deref(),
+            params.restore_title,
+            Some(RESTORE_MCP),
         )
         .await?;
     let on_detach = if params.detach_comments {

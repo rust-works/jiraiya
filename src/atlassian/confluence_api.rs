@@ -701,6 +701,22 @@ impl ConfluenceApi {
         })
     }
 
+    /// [`Self::hint_content_type`] with `hint`, or `result` unchanged without
+    /// one. For the first read of a plan, whose later requests are of an ID
+    /// already found to be `content_type` content.
+    async fn hint_first_read<T>(
+        &self,
+        result: Result<T>,
+        content_type: ConfluenceContentType,
+        id: &str,
+        hint: Option<ContentTypeHint>,
+    ) -> Result<T> {
+        match hint {
+            Some(hint) => self.hint_content_type(result, content_type, id, hint).await,
+            None => result,
+        }
+    }
+
     /// Whether `content_type` content has ID `id`, or `None` when Confluence's
     /// answer does not say. A 400 says the ID is no content's at all, as for
     /// one that is not a number.
@@ -2774,7 +2790,7 @@ impl ConfluenceApi {
             })
             .context(format!(
                 "{} {id} not found or insufficient permissions. \
-                         Confluence returns 404 when the API user cannot see the {content_type}.",
+                 Confluence returns 404 when the API user cannot see the {content_type}.",
                 content_type.capitalized()
             )));
         }
@@ -2870,7 +2886,8 @@ impl ConfluenceApi {
     ///
     /// See [`Self::plan_publish_of`].
     pub async fn plan_publish(&self, id: &str) -> Result<PageUpdate> {
-        self.plan_publish_of(ConfluenceContentType::Page, id).await
+        self.plan_publish_of(ConfluenceContentType::Page, id, None)
+            .await
     }
 
     /// Plans publishing draft `id`, a page or blog post that has never been
@@ -2900,11 +2917,13 @@ impl ConfluenceApi {
         &self,
         content_type: ConfluenceContentType,
         id: &str,
+        hint: Option<ContentTypeHint>,
     ) -> Result<PageUpdate> {
         self.require_cloud("Publishing a Confluence draft", Gap::RichText)?;
         let draft = self
             .fetch_content(content_type, id, "?body-format=atlas_doc_format")
-            .await?;
+            .await;
+        let draft = self.hint_first_read(draft, content_type, id, hint).await?;
         let what = content_type.capitalized();
         match draft.status.as_str() {
             "draft" => {}
@@ -2961,7 +2980,7 @@ impl ConfluenceApi {
     /// Plans restoring page `id` from the trash. See
     /// [`Self::plan_trash_restore_of`].
     pub async fn plan_trash_restore(&self, id: &str) -> Result<PageUpdate> {
-        self.plan_trash_restore_of(ConfluenceContentType::Page, id)
+        self.plan_trash_restore_of(ConfluenceContentType::Page, id, None)
             .await
     }
 
@@ -2984,6 +3003,7 @@ impl ConfluenceApi {
         &self,
         content_type: ConfluenceContentType,
         id: &str,
+        hint: Option<ContentTypeHint>,
     ) -> Result<PageUpdate> {
         self.require_cloud(
             "Restoring a Confluence page or blog post from the trash",
@@ -2991,7 +3011,8 @@ impl ConfluenceApi {
         )?;
         let page = self
             .fetch_content(content_type, id, "?body-format=atlas_doc_format")
-            .await?;
+            .await;
+        let page = self.hint_first_read(page, content_type, id, hint).await?;
         let what = content_type.capitalized();
         if page.status != "trashed" {
             anyhow::bail!(
@@ -3084,6 +3105,7 @@ impl ConfluenceApi {
             version,
             message,
             restore_title,
+            None,
         )
         .await
     }
@@ -3107,6 +3129,7 @@ impl ConfluenceApi {
         version: u32,
         message: Option<&str>,
         restore_title: bool,
+        hint: Option<ContentTypeHint>,
     ) -> Result<VersionRestore> {
         self.require_cloud(
             "Restoring an earlier version of a Confluence page or blog post",
@@ -3115,7 +3138,8 @@ impl ConfluenceApi {
         // The body is read for the inline-comment check of the restore.
         let page = self
             .fetch_content(content_type, id, "?body-format=atlas_doc_format")
-            .await?;
+            .await;
+        let page = self.hint_first_read(page, content_type, id, hint).await?;
         let what = content_type.capitalized();
         match page.status.as_str() {
             "current" => {}
@@ -16228,7 +16252,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let update = api.plan_publish_of(BLOG, "777").await.unwrap();
+            let update = api.plan_publish_of(BLOG, "777", None).await.unwrap();
             assert_eq!(update.content_type, BLOG);
             assert_eq!((update.title.as_str(), update.version), ("Plan", 1));
             assert_eq!(update.unchecked, None);
@@ -16257,7 +16281,7 @@ mod tests {
             let _now = noon();
             let (_server, api) = server_with(post("draft", 1, "Plan", None), holders()).await;
             let error = api
-                .plan_publish_of(BLOG, "777")
+                .plan_publish_of(BLOG, "777", None)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -16285,7 +16309,7 @@ mod tests {
             // known.
             let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
             let update = ConfluenceApi::new(client)
-                .plan_publish_of(BLOG, "777")
+                .plan_publish_of(BLOG, "777", None)
                 .await
                 .unwrap();
             let unchecked = update.unchecked.unwrap();
@@ -16311,7 +16335,7 @@ mod tests {
             let (_server, api) =
                 server_with(post("current", 3, "Plan", Some("2026/11/29")), holders()).await;
             let error = api
-                .plan_publish_of(BLOG, "777")
+                .plan_publish_of(BLOG, "777", None)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -16331,7 +16355,7 @@ mod tests {
         async fn a_trashed_blog_post_is_not_published() {
             let (_server, api) =
                 server_with(post("trashed", 3, "Plan", Some("2026/11/29")), holders()).await;
-            let error = api.plan_publish_of(BLOG, "777").await.unwrap_err();
+            let error = api.plan_publish_of(BLOG, "777", None).await.unwrap_err();
             assert!(matches!(
                 error.downcast_ref::<AtlassianError>(),
                 Some(AtlassianError::PageNotWritable {
@@ -16352,7 +16376,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let update = api.plan_trash_restore_of(BLOG, "777").await.unwrap();
+            let update = api.plan_trash_restore_of(BLOG, "777", None).await.unwrap();
             assert_eq!((update.version, update.based_on), (4, 3));
             assert_eq!(update.unchecked, None);
             api.send_page_update(&update).await.unwrap();
@@ -16377,7 +16401,7 @@ mod tests {
             let (_server, api) =
                 server_with(post("trashed", 3, "Plan", Some("2026/11/29")), holders()).await;
             let error = api
-                .plan_trash_restore_of(BLOG, "777")
+                .plan_trash_restore_of(BLOG, "777", None)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -16394,7 +16418,7 @@ mod tests {
         #[tokio::test]
         async fn restoring_a_blog_post_without_a_dated_link_leaves_the_title_unchecked() {
             let (server, api) = server_with(post("trashed", 3, "Plan", None), holders()).await;
-            let update = api.plan_trash_restore_of(BLOG, "777").await.unwrap();
+            let update = api.plan_trash_restore_of(BLOG, "777", None).await.unwrap();
             assert_eq!(
                 update.unchecked.as_deref(),
                 Some(
@@ -16413,7 +16437,7 @@ mod tests {
             let (_server, api) =
                 server_with(post("current", 3, "Plan", Some("2026/11/29")), holders()).await;
             let error = api
-                .plan_trash_restore_of(BLOG, "777")
+                .plan_trash_restore_of(BLOG, "777", None)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -16433,7 +16457,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(409).set_body_string("Version mismatch"))
                 .mount(&server)
                 .await;
-            let update = api.plan_trash_restore_of(BLOG, "777").await.unwrap();
+            let update = api.plan_trash_restore_of(BLOG, "777", None).await.unwrap();
             let error = api.send_page_update(&update).await.unwrap_err();
             assert!(matches!(
                 error.downcast_ref::<AtlassianError>(),
@@ -16485,7 +16509,7 @@ mod tests {
         async fn a_blog_post_version_is_restored_with_its_title_free_on_the_posts_date() {
             let (server, api) = versioned(Some("2026/11/28"), "Plan").await;
             let restore = api
-                .plan_version_restore_of(BLOG, "777", 1, Some("back"), true)
+                .plan_version_restore_of(BLOG, "777", 1, Some("back"), true, None)
                 .await
                 .unwrap();
             assert_eq!(restore.content_type, BLOG);
@@ -16516,7 +16540,7 @@ mod tests {
         async fn a_blog_post_versions_title_taken_on_its_date_is_refused() {
             let (_server, api) = versioned(Some("2026/11/30"), "Plan").await;
             let error = api
-                .plan_version_restore_of(BLOG, "777", 1, None, true)
+                .plan_version_restore_of(BLOG, "777", 1, None, true, None)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -16533,7 +16557,7 @@ mod tests {
         async fn a_blog_post_versions_title_is_unchecked_without_a_dated_link() {
             let (_server, api) = versioned(None, "Plan").await;
             let restore = api
-                .plan_version_restore_of(BLOG, "777", 1, None, true)
+                .plan_version_restore_of(BLOG, "777", 1, None, true, None)
                 .await
                 .unwrap();
             assert!(restore
@@ -16546,7 +16570,7 @@ mod tests {
         async fn a_blog_post_versions_unchanged_title_is_not_looked_up() {
             let (server, api) = versioned(Some("2026/11/30"), "Renamed").await;
             let restore = api
-                .plan_version_restore_of(BLOG, "777", 1, None, true)
+                .plan_version_restore_of(BLOG, "777", 1, None, true, None)
                 .await
                 .unwrap();
             assert_eq!(restore.restored_title.as_deref(), Some("Renamed"));
@@ -16558,7 +16582,7 @@ mod tests {
             let (_server, api) =
                 server_with(post("trashed", 3, "Plan", Some("2026/11/28")), holders()).await;
             let trashed = api
-                .plan_version_restore_of(BLOG, "777", 1, None, false)
+                .plan_version_restore_of(BLOG, "777", 1, None, false, None)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -16570,7 +16594,7 @@ mod tests {
 
             let (_server, api) = server_with(post("draft", 1, "Plan", None), holders()).await;
             let draft = api
-                .plan_version_restore_of(BLOG, "777", 1, None, false)
+                .plan_version_restore_of(BLOG, "777", 1, None, false, None)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -16583,7 +16607,7 @@ mod tests {
             let (_server, api) =
                 server_with(post("current", 1, "Plan", Some("2026/11/28")), holders()).await;
             let first = api
-                .plan_version_restore_of(BLOG, "777", 1, None, false)
+                .plan_version_restore_of(BLOG, "777", 1, None, false, None)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -16594,7 +16618,7 @@ mod tests {
 
             let (_server, api) = versioned(Some("2026/11/28"), "Plan").await;
             let later = api
-                .plan_version_restore_of(BLOG, "777", 3, None, false)
+                .plan_version_restore_of(BLOG, "777", 3, None, false, None)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -16622,10 +16646,10 @@ mod tests {
         async fn a_blog_post_update_that_cannot_be_sent_names_the_blog_post() {
             let (_server, api) =
                 server_with(post("trashed", 3, "Plan", Some("2026/11/28")), holders()).await;
-            let update = api.plan_trash_restore_of(BLOG, "777").await.unwrap();
+            let update = api.plan_trash_restore_of(BLOG, "777", None).await.unwrap();
             let (_server, api) = versioned(Some("2026/11/28"), "Plan").await;
             let restore = api
-                .plan_version_restore_of(BLOG, "777", 1, None, false)
+                .plan_version_restore_of(BLOG, "777", 1, None, false, None)
                 .await
                 .unwrap();
 
@@ -16647,7 +16671,7 @@ mod tests {
             let server = MockServer::start().await;
             let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
             let error = ConfluenceApi::new(client)
-                .plan_publish_of(BLOG, "777")
+                .plan_publish_of(BLOG, "777", None)
                 .await
                 .unwrap_err();
             assert!(format!("{error:#}").contains("404"), "{error:#}");
@@ -19219,6 +19243,53 @@ mod tests {
                     "use `confluence_blog_restore` for a blog post",
                     "use `confluence_restore` for a page"
                 ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plan_hints_only_when_its_first_read_fails() {
+        // The item is read, then its old version is not found.
+        let (server, api) = mock_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/777"))
+            .and(wiremock::matchers::query_param(
+                "body-format",
+                "atlas_doc_format",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777", "title": "Plan", "status": "current", "spaceId": "1",
+                    "version": {"number": 3}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/777"))
+            .and(wiremock::matchers::query_param("version", "1"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string(NOT_FOUND_404))
+            .mount(&server)
+            .await;
+        mount_probe(&server, ConfluenceContentType::BlogPost, 200).await;
+        let error = api
+            .plan_version_restore_of(
+                ConfluenceContentType::Page,
+                "777",
+                1,
+                None,
+                true,
+                Some(RESTORE_CLI),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("HTTP 404"), "{error:#}");
+        assert!(!format!("{error:#}").contains("blog"), "{error:#}");
+        assert_eq!(
+            requested(&server).await,
+            [
+                "GET /wiki/api/v2/pages/777?body-format=atlas_doc_format",
+                "GET /wiki/api/v2/pages/777?version=1",
             ]
         );
     }

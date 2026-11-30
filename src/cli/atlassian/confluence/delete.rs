@@ -115,17 +115,18 @@ impl DeleteCommand {
         }
 
         // Read the status again, so a change while the question waited is
-        // caught rather than acted on as if it had not happened. Under
-        // `--force` this is the first read.
+        // caught rather than acted on as if it had not happened.
         let removal = api
-            .hint_content_type(
-                api.plan_removal(content_type, &self.id, self.purge, self.draft)
-                    .await,
-                content_type,
-                &self.id,
-                DELETE_CLI,
-            )
-            .await?;
+            .plan_removal(content_type, &self.id, self.purge, self.draft)
+            .await;
+        // Under `--force` it is the first read; after the question, the ID
+        // is known to be the type's.
+        let removal = if asked.is_none() {
+            api.hint_content_type(removal, content_type, &self.id, DELETE_CLI)
+                .await
+        } else {
+            removal
+        }?;
         if let Some(asked) = asked.filter(|asked| *asked != removal) {
             anyhow::bail!(
                 "{} {} changed while you were asked, so nothing was deleted: it would now be \
@@ -705,6 +706,48 @@ mod tests {
                 assert_other_type_probed(&server, "777", asked).await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_page_gone_after_the_question_is_not_taken_for_a_blog_post() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Plan", "status": "current", "spaceId": "1",
+                "version": {"number": 1}
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let mut cmd = discard(false, false);
+        cmd.draft = false;
+        let (result, _) = run_with(&api, cmd, b"y\n").await;
+        let err = result.unwrap_err();
+        assert!(err.to_string().starts_with("Page 12345 not found"), "{err}");
+        let paths: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert!(paths.iter().all(|p| !p.contains("blogposts")), "{paths:?}");
+        assert!(deletes(&server).await.is_empty());
     }
 
     async fn deletes(server: &MockServer) -> Vec<Option<String>> {
