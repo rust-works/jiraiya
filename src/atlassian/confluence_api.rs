@@ -12327,6 +12327,7 @@ mod tests {
     fn content_types_name_their_collections() {
         assert_eq!(ConfluenceContentType::Page.collection(), "pages");
         assert_eq!(ConfluenceContentType::BlogPost.collection(), "blogposts");
+        assert_eq!(ConfluenceContentType::Page.as_str(), "page");
         assert_eq!(ConfluenceContentType::BlogPost.as_str(), "blogpost");
         assert_eq!(ConfluenceContentType::BlogPost.to_string(), "blog post");
         assert!(ConfluenceContentType::default().is_page());
@@ -12338,20 +12339,108 @@ mod tests {
         let item = api.get_blog_post("777").await.unwrap();
         assert_eq!(item.id, "777");
         assert_eq!(item.title, "Release notes");
-        let ContentMetadata::Confluence {
-            content_type,
-            space_key,
-            version,
-            parent_id,
-            ..
-        } = item.metadata
-        else {
-            panic!("not Confluence metadata");
-        };
-        assert_eq!(content_type, ConfluenceContentType::BlogPost);
-        assert_eq!(space_key, "ENG");
-        assert_eq!(version, Some(2));
-        assert_eq!(parent_id, None);
+        assert!(
+            matches!(
+                &item.metadata,
+                ContentMetadata::Confluence {
+                    content_type: ConfluenceContentType::BlogPost,
+                    space_key,
+                    version: Some(2),
+                    parent_id: None,
+                    ..
+                } if space_key == "ENG"
+            ),
+            "{:?}",
+            item.metadata
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_without_an_adf_body_reads_as_bodiless() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/778"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "778", "title": "Empty", "status": "current",
+                    "spaceId": "98765", "body": {}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(
+            AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap(),
+        );
+        let item = api.get_blog_post("778").await.unwrap();
+        assert_eq!(item.title, "Empty");
+        assert!(item.body_adf.is_none());
+    }
+
+    #[tokio::test]
+    async fn blog_post_requests_that_cannot_be_sent_name_the_blog_post() {
+        let api = ConfluenceApi::new(
+            AtlassianClient::new("http://127.0.0.1:1", "user@test.com", "token").unwrap(),
+        );
+        let err = api.get_blog_post("777").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to fetch Confluence blog post"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_blog_post_api_verifies_auth_like_the_page_api() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"displayName": "Alice", "accountId": "abc123"}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(
+            AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap(),
+        );
+        let blog = api.content(ConfluenceContentType::BlogPost);
+        assert_eq!(blog.verify_auth().await.unwrap(), "Alice");
+    }
+
+    /// At TRACE level, reading and updating a blog post log the ADF fetched
+    /// and the ADF sent.
+    #[test]
+    fn blog_post_reads_and_updates_trace_their_adf() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (server, api) = rt.block_on(setup_blog_mock());
+        rt.block_on(
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(&server),
+        );
+        let blog = api.content(ConfluenceContentType::BlogPost);
+        let logs = crate::test_support::capture_at(tracing::Level::TRACE, || {
+            rt.block_on(blog.update_content("777", &ValidatedAdfDocument::empty(), None, None))
+                .unwrap();
+        });
+        assert!(logs.contains("Fetched Confluence content"), "{logs}");
+        assert!(logs.contains("Original ADF from Confluence"), "{logs}");
+        assert!(logs.contains("Updating Confluence content"), "{logs}");
+        assert!(logs.contains("ADF body for update"), "{logs}");
     }
 
     #[tokio::test]

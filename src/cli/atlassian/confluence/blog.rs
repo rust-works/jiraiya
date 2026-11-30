@@ -509,6 +509,57 @@ mod tests {
         assert!(written.contains("Hello"), "{written}");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn list_and_read_run_through_execute() {
+        let (server, _api) = mock_site().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "id": "777", "title": "Release notes", "status": "current",
+                    "spaceId": "98765", "version": {"number": 2},
+                    "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}}
+                }),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("post.md");
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        BlogCommand {
+            command: BlogSubcommands::List(list_command(Some("ENG"), OutputFormat::Json)),
+        }
+        .execute()
+        .await
+        .unwrap();
+        BlogCommand {
+            command: BlogSubcommands::Read(ReadCommand {
+                id: "777".to_string(),
+                out_file: Some(out.to_str().unwrap().to_string()),
+                format: ContentFormat::Jfm,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+        assert_eq!(
+            listed_paths(&server).await,
+            ["/wiki/api/v2/spaces/98765/blogposts"]
+        );
+        let written = std::fs::read_to_string(&out).unwrap();
+        assert!(written.contains("content_type: blogpost"), "{written}");
+        assert!(written.contains("page_id: '777'"), "{written}");
+    }
+
     #[test]
     fn blog_commands_become_the_page_commands_without_page_only_flags() {
         let write = WriteCommand::from(WriteBlogCommand {

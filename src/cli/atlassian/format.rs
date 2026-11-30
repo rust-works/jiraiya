@@ -652,6 +652,27 @@ mod tests {
     }
 
     #[test]
+    fn blog_post_summary_page_jsonl_one_line_per_post() {
+        use crate::atlassian::confluence_types::BlogPostSummary;
+        let post = |id: &str| BlogPostSummary {
+            id: id.to_string(),
+            title: format!("Post {id}"),
+            status: "current".to_string(),
+            space_id: Some("98765".to_string()),
+            author_id: None,
+            created_at: None,
+        };
+        let page = BlogPostSummaryPage {
+            results: vec![post("1"), post("2")],
+            next_cursor: Some("NEXT".to_string()),
+        };
+        let out = jsonl_string(&page);
+        assert_eq!(out.lines().count(), 2);
+        assert!(out.lines().next().unwrap().contains("\"id\":\"1\""));
+        assert!(!out.contains("NEXT"));
+    }
+
+    #[test]
     fn confluence_space_page_jsonl_empty() {
         use crate::atlassian::confluence_types::ConfluenceSpacePage;
         let page = ConfluenceSpacePage {

@@ -506,6 +506,57 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn list_without_a_space_reads_every_spaces_blog_posts() {
+        let (server, _guard, _home) = mock_site().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results": [{"id": "777", "title": "Release notes",
+                                                "status": "current", "spaceId": "98765"}]}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = JiraiyaServer::new()
+            .confluence_blog_list(Parameters(ConfluenceBlogListParams {
+                space: None,
+                status: None,
+                sort: None,
+                cursor: None,
+                limit: None,
+            }))
+            .await
+            .unwrap();
+        assert!(text(&result).contains("Release notes"));
+        let sent = received(&server).await;
+        assert!(
+            !sent
+                .iter()
+                .any(|(r, _)| r.starts_with("GET /wiki/api/v2/spaces")),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_dry_run_without_credentials_checks_only_the_input() {
+        let guard = EnvGuard::take();
+        let _home = guard.clear_credentials();
+        let mut params = write("New body");
+        params.dry_run = true;
+        let result = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(params))
+            .await
+            .unwrap();
+        let text = text(&result);
+        assert!(
+            text.starts_with("warning: the blog post was not read"),
+            "{text}"
+        );
+        assert!(text.contains("only the input was checked"), "{text}");
+        assert!(text.contains("/wiki/api/v2/blogposts/777"), "{text}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn read_returns_a_blog_posts_document() {
         let (_server, _guard, _home) = mock_site().await;
         let result = JiraiyaServer::new()
