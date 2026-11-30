@@ -1272,6 +1272,10 @@ pub struct JiraWorklog {
     /// Comment as JFM markdown, rendered from its ADF.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// The group or project role the worklog is restricted to. Absent when
+    /// the worklog is visible to everyone who can see the issue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<JiraWorklogVisibility>,
 }
 
 /// Paginated wrapper around [`JiraWorklog`] entries from
@@ -1282,6 +1286,283 @@ pub struct JiraWorklogList {
     pub worklogs: Vec<JiraWorklog>,
     /// Total number of worklogs.
     pub total: u32,
+}
+
+/// A worklog's visibility restriction: the `visibility` object sent when a
+/// worklog is added or edited, and read back when worklogs are listed.
+///
+/// Jira takes a name as `value` and an ID as `identifier`, and refuses a body
+/// that has both. For a group, `identifier` is the group ID; for a project
+/// role it is the role name, so a role is only ever given by name. This
+/// mirrors the comment visibility rules of rust-works/jiraiya#161.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JiraWorklogVisibility {
+    /// `"group"` or `"role"`.
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// Group name or project role name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Group ID (for a role, Jira reports its name here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+}
+
+impl JiraWorklogVisibility {
+    /// A restriction to send, given exactly one of a name (`value`) or a group
+    /// ID (`identifier`). Refuses what Jira would reject with a less clear
+    /// message: neither or both, a blank one, and a project role given by ID.
+    pub fn new(
+        ty: JiraVisibilityType,
+        value: Option<String>,
+        identifier: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let kind = match ty {
+            JiraVisibilityType::Group => "group",
+            JiraVisibilityType::Role => "role",
+        };
+        let ((Some(target), None) | (None, Some(target))) = (&value, &identifier) else {
+            anyhow::bail!(
+                "a worklog restricted to a {kind} needs exactly one of a name \
+                 (`--visibility-value`, MCP `visibility.value`) or a group ID \
+                 (`--visibility-id`, MCP `visibility.identifier`)"
+            );
+        };
+        if target.trim().is_empty() {
+            anyhow::bail!("the {kind} to restrict the worklog to is blank");
+        }
+        if matches!(ty, JiraVisibilityType::Role) && identifier.is_some() {
+            anyhow::bail!(
+                "a project role is given by name (`--visibility-value`, MCP \
+                 `visibility.value`), not by ID; only a group can be given by ID"
+            );
+        }
+        Ok(Self {
+            ty: kind.to_string(),
+            value,
+            identifier,
+        })
+    }
+}
+
+impl std::fmt::Display for JiraWorklogVisibility {
+    /// Renders as `<type> <name>`, falling back to the identifier when there
+    /// is no name.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let target = self
+            .value
+            .as_deref()
+            .or(self.identifier.as_deref())
+            .unwrap_or("?");
+        write!(f, "{} {target}", self.ty)
+    }
+}
+
+/// Which worklog write a [`WorklogWriteOptions`] goes with. The three Jira
+/// endpoints take slightly different estimate parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorklogWrite {
+    /// `POST /rest/api/3/issue/{key}/worklog`.
+    Add,
+    /// `PUT /rest/api/3/issue/{key}/worklog/{id}`.
+    Update,
+    /// `DELETE /rest/api/3/issue/{key}/worklog/{id}`.
+    Delete,
+}
+
+impl WorklogWrite {
+    /// The parameter that carries the amount of a `manual` adjustment: Jira
+    /// reduces the estimate by `reduceBy` on an add and increases it by
+    /// `increaseBy` on a delete. An update has none.
+    fn manual_amount_param(self) -> Option<&'static str> {
+        match self {
+            Self::Add => Some("reduceBy"),
+            Self::Update => None,
+            Self::Delete => Some("increaseBy"),
+        }
+    }
+
+    /// The CLI flag and MCP parameter naming that amount, for messages.
+    fn manual_amount_names(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Add => Some(("--reduce-by", "reduce_by")),
+            Self::Update => None,
+            Self::Delete => Some(("--increase-by", "increase_by")),
+        }
+    }
+}
+
+/// The estimate adjustment a caller asked for, before its duration is
+/// attached: the value of Jira's `adjustEstimate` query parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorklogEstimateMode {
+    /// Jira's default: reduce the remaining estimate by the time logged (on a
+    /// delete, increase it by the time removed; on an edit, by the change).
+    Auto,
+    /// Leave the remaining estimate unchanged.
+    Leave,
+    /// Set the remaining estimate to a new value.
+    New,
+    /// Change the remaining estimate by a given amount.
+    Manual,
+}
+
+impl WorklogEstimateMode {
+    /// The `adjustEstimate` value.
+    fn as_param(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Leave => "leave",
+            Self::New => "new",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+/// How a worklog write changes the issue's remaining estimate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorklogEstimate {
+    /// `adjustEstimate=auto`.
+    Auto,
+    /// `adjustEstimate=leave`.
+    Leave,
+    /// `adjustEstimate=new&newEstimate=<duration>`.
+    New(String),
+    /// `adjustEstimate=manual` with `reduceBy` (add) or `increaseBy`
+    /// (delete) set to the duration. Not available on an update.
+    Manual(String),
+}
+
+impl WorklogEstimate {
+    /// Builds the adjustment from its separate parts, as the CLI flags and
+    /// MCP parameters give them, refusing a combination Jira would reject or
+    /// silently ignore: a new estimate without `new`, `new` without one, an
+    /// amount without `manual`, `manual` without one (or on an update), and a
+    /// blank duration. `None` when nothing was asked for.
+    pub fn from_parts(
+        write: WorklogWrite,
+        mode: Option<WorklogEstimateMode>,
+        new_estimate: Option<String>,
+        amount: Option<String>,
+    ) -> anyhow::Result<Option<Self>> {
+        let names = write.manual_amount_names();
+        let amount_name = names.map_or_else(String::new, |(flag, param)| {
+            format!("`{flag}` (MCP `{param}`)")
+        });
+        if new_estimate.is_some() && mode != Some(WorklogEstimateMode::New) {
+            anyhow::bail!(
+                "a new remaining estimate (`--new-estimate`, MCP `new_estimate`) needs \
+                 `--adjust-estimate new` (MCP `adjust_estimate: new`)"
+            );
+        }
+        if amount.is_some() && mode != Some(WorklogEstimateMode::Manual) {
+            anyhow::bail!(
+                "{amount_name} needs `--adjust-estimate manual` (MCP `adjust_estimate: manual`)"
+            );
+        }
+        let Some(mode) = mode else {
+            return Ok(None);
+        };
+        let duration = |value: Option<String>, name: &str| -> anyhow::Result<String> {
+            match value {
+                Some(value) if !value.trim().is_empty() => Ok(value),
+                Some(_) => anyhow::bail!("{name} is blank"),
+                None => anyhow::bail!(
+                    "`--adjust-estimate {}` (MCP `adjust_estimate: {}`) needs {name}",
+                    mode.as_param(),
+                    mode.as_param()
+                ),
+            }
+        };
+        Ok(Some(match mode {
+            WorklogEstimateMode::Auto => Self::Auto,
+            WorklogEstimateMode::Leave => Self::Leave,
+            WorklogEstimateMode::New => Self::New(duration(
+                new_estimate,
+                "`--new-estimate` (MCP `new_estimate`)",
+            )?),
+            WorklogEstimateMode::Manual => {
+                if names.is_none() {
+                    anyhow::bail!(
+                        "`--adjust-estimate manual` (MCP `adjust_estimate: manual`) is not \
+                         available when editing a worklog; use `new`, `leave` or `auto`"
+                    );
+                }
+                Self::Manual(duration(amount, &amount_name)?)
+            }
+        }))
+    }
+
+    /// The query parameters for `write`, `adjustEstimate` first.
+    fn query_pairs(&self, write: WorklogWrite) -> anyhow::Result<Vec<(&'static str, String)>> {
+        Ok(match self {
+            Self::Auto => vec![("adjustEstimate", "auto".to_string())],
+            Self::Leave => vec![("adjustEstimate", "leave".to_string())],
+            Self::New(estimate) => vec![
+                ("adjustEstimate", "new".to_string()),
+                ("newEstimate", estimate.clone()),
+            ],
+            Self::Manual(amount) => {
+                let Some(param) = write.manual_amount_param() else {
+                    anyhow::bail!(
+                        "a manual estimate adjustment is not available on a worklog update"
+                    );
+                };
+                vec![
+                    ("adjustEstimate", "manual".to_string()),
+                    (param, amount.clone()),
+                ]
+            }
+        })
+    }
+}
+
+/// The optional parts of a worklog add, edit or delete beyond its fields:
+/// the estimate adjustment and notification (query parameters) and the
+/// visibility restriction (body; add and edit only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorklogWriteOptions {
+    /// How to change the remaining estimate; Jira's default (`auto`) when
+    /// `None`, and then no `adjustEstimate` is sent.
+    pub estimate: Option<WorklogEstimate>,
+    /// Whether Jira emails the issue's watchers (its default). `false` sends
+    /// `notifyUsers=false`.
+    pub notify_users: bool,
+    /// Who may see the worklog; unchanged (or, on an add, unrestricted) when
+    /// `None`.
+    pub visibility: Option<JiraWorklogVisibility>,
+}
+
+impl Default for WorklogWriteOptions {
+    fn default() -> Self {
+        Self {
+            estimate: None,
+            notify_users: true,
+            visibility: None,
+        }
+    }
+}
+
+impl WorklogWriteOptions {
+    /// The query parameters for `write`, in the order they are sent:
+    /// `notifyUsers`, then the estimate adjustment. Empty when every option
+    /// is Jira's default. Refuses a visibility on a delete, which has no body.
+    pub(crate) fn query_pairs(
+        &self,
+        write: WorklogWrite,
+    ) -> anyhow::Result<Vec<(&'static str, String)>> {
+        if write == WorklogWrite::Delete && self.visibility.is_some() {
+            anyhow::bail!("a worklog's visibility cannot be set when deleting it");
+        }
+        let mut pairs = Vec::new();
+        if !self.notify_users {
+            pairs.push(("notifyUsers", "false".to_string()));
+        }
+        if let Some(estimate) = &self.estimate {
+            pairs.extend(estimate.query_pairs(write)?);
+        }
+        Ok(pairs)
+    }
 }
 
 // ── Internal API response structs ───────────────────────────────────
@@ -1651,6 +1932,8 @@ pub(crate) struct JiraWorklogEntry {
     pub(crate) time_spent_seconds: u64,
     pub(crate) started: Option<String>,
     pub(crate) comment: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) visibility: Option<JiraWorklogVisibility>,
 }
 
 // ── JIRA user search API response struct ──────────────────────────
@@ -2338,4 +2621,321 @@ pub(crate) struct DevStatusSummaryCategory {
 pub(crate) struct DevStatusSummaryOverall {
     #[serde(default)]
     pub(crate) count: u32,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod worklog_option_tests {
+    use super::*;
+
+    fn parts(
+        write: WorklogWrite,
+        mode: Option<WorklogEstimateMode>,
+        new_estimate: Option<&str>,
+        amount: Option<&str>,
+    ) -> anyhow::Result<Option<WorklogEstimate>> {
+        WorklogEstimate::from_parts(
+            write,
+            mode,
+            new_estimate.map(String::from),
+            amount.map(String::from),
+        )
+    }
+
+    fn err(result: anyhow::Result<impl std::fmt::Debug>) -> String {
+        result.unwrap_err().to_string()
+    }
+
+    // ── WorklogEstimate::from_parts ────────────────────────────────
+
+    #[test]
+    fn nothing_asked_for_is_no_adjustment() {
+        for write in [
+            WorklogWrite::Add,
+            WorklogWrite::Update,
+            WorklogWrite::Delete,
+        ] {
+            assert_eq!(parts(write, None, None, None).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn each_mode_builds_its_adjustment() {
+        use WorklogEstimateMode as M;
+        let add = WorklogWrite::Add;
+        assert_eq!(
+            parts(add, Some(M::Auto), None, None).unwrap(),
+            Some(WorklogEstimate::Auto)
+        );
+        assert_eq!(
+            parts(add, Some(M::Leave), None, None).unwrap(),
+            Some(WorklogEstimate::Leave)
+        );
+        assert_eq!(
+            parts(add, Some(M::New), Some("2d"), None).unwrap(),
+            Some(WorklogEstimate::New("2d".to_string()))
+        );
+        assert_eq!(
+            parts(add, Some(M::Manual), None, Some("1h")).unwrap(),
+            Some(WorklogEstimate::Manual("1h".to_string()))
+        );
+        assert_eq!(
+            parts(WorklogWrite::Delete, Some(M::Manual), None, Some("1h")).unwrap(),
+            Some(WorklogEstimate::Manual("1h".to_string()))
+        );
+        assert_eq!(
+            parts(WorklogWrite::Update, Some(M::New), Some("3h"), None).unwrap(),
+            Some(WorklogEstimate::New("3h".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_new_estimate_needs_the_new_mode() {
+        for mode in [None, Some(WorklogEstimateMode::Leave)] {
+            let msg = err(parts(WorklogWrite::Add, mode, Some("2d"), None));
+            assert!(msg.contains("needs `--adjust-estimate new`"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn the_new_mode_needs_a_new_estimate() {
+        let msg = err(parts(
+            WorklogWrite::Update,
+            Some(WorklogEstimateMode::New),
+            None,
+            None,
+        ));
+        assert_eq!(
+            msg,
+            "`--adjust-estimate new` (MCP `adjust_estimate: new`) needs `--new-estimate` \
+             (MCP `new_estimate`)"
+        );
+    }
+
+    #[test]
+    fn an_amount_needs_the_manual_mode() {
+        let msg = err(parts(WorklogWrite::Add, None, None, Some("1h")));
+        assert_eq!(
+            msg,
+            "`--reduce-by` (MCP `reduce_by`) needs `--adjust-estimate manual` \
+             (MCP `adjust_estimate: manual`)"
+        );
+        let msg = err(parts(
+            WorklogWrite::Delete,
+            Some(WorklogEstimateMode::Auto),
+            None,
+            Some("1h"),
+        ));
+        assert!(
+            msg.starts_with("`--increase-by` (MCP `increase_by`) needs"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn the_manual_mode_needs_an_amount() {
+        let msg = err(parts(
+            WorklogWrite::Delete,
+            Some(WorklogEstimateMode::Manual),
+            None,
+            None,
+        ));
+        assert_eq!(
+            msg,
+            "`--adjust-estimate manual` (MCP `adjust_estimate: manual`) needs \
+             `--increase-by` (MCP `increase_by`)"
+        );
+    }
+
+    #[test]
+    fn the_manual_mode_is_refused_on_an_update() {
+        let msg = err(parts(
+            WorklogWrite::Update,
+            Some(WorklogEstimateMode::Manual),
+            None,
+            None,
+        ));
+        assert!(
+            msg.contains("not available when editing a worklog"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_blank_duration_is_refused() {
+        let msg = err(parts(
+            WorklogWrite::Add,
+            Some(WorklogEstimateMode::New),
+            Some("  "),
+            None,
+        ));
+        assert_eq!(msg, "`--new-estimate` (MCP `new_estimate`) is blank");
+        let msg = err(parts(
+            WorklogWrite::Add,
+            Some(WorklogEstimateMode::Manual),
+            None,
+            Some(""),
+        ));
+        assert_eq!(msg, "`--reduce-by` (MCP `reduce_by`) is blank");
+    }
+
+    // ── query parameters ───────────────────────────────────────────
+
+    fn query(options: &WorklogWriteOptions, write: WorklogWrite) -> Vec<(&'static str, String)> {
+        options.query_pairs(write).unwrap()
+    }
+
+    #[test]
+    fn default_options_send_no_parameters() {
+        let options = WorklogWriteOptions::default();
+        assert!(options.notify_users);
+        for write in [
+            WorklogWrite::Add,
+            WorklogWrite::Update,
+            WorklogWrite::Delete,
+        ] {
+            assert!(query(&options, write).is_empty());
+        }
+    }
+
+    #[test]
+    fn options_render_as_jira_parameters() {
+        let pair = |name: &'static str, value: &str| (name, value.to_string());
+        let mut options = WorklogWriteOptions {
+            estimate: Some(WorklogEstimate::Manual("1h".to_string())),
+            notify_users: false,
+            visibility: None,
+        };
+        assert_eq!(
+            query(&options, WorklogWrite::Add),
+            [
+                pair("notifyUsers", "false"),
+                pair("adjustEstimate", "manual"),
+                pair("reduceBy", "1h"),
+            ]
+        );
+        assert_eq!(
+            query(&options, WorklogWrite::Delete),
+            [
+                pair("notifyUsers", "false"),
+                pair("adjustEstimate", "manual"),
+                pair("increaseBy", "1h"),
+            ]
+        );
+        let msg = err(options.query_pairs(WorklogWrite::Update));
+        assert!(msg.contains("not available on a worklog update"), "{msg}");
+
+        options.notify_users = true;
+        options.estimate = Some(WorklogEstimate::New("2d 4h".to_string()));
+        assert_eq!(
+            query(&options, WorklogWrite::Update),
+            [pair("adjustEstimate", "new"), pair("newEstimate", "2d 4h")]
+        );
+        options.estimate = Some(WorklogEstimate::Leave);
+        assert_eq!(
+            query(&options, WorklogWrite::Add),
+            [pair("adjustEstimate", "leave")]
+        );
+        options.estimate = Some(WorklogEstimate::Auto);
+        assert_eq!(
+            query(&options, WorklogWrite::Delete),
+            [pair("adjustEstimate", "auto")]
+        );
+    }
+
+    #[test]
+    fn a_visibility_is_refused_on_a_delete() {
+        let options = WorklogWriteOptions {
+            visibility: Some(role("Developers")),
+            ..WorklogWriteOptions::default()
+        };
+        assert!(query(&options, WorklogWrite::Add).is_empty());
+        let msg = err(options.query_pairs(WorklogWrite::Delete));
+        assert!(msg.contains("cannot be set when deleting"), "{msg}");
+    }
+
+    // ── JiraWorklogVisibility ──────────────────────────────────────
+
+    fn role(name: &str) -> JiraWorklogVisibility {
+        JiraWorklogVisibility::new(JiraVisibilityType::Role, Some(name.to_string()), None).unwrap()
+    }
+
+    #[test]
+    fn a_name_is_sent_as_value_and_a_group_id_as_identifier() {
+        assert_eq!(
+            serde_json::to_value(role("Developers")).unwrap(),
+            serde_json::json!({"type": "role", "value": "Developers"})
+        );
+        let by_name =
+            JiraWorklogVisibility::new(JiraVisibilityType::Group, Some("team".to_string()), None)
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(by_name).unwrap(),
+            serde_json::json!({"type": "group", "value": "team"})
+        );
+        let by_id = JiraWorklogVisibility::new(
+            JiraVisibilityType::Group,
+            None,
+            Some("0000-group-id".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(by_id).unwrap(),
+            serde_json::json!({"type": "group", "identifier": "0000-group-id"})
+        );
+    }
+
+    #[test]
+    fn a_visibility_needs_exactly_one_target() {
+        let ty = JiraVisibilityType::Group;
+        let neither = err(JiraWorklogVisibility::new(ty, None, None));
+        assert!(neither.contains("needs exactly one of a name"), "{neither}");
+        let both = err(JiraWorklogVisibility::new(
+            ty,
+            Some("team".to_string()),
+            Some("0000".to_string()),
+        ));
+        assert!(both.contains("needs exactly one of a name"), "{both}");
+    }
+
+    #[test]
+    fn a_blank_target_and_a_role_by_id_are_refused() {
+        let blank = err(JiraWorklogVisibility::new(
+            JiraVisibilityType::Role,
+            Some(" ".to_string()),
+            None,
+        ));
+        assert_eq!(blank, "the role to restrict the worklog to is blank");
+        let blank_id = err(JiraWorklogVisibility::new(
+            JiraVisibilityType::Group,
+            None,
+            Some(String::new()),
+        ));
+        assert_eq!(blank_id, "the group to restrict the worklog to is blank");
+        let role_id = err(JiraWorklogVisibility::new(
+            JiraVisibilityType::Role,
+            None,
+            Some("10002".to_string()),
+        ));
+        assert!(
+            role_id.contains("a project role is given by name"),
+            "{role_id}"
+        );
+    }
+
+    #[test]
+    fn a_read_visibility_displays_its_name_or_identifier() {
+        let read: JiraWorklogVisibility = serde_json::from_value(serde_json::json!({
+            "type": "role", "value": "Administrators", "identifier": "Administrators"
+        }))
+        .unwrap();
+        assert_eq!(read.to_string(), "role Administrators");
+        let by_id: JiraWorklogVisibility =
+            serde_json::from_value(serde_json::json!({"type": "group", "identifier": "0000"}))
+                .unwrap();
+        assert_eq!(by_id.to_string(), "group 0000");
+        let unnamed: JiraWorklogVisibility =
+            serde_json::from_value(serde_json::json!({"type": "group"})).unwrap();
+        assert_eq!(unnamed.to_string(), "group ?");
+    }
 }

@@ -29,6 +29,10 @@ use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::with_subtask_delete_hint;
 use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject, RankPosition};
+use crate::atlassian::jira_types::{
+    JiraVisibilityType, JiraWorklogVisibility, WorklogEstimate, WorklogEstimateMode, WorklogWrite,
+    WorklogWriteOptions,
+};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
 use crate::utils::download::{ensure_nothing_overwritten, save_download, unwritten_destination};
@@ -1384,6 +1388,137 @@ pub struct WorklogAddParams {
     /// Optional comment in JFM markdown, the form `jira_worklog_list` returns.
     #[serde(default)]
     pub comment: Option<String>,
+    /// How to change the issue's remaining estimate: `auto` (Jira's default)
+    /// reduces it by the time logged, `leave` keeps it, `new` sets it to
+    /// `new_estimate`, `manual` reduces it by `reduce_by`.
+    #[serde(default)]
+    pub adjust_estimate: Option<WorklogAdjustEstimate>,
+    /// The remaining estimate to set (e.g., `2d`). Needs `adjust_estimate: new`.
+    #[serde(default)]
+    pub new_estimate: Option<String>,
+    /// How much to reduce the remaining estimate by (e.g., `1h`). Needs
+    /// `adjust_estimate: manual`.
+    #[serde(default)]
+    pub reduce_by: Option<String>,
+    /// Whether Jira emails the issue's watchers (default `true`).
+    #[serde(default = "default_notify_users")]
+    pub notify_users: bool,
+    /// Restricts the worklog to a group or project role; unrestricted when
+    /// omitted.
+    #[serde(default)]
+    pub visibility: Option<WorklogVisibilityParam>,
+}
+
+impl WorklogAddParams {
+    /// The estimate, notification and visibility options, validated.
+    fn write_options(&self) -> Result<WorklogWriteOptions> {
+        Ok(WorklogWriteOptions {
+            estimate: WorklogEstimate::from_parts(
+                WorklogWrite::Add,
+                self.adjust_estimate.map(Into::into),
+                self.new_estimate.clone(),
+                self.reduce_by.clone(),
+            )?,
+            notify_users: self.notify_users,
+            visibility: self
+                .visibility
+                .as_ref()
+                .map(WorklogVisibilityParam::to_visibility)
+                .transpose()?,
+        })
+    }
+}
+
+/// Jira's default for `notifyUsers`.
+fn default_notify_users() -> bool {
+    true
+}
+
+/// How logging or deleting work changes the issue's remaining estimate.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WorklogAdjustEstimate {
+    /// Adjust it by the time logged or removed (Jira's default).
+    Auto,
+    /// Leave it unchanged.
+    Leave,
+    /// Set it to `new_estimate`.
+    New,
+    /// Reduce it by `reduce_by` (add) or increase it by `increase_by` (delete).
+    Manual,
+}
+
+impl From<WorklogAdjustEstimate> for WorklogEstimateMode {
+    fn from(value: WorklogAdjustEstimate) -> Self {
+        match value {
+            WorklogAdjustEstimate::Auto => Self::Auto,
+            WorklogAdjustEstimate::Leave => Self::Leave,
+            WorklogAdjustEstimate::New => Self::New,
+            WorklogAdjustEstimate::Manual => Self::Manual,
+        }
+    }
+}
+
+/// How editing a worklog changes the issue's remaining estimate. Jira has no
+/// manual amount for an edit.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WorklogUpdateAdjustEstimate {
+    /// Adjust it by the change in time spent (Jira's default).
+    Auto,
+    /// Leave it unchanged.
+    Leave,
+    /// Set it to `new_estimate`.
+    New,
+}
+
+impl From<WorklogUpdateAdjustEstimate> for WorklogEstimateMode {
+    fn from(value: WorklogUpdateAdjustEstimate) -> Self {
+        match value {
+            WorklogUpdateAdjustEstimate::Auto => Self::Auto,
+            WorklogUpdateAdjustEstimate::Leave => Self::Leave,
+            WorklogUpdateAdjustEstimate::New => Self::New,
+        }
+    }
+}
+
+/// Whether a worklog restriction targets a group or a project role.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WorklogVisibilityKind {
+    /// A Jira group.
+    Group,
+    /// A project role.
+    Role,
+}
+
+/// A worklog's visibility restriction, shaped like `jira_comment_edit`'s.
+///
+/// `{type, value}` takes a group or role name, `{type: group, identifier}` a
+/// group ID. Exactly one of `value` and `identifier`; a role is given by name
+/// only.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WorklogVisibilityParam {
+    /// Restriction kind: `group` or `role`.
+    #[serde(rename = "type")]
+    pub ty: WorklogVisibilityKind,
+    /// Group or project role name.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// Group ID, instead of a name (Atlassian prefers IDs for groups).
+    #[serde(default)]
+    pub identifier: Option<String>,
+}
+
+impl WorklogVisibilityParam {
+    /// The restriction to send, validated.
+    fn to_visibility(&self) -> Result<JiraWorklogVisibility> {
+        let ty = match self.ty {
+            WorklogVisibilityKind::Group => JiraVisibilityType::Group,
+            WorklogVisibilityKind::Role => JiraVisibilityType::Role,
+        };
+        JiraWorklogVisibility::new(ty, self.value.clone(), self.identifier.clone())
+    }
 }
 
 pub(crate) async fn worklog_list_yaml(
@@ -1412,6 +1547,40 @@ pub struct WorklogUpdateParams {
     /// leave unchanged; an empty string clears it.
     #[serde(default)]
     pub comment: Option<String>,
+    /// How to change the issue's remaining estimate: `auto` (Jira's default)
+    /// adjusts it by the change in time spent, `leave` keeps it, `new` sets it
+    /// to `new_estimate`.
+    #[serde(default)]
+    pub adjust_estimate: Option<WorklogUpdateAdjustEstimate>,
+    /// The remaining estimate to set (e.g., `2d`). Needs `adjust_estimate: new`.
+    #[serde(default)]
+    pub new_estimate: Option<String>,
+    /// Whether Jira emails the issue's watchers (default `true`).
+    #[serde(default = "default_notify_users")]
+    pub notify_users: bool,
+    /// The restriction to set; omit to keep the worklog's current one.
+    #[serde(default)]
+    pub visibility: Option<WorklogVisibilityParam>,
+}
+
+impl WorklogUpdateParams {
+    /// The estimate, notification and visibility options, validated.
+    fn write_options(&self) -> Result<WorklogWriteOptions> {
+        Ok(WorklogWriteOptions {
+            estimate: WorklogEstimate::from_parts(
+                WorklogWrite::Update,
+                self.adjust_estimate.map(Into::into),
+                self.new_estimate.clone(),
+                None,
+            )?,
+            notify_users: self.notify_users,
+            visibility: self
+                .visibility
+                .as_ref()
+                .map(WorklogVisibilityParam::to_visibility)
+                .transpose()?,
+        })
+    }
 }
 
 /// Parameters for the `jira_worklog_delete` tool.
@@ -1425,6 +1594,37 @@ pub struct WorklogDeleteParams {
     /// (without calling the API) when `false`.
     #[serde(default)]
     pub confirm: bool,
+    /// How to change the issue's remaining estimate: `auto` (Jira's default)
+    /// increases it by the time removed, `leave` keeps it, `new` sets it to
+    /// `new_estimate`, `manual` increases it by `increase_by`.
+    #[serde(default)]
+    pub adjust_estimate: Option<WorklogAdjustEstimate>,
+    /// The remaining estimate to set (e.g., `2d`). Needs `adjust_estimate: new`.
+    #[serde(default)]
+    pub new_estimate: Option<String>,
+    /// How much to increase the remaining estimate by (e.g., `1h`). Needs
+    /// `adjust_estimate: manual`.
+    #[serde(default)]
+    pub increase_by: Option<String>,
+    /// Whether Jira emails the issue's watchers (default `true`).
+    #[serde(default = "default_notify_users")]
+    pub notify_users: bool,
+}
+
+impl WorklogDeleteParams {
+    /// The estimate and notification options, validated.
+    fn write_options(&self) -> Result<WorklogWriteOptions> {
+        Ok(WorklogWriteOptions {
+            estimate: WorklogEstimate::from_parts(
+                WorklogWrite::Delete,
+                self.adjust_estimate.map(Into::into),
+                self.new_estimate.clone(),
+                self.increase_by.clone(),
+            )?,
+            notify_users: self.notify_users,
+            visibility: None,
+        })
+    }
 }
 
 pub(crate) async fn worklog_add_yaml(
@@ -1433,10 +1633,11 @@ pub(crate) async fn worklog_add_yaml(
     time_spent: &str,
     started: Option<&str>,
     comment: Option<&str>,
+    options: &WorklogWriteOptions,
 ) -> Result<String> {
     let comment = comment.map(body_to_validated_adf).transpose()?;
     client
-        .add_worklog(key, time_spent, started, comment.as_ref())
+        .add_worklog(key, time_spent, started, comment.as_ref(), options)
         .await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
@@ -1448,15 +1649,28 @@ pub(crate) async fn worklog_update_yaml(
     time_spent: Option<&str>,
     started: Option<&str>,
     comment: Option<&str>,
+    options: &WorklogWriteOptions,
 ) -> Result<String> {
-    if time_spent.is_none() && started.is_none() && comment.is_none() {
+    if time_spent.is_none()
+        && started.is_none()
+        && comment.is_none()
+        && options.visibility.is_none()
+    {
         return Err(anyhow!(
-            "Nothing to update: supply at least one of `time_spent`, `started`, or `comment`."
+            "Nothing to update: supply at least one of `time_spent`, `started`, `comment`, or \
+             `visibility`."
         ));
     }
     let comment = comment.map(body_to_validated_adf).transpose()?;
     client
-        .update_worklog(key, worklog_id, time_spent, started, comment.as_ref())
+        .update_worklog(
+            key,
+            worklog_id,
+            time_spent,
+            started,
+            comment.as_ref(),
+            options,
+        )
         .await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
@@ -1466,13 +1680,14 @@ pub(crate) async fn worklog_delete_yaml(
     key: &str,
     worklog_id: &str,
     confirm: bool,
+    options: &WorklogWriteOptions,
 ) -> Result<String> {
     if !confirm {
         return Err(anyhow!(
             "Refusing to delete worklog {worklog_id} on {key}: pass `confirm: true` to authorise this irreversible operation."
         ));
     }
-    client.delete_worklog(key, worklog_id).await?;
+    client.delete_worklog(key, worklog_id, options).await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
 
@@ -2809,14 +3024,20 @@ impl JiraiyaServer {
     #[tool(
         description = "Log time on a JIRA issue. `time_spent` accepts JIRA's duration format \
                        (e.g., `1h 30m`, `2d`). The optional `comment` is JFM markdown, the form \
-                       `jira_worklog_list` returns. Returns YAML `{status: ok}`. Mirrors \
-                       `jiraiya jira worklog add`."
+                       `jira_worklog_list` returns. By default Jira reduces the remaining \
+                       estimate by the time logged; `adjust_estimate` changes that (`leave`, \
+                       `new` with `new_estimate`, `manual` with `reduce_by`). \
+                       `notify_users: false` skips the watcher email. `visibility` ({type: \
+                       role|group, value: NAME} or {type: group, identifier: GROUP_ID}) \
+                       restricts the worklog. Returns YAML `{status: ok}`. Mirrors `jiraiya \
+                       jira worklog add`."
     )]
     pub async fn jira_worklog_add(
         &self,
         Parameters(params): Parameters<WorklogAddParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
+            let options = params.write_options()?;
             let (client, _) = create_client()?;
             worklog_add_yaml(
                 &client,
@@ -2824,6 +3045,7 @@ impl JiraiyaServer {
                 &params.time_spent,
                 params.started.as_deref(),
                 params.comment.as_deref(),
+                &options,
             )
             .await
         })
@@ -2837,15 +3059,20 @@ impl JiraiyaServer {
         description = "Edit an existing JIRA worklog (by `key` + `worklog_id`; get the id from \
                        `jira_worklog_list`). Supply at least one of `time_spent` (JIRA duration, \
                        e.g. `1h 30m`), `started` (ISO 8601), or `comment` (JFM markdown, the \
-                       form `jira_worklog_list` returns; an empty string clears it); omitted \
-                       fields keep their current value. Returns YAML `{status: ok}`. Mirrors \
-                       `jiraiya jira worklog edit`."
+                       form `jira_worklog_list` returns; an empty string clears it), or \
+                       `visibility` ({type: role|group, value: NAME} or {type: group, \
+                       identifier: GROUP_ID}); omitted fields keep their current value. \
+                       `adjust_estimate` (`auto` by default, `leave`, or `new` with \
+                       `new_estimate`) sets how the remaining estimate changes, and \
+                       `notify_users: false` skips the watcher email. Returns YAML `{status: \
+                       ok}`. Mirrors `jiraiya jira worklog edit`."
     )]
     pub async fn jira_worklog_update(
         &self,
         Parameters(params): Parameters<WorklogUpdateParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
+            let options = params.write_options()?;
             let (client, _) = create_client()?;
             worklog_update_yaml(
                 &client,
@@ -2854,6 +3081,7 @@ impl JiraiyaServer {
                 params.time_spent.as_deref(),
                 params.started.as_deref(),
                 params.comment.as_deref(),
+                &options,
             )
             .await
         })
@@ -2866,16 +3094,28 @@ impl JiraiyaServer {
     #[tool(
         description = "Delete a JIRA worklog (by `key` + `worklog_id`; get the id from \
                        `jira_worklog_list`). Irreversible: pass `confirm: true` to authorise — \
-                       without it the tool refuses and makes no API call. Returns YAML \
-                       `{status: ok}`. Mirrors `jiraiya jira worklog delete`."
+                       without it the tool refuses and makes no API call. By default Jira \
+                       increases the remaining estimate by the time removed; \
+                       `adjust_estimate` changes that (`leave`, `new` with `new_estimate`, \
+                       `manual` with `increase_by`). `notify_users: false` skips the watcher \
+                       email. Returns YAML `{status: ok}`. Mirrors `jiraiya jira worklog \
+                       delete`."
     )]
     pub async fn jira_worklog_delete(
         &self,
         Parameters(params): Parameters<WorklogDeleteParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
+            let options = params.write_options()?;
             let (client, _) = create_client()?;
-            worklog_delete_yaml(&client, &params.key, &params.worklog_id, params.confirm).await
+            worklog_delete_yaml(
+                &client,
+                &params.key,
+                &params.worklog_id,
+                params.confirm,
+                &options,
+            )
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -5126,9 +5366,16 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = worklog_add_yaml(&client, "PROJ-1", "1h", None, Some("did stuff"))
-            .await
-            .unwrap();
+        let yaml = worklog_add_yaml(
+            &client,
+            "PROJ-1",
+            "1h",
+            None,
+            Some("did stuff"),
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap();
         assert!(yaml.contains("ok"));
     }
 
@@ -5141,9 +5388,16 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = worklog_add_yaml(&client, "PROJ-1", "1h", None, None)
-            .await
-            .unwrap_err();
+        let err = worklog_add_yaml(
+            &client,
+            "PROJ-1",
+            "1h",
+            None,
+            None,
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("400"));
     }
 
@@ -5158,9 +5412,17 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = worklog_update_yaml(&client, "PROJ-1", "100", Some("2h"), None, None)
-            .await
-            .unwrap();
+        let yaml = worklog_update_yaml(
+            &client,
+            "PROJ-1",
+            "100",
+            Some("2h"),
+            None,
+            None,
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap();
         assert!(yaml.contains("ok"));
     }
 
@@ -5200,9 +5462,16 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        worklog_add_yaml(&client, "PROJ-1", "1h", None, Some(WORKLOG_JFM))
-            .await
-            .unwrap();
+        worklog_add_yaml(
+            &client,
+            "PROJ-1",
+            "1h",
+            None,
+            Some(WORKLOG_JFM),
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -5216,21 +5485,44 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        worklog_update_yaml(&client, "PROJ-1", "100", None, None, Some(WORKLOG_JFM))
-            .await
-            .unwrap();
+        worklog_update_yaml(
+            &client,
+            "PROJ-1",
+            "100",
+            None,
+            None,
+            Some(WORKLOG_JFM),
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn worklog_add_and_update_yaml_reject_invalid_comments_before_call() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = worklog_add_yaml(&client, "PROJ-1", "1h", None, Some(BAD_WORKLOG_JFM))
-            .await
-            .unwrap_err();
+        let err = worklog_add_yaml(
+            &client,
+            "PROJ-1",
+            "1h",
+            None,
+            Some(BAD_WORKLOG_JFM),
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("invalid ADF nesting"), "{err}");
-        let err = worklog_update_yaml(&client, "PROJ-1", "100", None, None, Some(BAD_WORKLOG_JFM))
-            .await
-            .unwrap_err();
+        let err = worklog_update_yaml(
+            &client,
+            "PROJ-1",
+            "100",
+            None,
+            None,
+            Some(BAD_WORKLOG_JFM),
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("invalid ADF nesting"), "{err}");
     }
 
@@ -5259,26 +5551,48 @@ mod tests {
         let listed: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
         let comment = listed["worklogs"][0]["comment"].as_str().unwrap();
         assert_eq!(comment, WORKLOG_JFM);
-        worklog_update_yaml(&client, "PROJ-1", "100", None, None, Some(comment))
-            .await
-            .unwrap();
+        worklog_update_yaml(
+            &client,
+            "PROJ-1",
+            "100",
+            None,
+            None,
+            Some(comment),
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn worklog_update_yaml_without_fields_errors_before_call() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = worklog_update_yaml(&client, "PROJ-1", "100", None, None, None)
-            .await
-            .unwrap_err();
+        let err = worklog_update_yaml(
+            &client,
+            "PROJ-1",
+            "100",
+            None,
+            None,
+            None,
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("Nothing to update"));
     }
 
     #[tokio::test]
     async fn worklog_delete_yaml_without_confirm_refuses() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = worklog_delete_yaml(&client, "PROJ-1", "100", false)
-            .await
-            .unwrap_err();
+        let err = worklog_delete_yaml(
+            &client,
+            "PROJ-1",
+            "100",
+            false,
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("Refusing to delete worklog 100 on PROJ-1"));
         assert!(msg.contains("confirm: true"));
@@ -5293,10 +5607,265 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = worklog_delete_yaml(&client, "PROJ-1", "100", true)
+        let yaml = worklog_delete_yaml(
+            &client,
+            "PROJ-1",
+            "100",
+            true,
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("ok"));
+    }
+
+    // ── worklog estimate, notification and visibility ─────────────
+
+    #[test]
+    fn worklog_params_take_the_new_options_with_jira_defaults() {
+        let add: WorklogAddParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1", "time_spent": "1h"
+        }))
+        .unwrap();
+        assert_eq!(add.write_options().unwrap(), WorklogWriteOptions::default());
+
+        let add: WorklogAddParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1",
+            "time_spent": "1h",
+            "adjust_estimate": "manual",
+            "reduce_by": "30m",
+            "notify_users": false,
+            "visibility": {"type": "role", "value": "Developers"}
+        }))
+        .unwrap();
+        assert_eq!(
+            add.write_options().unwrap(),
+            WorklogWriteOptions {
+                estimate: Some(WorklogEstimate::Manual("30m".to_string())),
+                notify_users: false,
+                visibility: Some(JiraWorklogVisibility {
+                    ty: "role".to_string(),
+                    value: Some("Developers".to_string()),
+                    identifier: None,
+                }),
+            }
+        );
+
+        let update: WorklogUpdateParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1",
+            "worklog_id": "1",
+            "adjust_estimate": "new",
+            "new_estimate": "3h",
+            "visibility": {"type": "group", "identifier": "0000-group-id"}
+        }))
+        .unwrap();
+        assert_eq!(
+            update.write_options().unwrap(),
+            WorklogWriteOptions {
+                estimate: Some(WorklogEstimate::New("3h".to_string())),
+                notify_users: true,
+                visibility: Some(JiraWorklogVisibility {
+                    ty: "group".to_string(),
+                    value: None,
+                    identifier: Some("0000-group-id".to_string()),
+                }),
+            }
+        );
+        // An update has no `manual` mode in its schema.
+        assert!(
+            serde_json::from_value::<WorklogUpdateParams>(serde_json::json!({
+                "key": "PROJ-1", "worklog_id": "1", "adjust_estimate": "manual"
+            }))
+            .is_err()
+        );
+
+        let delete: WorklogDeleteParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1",
+            "worklog_id": "1",
+            "confirm": true,
+            "adjust_estimate": "manual",
+            "increase_by": "1h",
+            "notify_users": false
+        }))
+        .unwrap();
+        assert_eq!(
+            delete.write_options().unwrap(),
+            WorklogWriteOptions {
+                estimate: Some(WorklogEstimate::Manual("1h".to_string())),
+                notify_users: false,
+                visibility: None,
+            }
+        );
+    }
+
+    #[test]
+    fn worklog_params_map_every_mode() {
+        use WorklogEstimateMode as M;
+        for (param, mode) in [
+            (WorklogAdjustEstimate::Auto, M::Auto),
+            (WorklogAdjustEstimate::Leave, M::Leave),
+            (WorklogAdjustEstimate::New, M::New),
+            (WorklogAdjustEstimate::Manual, M::Manual),
+        ] {
+            assert_eq!(WorklogEstimateMode::from(param), mode);
+        }
+        for (param, mode) in [
+            (WorklogUpdateAdjustEstimate::Auto, M::Auto),
+            (WorklogUpdateAdjustEstimate::Leave, M::Leave),
+            (WorklogUpdateAdjustEstimate::New, M::New),
+        ] {
+            assert_eq!(WorklogEstimateMode::from(param), mode);
+        }
+    }
+
+    #[test]
+    fn worklog_params_refuse_bad_combinations() {
+        let add: WorklogAddParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1", "time_spent": "1h", "new_estimate": "2h"
+        }))
+        .unwrap();
+        let err = add.write_options().unwrap_err().to_string();
+        assert!(err.contains("MCP `adjust_estimate: new`"), "{err}");
+
+        let update: WorklogUpdateParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1",
+            "worklog_id": "1",
+            "visibility": {"type": "role", "identifier": "10002"}
+        }))
+        .unwrap();
+        let err = update.write_options().unwrap_err().to_string();
+        assert!(err.contains("a project role is given by name"), "{err}");
+
+        let delete: WorklogDeleteParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1", "worklog_id": "1", "adjust_estimate": "new"
+        }))
+        .unwrap();
+        let err = delete.write_options().unwrap_err().to_string();
+        assert!(
+            err.contains("needs `--new-estimate` (MCP `new_estimate`)"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn worklog_update_yaml_takes_a_restriction_alone() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog/100"))
+            .and(query_param("adjustEstimate", "leave"))
+            .and(body_json(serde_json::json!({
+                "visibility": {"type": "role", "value": "Developers"}
+            })))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let options = WorklogWriteOptions {
+            estimate: Some(WorklogEstimate::Leave),
+            notify_users: true,
+            visibility: Some(JiraWorklogVisibility {
+                ty: "role".to_string(),
+                value: Some("Developers".to_string()),
+                identifier: None,
+            }),
+        };
+        let yaml = worklog_update_yaml(
+            &mock_client(&server.uri()),
+            "PROJ-1",
+            "100",
+            None,
+            None,
+            None,
+            &options,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("ok"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_worklog_add_handler_sends_the_options() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(query_param("adjustEstimate", "new"))
+            .and(query_param("newEstimate", "2d 4h"))
+            .and(query_param("notifyUsers", "false"))
+            .and(body_json(serde_json::json!({
+                "timeSpent": "1h",
+                "visibility": {"type": "group", "value": "team"}
+            })))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (_g, _home) = handler_env(&server);
+        let r = JiraiyaServer::new()
+            .jira_worklog_add(Parameters(WorklogAddParams {
+                key: "PROJ-1".to_string(),
+                time_spent: "1h".to_string(),
+                started: None,
+                comment: None,
+                adjust_estimate: Some(WorklogAdjustEstimate::New),
+                new_estimate: Some("2d 4h".to_string()),
+                reduce_by: None,
+                notify_users: false,
+                visibility: Some(WorklogVisibilityParam {
+                    ty: WorklogVisibilityKind::Group,
+                    value: Some("team".to_string()),
+                    identifier: None,
+                }),
+            }))
             .await
             .unwrap();
-        assert!(yaml.contains("ok"));
+        assert!(!r.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_worklog_handlers_refuse_bad_options_without_a_request() {
+        let server = MockServer::start().await;
+        let (_g, _home) = handler_env(&server);
+        let add = JiraiyaServer::new()
+            .jira_worklog_add(Parameters(WorklogAddParams {
+                key: "PROJ-1".to_string(),
+                time_spent: "1h".to_string(),
+                started: None,
+                comment: None,
+                adjust_estimate: Some(WorklogAdjustEstimate::Manual),
+                new_estimate: None,
+                reduce_by: None,
+                notify_users: true,
+                visibility: None,
+            }))
+            .await;
+        let update = JiraiyaServer::new()
+            .jira_worklog_update(Parameters(WorklogUpdateParams {
+                key: "PROJ-1".to_string(),
+                worklog_id: "100".to_string(),
+                time_spent: Some("2h".to_string()),
+                started: None,
+                comment: None,
+                adjust_estimate: None,
+                new_estimate: Some("3h".to_string()),
+                notify_users: true,
+                visibility: None,
+            }))
+            .await;
+        let delete = JiraiyaServer::new()
+            .jira_worklog_delete(Parameters(WorklogDeleteParams {
+                key: "PROJ-1".to_string(),
+                worklog_id: "100".to_string(),
+                confirm: true,
+                adjust_estimate: None,
+                new_estimate: None,
+                increase_by: Some("1h".to_string()),
+                notify_users: true,
+            }))
+            .await;
+        for result in [add, update, delete] {
+            assert!(result.is_err() || result.unwrap().is_error == Some(true));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     // ── labels ─────────────────────────────────────────────────────
@@ -6147,6 +6716,10 @@ mod tests {
                 time_spent: Some("2h".to_string()),
                 started: None,
                 comment: None,
+                adjust_estimate: None,
+                new_estimate: None,
+                notify_users: true,
+                visibility: None,
             }))
             .await
             .unwrap();
@@ -6167,6 +6740,10 @@ mod tests {
                 key: "PROJ-1".to_string(),
                 worklog_id: "100".to_string(),
                 confirm: true,
+                adjust_estimate: None,
+                new_estimate: None,
+                increase_by: None,
+                notify_users: true,
             }))
             .await
             .unwrap();

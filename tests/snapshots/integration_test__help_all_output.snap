@@ -3078,10 +3078,28 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123)
 
 Options:
-      --time-spent <TIME_SPENT>  Time spent in JIRA duration format (e.g., "2h 30m", "1d", "45m")
-      --started <STARTED>        When the work was started (ISO 8601, e.g., "2026-04-16T09:00:00.000+0000")
-      --comment <COMMENT>        Comment describing the work performed, in JFM markdown (as `comment add` takes; `worklog list` shows it in the same form)
-  -h, --help                     Print help
+      --time-spent <TIME_SPENT>
+          Time spent in JIRA duration format (e.g., "2h 30m", "1d", "45m")
+      --started <STARTED>
+          When the work was started (ISO 8601, e.g., "2026-04-16T09:00:00.000+0000")
+      --comment <COMMENT>
+          Comment describing the work performed, in JFM markdown (as `comment add` takes; `worklog list` shows it in the same form)
+      --adjust-estimate <ADJUST_ESTIMATE>
+          How to change the issue's remaining estimate; Jira reduces it by the time logged (`auto`) when omitted [possible values: auto, leave, new, manual]
+      --new-estimate <NEW_ESTIMATE>
+          The remaining estimate to set, in JIRA duration format (e.g., "2d"). Needs `--adjust-estimate new`
+      --reduce-by <REDUCE_BY>
+          How much to reduce the remaining estimate by (e.g., "1h"). Needs `--adjust-estimate manual`
+      --no-notify
+          Does not email the issue's watchers about the new worklog
+      --visibility-type <VISIBILITY_TYPE>
+          Restricts the worklog to a group or project role. Pair with `--visibility-value` or `--visibility-id` [possible values: group, role]
+      --visibility-value <VISIBILITY_VALUE>
+          Group or project role name. Pair with `--visibility-type`
+      --visibility-id <VISIBILITY_ID>
+          Group ID, instead of a name (Atlassian prefers IDs for groups). Pair with `--visibility-type group`
+  -h, --help
+          Print help (see more with '--help')
 
 
 ================================================================================
@@ -3097,9 +3115,20 @@ Arguments:
   <WORKLOG_ID>  Worklog ID to delete (from `worklog list`)
 
 Options:
-      --force    Skips the confirmation prompt
-      --dry-run  Prints what would be deleted without making any API calls
-  -h, --help     Print help
+      --adjust-estimate <ADJUST_ESTIMATE>
+          How to change the issue's remaining estimate; Jira increases it by the time removed (`auto`) when omitted [possible values: auto, leave, new, manual]
+      --new-estimate <NEW_ESTIMATE>
+          The remaining estimate to set, in JIRA duration format (e.g., "2d"). Needs `--adjust-estimate new`
+      --increase-by <INCREASE_BY>
+          How much to increase the remaining estimate by (e.g., "1h"). Needs `--adjust-estimate manual`
+      --no-notify
+          Does not email the issue's watchers about the deletion
+      --force
+          Skips the confirmation prompt
+      --dry-run
+          Prints what would be deleted without making any API calls
+  -h, --help
+          Print help (see more with '--help')
 
 
 ================================================================================
@@ -3115,10 +3144,26 @@ Arguments:
   <WORKLOG_ID>  Worklog ID to edit (from `worklog list`)
 
 Options:
-      --time-spent <TIME_SPENT>  New time spent in JIRA duration format (e.g., "2h 30m")
-      --started <STARTED>        New start time (ISO 8601, e.g., "2026-04-16T09:00:00.000+0000")
-      --comment <COMMENT>        New comment describing the work performed, in JFM markdown (as `comment add` takes; `worklog list` shows it in the same form). An empty string clears the comment
-  -h, --help                     Print help
+      --time-spent <TIME_SPENT>
+          New time spent in JIRA duration format (e.g., "2h 30m")
+      --started <STARTED>
+          New start time (ISO 8601, e.g., "2026-04-16T09:00:00.000+0000")
+      --comment <COMMENT>
+          New comment describing the work performed, in JFM markdown (as `comment add` takes; `worklog list` shows it in the same form). An empty string clears the comment
+      --adjust-estimate <ADJUST_ESTIMATE>
+          How to change the issue's remaining estimate; Jira adjusts it by the change in time spent (`auto`) when omitted [possible values: auto, leave, new]
+      --new-estimate <NEW_ESTIMATE>
+          The remaining estimate to set, in JIRA duration format (e.g., "2d"). Needs `--adjust-estimate new`
+      --no-notify
+          Does not email the issue's watchers about the change
+      --visibility-type <VISIBILITY_TYPE>
+          Restricts the worklog to a group or project role. Pair with `--visibility-value` or `--visibility-id` [possible values: group, role]
+      --visibility-value <VISIBILITY_VALUE>
+          Group or project role name. Pair with `--visibility-type`
+      --visibility-id <VISIBILITY_ID>
+          Group ID, instead of a name (Atlassian prefers IDs for groups). Pair with `--visibility-type group`
+  -h, --help
+          Print help (see more with '--help')
 
 
 ================================================================================

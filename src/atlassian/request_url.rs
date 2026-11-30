@@ -201,7 +201,7 @@ mod builder_tests {
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_api::ConfluenceApi;
     use crate::atlassian::confluence_types::{CommentKind, CrossSpaceMove, MovePosition};
-    use crate::atlassian::jira_types::FieldSelection;
+    use crate::atlassian::jira_types::{FieldSelection, WorklogWriteOptions};
 
     /// Holds every character that could change what a URL means.
     const RAW: &str = "a?b#c%d&e=f+g h;i";
@@ -306,17 +306,24 @@ mod builder_tests {
         );
         sends!(
             s,
-            c.add_worklog(RAW, "1h", None, None),
+            c.add_worklog(RAW, "1h", None, None, &WorklogWriteOptions::default()),
             format!("POST {issue}/worklog")
         );
         sends!(
             s,
-            c.update_worklog(RAW, RAW, Some("1h"), None, None),
+            c.update_worklog(
+                RAW,
+                RAW,
+                Some("1h"),
+                None,
+                None,
+                &WorklogWriteOptions::default()
+            ),
             format!("PUT {issue}/worklog/{ENC}")
         );
         sends!(
             s,
-            c.delete_worklog(RAW, RAW),
+            c.delete_worklog(RAW, RAW, &WorklogWriteOptions::default()),
             format!("DELETE {issue}/worklog/{ENC}")
         );
         sends!(
@@ -425,15 +432,45 @@ mod builder_tests {
             rejects!(s, bad, c.delete_comment(bad, "1"));
             rejects!(s, bad, c.delete_comment("PROJ-1", bad));
             rejects!(s, bad, c.get_worklogs(bad, 1));
-            rejects!(s, bad, c.add_worklog(bad, "1h", None, None));
-            rejects!(s, bad, c.update_worklog(bad, "1", Some("1h"), None, None));
             rejects!(
                 s,
                 bad,
-                c.update_worklog("PROJ-1", bad, Some("1h"), None, None)
+                c.add_worklog(bad, "1h", None, None, &WorklogWriteOptions::default())
             );
-            rejects!(s, bad, c.delete_worklog(bad, "1"));
-            rejects!(s, bad, c.delete_worklog("PROJ-1", bad));
+            rejects!(
+                s,
+                bad,
+                c.update_worklog(
+                    bad,
+                    "1",
+                    Some("1h"),
+                    None,
+                    None,
+                    &WorklogWriteOptions::default()
+                )
+            );
+            rejects!(
+                s,
+                bad,
+                c.update_worklog(
+                    "PROJ-1",
+                    bad,
+                    Some("1h"),
+                    None,
+                    None,
+                    &WorklogWriteOptions::default()
+                )
+            );
+            rejects!(
+                s,
+                bad,
+                c.delete_worklog(bad, "1", &WorklogWriteOptions::default())
+            );
+            rejects!(
+                s,
+                bad,
+                c.delete_worklog("PROJ-1", bad, &WorklogWriteOptions::default())
+            );
             rejects!(s, bad, c.get_transitions(bad));
             rejects!(s, bad, c.get_transitions_with_fields(bad));
             rejects!(s, bad, c.do_transition(bad, "1"));

@@ -3,14 +3,18 @@
 use std::fmt::Write as _;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::JiraWorklogList;
+use crate::atlassian::jira_types::{
+    JiraWorklogList, JiraWorklogVisibility, WorklogEstimate, WorklogEstimateMode, WorklogWrite,
+    WorklogWriteOptions,
+};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::comment::CliVisibilityType;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Manages worklogs (time tracking) on a JIRA issue.
@@ -74,6 +78,86 @@ impl ListCommand {
     }
 }
 
+/// How logging or deleting work changes the issue's remaining estimate.
+#[derive(Copy, Clone, Debug, ValueEnum)]
+pub enum CliAdjustEstimate {
+    /// Adjust it by the time logged or removed (Jira's default).
+    Auto,
+    /// Leave it unchanged.
+    Leave,
+    /// Set it to `--new-estimate`.
+    New,
+    /// Reduce it by `--reduce-by` (add) or increase it by `--increase-by`
+    /// (delete).
+    Manual,
+}
+
+impl From<CliAdjustEstimate> for WorklogEstimateMode {
+    fn from(value: CliAdjustEstimate) -> Self {
+        match value {
+            CliAdjustEstimate::Auto => Self::Auto,
+            CliAdjustEstimate::Leave => Self::Leave,
+            CliAdjustEstimate::New => Self::New,
+            CliAdjustEstimate::Manual => Self::Manual,
+        }
+    }
+}
+
+/// How editing a worklog changes the issue's remaining estimate. Jira has no
+/// manual amount for an edit.
+#[derive(Copy, Clone, Debug, ValueEnum)]
+pub enum CliEditAdjustEstimate {
+    /// Adjust it by the change in time spent (Jira's default).
+    Auto,
+    /// Leave it unchanged.
+    Leave,
+    /// Set it to `--new-estimate`.
+    New,
+}
+
+impl From<CliEditAdjustEstimate> for WorklogEstimateMode {
+    fn from(value: CliEditAdjustEstimate) -> Self {
+        match value {
+            CliEditAdjustEstimate::Auto => Self::Auto,
+            CliEditAdjustEstimate::Leave => Self::Leave,
+            CliEditAdjustEstimate::New => Self::New,
+        }
+    }
+}
+
+/// Restricts a worklog to a group or project role, with the same flags and
+/// rules as `comment add` and `comment edit`.
+#[derive(Args, Debug, Default)]
+pub struct VisibilityArgs {
+    /// Restricts the worklog to a group or project role. Pair with
+    /// `--visibility-value` or `--visibility-id`.
+    #[arg(long, value_enum, requires = "visibility_target")]
+    pub visibility_type: Option<CliVisibilityType>,
+
+    /// Group or project role name. Pair with `--visibility-type`.
+    #[arg(long, group = "visibility_target", requires = "visibility_type")]
+    pub visibility_value: Option<String>,
+
+    /// Group ID, instead of a name (Atlassian prefers IDs for groups). Pair
+    /// with `--visibility-type group`.
+    #[arg(long, group = "visibility_target", requires = "visibility_type")]
+    pub visibility_id: Option<String>,
+}
+
+impl VisibilityArgs {
+    /// The restriction the flags ask for, or `None` when they ask for none.
+    /// Clap guarantees a type comes with exactly one of a name or an ID;
+    /// [`JiraWorklogVisibility::new`] refuses a blank one and a role given
+    /// by ID.
+    fn into_visibility(self) -> Result<Option<JiraWorklogVisibility>> {
+        self.visibility_type
+            .map(|ty| {
+                JiraWorklogVisibility::new(ty.into(), self.visibility_value, self.visibility_id)
+            })
+            .transpose()
+    }
+}
+
 /// Adds a worklog entry to a JIRA issue.
 #[derive(Parser)]
 pub struct AddCommand {
@@ -92,13 +176,47 @@ pub struct AddCommand {
     /// takes; `worklog list` shows it in the same form).
     #[arg(long)]
     pub comment: Option<String>,
+
+    /// How to change the issue's remaining estimate; Jira reduces it by the
+    /// time logged (`auto`) when omitted.
+    #[arg(long, value_enum)]
+    pub adjust_estimate: Option<CliAdjustEstimate>,
+
+    /// The remaining estimate to set, in JIRA duration format (e.g., "2d").
+    /// Needs `--adjust-estimate new`.
+    #[arg(long)]
+    pub new_estimate: Option<String>,
+
+    /// How much to reduce the remaining estimate by (e.g., "1h"). Needs
+    /// `--adjust-estimate manual`.
+    #[arg(long)]
+    pub reduce_by: Option<String>,
+
+    /// Does not email the issue's watchers about the new worklog.
+    #[arg(long)]
+    pub no_notify: bool,
+
+    /// Who may see the worklog; unrestricted when omitted.
+    #[command(flatten)]
+    pub visibility: VisibilityArgs,
 }
 
 impl AddCommand {
     /// Posts the worklog entry.
     pub async fn execute(self) -> Result<()> {
-        // Convert before building the client, so a bad comment sends nothing.
+        // Convert and validate before building the client, so a bad comment or
+        // option combination sends nothing.
         let comment = comment_adf(self.comment.as_deref())?;
+        let options = WorklogWriteOptions {
+            estimate: WorklogEstimate::from_parts(
+                WorklogWrite::Add,
+                self.adjust_estimate.map(Into::into),
+                self.new_estimate,
+                self.reduce_by,
+            )?,
+            notify_users: !self.no_notify,
+            visibility: self.visibility.into_visibility()?,
+        };
         let (client, _instance_url) = create_client()?;
         run_add_worklog(
             &client,
@@ -106,6 +224,7 @@ impl AddCommand {
             &self.time_spent,
             self.started.as_deref(),
             comment.as_ref(),
+            &options,
         )
         .await
     }
@@ -125,9 +244,10 @@ async fn run_add_worklog(
     time_spent: &str,
     started: Option<&str>,
     comment: Option<&ValidatedAdfDocument>,
+    options: &WorklogWriteOptions,
 ) -> Result<()> {
     client
-        .add_worklog(key, time_spent, started, comment)
+        .add_worklog(key, time_spent, started, comment, options)
         .await?;
     println!("Worklog added to {key} ({time_spent}).");
     Ok(())
@@ -155,17 +275,50 @@ pub struct EditCommand {
     /// string clears the comment.
     #[arg(long)]
     pub comment: Option<String>,
+
+    /// How to change the issue's remaining estimate; Jira adjusts it by the
+    /// change in time spent (`auto`) when omitted.
+    #[arg(long, value_enum)]
+    pub adjust_estimate: Option<CliEditAdjustEstimate>,
+
+    /// The remaining estimate to set, in JIRA duration format (e.g., "2d").
+    /// Needs `--adjust-estimate new`.
+    #[arg(long)]
+    pub new_estimate: Option<String>,
+
+    /// Does not email the issue's watchers about the change.
+    #[arg(long)]
+    pub no_notify: bool,
+
+    /// The restriction to set; the worklog's current one is kept when omitted.
+    #[command(flatten)]
+    pub visibility: VisibilityArgs,
 }
 
 impl EditCommand {
     /// Updates the worklog entry.
     pub async fn execute(self) -> Result<()> {
-        if self.time_spent.is_none() && self.started.is_none() && self.comment.is_none() {
+        if self.time_spent.is_none()
+            && self.started.is_none()
+            && self.comment.is_none()
+            && self.visibility.visibility_type.is_none()
+        {
             anyhow::bail!(
-                "Nothing to update: pass at least one of --time-spent, --started, or --comment."
+                "Nothing to update: pass at least one of --time-spent, --started, --comment, \
+                 or --visibility-type."
             );
         }
         let comment = comment_adf(self.comment.as_deref())?;
+        let options = WorklogWriteOptions {
+            estimate: WorklogEstimate::from_parts(
+                WorklogWrite::Update,
+                self.adjust_estimate.map(Into::into),
+                self.new_estimate,
+                None,
+            )?,
+            notify_users: !self.no_notify,
+            visibility: self.visibility.into_visibility()?,
+        };
         let (client, _instance_url) = create_client()?;
         run_edit_worklog(
             &client,
@@ -174,6 +327,7 @@ impl EditCommand {
             self.time_spent.as_deref(),
             self.started.as_deref(),
             comment.as_ref(),
+            &options,
         )
         .await
     }
@@ -187,9 +341,10 @@ async fn run_edit_worklog(
     time_spent: Option<&str>,
     started: Option<&str>,
     comment: Option<&ValidatedAdfDocument>,
+    options: &WorklogWriteOptions,
 ) -> Result<()> {
     client
-        .update_worklog(key, worklog_id, time_spent, started, comment)
+        .update_worklog(key, worklog_id, time_spent, started, comment, options)
         .await?;
     println!("Worklog {worklog_id} updated on {key}.");
     Ok(())
@@ -203,6 +358,25 @@ pub struct DeleteCommand {
 
     /// Worklog ID to delete (from `worklog list`).
     pub worklog_id: String,
+
+    /// How to change the issue's remaining estimate; Jira increases it by the
+    /// time removed (`auto`) when omitted.
+    #[arg(long, value_enum)]
+    pub adjust_estimate: Option<CliAdjustEstimate>,
+
+    /// The remaining estimate to set, in JIRA duration format (e.g., "2d").
+    /// Needs `--adjust-estimate new`.
+    #[arg(long)]
+    pub new_estimate: Option<String>,
+
+    /// How much to increase the remaining estimate by (e.g., "1h"). Needs
+    /// `--adjust-estimate manual`.
+    #[arg(long)]
+    pub increase_by: Option<String>,
+
+    /// Does not email the issue's watchers about the deletion.
+    #[arg(long)]
+    pub no_notify: bool,
 
     /// Skips the confirmation prompt.
     #[arg(long)]
@@ -232,6 +406,16 @@ impl DeleteCommand {
     ) -> Result<()> {
         path_segment("issue key", &self.key)?;
         path_segment("worklog ID", &self.worklog_id)?;
+        let options = WorklogWriteOptions {
+            estimate: WorklogEstimate::from_parts(
+                WorklogWrite::Delete,
+                self.adjust_estimate.map(Into::into),
+                self.new_estimate,
+                self.increase_by,
+            )?,
+            notify_users: !self.no_notify,
+            visibility: None,
+        };
         if !self.force || self.dry_run {
             let prompt = format!("Delete worklog {} on {}? [y/N] ", self.worklog_id, self.key);
             let dry_run_message =
@@ -254,7 +438,9 @@ impl DeleteCommand {
             }
         }
 
-        client.delete_worklog(&self.key, &self.worklog_id).await?;
+        client
+            .delete_worklog(&self.key, &self.worklog_id, &options)
+            .await?;
         writeln!(
             writer,
             "Deleted worklog {} on {}.",
@@ -267,6 +453,9 @@ impl DeleteCommand {
 
 /// Longest comment shown in the worklog table, in characters.
 const COMMENT_WIDTH: usize = 60;
+
+/// Header of the worklog table's restriction column.
+const VISIBLE_TO: &str = "VISIBLE TO";
 
 /// Prints worklogs as a formatted table.
 fn print_worklogs(result: &JiraWorklogList) {
@@ -302,21 +491,44 @@ fn render_worklogs(result: &JiraWorklogList) -> String {
         .unwrap_or(5)
         .max(5);
 
+    // A restriction column only when some worklog is restricted, so a list of
+    // unrestricted worklogs reads as before.
+    let restrictions: Vec<Option<String>> = result
+        .worklogs
+        .iter()
+        .map(|w| w.visibility.as_ref().map(ToString::to_string))
+        .collect();
+    let visibility_width = restrictions
+        .iter()
+        .flatten()
+        .map(|v| v.chars().count())
+        .max()
+        .map(|width| width.max(VISIBLE_TO.len()));
+
+    let visibility_header = visibility_width
+        .map(|width| format!("{VISIBLE_TO:<width$}  "))
+        .unwrap_or_default();
     let mut out = format!(
-        "{:<id_width$}  {:<author_width$}  {:<time_width$}  STARTED     COMMENT\n",
+        "{:<id_width$}  {:<author_width$}  {:<time_width$}  STARTED     {visibility_header}COMMENT\n",
         "ID", "AUTHOR", "SPENT"
     );
+    let visibility_sep = visibility_width
+        .map(|width| format!("{}  ", "-".repeat(width)))
+        .unwrap_or_default();
     let comment_sep = "-".repeat(7);
     let _ = writeln!(
         out,
-        "{}  {}  {}  ----------  {comment_sep}",
+        "{}  {}  {}  ----------  {visibility_sep}{comment_sep}",
         "-".repeat(id_width),
         "-".repeat(author_width),
         "-".repeat(time_width),
     );
 
-    for worklog in &result.worklogs {
+    for (worklog, restriction) in result.worklogs.iter().zip(&restrictions) {
         let started = format_date(&worklog.started);
+        let visibility = visibility_width
+            .map(|width| format!("{:<width$}  ", restriction.as_deref().unwrap_or("-")))
+            .unwrap_or_default();
         let comment = worklog
             .comment
             .as_deref()
@@ -331,7 +543,7 @@ fn render_worklogs(result: &JiraWorklogList) -> String {
         };
         let _ = writeln!(
             out,
-            "{:<id_width$}  {:<author_width$}  {:<time_width$}  {:<10}  {}",
+            "{:<id_width$}  {:<author_width$}  {:<time_width$}  {:<10}  {visibility}{}",
             worklog.id, worklog.author, worklog.time_spent, started, comment_display
         );
     }
@@ -387,6 +599,7 @@ mod tests {
             time_spent_seconds: seconds,
             started: started.to_string(),
             comment: comment.map(String::from),
+            visibility: None,
         }
     }
 
@@ -600,9 +813,16 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let comment = comment_adf(Some(JFM_COMMENT)).unwrap();
-        run_add_worklog(&client, "PROJ-1", "15m", None, comment.as_ref())
-            .await
-            .unwrap();
+        run_add_worklog(
+            &client,
+            "PROJ-1",
+            "15m",
+            None,
+            comment.as_ref(),
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -621,9 +841,17 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let comment = comment_adf(Some(JFM_COMMENT)).unwrap();
-        run_edit_worklog(&client, "PROJ-1", "100", None, None, comment.as_ref())
-            .await
-            .unwrap();
+        run_edit_worklog(
+            &client,
+            "PROJ-1",
+            "100",
+            None,
+            None,
+            comment.as_ref(),
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -637,9 +865,17 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = run_edit_worklog(&client, "PROJ-1", "100", Some("1h"), None, None)
-            .await
-            .unwrap_err();
+        let err = run_edit_worklog(
+            &client,
+            "PROJ-1",
+            "100",
+            Some("1h"),
+            None,
+            None,
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("404"), "{err}");
     }
 
@@ -652,9 +888,16 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = run_add_worklog(&client, "PROJ-1", "1h", None, None)
-            .await
-            .unwrap_err();
+        let err = run_add_worklog(
+            &client,
+            "PROJ-1",
+            "1h",
+            None,
+            None,
+            &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("400"), "{err}");
     }
 
@@ -667,6 +910,11 @@ mod tests {
             time_spent: "1h".to_string(),
             started: None,
             comment: Some(BAD_ADF_JFM.to_string()),
+            adjust_estimate: None,
+            new_estimate: None,
+            reduce_by: None,
+            no_notify: false,
+            visibility: VisibilityArgs::default(),
         }
         .execute()
         .await
@@ -679,6 +927,10 @@ mod tests {
             time_spent: None,
             started: None,
             comment: Some(BAD_ADF_JFM.to_string()),
+            adjust_estimate: None,
+            new_estimate: None,
+            no_notify: false,
+            visibility: VisibilityArgs::default(),
         }
         .execute()
         .await
@@ -708,6 +960,11 @@ mod tests {
                 time_spent: "2h".to_string(),
                 started: None,
                 comment: None,
+                adjust_estimate: None,
+                new_estimate: None,
+                reduce_by: None,
+                no_notify: false,
+                visibility: VisibilityArgs::default(),
             }),
         };
         assert!(matches!(cmd.command, WorklogSubcommands::Add(_)));
@@ -720,6 +977,11 @@ mod tests {
             time_spent: "2h 30m".to_string(),
             started: Some("2026-04-16T09:00:00.000+0000".to_string()),
             comment: Some("Fixed the bug".to_string()),
+            adjust_estimate: None,
+            new_estimate: None,
+            reduce_by: None,
+            no_notify: false,
+            visibility: VisibilityArgs::default(),
         };
         assert_eq!(cmd.key, "PROJ-1");
         assert_eq!(cmd.time_spent, "2h 30m");
@@ -746,6 +1008,10 @@ mod tests {
                 time_spent: Some("3h".to_string()),
                 started: None,
                 comment: None,
+                adjust_estimate: None,
+                new_estimate: None,
+                no_notify: false,
+                visibility: VisibilityArgs::default(),
             }),
         };
         assert!(matches!(cmd.command, WorklogSubcommands::Edit(_)));
@@ -759,6 +1025,10 @@ mod tests {
                 worklog_id: "100".to_string(),
                 force: false,
                 dry_run: false,
+                adjust_estimate: None,
+                new_estimate: None,
+                increase_by: None,
+                no_notify: false,
             }),
         };
         assert!(matches!(cmd.command, WorklogSubcommands::Delete(_)));
@@ -775,6 +1045,10 @@ mod tests {
             time_spent: None,
             started: None,
             comment: None,
+            adjust_estimate: None,
+            new_estimate: None,
+            no_notify: false,
+            visibility: VisibilityArgs::default(),
         };
         let err = cmd.execute().await.unwrap_err();
         assert!(err.to_string().contains("Nothing to update"));
@@ -812,6 +1086,10 @@ mod tests {
                 time_spent: Some("3h".to_string()),
                 started: None,
                 comment: Some(JFM_COMMENT.to_string()),
+                adjust_estimate: None,
+                new_estimate: None,
+                no_notify: false,
+                visibility: VisibilityArgs::default(),
             }),
         }
         .execute()
@@ -841,6 +1119,11 @@ mod tests {
                 time_spent: "2h".to_string(),
                 started: Some("2026-04-16T09:00:00.000+0000".to_string()),
                 comment: Some(JFM_COMMENT.to_string()),
+                adjust_estimate: None,
+                new_estimate: None,
+                reduce_by: None,
+                no_notify: false,
+                visibility: VisibilityArgs::default(),
             }),
         }
         .execute()
@@ -867,6 +1150,10 @@ mod tests {
                 worklog_id: "100".to_string(),
                 force: true,
                 dry_run: false,
+                adjust_estimate: None,
+                new_estimate: None,
+                increase_by: None,
+                no_notify: false,
             }),
         }
         .execute()
@@ -898,6 +1185,10 @@ mod tests {
             worklog_id: "100".to_string(),
             force: true,
             dry_run: false,
+            adjust_estimate: None,
+            new_estimate: None,
+            increase_by: None,
+            no_notify: false,
         };
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -917,6 +1208,10 @@ mod tests {
             worklog_id: "100".to_string(),
             force: false,
             dry_run: true,
+            adjust_estimate: None,
+            new_estimate: None,
+            increase_by: None,
+            no_notify: false,
         };
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -940,6 +1235,10 @@ mod tests {
                 worklog_id: worklog_id.to_string(),
                 force: false,
                 dry_run: true,
+                adjust_estimate: None,
+                new_estimate: None,
+                increase_by: None,
+                no_notify: false,
             };
             let mut input = std::io::Cursor::new(Vec::<u8>::new());
             let mut output = Vec::<u8>::new();
@@ -971,6 +1270,10 @@ mod tests {
             worklog_id: "100".to_string(),
             force: false,
             dry_run: false,
+            adjust_estimate: None,
+            new_estimate: None,
+            increase_by: None,
+            no_notify: false,
         };
         let mut input = std::io::Cursor::new(b"y\n".to_vec());
         let mut output = Vec::<u8>::new();
@@ -992,6 +1295,10 @@ mod tests {
             worklog_id: "100".to_string(),
             force: false,
             dry_run: true,
+            adjust_estimate: None,
+            new_estimate: None,
+            increase_by: None,
+            no_notify: false,
         };
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut writer = FailingWriter;
@@ -1020,6 +1327,10 @@ mod tests {
             worklog_id: "100".to_string(),
             force: true,
             dry_run: false,
+            adjust_estimate: None,
+            new_estimate: None,
+            increase_by: None,
+            no_notify: false,
         };
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut writer = FailingWriter;
@@ -1038,6 +1349,10 @@ mod tests {
             worklog_id: "100".to_string(),
             force: false,
             dry_run: false,
+            adjust_estimate: None,
+            new_estimate: None,
+            increase_by: None,
+            no_notify: false,
         };
         let mut input = std::io::Cursor::new(b"n\n".to_vec());
         let mut output = Vec::<u8>::new();
@@ -1047,5 +1362,379 @@ mod tests {
         assert!(!String::from_utf8(output)
             .unwrap()
             .contains("Deleted worklog"));
+    }
+
+    // ── estimate, notification and visibility options ──────────────
+
+    /// Parses `worklog …` arguments as the CLI does.
+    fn parse(args: &[&str]) -> Result<WorklogSubcommands, clap::Error> {
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: WorklogSubcommands,
+        }
+        Cli::try_parse_from(std::iter::once("worklog").chain(args.iter().copied()))
+            .map(|cli| cli.command)
+    }
+
+    #[test]
+    fn add_parses_every_option() {
+        let WorklogSubcommands::Add(cmd) = parse(&[
+            "add",
+            "PROJ-1",
+            "--time-spent",
+            "1h",
+            "--adjust-estimate",
+            "manual",
+            "--reduce-by",
+            "30m",
+            "--no-notify",
+            "--visibility-type",
+            "group",
+            "--visibility-id",
+            "0000-group-id",
+        ])
+        .unwrap() else {
+            panic!("expected add");
+        };
+        assert!(matches!(
+            cmd.adjust_estimate,
+            Some(CliAdjustEstimate::Manual)
+        ));
+        assert_eq!(cmd.reduce_by.as_deref(), Some("30m"));
+        assert!(cmd.no_notify);
+        assert_eq!(
+            cmd.visibility.into_visibility().unwrap().unwrap(),
+            JiraWorklogVisibility {
+                ty: "group".to_string(),
+                value: None,
+                identifier: Some("0000-group-id".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn visibility_flags_come_as_a_type_and_exactly_one_target() {
+        let base = ["add", "PROJ-1", "--time-spent", "1h"];
+        let with = |extra: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(extra);
+            parse(&args)
+        };
+        assert!(with(&["--visibility-type", "role"]).is_err());
+        assert!(with(&["--visibility-value", "Developers"]).is_err());
+        assert!(with(&["--visibility-id", "0000"]).is_err());
+        assert!(with(&[
+            "--visibility-type",
+            "group",
+            "--visibility-value",
+            "team",
+            "--visibility-id",
+            "0000",
+        ])
+        .is_err());
+        assert!(with(&[
+            "--visibility-type",
+            "role",
+            "--visibility-value",
+            "Developers"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn edit_and_delete_take_only_their_own_options() {
+        // An edit has no manual amount and no `manual` mode.
+        assert!(parse(&["edit", "PROJ-1", "1", "--adjust-estimate", "manual"]).is_err());
+        assert!(parse(&["edit", "PROJ-1", "1", "--reduce-by", "1h"]).is_err());
+        let WorklogSubcommands::Edit(edit) = parse(&[
+            "edit",
+            "PROJ-1",
+            "1",
+            "--adjust-estimate",
+            "new",
+            "--new-estimate",
+            "3h",
+            "--no-notify",
+        ])
+        .unwrap() else {
+            panic!("expected edit");
+        };
+        assert!(matches!(
+            edit.adjust_estimate,
+            Some(CliEditAdjustEstimate::New)
+        ));
+        // A delete takes `--increase-by`, not `--reduce-by`, and no restriction.
+        assert!(parse(&["delete", "PROJ-1", "1", "--reduce-by", "1h"]).is_err());
+        assert!(parse(&["delete", "PROJ-1", "1", "--visibility-type", "role"]).is_err());
+        let WorklogSubcommands::Delete(delete) = parse(&[
+            "delete",
+            "PROJ-1",
+            "1",
+            "--adjust-estimate",
+            "manual",
+            "--increase-by",
+            "1h",
+        ])
+        .unwrap() else {
+            panic!("expected delete");
+        };
+        assert_eq!(delete.increase_by.as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn cli_estimate_modes_map_to_jira_modes() {
+        use WorklogEstimateMode as M;
+        for (cli, mode) in [
+            (CliAdjustEstimate::Auto, M::Auto),
+            (CliAdjustEstimate::Leave, M::Leave),
+            (CliAdjustEstimate::New, M::New),
+            (CliAdjustEstimate::Manual, M::Manual),
+        ] {
+            assert_eq!(WorklogEstimateMode::from(cli), mode);
+        }
+        for (cli, mode) in [
+            (CliEditAdjustEstimate::Auto, M::Auto),
+            (CliEditAdjustEstimate::Leave, M::Leave),
+            (CliEditAdjustEstimate::New, M::New),
+        ] {
+            assert_eq!(WorklogEstimateMode::from(cli), mode);
+        }
+    }
+
+    #[tokio::test]
+    async fn add_and_edit_refuse_bad_options_before_any_request() {
+        let WorklogSubcommands::Add(add) = parse(&[
+            "add",
+            "PROJ-1",
+            "--time-spent",
+            "1h",
+            "--new-estimate",
+            "2h",
+        ])
+        .unwrap() else {
+            panic!("expected add");
+        };
+        let err = add.execute().await.unwrap_err().to_string();
+        assert!(err.contains("needs `--adjust-estimate new`"), "{err}");
+
+        let WorklogSubcommands::Edit(edit) = parse(&[
+            "edit",
+            "PROJ-1",
+            "1",
+            "--visibility-type",
+            "role",
+            "--visibility-id",
+            "10002",
+        ])
+        .unwrap() else {
+            panic!("expected edit");
+        };
+        let err = edit.execute().await.unwrap_err().to_string();
+        assert!(err.contains("a project role is given by name"), "{err}");
+    }
+
+    /// The raw query string of the one request the server received.
+    async fn only_query(server: &wiremock::MockServer) -> Option<String> {
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        requests[0].url.query().map(String::from)
+    }
+
+    #[tokio::test]
+    async fn add_sends_its_options() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "1h",
+                "visibility": {"type": "role", "value": "Developers"}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let WorklogSubcommands::Add(add) = parse(&[
+            "add",
+            "PROJ-1",
+            "--time-spent",
+            "1h",
+            "--adjust-estimate",
+            "new",
+            "--new-estimate",
+            "2d",
+            "--no-notify",
+            "--visibility-type",
+            "role",
+            "--visibility-value",
+            "Developers",
+        ])
+        .unwrap() else {
+            panic!("expected add");
+        };
+        add.execute().await.unwrap();
+        assert_eq!(
+            only_query(&server).await.as_deref(),
+            Some("notifyUsers=false&adjustEstimate=new&newEstimate=2d")
+        );
+    }
+
+    /// A restriction alone is something to update; the estimate and notify
+    /// options alone are not.
+    #[tokio::test]
+    async fn edit_sends_a_restriction_alone_with_its_options() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let WorklogSubcommands::Edit(nothing) = parse(&[
+            "edit",
+            "PROJ-1",
+            "10010",
+            "--adjust-estimate",
+            "leave",
+            "--no-notify",
+        ])
+        .unwrap() else {
+            panic!("expected edit");
+        };
+        let err = nothing.execute().await.unwrap_err().to_string();
+        assert!(err.contains("Nothing to update"), "{err}");
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "visibility": {"type": "group", "value": "team"}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let WorklogSubcommands::Edit(edit) = parse(&[
+            "edit",
+            "PROJ-1",
+            "10010",
+            "--adjust-estimate",
+            "leave",
+            "--no-notify",
+            "--visibility-type",
+            "group",
+            "--visibility-value",
+            "team",
+        ])
+        .unwrap() else {
+            panic!("expected edit");
+        };
+        edit.execute().await.unwrap();
+        assert_eq!(
+            only_query(&server).await.as_deref(),
+            Some("notifyUsers=false&adjustEstimate=leave")
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_sends_its_options() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/100",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let WorklogSubcommands::Delete(delete) = parse(&[
+            "delete",
+            "PROJ-1",
+            "100",
+            "--force",
+            "--adjust-estimate",
+            "manual",
+            "--increase-by",
+            "1h",
+            "--no-notify",
+        ])
+        .unwrap() else {
+            panic!("expected delete");
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        delete
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            only_query(&server).await.as_deref(),
+            Some("notifyUsers=false&adjustEstimate=manual&increaseBy=1h")
+        );
+    }
+
+    /// Even a dry run refuses a bad combination, so it does not report a
+    /// delete that would fail.
+    #[tokio::test]
+    async fn delete_refuses_bad_options_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let WorklogSubcommands::Delete(delete) = parse(&[
+            "delete",
+            "PROJ-1",
+            "100",
+            "--dry-run",
+            "--adjust-estimate",
+            "manual",
+        ])
+        .unwrap() else {
+            panic!("expected delete");
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let err = delete
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut output)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs `--increase-by`"), "{err}");
+        assert!(output.is_empty());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn rendered_worklogs_show_a_restriction_column_when_one_is_restricted() {
+        let mut restricted =
+            sample_worklog("10001", "Alice", "2h", 7200, "2026-04-16", Some("Fix"));
+        restricted.visibility = Some(JiraWorklogVisibility {
+            ty: "role".to_string(),
+            value: Some("Administrators".to_string()),
+            identifier: Some("Administrators".to_string()),
+        });
+        let mut short = sample_worklog("10002", "Bob", "1h", 3600, "2026-04-16", None);
+        short.visibility = Some(JiraWorklogVisibility {
+            ty: "role".to_string(),
+            value: Some("Dev".to_string()),
+            identifier: None,
+        });
+        let open = sample_worklog("7", "Bob", "1d", 28800, "2026-04-15", None);
+        assert_eq!(
+            render_worklogs(&JiraWorklogList {
+                worklogs: vec![restricted, open],
+                total: 2,
+            }),
+            "ID     AUTHOR  SPENT  STARTED     VISIBLE TO           COMMENT\n\
+             -----  ------  -----  ----------  -------------------  -------\n\
+             10001  Alice   2h     2026-04-16  role Administrators  Fix\n\
+             7      Bob     1d     2026-04-15  -                    -\n"
+        );
+        // The column is at least as wide as its header.
+        assert_eq!(
+            render_worklogs(&JiraWorklogList {
+                worklogs: vec![short],
+                total: 1,
+            }),
+            "ID     AUTHOR  SPENT  STARTED     VISIBLE TO  COMMENT\n\
+             -----  ------  -----  ----------  ----------  -------\n\
+             10002  Bob     1h     2026-04-16  role Dev    -\n"
+        );
     }
 }

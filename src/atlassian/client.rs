@@ -52,6 +52,7 @@ use crate::atlassian::jira_types::{
     JiraWatcherList, JiraWorklog, JiraWorklogList, JiraWorklogResponse, RankPosition,
     SoftwareBacklogPage, TEXTAREA_CUSTOM_TYPE,
 };
+use crate::atlassian::jira_types::{WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
 use crate::request_log;
@@ -9981,7 +9982,9 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.add_worklog("PROJ-1", "2h", None, None).await;
+        let result = client
+            .add_worklog("PROJ-1", "2h", None, None, &WorklogWriteOptions::default())
+            .await;
         assert!(result.is_ok());
     }
 
@@ -10029,6 +10032,7 @@ mod tests {
                 "2h 30m",
                 Some("2026-04-16T09:00:00.000+0000"),
                 Some(&comment),
+                &WorklogWriteOptions::default(),
             )
             .await
             .unwrap();
@@ -10051,7 +10055,7 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         client
-            .add_worklog("PROJ-1", "2h", None, None)
+            .add_worklog("PROJ-1", "2h", None, None, &WorklogWriteOptions::default())
             .await
             .unwrap();
     }
@@ -10068,7 +10072,9 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.add_worklog("PROJ-1", "2h", None, None).await;
+        let result = client
+            .add_worklog("PROJ-1", "2h", None, None, &WorklogWriteOptions::default())
+            .await;
         assert!(result.is_err());
     }
 
@@ -10098,6 +10104,7 @@ mod tests {
                 Some("3h"),
                 Some("2026-04-16T09:00:00.000+0000"),
                 Some(&comment),
+                &WorklogWriteOptions::default(),
             )
             .await;
         assert!(result.is_ok());
@@ -10121,7 +10128,13 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         client
-            .add_worklog("PROJ-1", "2h", None, Some(&ValidatedAdfDocument::empty()))
+            .add_worklog(
+                "PROJ-1",
+                "2h",
+                None,
+                Some(&ValidatedAdfDocument::empty()),
+                &WorklogWriteOptions::default(),
+            )
             .await
             .unwrap();
     }
@@ -10146,7 +10159,14 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         client
-            .update_worklog("PROJ-1", "10010", None, None, Some(&comment))
+            .update_worklog(
+                "PROJ-1",
+                "10010",
+                None,
+                None,
+                Some(&comment),
+                &WorklogWriteOptions::default(),
+            )
             .await
             .unwrap();
     }
@@ -10176,6 +10196,7 @@ mod tests {
                 None,
                 None,
                 Some(&ValidatedAdfDocument::empty()),
+                &WorklogWriteOptions::default(),
             )
             .await
             .unwrap();
@@ -10240,7 +10261,14 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client
-            .update_worklog("PROJ-1", "9999", Some("1h"), None, None)
+            .update_worklog(
+                "PROJ-1",
+                "9999",
+                Some("1h"),
+                None,
+                None,
+                &WorklogWriteOptions::default(),
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
@@ -10260,7 +10288,10 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        assert!(client.delete_worklog("PROJ-1", "10010").await.is_ok());
+        assert!(client
+            .delete_worklog("PROJ-1", "10010", &WorklogWriteOptions::default())
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -10276,8 +10307,275 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let err = client.delete_worklog("PROJ-1", "9999").await.unwrap_err();
+        let err = client
+            .delete_worklog("PROJ-1", "9999", &WorklogWriteOptions::default())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    // ── worklog estimate, notification and visibility options ─────
+
+    /// The raw query string of the one request the server received.
+    async fn only_query(server: &wiremock::MockServer) -> Option<String> {
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        requests[0].url.query().map(String::from)
+    }
+
+    fn worklog_role(name: &str) -> crate::atlassian::jira_types::JiraWorklogVisibility {
+        crate::atlassian::jira_types::JiraWorklogVisibility::new(
+            JiraVisibilityType::Role,
+            Some(name.to_string()),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// An add sends the options as percent-encoded query parameters and the
+    /// restriction in the body, a role by name as `value`.
+    #[tokio::test]
+    async fn add_worklog_sends_estimate_notify_and_visibility() {
+        use crate::atlassian::jira_types::WorklogEstimate;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "1h",
+                "visibility": {"type": "role", "value": "Developers"}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions {
+            estimate: Some(WorklogEstimate::New("2d 4h".to_string())),
+            notify_users: false,
+            visibility: Some(worklog_role("Developers")),
+        };
+        client
+            .add_worklog("PROJ-1", "1h", None, None, &options)
+            .await
+            .unwrap();
+        assert_eq!(
+            only_query(&server).await.as_deref(),
+            Some("notifyUsers=false&adjustEstimate=new&newEstimate=2d%204h")
+        );
+    }
+
+    /// A manual adjustment on an add is `reduceBy`; a group ID goes out as
+    /// `identifier`.
+    #[tokio::test]
+    async fn add_worklog_sends_a_manual_reduction_and_a_group_id() {
+        use crate::atlassian::jira_types::{JiraWorklogVisibility, WorklogEstimate};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "1h",
+                "visibility": {"type": "group", "identifier": "0000-group-id"}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions {
+            estimate: Some(WorklogEstimate::Manual("30m".to_string())),
+            visibility: Some(
+                JiraWorklogVisibility::new(
+                    JiraVisibilityType::Group,
+                    None,
+                    Some("0000-group-id".to_string()),
+                )
+                .unwrap(),
+            ),
+            ..WorklogWriteOptions::default()
+        };
+        client
+            .add_worklog("PROJ-1", "1h", None, None, &options)
+            .await
+            .unwrap();
+        assert_eq!(
+            only_query(&server).await.as_deref(),
+            Some("adjustEstimate=manual&reduceBy=30m")
+        );
+    }
+
+    /// With every option at Jira's default, no query string is sent.
+    #[tokio::test]
+    async fn worklog_writes_without_options_send_no_query() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions::default();
+        client
+            .add_worklog("PROJ-1", "1h", None, None, &options)
+            .await
+            .unwrap();
+        client
+            .update_worklog("PROJ-1", "10010", Some("2h"), None, None, &options)
+            .await
+            .unwrap();
+        client
+            .delete_worklog("PROJ-1", "10010", &options)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|r| r.url.query().is_none()));
+    }
+
+    /// An update sends the estimate and notification as query parameters and
+    /// the restriction in the body alongside the fields given.
+    #[tokio::test]
+    async fn update_worklog_sends_estimate_notify_and_visibility() {
+        use crate::atlassian::jira_types::WorklogEstimate;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "3h",
+                "visibility": {"type": "role", "value": "Developers"}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions {
+            estimate: Some(WorklogEstimate::Leave),
+            notify_users: false,
+            visibility: Some(worklog_role("Developers")),
+        };
+        client
+            .update_worklog("PROJ-1", "10010", Some("3h"), None, None, &options)
+            .await
+            .unwrap();
+        assert_eq!(
+            only_query(&server).await.as_deref(),
+            Some("notifyUsers=false&adjustEstimate=leave")
+        );
+    }
+
+    /// An update has no manual amount: refused before any request.
+    #[tokio::test]
+    async fn update_worklog_refuses_a_manual_adjustment_before_any_request() {
+        use crate::atlassian::jira_types::WorklogEstimate;
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions {
+            estimate: Some(WorklogEstimate::Manual("1h".to_string())),
+            ..WorklogWriteOptions::default()
+        };
+        let err = client
+            .update_worklog("PROJ-1", "10010", Some("3h"), None, None, &options)
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("not available on a worklog update"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A manual adjustment on a delete is `increaseBy`.
+    #[tokio::test]
+    async fn delete_worklog_sends_a_manual_increase() {
+        use crate::atlassian::jira_types::WorklogEstimate;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions {
+            estimate: Some(WorklogEstimate::Manual("1h 30m".to_string())),
+            notify_users: false,
+            visibility: None,
+        };
+        client
+            .delete_worklog("PROJ-1", "10010", &options)
+            .await
+            .unwrap();
+        assert_eq!(
+            only_query(&server).await.as_deref(),
+            Some("notifyUsers=false&adjustEstimate=manual&increaseBy=1h%2030m")
+        );
+    }
+
+    /// A delete has no body, so a restriction is refused before any request.
+    #[tokio::test]
+    async fn delete_worklog_refuses_a_visibility_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions {
+            visibility: Some(worklog_role("Developers")),
+            ..WorklogWriteOptions::default()
+        };
+        let err = client
+            .delete_worklog("PROJ-1", "10010", &options)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot be set when deleting"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A listed worklog carries Jira's `visibility` object; an unrestricted
+    /// one has none.
+    #[tokio::test]
+    async fn get_worklogs_reads_the_visibility() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "worklogs": [
+                        {
+                            "id": "100",
+                            "timeSpentSeconds": 60,
+                            "visibility": {
+                                "type": "role",
+                                "value": "Developers",
+                                "identifier": "Developers"
+                            }
+                        },
+                        {"id": "101", "timeSpentSeconds": 60}
+                    ],
+                    "total": 2
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.get_worklogs("PROJ-1", 50).await.unwrap();
+        let visibility = result.worklogs[0].visibility.as_ref().unwrap();
+        assert_eq!(visibility.to_string(), "role Developers");
+        assert_eq!(
+            serde_json::to_value(&result.worklogs[0]).unwrap()["visibility"],
+            serde_json::json!({
+                "type": "role", "value": "Developers", "identifier": "Developers"
+            })
+        );
+        assert!(result.worklogs[1].visibility.is_none());
+        assert!(serde_json::to_value(&result.worklogs[1])
+            .unwrap()
+            .get("visibility")
+            .is_none());
     }
 
     #[tokio::test]
@@ -11384,6 +11682,7 @@ impl AtlassianClient {
                 time_spent_seconds: w.time_spent_seconds,
                 started: w.started.unwrap_or_default(),
                 comment: Self::extract_worklog_comment(w.comment.as_ref()),
+                visibility: w.visibility,
             })
             .collect();
 
@@ -11397,15 +11696,22 @@ impl AtlassianClient {
     ///
     /// The comment is an ADF document (converted from JFM by the caller), the
     /// same representation [`Self::get_worklogs`] renders back as JFM. An empty
-    /// document (from an empty comment) is left out, as no comment.
+    /// document (from an empty comment) is left out, as no comment. `options`
+    /// adds the estimate adjustment and notification as query parameters and
+    /// the visibility restriction to the body.
     pub async fn add_worklog(
         &self,
         key: &str,
         time_spent: &str,
         started: Option<&str>,
         comment: Option<&ValidatedAdfDocument>,
+        options: &WorklogWriteOptions,
     ) -> Result<()> {
-        let url = format!("{}/worklog", self.issue_url(key)?);
+        let url = format!(
+            "{}/worklog{}",
+            self.issue_url(key)?,
+            Self::worklog_query(options, WorklogWrite::Add)?
+        );
 
         let mut body = serde_json::json!({
             "timeSpent": time_spent,
@@ -11418,6 +11724,11 @@ impl AtlassianClient {
         if let Some(adf) = comment.filter(|adf| !adf.content.is_empty()) {
             body["comment"] =
                 serde_json::to_value(adf).context("Failed to serialize worklog comment")?;
+        }
+
+        if let Some(visibility) = &options.visibility {
+            body["visibility"] = serde_json::to_value(visibility)
+                .context("Failed to serialize worklog visibility")?;
         }
 
         let response = self.post_json(&url, &body).await?;
@@ -11436,12 +11747,27 @@ impl AtlassianClient {
         ))
     }
 
+    /// The query string (`?…`, or empty) carrying a worklog write's estimate
+    /// adjustment and notification, each value percent-encoded.
+    fn worklog_query(options: &WorklogWriteOptions, write: WorklogWrite) -> Result<String> {
+        let mut query = String::new();
+        for (name, value) in options.query_pairs(write)? {
+            query.push(if query.is_empty() { '?' } else { '&' });
+            query.push_str(name);
+            query.push('=');
+            query.push_str(&query_value(&value));
+        }
+        Ok(query)
+    }
+
     /// Updates an existing worklog entry on a JIRA issue.
     ///
     /// Issues a `PUT /rest/api/3/issue/{key}/worklog/{id}` with only the fields
     /// that are `Some`; omitted fields keep their current value. The comment is
     /// sent as an ADF document, mirroring [`Self::add_worklog`]; an empty
-    /// document clears it.
+    /// document clears it. `options` adds the estimate adjustment and
+    /// notification as query parameters and a visibility restriction to the
+    /// body (the current one is kept when it has none).
     pub async fn update_worklog(
         &self,
         key: &str,
@@ -11449,8 +11775,13 @@ impl AtlassianClient {
         time_spent: Option<&str>,
         started: Option<&str>,
         comment: Option<&ValidatedAdfDocument>,
+        options: &WorklogWriteOptions,
     ) -> Result<()> {
-        let url = self.worklog_url(key, worklog_id)?;
+        let url = format!(
+            "{}{}",
+            self.worklog_url(key, worklog_id)?,
+            Self::worklog_query(options, WorklogWrite::Update)?
+        );
 
         let mut body = serde_json::Map::new();
         if let Some(time_spent) = time_spent {
@@ -11471,6 +11802,13 @@ impl AtlassianClient {
                 serde_json::to_value(adf).context("Failed to serialize worklog comment")?,
             );
         }
+        if let Some(visibility) = &options.visibility {
+            body.insert(
+                "visibility".to_string(),
+                serde_json::to_value(visibility)
+                    .context("Failed to serialize worklog visibility")?,
+            );
+        }
 
         let response = self
             .put_json(&url, &serde_json::Value::Object(body))
@@ -11483,9 +11821,20 @@ impl AtlassianClient {
 
     /// Deletes a worklog entry from a JIRA issue.
     ///
-    /// Issues a `DELETE /rest/api/3/issue/{key}/worklog/{id}` (204 on success).
-    pub async fn delete_worklog(&self, key: &str, worklog_id: &str) -> Result<()> {
-        let url = self.worklog_url(key, worklog_id)?;
+    /// Issues a `DELETE /rest/api/3/issue/{key}/worklog/{id}` (204 on success),
+    /// with `options`' estimate adjustment and notification as query
+    /// parameters. A visibility in `options` is refused: a delete has no body.
+    pub async fn delete_worklog(
+        &self,
+        key: &str,
+        worklog_id: &str,
+        options: &WorklogWriteOptions,
+    ) -> Result<()> {
+        let url = format!(
+            "{}{}",
+            self.worklog_url(key, worklog_id)?,
+            Self::worklog_query(options, WorklogWrite::Delete)?
+        );
 
         let response = self.delete(&url).await?;
 
