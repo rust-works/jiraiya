@@ -169,8 +169,8 @@ jiraiya jira link create --type Blocks --inward PROJ-1 --outward PROJ-2
 
 Other `jira` subcommands: `delete`, `dev`, `project`, `priority`,
 `resolution`, `field`, `board`, `sprint`, `label`, `changelog`, `attachment`,
-`watcher`, `worklog`, `user`, `version`, `component` and `filter`. Listing
-commands accept `-o table|json|yaml|yamls|jsonl`.
+`watcher`, `vote`, `worklog`, `user`, `version`, `component` and `filter`.
+Listing commands accept `-o table|json|yaml|yamls|jsonl`.
 
 ### Confluence
 
