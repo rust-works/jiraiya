@@ -275,8 +275,11 @@ These behave as the CLI does:
   error says which were removed and which were not.
 - `confluence_copy` returns the title of the new page. Confluence renames a
   copy whose title is taken, and `requested_title` then gives the one asked for.
-- `confluence_move` succeeds once the page has moved: if the new position cannot
-  be read back, the result carries a `warning` instead of those fields.
+- `confluence_move` refuses a target in another space, and moves nothing,
+  unless `allow_cross_space` is true. The result names the page's `space_key`,
+  and `previous_space_key` when the move changed it. It succeeds once the page
+  has moved: if the new position cannot be read back, the result carries a
+  `warning` instead of those fields.
 - `confluence_attachment_update` keeps the attachment's comment (shown as its
   description) unless `comment` is given; an empty one clears it.
 

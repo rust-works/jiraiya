@@ -638,12 +638,23 @@ jiraiya confluence create page.md --dry-run
 
 jiraiya confluence move 12345678 --target 87654321                     # make it a child
 jiraiya confluence move 12345678 --target 87654321 --position before   # or after, as a sibling
+jiraiya confluence move 12345678 --target 55555555 --allow-cross-space # into another space
 
 jiraiya confluence copy 12345678 --parent 87654321 --title "Copy of page"
 ```
 
 A document with `status: draft` creates a draft, which `confluence publish`
-publishes. `move` works within one space.
+publishes.
+
+`move` puts the page in the target's space, whatever the position: the target
+is its new parent with `append`, and its sibling with `before` and `after`. The
+target can be a page or a folder. Moving a page to another space changes its
+permissions, URL and search scope, so a target in another space is refused,
+and nothing is moved, unless `--allow-cross-space` is passed. To move a page to
+the top of another space, give that space's home page as the target. The output
+names the page's `space_key`, and `previous_space_key` when the move changed
+it.
+
 `copy` copies one page with its attachments, labels and properties, but not its
 restrictions, and prints the title of the new page, which Confluence changes if
 the one asked for is taken.
