@@ -1394,9 +1394,12 @@ Adding or modifying MCP tools, resources, or supporting types under `src/mcp/`.
 6. **Resource URIs.** New URI templates must round-trip through
    [`ResourceUri::parse`](../src/mcp/resources.rs) with a dedicated unit
    test per template *and* per malformed-input class (unknown scheme,
-   wrong path shape, empty identifier). Keep the catalogue in
-   `resource_templates()` and `resource_listing()` in sync — add a
-   `templates_include_all_*_uris` assertion when the count changes.
+   wrong path shape, empty identifier). Add a `templates_include_all_*_uris`
+   assertion when the `resource_templates()` count changes.
+   `resource_listing()` holds concrete, readable resources only (the embedded
+   specs), never a template, and a failed read goes through
+   `resources::read_error(uri, err)`, which keeps the error chain and uses
+   `resource_not_found` only for something that does not exist.
 
 7. **Testing.** Tools and resources both need at least:
    - A library-level unit test covering the success path with a fabricated

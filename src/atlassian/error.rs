@@ -290,6 +290,14 @@ pub(crate) fn is_site_unavailable_page(body: &str) -> bool {
             && html_title(body).is_some_and(|title| title.contains("Page Unavailable")))
 }
 
+/// Whether a 404 `body` says that no Atlassian site or API answers at the
+/// address, rather than that the item the request named does not exist:
+/// Atlassian Cloud's page for an unknown site, another web page, or the REST
+/// layer's answer for a path nothing serves.
+pub(crate) fn is_no_api_page(body: &str) -> bool {
+    is_site_unavailable_page(body) || is_html(body) || body.contains("null for uri:")
+}
+
 fn failure_hint(status: u16, body: &str) -> &'static str {
     let unavailable = is_site_unavailable_page(body);
     match status {
@@ -297,7 +305,7 @@ fn failure_hint(status: u16, body: &str) -> &'static str {
             "\nThe site was not found or is not available: check the instance URL"
         }
         // A web page, or the REST layer saying nothing serves the path.
-        404 if is_html(body) || body.contains("null for uri:") => {
+        404 if is_no_api_page(body) => {
             "\nNo Atlassian API answered at this address: check the instance URL, and that the \
              site has this product"
         }
@@ -550,6 +558,25 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_no_api_page_is_told_apart_from_a_missing_item() {
+        for body in [
+            "<!DOCTYPE html><html><title>Page Unavailable</title></html>",
+            "Site temporarily unavailable",
+            "<html><title>Not found</title></html>",
+            r#"{"message":"null for uri: https://x","status-code":404}"#,
+        ] {
+            assert!(is_no_api_page(body), "{body}");
+        }
+        for body in [
+            r#"{"errorMessages":["Issue does not exist or you do not have permission to see it."]}"#,
+            r#"{"errors":[{"status":404,"code":"NOT_FOUND","title":"Not Found","detail":null}]}"#,
+            "",
+        ] {
+            assert!(!is_no_api_page(body), "{body}");
+        }
     }
 
     #[test]

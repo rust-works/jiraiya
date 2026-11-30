@@ -18,7 +18,9 @@ use serde_json::json;
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::document::content_item_to_document;
+use crate::atlassian::error::{is_no_api_page, AtlassianError};
 use crate::atlassian::jira_api::JiraApi;
+use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
 use crate::resources;
 
@@ -70,6 +72,22 @@ pub enum UriParseError {
     /// The path identifier (range, key, id) is empty.
     #[error("empty identifier in URI `{0}`")]
     EmptyIdentifier(String),
+    /// The path identifier cannot be sent as one URL path segment (it is `.`
+    /// or `..`, or holds a `/`, `\` or a control character).
+    #[error("invalid identifier in URI `{0}`: {1}")]
+    InvalidIdentifier(String, String),
+}
+
+/// A `jiraiya://specs/<name>` URI that names no embedded spec.
+///
+/// A type of its own so [`read_error`] can tell it from other read failures.
+#[derive(Debug, thiserror::Error)]
+#[error("unknown spec `{name}`; known: {known}")]
+pub struct UnknownSpec {
+    /// The spec name the URI gave.
+    name: String,
+    /// The known spec names, comma-separated.
+    known: String,
 }
 
 impl ResourceUri {
@@ -82,6 +100,7 @@ impl ResourceUri {
             if key.is_empty() {
                 return Err(UriParseError::EmptyIdentifier(uri.to_string()));
             }
+            check_segment(uri, "issue key", key)?;
             return Ok(Self::JiraIssue {
                 key: key.to_string(),
                 format,
@@ -93,6 +112,7 @@ impl ResourceUri {
             if id.is_empty() {
                 return Err(UriParseError::EmptyIdentifier(uri.to_string()));
             }
+            check_segment(uri, "page ID", id)?;
             return Ok(Self::ConfluencePage {
                 id: id.to_string(),
                 format,
@@ -132,6 +152,15 @@ impl ResourceUri {
 
         Err(UriParseError::UnknownScheme(uri.to_string()))
     }
+}
+
+/// Checks that `value`, the identifier in `uri`, can be sent as the one URL
+/// path segment the request puts it in, so a URI that could never name an
+/// issue or page is refused as malformed before any credentials are loaded.
+fn check_segment(uri: &str, what: &str, value: &str) -> Result<(), UriParseError> {
+    path_segment(what, value)
+        .map(drop)
+        .map_err(|err| UriParseError::InvalidIdentifier(uri.to_string(), err.to_string()))
 }
 
 /// Splits a trailing `.adf` suffix off a path segment.
@@ -195,41 +224,29 @@ pub fn resource_templates() -> Vec<ResourceTemplate> {
     ]
 }
 
-/// Resources surfaced by `list_resources`.
+/// Resources surfaced by `list_resources`: one per embedded spec.
 ///
-/// Per the MCP spec, resources returned here must have concrete URIs. We
-/// expose the URI templates themselves as informational pointers so a client
-/// that does not support `list_resource_templates` can still discover the
-/// URI shape; real content lives behind `read_resource`.
+/// The MCP specification defines these as concrete resources a client can
+/// read as listed, so the URI templates are not among them: they are served
+/// by `list_resource_templates` alone. Issues and pages are reached through
+/// those templates; listing them would take a search on every call.
 pub fn resource_listing() -> Vec<Resource> {
-    resource_templates()
-        .into_iter()
-        .map(template_to_resource)
+    resources::REGISTRY
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.id.strip_prefix("specs/")?;
+            Some(
+                Resource::new(
+                    format!("jiraiya://{}", entry.id),
+                    format!("jiraiya_spec_{name}"),
+                )
+                .with_title(entry.title)
+                .with_description(entry.description)
+                .with_mime_type(entry.mime_type)
+                .with_size(entry.content.len() as u64),
+            )
+        })
         .collect()
-}
-
-/// Projects a [`ResourceTemplate`] into an informational [`Resource`] whose
-/// concrete URI is the template's URI template, copying through every optional
-/// field the template carries.
-///
-/// The catalogue templates only populate `description` and `mime_type` today,
-/// but faithfully carrying `title`/`icons` keeps the listing correct if a
-/// future template sets them.
-fn template_to_resource(tpl: ResourceTemplate) -> Resource {
-    let mut resource = Resource::new(tpl.uri_template, tpl.name);
-    if let Some(title) = tpl.title {
-        resource = resource.with_title(title);
-    }
-    if let Some(description) = tpl.description {
-        resource = resource.with_description(description);
-    }
-    if let Some(mime_type) = tpl.mime_type {
-        resource = resource.with_mime_type(mime_type);
-    }
-    if let Some(icons) = tpl.icons {
-        resource = resource.with_icons(icons);
-    }
-    resource
 }
 
 /// Resolves a parsed URI into [`ReadResourceResult`] contents.
@@ -265,11 +282,9 @@ pub async fn read_resource(uri: &ResourceUri, raw_uri: &str) -> Result<ReadResou
         }
         ResourceUri::Specs { name } => {
             let full_id = format!("specs/{name}");
-            let resource = resources::get(&full_id).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unknown spec `{name}`; known: {known}",
-                    known = specs_only_csv(),
-                )
+            let resource = resources::get(&full_id).ok_or_else(|| UnknownSpec {
+                name: name.clone(),
+                known: specs_only_csv(),
             })?;
             Ok(ReadResourceResult::new(vec![ResourceContents::text(
                 resource.content.to_string(),
@@ -313,6 +328,48 @@ pub fn not_found(uri: &str, reason: impl std::fmt::Display) -> McpError {
         format!("resource_not_found: {reason}"),
         Some(json!({ "uri": uri })),
     )
+}
+
+/// Converts a failed [`read_resource`] into a protocol error whose message is
+/// the whole error chain, as [`super::error::tool_error`] gives for a tool.
+///
+/// Only a read of something that does not exist is `resource_not_found`: an
+/// unknown spec, or an HTTP 404 from Jira or Confluence for the issue or page.
+/// Anything else (missing or rejected credentials, a transport failure,
+/// another status, or a 404 that means the address serves no Atlassian API) is
+/// an `internal_error`, so a client does not take it for a missing resource.
+/// Either way the raw URI is in `data`, as [`not_found`] gives it.
+pub fn read_error(uri: &str, err: anyhow::Error) -> McpError {
+    let message = error_chain(&err);
+    let data = Some(json!({ "uri": uri }));
+    if names_missing_resource(&err) {
+        McpError::resource_not_found(format!("resource_not_found: {message}"), data)
+    } else {
+        McpError::internal_error(message, data)
+    }
+}
+
+/// Whether a cause in `err`'s chain says the resource does not exist.
+fn names_missing_resource(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.is::<UnknownSpec>()
+            || matches!(
+                cause.downcast_ref::<AtlassianError>(),
+                Some(AtlassianError::ApiRequestFailed { status: 404, body })
+                    if !is_no_api_page(body)
+            )
+    })
+}
+
+/// `err` and each of its causes, one per line after the first.
+fn error_chain(err: &anyhow::Error) -> String {
+    let mut causes = err.chain();
+    let mut message = causes.next().map(ToString::to_string).unwrap_or_default();
+    for cause in causes {
+        message.push_str("\n  Caused by: ");
+        message.push_str(&cause.to_string());
+    }
+    message
 }
 
 /// Builds the full [`ListResourcesResult`] payload.
@@ -447,6 +504,25 @@ mod tests {
     }
 
     #[test]
+    fn parse_rejects_an_identifier_that_is_not_one_path_segment() {
+        for uri in [
+            "jira://issue/PROJ/1",
+            "jira://issue/..",
+            "jira://issue/a\\b.adf",
+            "confluence://page/1\u{7}",
+            "confluence://page/./x",
+            "confluence://page/...adf",
+        ] {
+            match ResourceUri::parse(uri) {
+                Err(err @ UriParseError::InvalidIdentifier(..)) => {
+                    assert!(err.to_string().contains(uri), "{err}");
+                }
+                other => panic!("{uri:?}: expected InvalidIdentifier, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn error_messages_surface_uri() {
         let err = ResourceUri::parse("ftp://x").unwrap_err();
         assert!(err.to_string().contains("ftp://x"));
@@ -482,44 +558,60 @@ mod tests {
     }
 
     #[test]
-    fn resource_listing_mirrors_templates() {
-        let resources = resource_listing();
-        let templates = resource_templates();
-        assert_eq!(resources.len(), templates.len());
-        for (resource, tpl) in resources.iter().zip(templates.iter()) {
-            assert_eq!(resource.uri, tpl.uri_template);
-            assert_eq!(resource.name, tpl.name);
+    fn resource_listing_is_the_embedded_specs_and_no_template() {
+        // Issue #151: the listing held the five URI templates, and not the
+        // one concrete resource.
+        let listing = resource_listing();
+        let specs = resources::ids()
+            .filter(|id| id.starts_with("specs/"))
+            .count();
+        assert_eq!(listing.len(), specs);
+        for resource in &listing {
+            assert!(!resource.uri.contains('{'), "templated: {}", resource.uri);
         }
+        let jfm = listing
+            .iter()
+            .find(|r| r.uri == "jiraiya://specs/jfm")
+            .expect("jiraiya://specs/jfm listed");
+        assert_eq!(jfm.name, "jiraiya_spec_jfm");
+        assert_eq!(
+            jfm.title.as_deref(),
+            Some("JFM (JIRA-Flavoured Markdown) specification")
+        );
+        assert!(jfm
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("jira_write")));
+        assert_eq!(jfm.mime_type.as_deref(), Some("text/markdown"));
+        assert_eq!(jfm.size, Some(resources::SPEC_JFM.len() as u64));
     }
 
-    #[test]
-    fn template_to_resource_copies_every_optional_field() {
-        // The catalogue templates never set `title`/`icons`, so exercise those
-        // branches directly with a template that populates all optional fields.
-        use rmcp::model::Icon;
-        let tpl = ResourceTemplate::new("jira://issue/{key}", "jira_issue_jfm")
-            .with_title("JIRA Issue")
-            .with_description("desc")
-            .with_mime_type("text/markdown")
-            .with_icons(vec![Icon::new("https://example.com/icon.png")]);
-
-        let resource = template_to_resource(tpl);
-
-        assert_eq!(resource.uri, "jira://issue/{key}");
-        assert_eq!(resource.name, "jira_issue_jfm");
-        assert_eq!(resource.title.as_deref(), Some("JIRA Issue"));
-        assert_eq!(resource.description.as_deref(), Some("desc"));
-        assert_eq!(resource.mime_type.as_deref(), Some("text/markdown"));
-        let icons = resource.icons.expect("icons copied through");
-        assert_eq!(icons.len(), 1);
-        assert_eq!(icons[0].src, "https://example.com/icon.png");
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_listed_resource_reads_as_listed() {
+        for listed in resource_listing() {
+            let uri = ResourceUri::parse(&listed.uri).unwrap();
+            let result = read_resource(&uri, &listed.uri).await.unwrap();
+            match &result.contents[0] {
+                ResourceContents::TextResourceContents {
+                    text,
+                    mime_type,
+                    uri,
+                    ..
+                } => {
+                    assert_eq!(uri, &listed.uri);
+                    assert_eq!(mime_type, &listed.mime_type);
+                    assert_eq!(Some(text.len() as u64), listed.size);
+                }
+                other => panic!("expected text, got {other:?}"),
+            }
+        }
     }
 
     #[test]
     fn list_resources_result_has_no_pagination() {
         let result = list_resources_result();
         assert!(result.next_cursor.is_none());
-        assert_eq!(result.resources.len(), 5);
+        assert_eq!(result.resources.len(), resource_listing().len());
     }
 
     #[test]
@@ -540,6 +632,102 @@ mod tests {
             data.get("uri").and_then(|v| v.as_str()),
             Some("jira://issue/NOPE")
         );
+    }
+
+    // ── read_error ─────────────────────────────────────────────────
+
+    use rmcp::model::ErrorCode;
+
+    fn assert_uri_data(err: &McpError, uri: &str) {
+        let data = err.data.as_ref().expect("data payload present");
+        assert_eq!(data.get("uri").and_then(|v| v.as_str()), Some(uri));
+    }
+
+    #[test]
+    fn read_error_keeps_every_cause() {
+        let err = anyhow::anyhow!("root cause")
+            .context("middle context")
+            .context("outermost");
+        let mcp = read_error("jira://issue/PROJ-1", err);
+        assert_eq!(mcp.code, ErrorCode::INTERNAL_ERROR);
+        assert_eq!(
+            mcp.message,
+            "outermost\n  Caused by: middle context\n  Caused by: root cause"
+        );
+        assert_uri_data(&mcp, "jira://issue/PROJ-1");
+    }
+
+    #[test]
+    fn read_error_for_a_404_naming_the_item_is_resource_not_found() {
+        for body in [
+            r#"{"errorMessages":["Issue does not exist or you do not have permission to see it."]}"#,
+            r#"{"errors":[{"status":404,"code":"NOT_FOUND","title":"Not Found","detail":null}]}"#,
+        ] {
+            let err = anyhow::Error::from(AtlassianError::ApiRequestFailed {
+                status: 404,
+                body: body.to_string(),
+            })
+            .context("Failed to fetch JIRA issue PROJ-1");
+            let mcp = read_error("jira://issue/PROJ-1", err);
+            assert_eq!(mcp.code, ErrorCode::RESOURCE_NOT_FOUND, "{body}");
+            assert!(
+                mcp.message.starts_with(
+                    "resource_not_found: Failed to fetch JIRA issue PROJ-1\n  Caused by: \
+                     Atlassian API request failed: HTTP 404"
+                ),
+                "{}",
+                mcp.message
+            );
+            assert_uri_data(&mcp, "jira://issue/PROJ-1");
+        }
+    }
+
+    #[test]
+    fn read_error_for_other_failures_is_internal() {
+        let failures = [
+            AtlassianError::ApiRequestFailed {
+                status: 404,
+                body: "<html><title>Not found</title></html>".to_string(),
+            },
+            AtlassianError::ApiRequestFailed {
+                status: 401,
+                body: "Client must be authenticated".to_string(),
+            },
+            AtlassianError::ApiRequestFailed {
+                status: 500,
+                body: String::new(),
+            },
+            AtlassianError::CredentialsRejected {
+                status: 404,
+                reason: "AUTHENTICATED_FAILED".to_string(),
+            },
+        ];
+        for failure in failures {
+            let expected = failure.to_string();
+            let err = anyhow::Error::from(failure).context("Failed to fetch Confluence page 1");
+            let mcp = read_error("confluence://page/1", err);
+            assert_eq!(mcp.code, ErrorCode::INTERNAL_ERROR, "{expected}");
+            assert_eq!(
+                mcp.message,
+                format!("Failed to fetch Confluence page 1\n  Caused by: {expected}")
+            );
+            assert_uri_data(&mcp, "confluence://page/1");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_error_for_an_unknown_spec_is_resource_not_found() {
+        let uri = ResourceUri::parse("jiraiya://specs/nope").unwrap();
+        let err = read_resource(&uri, "jiraiya://specs/nope")
+            .await
+            .expect_err("unknown spec must error");
+        let mcp = read_error("jiraiya://specs/nope", err);
+        assert_eq!(mcp.code, ErrorCode::RESOURCE_NOT_FOUND);
+        assert_eq!(
+            mcp.message,
+            "resource_not_found: unknown spec `nope`; known: jfm"
+        );
+        assert_uri_data(&mcp, "jiraiya://specs/nope");
     }
 
     // ── render_content_item ────────────────────────────────────────
@@ -770,10 +958,52 @@ mod tests {
         let err = read_resource(&uri, "jira://issue/NOPE-1")
             .await
             .expect_err("404 should surface as error");
-        let chain = format!("{err:#}");
+        let mcp = read_error("jira://issue/NOPE-1", err);
+        assert_eq!(mcp.code, ErrorCode::RESOURCE_NOT_FOUND);
         assert!(
-            chain.contains("NOPE-1") || chain.contains("404"),
-            "unexpected chain: {chain}"
+            mcp.message.contains("Failed to fetch JIRA issue NOPE-1")
+                && mcp
+                    .message
+                    .contains("Caused by: Atlassian API request failed: HTTP 404"),
+            "unexpected message: {}",
+            mcp.message
+        );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_resource_jira_rejected_credentials_is_internal_error() {
+        // Jira answers rejected credentials as it would an anonymous user,
+        // here with a 404, and names the failure in a header (#151).
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(404)
+                    .insert_header("X-Seraph-LoginReason", "AUTHENTICATED_FAILED")
+                    .set_body_string(r#"{"errorMessages":["Issue does not exist"]}"#),
+            )
+            .mount(&server)
+            .await;
+
+        let _guard = env_lock();
+        let _env = EnvGuard::set(&[
+            ("ATLASSIAN_INSTANCE_URL", server.uri()),
+            ("ATLASSIAN_EMAIL", "test@example.com".to_string()),
+            ("ATLASSIAN_API_TOKEN", "fake-token".to_string()),
+        ]);
+
+        let uri = ResourceUri::parse("jira://issue/PROJ-1").unwrap();
+        let err = read_resource(&uri, "jira://issue/PROJ-1")
+            .await
+            .expect_err("rejected credentials must error");
+        let mcp = read_error("jira://issue/PROJ-1", err);
+        assert_eq!(mcp.code, ErrorCode::INTERNAL_ERROR);
+        assert!(
+            mcp.message
+                .contains("Caused by: Atlassian authentication failed"),
+            "unexpected message: {}",
+            mcp.message
         );
     }
 
@@ -876,10 +1106,14 @@ mod tests {
         let err = read_resource(&uri, "confluence://page/404404")
             .await
             .expect_err("404 should surface as error");
-        let chain = format!("{err:#}");
+        let mcp = read_error("confluence://page/404404", err);
+        assert_eq!(mcp.code, ErrorCode::RESOURCE_NOT_FOUND);
         assert!(
-            chain.contains("404404") || chain.contains("404") || chain.contains("Confluence"),
-            "unexpected chain: {chain}"
+            mcp.message
+                .contains("Failed to fetch Confluence page 404404")
+                && mcp.message.contains("HTTP 404"),
+            "unexpected message: {}",
+            mcp.message
         );
     }
 
@@ -907,10 +1141,16 @@ mod tests {
         let err = read_resource(&uri, "jira://issue/ZZZ-1")
             .await
             .expect_err("missing credentials must error");
-        let chain = format!("{err:#}");
+        // Issue #151: this was `resource_not_found` with only the outermost
+        // context, "Failed to load Atlassian credentials".
+        let mcp = read_error("jira://issue/ZZZ-1", err);
+        assert_eq!(mcp.code, ErrorCode::INTERNAL_ERROR);
         assert!(
-            chain.contains("Atlassian") || chain.contains("credential"),
-            "unexpected chain: {chain}"
+            mcp.message.starts_with(
+                "Failed to load Atlassian credentials\n  Caused by: Atlassian credentials"
+            ) && mcp.message.contains("Missing:"),
+            "unexpected message: {}",
+            mcp.message
         );
     }
 
