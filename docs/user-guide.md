@@ -602,6 +602,11 @@ jiraiya jira dev PROJ-123 --type pullrequest --app GitHub
 jiraiya jira dev PROJ-123 --summary                     # counts only
 ```
 
+`jira changelog` reads every key it is given. If some cannot be read, the others
+are still output, each failed key is named with its reason in the error, and in
+JSON or YAML output it has an `error` entry in place of `entries`. The command
+then exits non-zero. The `jira_changelog` MCP tool reads one issue per call.
+
 `jira dev` shows what Jira has from its development integrations, such as GitHub
 or Bitbucket.
 
