@@ -942,7 +942,9 @@ mod tests {
             {"type": "codeBlock", "attrs": {"language": "rust"},
              "content": [{"type": "text", "text": text}]},
             {"type": "paragraph", "content": [{"type": "text", "text": "x",
-             "marks": [{"type": "link", "attrs": {"href": "https://example.com/", "count": 1}}]}]}
+             "marks": [{"type": "link", "attrs": {"href": "https://example.com/", "count": 1}}]}]},
+            {"type": "expand", "localId": "abc", "parameters": {"p": ["q"]},
+             "content": [{"type": "paragraph"}]}
         ]));
         check_control_characters(&doc).unwrap();
     }
