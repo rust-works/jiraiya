@@ -15,6 +15,11 @@
 //! filter is the exception: Jira decides which boards are relevant to a
 //! project, so `jira_board_list` sends it to Jira and does not use the cache.
 //!
+//! Every entry is tagged with the instance it came from and, for an MCP tool
+//! call that selected a `profile` (issue #176), that profile: responses are
+//! filtered by the permissions of whoever asks, so one profile's entry never
+//! answers another's call.
+//!
 //! Per-issue editmeta entries are cached with a shorter TTL than the
 //! catalogue slots because edit screens can change with workflow/project
 //! configuration; the cache is keyed by `(instance_url, issue_key)` and
@@ -47,7 +52,8 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(3600);
 /// writes against the same issue.
 pub const EDITMETA_TTL: Duration = Duration::from_secs(60);
 
-/// One cached catalogue result, tagged with the JIRA instance it came from.
+/// One cached catalogue result, tagged with the [`cache_scope`] it came
+/// from.
 struct CacheEntry<T> {
     instance_url: String,
     fetched_at: Instant,
@@ -95,18 +101,15 @@ impl CatalogueCache {
 
     /// Returns the cached link-type catalogue, fetching it on miss/expiry.
     pub async fn link_types(&self, client: &AtlassianClient) -> Result<Arc<Vec<JiraLinkType>>> {
-        get_or_fetch(
-            &self.link_types,
-            client.instance_url(),
-            self.ttl,
-            || async { client.get_link_types().await },
-        )
+        get_or_fetch(&self.link_types, &cache_scope(client), self.ttl, || async {
+            client.get_link_types().await
+        })
         .await
     }
 
     /// Returns the cached field catalogue, fetching it on miss/expiry.
     pub async fn fields(&self, client: &AtlassianClient) -> Result<Arc<Vec<JiraField>>> {
-        get_or_fetch(&self.fields, client.instance_url(), self.ttl, || async {
+        get_or_fetch(&self.fields, &cache_scope(client), self.ttl, || async {
             client.get_fields().await
         })
         .await
@@ -117,7 +120,7 @@ impl CatalogueCache {
     /// Always fetches with `limit=0` (unlimited); callers slice/filter the
     /// returned list.
     pub async fn projects(&self, client: &AtlassianClient) -> Result<Arc<JiraProjectList>> {
-        get_or_fetch(&self.projects, client.instance_url(), self.ttl, || async {
+        get_or_fetch(&self.projects, &cache_scope(client), self.ttl, || async {
             client.get_projects(0).await
         })
         .await
@@ -129,7 +132,7 @@ impl CatalogueCache {
     /// Always fetches with `project=None`, `board_type=None`, `limit=0`;
     /// callers apply filters/slicing.
     pub async fn boards(&self, client: &AtlassianClient) -> Result<Arc<AgileBoardList>> {
-        get_or_fetch(&self.boards, client.instance_url(), self.ttl, || async {
+        get_or_fetch(&self.boards, &cache_scope(client), self.ttl, || async {
             client.get_boards(None, None, 0).await
         })
         .await
@@ -141,7 +144,8 @@ impl CatalogueCache {
     /// is held during fetch — misses are infrequent and the lock contention
     /// is bounded to a single in-flight fetch per cache.
     pub async fn editmeta(&self, client: &AtlassianClient, key: &str) -> Result<Arc<EditMeta>> {
-        let instance_url = client.instance_url();
+        let scope = cache_scope(client);
+        let instance_url = scope.as_str();
 
         {
             let guard = self.editmeta.read().await;
@@ -172,6 +176,20 @@ impl CatalogueCache {
             },
         );
         Ok(value)
+    }
+}
+
+/// What a cached response is valid for: the instance `client` talks to,
+/// and the profile an MCP tool call selected for it (issue #176). Catalogues
+/// and editmeta are filtered by the permissions of whoever asks, so one
+/// profile's entries must not answer another's call, even on the same site.
+/// A call that selects no profile uses the server's own credentials, the
+/// same for every such call.
+fn cache_scope(client: &AtlassianClient) -> String {
+    let profile = crate::atlassian::auth::current_call_target().and_then(|target| target.profile);
+    match profile {
+        Some(profile) => format!("{}\nprofile={profile}", client.instance_url()),
+        None => client.instance_url().to_string(),
     }
 }
 
@@ -389,6 +407,45 @@ mod tests {
         // Re-call against A: cache now holds B's entry, so a refetch from A is
         // expected. Server A's `.expect(1)` will fail if we re-hit it here,
         // which is the correct semantics — cache holds at most one entry.
+    }
+
+    /// Issue #176: two profiles on one site may see different catalogues,
+    /// so neither answers from the other's entry, and a call that selects no
+    /// profile does not reuse either.
+    #[tokio::test]
+    async fn cache_refetches_for_another_profile_on_the_same_site() {
+        use crate::atlassian::auth::{with_call_target, CallTarget};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(projects_body()))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let cache = CatalogueCache::new(Duration::from_secs(60));
+        let client = mock_client(&server.uri());
+        let as_profile = |name: &str| CallTarget {
+            profile: Some(name.to_string()),
+            instance: None,
+        };
+
+        // Fetched for "a", then served from the cache for "a" again.
+        with_call_target(as_profile("a"), cache.projects(&client))
+            .await
+            .unwrap();
+        with_call_target(as_profile("a"), cache.projects(&client))
+            .await
+            .unwrap();
+        // "b", the server's own credentials and "a" again each refetch.
+        with_call_target(as_profile("b"), cache.projects(&client))
+            .await
+            .unwrap();
+        cache.projects(&client).await.unwrap();
+        let scope = with_call_target(as_profile("a"), async { cache_scope(&client) }).await;
+        assert!(scope.ends_with("\nprofile=a"), "{scope}");
+        with_call_target(as_profile("a"), cache.projects(&client))
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

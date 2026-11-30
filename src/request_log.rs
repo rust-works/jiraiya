@@ -777,6 +777,10 @@ pub struct InvocationOutcome {
     pub error: Option<String>,
     /// Wall time of the whole invocation.
     pub duration: Duration,
+    /// Non-secret correlation tags, such as the profile and instance an MCP
+    /// tool call selected (issue #176). Values that are URLs are redacted
+    /// like every other URL in the log.
+    pub context: BTreeMap<String, String>,
 }
 
 /// Appends one `kind: "invocation"` record from the active context.
@@ -801,6 +805,11 @@ fn record_invocation_with(
     rec.error = outcome.error.as_deref().map(redact_urls_in_text);
     rec.duration_ms = Some(outcome.duration.as_millis() as u64);
     rec.env = scrub_env(vars);
+    rec.context = outcome
+        .context
+        .into_iter()
+        .map(|(key, value)| (key, redact_url(&value)))
+        .collect();
     record(&rec);
 }
 
@@ -2574,6 +2583,13 @@ mod tests {
                 exit_code: 0,
                 error: None,
                 duration: Duration::from_millis(3),
+                context: BTreeMap::from([
+                    ("profile".to_string(), "work".to_string()),
+                    (
+                        "instance".to_string(),
+                        "https://example.atlassian.net?token=x".to_string(),
+                    ),
+                ]),
             });
             record_http_with(
                 "jira",
@@ -2592,6 +2608,12 @@ mod tests {
         assert_eq!(records.len(), 2, "{records:?}");
         assert_eq!(records[0].kind, RecordKind::Invocation);
         assert_eq!(records[0].mcp_tool.as_deref(), Some("sink-test"));
+        // Issue #176: the tags an MCP call adds, with URLs redacted.
+        assert_eq!(records[0].context["profile"], "work");
+        assert_eq!(
+            records[0].context["instance"],
+            "https://example.atlassian.net?token=REDACTED"
+        );
         assert_eq!(records[1].kind, RecordKind::Http);
         assert_eq!(
             records[1].url.as_deref(),
@@ -2625,6 +2647,7 @@ mod tests {
                 exit_code: 1,
                 error: Some(format!("Failed to read the issue: {failure}")),
                 duration: Duration::from_millis(3),
+                context: BTreeMap::new(),
             });
         });
         let records = test_sink::records_for(&id);
@@ -2691,6 +2714,7 @@ mod tests {
                         cases[0].0, cases[1].0, cases[2].0
                     )),
                     duration: Duration::from_millis(3),
+                    context: BTreeMap::new(),
                 },
                 [
                     ("JIRAIYA_A", cases[0].0),

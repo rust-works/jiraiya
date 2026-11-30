@@ -5,6 +5,7 @@
 //! behind the second-binary approach.
 
 pub mod atlassian_tools;
+pub mod call_target;
 pub mod cancel;
 pub mod catalogue_cache;
 pub mod config_tools;
