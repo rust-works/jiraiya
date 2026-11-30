@@ -274,7 +274,7 @@ jiraiya jira search --jql 'project = PROJ AND status = "In Progress" ORDER BY cr
 jiraiya jira search --project PROJ --status "In Progress"
 jiraiya jira search --assignee "Alice Smith" --limit 0 -o json
 jiraiya jira search --project PROJ --fields "Due date,parent,Story Points"
-jiraiya jira search --project PROJ --count            # an estimate, nothing fetched
+jiraiya jira search --project PROJ --count            # a count, nothing fetched
 ```
 
 `--project`, `--assignee` and `--status` are combined with `AND` and sent as
@@ -285,8 +285,8 @@ four, and an ID that does not exist or is not shared with you is an error. At
 least one of the five is required. [`jira project statuses`](#projects) lists a
 project's status names. The table shows key, status, assignee and summary. When
 the limit cuts the results short, `total` in YAML or JSON output is Jira's
-approximate count of every match, and the table says how many it shows of how
-many; otherwise `total` is the number of issues returned. For
+count of every match (approximate on Jira Cloud), and the table says how many it
+shows of how many; otherwise `total` is the number of issues returned. For
 `jira board issues` and `jira sprint issues` with a Server or Data Center
 personal access token, `total` is the count Jira reports; on Jira Cloud their
 API reports no count, so `total` is the number returned and `has_more` (and the
@@ -301,9 +301,9 @@ a column per field, and YAML or JSON lists them under each issue's
 like `jira read --fields`, and also works on `jira board issues` and
 `jira sprint issues`. A name that matches no field, or several, is an error.
 
-`--count` prints Jira's estimate of how many issues match instead of listing
-them. Jira refuses a query with no restriction here, such as a bare
-`ORDER BY created`.
+`--count` prints how many issues match instead of listing them. On Jira Cloud
+it is an estimate, and Jira refuses a query with no restriction here, such as a
+bare `ORDER BY created`. On Server and Data Center it is the exact count.
 
 ### Saved filters
 
@@ -674,7 +674,9 @@ jiraiya jira resolution list
 ```
 
 Each lists ID, name and whether it is the default; `-o yaml` adds the
-description. Priority names are what `--set-field "Priority=..."` and the
+description. Server and Data Center do not mark a default, so there the table has
+no DEFAULT column and YAML or JSON output no `is_default`, and `priority list`
+takes no `--project`. Priority names are what `--set-field "Priority=..."` and the
 `priority:` frontmatter take; resolution names are what `transition execute
 --resolution` takes.
 
@@ -1073,28 +1075,28 @@ Error: Reading a Jira issue is not supported on Jira Server/Data Center yet: it 
 
 These commands, and their MCP tools, work with a personal access token:
 
-| Area                    | Commands                                                                                                        |
-|-------------------------|-----------------------------------------------------------------------------------------------------------------|
-| Issues                  | `delete`, `label add/remove`, `link create/list/remove/types`, `link remote create/list/delete`                 |
-| Transitions             | `transition list`, and `transition execute` without a comment or a rich-text field                              |
-| Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`   |
-| Votes                   | `vote list/add/remove` (voters have no account ID there, so that column is empty)                               |
-| Attachments             | `attachment list/upload/download/delete`                                                                        |
-| Projects and fields     | `project read`, `project statuses`, `field list`                                                                |
-| Versions and components | every `version` and `component` command                                                                         |
-| Boards and sprints      | every `board`, `sprint`, `backlog` and `rank` command (agile 1.0)                                               |
-| Filters                 | `filter show/create/update/delete` without shares or editors, `filter list --favourite`, `filter share default` |
-| Other                   | `auth status`                                                                                                   |
+| Area                    | Commands                                                                                                                   |
+|-------------------------|----------------------------------------------------------------------------------------------------------------------------|
+| Issues                  | `search` (and `--count`), `delete`, `label add/remove`, `link create/list/remove/types`, `link remote create/list/delete`  |
+| Transitions             | `transition list`, and `transition execute` without a comment or a rich-text field                                         |
+| Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`              |
+| Votes                   | `vote list/add/remove` (voters have no account ID there, so that column is empty)                                          |
+| Attachments             | `attachment list/upload/download/delete`                                                                                   |
+| Projects and fields     | `project list`, `project read`, `project statuses`, `field list`, `priority list` (without `--project`), `resolution list` |
+| Versions and components | every `version` and `component` command                                                                                    |
+| Boards and sprints      | every `board`, `sprint`, `backlog` and `rank` command (agile 1.0)                                                          |
+| Filters                 | `filter show/create/update/delete` without shares or editors, `filter list --favourite`, `filter share default`            |
+| Other                   | `auth status`                                                                                                              |
 
 These are refused until each gets its Server/Data Center form:
 
 - **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `edit`,
   `create`, `comment list/add/edit`, `worklog list`, and a comment on
   `transition execute`, `worklog add` or `worklog edit`.
-- **Cloud-only endpoints**: `search`, `changelog`, `priority list`,
-  `resolution list`, `project list`, `field options`, `filter list` (except
-  `--favourite`), `filter favourite/unfavourite`, `move` and every `bulk`
-  command.
+- **Cloud-only endpoints**: `changelog`, `priority list --project`,
+  `field options`, `filter list` (except `--favourite`),
+  `filter favourite/unfavourite`, `move` and every `bulk` command (the bulk
+  endpoints are Cloud-only, even when the issues are picked with `--jql`).
 - **A field only Cloud lets an edit set**: `link parent`.
 - **A different response shape**: `project create-meta` and
   `project issue-types`.

@@ -120,7 +120,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 |------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `jira_read`            | Fetch an issue as JFM or ADF. `fields` (IDs or names) or `all_fields` add custom and other fields. The assignee, the reporter and user-valued fields come with their account IDs.                                                                              |
 | `jira_read_to_file`    | `jira_read` into a local file (`output_file`, with `overwrite`); returns a summary. See [`*_to_file` tools](#_to_file-tools).                                                                                                                                  |
-| `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both, or a saved filter's `filter_id` on its own. `has_more` says the limit cut the results. `fields` adds fields to each issue; `count: true` returns an estimate. |
+| `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both, or a saved filter's `filter_id` on its own. `has_more` says the limit cut the results. `fields` adds fields to each issue; `count: true` returns a count.     |
 | `jira_create`          | Create an issue. `custom_fields` takes a `{name-or-id: value}` map resolved against the create screen.                                                                                                                                                         |
 | `jira_bulk_create`     | Create many issues and link them in one call. See [Bulk create](#bulk-create-jira_bulk_create).                                                                                                                                                                |
 | `jira_write`           | Update an issue's description, `assignee`, `reporter`, or raw-id `fields`; a JFM document also applies edited frontmatter.                                                                                                                                     |
@@ -191,8 +191,11 @@ With a Server or Data Center personal access token, the Jira tools call REST
 API v2 where its request and response match Cloud's v3, and a tool that needs
 rich text (ADF), a Cloud-only endpoint or account IDs fails with `... is not
 supported on Jira Server/Data Center yet` before sending anything. A
-`dry_run` preview shows the v2 path, and refuses as the call would. The user
-guide lists
+`dry_run` preview shows the v2 path, and refuses as the call would.
+`jira_search` (and its `count`), `jira_project_list`, `jira_resolution_list`
+and `jira_priority_list` without `project` use their v2 forms there; the count
+is exact, and priorities and resolutions have no `is_default`. The user guide
+lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
 ### Confluence (62 tools)
