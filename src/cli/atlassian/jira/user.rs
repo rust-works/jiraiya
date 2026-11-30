@@ -4,7 +4,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::{AssignableScope, JiraUserGetResults, JiraUserSearchResults};
+use crate::atlassian::jira_types::{
+    named_by_user_name, AssignableScope, JiraUserGetResults, JiraUserSearchResults,
+};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 
@@ -21,7 +23,7 @@ pub struct UserCommand {
 pub enum UserSubcommands {
     /// Searches JIRA users by the start of a word in their display name, or by email (mirrors the `jira_user_search` MCP tool).
     Search(UserSearchCommand),
-    /// Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool).
+    /// Resolves account IDs (user names on Server/Data Center) to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool).
     Get(UserGetCommand),
     /// Lists the users who can be assigned an issue, or new issues in one or more projects (mirrors the `jira_user_assignable` MCP tool).
     Assignable(UserAssignableCommand),
@@ -44,7 +46,8 @@ impl UserCommand {
 pub struct UserSearchCommand {
     /// Search text. Jira matches it against the start of each word of a display
     /// name (`al` finds "Alice Smith", `lic` does not); a full email address
-    /// also finds its user. It is not a general substring search.
+    /// also finds its user. It is not a general substring search. Server and
+    /// Data Center match the start of a user name, display name or email.
     #[arg(long)]
     pub query: String,
 
@@ -86,10 +89,16 @@ fn print_user_results(result: &JiraUserSearchResults) {
         return;
     }
 
+    let heading = id_heading(
+        result
+            .users
+            .iter()
+            .map(|u| (u.account_id.as_str(), u.name.as_deref())),
+    );
     let id_width = result
         .users
         .iter()
-        .map(|u| u.account_id.len())
+        .map(|u| u.id().len())
         .max()
         .unwrap_or(10)
         .max(10);
@@ -102,8 +111,8 @@ fn print_user_results(result: &JiraUserSearchResults) {
         .max(4);
 
     println!(
-        "{:<id_width$}  {:<name_width$}  ACTIVE  EMAIL",
-        "ACCOUNT_ID", "NAME"
+        "{heading:<id_width$}  {:<name_width$}  ACTIVE  EMAIL",
+        "NAME"
     );
     println!(
         "{:<id_width$}  {:<name_width$}  ------  -----",
@@ -117,8 +126,19 @@ fn print_user_results(result: &JiraUserSearchResults) {
         let active = if user.active { "yes" } else { "no" };
         println!(
             "{:<id_width$}  {:<name_width$}  {active:<6}  {email}",
-            user.account_id, name,
+            user.id(),
+            name,
         );
+    }
+}
+
+/// The heading of a user table's ID column: `ACCOUNT_ID`, or `USERNAME` for
+/// Server and Data Center users, given as `(account ID, user name)` pairs.
+fn id_heading<'a>(users: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> &'static str {
+    if named_by_user_name(users) {
+        "USERNAME"
+    } else {
+        "ACCOUNT_ID"
     }
 }
 
@@ -147,7 +167,8 @@ pub struct UserAssignableCommand {
     pub query: Option<String>,
 
     /// Checks one account: it is listed only if it can be assigned. This is
-    /// how to check an app account, which Jira leaves out of the list.
+    /// how to check an app account, which Jira leaves out of the list. On
+    /// Server/Data Center, give a user name.
     #[arg(long = "account-id", value_name = "ID")]
     pub account_id: Option<String>,
 
@@ -195,9 +216,9 @@ async fn run_assignable(client: &AtlassianClient, cmd: &UserAssignableCommand) -
 /// Resolves JIRA account IDs to user records (the reverse of `search`).
 #[derive(Parser)]
 pub struct UserGetCommand {
-    /// Account ID to resolve (repeat for a bulk lookup). Unknown or deactivated
-    /// IDs are returned as a stub record with an `error` field rather than
-    /// failing the whole batch.
+    /// Account ID to resolve (repeat for a bulk lookup), or on Server/Data
+    /// Center a user name. Unknown or deactivated IDs are returned as a stub
+    /// record with an `error` field rather than failing the whole batch.
     #[arg(long = "account-id", required = true)]
     pub account_id: Vec<String>,
 
@@ -234,10 +255,16 @@ fn print_user_get_results(result: &JiraUserGetResults) {
         return;
     }
 
+    let heading = id_heading(
+        result
+            .users
+            .iter()
+            .map(|u| (u.account_id.as_str(), u.name.as_deref())),
+    );
     let id_width = result
         .users
         .iter()
-        .map(|u| u.account_id.len())
+        .map(|u| u.id().len())
         .max()
         .unwrap_or(10)
         .max(10);
@@ -250,8 +277,8 @@ fn print_user_get_results(result: &JiraUserGetResults) {
         .max(4);
 
     println!(
-        "{:<id_width$}  {:<name_width$}  ACTIVE  EMAIL",
-        "ACCOUNT_ID", "NAME"
+        "{heading:<id_width$}  {:<name_width$}  ACTIVE  EMAIL",
+        "NAME"
     );
     println!(
         "{:<id_width$}  {:<name_width$}  ------  -----",
@@ -275,7 +302,8 @@ fn print_user_get_results(result: &JiraUserGetResults) {
         let email = user.email_address.as_deref().unwrap_or("-");
         println!(
             "{:<id_width$}  {:<name_width$}  {active:<6}  {email}",
-            user.account_id, name,
+            user.id(),
+            name,
         );
     }
 }
@@ -328,6 +356,8 @@ mod tests {
     ) -> JiraUserSearchResult {
         JiraUserSearchResult {
             account_id: account_id.to_string(),
+            name: None,
+            key: None,
             display_name: display_name.map(String::from),
             email_address: email.map(String::from),
             active,
@@ -645,6 +675,8 @@ mod tests {
     ) -> JiraUserRecord {
         JiraUserRecord {
             account_id: account_id.to_string(),
+            name: None,
+            key: None,
             display_name: display_name.map(String::from),
             email_address: None,
             active,
@@ -772,5 +804,67 @@ mod tests {
             }),
         };
         cmd.execute().await.unwrap();
+    }
+
+    // -- Server and Data Center ------------------------------------------
+
+    fn pat_client(base_url: &str) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            base_url,
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn id_heading_names_server_users_by_user_name() {
+        assert_eq!(id_heading([("", Some("fred"))]), "USERNAME");
+        assert_eq!(
+            id_heading([("acc-1", None), ("", Some("fred"))]),
+            "ACCOUNT_ID"
+        );
+        assert_eq!(id_heading([("", None)]), "ACCOUNT_ID");
+        assert_eq!(id_heading([]), "ACCOUNT_ID");
+    }
+
+    /// The search, lookup and assignable commands print Server/Data Center
+    /// users, who have a user name and no account ID.
+    #[tokio::test]
+    async fn server_users_print_by_user_name() {
+        let server = wiremock::MockServer::start().await;
+        let fred = serde_json::json!([{"name": "fred", "key": "JIRAUSER10100", "displayName": "Fred", "active": true}]);
+        for endpoint in [
+            "/rest/api/2/user/search",
+            "/rest/api/2/user/assignable/search",
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(endpoint))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(fred.clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/2/user"))
+            .and(wiremock::matchers::query_param("username", "fred"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(fred[0].clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = pat_client(&server.uri());
+        run_search(&client, "fr", 25, &OutputFormat::Table)
+            .await
+            .unwrap();
+        let cmd = assignable_cmd(
+            AssignableScope::Issue("PROJ-1".to_string()),
+            OutputFormat::Table,
+        );
+        run_assignable(&client, &cmd).await.unwrap();
+        run_get(&client, &["fred".to_string()], &OutputFormat::Table)
+            .await
+            .unwrap();
     }
 }

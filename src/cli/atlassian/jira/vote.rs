@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use std::io::{self, BufRead, Write};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::JiraVotes;
+use crate::atlassian::jira_types::{named_by_user_name, JiraVotes};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
@@ -189,18 +189,30 @@ fn print_votes(votes: &JiraVotes, writer: &mut (dyn Write + Send)) -> Result<()>
             .max()
             .unwrap_or(4)
             .max(4);
+        let heading = if named_by_user_name(
+            votes
+                .voters
+                .iter()
+                .map(|v| (v.account_id.as_str(), v.name.as_deref())),
+        ) {
+            "USERNAME"
+        } else {
+            "ACCOUNT ID"
+        };
         writeln!(writer)?;
-        writeln!(writer, "{:<name_width$}  ACCOUNT ID", "NAME")?;
+        writeln!(writer, "{:<name_width$}  {heading}", "NAME")?;
         writeln!(
             writer,
-            "{:<name_width$}  ----------",
-            "-".repeat(name_width)
+            "{:<name_width$}  {}",
+            "-".repeat(name_width),
+            "-".repeat(heading.len())
         )?;
         for voter in &votes.voters {
             writeln!(
                 writer,
                 "{:<name_width$}  {}",
-                voter.display_name, voter.account_id
+                voter.display_name,
+                voter.id()
             )?;
         }
     }
@@ -235,6 +247,8 @@ mod tests {
             display_name: name.to_string(),
             email_address: None,
             account_id: account_id.to_string(),
+            name: None,
+            key: None,
         }
     }
 
@@ -705,5 +719,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("simulated write failure"));
+    }
+
+    /// Server and Data Center voters have a user name and no account ID.
+    #[test]
+    fn print_votes_names_server_voters_by_user_name() {
+        let fred = JiraUser {
+            name: Some("fred".to_string()),
+            ..voter("Fred", "")
+        };
+        let out = printed(&JiraVotes {
+            votes: 1,
+            has_voted: false,
+            voters: vec![fred],
+        });
+        assert!(
+            out.contains("\nNAME  USERNAME\n----  --------\nFred  fred\n"),
+            "{out}"
+        );
     }
 }

@@ -1218,8 +1218,9 @@ pub struct WatcherListParams {
 pub struct WatcherMutateParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
-    /// Atlassian `accountId` of the user (not a display name or email). Use
-    /// `jira_user_search` to resolve a name or email to an `accountId`.
+    /// Atlassian `accountId` of the user (not a display name or email); on
+    /// Jira Server/Data Center, their user name. Use `jira_user_search` to
+    /// resolve a name or email to one.
     pub account_id: String,
 }
 
@@ -1232,8 +1233,9 @@ pub struct WatcherMutateParams {
 pub struct WatcherRemoveParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
-    /// Atlassian `accountId` of the user (not a display name or email). Use
-    /// `jira_user_search` to resolve a name or email to an `accountId`.
+    /// Atlassian `accountId` of the user (not a display name or email); on
+    /// Jira Server/Data Center, their user name. Use `jira_user_search` to
+    /// resolve a name or email to one.
     pub account_id: String,
     /// Must be set to `true` — destructive guard.
     pub confirm: bool,
@@ -2113,7 +2115,7 @@ pub struct ProjectKeyParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PriorityListParams {
     /// Only the priorities of this project (e.g., `PROJ`). All priorities when omitted.
-    /// Jira Cloud only: refused on Server and Data Center.
+    /// On Server and Data Center this needs Data Center 9 or later.
     #[serde(default)]
     pub project: Option<String>,
 }
@@ -3506,11 +3508,12 @@ impl JiraiyaServer {
 
     /// Tool: add a watcher to an issue.
     #[tool(
-        description = "Add a user (by Atlassian `accountId`, not a name or email — resolve one \
-                       with `jira_user_search`) as a watcher on a JIRA issue. \
+        description = "Add a user (by Atlassian `accountId`, or user name on Server/Data \
+                       Center; not a display name or email — resolve one with \
+                       `jira_user_search`) as a watcher on a JIRA issue. \
                        Returns YAML `{status: ok, changed}`; `changed: false` means the user \
-                       already watched the issue. An account ID Jira does not know is an \
-                       error. Mirrors `jiraiya jira watcher add`.",
+                       already watched the issue. A user Jira does not know is an error. \
+                       Mirrors `jiraiya jira watcher add`.",
         annotations(
             title = "Add Jira watcher",
             read_only_hint = false,
@@ -3534,13 +3537,14 @@ impl JiraiyaServer {
 
     /// Tool: remove a watcher from an issue.
     #[tool(
-        description = "Remove a user (by Atlassian `accountId`, not a name or email — resolve \
-                       one with `jira_user_search`) from the watchers of a JIRA \
+        description = "Remove a user (by Atlassian `accountId`, or user name on Server/Data \
+                       Center; not a display name or email — resolve one with \
+                       `jira_user_search`) from the watchers of a JIRA \
                        issue. Destructive operation: callers must explicitly pass \
                        `confirm: true` for the removal to proceed; otherwise the tool \
                        refuses with an error. Returns YAML `{status: ok, changed}`; \
-                       `changed: false` means the user was not watching the issue. An account \
-                       ID Jira does not know is an error. Mirrors `jiraiya jira watcher remove`.",
+                       `changed: false` means the user was not watching the issue. A user Jira \
+                       does not know is an error. Mirrors `jiraiya jira watcher remove`.",
         annotations(
             title = "Remove Jira watcher",
             read_only_hint = false,
@@ -4265,8 +4269,8 @@ impl JiraiyaServer {
         description = "List JIRA issue priorities (ID, name, description, default flag), or \
                        only those of one `project`: the names the Priority field and the \
                        `priority:` frontmatter take. Returns YAML. Server and Data Center give \
-                       no default flag and refuse `project`. Mirrors `jiraiya jira priority \
-                       list`.",
+                       no default flag, and list one `project`'s priorities only from Data \
+                       Center 9. Mirrors `jiraiya jira priority list`.",
         annotations(
             title = "List Jira priorities",
             read_only_hint = true,
@@ -8634,13 +8638,39 @@ mod tests {
         assert_eq!(yaml, "- id: '3'\n  name: Major\n");
         let yaml = resolution_list_yaml(&client).await.unwrap();
         assert_eq!(yaml, "- id: '1'\n  name: Fixed\n");
+    }
 
-        let err = priority_list_yaml(&client, Some("PROJ")).await.unwrap_err();
-        assert!(
-            err.to_string()
-                .starts_with("Listing one project's Jira priorities is not supported"),
-            "{err}"
-        );
+    /// One project's priorities come from `priority/page` with a PAT.
+    #[tokio::test]
+    async fn one_projects_priorities_list_with_a_pat() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/project/PROJ"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "10000", "key": "PROJ", "name": "Project"}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/priority/page"))
+            .and(wiremock::matchers::query_param("projectIds", "10000"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"id": "3", "name": "Major"}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+
+        let yaml = priority_list_yaml(&client, Some("PROJ")).await.unwrap();
+        assert_eq!(yaml, "- id: '3'\n  name: Major\n");
     }
 
     /// Drives the five discovery tool handlers end-to-end — `create_client()`

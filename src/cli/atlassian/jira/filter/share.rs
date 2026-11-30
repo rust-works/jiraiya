@@ -131,7 +131,7 @@ pub struct ShareAddCommand {
     #[arg(long, value_name = "ID")]
     pub group_id: Option<String>,
 
-    /// Shares with this user (an account ID, from `jira user search`).
+    /// Shares with this user (an account ID, or on Server/Data Center a user name, from `jira user search`).
     #[arg(long, value_name = "ACCOUNT_ID")]
     pub user: Option<String>,
 
@@ -211,7 +211,9 @@ pub struct ShareRemoveCommand {
     /// filter's permissions whenever they change.
     pub permission_id: String,
 
-    /// Removes an edit permission instead of a share.
+    /// Removes an edit permission instead of a share. On Server/Data Center an
+    /// edit permission is a share that also lets edit, so the target loses
+    /// the view it gave too.
     #[arg(long)]
     pub edit: bool,
 
@@ -421,7 +423,13 @@ fn print_shares(shares: &FilterShareList, edit: bool, out: &mut dyn std::io::Wri
     let header = if edit { "EDITABLE BY" } else { "SHARED WITH" };
     writeln!(out, "{:<id_width$}  {header}", "ID")?;
     for p in &shares.permissions {
-        writeln!(out, "{:<id_width$}  {}", p.id, p.describe())?;
+        // Server and Data Center keep editing in the share itself.
+        let can_edit = if !edit && p.edit == Some(true) {
+            " (can edit)"
+        } else {
+            ""
+        };
+        writeln!(out, "{:<id_width$}  {}{can_edit}", p.id, p.describe())?;
     }
     Ok(())
 }
@@ -538,6 +546,23 @@ mod tests {
         for (args, spec) in cases {
             assert_eq!(parse_add(args).unwrap().spec(), spec, "{args:?}");
         }
+    }
+
+    /// A Server/Data Center share that lets edit says so in the share list,
+    /// but not among the editors, where every one does.
+    #[test]
+    fn print_shares_marks_a_server_share_that_lets_edit() {
+        let mut shares = sample_shares();
+        shares.permissions[0].edit = Some(true);
+        shares.permissions[1].edit = Some(false);
+        let mut out = Vec::new();
+        print_shares(&shares, false, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(" (can edit)\n"), "{out}");
+        assert_eq!(out.matches("(can edit)").count(), 1, "{out}");
+        let mut out = Vec::new();
+        print_shares(&shares, true, &mut out).unwrap();
+        assert!(!String::from_utf8(out).unwrap().contains("(can edit)"));
     }
 
     #[test]

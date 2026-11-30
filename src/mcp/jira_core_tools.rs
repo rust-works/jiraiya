@@ -553,7 +553,7 @@ pub struct JiraUserAssignableParams {
     pub query: Option<String>,
     /// Checks one account: it is listed only if it can be assigned. This is
     /// how to check an app account, which Jira leaves out of the list. Not
-    /// with `query`.
+    /// with `query`. On Jira Server/Data Center, a user name.
     #[serde(default)]
     pub account_id: Option<String>,
     /// Maximum number of results (`0` = unlimited). Defaults to 25.
@@ -565,7 +565,8 @@ pub struct JiraUserAssignableParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct JiraUserGetParams {
     /// One or more Atlassian account IDs to resolve
-    /// (e.g. `557058:00ce7e71-9edc-47da-a0c6-f796533ae2cd`).
+    /// (e.g. `557058:00ce7e71-9edc-47da-a0c6-f796533ae2cd`), or on Jira
+    /// Server/Data Center user names.
     pub account_ids: Vec<String>,
 }
 
@@ -1996,7 +1997,10 @@ impl JiraiyaServer {
                        \"Alice Smith\", `lic` does not), and a full email address also finds its \
                        user — it is not a substring search, so give the start of a first or last \
                        name, a full email address, or another spelling if the first attempt \
-                       returns nothing.",
+                       returns nothing. On Jira Server/Data Center, users have `name` (the user \
+                       name to pass where Cloud takes an account ID) and `key` instead of \
+                       `account_id`, and `query` matches the start of a user name, display name \
+                       or email.",
         annotations(
             title = "Search Jira users",
             read_only_hint = true,
@@ -2032,8 +2036,9 @@ impl JiraiyaServer {
                        (matched against the start of each word of a display name, or a full \
                        email address); without it every assignable user is listed. \
                        `account_id` checks one account, which comes back only if it can be \
-                       assigned. `limit` defaults to 25; pass `0` for unlimited. Mirrors \
-                       `jiraiya jira user assignable`.",
+                       assigned. On Jira Server/Data Center, users have `name` instead of \
+                       `account_id`, and `account_id` takes a user name. `limit` defaults to \
+                       25; pass `0` for unlimited. Mirrors `jiraiya jira user assignable`.",
         annotations(
             title = "List assignable Jira users",
             read_only_hint = true,
@@ -2065,7 +2070,9 @@ impl JiraiyaServer {
                        in one call. Unknown, anonymised, or \
                        permission-denied IDs come back as a stub record with an `error` field \
                        (the batch never fails); deactivated accounts resolve normally with \
-                       `active: false`. Mirrors `jiraiya jira user get`.",
+                       `active: false`. On Jira Server/Data Center, give user names in \
+                       `account_ids`; records have `name` and `key` instead of `account_id`. \
+                       Mirrors `jiraiya jira user get`.",
         annotations(
             title = "Get Jira users",
             read_only_hint = true,
@@ -7617,6 +7624,49 @@ mod tests {
     }
 
     // ── run_jira_user_search ───────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn server_dc_user_search_and_get_yaml_name_users_by_user_name() {
+        let server = MockServer::start().await;
+        let fred = serde_json::json!({
+            "name": "fred",
+            "key": "JIRAUSER10100",
+            "displayName": "Fred F. User",
+            "active": true
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/search"))
+            .and(query_param("username", "fr"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([fred])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user"))
+            .and(query_param("username", "fred"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fred.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+
+        for yaml in [
+            run_jira_user_search(&client, "fr", 25).await.unwrap(),
+            run_jira_user_get(&client, &["fred".to_string()])
+                .await
+                .unwrap(),
+        ] {
+            assert!(yaml.contains("name: fred"), "{yaml}");
+            assert!(yaml.contains("key: JIRAUSER10100"), "{yaml}");
+            assert!(!yaml.contains("account_id"), "{yaml}");
+        }
+    }
 
     #[tokio::test]
     async fn run_jira_user_search_yaml_includes_account_id_and_active() {

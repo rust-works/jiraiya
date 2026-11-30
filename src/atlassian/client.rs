@@ -27,7 +27,7 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::error::{is_site_unavailable_page, summarize_body, AtlassianError};
 use crate::atlassian::jira_deployment::{
-    contains_adf, names_account_id, ServerDcGap, TRANSITION_USER_FIELD,
+    contains_adf, names_account_id, JiraUserId, ServerDcGap, TRANSITION_USER_FIELD,
 };
 use crate::atlassian::jira_types::{
     AgileBoard, AgileBoardColumn, AgileBoardColumnStatus, AgileBoardConfig,
@@ -48,7 +48,7 @@ use crate::atlassian::jira_types::{
     JiraFieldEntry, JiraFieldOption, JiraFieldOptionEntry, JiraIssue, JiraIssueCount,
     JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse,
     JiraIssueSubtasks, JiraIssueSubtasksResponse, JiraIssueType, JiraIssueTypeEntry,
-    JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListValueEntry,
+    JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListPage, JiraListValueEntry,
     JiraListValuesPage, JiraOffsetPage, JiraOffsetSearchResponse, JiraPriority, JiraProject,
     JiraProjectDetails, JiraProjectDetailsEntry, JiraProjectEntry, JiraProjectList,
     JiraProjectSearchResponse, JiraProjectStatusesEntry, JiraProjectVersion,
@@ -671,15 +671,21 @@ fn watcher_list_complete(list: &JiraWatcherList) -> bool {
     list.watchers.len() >= list.watch_count as usize
 }
 
-/// The error for a watcher change naming an account ID Jira does not know.
+/// The error for a watcher change naming a user Jira does not know: an
+/// account ID on Jira Cloud, a user name on Server and Data Center.
 ///
-/// Jira gives the same answer for an account the caller may not see, so the
-/// message says so rather than claiming the account does not exist.
-fn unknown_watcher_account(key: &str, account_id: &str) -> anyhow::Error {
+/// Jira gives the same answer for a user the caller may not see, so the
+/// message says so rather than claiming the user does not exist.
+fn unknown_watcher_account(key: &str, user: &str, kind: JiraUserId) -> anyhow::Error {
+    let instead = match kind {
+        JiraUserId::AccountId => "An account ID is not a name or an email address",
+        JiraUserId::UserName => "A user name is not a display name or an email address",
+    };
     anyhow::anyhow!(
-        "Jira found no user with the account ID `{account_id}` (or none you may see), so the \
-         watchers of {key} were not changed. An account ID is not a name or an email address: \
-         `jira user search` (MCP: `jira_user_search`) finds one"
+        "Jira found no user with the {} `{user}` (or none you may see), so the watchers of \
+         {key} were not changed. {instead}: `jira user search` (MCP: `jira_user_search`) finds \
+         one",
+        kind.noun()
     )
 }
 
@@ -14837,18 +14843,13 @@ impl AtlassianClient {
     /// On Jira Cloud this pages `GET /rest/api/3/priority/search`. That
     /// endpoint filters by project ID, so a project is first resolved with
     /// [`get_project`](Self::get_project). Server and Data Center read the
-    /// unpaged `GET /rest/api/2/priority`, which has no project filter, so a
-    /// project is refused there before anything is sent; their priorities
-    /// carry no default (`is_default` is `None`).
+    /// unpaged `GET /rest/api/2/priority`, which has no project filter, and
+    /// one project's priorities from `GET /rest/api/2/priority/page`, which
+    /// only newer Data Center (9.x) serves; their priorities carry no default
+    /// (`is_default` is `None`).
     pub async fn get_priorities(&self, project_key: Option<&str>) -> Result<Vec<JiraPriority>> {
-        if project_key.is_some() {
-            self.require_jira_cloud(
-                "Listing one project's Jira priorities",
-                ServerDcGap::CloudOnly,
-            )?;
-        }
-        let values = match self.auth_mode {
-            AuthMode::Basic => {
+        let values = match (self.auth_mode, project_key) {
+            (AuthMode::Basic, _) => {
                 let mut base = format!("{}/rest/api/3/priority/search", self.instance_url);
                 if let Some(key) = project_key {
                     let project = self.get_project(key).await?;
@@ -14857,10 +14858,11 @@ impl AtlassianClient {
                 self.get_list_values(&base, "Failed to parse JIRA priorities response")
                     .await?
             }
-            AuthMode::Bearer => {
+            (AuthMode::Bearer, None) => {
                 self.get_list_array("priority", "Failed to parse JIRA priorities response")
                     .await?
             }
+            (AuthMode::Bearer, Some(key)) => self.get_project_priorities_page(key).await?,
         };
         Ok(values
             .into_iter()
@@ -14896,6 +14898,71 @@ impl AtlassianClient {
                 is_default: v.is_default,
             })
             .collect())
+    }
+
+    /// Pages one project's priorities on Server and Data Center:
+    /// `GET /rest/api/2/priority/page?projectIds=`, with the project's ID
+    /// read first. Only newer Data Center (9.x) serves it; elsewhere Jira
+    /// answers 404, which is explained. A page is a bare array or a page
+    /// object (see [`JiraListPage`]).
+    async fn get_project_priorities_page(
+        &self,
+        project_key: &str,
+    ) -> Result<Vec<JiraListValueEntry>> {
+        let project = self.get_project(project_key).await?;
+        let mut values: Vec<JiraListValueEntry> = Vec::new();
+        let mut seen = HashSet::new();
+        loop {
+            let url = self.jira_api_url(&format!(
+                "priority/page?projectIds={}&startAt={}&maxResults={PAGE_SIZE}",
+                query_value(&project.id),
+                values.len()
+            ));
+            let response = self.get_json(&url).await?;
+            if response.status().as_u16() == 404 {
+                anyhow::bail!(
+                    "This Jira does not list one project's priorities: \
+                     `/rest/api/2/priority/page` needs Jira Data Center 9 or later. `priority \
+                     list` without a project lists every priority"
+                );
+            }
+            let page: JiraListPage = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse JIRA priorities response",
+            )
+            .await?;
+            let (page_values, last) = match page {
+                JiraListPage::Values(page_values) => {
+                    let short = page_values.len() < PAGE_SIZE as usize;
+                    (page_values, short)
+                }
+                JiraListPage::Page(page) => {
+                    let page_count = page.values.len();
+                    let last = match page.is_last {
+                        Some(is_last) => is_last || page_count == 0,
+                        None => is_last_counted_page(
+                            page_count,
+                            values.len() + page_count,
+                            page.total,
+                            page.max_results,
+                        ),
+                    };
+                    (page.values, last)
+                }
+            };
+            // A page with no priority not seen before ends it too, so a server
+            // that ignores `startAt` is not asked forever.
+            let before = values.len();
+            for value in page_values {
+                if seen.insert(value.id.clone()) {
+                    values.push(value);
+                }
+            }
+            if last || values.len() == before {
+                break;
+            }
+        }
+        Ok(values)
     }
 
     /// Reads the bare array `GET /rest/api/2/{path}` answers on Server and
@@ -15916,12 +15983,20 @@ impl AtlassianClient {
     ///
     /// Note: many tenants strip `emailAddress` from search results due to
     /// GDPR / privacy settings, even when the user has an email on file.
+    ///
+    /// Server and Data Center (`GET /rest/api/2/user/search`) take the text
+    /// as `username`, matched against the start of the user name, display
+    /// name or email. They leave inactive users out unless asked, so
+    /// `includeInactive=true` is sent to list them as Cloud does.
     pub async fn search_jira_users(
         &self,
         query: &str,
         limit: u32,
     ) -> Result<JiraUserSearchResults> {
-        self.require_jira_cloud("Searching Jira users", ServerDcGap::AccountIds)?;
+        let search_params: &[(&str, &str)] = match self.jira_user_id() {
+            JiraUserId::AccountId => &[("query", query)],
+            JiraUserId::UserName => &[("username", query), ("includeInactive", "true")],
+        };
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_results: Vec<JiraUserSearchResult> = Vec::new();
         let mut start_at: u32 = 0;
@@ -15933,14 +16008,15 @@ impl AtlassianClient {
             }
             let page_size = remaining.min(PAGE_SIZE);
 
-            let base = format!("{}/rest/api/3/user/search", self.instance_url);
+            let base = self.jira_api_url("user/search");
+            let page_size_text = page_size.to_string();
+            let start_at_text = start_at.to_string();
             let url = reqwest::Url::parse_with_params(
                 &base,
-                &[
-                    ("query", query),
-                    ("maxResults", &page_size.to_string()),
-                    ("startAt", &start_at.to_string()),
-                ],
+                search_params.iter().copied().chain([
+                    ("maxResults", page_size_text.as_str()),
+                    ("startAt", start_at_text.as_str()),
+                ]),
             )
             .context("Failed to build JIRA user search URL")?;
 
@@ -15953,15 +16029,7 @@ impl AtlassianClient {
             .await?;
 
             let page_count = page.len() as u32;
-            for entry in page {
-                all_results.push(JiraUserSearchResult {
-                    account_id: entry.account_id,
-                    display_name: entry.display_name,
-                    email_address: entry.email_address,
-                    active: entry.active,
-                    account_type: entry.account_type,
-                });
-            }
+            all_results.extend(page.into_iter().map(JiraUserSearchResult::from));
 
             // The API has no `isLast` / `next` envelope; when the page comes
             // back shorter than the page size, we've reached the end.
@@ -15994,6 +16062,16 @@ impl AtlassianClient {
     /// of 100 is read alone, since it answers an account check and often fills
     /// the limit; otherwise the other nine pages up to the thousandth user are
     /// read at once. Users are kept in page order, each once.
+    ///
+    /// Server and Data Center serve the same paths under `/rest/api/2`, with
+    /// `username` for both the query and the one-user check (`account_id`
+    /// holds a user name there). `username` matches the start of a user name,
+    /// display name or email, so a check keeps only the user whose name it
+    /// is. Their 7.6 and 8.20 references document `startAt`, but 9.12 and
+    /// 9.17 document neither it nor more than 100 users a page, so pages are
+    /// read one after another, ending at a short page, at the thousandth user,
+    /// or at a page that brings no user not already seen (a server that
+    /// ignores `startAt` sends the first page again).
     pub async fn search_assignable_jira_users(
         &self,
         scope: &AssignableScope,
@@ -16001,7 +16079,6 @@ impl AtlassianClient {
         account_id: Option<&str>,
         limit: u32,
     ) -> Result<JiraUserSearchResults> {
-        self.require_jira_cloud("Searching assignable Jira users", ServerDcGap::AccountIds)?;
         let (endpoint, scope_param) = match scope {
             AssignableScope::Issue(key) => {
                 let key = key.trim();
@@ -16017,17 +16094,25 @@ impl AtlassianClient {
                 keys => ("multiProjectSearch", ("projectKeys", keys.join(","))),
             },
         };
-        let base = format!(
-            "{}/rest/api/3/user/assignable/{endpoint}",
-            self.instance_url
-        );
-        let mut params = vec![scope_param];
-        if let Some(query) = query.filter(|q| !q.trim().is_empty()) {
-            params.push(("query", query.to_string()));
-        }
+        let base = self.jira_api_url(&format!("user/assignable/{endpoint}"));
+        let kind = self.jira_user_id();
+        let query = query.filter(|q| !q.trim().is_empty());
         let account_id = account_id.map(str::trim).filter(|id| !id.is_empty());
-        if let Some(account_id) = account_id {
-            params.push(("accountId", account_id.to_string()));
+        let mut params = vec![scope_param];
+        match kind {
+            JiraUserId::AccountId => {
+                if let Some(query) = query {
+                    params.push(("query", query.to_string()));
+                }
+                if let Some(account_id) = account_id {
+                    params.push(("accountId", account_id.to_string()));
+                }
+            }
+            JiraUserId::UserName => {
+                if let Some(text) = account_id.or(query) {
+                    params.push(("username", text.to_string()));
+                }
+            }
         }
         let effective_limit = if limit == 0 {
             usize::MAX
@@ -16035,35 +16120,64 @@ impl AtlassianClient {
             limit as usize
         };
 
+        // Adds a page's users not seen before (only the checked user, for a
+        // check on Server/Data Center), and returns how many users of the page
+        // were new and how many are kept.
         let mut users: Vec<JiraUserSearchResult> = Vec::new();
         let mut seen = HashSet::new();
         let mut add = |page: Vec<JiraUserSearchEntry>| {
+            let mut fresh = 0;
             for entry in page {
                 if users.len() >= effective_limit {
                     break;
                 }
-                if seen.insert(entry.account_id.clone()) {
-                    users.push(JiraUserSearchResult {
-                        account_id: entry.account_id,
-                        display_name: entry.display_name,
-                        email_address: entry.email_address,
-                        active: entry.active,
-                        account_type: entry.account_type,
-                    });
+                let user = JiraUserSearchResult::from(entry);
+                if !seen.insert(user.id().to_string()) {
+                    continue;
+                }
+                fresh += 1;
+                let wanted = match (kind, account_id) {
+                    (JiraUserId::UserName, Some(name)) => kind.matches(user.id(), name),
+                    _ => true,
+                };
+                if wanted {
+                    users.push(user);
                 }
             }
-            users.len() >= effective_limit
+            (fresh, users.len())
         };
 
-        let full = add(self.assignable_users_page(&base, &params, 0).await?);
-        // One account ID matches one user at most, so the first page answers it.
-        if !full && account_id.is_none() {
-            let rest = (PAGE_SIZE..ASSIGNABLE_RANGE)
-                .step_by(PAGE_SIZE as usize)
-                .map(|start_at| self.assignable_users_page(&base, &params, start_at));
-            for page in futures::future::join_all(rest).await {
-                if add(page?) {
-                    break;
+        let first = self.assignable_users_page(&base, &params, 0).await?;
+        let first_count = first.len() as u32;
+        let (_, kept) = add(first);
+        match kind {
+            // One account ID matches one user at most, so the first page
+            // answers it.
+            JiraUserId::AccountId if kept < effective_limit && account_id.is_none() => {
+                let rest = (PAGE_SIZE..ASSIGNABLE_RANGE)
+                    .step_by(PAGE_SIZE as usize)
+                    .map(|start_at| self.assignable_users_page(&base, &params, start_at));
+                for page in futures::future::join_all(rest).await {
+                    if add(page?).1 >= effective_limit {
+                        break;
+                    }
+                }
+            }
+            JiraUserId::AccountId => {}
+            JiraUserId::UserName => {
+                let mut start_at = first_count;
+                let mut done = kept >= effective_limit
+                    || first_count < PAGE_SIZE
+                    || (account_id.is_some() && kept > 0);
+                while !done && start_at < ASSIGNABLE_RANGE {
+                    let page = self.assignable_users_page(&base, &params, start_at).await?;
+                    let page_count = page.len() as u32;
+                    let (fresh, kept) = add(page);
+                    done = kept >= effective_limit
+                        || page_count < PAGE_SIZE
+                        || fresh == 0
+                        || (account_id.is_some() && kept > 0);
+                    start_at += page_count;
                 }
             }
         }
@@ -16209,11 +16323,17 @@ impl AtlassianClient {
     /// than an `Err`, so a batch lookup never aborts for one bad ID. A `401`
     /// (bad credentials) is a hard error worth surfacing. Deactivated accounts
     /// come back from Atlassian as a real `200` record with `active: false`.
+    ///
+    /// Server and Data Center read `GET /rest/api/2/user?username=`, so
+    /// `account_id` holds a user name there; a stub record echoes it as
+    /// `name`.
     pub async fn get_jira_user(&self, account_id: &str) -> Result<JiraUserRecord> {
-        self.require_jira_cloud("Reading a Jira user", ServerDcGap::AccountIds)?;
-        let base = format!("{}/rest/api/3/user", self.instance_url);
-        let url = reqwest::Url::parse_with_params(&base, &[("accountId", account_id)])
-            .context("Failed to build JIRA user get URL")?;
+        let kind = self.jira_user_id();
+        let url = reqwest::Url::parse_with_params(
+            &self.jira_api_url("user"),
+            &[(kind.param(), account_id)],
+        )
+        .context("Failed to build JIRA user get URL")?;
 
         let response = self.get_json(url.as_str()).await?;
         let status = response.status();
@@ -16225,6 +16345,8 @@ impl AtlassianClient {
                 .context("Failed to parse JIRA user get response")?;
             return Ok(JiraUserRecord {
                 account_id: entry.account_id,
+                name: entry.name,
+                key: entry.key,
                 display_name: entry.display_name,
                 email_address: entry.email_address,
                 active: Some(entry.active),
@@ -16240,8 +16362,14 @@ impl AtlassianClient {
 
         let code = status.as_u16();
         let body = response.text().await.unwrap_or_default();
+        let (account_id, name) = match kind {
+            JiraUserId::AccountId => (account_id.to_string(), None),
+            JiraUserId::UserName => (String::new(), Some(account_id.to_string())),
+        };
         Ok(JiraUserRecord {
-            account_id: account_id.to_string(),
+            account_id,
+            name,
+            key: None,
             display_name: None,
             email_address: None,
             active: None,
@@ -18588,9 +18716,9 @@ impl AtlassianClient {
         Ok(())
     }
 
-    /// Lists watchers on a JIRA issue.
+    /// Lists watchers on a JIRA issue. On Server and Data Center they have a
+    /// user `name` and `key` rather than an account ID.
     pub async fn get_watchers(&self, key: &str) -> Result<JiraWatcherList> {
-        self.require_jira_cloud("Listing Jira watchers", ServerDcGap::AccountIds)?;
         let url = format!("{}/watchers", self.issue_url(key)?);
 
         let response = self.get_json(&url).await?;
@@ -18618,9 +18746,10 @@ impl AtlassianClient {
         })
     }
 
-    /// Adds a user as a watcher on a JIRA issue.
+    /// Adds a user as a watcher on a JIRA issue: an account ID on Jira Cloud,
+    /// a user name on Server and Data Center, sent as a JSON string either
+    /// way.
     pub async fn add_watcher(&self, key: &str, account_id: &str) -> Result<()> {
-        self.require_jira_cloud("Adding a Jira watcher", ServerDcGap::AccountIds)?;
         let url = format!("{}/watchers", self.issue_url(key)?);
 
         let body = serde_json::json!(account_id);
@@ -18632,12 +18761,13 @@ impl AtlassianClient {
         Ok(())
     }
 
-    /// Removes a user from watchers on a JIRA issue.
+    /// Removes a user from watchers on a JIRA issue: `accountId=` on Jira
+    /// Cloud, `username=` on Server and Data Center.
     pub async fn remove_watcher(&self, key: &str, account_id: &str) -> Result<()> {
-        self.require_jira_cloud("Removing a Jira watcher", ServerDcGap::AccountIds)?;
         let url = format!(
-            "{}/watchers?accountId={}",
+            "{}/watchers?{}={}",
             self.issue_url(key)?,
+            self.jira_user_id().param(),
             query_value(account_id)
         );
 
@@ -18658,8 +18788,13 @@ impl AtlassianClient {
     /// allowed to see them all), the add is sent and the watcher count read
     /// again to tell whether it changed anything.
     pub async fn add_watcher_if_absent(&self, key: &str, account_id: &str) -> Result<bool> {
+        let kind = self.jira_user_id();
         let before = self.get_watchers(key).await?;
-        if before.watchers.iter().any(|w| w.account_id == account_id) {
+        if before
+            .watchers
+            .iter()
+            .any(|w| kind.matches(w.id(), account_id))
+        {
             return Ok(false);
         }
         if let Err(err) = self.add_watcher(key, account_id).await {
@@ -18682,14 +18817,18 @@ impl AtlassianClient {
     /// them all), the removal is sent and the watcher count read again to tell
     /// whether it changed anything.
     pub async fn remove_watcher_if_present(&self, key: &str, account_id: &str) -> Result<bool> {
+        let kind = self.jira_user_id();
         let before = self.get_watchers(key).await?;
-        let listed = before.watchers.iter().any(|w| w.account_id == account_id);
+        let listed = before
+            .watchers
+            .iter()
+            .any(|w| kind.matches(w.id(), account_id));
         let complete = watcher_list_complete(&before);
         if !listed && complete {
             // The list settles that nothing is to be removed; the lookup only
             // tells a mistyped account ID apart, so its own failure is moot.
             if matches!(self.jira_account_exists(account_id).await, Ok(Some(false))) {
-                return Err(unknown_watcher_account(key, account_id));
+                return Err(unknown_watcher_account(key, account_id, kind));
             }
             return Ok(false);
         }
@@ -18720,7 +18859,7 @@ impl AtlassianClient {
         );
         if account_suspect && matches!(self.jira_account_exists(account_id).await, Ok(Some(false)))
         {
-            return unknown_watcher_account(key, account_id);
+            return unknown_watcher_account(key, account_id, self.jira_user_id());
         }
         err
     }
@@ -18757,6 +18896,8 @@ impl AtlassianClient {
                         display_name: text(v, "displayName"),
                         email_address: v["emailAddress"].as_str().map(str::to_string),
                         account_id: text(v, "accountId"),
+                        name: v["name"].as_str().map(str::to_string),
+                        key: v["key"].as_str().map(str::to_string),
                     })
                     .collect()
             })
@@ -18817,14 +18958,17 @@ impl AtlassianClient {
         Ok(true)
     }
 
-    /// Whether Jira knows an account ID (`GET /rest/api/3/user?accountId=`):
-    /// `Some(false)` when it answers 404 or 400, `None` when the answer says
-    /// neither (for example, no permission to see users).
+    /// Whether Jira knows an account ID (`GET /rest/api/3/user?accountId=`),
+    /// or on Server and Data Center a user name (`GET
+    /// /rest/api/2/user?username=`): `Some(false)` when it answers 404 or
+    /// 400, `None` when the answer says neither (for example, no permission
+    /// to see users).
     async fn jira_account_exists(&self, account_id: &str) -> Result<Option<bool>> {
-        self.require_jira_cloud("Checking a Jira account ID", ServerDcGap::AccountIds)?;
-        let base = format!("{}/rest/api/3/user", self.instance_url);
-        let url = reqwest::Url::parse_with_params(&base, &[("accountId", account_id)])
-            .context("Failed to build JIRA user get URL")?;
+        let url = reqwest::Url::parse_with_params(
+            &self.jira_api_url("user"),
+            &[(self.jira_user_id().param(), account_id)],
+        )
+        .context("Failed to build JIRA user get URL")?;
         let response = self.get_json(url.as_str()).await?;
         Self::ensure_credentials_accepted(&response)?;
         let status = response.status();
@@ -18866,10 +19010,11 @@ impl AtlassianClient {
         Ok(identity)
     }
 
-    /// Verifies authentication by fetching the current user.
+    /// Verifies authentication by fetching the current user
+    /// (`GET /rest/api/3/myself`, or `/rest/api/2/myself` on Server and Data
+    /// Center, where the user has a `name` and `key` and no account ID).
     pub async fn get_myself(&self) -> Result<JiraUser> {
-        self.require_jira_cloud("Reading your Jira account", ServerDcGap::AccountIds)?;
-        let url = format!("{}/rest/api/3/myself", self.instance_url);
+        let url = self.jira_api_url("myself");
 
         let response = self
             .get_json(&url)
@@ -20093,6 +20238,671 @@ mod server_dc_tests {
             meta.fields["customfield_10100"].allowed_values,
             ["Red", "Blue"]
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod server_dc_user_tests {
+    //! Users, watchers and one project's priorities on Server and Data Center
+    //! (a personal access token): the v2 requests and the user model without
+    //! account IDs, in the shapes of Atlassian's Jira 9.12 REST reference.
+    use super::*;
+    use wiremock::matchers::{body_json, method, path, query_param, query_param_is_missing};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    fn pat(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            &server.uri(),
+            &AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// A user as the 9.12 reference shows one: a user name and key, no
+    /// account ID.
+    fn user(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "self": format!("https://jira.example.com/rest/api/2/user?username={name}"),
+            "key": format!("JIRAUSER-{name}"),
+            "name": name,
+            "emailAddress": format!("{name}@example.com"),
+            "displayName": format!("{name} User"),
+            "active": true,
+            "deleted": false,
+            "timeZone": "Australia/Sydney",
+            "locale": "en_AU"
+        })
+    }
+
+    fn users(prefix: &str, count: usize) -> serde_json::Value {
+        serde_json::Value::Array((0..count).map(|i| user(&format!("{prefix}{i}"))).collect())
+    }
+
+    /// Every request `server` received, as `METHOD /path?query`.
+    async fn sent(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let query = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                format!("{} {}{query}", r.method, r.url.path())
+            })
+            .collect()
+    }
+
+    async fn assert_only_v2(server: &MockServer) {
+        let sent = sent(server).await;
+        assert!(sent.iter().all(|r| r.contains(" /rest/api/2/")), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn myself_reads_v2_and_keeps_the_user_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(user("fred")))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let me = pat(&server).get_myself().await.unwrap();
+        assert_eq!(me.display_name, "fred User");
+        assert_eq!(me.account_id, "");
+        assert_eq!(me.name.as_deref(), Some("fred"));
+        assert_eq!(me.key.as_deref(), Some("JIRAUSER-fred"));
+        assert_eq!(me.id(), "fred");
+        let json = serde_json::to_value(&me).unwrap();
+        assert!(json.get("accountId").is_none(), "{json}");
+        assert_eq!(json["name"], "fred");
+        assert_eq!(json["key"], "JIRAUSER-fred");
+    }
+
+    #[tokio::test]
+    async fn user_search_sends_username_and_asks_for_inactive_users() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/search"))
+            .and(query_param("username", "fr"))
+            .and(query_param("includeInactive", "true"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "25"))
+            .and(query_param_is_missing("query"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([user("fred"), user("frank")])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let found = pat(&server).search_jira_users("fr", 25).await.unwrap();
+        assert_eq!(found.count, 2);
+        assert_eq!(found.users[0].name.as_deref(), Some("fred"));
+        assert_eq!(found.users[0].key.as_deref(), Some("JIRAUSER-fred"));
+        assert_eq!(found.users[0].id(), "fred");
+        assert!(found.users[0].account_id.is_empty());
+        let json = serde_json::to_value(&found).unwrap();
+        assert!(json["users"][0].get("account_id").is_none(), "{json}");
+        assert_eq!(json["users"][1]["name"], "frank");
+    }
+
+    #[tokio::test]
+    async fn user_search_pages_by_start_at() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/search"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users("a", 100)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/search"))
+            .and(query_param("startAt", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users("b", 1)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let found = pat(&server).search_jira_users("x", 0).await.unwrap();
+        assert_eq!(found.count, 101);
+        assert_eq!(found.users[100].id(), "b0");
+    }
+
+    #[tokio::test]
+    async fn user_get_reads_by_username_and_stubs_an_unknown_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user"))
+            .and(query_param("username", "fred"))
+            .and(query_param_is_missing("accountId"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(user("fred")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user"))
+            .and(query_param("username", "ghost"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "errorMessages": ["The user named 'ghost' does not exist"],
+                "errors": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = pat(&server);
+        let found = client
+            .get_jira_users(&["fred".to_string(), "ghost".to_string()])
+            .await
+            .unwrap();
+        let [fred, ghost] = found.users.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(fred.id(), "fred");
+        assert_eq!(fred.key.as_deref(), Some("JIRAUSER-fred"));
+        assert_eq!(fred.active, Some(true));
+        assert!(fred.error.is_none());
+        assert_eq!(ghost.account_id, "");
+        assert_eq!(ghost.name.as_deref(), Some("ghost"));
+        assert_eq!(ghost.id(), "ghost");
+        assert!(ghost.error.is_some());
+        let json = serde_json::to_value(ghost).unwrap();
+        assert!(json.get("account_id").is_none(), "{json}");
+        assert_eq!(json["name"], "ghost");
+    }
+
+    /// The query of each assignable-user request, with `startAt`.
+    async fn assignable_starts(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().starts_with("/rest/api/2/user/assignable/"))
+            .map(|r| {
+                r.url
+                    .query_pairs()
+                    .find(|(k, _)| k == "startAt")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn assignable_users_of_an_issue_send_the_query_as_username() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .and(query_param("issueKey", "PROJ-1"))
+            .and(query_param("username", "fr"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "100"))
+            .and(query_param_is_missing("query"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([user("fred"), user("frank")])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let found = pat(&server)
+            .search_assignable_jira_users(
+                &AssignableScope::Issue("PROJ-1".to_string()),
+                Some("fr"),
+                None,
+                25,
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.count, 2);
+        assert_eq!(found.users[1].id(), "frank");
+        assert_only_v2(&server).await;
+    }
+
+    #[tokio::test]
+    async fn assignable_users_of_several_projects_list_everyone_without_a_query() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/multiProjectSearch"))
+            .and(query_param("projectKeys", "ALPHA,BETA"))
+            .and(query_param_is_missing("username"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users("u", 3)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let found = pat(&server)
+            .search_assignable_jira_users(
+                &AssignableScope::Projects(vec!["ALPHA".to_string(), "BETA".to_string()]),
+                Some("  "),
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.count, 3);
+    }
+
+    /// `username` matches the start of a name there, so a check of one user
+    /// keeps only the user whose name it is, in any case.
+    #[tokio::test]
+    async fn an_assignable_check_keeps_only_the_named_user() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .and(query_param("project", "PROJ"))
+            .and(query_param("username", "Fred"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([user("freddie"), user("fred")])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = pat(&server);
+        let scope = AssignableScope::Projects(vec!["PROJ".to_string()]);
+        let found = client
+            .search_assignable_jira_users(&scope, Some("ignored"), Some(" Fred "), 25)
+            .await
+            .unwrap();
+        assert_eq!(found.count, 1);
+        assert_eq!(found.users[0].id(), "fred");
+    }
+
+    #[tokio::test]
+    async fn an_assignable_check_reads_on_until_the_user_or_the_end() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users("fred", 100)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .and(query_param("startAt", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json({
+                let mut page = users("zed", 99);
+                page.as_array_mut().unwrap().push(user("fred"));
+                page
+            }))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // The full page that has the user ends the check.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .and(query_param("startAt", "200"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users("x", 1)))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let found = pat(&server)
+            .search_assignable_jira_users(
+                &AssignableScope::Issue("PROJ-1".to_string()),
+                None,
+                Some("fred"),
+                25,
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.count, 1);
+        assert_eq!(found.users[0].id(), "fred");
+    }
+
+    #[tokio::test]
+    async fn assignable_users_page_by_start_at_until_a_short_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users("a", 100)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .and(query_param("startAt", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users("b", 50)))
+            .mount(&server)
+            .await;
+
+        let client = pat(&server);
+        let scope = AssignableScope::Issue("PROJ-1".to_string());
+        let found = client
+            .search_assignable_jira_users(&scope, None, None, 0)
+            .await
+            .unwrap();
+        assert_eq!(found.count, 150);
+        assert_eq!(assignable_starts(&server).await, ["0", "100"]);
+
+        // A limit the first page fills reads nothing more.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users("a", 100)))
+            .mount(&server)
+            .await;
+        let found = client
+            .search_assignable_jira_users(&scope, None, None, 2)
+            .await
+            .unwrap();
+        assert_eq!(found.count, 2);
+        assert_eq!(assignable_starts(&server).await, ["0"]);
+    }
+
+    /// Data Center 9 documents no `startAt` for this search, so a server
+    /// that ignores it sends the first page again, which ends the listing.
+    #[tokio::test]
+    async fn assignable_users_stop_at_a_page_with_no_new_user() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users("a", 100)))
+            .mount(&server)
+            .await;
+
+        let found = pat(&server)
+            .search_assignable_jira_users(
+                &AssignableScope::Issue("PROJ-1".to_string()),
+                None,
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.count, 100);
+        assert_eq!(assignable_starts(&server).await, ["0", "100"]);
+    }
+
+    /// The watchers of `PROJ-1` as the 9.12 reference shows them.
+    async fn mount_watchers(server: &MockServer, names: &[&str]) {
+        let watchers: Vec<serde_json::Value> = names
+            .iter()
+            .map(|name| {
+                serde_json::json!({
+                    "self": format!("https://jira.example.com/rest/api/2/user?username={name}"),
+                    "name": name,
+                    "displayName": format!("{name} User"),
+                    "active": true
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/PROJ-1/watchers"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "self": "https://jira.example.com/rest/api/2/issue/PROJ-1/watchers",
+                "isWatching": false,
+                "watchCount": names.len(),
+                "watchers": watchers
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn watchers_are_listed_by_user_name() {
+        let server = MockServer::start().await;
+        mount_watchers(&server, &["fred", "alice"]).await;
+
+        let list = pat(&server).get_watchers("PROJ-1").await.unwrap();
+        assert_eq!(list.watch_count, 2);
+        let ids: Vec<&str> = list.watchers.iter().map(JiraUser::id).collect();
+        assert_eq!(ids, ["fred", "alice"]);
+        assert_only_v2(&server).await;
+    }
+
+    #[tokio::test]
+    async fn a_watcher_is_added_by_user_name_unless_already_watching() {
+        let server = MockServer::start().await;
+        mount_watchers(&server, &["fred"]).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/watchers"))
+            .and(body_json(serde_json::json!("alice")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = pat(&server);
+        assert!(client
+            .add_watcher_if_absent("PROJ-1", "alice")
+            .await
+            .unwrap());
+        // User names are compared ignoring case, as Jira compares them.
+        assert!(!client
+            .add_watcher_if_absent("PROJ-1", "FRED")
+            .await
+            .unwrap());
+        assert_only_v2(&server).await;
+    }
+
+    #[tokio::test]
+    async fn a_watcher_is_removed_by_user_name() {
+        let server = MockServer::start().await;
+        mount_watchers(&server, &["fred"]).await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/2/issue/PROJ-1/watchers"))
+            .and(query_param("username", "fred"))
+            .and(query_param_is_missing("accountId"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        assert!(pat(&server)
+            .remove_watcher_if_present("PROJ-1", "fred")
+            .await
+            .unwrap());
+    }
+
+    /// A user Jira does not know is named as a user name, not an account ID.
+    #[tokio::test]
+    async fn an_unknown_watcher_is_explained_by_user_name() {
+        let server = MockServer::start().await;
+        mount_watchers(&server, &["fred"]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user"))
+            .and(query_param("username", "ghost"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/watchers"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = pat(&server);
+        for err in [
+            client
+                .remove_watcher_if_present("PROJ-1", "ghost")
+                .await
+                .unwrap_err(),
+            client
+                .add_watcher_if_absent("PROJ-1", "ghost")
+                .await
+                .unwrap_err(),
+        ] {
+            let message = err.to_string();
+            assert!(
+                message.starts_with("Jira found no user with the user name `ghost`"),
+                "{message}"
+            );
+            assert!(
+                message.contains("A user name is not a display name"),
+                "{message}"
+            );
+        }
+        assert_only_v2(&server).await;
+    }
+
+    async fn mount_project(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/project/PROJ"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10000",
+                "key": "PROJ",
+                "name": "Project"
+            })))
+            .mount(server)
+            .await;
+    }
+
+    fn priority(id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "self": format!("https://jira.example.com/rest/api/2/priority/{id}"),
+            "statusColor": "#009900",
+            "description": "Major loss of function.",
+            "iconUrl": "https://jira.example.com/images/icons/priorities/major.png",
+            "name": format!("P{id}"),
+            "id": id
+        })
+    }
+
+    fn priorities(count: usize) -> serde_json::Value {
+        serde_json::Value::Array((0..count).map(|i| priority(&i.to_string())).collect())
+    }
+
+    /// The `startAt` of each `priority/page` request.
+    async fn priority_starts(server: &MockServer) -> Vec<String> {
+        let requests: Vec<Request> = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/rest/api/2/priority/page")
+            .map(|r| {
+                r.url
+                    .query_pairs()
+                    .find(|(k, _)| k == "startAt")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn one_projects_priorities_read_priority_page_by_project_id() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/priority/page"))
+            .and(query_param("projectIds", "10000"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "100"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([priority("1"), priority("3")])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let list = pat(&server).get_priorities(Some("PROJ")).await.unwrap();
+        let names: Vec<&str> = list.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["P1", "P3"]);
+        assert_eq!(list[0].is_default, None);
+        assert_only_v2(&server).await;
+    }
+
+    #[tokio::test]
+    async fn one_projects_priorities_read_a_page_object_to_its_last_page() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/priority/page"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0, "maxResults": 1, "total": 2, "isLast": false,
+                "values": [priority("1")]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/priority/page"))
+            .and(query_param("startAt", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 1, "maxResults": 1, "total": 2,
+                "values": [priority("2")]
+            })))
+            .mount(&server)
+            .await;
+
+        let list = pat(&server).get_priorities(Some("PROJ")).await.unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(priority_starts(&server).await, ["0", "1"]);
+
+        // A page object that says it is the last ends the listing.
+        server.reset().await;
+        mount_project(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/priority/page"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "isLast": true,
+                "values": [priority("1")]
+            })))
+            .mount(&server)
+            .await;
+        let list = pat(&server).get_priorities(Some("PROJ")).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(priority_starts(&server).await, ["0"]);
+    }
+
+    #[tokio::test]
+    async fn one_projects_priorities_stop_at_a_page_with_nothing_new() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/priority/page"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(priorities(100)))
+            .mount(&server)
+            .await;
+
+        let list = pat(&server).get_priorities(Some("PROJ")).await.unwrap();
+        assert_eq!(list.len(), 100);
+        assert_eq!(priority_starts(&server).await, ["0", "100"]);
+    }
+
+    #[tokio::test]
+    async fn one_projects_priorities_on_an_older_jira_say_what_is_needed() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/priority/page"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = pat(&server)
+            .get_priorities(Some("PROJ"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Jira Data Center 9 or later"), "{err}");
+        assert!(err.contains("without a project"), "{err}");
+
+        // Any other failure keeps Jira's answer.
+        server.reset().await;
+        mount_project(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/priority/page"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let err = pat(&server).get_priorities(Some("PROJ")).await.unwrap_err();
+        assert!(format!("{err:#}").contains("500"), "{err:#}");
     }
 }
 
