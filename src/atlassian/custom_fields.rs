@@ -17,6 +17,7 @@ use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDoc
 use crate::atlassian::document::CustomFieldSection;
 use crate::atlassian::jira_label::check_label;
 use crate::atlassian::jira_types::{EditMeta, EditMetaField};
+use crate::atlassian::jira_write::is_account_id;
 
 #[cfg(test)]
 use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
@@ -29,7 +30,8 @@ use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
 ///   (`YYYY-MM-DD`) and datetimes are checked before anything is sent;
 ///   rich-text fields take JFM. Array fields take a YAML sequence or a
 ///   comma-separated string (elements trimmed, empties dropped); a label
-///   cannot contain spaces.
+///   cannot contain spaces. A user-valued custom field takes an account ID
+///   (a list of them for a multi-user field), never a display name.
 /// - **Sections** must reference rich-text fields; their markdown is
 ///   converted to validated ADF via [`markdown_to_validated_adf`].
 ///
@@ -307,10 +309,11 @@ pub fn convert_textarea_string_values(
 /// Whether a value for `field` can be expressed in a JFM document, that is,
 /// whether [`resolve_custom_fields`] can build its API value.
 ///
-/// Comments, worklogs, attachments, issue links, users and other structured
-/// fields have their own commands and cannot.
+/// A user-valued custom field can, by account ID (issue #374). Comments,
+/// worklogs, attachments, issue links, the assignee and reporter, and other
+/// structured fields have their own commands and cannot.
 pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
-    if field.is_adf_rich_text() {
+    if field.is_adf_rich_text() || user_field(field).is_some() {
         return true;
     }
     match field.schema.kind.as_str() {
@@ -332,12 +335,18 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// reads `{...}` as a ready-made payload and anything else as a key, a date
 /// field takes `YYYY-MM-DD`, a datetime field a date and time with an offset
 /// (sent in JIRA's own form), and text and option fields take it as written.
-/// A labels field rejects a label containing whitespace, as JIRA would.
+/// A labels field rejects a label containing whitespace, as JIRA would. A
+/// user-valued custom field takes account IDs; see [`user_value`].
 fn scalar_to_api_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
     id: &str,
 ) -> Result<serde_json::Value> {
+    match user_field(field) {
+        Some(UserField::Single) => return user_value(value, field),
+        Some(UserField::Multi) => return user_list_value(value, field),
+        None => {}
+    }
     let kind = field.schema.kind.as_str();
     let custom = field.schema.custom.as_deref();
     match (kind, custom) {
@@ -396,10 +405,160 @@ fn scalar_to_api_value(
         ("date", _) => date_value(value, field),
         ("datetime", _) => datetime_value(value, field),
         ("string", _) => yaml_to_json(value),
-        (other, _) => Err(anyhow!(
-            "Unsupported field type '{other}' for '{}'; custom field writes currently support option, textfield, number, date, issue-link, and arrays of options, strings/labels, components, or versions",
+        ("user", _) => Err(anyhow!(
+            "Unsupported field type 'user' for '{}'; only user-valued custom fields can be set \
+             this way. Set the assignee or reporter with `--assignee` or `--reporter` (in a \
+             document, `assignee_account_id`)",
             field.name
         )),
+        (other, _) => Err(anyhow!(
+            "Unsupported field type '{other}' for '{}'; custom field writes currently support option, textfield, number, date, issue-link, user (by account ID), and arrays of options, strings/labels, components, versions, or users",
+            field.name
+        )),
+    }
+}
+
+/// Which user-valued custom field `field` is, if it is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserField {
+    /// One user, such as a user picker: `{"accountId": ...}`.
+    Single,
+    /// A list of users, such as a multi-user picker: `[{"accountId": ...}]`.
+    Multi,
+}
+
+/// The kind of user-valued custom field `field` is, or `None` when it is not
+/// one. The system user fields (the assignee and reporter) are not: they have
+/// their own options, which check and look up more.
+fn user_field(field: &EditMetaField) -> Option<UserField> {
+    field.schema.custom.as_ref()?;
+    match (field.schema.kind.as_str(), field.schema.items.as_deref()) {
+        ("user", _) => Some(UserField::Single),
+        ("array", Some("user")) => Some(UserField::Multi),
+        _ => None,
+    }
+}
+
+/// A user-valued field given a value that names no account ID.
+///
+/// That is a display name, a mapping with a `name` and no `account_id`, or
+/// text that is not shaped like an account ID. A user is never looked up by
+/// name, so nothing is sent. A document write skips such a value with a
+/// warning instead.
+#[derive(Debug)]
+pub struct UserWithoutAccountId {
+    /// The field's name.
+    pub field: String,
+    /// The text given in place of an account ID, or `None` for a mapping
+    /// with no `account_id`.
+    pub given: Option<String>,
+}
+
+impl std::fmt::Display for UserWithoutAccountId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let field = &self.field;
+        match &self.given {
+            Some(text) => write!(f, "user field '{field}': {text:?} is not an account ID")?,
+            None => write!(f, "user field '{field}': the user has no `account_id`")?,
+        }
+        write!(
+            f,
+            ", and a user is not looked up by display name. Give the account ID, alone or as \
+             `{{name: ..., account_id: ...}}`; `jira user search` (MCP: `jira_user_search`) \
+             finds it"
+        )
+    }
+}
+
+impl std::error::Error for UserWithoutAccountId {}
+
+/// The warning a document write or create gives when it skips the
+/// `custom_fields:` entry `name` for a [`UserWithoutAccountId`].
+pub(crate) fn user_without_account_id_warning(name: &str) -> String {
+    format!(
+        "`{name}` names a user without an account ID, and a user is not looked up by display \
+         name; give the account ID in `account_id`. The document's value was skipped"
+    )
+}
+
+/// A user picker's value, `{"accountId": ...}`, from an account ID (see
+/// [`account_id_of`]). Null or empty text clears the field.
+fn user_value(value: &serde_norway::Value, field: &EditMetaField) -> Result<serde_json::Value> {
+    match value {
+        serde_norway::Value::Null => Ok(serde_json::Value::Null),
+        serde_norway::Value::String(s) if s.trim().is_empty() => Ok(serde_json::Value::Null),
+        _ => Ok(serde_json::json!({ "accountId": account_id_of(value, field)? })),
+    }
+}
+
+/// A multi-user field's value, a list of `{"accountId": ...}`: from a YAML
+/// sequence, text written as one (`[a, b]`), comma-separated text, or a single
+/// user. Null or empty text empties the field.
+fn user_list_value(
+    value: &serde_norway::Value,
+    field: &EditMetaField,
+) -> Result<serde_json::Value> {
+    use serde_norway::Value as Y;
+    let users = match value {
+        Y::Null => Vec::new(),
+        Y::Sequence(users) => users.clone(),
+        Y::String(s) => match flow_collection(s) {
+            Some(Y::Sequence(users)) => users,
+            Some(user @ Y::Mapping(_)) => vec![user],
+            _ => s
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(|part| Y::String(part.to_string()))
+                .collect(),
+        },
+        other => vec![other.clone()],
+    };
+    users
+        .iter()
+        .map(|user| Ok(serde_json::json!({ "accountId": account_id_of(user, field)? })))
+        .collect::<Result<Vec<_>>>()
+        .map(serde_json::Value::Array)
+}
+
+/// The account ID one user value names: a mapping's `account_id` (as a read
+/// writes it) or `accountId` (Jira's own key), or text shaped like an account
+/// ID. Text written as a flow mapping (`{account_id: ...}`) is read as that
+/// mapping, and an all-digit ID written without quotes is taken as text.
+///
+/// # Errors
+///
+/// [`UserWithoutAccountId`] when the value names no account ID, such as a
+/// display name; another error when it is not a user value at all.
+fn account_id_of(value: &serde_norway::Value, field: &EditMetaField) -> Result<String> {
+    use serde_norway::Value as Y;
+    let without = |given: Option<String>| -> anyhow::Error {
+        UserWithoutAccountId {
+            field: field.name.clone(),
+            given,
+        }
+        .into()
+    };
+    let text = match value {
+        Y::String(s) => match flow_collection(s) {
+            Some(user @ Y::Mapping(_)) => return account_id_of(&user, field),
+            _ => s.trim().to_string(),
+        },
+        Y::Number(n) => n.to_string(),
+        Y::Mapping(user) => match user.get("account_id").or_else(|| user.get("accountId")) {
+            Some(Y::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            Some(Y::Number(n)) => n.to_string(),
+            _ => return Err(without(None)),
+        },
+        _ => bail!(
+            "expected an account ID, or a mapping with `account_id`, for user field '{}'",
+            field.name
+        ),
+    };
+    if is_account_id(&text) {
+        Ok(text)
+    } else {
+        Err(without(Some(text)))
     }
 }
 
@@ -490,7 +649,8 @@ fn unsupported_array(field: &EditMetaField, items: &str) -> anyhow::Error {
     };
     anyhow!(
         "Unsupported field type 'array of {items}' for '{}'; array fields can be set when they \
-         hold options, strings/labels, components, or versions{instead}",
+         hold options, strings/labels, components, versions, or users (a custom field, by \
+         account ID){instead}",
         field.name
     )
 }
@@ -1746,6 +1906,7 @@ content:
         let msg = format!("{err:#}");
         assert!(msg.contains("Unsupported field type 'user'"));
         assert!(msg.contains("Reporter"));
+        assert!(msg.contains("`--reporter`"), "{msg}");
     }
 
     #[test]
@@ -2455,5 +2616,235 @@ content:
         assert!(msg.contains("Acceptance Criteria"));
         assert!(msg.contains("ADF nesting validation"));
         assert!(msg.contains("`expand` cannot be a child of `panel`"));
+    }
+
+    // ── user-valued custom fields (issue #374) ────────────────
+
+    /// Invented account IDs.
+    const CAROL_ID: &str = "123456:00000000-0000-0000-0000-00000000000d";
+    const DAN_ID: &str = "123456:00000000-0000-0000-0000-00000000000e";
+    /// An all-digit account ID, which YAML reads as a number when unquoted.
+    const ERIN_ID: &str = "5570581234";
+
+    const USER_PICKER: &str = "com.atlassian.jira.plugin.system.customfieldtypes:userpicker";
+    const MULTI_USER_PICKER: &str =
+        "com.atlassian.jira.plugin.system.customfieldtypes:multiuserpicker";
+
+    /// A screen with a user picker (`Reviewer`) and a multi-user picker
+    /// (`Approvers`).
+    fn user_meta() -> EditMeta {
+        let mut editmeta = meta_with_schema(
+            "customfield_20",
+            "Reviewer",
+            EditMetaSchema {
+                kind: "user".to_string(),
+                custom: Some(USER_PICKER.to_string()),
+                ..EditMetaSchema::default()
+            },
+        );
+        editmeta.fields.insert(
+            "customfield_21".to_string(),
+            EditMetaField {
+                name: "Approvers".to_string(),
+                schema: EditMetaSchema {
+                    kind: "array".to_string(),
+                    items: Some("user".to_string()),
+                    custom: Some(MULTI_USER_PICKER.to_string()),
+                    ..EditMetaSchema::default()
+                },
+                allowed_values: Vec::new(),
+                required: false,
+            },
+        );
+        editmeta
+    }
+
+    /// The API value of `yaml` for the `user_meta` field `name`.
+    fn user_payload(name: &str, yaml: &str) -> Result<serde_json::Value> {
+        let value: serde_norway::Value = serde_norway::from_str(yaml).unwrap();
+        let scalars = BTreeMap::from([(name.to_string(), value)]);
+        let mut out = resolve_custom_fields(&scalars, &[], &user_meta())?;
+        Ok(out.pop_first().unwrap().1)
+    }
+
+    #[test]
+    fn custom_user_fields_take_document_values_and_system_ones_do_not() {
+        let editmeta = user_meta();
+        assert!(accepts_document_value(&editmeta.fields["customfield_20"]));
+        assert!(accepts_document_value(&editmeta.fields["customfield_21"]));
+        for schema in [
+            EditMetaSchema {
+                kind: "user".to_string(),
+                system: Some("assignee".to_string()),
+                ..EditMetaSchema::default()
+            },
+            EditMetaSchema {
+                kind: "array".to_string(),
+                items: Some("user".to_string()),
+                ..EditMetaSchema::default()
+            },
+        ] {
+            let editmeta = meta_with_schema("f", "F", schema);
+            assert!(!accepts_document_value(&editmeta.fields["f"]));
+        }
+    }
+
+    #[test]
+    fn a_user_picker_is_sent_by_account_id() {
+        let wanted = serde_json::json!({ "accountId": CAROL_ID });
+        for yaml in [
+            // As a read writes it, with the name ignored.
+            format!("{{name: Someone Else, account_id: '{CAROL_ID}'}}"),
+            // Jira's own key, and the ID alone, padded.
+            format!("{{accountId: '{CAROL_ID}'}}"),
+            format!("' {CAROL_ID} '"),
+            // A flow mapping written as text, as `--set-field` gives it.
+            format!("'{{account_id: \"{CAROL_ID}\"}}'"),
+        ] {
+            assert_eq!(user_payload("Reviewer", &yaml).unwrap(), wanted, "{yaml}");
+        }
+        // An all-digit ID written without quotes reads as a number.
+        assert_eq!(
+            user_payload("Reviewer", &format!("{{account_id: {ERIN_ID}}}")).unwrap(),
+            serde_json::json!({ "accountId": ERIN_ID })
+        );
+        assert_eq!(
+            user_payload("Reviewer", ERIN_ID).unwrap(),
+            serde_json::json!({ "accountId": ERIN_ID })
+        );
+    }
+
+    #[test]
+    fn a_user_picker_is_cleared_by_null_or_empty_text() {
+        for yaml in ["~", "''", "'  '"] {
+            assert_eq!(
+                user_payload("Reviewer", yaml).unwrap(),
+                serde_json::Value::Null,
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_multi_user_picker_is_sent_as_a_list_of_account_ids() {
+        let both = serde_json::json!([{ "accountId": CAROL_ID }, { "accountId": DAN_ID }]);
+        for yaml in [
+            format!("[{{name: Carol, account_id: '{CAROL_ID}'}}, {{accountId: '{DAN_ID}'}}]"),
+            format!("['{CAROL_ID}', '{DAN_ID}']"),
+            // Text, as `--set-field` gives it: a flow list or comma-separated.
+            format!("'[{CAROL_ID}, {DAN_ID}]'"),
+            format!("'{CAROL_ID}, {DAN_ID},'"),
+        ] {
+            assert_eq!(user_payload("Approvers", &yaml).unwrap(), both, "{yaml}");
+        }
+        let one = serde_json::json!([{ "accountId": CAROL_ID }]);
+        for yaml in [
+            format!("{{account_id: '{CAROL_ID}'}}"),
+            format!("'{{account_id: \"{CAROL_ID}\"}}'"),
+            format!("'{CAROL_ID}'"),
+        ] {
+            assert_eq!(user_payload("Approvers", &yaml).unwrap(), one, "{yaml}");
+        }
+        assert_eq!(
+            user_payload("Approvers", ERIN_ID).unwrap(),
+            serde_json::json!([{ "accountId": ERIN_ID }])
+        );
+        for yaml in ["~", "''", "[]"] {
+            assert_eq!(
+                user_payload("Approvers", yaml).unwrap(),
+                serde_json::json!([]),
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_user_named_without_an_account_id_is_refused() {
+        for (name, yaml, given) in [
+            ("Reviewer", "Carol Example", Some("Carol Example")),
+            ("Reviewer", "carol", Some("carol")),
+            ("Reviewer", "{name: Carol Example}", None),
+            ("Reviewer", "{name: Carol Example, account_id: ''}", None),
+            (
+                "Reviewer",
+                "{account_id: Carol Example}",
+                Some("Carol Example"),
+            ),
+            ("Approvers", "[Carol Example]", Some("Carol Example")),
+            ("Approvers", "Carol, Dan", Some("Carol")),
+            ("Approvers", "[{displayName: Dan Example}]", None),
+        ] {
+            let err = user_payload(name, yaml).unwrap_err();
+            let without = err
+                .downcast_ref::<UserWithoutAccountId>()
+                .unwrap_or_else(|| panic!("{yaml}: {err:#}"));
+            assert_eq!(without.field, name);
+            assert_eq!(without.given.as_deref(), given, "{yaml}");
+        }
+        let err = user_payload("Reviewer", "Carol Example").unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "Failed to convert custom field 'Reviewer' (customfield_20) to API value: user \
+             field 'Reviewer': \"Carol Example\" is not an account ID, and a user is not \
+             looked up by display name. Give the account ID, alone or as `{name: ..., \
+             account_id: ...}`; `jira user search` (MCP: `jira_user_search`) finds it"
+        );
+        let err = user_payload("Reviewer", "{name: Carol Example}").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("user field 'Reviewer': the user has no `account_id`"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_user_value_that_is_not_one_is_refused() {
+        for (name, yaml) in [
+            ("Reviewer", "true"),
+            ("Reviewer", "[a, b]"),
+            ("Approvers", "[[a]]"),
+        ] {
+            let err = user_payload(name, yaml).unwrap_err();
+            assert!(
+                err.downcast_ref::<UserWithoutAccountId>().is_none(),
+                "{yaml}"
+            );
+            assert!(
+                format!("{err:#}").contains(&format!(
+                    "expected an account ID, or a mapping with `account_id`, for user field \
+                     '{name}'"
+                )),
+                "{yaml}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_field_takes_an_account_id_for_a_user_field() {
+        assert_eq!(
+            resolve_set_field(&format!("Reviewer={CAROL_ID}"), &user_meta()).unwrap(),
+            serde_json::json!({ "accountId": CAROL_ID })
+        );
+        assert_eq!(
+            resolve_set_field(&format!("Approvers={CAROL_ID},{DAN_ID}"), &user_meta()).unwrap(),
+            serde_json::json!([{ "accountId": CAROL_ID }, { "accountId": DAN_ID }])
+        );
+        assert_eq!(
+            resolve_set_field("Reviewer=", &user_meta()).unwrap(),
+            serde_json::Value::Null
+        );
+        let err = resolve_set_field("Reviewer=Carol Example", &user_meta()).unwrap_err();
+        assert!(
+            err.downcast_ref::<UserWithoutAccountId>().is_some(),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn the_warning_for_a_user_without_an_account_id_names_the_entry() {
+        assert_eq!(
+            user_without_account_id_warning("Reviewer"),
+            "`Reviewer` names a user without an account ID, and a user is not looked up by \
+             display name; give the account ID in `account_id`. The document's value was skipped"
+        );
     }
 }

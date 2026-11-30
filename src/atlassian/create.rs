@@ -18,6 +18,7 @@ use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HIST
 use crate::atlassian::confluence_write::{check_frontmatter_keys, same_site};
 use crate::atlassian::custom_fields::{
     accepts_document_value, merge_set_field_overrides, on_create_screen, resolve_custom_fields,
+    user_without_account_id_warning, UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, ConfluenceFrontmatter, CustomFieldSection,
@@ -716,7 +717,16 @@ async fn plan_document_custom_fields(
             // No field or several: the resolver says which.
             _ => {}
         }
-        for (id, payload) in resolve_custom_fields(&one, &[], screen).map_err(on_create_screen)? {
+        let resolved = match resolve_custom_fields(&one, &[], screen) {
+            Ok(resolved) => resolved,
+            // A user named without an account ID is not looked up.
+            Err(err) if err.downcast_ref::<UserWithoutAccountId>().is_some() => {
+                plan.warnings.push(user_without_account_id_warning(name));
+                continue;
+            }
+            Err(err) => return Err(on_create_screen(err)),
+        };
+        for (id, payload) in resolved {
             plan.add(create, name, id, payload)?;
         }
     }
@@ -1836,6 +1846,11 @@ mod tests {
                 "reporter": field("Reporter", "user", None),
                 "customfield_1": field("Team notes", "string", None),
                 "parent": field("Parent", "issuelink", None),
+                "customfield_20": {"name": "Reviewer", "schema": {"type": "user",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:userpicker"}},
+                "customfield_21": {"name": "Approvers", "schema": {"type": "array",
+                    "items": "user",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:multiuserpicker"}},
             }),
         )
         .await;
@@ -1916,6 +1931,88 @@ mod tests {
                 "not set, as a document cannot set fields of their types: \
                  `Attachment`, `Reporter`",
             ]
+        );
+    }
+
+    /// Invented account IDs of the users in the create tests (issue #374).
+    const CAROL_ID: &str = "123456:00000000-0000-0000-0000-00000000000d";
+    const DAN_ID: &str = "123456:00000000-0000-0000-0000-00000000000e";
+
+    #[tokio::test]
+    async fn plan_sets_user_fields_by_account_id() {
+        // Issue #374: as a read of another issue writes them.
+        let (plan, _server) = plan(
+            &format!(
+                "custom_fields:\n  Reviewer:\n    name: Carol Example\n    account_id: \
+                 {CAROL_ID}\n  Approvers:\n  - name: Dan Example\n    account_id: {DAN_ID}\n"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({
+                "customfield_20": {"accountId": CAROL_ID},
+                "customfield_21": [{"accountId": DAN_ID}]
+            })
+        );
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[tokio::test]
+    async fn plan_skips_a_user_named_without_an_account_id_with_a_warning() {
+        let (plan, _server) = plan(
+            "custom_fields:\n  Reviewer: Carol Example\n  Approvers:\n  - name: Dan Example\n",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(
+            plan.warnings,
+            ["Approvers", "Reviewer"].map(user_without_account_id_warning)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_set_field_user_must_be_an_account_id() {
+        let (planned, _server) = plan(
+            "custom_fields:\n  Reviewer: Carol Example\n",
+            &[
+                ("Reviewer", CAROL_ID),
+                ("Approvers", &format!("{CAROL_ID},{DAN_ID}")),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&planned.fields).unwrap(),
+            serde_json::json!({
+                "customfield_20": {"accountId": CAROL_ID},
+                "customfield_21": [{"accountId": CAROL_ID}, {"accountId": DAN_ID}]
+            })
+        );
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+
+        // An explicit value must apply, so a name is an error, not a warning.
+        let err = plan("", &[("Reviewer", "Carol Example")])
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<UserWithoutAccountId>().is_some(),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_user_value_in_a_create_document_is_an_error() {
+        let err = plan("custom_fields:\n  Reviewer: [a, b]\n", &[])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expected an account ID, or a mapping with `account_id`"),
+            "{err:#}"
         );
     }
 

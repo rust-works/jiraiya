@@ -73,8 +73,10 @@ pub struct WriteCommand {
     /// multiple times. VALUE is text, read by the field's type: a number
     /// field takes a number, rich-text fields take JFM markdown, and array
     /// fields (labels, components, versions) take comma-separated values
-    /// (`Labels=a,b,c`) or a list (`Labels=[a, b]`). An empty VALUE clears
-    /// the field. Overrides values
+    /// (`Labels=a,b,c`) or a list (`Labels=[a, b]`), and a user-valued
+    /// custom field takes an account ID (a list of them for a multi-user
+    /// field), never a display name. An empty VALUE clears the field.
+    /// Overrides values
     /// from the frontmatter `custom_fields:` map for the same name. Setting
     /// the description this way needs `--no-content` (or no FILE), since a
     /// document's body is the description.
@@ -1253,6 +1255,68 @@ mod tests {
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_set_field_sets_user_fields_by_account_id() {
+        // Issue #374. The account IDs are invented.
+        let (carol, dan) = (
+            "123456:00000000-0000-0000-0000-00000000000d",
+            "123456:00000000-0000-0000-0000-00000000000e",
+        );
+        let types = "com.atlassian.jira.plugin.system.customfieldtypes";
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "fields": {
+                        "customfield_20": {"name": "Reviewer", "schema": {"type": "user",
+                            "custom": format!("{types}:userpicker")}},
+                        "customfield_21": {"name": "Approvers", "schema": {"type": "array",
+                            "items": "user", "custom": format!("{types}:multiuserpicker")}}
+                    }
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "fields": {
+                    "customfield_20": {"accountId": carol},
+                    "customfield_21": [{"accountId": carol}, {"accountId": dan}]
+                }
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut c = cmd("PROJ-1");
+        c.no_content = true;
+        c.set_fields = vec![
+            format!("Reviewer={carol}"),
+            format!("Approvers=[{carol}, {dan}]"),
+        ];
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+
+        // A display name is refused, and nothing more is sent.
+        let mut c = cmd("PROJ-1");
+        c.no_content = true;
+        c.set_fields = vec!["Reviewer=Carol Example".to_string()];
+        let err = c
+            .execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"Carol Example\" is not an account ID"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

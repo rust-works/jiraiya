@@ -83,8 +83,9 @@ pub struct ExecuteCommand {
 
     /// Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can
     /// be used multiple times. VALUE is text, read by the field's type (a
-    /// number field takes a number). Array fields accept comma-separated
-    /// values (`Labels=a,b,c`) or a list (`Labels=[a, b]`).
+    /// number field takes a number, a user-valued custom field an account
+    /// ID). Array fields accept comma-separated values (`Labels=a,b,c`) or a
+    /// list (`Labels=[a, b]`).
     /// Names resolve against the transition's screen fields.
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
@@ -965,6 +966,39 @@ mod tests {
         )
         .await
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_execute_transition_sets_a_user_field_by_account_id() {
+        // Issue #374. The account ID is invented.
+        let id = "123456:00000000-0000-0000-0000-00000000000d";
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({
+                "customfield_20": {"name": "Reviewer", "schema": {"type": "user",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:userpicker"}}
+            }),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "transition": {"id": "21"},
+                "fields": {"customfield_20": {"accountId": id}}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let set_fields = vec![format!("Reviewer={id}")];
+        run_execute_transition(&client, "PROJ-1", "Resolve", &set_fields, None, None)
+            .await
+            .unwrap();
     }
 
     /// A comment on a transition with a screen rides in the transition, with

@@ -20,7 +20,8 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::custom_fields::{
-    accepts_document_value, on_edit_screen, resolve_custom_fields,
+    accepts_document_value, on_edit_screen, resolve_custom_fields, user_without_account_id_warning,
+    UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, user_account,
@@ -737,10 +738,7 @@ async fn plan_reporter(
 /// 24-character hexadecimal form). A display name put there is refused here,
 /// before Jira answers with an error that does not say why.
 pub(crate) fn check_account_id(key: &str, id: &str) -> Result<()> {
-    let charset = id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'));
-    if !charset || !id.chars().any(|c| c.is_ascii_digit()) {
+    if !is_account_id(id) {
         // Only the assignee is also looked up by its display name.
         let instead = match key {
             "assignee_account_id" => {
@@ -755,6 +753,14 @@ pub(crate) fn check_account_id(key: &str, id: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether `id` has the shape of an Atlassian account ID: letters, digits,
+/// `:`, `-` and `_`, with at least one digit. See [`check_account_id`].
+pub(crate) fn is_account_id(id: &str) -> bool {
+    id.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
+        && id.chars().any(|c| c.is_ascii_digit())
 }
 
 /// The most users the site-wide lookup of an `assignee` reads: the thousand
@@ -960,8 +966,16 @@ async fn plan_custom_fields(
             (id.to_string(), empty)
         } else {
             let one = BTreeMap::from([(name.clone(), value.clone())]);
-            let resolved = resolve_custom_fields(&one, &[], editmeta).map_err(on_edit_screen)?;
-            single(resolved, name)?
+            match resolve_custom_fields(&one, &[], editmeta) {
+                Ok(resolved) => single(resolved, name)?,
+                // A user named without an account ID, as a document read
+                // before account IDs were given has them, is not looked up.
+                Err(err) if err.downcast_ref::<UserWithoutAccountId>().is_some() => {
+                    plan.warnings.push(user_without_account_id_warning(name));
+                    continue;
+                }
+                Err(err) => return Err(on_edit_screen(err)),
+            }
         };
         if id == "description" {
             bail!("`{name}` is the description; edit the document body, not `custom_fields`");
@@ -1614,8 +1628,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_changed_user_field_is_skipped_with_a_warning() {
-        // Writing a user from a document is not supported: a changed value is
+    async fn a_changed_user_field_without_a_custom_type_is_skipped_with_a_warning() {
+        // A user field with no custom type is a system one, such as the
+        // assignee's, which has frontmatter of its own: a changed value is
         // reported, not sent.
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1643,6 +1658,116 @@ mod tests {
                 "`Reviewer` cannot be written from a document (field type `user`); the \
               document's value was skipped"
             ]
+        );
+    }
+
+    // ── setting user-valued custom fields (issue #374) ────────
+
+    /// Mounts an edit screen with the user picker `Reviewer` and the
+    /// multi-user picker `Approvers` of [`issue_with_users`].
+    async fn mount_user_editmeta(server: &MockServer) {
+        let customfieldtypes = "com.atlassian.jira.plugin.system.customfieldtypes";
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "customfield_20": {"name": "Reviewer", "schema": {"type": "user",
+                        "custom": format!("{customfieldtypes}:userpicker")}},
+                    "customfield_21": {"name": "Approvers", "schema": {"type": "array",
+                        "items": "user",
+                        "custom": format!("{customfieldtypes}:multiuserpicker")}}
+                }
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_changed_user_field_is_sent_by_account_id() {
+        let server = MockServer::start().await;
+        mount_user_editmeta(&server).await;
+        let doc = document(
+            &format!(
+                "{UNCHANGED}custom_fields:\n  Reviewer:\n    name: Dan Example\n    \
+                 account_id: {DAN_ID}\n  Approvers:\n  - name: Carol Example\n    \
+                 account_id: {CAROL_ID}\n"
+            ),
+            "Body\n",
+        );
+        let plan = plan_against(&server, &doc, &issue_with_users()).await;
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(
+            plan.fields,
+            BTreeMap::from([
+                (
+                    "customfield_20".to_string(),
+                    serde_json::json!({"accountId": DAN_ID})
+                ),
+                (
+                    "customfield_21".to_string(),
+                    serde_json::json!([{"accountId": CAROL_ID}])
+                ),
+            ])
+        );
+        let reviewer = &plan.changes["customfield_20"];
+        // The preview leads with the ID, which is what changes.
+        assert!(reviewer.from.contains(CAROL_ID), "{}", reviewer.from);
+        assert!(reviewer.to.contains(DAN_ID), "{}", reviewer.to);
+    }
+
+    #[tokio::test]
+    async fn an_emptied_user_field_is_cleared() {
+        let server = MockServer::start().await;
+        mount_user_editmeta(&server).await;
+        let doc = document(
+            &format!("{UNCHANGED}custom_fields:\n  Reviewer: ~\n  Approvers: []\n"),
+            "Body\n",
+        );
+        let plan = plan_against(&server, &doc, &issue_with_users()).await;
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(
+            plan.fields,
+            BTreeMap::from([
+                ("customfield_20".to_string(), serde_json::Value::Null),
+                ("customfield_21".to_string(), serde_json::json!([])),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_user_named_without_an_account_id_is_skipped_with_a_warning() {
+        // A display name is never looked up. A document read before account
+        // IDs were given, whose name went stale, keeps writing.
+        let server = MockServer::start().await;
+        mount_user_editmeta(&server).await;
+        let doc = document(
+            &format!(
+                "{UNCHANGED}custom_fields:\n  Reviewer: Carol New Name\n  Approvers:\n  \
+                 - name: Dan Example\n  - name: Someone Else\n"
+            ),
+            "Body\n",
+        );
+        let plan = plan_against(&server, &doc, &issue_with_users()).await;
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(
+            plan.warnings,
+            ["Approvers", "Reviewer"].map(user_without_account_id_warning)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_user_value_in_a_document_is_an_error() {
+        let server = MockServer::start().await;
+        mount_user_editmeta(&server).await;
+        let doc = document(
+            &format!("{UNCHANGED}custom_fields:\n  Reviewer: [a, b]\n"),
+            "Body\n",
+        );
+        let err = plan(&server, &doc).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expected an account ID, or a mapping with `account_id`"),
+            "{err:#}"
         );
     }
 
