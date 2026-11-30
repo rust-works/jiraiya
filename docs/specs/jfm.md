@@ -441,11 +441,13 @@ cannot clear the reporter (`jira write --reporter ""` can, where the project
 allows an issue without one). The account ID is checked as the assignee's is.
 
 Jira lets a user change the reporter only with the **Modify Reporter** project
-permission, and only when the Reporter field is on the issue's screen. It
-refuses otherwise with `Field 'reporter' cannot be set. It is not on the
-appropriate screen, or unknown.`, which names neither cause, so the write fails
-with an error that names both and quotes Jira's message. The same applies to
-`--reporter` and the `reporter` parameter.
+permission, and only when the Reporter field is on the issue's screen. A
+changed `reporter_account_id` is therefore checked against the edit screen,
+which lists the field only when it can be set, and refused before anything is
+sent when it is not there, so a dry run fails too. When Jira itself refuses a
+reporter (`Field 'reporter' cannot be set. It is not on the appropriate screen,
+or unknown.`, which names neither cause), the error names both and quotes
+Jira's message. That also applies to `--reporter` and the `reporter` parameter.
 
 An emptied `parent` (`parent: ''`, or a bare `parent:`) removes the parent,
 taking a story out of its epic, as `jira link parent --remove` does; the dry run
@@ -526,11 +528,13 @@ the create sends the account ID and ignores the name, without looking it up. A
 value that cannot be an account ID is rejected, as on a write.
 
 The same document has `reporter_account_id`, which the create sends as the
-reporter when the project's create screen has the Reporter field. When the
-screen lacks it, as it can for a user without the Modify Reporter permission,
-the create goes ahead with a warning and Jira gives the new issue its default
-reporter, so a document read from someone else's issue can still be created
-again. A `reporter` name is never looked up.
+reporter when the project's create screen has the Reporter field. So a new
+issue created from a document read from another issue gets that issue's
+reporter, not you; remove or empty `reporter_account_id` to keep Jira's default.
+When the screen lacks the field, as it does for a user without the Modify
+Reporter permission, or cannot be read, the create goes ahead with a warning
+and Jira gives the new issue its default reporter. A `reporter` name is never
+looked up.
 
 An empty value is the same as an absent one. A document read with
 `--all-fields` carries many fields a new issue cannot be given. A
