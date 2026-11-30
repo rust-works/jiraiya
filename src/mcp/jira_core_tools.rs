@@ -27,12 +27,12 @@ use crate::atlassian::custom_fields::{
 };
 use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
 use crate::atlassian::jira_types::{
-    EditMeta, JiraCreatedIssue, JiraTransition, JiraVisibility, JiraVisibilityType,
+    EditMeta, FieldSelection, JiraCreatedIssue, JiraTransition, JiraVisibility, JiraVisibilityType,
 };
 use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::transition_fields::resolve_transition_fields;
-use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
 
 use super::catalogue_cache::CatalogueCache;
 use super::content_input::{require_content_input, resolve_content_input};
@@ -58,6 +58,18 @@ pub struct JiraReadParams {
     /// window — the assistant can then read the file with offset/limit.
     #[serde(default)]
     pub output_file: Option<String>,
+    /// Fields to include beyond the standard ones, each a field ID (e.g.
+    /// `customfield_10088`, `duedate`) or name (e.g. `Acceptance Criteria`).
+    /// They appear under `custom_fields:` in the frontmatter (rich-text ones
+    /// as body sections); with `format = "adf"` the result is a JSON object of
+    /// the description and each field, keyed by field ID. Mirrors
+    /// `jiraiya jira read --fields`.
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
+    /// Include every field that has a value on the issue. Cannot be combined
+    /// with `fields`. Mirrors `jiraiya jira read --all-fields`.
+    #[serde(default)]
+    pub all_fields: Option<bool>,
 }
 
 /// Parameters for the `jira_search` tool.
@@ -83,10 +95,18 @@ pub struct JiraSearchParams {
     /// Maximum number of results. Defaults to 20; `0` means unlimited.
     #[serde(default)]
     pub limit: Option<u32>,
-    /// Additional fields to request (informational; standard fields are
-    /// always returned).
+    /// Fields to return for each issue on top of the standard ones (key,
+    /// summary, status, issue type, assignee, priority, labels), each a field
+    /// ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `Story Points`).
+    /// They come back under each issue's `custom_fields` with their ID, name
+    /// and raw value.
     #[serde(default)]
     pub fields: Option<Vec<String>>,
+    /// When true, returns only `count:`, Jira's estimate of how many issues
+    /// match, without fetching them; `limit` and `fields` are ignored. Jira
+    /// rejects a query with no restriction (e.g. a bare `ORDER BY`) here.
+    #[serde(default)]
+    pub count: Option<bool>,
 }
 
 /// Parameters for the `jira_create` tool.
@@ -511,9 +531,15 @@ async fn run_jira_read(
     key: &str,
     format: ReadFormat,
     output_file: Option<&str>,
+    selection: FieldSelection,
 ) -> Result<String> {
-    let issue = client.get_issue(key).await?;
-    let rendered = render_jira_issue(&issue, instance_url, &format)?;
+    let standard = matches!(selection, FieldSelection::Standard);
+    let issue = client.get_issue_with_fields(key, selection).await?;
+    let rendered = if standard || !matches!(format, ReadFormat::Adf) {
+        render_jira_issue(&issue, instance_url, &format)?
+    } else {
+        issue_fields_json(&issue)?
+    };
     match output_file {
         Some(path) => write_to_file_yaml(path, &rendered, format.label()),
         None => Ok(rendered),
@@ -540,10 +566,35 @@ fn render_jira_issue(
     }
 }
 
-/// Searches JIRA issues and returns the result as YAML.
-async fn run_jira_search(client: &AtlassianClient, jql: &str, limit: u32) -> Result<String> {
-    let result = client.search_issues(jql, limit).await?;
+/// The field selection of a `jira_read` call: `fields` and `all_fields`
+/// exclude each other, and neither means the standard fields.
+fn read_selection(fields: Option<&[String]>, all_fields: bool) -> Result<FieldSelection> {
+    let fields = fields.filter(|f| f.iter().any(|e| !e.trim().is_empty()));
+    match (fields, all_fields) {
+        (Some(_), true) => anyhow::bail!("Pass either `fields` or `all_fields`, not both"),
+        (Some(fields), false) => Ok(FieldSelection::Named(fields.to_vec())),
+        (None, true) => Ok(FieldSelection::All),
+        (None, false) => Ok(FieldSelection::Standard),
+    }
+}
+
+/// Searches JIRA issues and returns the result as YAML. `fields` (IDs or
+/// names) are resolved to IDs and returned in each issue's `custom_fields`.
+async fn run_jira_search(
+    client: &AtlassianClient,
+    jql: &str,
+    limit: u32,
+    fields: &[String],
+) -> Result<String> {
+    let fields = client.resolve_field_ids(fields).await?;
+    let result = client.search_issues(jql, limit, &fields).await?;
     yaml_result(&result)
+}
+
+/// Estimates how many issues match `jql` and returns `count:` as YAML.
+async fn run_jira_count(client: &AtlassianClient, jql: &str) -> Result<String> {
+    let count = client.count_issues(jql).await?;
+    yaml_result(&count)
 }
 
 /// Creates a JIRA issue and returns the new issue key as YAML.
@@ -1288,13 +1339,20 @@ impl JiraiyaServer {
                        to that path and the tool returns a short YAML summary \
                        (path/bytes/format) — useful for large issues. Assignee/reporter and \
                        other people fields are Atlassian account IDs — resolve them to \
-                       display names with `jira_user_get`."
+                       display names with `jira_user_get`. `fields` adds fields by ID or name \
+                       (e.g. `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
+                       adds every field with a value; with `format = \"adf\"` either returns a \
+                       JSON object of the description and each field, keyed by field ID. \
+                       Mirrors `jiraiya jira read`."
     )]
     pub async fn jira_read(
         &self,
         Parameters(params): Parameters<JiraReadParams>,
     ) -> Result<CallToolResult, McpError> {
         let format = ReadFormat::parse(params.format.as_deref()).map_err(tool_error)?;
+        let selection =
+            read_selection(params.fields.as_deref(), params.all_fields.unwrap_or(false))
+                .map_err(tool_error)?;
         let (client, instance_url) = create_client().map_err(tool_error)?;
         let text = run_jira_read(
             &client,
@@ -1302,6 +1360,7 @@ impl JiraiyaServer {
             &params.key,
             format,
             params.output_file.as_deref(),
+            selection,
         )
         .await
         .map_err(tool_error)?;
@@ -1313,18 +1372,18 @@ impl JiraiyaServer {
                        `project = PROJ AND status = Open ORDER BY created DESC`; dates are \
                        `YYYY-MM-DD`). Returns matching issues as YAML. Provide either a raw `jql` \
                        string, or the convenience filters `project` / `assignee` / `status` (ANDed \
-                       together, and not combinable with `jql`) — one of the two is required. `limit` defaults to 20; pass `0` for \
-                       unlimited. To list issues on a board or sprint instead, use \
-                       `jira_board_issues` / `jira_sprint_issues`.")]
+                       together, and not combinable with `jql`) — one of the two is required. \
+                       `limit` defaults to 20; pass `0` for unlimited. `fields` adds fields to \
+                       each issue by ID or name (e.g. `[\"duedate\", \"parent\", \"Story \
+                       Points\"]`), returned under its `custom_fields`. `count: true` returns only \
+                       Jira's estimate of the number of matches (`count:`), which needs a \
+                       restricted query. To list issues on a board or sprint instead, use \
+                       `jira_board_issues` / `jira_sprint_issues`. Mirrors `jiraiya jira search`.")]
     pub async fn jira_search(
         &self,
         Parameters(params): Parameters<JiraSearchParams>,
     ) -> Result<CallToolResult, McpError> {
         let limit = params.limit.unwrap_or(20);
-        // `fields` is accepted but not forwarded: the underlying API only
-        // returns the standard set. Keep it on the schema so callers can
-        // grow into richer selections later without a breaking change.
-        let _ = params.fields;
         // Reuse the CLI's JQL builder so both surfaces assemble identical
         // queries from a raw `jql` or the project/assignee/status filters.
         let jql = crate::cli::atlassian::jira::search::build_jql_from_filters(
@@ -1340,9 +1399,13 @@ impl JiraiyaServer {
             ))
         })?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
-        let text = run_jira_search(&client, &jql, limit)
-            .await
-            .map_err(tool_error)?;
+        let text = if params.count.unwrap_or(false) {
+            run_jira_count(&client, &jql).await
+        } else {
+            let fields = params.fields.unwrap_or_default();
+            run_jira_search(&client, &jql, limit, &fields).await
+        }
+        .map_err(tool_error)?;
         ok_text(text)
     }
 
@@ -1826,9 +1889,16 @@ mod tests {
         mount_issue_response(&server, "PROJ-1", sample_issue_body()).await;
         let client = mock_client(&server.uri());
 
-        let rendered = run_jira_read(&client, &server.uri(), "PROJ-1", ReadFormat::Jfm, None)
-            .await
-            .unwrap();
+        let rendered = run_jira_read(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            ReadFormat::Jfm,
+            None,
+            FieldSelection::Standard,
+        )
+        .await
+        .unwrap();
         assert!(rendered.contains("key: PROJ-1"));
         assert!(rendered.contains("summary: Sample"));
         assert!(rendered.contains("Hello from JIRA"));
@@ -1840,9 +1910,16 @@ mod tests {
         mount_issue_response(&server, "PROJ-1", sample_issue_body()).await;
         let client = mock_client(&server.uri());
 
-        let json = run_jira_read(&client, &server.uri(), "PROJ-1", ReadFormat::Adf, None)
-            .await
-            .unwrap();
+        let json = run_jira_read(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            ReadFormat::Adf,
+            None,
+            FieldSelection::Standard,
+        )
+        .await
+        .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["type"], "doc");
     }
@@ -1861,9 +1938,16 @@ mod tests {
         .await;
         let client = mock_client(&server.uri());
 
-        let json = run_jira_read(&client, &server.uri(), "PROJ-2", ReadFormat::Adf, None)
-            .await
-            .unwrap();
+        let json = run_jira_read(
+            &client,
+            &server.uri(),
+            "PROJ-2",
+            ReadFormat::Adf,
+            None,
+            FieldSelection::Standard,
+        )
+        .await
+        .unwrap();
         assert_eq!(json.trim(), "null");
     }
 
@@ -1877,9 +1961,16 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
 
-        let err = run_jira_read(&client, &server.uri(), "NOPE-1", ReadFormat::Jfm, None)
-            .await
-            .unwrap_err();
+        let err = run_jira_read(
+            &client,
+            &server.uri(),
+            "NOPE-1",
+            ReadFormat::Jfm,
+            None,
+            FieldSelection::Standard,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("404"));
     }
 
@@ -1899,6 +1990,7 @@ mod tests {
             "PROJ-1",
             ReadFormat::Jfm,
             Some(path_str),
+            FieldSelection::Standard,
         )
         .await
         .unwrap();
@@ -1930,6 +2022,7 @@ mod tests {
             "PROJ-1",
             ReadFormat::Adf,
             Some(path_str),
+            FieldSelection::Standard,
         )
         .await
         .unwrap();
@@ -1952,6 +2045,7 @@ mod tests {
             "PROJ-1",
             ReadFormat::Jfm,
             Some("/nonexistent_dir_zxq/out.md"),
+            FieldSelection::Standard,
         )
         .await
         .unwrap_err();
@@ -2020,9 +2114,16 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
 
-        let err = run_jira_read(&client, &server.uri(), "PROJ-1", ReadFormat::Jfm, None)
-            .await
-            .unwrap_err();
+        let err = run_jira_read(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            ReadFormat::Jfm,
+            None,
+            FieldSelection::Standard,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("Failed to parse ADF"),
             "got: {err}"
@@ -2047,7 +2148,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let yaml = run_jira_search(&client, "project = PROJ", 20)
+        let yaml = run_jira_search(&client, "project = PROJ", 20, &[])
             .await
             .unwrap();
         assert!(yaml.contains("PROJ-1"));
@@ -2065,8 +2166,180 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_jira_search(&client, "!bad!", 20).await.unwrap_err();
+        let err = run_jira_search(&client, "!bad!", 20, &[])
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("400"));
+    }
+
+    #[tokio::test]
+    async fn run_jira_search_requests_selected_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "duedate", "name": "Due date", "custom": false},
+                {"id": "customfield_10016", "name": "Story Points", "custom": true}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(body_partial_json(serde_json::json!({
+                "fields": [
+                    "summary", "status", "issuetype", "assignee", "priority", "labels",
+                    "duedate", "customfield_10016"
+                ],
+                "expand": "names"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{
+                    "key": "PROJ-1",
+                    "fields": {"summary": "First", "customfield_10016": 8}
+                }],
+                "names": {"customfield_10016": "Story Points"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let fields = ["duedate".to_string(), "Story Points".to_string()];
+        let yaml = run_jira_search(&client, "project = PROJ", 20, &fields)
+            .await
+            .unwrap();
+        assert!(yaml.contains("custom_fields:"), "{yaml}");
+        assert!(yaml.contains("id: customfield_10016"), "{yaml}");
+        assert!(yaml.contains("name: Story Points"), "{yaml}");
+        assert!(yaml.contains("value: 8"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_count_returns_the_estimate() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/approximate-count"))
+            .and(body_json(serde_json::json!({"jql": "project = PROJ"})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"count": 40})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let yaml = run_jira_count(&client, "project = PROJ").await.unwrap();
+        assert_eq!(yaml, "count: 40\n");
+    }
+
+    // ── jira_read field selection ──────────────────────────────────────────
+
+    #[test]
+    fn read_selection_maps_fields_and_all_fields() {
+        let fields = ["Due date".to_string()];
+        assert!(matches!(
+            read_selection(None, false).unwrap(),
+            FieldSelection::Standard
+        ));
+        assert!(matches!(
+            read_selection(Some(&[]), false).unwrap(),
+            FieldSelection::Standard
+        ));
+        assert!(matches!(
+            read_selection(Some(&[" ".to_string()]), false).unwrap(),
+            FieldSelection::Standard
+        ));
+        assert!(matches!(
+            read_selection(None, true).unwrap(),
+            FieldSelection::All
+        ));
+        match read_selection(Some(&fields), false).unwrap() {
+            FieldSelection::Named(names) => assert_eq!(names, ["Due date"]),
+            other => panic!("expected Named, got {other:?}"),
+        }
+        let err = read_selection(Some(&fields), true).unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
+    }
+
+    async fn mount_issue_with_fields(server: &MockServer, fields_param: &str) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(query_param("fields", fields_param))
+            .and(query_param("expand", "names,schema"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "Sample",
+                    "description": {
+                        "version": 1,
+                        "type": "doc",
+                        "content": [{
+                            "type": "paragraph",
+                            "content": [{"type": "text", "text": "Body"}]
+                        }]
+                    },
+                    "duedate": "2027-01-31"
+                },
+                "names": {"duedate": "Due date"}
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn run_jira_read_named_fields_resolves_names_into_the_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "duedate", "name": "Due date", "custom": false}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_issue_with_fields(
+            &server,
+            "summary,description,status,issuetype,assignee,priority,labels,duedate",
+        )
+        .await;
+
+        let client = mock_client(&server.uri());
+        let rendered = run_jira_read(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            ReadFormat::Jfm,
+            None,
+            FieldSelection::Named(vec!["Due date".to_string()]),
+        )
+        .await
+        .unwrap();
+        assert!(rendered.contains("custom_fields:"), "{rendered}");
+        assert!(rendered.contains("2027-01-31"), "{rendered}");
+        assert!(rendered.contains("Body"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_read_all_fields_adf_returns_the_field_map() {
+        let server = MockServer::start().await;
+        mount_issue_with_fields(&server, "*all").await;
+
+        let client = mock_client(&server.uri());
+        let json = run_jira_read(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            ReadFormat::Adf,
+            None,
+            FieldSelection::All,
+        )
+        .await
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["description"]["type"], "doc");
+        assert_eq!(value["duedate"], "2027-01-31");
     }
 
     // ── run_jira_create ────────────────────────────────────────────────────

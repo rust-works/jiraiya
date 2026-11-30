@@ -1131,6 +1131,7 @@ Downloads JIRA issue attachments
 Usage: attachment <COMMAND>
 
 Commands:
+  list      Lists an issue's attachments without downloading them (mirrors the `jira_attachment_list` MCP tool)
   upload    Uploads one or more files as attachments to an issue (mirrors the `jira_attachment_upload` MCP tool)
   download  Downloads all attachments (or filtered by pattern) (mirrors the `jira_attachment_download` MCP tool)
   images    Downloads only image attachments (mirrors the `jira_attachment_images` MCP tool)
@@ -1195,6 +1196,22 @@ Options:
 
 ================================================================================
 
+jiraiya jira attachment list - Lists an issue's attachments without downloading them (mirrors the `jira_attachment_list` MCP tool)
+
+Lists an issue's attachments without downloading them (mirrors the `jira_attachment_list` MCP tool)
+
+Usage: list [OPTIONS] <KEY>
+
+Arguments:
+  <KEY>  JIRA issue key (e.g., PROJ-123)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya jira attachment upload - Uploads one or more files as attachments to an issue (mirrors the `jira_attachment_upload` MCP tool)
 
 Uploads one or more files as attachments to an issue (mirrors the `jira_attachment_upload` MCP tool)
@@ -1238,6 +1255,7 @@ Options:
       --board-id <BOARD_ID>  Board ID
       --jql <JQL>            JQL filter for issues
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+      --fields <FIELDS>      Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                 Print help (see more with '--help')
 
@@ -2003,6 +2021,8 @@ Options:
       --assignee <ASSIGNEE>  Filter by assignee (display name or email)
       --status <STATUS>      Filter by status name
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+      --fields <FIELDS>      Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
+      --count                Prints an estimate of how many issues match instead of listing them. Jira refuses a query with no restriction here
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                 Print help (see more with '--help')
 
@@ -2086,6 +2106,7 @@ Options:
       --sprint-id <SPRINT_ID>  Sprint ID
       --jql <JQL>              JQL filter for issues
       --limit <LIMIT>          Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+      --fields <FIELDS>        Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
   -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                   Print help (see more with '--help')
 

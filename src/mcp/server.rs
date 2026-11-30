@@ -275,6 +275,7 @@ mod tests {
     fn tool_router_registers_all_jira_extension_tools() {
         let server = JiraiyaServer::new();
         let expected = [
+            "jira_attachment_list",
             "jira_attachment_download",
             "jira_attachment_images",
             "jira_attachment_upload",

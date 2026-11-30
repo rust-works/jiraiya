@@ -4,9 +4,12 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::{AgileSprintList, JiraSearchResult};
+use crate::atlassian::jira_types::AgileSprintList;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::search::{
+    print_issue_table, resolve_selected_fields, selected_ids,
+};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Manages JIRA agile sprints.
@@ -98,6 +101,13 @@ pub struct IssuesCommand {
     #[arg(long, default_value_t = 50)]
     pub limit: u32,
 
+    /// Fields to show for each issue (comma-separated), each a field ID
+    /// (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`).
+    /// The table adds a column per field; JSON and YAML list them under
+    /// `custom_fields`.
+    #[arg(long, value_delimiter = ',')]
+    pub fields: Vec<String>,
+
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
@@ -112,6 +122,7 @@ impl IssuesCommand {
             self.sprint_id,
             self.jql.as_deref(),
             self.limit,
+            &self.fields,
             &self.output,
         )
         .await
@@ -308,13 +319,17 @@ async fn run_sprint_issues(
     sprint_id: u64,
     jql: Option<&str>,
     limit: u32,
+    fields: &[String],
     output: &OutputFormat,
 ) -> Result<()> {
-    let result = client.get_sprint_issues(sprint_id, jql, limit).await?;
+    let fields = resolve_selected_fields(client, fields).await?;
+    let result = client
+        .get_sprint_issues(sprint_id, jql, limit, &selected_ids(&fields))
+        .await?;
     if output_as(&result, output)? {
         return Ok(());
     }
-    print_sprint_issues(&result);
+    print_issue_table(&result, &fields);
     Ok(())
 }
 
@@ -442,66 +457,11 @@ fn format_date(date: Option<&str>) -> &str {
     }
 }
 
-/// Prints sprint issues as a formatted table.
-fn print_sprint_issues(result: &JiraSearchResult) {
-    if result.issues.is_empty() {
-        println!("No issues found.");
-        return;
-    }
-
-    let key_width = result
-        .issues
-        .iter()
-        .map(|i| i.key.len())
-        .max()
-        .unwrap_or(3)
-        .max(3);
-    let status_width = result
-        .issues
-        .iter()
-        .filter_map(|i| i.status.as_ref().map(String::len))
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    let assignee_width = result
-        .issues
-        .iter()
-        .filter_map(|i| i.assignee.as_ref().map(String::len))
-        .max()
-        .unwrap_or(8)
-        .max(8);
-
-    let summary_sep = "-".repeat(7);
-    println!(
-        "{:<key_width$}  {:<status_width$}  {:<assignee_width$}  SUMMARY",
-        "KEY", "STATUS", "ASSIGNEE"
-    );
-    println!(
-        "{:<key_width$}  {:<status_width$}  {:<assignee_width$}  {summary_sep}",
-        "-".repeat(key_width),
-        "-".repeat(status_width),
-        "-".repeat(assignee_width),
-    );
-
-    for issue in &result.issues {
-        let status = issue.status.as_deref().unwrap_or("-");
-        let assignee = issue.assignee.as_deref().unwrap_or("-");
-        println!(
-            "{:<key_width$}  {:<status_width$}  {:<assignee_width$}  {}",
-            issue.key, status, assignee, issue.summary
-        );
-    }
-
-    if let Some(note) = result.truncation_note() {
-        println!("\n{note}");
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::atlassian::jira_types::{AgileSprint, JiraIssue};
+    use crate::atlassian::jira_types::{AgileSprint, JiraIssue, JiraSearchResult};
 
     fn sample_sprint(
         id: u64,
@@ -642,7 +602,7 @@ mod tests {
             total: 0,
             has_more: false,
         };
-        print_sprint_issues(&result);
+        print_issue_table(&result, &[]);
     }
 
     #[test]
@@ -655,7 +615,7 @@ mod tests {
             total: 2,
             has_more: false,
         };
-        print_sprint_issues(&result);
+        print_issue_table(&result, &[]);
     }
 
     #[test]
@@ -665,7 +625,7 @@ mod tests {
             total: 100,
             has_more: false,
         };
-        print_sprint_issues(&result);
+        print_issue_table(&result, &[]);
     }
 
     // ── dispatch ───────────────────────────────────────────────────
@@ -690,6 +650,7 @@ mod tests {
                 sprint_id: 10,
                 jql: None,
                 limit: 50,
+                fields: vec![],
                 output: OutputFormat::Table,
             }),
         };
@@ -875,6 +836,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_sprint_issues_requests_selected_fields() {
+        let server = wiremock::MockServer::start().await;
+        // A system field ID is checked against the site's field list.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/field"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"id": "duedate", "name": "Due date", "custom": false}
+                ])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/3/issue"))
+            .and(wiremock::matchers::query_param(
+                "fields",
+                "summary,status,issuetype,assignee,priority,labels,duedate",
+            ))
+            .and(wiremock::matchers::query_param("expand", "names"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [{
+                        "key": "PROJ-1",
+                        "fields": {"summary": "S", "duedate": "2027-01-31"}
+                    }],
+                    "names": {"duedate": "Due date"},
+                    "isLast": true
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        run_sprint_issues(
+            &client,
+            3,
+            None,
+            50,
+            &["duedate".to_string()],
+            &OutputFormat::Table,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn run_sprint_issues_success() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -890,7 +899,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         assert!(
-            run_sprint_issues(&client, 10, None, 50, &OutputFormat::Table)
+            run_sprint_issues(&client, 10, None, 50, &[], &OutputFormat::Table)
                 .await
                 .is_ok()
         );

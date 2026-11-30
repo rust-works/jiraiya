@@ -24,7 +24,7 @@ use crate::atlassian::confluence_types::{
 };
 use crate::atlassian::jira_types::{
     AgileBoardList, AgileSprintList, CreateMeta, JiraDevStatus, JiraDevStatusSummary,
-    JiraProjectDetails, JiraProjectList, JiraProjectVersionList, JiraSearchResult,
+    JiraIssueCount, JiraProjectDetails, JiraProjectList, JiraProjectVersionList, JiraSearchResult,
     JiraUserGetResults, JiraUserSearchResults, JiraWatcherList, JiraWorklogList,
 };
 
@@ -92,6 +92,12 @@ impl JsonlSerialize for AgileSprintList {
 impl JsonlSerialize for JiraSearchResult {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.issues.iter(), out)
+    }
+}
+
+impl JsonlSerialize for JiraIssueCount {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
     }
 }
 

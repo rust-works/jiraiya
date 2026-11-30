@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraAttachment;
 use crate::atlassian::request_url::path_segment;
+use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::download::{ensure_nothing_overwritten, save_download, unwritten_destination};
@@ -35,6 +36,8 @@ pub struct AttachmentCommand {
 /// Attachment subcommands.
 #[derive(Subcommand)]
 pub enum AttachmentSubcommands {
+    /// Lists an issue's attachments without downloading them (mirrors the `jira_attachment_list` MCP tool).
+    List(ListCommand),
     /// Uploads one or more files as attachments to an issue (mirrors the `jira_attachment_upload` MCP tool).
     Upload(UploadCommand),
     /// Downloads all attachments (or filtered by pattern) (mirrors the `jira_attachment_download` MCP tool).
@@ -49,12 +52,82 @@ impl AttachmentCommand {
     /// Executes the attachment command.
     pub async fn execute(self) -> Result<()> {
         match self.command {
+            AttachmentSubcommands::List(cmd) => cmd.execute().await,
             AttachmentSubcommands::Upload(cmd) => cmd.execute().await,
             AttachmentSubcommands::Download(cmd) => cmd.execute().await,
             AttachmentSubcommands::Images(cmd) => cmd.execute().await,
             AttachmentSubcommands::Delete(cmd) => cmd.execute().await,
         }
     }
+}
+
+/// Lists an issue's attachments without downloading them.
+#[derive(Parser)]
+pub struct ListCommand {
+    /// JIRA issue key (e.g., PROJ-123).
+    pub key: String,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl ListCommand {
+    /// Executes the list command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_list(&client, &self.key, &self.output).await
+    }
+}
+
+/// Fetches an issue's attachment metadata and prints it.
+async fn run_list(client: &AtlassianClient, key: &str, output: &OutputFormat) -> Result<()> {
+    let attachments = client.get_attachments(key).await?;
+    if output_as(&attachments, output)? {
+        return Ok(());
+    }
+    print!("{}", format_attachment_table(&attachments));
+    Ok(())
+}
+
+/// Formats attachments as a table: ID, size, MIME type and file name.
+fn format_attachment_table(attachments: &[JiraAttachment]) -> String {
+    if attachments.is_empty() {
+        return "No attachments found.\n".to_string();
+    }
+    let sizes: Vec<String> = attachments.iter().map(|a| format_size(a.size)).collect();
+    let id_width = attachments
+        .iter()
+        .map(|a| a.id.len())
+        .chain([2])
+        .max()
+        .unwrap_or(2);
+    let size_width = sizes.iter().map(String::len).chain([4]).max().unwrap_or(4);
+    let type_width = attachments
+        .iter()
+        .map(|a| a.mime_type.len())
+        .chain([4])
+        .max()
+        .unwrap_or(4);
+
+    let mut out = format!(
+        "{:<id_width$}  {:<size_width$}  {:<type_width$}  FILENAME\n",
+        "ID", "SIZE", "TYPE"
+    );
+    out.push_str(&format!(
+        "{}  {}  {}  {}\n",
+        "-".repeat(id_width),
+        "-".repeat(size_width),
+        "-".repeat(type_width),
+        "-".repeat(8)
+    ));
+    for (attachment, size) in attachments.iter().zip(&sizes) {
+        out.push_str(&format!(
+            "{:<id_width$}  {:<size_width$}  {:<type_width$}  {}\n",
+            attachment.id, size, attachment.mime_type, attachment.filename
+        ));
+    }
+    out
 }
 
 /// Uploads one or more files as attachments to an issue.
@@ -997,5 +1070,73 @@ mod tests {
             let saved = temp.path().join(format!("image-{id}.png"));
             assert_eq!(std::fs::read_to_string(saved).unwrap(), id);
         }
+    }
+
+    // ── list ───────────────────────────────────────────────────────
+
+    #[test]
+    fn attachment_table_lists_id_size_type_and_name() {
+        let table = format_attachment_table(&[
+            sample_attachment("10001", "screenshot.png", "image/png", 2048),
+            sample_attachment("7", "notes.txt", "text/plain", 12),
+        ]);
+        assert_eq!(
+            table,
+            "ID     SIZE    TYPE        FILENAME\n\
+             -----  ------  ----------  --------\n\
+             10001  2.0 KB  image/png   screenshot.png\n\
+             7      12 B    text/plain  notes.txt\n"
+        );
+    }
+
+    #[test]
+    fn attachment_table_says_when_there_are_none() {
+        assert_eq!(format_attachment_table(&[]), "No attachments found.\n");
+    }
+
+    #[tokio::test]
+    async fn run_list_reads_attachment_metadata_only() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::query_param("fields", "attachment"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "fields": {"attachment": [{
+                        "id": "10001",
+                        "filename": "a.png",
+                        "mimeType": "image/png",
+                        "size": 10,
+                        "content": "https://example.atlassian.net/attachment/10001"
+                    }]}
+                })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = delete_test_client(&server);
+        run_list(&client, "PROJ-1", &OutputFormat::Table)
+            .await
+            .unwrap();
+        run_list(&client, "PROJ-1", &OutputFormat::Json)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_list_propagates_api_errors() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/NOPE-1"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("nope"))
+            .mount(&server)
+            .await;
+
+        let client = delete_test_client(&server);
+        let err = run_list(&client, "NOPE-1", &OutputFormat::Table)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"));
     }
 }

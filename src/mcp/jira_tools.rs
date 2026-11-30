@@ -69,6 +69,13 @@ struct DownloadResult {
     files: Vec<DownloadedAttachment>,
 }
 
+/// Parameters for the `jira_attachment_list` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AttachmentListParams {
+    /// JIRA issue key (e.g., `PROJ-123`).
+    pub key: String,
+}
+
 /// Parameters for the `jira_attachment_download` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AttachmentDownloadParams {
@@ -133,6 +140,12 @@ struct UploadResult {
     key: String,
     /// Metadata for each created attachment.
     uploaded: Vec<JiraAttachment>,
+}
+
+/// Lists an issue's attachments (without downloading them) as YAML.
+pub(crate) async fn attachment_list_yaml(client: &AtlassianClient, key: &str) -> Result<String> {
+    let attachments = client.get_attachments(key).await?;
+    serde_norway::to_string(&attachments).context("Failed to serialize attachments as YAML")
 }
 
 /// Downloads matching attachments to disk and returns YAML metadata
@@ -292,6 +305,12 @@ pub struct BoardIssuesParams {
     /// Maximum number of issues to return. `0` means unlimited (default 50).
     #[serde(default = "default_limit_50")]
     pub limit: u32,
+    /// Fields to return for each issue on top of the standard ones, each a
+    /// field ID (e.g. `duedate`, `customfield_10016`) or name (e.g.
+    /// `Story Points`). They come back under each issue's `custom_fields`
+    /// with their ID, name and raw value.
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
 }
 
 pub(crate) async fn board_list_yaml(
@@ -325,8 +344,12 @@ pub(crate) async fn board_issues_yaml(
     board_id: u64,
     jql: Option<&str>,
     limit: u32,
+    fields: &[String],
 ) -> Result<String> {
-    let result = client.get_board_issues(board_id, jql, limit).await?;
+    let fields = client.resolve_field_ids(fields).await?;
+    let result = client
+        .get_board_issues(board_id, jql, limit, &fields)
+        .await?;
     serde_norway::to_string(&result).context("Failed to serialize board issues as YAML")
 }
 
@@ -358,6 +381,12 @@ pub struct SprintIssuesParams {
     /// Maximum number of issues to return. `0` means unlimited (default 50).
     #[serde(default = "default_limit_50")]
     pub limit: u32,
+    /// Fields to return for each issue on top of the standard ones, each a
+    /// field ID (e.g. `duedate`, `customfield_10016`) or name (e.g.
+    /// `Story Points`). They come back under each issue's `custom_fields`
+    /// with their ID, name and raw value.
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
 }
 
 /// Parameters for the `jira_sprint_add` tool.
@@ -433,8 +462,12 @@ pub(crate) async fn sprint_issues_yaml(
     sprint_id: u64,
     jql: Option<&str>,
     limit: u32,
+    fields: &[String],
 ) -> Result<String> {
-    let result = client.get_sprint_issues(sprint_id, jql, limit).await?;
+    let fields = client.resolve_field_ids(fields).await?;
+    let result = client
+        .get_sprint_issues(sprint_id, jql, limit, &fields)
+        .await?;
     serde_norway::to_string(&result).context("Failed to serialize sprint issues as YAML")
 }
 
@@ -1512,6 +1545,26 @@ const fn default_limit_50() -> u32 {
 impl JiraiyaServer {
     // ── attachments ────────────────────────────────────────────────
 
+    /// Tool: list the attachments on an issue without downloading them.
+    #[tool(
+        description = "List the attachments on a JIRA issue without downloading them. Returns \
+                       YAML metadata (id, filename, mime_type, size, content_url) for each; the \
+                       `id` is what `jira_attachment_delete` takes. Mirrors `jiraiya jira \
+                       attachment list`."
+    )]
+    pub async fn jira_attachment_list(
+        &self,
+        Parameters(params): Parameters<AttachmentListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            attachment_list_yaml(&client, &params.key).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
     /// Tool: download all attachments on an issue (optionally filtered by
     /// filename substring) to disk and return YAML metadata describing the
     /// downloaded files.
@@ -1651,7 +1704,9 @@ impl JiraiyaServer {
     /// Tool: list issues on an agile board.
     #[tool(
         description = "List issues on a JIRA agile board (every issue on the board, across its \
-                       backlog and all its sprints). Accepts an optional JQL filter. Returns YAML. \
+                       backlog and all its sprints). Accepts an optional JQL filter, and `fields` \
+                       (IDs or names, e.g. `[\"duedate\", \"Story Points\"]`) to add to each \
+                       issue under `custom_fields`. Returns YAML. \
                        To scope to a single sprint's issues instead, use `jira_sprint_issues`. \
                        Mirrors `jiraiya jira board issues`."
     )]
@@ -1666,6 +1721,7 @@ impl JiraiyaServer {
                 params.board_id,
                 params.jql.as_deref(),
                 params.limit,
+                params.fields.as_deref().unwrap_or_default(),
             )
             .await
         })
@@ -1704,7 +1760,9 @@ impl JiraiyaServer {
     /// Tool: list issues in a sprint.
     #[tool(
         description = "List issues in one JIRA sprint (get sprint IDs from `jira_sprint_list`). \
-                       Accepts an optional JQL filter. Returns YAML. For every issue on a board \
+                       Accepts an optional JQL filter, and `fields` (IDs or names, e.g. \
+                       `[\"duedate\", \"Story Points\"]`) to add to each issue under \
+                       `custom_fields`. Returns YAML. For every issue on a board \
                        regardless of sprint, use `jira_board_issues` instead. \
                        Mirrors `jiraiya jira sprint issues`."
     )]
@@ -1719,6 +1777,7 @@ impl JiraiyaServer {
                 params.sprint_id,
                 params.jql.as_deref(),
                 params.limit,
+                params.fields.as_deref().unwrap_or_default(),
             )
             .await
         })
@@ -2874,6 +2933,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachment_list_yaml_lists_metadata_without_downloading() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(query_param("fields", "attachment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {"attachment": [{
+                    "id": "10001",
+                    "filename": "a.png",
+                    "mimeType": "image/png",
+                    "size": 10,
+                    "content": format!("{}/attachment/10001", server.uri())
+                }]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = attachment_list_yaml(&client, "PROJ-1").await.unwrap();
+        assert!(yaml.contains("id: '10001'"), "{yaml}");
+        assert!(yaml.contains("filename: a.png"), "{yaml}");
+        assert!(yaml.contains("mime_type: image/png"), "{yaml}");
+        assert!(yaml.contains("size: 10"), "{yaml}");
+    }
+
+    #[tokio::test]
     async fn attachment_download_yaml_propagates_api_errors() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -3186,7 +3271,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = board_issues_yaml(&client, 7, None, 50).await.unwrap();
+        let yaml = board_issues_yaml(&client, 7, None, 50, &[]).await.unwrap();
         assert!(yaml.contains("PROJ-7"));
     }
 
@@ -3199,8 +3284,44 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = board_issues_yaml(&client, 9, None, 50).await.unwrap_err();
+        let err = board_issues_yaml(&client, 9, None, 50, &[])
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn board_issues_yaml_returns_selected_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "duedate", "name": "Due date", "custom": false}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board/7/issue"))
+            .and(query_param(
+                "fields",
+                "summary,status,issuetype,assignee,priority,labels,duedate",
+            ))
+            .and(query_param("expand", "names"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"key": "PROJ-7", "fields": {"summary": "Task", "duedate": "2027-01-31"}}],
+                "names": {"duedate": "Due date"},
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = board_issues_yaml(&client, 7, None, 50, &["duedate".to_string()])
+            .await
+            .unwrap();
+        assert!(yaml.contains("name: Due date"), "{yaml}");
+        assert!(yaml.contains("2027-01-31"), "{yaml}");
     }
 
     // ── sprints ────────────────────────────────────────────────────
@@ -3247,7 +3368,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = sprint_issues_yaml(&client, 5, None, 50).await.unwrap();
+        let yaml = sprint_issues_yaml(&client, 5, None, 50, &[]).await.unwrap();
         assert!(yaml.contains("PROJ-5"));
     }
 
@@ -3260,8 +3381,38 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = sprint_issues_yaml(&client, 5, None, 50).await.unwrap_err();
+        let err = sprint_issues_yaml(&client, 5, None, 50, &[])
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn sprint_issues_yaml_returns_selected_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/sprint/5/issue"))
+            .and(query_param(
+                "fields",
+                "summary,status,issuetype,assignee,priority,labels,customfield_10016",
+            ))
+            .and(query_param("expand", "names"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{
+                    "key": "PROJ-5",
+                    "fields": {"summary": "Sprint task", "customfield_10016": 3}
+                }],
+                "names": {"customfield_10016": "Story Points"},
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = sprint_issues_yaml(&client, 5, None, 50, &["customfield_10016".to_string()])
+            .await
+            .unwrap();
+        assert!(yaml.contains("name: Story Points"), "{yaml}");
     }
 
     #[tokio::test]
