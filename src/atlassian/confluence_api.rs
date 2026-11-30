@@ -57,6 +57,8 @@ use crate::atlassian::confluence_types::{
     ConfluenceCreateResponse,
     ConfluenceCreatedComment,
     ConfluenceDatedBlogPost,
+    ConfluenceFolder,
+    ConfluenceFolderResponse,
     ConfluenceGroup,
     ConfluenceGroupPickerResponse,
     ConfluenceGroupSearchResults,
@@ -88,10 +90,12 @@ use crate::atlassian::confluence_types::{
     ConfluenceWatchStatus,
     CopiedPage,
     CrossSpaceMove,
+    FolderAncestor,
     InlineAnchor,
     InlineCommentProperties,
     MovePosition,
     MovedPage,
+    NewFolder,
     PageMetadata,
     PageStatus,
     PageSummary,
@@ -1114,7 +1118,8 @@ impl ConfluenceApi {
             }
         }
         if let Some(parent_id) = parent_id {
-            self.check_parent(parent_id, space_key, &space_id).await?;
+            self.check_parent("page", parent_id, space_key, &space_id)
+                .await?;
         }
         Ok(NewContentCheck {
             space_id,
@@ -1366,11 +1371,17 @@ impl ConfluenceApi {
             .find(|page| Some(page.id.as_str()) != except))
     }
 
-    /// Fails when a page could not be created under `parent_id` in space
-    /// `space_key` (ID `space_id`): the parent is missing, trashed or archived,
-    /// or in another space. Reads it with the v1 content resource, which
-    /// serves folders as well as pages.
-    async fn check_parent(&self, parent_id: &str, space_key: &str, space_id: &str) -> Result<()> {
+    /// Fails when a page or folder (`what`) could not be created under
+    /// `parent_id` in space `space_key` (ID `space_id`): the parent is missing,
+    /// trashed or archived, or in another space. Reads it with the v1 content
+    /// resource, which serves folders as well as pages.
+    async fn check_parent(
+        &self,
+        what: &str,
+        parent_id: &str,
+        space_key: &str,
+        space_id: &str,
+    ) -> Result<()> {
         // Without a status, v1 finds neither drafts, which can be parents, nor
         // trashed pages, which are worth naming.
         let url = format!("{}?expand=space&status=any", self.content_url(parent_id)?);
@@ -1402,7 +1413,7 @@ impl ConfluenceApi {
             .any(|refused| parent_status.eq_ignore_ascii_case(refused))
         {
             anyhow::bail!(
-                "Parent {parent_id} is {parent_status}: a page can be created only under a \
+                "Parent {parent_id} is {parent_status}: a {what} can be created only under a \
                  current or draft page or folder"
             );
         }
@@ -1415,8 +1426,8 @@ impl ConfluenceApi {
         };
         if !same_space {
             anyhow::bail!(
-                "Parent {parent_id} is in space {}, not {space_key}: a page is created in its \
-                 parent's space. Name a parent in {space_key}, or create the page in {}",
+                "Parent {parent_id} is in space {}, not {space_key}: a {what} is created in its \
+                 parent's space. Name a parent in {space_key}, or create the {what} in {}",
                 space.key,
                 space.key
             );
@@ -4372,6 +4383,227 @@ impl ConfluenceApi {
             task,
             changed: true,
         })
+    }
+
+    // ── Folders ─────────────────────────────────────────────────────
+
+    /// `{instance}/wiki/api/v2/folders/{id}`, with the ID encoded as one path
+    /// segment.
+    fn folder_url(&self, folder_id: &str) -> Result<String> {
+        Ok(format!(
+            "{}{}/{}",
+            self.client.instance_url(),
+            NewFolder::PATH,
+            path_segment("folder ID", folder_id)?
+        ))
+    }
+
+    /// Makes every check a folder create makes before sending it, and returns
+    /// the request: a title that is not blank and not over 255 characters
+    /// (Confluence would name a folder with a blank title "Untitled folder"),
+    /// the space, and the parent, which must be a current or draft page or
+    /// folder of the space. The dry runs use it to reject the same input.
+    pub async fn check_new_folder(
+        &self,
+        space_key: &str,
+        title: &str,
+        parent_id: Option<&str>,
+    ) -> Result<NewFolder> {
+        if title.trim().is_empty() {
+            anyhow::bail!(
+                "Invalid folder title {title:?}: it must not be blank. Nothing was created."
+            );
+        }
+        check_page_title(title).context("Nothing was created")?;
+        let space_id = self.resolve_space_id(space_key).await?;
+        if let Some(parent_id) = parent_id {
+            path_segment("parent ID", parent_id)?;
+            self.check_parent("folder", parent_id, space_key, &space_id)
+                .await?;
+        }
+        Ok(NewFolder {
+            space_key: space_key.to_string(),
+            space_id,
+            title: title.to_string(),
+            parent_id: parent_id.map(String::from),
+        })
+    }
+
+    /// Creates a folder checked by [`Self::check_new_folder`], and returns it
+    /// as Confluence reports it. Without a parent, Confluence puts the folder
+    /// under the space's home page.
+    pub async fn create_folder(&self, folder: &NewFolder) -> Result<ConfluenceFolder> {
+        let url = format!("{}{}", self.client.instance_url(), NewFolder::PATH);
+        let response = self
+            .client
+            .post_json(&url, &folder.body())
+            .await
+            .context("Failed to send Confluence folder create request")?;
+        let created: ConfluenceFolderResponse = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to create folder {:?} in space {}",
+                        folder.title, folder.space_key
+                    )
+                })?,
+            "Failed to parse Confluence folder response",
+        )
+        .await?;
+        let mut created = self.folder_from(created);
+        created.space_key = Some(folder.space_key.clone());
+        Ok(created)
+    }
+
+    /// Reads a folder: its title, status, space, parent and ancestors.
+    pub async fn get_folder(&self, folder_id: &str) -> Result<ConfluenceFolder> {
+        let mut folder = self.read_folder(folder_id).await?;
+        folder.space_key = Some(self.resolve_space_key(&folder.space_id).await?);
+        folder.ancestors = self.get_folder_ancestors(folder_id).await?;
+        Ok(folder)
+    }
+
+    /// Reads a folder without its space key or ancestors. A 404 says that the
+    /// ID is not a folder's, which it is not when it is a page's.
+    async fn read_folder(&self, folder_id: &str) -> Result<ConfluenceFolder> {
+        let url = self.folder_url(folder_id)?;
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch Confluence folder")?;
+        let status = response.status().as_u16();
+        if status == 404 {
+            let body = response.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "Folder {folder_id} not found, or you may not view it (HTTP 404). A page's ID \
+                 is not a folder's: `confluence children` gives the type of each item. \
+                 Confluence response: {}",
+                summarize_body(&body)
+            );
+        }
+        let folder: ConfluenceFolderResponse = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence folder response",
+        )
+        .await?;
+        Ok(self.folder_from(folder))
+    }
+
+    /// A folder as Confluence returned it, with no space key or ancestors.
+    fn folder_from(&self, folder: ConfluenceFolderResponse) -> ConfluenceFolder {
+        let url = folder
+            .links
+            .and_then(|links| links.webui)
+            .map(|webui| resolve_attachment_download_url(self.client.instance_url(), &webui));
+        ConfluenceFolder {
+            id: folder.id,
+            title: folder.title,
+            status: folder.status.unwrap_or_else(|| "current".to_string()),
+            space_key: None,
+            space_id: folder.space_id,
+            parent_id: folder.parent_id,
+            parent_type: folder.parent_type,
+            ancestors: Vec::new(),
+            url,
+        }
+    }
+
+    /// A folder's ancestors, from the top of the space down to its parent.
+    ///
+    /// The ancestors endpoint returns the nearest [`ANCESTOR_LIMIT`]; higher
+    /// ones are read by asking again from the topmost one returned, through
+    /// the collection of its own type.
+    async fn get_folder_ancestors(&self, folder_id: &str) -> Result<Vec<FolderAncestor>> {
+        let mut ancestors: Vec<FolderAncestor> = Vec::new();
+        let mut from = self.folder_url(folder_id)?;
+        loop {
+            let url = format!("{from}/ancestors?limit={ANCESTOR_LIMIT}");
+            let response = self
+                .client
+                .get_json(&url)
+                .await
+                .context("Failed to fetch Confluence folder ancestors")?;
+            let batch: ConfluenceAncestorsResponse = AtlassianClient::parse_json(
+                AtlassianClient::ensure_success(response).await?,
+                "Failed to parse Confluence ancestors response",
+            )
+            .await?;
+
+            let full = batch.results.len() >= ANCESTOR_LIMIT;
+            let mut higher: Vec<FolderAncestor> = batch
+                .results
+                .into_iter()
+                .map(|ancestor| FolderAncestor {
+                    id: ancestor.id,
+                    content_type: ancestor
+                        .content_type
+                        .unwrap_or_else(|| PAGE_CONTENT_TYPE.to_string()),
+                })
+                .collect();
+            let top = higher.first().cloned();
+            higher.append(&mut ancestors);
+            ancestors = higher;
+            let Some(top) = top.filter(|_| full) else {
+                return Ok(ancestors);
+            };
+            let Some((_, collection)) = TREE_COLLECTIONS
+                .iter()
+                .find(|(known, _)| *known == top.content_type)
+            else {
+                return Ok(ancestors);
+            };
+            let next = format!(
+                "{}/wiki/api/v2/{collection}/{}",
+                self.client.instance_url(),
+                path_segment("ancestor ID", &top.id)?
+            );
+            if next == from {
+                return Ok(ancestors);
+            }
+            from = next;
+        }
+    }
+
+    /// Reads folder `folder_id` for a delete, and fails unless it is current:
+    /// only a current folder is moved to the trash. A trashed one is refused
+    /// because jiraiya never purges a folder.
+    pub async fn plan_folder_delete(&self, folder_id: &str) -> Result<ConfluenceFolder> {
+        let folder = self.read_folder(folder_id).await?;
+        match folder.status.as_str() {
+            "current" => Ok(folder),
+            "trashed" => anyhow::bail!(
+                "Folder {folder_id} ({}) is already in the trash. jiraiya does not purge \
+                 folders: purge it from the space's trash in Confluence",
+                folder.title
+            ),
+            other => anyhow::bail!(
+                "Folder {folder_id} ({}) is {other}: only a current folder can be moved to the \
+                 trash",
+                folder.title
+            ),
+        }
+    }
+
+    /// Moves folder `folder_id` to the trash, and returns it as it was read
+    /// just before. Its pages and folders are not deleted: Confluence moves
+    /// them up to the folder's parent.
+    ///
+    /// The folder is read first, and anything but a current folder is refused
+    /// (see [`Self::plan_folder_delete`]), so a folder already in the trash is
+    /// never sent a second `DELETE`.
+    pub async fn delete_folder(&self, folder_id: &str) -> Result<ConfluenceFolder> {
+        let folder = self.plan_folder_delete(folder_id).await?;
+        let response = self
+            .client
+            .delete(&self.folder_url(folder_id)?)
+            .await
+            .context("Failed to send Confluence folder delete request")?;
+        AtlassianClient::ensure_success(response)
+            .await
+            .with_context(|| format!("Failed to delete folder {folder_id}"))?;
+        Ok(folder)
     }
 }
 
@@ -15688,5 +15920,452 @@ mod tests {
             "{logs}"
         );
         assert!(logs.contains("blogpost"), "{logs}");
+    }
+
+    // ── rust-works/jiraiya#166: folders ────────────────────────────────
+
+    mod folders {
+        use super::*;
+        use crate::test_support::{folder_json, mount_folder, mount_folder_space, mount_parent};
+        use wiremock::matchers::{body_json, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn folder_api(server: &MockServer) -> ConfluenceApi {
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap())
+        }
+
+        /// Mocks the create of a folder, answering with folder 555.
+        async fn mount_folder_create(server: &MockServer, expected: serde_json::Value) {
+            Mock::given(method("POST"))
+                .and(path("/wiki/api/v2/folders"))
+                .and(body_json(expected))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(folder_json("555", "current")),
+                )
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+
+        #[tokio::test]
+        async fn a_folder_is_created_under_its_parent() {
+            let server = MockServer::start().await;
+            mount_folder_space(&server).await;
+            mount_parent(&server, "100", "current", 98765, "ENG").await;
+            mount_folder_create(
+                &server,
+                serde_json::json!({"spaceId": "98765", "title": "Plans", "parentId": "100"}),
+            )
+            .await;
+            let api = folder_api(&server);
+
+            let new = api
+                .check_new_folder("ENG", "Plans", Some("100"))
+                .await
+                .unwrap();
+            let folder = api.create_folder(&new).await.unwrap();
+
+            assert_eq!(folder.id, "555");
+            assert_eq!(folder.space_key.as_deref(), Some("ENG"));
+            assert_eq!(folder.parent_id.as_deref(), Some("100"));
+            assert_eq!(folder.parent_type.as_deref(), Some("page"));
+            assert_eq!(
+                folder.url,
+                Some(format!("{}/wiki/spaces/ENG/folder/555", server.uri()))
+            );
+            assert!(folder.ancestors.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_folder_without_a_parent_sends_none_and_reads_no_parent() {
+            let server = MockServer::start().await;
+            mount_folder_space(&server).await;
+            mount_folder_create(
+                &server,
+                serde_json::json!({"spaceId": "98765", "title": "Plans"}),
+            )
+            .await;
+            let api = folder_api(&server);
+
+            let new = api.check_new_folder("ENG", "Plans", None).await.unwrap();
+            api.create_folder(&new).await.unwrap();
+
+            let paths = requested_paths(&server).await;
+            assert!(
+                !paths
+                    .iter()
+                    .any(|p| p.starts_with("/wiki/rest/api/content")),
+                "{paths:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_blank_or_long_folder_title_is_refused_before_any_request() {
+            let server = MockServer::start().await;
+            let api = folder_api(&server);
+            for (title, expected) in [
+                ("", "must not be blank"),
+                ("  ", "must not be blank"),
+                (&*"x".repeat(256), "too long"),
+            ] {
+                let err = api.check_new_folder("ENG", title, None).await.unwrap_err();
+                assert!(format!("{err:#}").contains(expected), "{title:?}: {err:#}");
+                assert!(
+                    format!("{err:#}").contains("Nothing was created"),
+                    "{err:#}"
+                );
+            }
+            assert!(requested_paths(&server).await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_folder_parent_in_another_space_or_trashed_is_refused() {
+            for (status, space_key, expected) in [
+                (
+                    "current",
+                    "OPS",
+                    "a folder is created in its parent's space",
+                ),
+                ("trashed", "ENG", "a folder can be created only under"),
+            ] {
+                let server = MockServer::start().await;
+                mount_folder_space(&server).await;
+                mount_parent(&server, "100", status, 11111, space_key).await;
+                let err = folder_api(&server)
+                    .check_new_folder("ENG", "Plans", Some("100"))
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains(expected), "{err}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_folder_parent_id_that_is_not_one_segment_is_refused() {
+            let server = MockServer::start().await;
+            mount_folder_space(&server).await;
+            let err = folder_api(&server)
+                .check_new_folder("ENG", "Plans", Some("1/2"))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Invalid parent ID"), "{err}");
+        }
+
+        #[tokio::test]
+        async fn a_refused_folder_create_names_the_folder_and_keeps_the_reason() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/wiki/api/v2/folders"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "errors": [{"status": 400, "title": "A folder exists with the same title in this space"}]
+                })))
+                .mount(&server)
+                .await;
+            let new = NewFolder {
+                space_key: "ENG".to_string(),
+                space_id: "98765".to_string(),
+                title: "Plans".to_string(),
+                parent_id: None,
+            };
+
+            let err = folder_api(&server).create_folder(&new).await.unwrap_err();
+
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("Failed to create folder \"Plans\" in space ENG"),
+                "{message}"
+            );
+            assert!(
+                message.contains("A folder exists with the same title"),
+                "{message}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_folder_is_read_with_its_space_and_ancestors() {
+            let server = MockServer::start().await;
+            mount_folder(&server, "555", "current").await;
+
+            let folder = folder_api(&server).get_folder("555").await.unwrap();
+
+            assert_eq!(folder.title, "Plans");
+            assert_eq!(folder.status, "current");
+            assert_eq!(folder.space_key.as_deref(), Some("ENG"));
+            assert_eq!(folder.space_id, "98765");
+            assert_eq!(
+                folder.ancestors,
+                [FolderAncestor {
+                    id: "100".to_string(),
+                    content_type: "page".to_string()
+                }]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_folder_without_a_status_reads_as_current() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/folders/555"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": "555", "title": "Plans"})),
+                )
+                .mount(&server)
+                .await;
+
+            let folder = folder_api(&server).plan_folder_delete("555").await.unwrap();
+
+            assert_eq!(folder.status, "current");
+            assert_eq!(folder.url, None);
+        }
+
+        #[tokio::test]
+        async fn folder_ancestors_past_the_limit_are_read_from_the_topmost() {
+            let server = MockServer::start().await;
+            // The nearest 250 ancestors: folders 1..=250, folder 1 on top.
+            let nearest: Vec<serde_json::Value> = (1..=ANCESTOR_LIMIT)
+                .map(|i| serde_json::json!({"id": i.to_string(), "type": "folder"}))
+                .collect();
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/folders/555/ancestors"))
+                .and(query_param("limit", "250"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "results": nearest })),
+                )
+                .mount(&server)
+                .await;
+            // Folder 1's own ancestors: the space's home page, with no type.
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/folders/1/ancestors"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"results": [{"id": "100"}]})),
+                )
+                .mount(&server)
+                .await;
+
+            let ancestors = folder_api(&server)
+                .get_folder_ancestors("555")
+                .await
+                .unwrap();
+
+            assert_eq!(ancestors.len(), ANCESTOR_LIMIT + 1);
+            assert_eq!(
+                ancestors[0],
+                FolderAncestor {
+                    id: "100".to_string(),
+                    content_type: "page".to_string()
+                }
+            );
+            assert_eq!(ancestors[1].id, "1");
+            assert_eq!(ancestors[ANCESTOR_LIMIT].id, "250");
+        }
+
+        #[tokio::test]
+        async fn folder_ancestors_stop_at_a_full_batch_topped_by_an_unknown_type_or_itself() {
+            for top in [
+                serde_json::json!({"id": "1", "type": "mystery"}),
+                serde_json::json!({"id": "555", "type": "folder"}),
+            ] {
+                let server = MockServer::start().await;
+                let mut nearest = vec![top];
+                nearest.extend(
+                    (2..=ANCESTOR_LIMIT)
+                        .map(|i| serde_json::json!({"id": i.to_string(), "type": "folder"})),
+                );
+                Mock::given(method("GET"))
+                    .and(path("/wiki/api/v2/folders/555/ancestors"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!({ "results": nearest })),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+
+                let ancestors = folder_api(&server)
+                    .get_folder_ancestors("555")
+                    .await
+                    .unwrap();
+
+                assert_eq!(ancestors.len(), ANCESTOR_LIMIT);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_missing_folder_says_a_page_id_is_not_a_folders() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/folders/12345"))
+                .respond_with(ResponseTemplate::new(404).set_body_string("Content not found"))
+                .mount(&server)
+                .await;
+
+            let err = folder_api(&server).get_folder("12345").await.unwrap_err();
+
+            let message = err.to_string();
+            assert!(message.contains("Folder 12345 not found"), "{message}");
+            assert!(
+                message.contains("A page's ID is not a folder's"),
+                "{message}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_invalid_folder_id_is_refused_before_any_request() {
+            let server = MockServer::start().await;
+            let err = folder_api(&server).get_folder("..").await.unwrap_err();
+            assert!(err.to_string().contains("Invalid folder ID"), "{err}");
+            assert!(requested_paths(&server).await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_current_folder_is_moved_to_the_trash() {
+            let server = MockServer::start().await;
+            mount_folder(&server, "555", "current").await;
+            Mock::given(method("DELETE"))
+                .and(path("/wiki/api/v2/folders/555"))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let folder = folder_api(&server).delete_folder("555").await.unwrap();
+
+            assert_eq!(folder.title, "Plans");
+            assert_eq!(folder.parent_id.as_deref(), Some("100"));
+            // No purge, or any other query, is sent.
+            let deletes: Vec<_> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.method.as_str() == "DELETE")
+                .collect();
+            assert_eq!(deletes[0].url.query(), None);
+        }
+
+        #[tokio::test]
+        async fn a_folder_that_is_not_current_is_never_sent_a_delete() {
+            for (status, expected) in [
+                (
+                    "trashed",
+                    "already in the trash. jiraiya does not purge folders",
+                ),
+                ("archived", "is archived: only a current folder"),
+            ] {
+                let server = MockServer::start().await;
+                mount_folder(&server, "555", status).await;
+                Mock::given(method("DELETE"))
+                    .respond_with(ResponseTemplate::new(204))
+                    .expect(0)
+                    .mount(&server)
+                    .await;
+
+                let err = folder_api(&server).delete_folder("555").await.unwrap_err();
+
+                assert!(err.to_string().contains(expected), "{status}: {err}");
+                assert!(err.to_string().contains("(Plans)"), "{err}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_refused_folder_delete_names_the_folder() {
+            let server = MockServer::start().await;
+            mount_folder(&server, "555", "current").await;
+            Mock::given(method("DELETE"))
+                .and(path("/wiki/api/v2/folders/555"))
+                .respond_with(ResponseTemplate::new(403).set_body_string("Not permitted"))
+                .mount(&server)
+                .await;
+
+            let err = folder_api(&server).delete_folder("555").await.unwrap_err();
+
+            let message = format!("{err:#}");
+            assert!(message.contains("Failed to delete folder 555"), "{message}");
+            assert!(message.contains("403"), "{message}");
+        }
+
+        /// Mounts the v1 read of folder 555 in space ENG, as a page create or
+        /// move reads its parent or target.
+        async fn mount_v1_folder(server: &MockServer) {
+            Mock::given(method("GET"))
+                .and(path("/wiki/rest/api/content/555"))
+                .and(query_param("status", "any"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "555", "type": "folder", "status": "current",
+                    "space": {"id": 98765, "key": "ENG"}
+                })))
+                .mount(server)
+                .await;
+        }
+
+        #[tokio::test]
+        async fn a_folder_is_a_page_creates_parent() {
+            let server = MockServer::start().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            mount_v1_folder(&server).await;
+
+            let check = folder_api(&server)
+                .check_new_content(
+                    ConfluenceContentType::Page,
+                    "ENG",
+                    "Notes",
+                    Some("555"),
+                    PageStatus::Current,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(check.space_id, "98765");
+        }
+
+        #[tokio::test]
+        async fn a_page_moves_into_a_folder() {
+            let server = MockServer::start().await;
+            mount_v1_folder(&server).await;
+            mount_content_space(&server, "12345", "ENG", None).await;
+            Mock::given(method("PUT"))
+                .and(path("/wiki/rest/api/content/12345/move/append/555"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"pageId": "12345"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            mount_ancestor_fetch(&server, "12345", "555").await;
+
+            let moved = folder_api(&server)
+                .move_page(
+                    "12345",
+                    "555",
+                    MovePosition::Append,
+                    CrossSpaceMove::Refuse(None),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(moved.parent_id.as_deref(), Some("555"));
+        }
+
+        #[test]
+        fn a_new_folders_body_names_its_parent_only_when_it_has_one() {
+            let mut new = NewFolder {
+                space_key: "ENG".to_string(),
+                space_id: "98765".to_string(),
+                title: "Plans".to_string(),
+                parent_id: Some("100".to_string()),
+            };
+            assert_eq!(
+                new.body(),
+                serde_json::json!({"spaceId": "98765", "title": "Plans", "parentId": "100"})
+            );
+            new.parent_id = None;
+            assert_eq!(
+                new.body(),
+                serde_json::json!({"spaceId": "98765", "title": "Plans"})
+            );
+        }
     }
 }
