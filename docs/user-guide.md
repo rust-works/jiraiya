@@ -1213,12 +1213,20 @@ jiraiya confluence children --space ENG                    # top level of a spac
 jiraiya confluence children --space ENG --recursive --max-depth 3
 
 jiraiya confluence space list --type global --status current
+jiraiya confluence space get ENG                           # or a space ID
 jiraiya confluence space pages ENG --sort -modified-date
 ```
 
 `children` includes folders, whiteboards, databases and embeds, each with a
 `type`. `--max-depth 0`, the default, is unlimited. `space pages` cannot list
 drafts.
+
+`space get` shows one space: what `space list` shows, plus its description,
+labels, when it was created and by whom (an account ID), and the operations you
+may perform there, grouped by what they act on (for example `create` for
+`page` and `attachment`, `administer` for `space`). Check those before creating
+content in a space you have not used. An all-digit value is read as a space ID,
+anything else as a key.
 
 ### Folders
 
@@ -1381,6 +1389,8 @@ jiraiya confluence label list 23456789 --blog              # a blog post
 jiraiya confluence watcher status 12345678                 # you, or --account-id ID
 jiraiya confluence watcher add 12345678
 jiraiya confluence watcher remove 12345678 --account-id ACCOUNT_ID
+jiraiya confluence watcher add --space ENG                 # every new or changed page in a space
+jiraiya confluence watcher status --label release-notes    # content with a label
 
 jiraiya confluence restriction get 12345678
 jiraiya confluence restriction grant 12345678 --operation update --account-id ACCOUNT_ID
@@ -1407,8 +1417,10 @@ match wins over one that differs only in case). A value shaped like a group ID
 names and IDs, and `restriction get` shows each group's `id` next to its
 `name`.
 
-There is no command that lists all of a page's watchers; `watcher status`
-answers for one user.
+The `watcher` commands take a page ID, `--space KEY` or `--label NAME`, one of
+the three. There is no command that lists all of a page's watchers; `watcher
+status` answers for one user. Confluence refuses a watch on a label no content
+has yet.
 
 ### Tasks
 
