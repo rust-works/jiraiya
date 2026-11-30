@@ -166,8 +166,10 @@ ID (`assignee_account_id`, `reporter_account_id`), the form `jira write
 changing `reporter_account_id` sets its reporter, which needs Jira's Modify
 Reporter permission. A changed `reporter` name alone is not looked up. A
 user-valued custom field (a user picker) reads as the person's `name` and
-`account_id`, or a list of them for a multi-user picker. See
-[writing a JIRA document back](specs/jfm.md#writing-a-jira-document-back).
+`account_id`, or a list of them for a multi-user picker. Changing its
+`account_id` sets it; a display name is never looked up. See
+[writing a JIRA document back](specs/jfm.md#writing-a-jira-document-back) and
+[setting user fields](specs/jfm.md#setting-user-fields).
 
 ### Writing issues
 
@@ -250,9 +252,14 @@ assigned the issue) or `jira user search` finds. `""` clears the field;
 - **Issue links.** A parent or issue-link field takes an issue key, or a YAML
   mapping: `{key: PROJ-1}`, or `{id: '10001'}` alone. A mapping that has a
   `key` is sent as that key, whatever else it holds.
-- **Other types.** Users, sprints, attachments and other structured fields
-  cannot be set this way, and are refused before the request; use `--assignee`,
-  `--reporter` or [`jira sprint add`](#boards-and-sprints).
+- **Users.** A user-valued custom field takes an account ID:
+  `Reviewer=123456:00000000-0000-0000-0000-00000000000a`. A multi-user field
+  takes several, comma-separated or as a list, and replaces the field's users.
+  A display name is refused, never looked up; `jira user search` finds the ID.
+  See [setting user fields](specs/jfm.md#setting-user-fields).
+- **Other types.** The assignee and reporter, sprints, attachments and other
+  structured fields cannot be set this way, and are refused before the request;
+  use `--assignee`, `--reporter` or [`jira sprint add`](#boards-and-sprints).
 
 `--set-field` overrides a `custom_fields:` entry of the same name in a document,
 and needs `--format jfm`.
@@ -1078,7 +1085,7 @@ These commands, and their MCP tools, work with a personal access token:
 | Area                    | Commands                                                                                                                   |
 |-------------------------|----------------------------------------------------------------------------------------------------------------------------|
 | Issues                  | `search` (and `--count`), `delete`, `label add/remove`, `link create/list/remove/types`, `link remote create/list/delete`  |
-| Transitions             | `transition list`, and `transition execute` without a comment or a rich-text field                                         |
+| Transitions             | `transition list`, and `transition execute` without a comment, a rich-text field or a user field                           |
 | Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`              |
 | Votes                   | `vote list/add/remove` (voters have no account ID there, so that column is empty)                                          |
 | Attachments             | `attachment list/upload/download/delete`                                                                                   |
@@ -1101,8 +1108,9 @@ These are refused until each gets its Server/Data Center form:
 - **A different response shape**: `project create-meta` and
   `project issue-types`.
 - **Account and group IDs**: `user search/assignable/get`,
-  `watcher list/add/remove`, `filter share add/list/remove`, and shares or
-  editors on `filter create/update`.
+  `watcher list/add/remove`, `filter share add/list/remove`, shares or
+  editors on `filter create/update`, and a user field set on
+  `transition execute`.
 
 Confluence commands with a personal access token are listed in
 [Confluence Server and Data Center](#confluence-server-and-data-center).
