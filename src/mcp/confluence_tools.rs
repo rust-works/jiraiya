@@ -21,7 +21,9 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_api::{version_restore_path, ConfluenceApi, RestrictionSubject};
+use crate::atlassian::confluence_api::{
+    version_restore_path, ConfluenceApi, ContentRemoval, RestrictionSubject,
+};
 use crate::atlassian::confluence_links::{link_warnings, report_link_warnings};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
@@ -251,6 +253,11 @@ pub struct ConfluenceDeleteParams {
     /// `purge`.
     #[serde(default)]
     pub draft: Option<bool>,
+    /// Reads the page and returns what the delete would do, and the requests
+    /// it would send, without deleting anything; fails where the delete would
+    /// be refused. Does not need `confirm`. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `confluence_publish` tool.
@@ -2208,7 +2215,10 @@ impl JiraiyaServer {
                        not deleted but discarded, with `draft: true`: it is deleted permanently \
                        and does not go to the trash. The unpublished changes of a published page \
                        cannot be discarded. Requires `confirm: true` to prevent accidental \
-                       deletions. Mirrors `jiraiya confluence delete --force` (and `--draft`)."
+                       deletions. Set `dry_run: true` (no `confirm` needed) to read the page and \
+                       return what the delete would do (`outcome`) and the requests it would send, \
+                       or the reason it would be refused, without deleting anything. Mirrors \
+                       `jiraiya confluence delete --force` (and `--draft`, `--dry-run`)."
     )]
     pub async fn confluence_delete(
         &self,
@@ -3770,23 +3780,99 @@ async fn run_confluence_delete(params: &ConfluenceDeleteParams) -> Result<String
     delete_or_discard(
         ConfluenceContentType::Page,
         &params.id,
-        params.confirm,
-        params.purge.unwrap_or(false),
-        params.draft.unwrap_or(false),
+        DeleteOptions {
+            confirm: params.confirm,
+            purge: params.purge.unwrap_or(false),
+            draft: params.draft.unwrap_or(false),
+            dry_run: params.dry_run,
+        },
     )
     .await
 }
 
+/// The flags of a `confluence_delete` or `confluence_blog_delete` call.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DeleteOptions {
+    /// The caller passed `confirm: true`.
+    pub confirm: bool,
+    /// Delete permanently rather than move to the trash.
+    pub purge: bool,
+    /// Discard a draft that has never been published.
+    pub draft: bool,
+    /// Report what would be done instead of doing it.
+    pub dry_run: bool,
+}
+
+/// A dry run of a delete: what it would do, and the requests it would send.
+#[derive(Debug, Serialize)]
+struct DeleteDryRun {
+    /// Always `true`: marks the output as a dry-run preview.
+    dry_run: bool,
+    /// What would happen to the page or blog post, as a sentence.
+    outcome: String,
+    /// The requests that would be sent, in order.
+    requests: Vec<DeleteDryRunRequest>,
+}
+
+/// One request of a [`DeleteDryRun`].
+#[derive(Debug, Serialize)]
+struct DeleteDryRunRequest {
+    method: &'static str,
+    path: String,
+}
+
+/// Renders `removal` of `content_type` `id` as a dry-run preview in YAML.
+fn delete_dry_run_yaml(
+    content_type: ConfluenceContentType,
+    id: &str,
+    removal: ContentRemoval,
+) -> Result<String> {
+    let what = match content_type {
+        ConfluenceContentType::Page => "page ID",
+        ConfluenceContentType::BlogPost => "blog post ID",
+    };
+    let path = format!(
+        "/wiki/api/v2/{}/{}",
+        content_type.collection(),
+        path_segment(what, id)?
+    );
+    let preview = DeleteDryRun {
+        dry_run: true,
+        outcome: format!(
+            "{} {id} would be {}.",
+            content_type.capitalized(),
+            removal.outcome()
+        ),
+        requests: removal
+            .queries()
+            .iter()
+            .map(|query| DeleteDryRunRequest {
+                method: "DELETE",
+                path: match query {
+                    Some(query) => format!("{path}?{query}"),
+                    None => path.clone(),
+                },
+            })
+            .collect(),
+    };
+    serde_norway::to_string(&preview).context("Failed to serialize dry-run preview as YAML")
+}
+
 /// Deletes a page or blog post, or with `draft` discards a draft one, once
-/// `confirm` is set, and says what was done.
+/// `confirm` is set, and says what was done. A dry run needs no `confirm`: it
+/// reads the item and says what would be done, or fails as the delete would.
 pub(super) async fn delete_or_discard(
     content_type: ConfluenceContentType,
     id: &str,
-    confirm: bool,
-    purge: bool,
-    draft: bool,
+    options: DeleteOptions,
 ) -> Result<String> {
-    if !confirm {
+    let DeleteOptions {
+        confirm,
+        purge,
+        draft,
+        dry_run,
+    } = options;
+    if !confirm && !dry_run {
         let tool = match content_type {
             ConfluenceContentType::Page => "confluence_delete",
             ConfluenceContentType::BlogPost => "confluence_blog_delete",
@@ -3800,6 +3886,15 @@ pub(super) async fn delete_or_discard(
     }
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
+    if dry_run {
+        let status = api.content_status(content_type, id).await?;
+        let removal =
+            ContentRemoval::plan(content_type, id, &status, purge, draft).with_context(|| {
+                let verb = if draft { "Discarding" } else { "Deleting" };
+                format!("{verb} {content_type} {id} would be refused")
+            })?;
+        return delete_dry_run_yaml(content_type, id, removal);
+    }
     if draft {
         api.discard_content(content_type, id).await?;
         Ok(format!("Discarded {} {id}", content_type.draft_noun()))
@@ -5119,6 +5214,7 @@ mod tests {
             confirm: false,
             purge: None,
             draft: None,
+            dry_run: false,
         };
         let err = run_confluence_delete(&params).await.unwrap_err();
         assert!(err.to_string().contains("confirm"));
@@ -5141,6 +5237,7 @@ mod tests {
             confirm: true,
             purge: None,
             draft: None,
+            dry_run: false,
         };
         assert!(run_confluence_delete(&params).await.is_ok());
     }
@@ -5163,6 +5260,7 @@ mod tests {
             confirm: true,
             purge: Some(true),
             draft: None,
+            dry_run: false,
         };
         assert!(run_confluence_delete(&params).await.is_ok());
     }
@@ -6868,6 +6966,7 @@ mod tests {
                 confirm: true,
                 purge: None,
                 draft: None,
+                dry_run: false,
             }))
             .await
             .unwrap();
@@ -6883,6 +6982,7 @@ mod tests {
                 confirm: false,
                 purge: None,
                 draft: None,
+                dry_run: false,
             }))
             .await;
         assert!(result.is_err());
@@ -10255,6 +10355,7 @@ mod tests {
             confirm: true,
             purge: None,
             draft: Some(true),
+            dry_run: false,
         })
         .await
         .unwrap();
@@ -10268,10 +10369,228 @@ mod tests {
             confirm: true,
             purge: Some(true),
             draft: Some(true),
+            dry_run: false,
         })
         .await
         .unwrap_err();
         assert!(error.to_string().contains("cannot be combined"), "{error}");
+    }
+
+    // ── Issue #196: a delete's dry run says what the delete does ────────
+
+    /// A server holding page 12345 and blog post 777 in `status`; any
+    /// `DELETE` it receives would succeed.
+    async fn delete_dry_run_site(status: &str) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path_regex};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path_regex(r"^/wiki/api/v2/(pages/12345|blogposts/777)$"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"status": status})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn sent_deletes(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .count()
+    }
+
+    fn delete_options(purge: bool, draft: bool) -> DeleteOptions {
+        DeleteOptions {
+            confirm: false,
+            purge,
+            draft,
+            dry_run: true,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delete_dry_run_reports_the_outcome_and_requests_for_each_status() {
+        let _lock = env_lock();
+        for (content_type, id) in [
+            (ConfluenceContentType::Page, "12345"),
+            (ConfluenceContentType::BlogPost, "777"),
+        ] {
+            let what = content_type.capitalized();
+            let path = format!("/wiki/api/v2/{}/{id}", content_type.collection());
+            for (status, purge, draft, outcome, queries) in [
+                ("current", false, false, "moved to the trash", vec![""]),
+                ("archived", false, false, "moved to the trash", vec![""]),
+                (
+                    "current",
+                    true,
+                    false,
+                    "moved to the trash, then purged (deleted permanently)",
+                    vec!["", "?purge=true"],
+                ),
+                (
+                    "trashed",
+                    true,
+                    false,
+                    "purged from the trash (deleted permanently)",
+                    vec!["?purge=true"],
+                ),
+                (
+                    "draft",
+                    false,
+                    true,
+                    "discarded (deleted permanently, not moved to the trash)",
+                    vec!["?draft=true"],
+                ),
+            ] {
+                let server = delete_dry_run_site(status).await;
+                let _env = EnvGuard::set(&server.uri());
+                let yaml = delete_or_discard(content_type, id, delete_options(purge, draft))
+                    .await
+                    .unwrap();
+                let requests = queries
+                    .iter()
+                    .map(|query| format!("- method: DELETE\n  path: {path}{query}\n"))
+                    .collect::<Vec<_>>()
+                    .concat();
+                assert_eq!(
+                    yaml,
+                    format!(
+                        "dry_run: true\noutcome: {what} {id} would be {outcome}.\n\
+                         requests:\n{requests}"
+                    )
+                );
+                assert_eq!(sent_deletes(&server).await, 0, "{status}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delete_dry_run_fails_where_the_delete_would_be_refused() {
+        let _lock = env_lock();
+        for (content_type, id) in [
+            (ConfluenceContentType::Page, "12345"),
+            (ConfluenceContentType::BlogPost, "777"),
+        ] {
+            let what = content_type.to_string();
+            for (status, purge, draft, verb, reason) in [
+                (
+                    "trashed",
+                    false,
+                    false,
+                    "Deleting",
+                    "is already in the trash",
+                ),
+                (
+                    "draft",
+                    false,
+                    false,
+                    "Deleting",
+                    "discard it with `--draft`",
+                ),
+                (
+                    "draft",
+                    true,
+                    false,
+                    "Deleting",
+                    "discard it with `--draft`",
+                ),
+                ("current", false, true, "Discarding", "is published"),
+                (
+                    "archived",
+                    false,
+                    true,
+                    "Discarding",
+                    "is archived, not a draft",
+                ),
+                (
+                    "trashed",
+                    false,
+                    true,
+                    "Discarding",
+                    "is trashed, not a draft",
+                ),
+            ] {
+                let server = delete_dry_run_site(status).await;
+                let _env = EnvGuard::set(&server.uri());
+                let err = delete_or_discard(content_type, id, delete_options(purge, draft))
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!("{verb} {what} {id} would be refused")
+                );
+                assert!(format!("{err:#}").contains(reason), "{err:#}");
+                assert_eq!(sent_deletes(&server).await, 0, "{status}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delete_dry_run_of_a_missing_page_reports_the_read_error() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+        let err = delete_or_discard(
+            ConfluenceContentType::Page,
+            "12345",
+            delete_options(false, false),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().starts_with("Page 12345 not found"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_delete_handlers_take_dry_run_without_confirm() {
+        let _lock = env_lock();
+        let server = delete_dry_run_site("trashed").await;
+        let _env = EnvGuard::set(&server.uri());
+        let tools = make_server();
+
+        let page = tools
+            .confluence_delete(Parameters(ConfluenceDeleteParams {
+                id: "12345".to_string(),
+                confirm: false,
+                purge: Some(true),
+                draft: None,
+                dry_run: true,
+            }))
+            .await
+            .unwrap();
+        assert!(
+            result_text(&page).contains("path: /wiki/api/v2/pages/12345?purge=true"),
+            "{}",
+            result_text(&page)
+        );
+
+        let blog_post = tools
+            .confluence_blog_delete(Parameters(
+                crate::mcp::confluence_blog_tools::ConfluenceBlogDeleteParams {
+                    id: "777".to_string(),
+                    confirm: false,
+                    purge: None,
+                    draft: None,
+                    dry_run: true,
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            blog_post
+                .message
+                .starts_with("Deleting blog post 777 would be refused"),
+            "{blog_post:?}"
+        );
+        assert_eq!(sent_deletes(&server).await, 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
