@@ -1323,4 +1323,32 @@ mod tests {
         .await
         .unwrap();
     }
+
+    /// Drives `AddCommand::execute`: the issue list is parsed and sent through
+    /// `create_client`, and an empty list fails before any request.
+    #[tokio::test]
+    async fn sprint_command_execute_add_drives_create_client() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42/issue"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"issues": ["PROJ-1", "PROJ-2"]}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let add = |issues: &str| SprintCommand {
+            command: SprintSubcommands::Add(AddCommand {
+                sprint_id: 42,
+                issues: issues.to_string(),
+                output: OutputFormat::Json,
+            }),
+        };
+        add(" PROJ-1, PROJ-2 ,").execute().await.unwrap();
+        let err = add(" , ").execute().await.unwrap_err();
+        assert!(err.to_string().contains("No issues given"), "{err}");
+    }
 }
