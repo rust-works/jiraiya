@@ -288,8 +288,8 @@ impl JiraiyaServer {
                        `jiraiya confluence blog read`.",
         annotations(
             title = "Read Confluence blog post",
-            read_only_hint = true,
-            destructive_hint = false,
+            read_only_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = true
         )

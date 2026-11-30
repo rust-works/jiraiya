@@ -2069,8 +2069,8 @@ impl JiraiyaServer {
                        Mirrors `jiraiya confluence read`.",
         annotations(
             title = "Read Confluence page",
-            read_only_hint = true,
-            destructive_hint = false,
+            read_only_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = true
         )
@@ -2338,7 +2338,7 @@ impl JiraiyaServer {
         annotations(
             title = "Restore Confluence page",
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
             open_world_hint = true
         )
@@ -3365,7 +3365,7 @@ impl JiraiyaServer {
         annotations(
             title = "Upload new Confluence attachment version",
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
             open_world_hint = true
         )

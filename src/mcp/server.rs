@@ -599,11 +599,22 @@ mod tests {
                 !(deletes || takes_confirm) || (is_destructive && !is_read_only),
                 "{name} deletes or takes `confirm`, so it is destructive and not read-only"
             );
+            // A tool that can write a local file changes the machine it runs
+            // on, and can replace a file there, whatever its name says.
+            let writes_locally = ["output_file", "output_dir", "output_path", "overwrite"]
+                .iter()
+                .any(|param| schema["properties"].get(param).is_some());
             assert!(
-                !matches!(
-                    words.last().copied(),
-                    Some("list" | "get" | "read" | "search" | "status")
-                ) || is_read_only,
+                !writes_locally || (is_destructive && !is_read_only),
+                "{name} can write local files, so it is destructive and not read-only"
+            );
+            assert!(
+                writes_locally
+                    || !matches!(
+                        words.last().copied(),
+                        Some("list" | "get" | "read" | "search" | "status")
+                    )
+                    || is_read_only,
                 "{name} reads by its name, so it is read-only"
             );
             assert_eq!(
@@ -613,7 +624,7 @@ mod tests {
             );
         }
         // Guard against the counts silently collapsing.
-        assert!(read_only >= 60, "{read_only} read-only tools");
+        assert!(read_only >= 55, "{read_only} read-only tools");
         assert!(destructive >= 30, "{destructive} destructive tools");
     }
 
@@ -625,11 +636,11 @@ mod tests {
         let tool =
             |name: &str| serde_json::to_value(server.tool_router.get(name).unwrap()).unwrap();
 
-        let read = tool("jira_read");
+        let search = tool("jira_search");
         assert_eq!(
-            read["annotations"],
+            search["annotations"],
             serde_json::json!({
-                "title": "Read Jira issue",
+                "title": "Search Jira issues",
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true,
