@@ -110,6 +110,8 @@ pub struct ResolvedJiraCreate {
     pub adf: ValidatedAdfDocument,
     /// Priority name from the document.
     pub priority: Option<String>,
+    /// Key of the parent issue from the document.
+    pub parent: Option<String>,
     /// Assignee as the document names them: a display name or email.
     pub assignee: Option<String>,
     /// Custom field values from the document, keyed by name or ID. Those the
@@ -270,6 +272,7 @@ pub fn resolve_jira_create(
         labels: fm.labels,
         adf,
         priority: non_blank(fm.priority),
+        parent: non_blank(fm.parent),
         assignee: non_blank(fm.assignee),
         custom_scalars: fm.custom_fields,
         custom_sections,
@@ -334,11 +337,15 @@ pub struct CreateFields {
 
 /// The fields of a create that need nothing read from the site.
 pub fn offline_create_fields(create: &ResolvedJiraCreate) -> BTreeMap<String, serde_json::Value> {
-    create
+    let priority = create
         .priority
         .iter()
-        .map(|name| ("priority".to_string(), serde_json::json!({ "name": name })))
-        .collect()
+        .map(|name| ("priority".to_string(), serde_json::json!({ "name": name })));
+    let parent = create
+        .parent
+        .iter()
+        .map(|key| ("parent".to_string(), serde_json::json!({ "key": key })));
+    priority.chain(parent).collect()
 }
 
 /// Resolves everything a create sends that depends on the site: the assignee,
@@ -370,8 +377,10 @@ pub async fn plan_create_fields(
     if !create.labels.is_empty() && explicit.contains_key("labels") {
         plan.overridden("labels");
     }
-    if explicit.contains_key("priority") && plan.fields.remove("priority").is_some() {
-        plan.overridden("priority");
+    for id in ["priority", "parent"] {
+        if explicit.contains_key(id) && plan.fields.remove(id).is_some() {
+            plan.overridden(id);
+        }
     }
     if let Some(assignee) = &create.assignee {
         if explicit.contains_key("assignee") {
@@ -421,7 +430,8 @@ impl CreateFields {
             );
         }
         let has_own_key = matches!(id.as_str(), "project" | "issuetype" | "summary")
-            || (id == "labels" && !create.labels.is_empty());
+            || (id == "labels" && !create.labels.is_empty())
+            || (id == "parent" && create.parent.is_some());
         if has_own_key || self.fields.contains_key(&id) {
             anyhow::bail!(
                 "`custom_fields` entry `{name}` and another frontmatter entry both set field \
@@ -871,7 +881,8 @@ mod tests {
     }
 
     /// A site whose `PROJ` Task create screen has a due date, a labels field, a
-    /// text field, an attachment field and a reporter, and which also has a
+    /// text field, an attachment field, a reporter and the parent, and which
+    /// also has a
     /// `Created` field that is not on that screen.
     async fn create_site() -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
@@ -895,6 +906,7 @@ mod tests {
                 "attachment": field("Attachment", "array", Some("attachment")),
                 "reporter": field("Reporter", "user", None),
                 "customfield_1": field("Team notes", "string", None),
+                "parent": field("Parent", "issuelink", None),
             }),
         )
         .await;
@@ -1063,6 +1075,50 @@ mod tests {
         let error = plan("assignee: Bob\n", &[]).await.unwrap_err().to_string();
         assert!(error.contains("matches 0 active users"), "{error}");
         assert!(error.contains("the new issue"), "{error}");
+    }
+
+    // ── the parent (issue #182) ───────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_parent_is_sent_as_its_key_without_reading_the_site() {
+        let create = resolve("parent: PROJ-48\n").unwrap();
+        assert_eq!(create.parent.as_deref(), Some("PROJ-48"));
+        assert!(!create.needs_lookup());
+        assert_eq!(
+            serde_json::to_value(offline_create_fields(&create)).unwrap(),
+            serde_json::json!({"parent": {"key": "PROJ-48"}})
+        );
+        let server = wiremock::MockServer::start().await;
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"parent": {"key": "PROJ-48"}})
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // An empty value is no parent.
+        assert!(resolve("parent: ''\n").unwrap().parent.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_explicit_parent_overrides_the_document_one() {
+        let (plan, _server) = plan("parent: PROJ-48\n", &[("Parent", "PROJ-49")])
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"parent": {"key": "PROJ-49"}})
+        );
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(plan.warnings[0].contains("`parent`"), "{:?}", plan.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_parent_and_a_parent_custom_field_are_rejected_together() {
+        let error = plan("parent: PROJ-48\ncustom_fields:\n  Parent: PROJ-49\n", &[])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("both set field"), "{error}");
     }
 
     #[tokio::test]

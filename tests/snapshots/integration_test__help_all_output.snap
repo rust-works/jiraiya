@@ -1806,6 +1806,7 @@ JFM FRONTMATTER (--format jfm):
     project        project key (or derived from `key:` for an existing issue)
     summary        issue title
     issue_type     issue type (overridden by --type)
+    parent         key of the parent issue (an epic, or a sub-task's parent)
     assignee       display name or email of one active user
     priority       priority name
     labels         list of labels

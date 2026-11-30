@@ -812,6 +812,7 @@ mod tests {
                 assignee: None,
                 priority: None,
                 labels: Vec::new(),
+                parent: None,
             },
         };
         assert!(page_url("https://x.atlassian.net", &item).is_none());

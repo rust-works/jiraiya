@@ -163,7 +163,8 @@ differs from the issue is sent too. A key you remove is left alone. Read-only
 values such as `status` produce a warning, and unknown keys are rejected, as is
 a document whose `key` names another issue, or an issue on another site. The
 document is compared with the issue as it is now, so writing an old document
-restores its old values. The full rules are in
+restores its old values. Changing the `parent:` line moves the issue to another
+epic or parent, as [`jira link parent`](#links) does. The full rules are in
 [writing a Jira document back](specs/jfm.md#writing-a-jira-document-back).
 
 `--format adf` writes a raw ADF document as the description.
@@ -288,8 +289,9 @@ required, from flags or frontmatter (the project can also come from the prefix
 of `key:`); the issue type defaults to `Task`. The frontmatter `instance` never
 chooses the site.
 
-A document's `priority`, `assignee`, `labels` and custom fields are applied,
-`key` and `status` produce a warning, and unknown keys are rejected. So a
+A document's `priority`, `assignee`, `parent`, `labels` and custom fields are
+applied, `key` and `status` produce a warning, and unknown keys are rejected. So
+a sub-task read with `jira read` is created again under its parent, and a
 document from `jira read --all-fields` can be created again: its custom fields
 that the create screen lacks, or that a document cannot express, are skipped with
 a warning. See [creating from frontmatter](specs/jfm.md#creating-from-frontmatter),

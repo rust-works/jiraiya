@@ -63,6 +63,7 @@ Page body content here.
 | `summary`    | Yes      | Issue title/summary                                                       |
 | `status`     | No       | Issue status (read-only; change it with a transition)                     |
 | `issue_type` | No       | Issue type (Bug, Story, Task, etc.)                                       |
+| `parent`     | No       | Key of the parent issue: a story's epic, or a sub-task's parent           |
 | `assignee`   | No       | Assigned user display name                                                |
 | `priority`   | No       | Issue priority level                                                      |
 | `labels`     | No       | List of issue labels                                                      |
@@ -170,7 +171,8 @@ write; without credentials it only checks the input.
 `jira read --fields "Due date,customfield_10016"` adds the listed fields to the
 document, and `--all-fields` adds every field that has a value. Rich-text values
 become sections after the description; the rest go in `custom_fields:`, keyed by
-field name, or by ID when several fields share a name.
+field name, or by ID when several fields share a name. The parent is always
+read, as the `parent` frontmatter key, and never appears in `custom_fields:`.
 
 A name is matched against the site's field names, exactly before ignoring case.
 A name that matches several fields, or none, is an error; pass the ID instead.
@@ -190,6 +192,7 @@ from it is sent in the same request as the description.
 | `summary`                       | Applied. An empty summary is reported and the current one kept              |
 | `labels`                        | Applied; order is ignored. `labels: []` (or a bare `labels:`) removes all   |
 | `priority`, `issue_type`        | Applied by name. They cannot be cleared; Jira may refuse an issue type      |
+| `parent`                        | Applied by key, moving the issue to that parent. It cannot be cleared       |
 | `assignee`                      | A display name matching exactly one active user; `''` unassigns             |
 | `custom_fields`, body sections  | Changed values are resolved against the edit screen; `null` clears a field  |
 | `status`, `project`             | Read-only: a changed value produces a warning                               |
@@ -245,6 +248,7 @@ what it can for a new issue:
 | body                           | Becomes the description                                                           |
 | `project`, `summary`           | Applied. Without `project`, the prefix of `key` is used                           |
 | `issue_type`                   | Applied; `Task` when absent                                                       |
+| `parent`                       | Applied: the new issue is created under it (a sub-task must have one)             |
 | `priority`                     | Applied by name                                                                   |
 | `assignee`                     | A display name or email matching exactly one active user                          |
 | `labels`                       | Applied                                                                           |

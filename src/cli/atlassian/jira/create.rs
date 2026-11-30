@@ -27,6 +27,7 @@ JFM FRONTMATTER (--format jfm):
     project        project key (or derived from `key:` for an existing issue)
     summary        issue title
     issue_type     issue type (overridden by --type)
+    parent         key of the parent issue (an epic, or a sub-task's parent)
     assignee       display name or email of one active user
     priority       priority name
     labels         list of labels
@@ -199,6 +200,7 @@ impl CreateCommand {
             labels: vec![],
             adf,
             priority: None,
+            parent: None,
             assignee: None,
             custom_scalars: BTreeMap::new(),
             custom_sections: Vec::new(),
@@ -246,6 +248,7 @@ where
     unchecked.extend(params.set_fields.clone());
     for (name, value) in [
         ("priority", &params.priority),
+        ("parent", &params.parent),
         ("assignee", &params.assignee),
     ] {
         if let Some(value) = value {
@@ -846,6 +849,7 @@ mod tests {
             labels: vec![],
             adf: ValidatedAdfDocument::empty(),
             priority: None,
+            parent: None,
             assignee: None,
             custom_scalars: BTreeMap::new(),
             custom_sections: Vec::new(),
@@ -1130,11 +1134,67 @@ mod tests {
         assert!(error.to_string().contains("Nobody"), "{error}");
     }
 
+    /// A `jira create` of `file` with `set_fields`.
+    fn create_cmd(file: &std::path::Path, set_fields: &[&str], dry_run: bool) -> CreateCommand {
+        CreateCommand {
+            file: Some(file.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            project: None,
+            r#type: None,
+            summary: None,
+            set_fields: set_fields.iter().map(ToString::to_string).collect(),
+            dry_run,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sub_task_read_from_jira_is_created_again_under_its_parent() {
+        // Issue #182: the document of a sub-task names its parent, which a
+        // sub-task cannot be created without.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {
+                    "project": {"key": "PROJ"},
+                    "issuetype": {"name": "Sub-task"},
+                    "summary": "A sub-task",
+                    "parent": {"key": "PROJ-48"}
+                }
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100", "key": "PROJ-52", "self": "https://x/rest/api/3/issue/100"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("sub.md");
+        fs::write(
+            &file_path,
+            "---\ntype: jira\ninstance: https://example.atlassian.net\nkey: PROJ-51\n\
+             summary: A sub-task\nstatus: To Do\nissue_type: Sub-task\nparent: PROJ-48\n---\n\n\
+             Body\n",
+        )
+        .unwrap();
+
+        let client = mock_client(&server.uri());
+        create_cmd(&file_path, &[], false)
+            .dispatch(move || Ok(client))
+            .await
+            .unwrap();
+        // Nothing but the create: the parent needs no lookup.
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn dry_run_without_a_site_shows_the_values_unchecked() {
         let mut params = sample_params();
         params.assignee = Some("Alice".to_string());
         params.priority = Some("Major".to_string());
+        params.parent = Some("PROJ-48".to_string());
 
         dry_run(&params, || Err(anyhow::anyhow!("no credentials")))
             .await

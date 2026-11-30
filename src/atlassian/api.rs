@@ -42,6 +42,8 @@ pub enum ContentMetadata {
         priority: Option<String>,
         /// Labels.
         labels: Vec<String>,
+        /// Key of the parent issue, when it has one.
+        parent: Option<String>,
     },
     /// Confluence page metadata.
     Confluence {
@@ -109,6 +111,7 @@ mod tests {
             assignee: None,
             priority: Some("High".to_string()),
             labels: vec!["backend".to_string()],
+            parent: None,
         };
         match &meta {
             ContentMetadata::Jira { status, labels, .. } => {
@@ -150,6 +153,7 @@ mod tests {
                 assignee: None,
                 priority: None,
                 labels: vec![],
+                parent: None,
             },
         };
         assert_eq!(item.id, "PROJ-123");

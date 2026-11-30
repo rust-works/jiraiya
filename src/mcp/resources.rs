@@ -556,6 +556,7 @@ mod tests {
                 assignee: None,
                 priority: None,
                 labels: vec![],
+                parent: None,
             },
         }
     }

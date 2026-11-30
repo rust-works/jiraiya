@@ -43,6 +43,7 @@ impl AtlassianApi for JiraApi {
                     assignee: issue.assignee,
                     priority: issue.priority,
                     labels: issue.labels,
+                    parent: issue.parent,
                 },
             })
         })
@@ -115,7 +116,8 @@ mod tests {
                     "issuetype": {"name": "Bug"},
                     "assignee": {"displayName": "Alice"},
                     "priority": {"name": "High"},
-                    "labels": ["backend"]
+                    "labels": ["backend"],
+                    "parent": {"id": "10040", "key": "PROJ-40", "fields": {"summary": "Epic"}}
                 }
             })))
             .mount(&server)
@@ -144,12 +146,14 @@ mod tests {
                 assignee,
                 priority,
                 labels,
+                parent,
             } => {
                 assert_eq!(status.as_deref(), Some("Open"));
                 assert_eq!(issue_type.as_deref(), Some("Bug"));
                 assert_eq!(assignee.as_deref(), Some("Alice"));
                 assert_eq!(priority.as_deref(), Some("High"));
                 assert_eq!(labels, &["backend"]);
+                assert_eq!(parent.as_deref(), Some("PROJ-40"));
             }
             ContentMetadata::Confluence { .. } => panic!("Expected Jira metadata"),
         }

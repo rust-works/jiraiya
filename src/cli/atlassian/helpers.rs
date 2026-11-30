@@ -794,6 +794,7 @@ mod tests {
                         assignee: None,
                         priority: None,
                         labels: vec![],
+                        parent: None,
                     },
                 },
                 update_called: std::sync::Mutex::new(false),
@@ -1691,6 +1692,7 @@ mod tests {
 
     fn edit_issue() -> JiraIssue {
         JiraIssue {
+            parent: None,
             key: "PROJ-1".to_string(),
             summary: "Title".to_string(),
             description_adf: Some(serde_json::json!({

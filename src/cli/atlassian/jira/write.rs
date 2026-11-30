@@ -32,7 +32,7 @@ const DESCRIPTION_TWICE: &str = "--set-field sets the description, which the doc
 ///
 /// With a JFM document, the body becomes the description and every writable
 /// frontmatter field that differs from the issue (summary, labels, priority,
-/// issue_type, assignee, custom_fields) is applied too. Read-only fields such
+/// issue_type, parent, assignee, custom_fields) is applied too. Read-only fields such
 /// as status are reported, and unknown frontmatter keys are rejected.
 #[derive(Parser)]
 pub struct WriteCommand {
