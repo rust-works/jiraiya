@@ -1028,7 +1028,9 @@ impl ConfluenceApi {
                 subject: RestrictionSubject::User(acc.to_string()),
             }),
             (None, Some(g)) => {
-                if g.trim().is_empty() {
+                // Surrounding whitespace is never part of a group's name or ID.
+                let g = g.trim();
+                if g.is_empty() {
                     anyhow::bail!("Invalid group: the group name or ID must not be empty");
                 }
                 let group = self.resolve_group(g).await?;
@@ -1127,7 +1129,7 @@ impl ConfluenceApi {
             query_value(query)
         );
         let mut groups = Vec::new();
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::from([url.clone()]);
         let mut has_more = false;
         loop {
             let response = self
@@ -1147,13 +1149,11 @@ impl ConfluenceApi {
                 }
                 groups.push(group);
             }
-            let Some(next) = page.links.and_then(|l| l.next) else {
+            // A next link alone does not say there are more: the limit can
+            // fall at the end of a page, so the next page is read to see.
+            let Some(next) = page.links.and_then(|l| l.next).filter(|_| !has_more) else {
                 break;
             };
-            if has_more || groups.len() == wanted {
-                has_more = true;
-                break;
-            }
             url = confluence_next_url(self.client.instance_url(), &next);
             if !visited.insert(url.clone()) {
                 anyhow::bail!(
@@ -6582,6 +6582,12 @@ mod tests {
         .await;
         let api = api_for(&server);
         assert_eq!(api.resolve_group("devs").await.unwrap().id, "2");
+        // Surrounding whitespace is dropped before the lookup.
+        let restriction = api
+            .resolve_restriction("12345", "read", None, Some(" devs\n"))
+            .await
+            .unwrap();
+        assert_eq!(restriction.subject.label(), "group devs (2)");
         assert_eq!(api.resolve_group("Devs").await.unwrap().id, "1");
         // No exact match: the one that differs only in case.
         assert_eq!(api.resolve_group("WEB-DEVS").await.unwrap().id, "4");
@@ -6702,6 +6708,69 @@ mod tests {
         let three = api.search_groups("jira", 3).await.unwrap();
         assert_eq!(three.total, 3);
         assert!(!three.has_more);
+    }
+
+    /// A limit that falls at the end of a page reads the next page to see
+    /// whether anything is left, rather than trusting the next link.
+    #[tokio::test]
+    async fn search_groups_at_a_page_boundary_checks_the_next_page() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::query_param("start", "200"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        let full: Vec<_> = (0..200)
+            .map(|i| serde_json::json!({"id": format!("g-{i}"), "name": format!("g{i}")}))
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": full,
+                    "_links": {"next": "/rest/api/group/picker?query=&limit=200&start=200"}
+                })),
+            )
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        let result = api_for(&server).search_groups("", 200).await.unwrap();
+        assert_eq!(result.total, 200);
+        assert!(!result.has_more);
+        assert_eq!(sent(&server).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn search_groups_stops_when_a_next_link_returns_to_the_first_page() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::query_param("start", "1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "2", "name": "b"}],
+                    "_links": {"next": "/rest/api/group/picker?query=&limit=200"}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "1", "name": "a"}],
+                    "_links": {"next": "/rest/api/group/picker?query=&limit=200&start=1"}
+                })),
+            )
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        let err = api_for(&server).search_groups("", 0).await.unwrap_err();
+        assert!(
+            err.to_string().contains("repeated a next-page link"),
+            "{err}"
+        );
+        assert_eq!(sent(&server).await.len(), 2);
     }
 
     #[tokio::test]
