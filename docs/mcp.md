@@ -187,6 +187,14 @@ refuses the release while any remain. `jira_version_delete` takes
 `move_custom_fields` (`{customfield_10010: "10001"}`) to move version-picker
 custom fields as well as fix and affected versions; that needs Jira Cloud.
 
+With a Server or Data Center personal access token, the Jira tools call REST
+API v2 where its request and response match Cloud's v3, and a tool that needs
+rich text (ADF), a Cloud-only endpoint or account IDs fails with `... is not
+supported on Jira Server/Data Center yet` before sending anything. A
+`dry_run` preview shows the v2 path, and refuses as the call would. The user
+guide lists
+[what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
+
 ### Confluence (62 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                       |

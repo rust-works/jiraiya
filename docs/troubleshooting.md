@@ -152,8 +152,11 @@ find a page with id`, is followed by a hint to check the credentials.
 
 ## A Server or Data Center command fails although `auth status` works
 
-Personal access token support covers authentication and the current-user check.
-Most commands call Cloud endpoints and send Cloud payloads. See
+With a personal access token, a Jira command either calls REST API v2 or is
+refused with `... is not supported on Jira Server/Data Center yet`, before
+anything is sent. The user guide lists
+[what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
+Confluence commands still call Cloud endpoints. See also
 [Server and Data Center](configuration.md#server-and-data-center-personal-access-tokens).
 
 ## A write or delete is refused

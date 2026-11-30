@@ -100,9 +100,11 @@ jiraiya auth status --service jira
 Include any context path in the instance URL, e.g.
 `https://jira.example.com/jira`. Configure only one token mode: if both
 `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT` are set, loading fails with a
-conflict. PAT support covers authentication and current-user verification;
-most other commands still call Cloud endpoints and send Cloud payloads, so a
-PAT setup does not imply full Server/Data Center compatibility.
+conflict. With a PAT, Jira commands use REST API v2 where it matches Cloud's
+v3; those that need rich text (ADF), Cloud-only endpoints or account IDs are
+refused before anything is sent. See
+[what works on Jira Server and Data Center](docs/user-guide.md#jira-server-and-data-center).
+Confluence commands still call Cloud endpoints.
 
 ### Profiles and instance override
 
