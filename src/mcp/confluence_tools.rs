@@ -3645,37 +3645,25 @@ fn confluence_write_dry_run_preview(
 }
 
 async fn run_confluence_delete(params: &ConfluenceDeleteParams) -> Result<String> {
-    let purge = params.purge.unwrap_or(false);
-    if !params.draft.unwrap_or(false) {
-        delete_content(
-            ConfluenceContentType::Page,
-            &params.id,
-            params.confirm,
-            purge,
-        )
-        .await?;
-        return Ok(format!("Deleted page {}", params.id));
-    }
-    if !params.confirm {
-        anyhow::bail!("confluence_delete deletes a page — pass `confirm: true` to proceed.");
-    }
-    if purge {
-        anyhow::bail!(
-            "`draft` and `purge` cannot be combined: a discarded draft is deleted permanently"
-        );
-    }
-    let (client, _instance_url) = create_client()?;
-    ConfluenceApi::new(client).discard_draft(&params.id).await?;
-    Ok(format!("Discarded draft {}", params.id))
+    delete_or_discard(
+        ConfluenceContentType::Page,
+        &params.id,
+        params.confirm,
+        params.purge.unwrap_or(false),
+        params.draft.unwrap_or(false),
+    )
+    .await
 }
 
-/// Deletes a page or blog post, once `confirm` is set.
-pub(super) async fn delete_content(
+/// Deletes a page or blog post, or with `draft` discards a draft one, once
+/// `confirm` is set, and says what was done.
+pub(super) async fn delete_or_discard(
     content_type: ConfluenceContentType,
     id: &str,
     confirm: bool,
     purge: bool,
-) -> Result<()> {
+    draft: bool,
+) -> Result<String> {
     if !confirm {
         let tool = match content_type {
             ConfluenceContentType::Page => "confluence_delete",
@@ -3683,9 +3671,20 @@ pub(super) async fn delete_content(
         };
         anyhow::bail!("{tool} deletes a {content_type} — pass `confirm: true` to proceed.");
     }
+    if draft && purge {
+        anyhow::bail!(
+            "`draft` and `purge` cannot be combined: a discarded draft is deleted permanently"
+        );
+    }
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
-    api.delete_content(content_type, id, purge).await
+    if draft {
+        api.discard_content(content_type, id).await?;
+        Ok(format!("Discarded {} {id}", content_type.draft_noun()))
+    } else {
+        api.delete_content(content_type, id, purge).await?;
+        Ok(format!("Deleted {content_type} {id}"))
+    }
 }
 
 /// `/wiki/api/v2/pages/{id}`, the path a page update is sent to.

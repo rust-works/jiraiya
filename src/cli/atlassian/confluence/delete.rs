@@ -1,4 +1,5 @@
-//! CLI command for deleting Confluence pages.
+//! CLI command for deleting Confluence pages (and, through
+//! `confluence blog delete`, blog posts).
 
 use std::io::{self, BufRead, Write};
 
@@ -70,31 +71,25 @@ impl DeleteCommand {
                 ContentMetadata::Jira { .. } => None,
             };
             if self.draft {
-                ensure_discardable(&self.id, status.unwrap_or("current"))?;
+                ensure_discardable(content_type, &self.id, status.unwrap_or("current"))?;
             } else if status == Some("draft") {
-                match content_type {
-                    ConfluenceContentType::Page => anyhow::bail!(
-                        "Page {} is a draft that has never been published: discard it with \
-                         --draft, which deletes it permanently",
-                        self.id
-                    ),
-                    ConfluenceContentType::BlogPost => anyhow::bail!(
-                        "Blog post {} is a draft that has never been published, so it is not \
-                         deleted: Confluence deletes a draft permanently rather than moving it \
-                         to the trash",
-                        self.id
-                    ),
-                }
+                anyhow::bail!(
+                    "{} {} is a draft that has never been published: discard it with --draft, \
+                     which deletes it permanently",
+                    content_type.capitalized(),
+                    self.id
+                );
             }
+            let draft = content_type.draft_noun();
             let (prompt, dry_run_message) = if self.draft {
                 (
                     format!(
-                        "Discard draft {} ({})? It is deleted permanently, not moved to the \
+                        "Discard {draft} {} ({})? It is deleted permanently, not moved to the \
                          trash. [y/N] ",
                         self.id, item.title
                     ),
                     format!(
-                        "Would discard draft {} ({}) permanently.",
+                        "Would discard {draft} {} ({}) permanently.",
                         self.id, item.title
                     ),
                 )
@@ -130,8 +125,14 @@ impl DeleteCommand {
         }
 
         if self.draft {
-            api.discard_draft(&self.id).await?;
-            writeln!(writer, "Discarded draft {} from {}.", self.id, instance_url)?;
+            api.discard_content(content_type, &self.id).await?;
+            writeln!(
+                writer,
+                "Discarded {} {} from {}.",
+                content_type.draft_noun(),
+                self.id,
+                instance_url
+            )?;
         } else {
             api.delete_content(content_type, &self.id, self.purge)
                 .await?;
@@ -577,11 +578,20 @@ mod tests {
         cmd: DeleteCommand,
         input: &[u8],
     ) -> (Result<()>, String) {
+        run_as(ConfluenceContentType::Page, api, cmd, input).await
+    }
+
+    async fn run_as(
+        content_type: ConfluenceContentType,
+        api: &ConfluenceApi,
+        cmd: DeleteCommand,
+        input: &[u8],
+    ) -> (Result<()>, String) {
         let mut reader = Cursor::new(input.to_vec());
         let mut output = Vec::<u8>::new();
         let result = cmd
             .execute_with_io(
-                ConfluenceContentType::Page,
+                content_type,
                 api,
                 "https://example.atlassian.net",
                 &mut reader,
@@ -660,6 +670,120 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("discard it with --draft"));
+        assert!(out.is_empty());
+        assert!(deletes(&server).await.is_empty());
+    }
+
+    /// A server holding blog post 777 in `status`.
+    async fn setup_blog_post_in(status: &str) -> (MockServer, ConfluenceApi) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "777", "title": "Launch", "status": status, "spaceId": "98765",
+                "version": {"number": 1}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    fn discard_blog_post(force: bool, dry_run: bool) -> DeleteCommand {
+        DeleteCommand {
+            id: "777".to_string(),
+            ..discard(force, dry_run)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_draft_blog_post_is_discarded_after_asking() {
+        let (server, api) = setup_blog_post_in("draft").await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .and(query_param("draft", "true"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (result, out) = run_as(
+            ConfluenceContentType::BlogPost,
+            &api,
+            discard_blog_post(false, false),
+            b"y\n",
+        )
+        .await;
+        result.unwrap();
+        assert!(
+            out.starts_with(
+                "Discard draft blog post 777 (Launch)? It is deleted permanently, not moved to \
+                 the trash."
+            ),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("Discarded draft blog post 777 from https://example.atlassian.net.\n"),
+            "{out}"
+        );
+        assert_eq!(deletes(&server).await, [Some("draft=true".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_blog_post_discard_sends_nothing() {
+        let (server, api) = setup_blog_post_in("draft").await;
+        let (result, out) = run_as(
+            ConfluenceContentType::BlogPost,
+            &api,
+            discard_blog_post(true, true),
+            b"",
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Would discard draft blog post 777 (Launch) permanently.\n"
+        );
+        assert!(deletes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn discarding_a_published_blog_post_is_refused_before_asking() {
+        let (server, api) = setup_blog_post_in("current").await;
+        let (result, out) = run_as(
+            ConfluenceContentType::BlogPost,
+            &api,
+            discard_blog_post(false, false),
+            b"y\n",
+        )
+        .await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.starts_with("Blog post 777 is published"), "{err}");
+        assert!(out.is_empty());
+        assert!(deletes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_draft_blog_post_without_the_flag_is_refused() {
+        let (server, api) = setup_blog_post_in("draft").await;
+        let cmd = DeleteCommand {
+            draft: false,
+            ..discard_blog_post(false, false)
+        };
+        let (result, out) = run_as(ConfluenceContentType::BlogPost, &api, cmd, b"y\n").await;
+        let err = result.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "Blog post 777 is a draft that has never been published: discard it with --draft, \
+             which deletes it permanently"
+        );
         assert!(out.is_empty());
         assert!(deletes(&server).await.is_empty());
     }

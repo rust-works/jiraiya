@@ -338,6 +338,11 @@ pub struct DeleteBlogCommand {
     /// (requires space admin).
     #[arg(long)]
     pub purge: bool,
+
+    /// Discards a draft blog post that has never been published. Confluence
+    /// deletes it permanently: it does not go to the trash.
+    #[arg(long, conflicts_with = "purge")]
+    pub draft: bool,
 }
 
 impl From<DeleteBlogCommand> for DeleteCommand {
@@ -347,7 +352,7 @@ impl From<DeleteBlogCommand> for DeleteCommand {
             force: cmd.force,
             dry_run: cmd.dry_run,
             purge: cmd.purge,
-            draft: false,
+            draft: cmd.draft,
         }
     }
 }
@@ -589,8 +594,31 @@ mod tests {
             force: true,
             dry_run: false,
             purge: true,
+            draft: false,
         });
-        assert!(delete.force && delete.purge && !delete.dry_run);
+        assert!(delete.force && delete.purge && !delete.dry_run && !delete.draft);
+
+        let discard = DeleteCommand::from(DeleteBlogCommand {
+            id: "777".to_string(),
+            force: false,
+            dry_run: true,
+            purge: false,
+            draft: true,
+        });
+        assert!(discard.draft && discard.dry_run && !discard.purge);
+    }
+
+    #[test]
+    fn blog_delete_draft_conflicts_with_purge() {
+        use clap::CommandFactory;
+        let err = DeleteBlogCommand::command()
+            .try_get_matches_from(["delete", "1", "--draft", "--purge"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let matches = DeleteBlogCommand::command()
+            .try_get_matches_from(["delete", "1", "--draft"])
+            .unwrap();
+        assert!(matches.get_flag("draft"));
     }
 
     #[tokio::test]
@@ -629,6 +657,7 @@ mod tests {
                 force: true,
                 dry_run: false,
                 purge: false,
+                draft: false,
             }),
         ];
         for command in commands {
