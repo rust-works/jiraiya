@@ -149,8 +149,10 @@ python3 scripts/check_glibc_floor.py --floor 2.35 jiraiya
 
 For adding a tool to the MCP server, see
 [docs/contributing/adding-an-mcp-tool.md](docs/contributing/adding-an-mcp-tool.md),
-and for extending the ADF schema with a new node type,
-[docs/contributing/extending-the-adf-schema.md](docs/contributing/extending-the-adf-schema.md).
+for extending the ADF schema with a new node type,
+[docs/contributing/extending-the-adf-schema.md](docs/contributing/extending-the-adf-schema.md),
+and for re-checking what Confluence stores for a link against a live site,
+[docs/contributing/confluence-link-probe.md](docs/contributing/confluence-link-probe.md).
 Design decisions are recorded in [docs/adrs/](docs/adrs/README.md).
 
 ## Pull requests

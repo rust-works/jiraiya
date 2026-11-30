@@ -1,0 +1,73 @@
+name: Confluence Link Probe
+
+# Replays the Confluence link tables (src/atlassian/confluence_link_tables.rs)
+# against a real site, to tell when Confluence changes what it stores for a
+# link (#304). See docs/contributing/confluence-link-probe.md.
+#
+# It writes to a live site, so it runs only on demand and weekly: never on a
+# pull request, and never as a required check. Each run creates one page
+# titled `probe-links-<seconds>` and moves it to the trash when done; it never
+# purges anything.
+#
+# It reads four repository secrets, and does nothing when any is missing (as
+# on a fork):
+# - JIRAIYA_PROBE_INSTANCE: the site's URL;
+# - JIRAIYA_PROBE_EMAIL and JIRAIYA_PROBE_TOKEN: an account and its API token;
+# - JIRAIYA_PROBE_SPACE: the key of a space that account may write to.
+
+on:
+  schedule:
+    # Mondays at 03:17 UTC.
+    - cron: "17 3 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: confluence-link-probe
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  probe:
+    name: Replay the link tables
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Only whether each secret is set reaches this step, not its value.
+      - name: Check the secrets
+        id: secrets
+        env:
+          HAS_INSTANCE: ${{ secrets.JIRAIYA_PROBE_INSTANCE != '' }}
+          HAS_EMAIL: ${{ secrets.JIRAIYA_PROBE_EMAIL != '' }}
+          HAS_TOKEN: ${{ secrets.JIRAIYA_PROBE_TOKEN != '' }}
+          HAS_SPACE: ${{ secrets.JIRAIYA_PROBE_SPACE != '' }}
+        run: |
+          if [ "$HAS_INSTANCE$HAS_EMAIL$HAS_TOKEN$HAS_SPACE" = "truetruetruetrue" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::The probe's repository secrets are not all set, so nothing was probed"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.secrets.outputs.present == 'true'
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.secrets.outputs.present == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.secrets.outputs.present == 'true'
+
+      # The secrets are given to this step alone. GitHub masks their values in
+      # the log, and the probe names a page by its title, never its ID.
+      - name: Replay the link tables
+        if: steps.secrets.outputs.present == 'true'
+        env:
+          JIRAIYA_LIVE_PROBE: "1"
+          JIRAIYA_INSTANCE: ${{ secrets.JIRAIYA_PROBE_INSTANCE }}
+          ATLASSIAN_EMAIL: ${{ secrets.JIRAIYA_PROBE_EMAIL }}
+          ATLASSIAN_API_TOKEN: ${{ secrets.JIRAIYA_PROBE_TOKEN }}
+          JIRAIYA_LIVE_PROBE_SPACE: ${{ secrets.JIRAIYA_PROBE_SPACE }}
+        run: cargo test --locked --features live-probe --test live_link_probe -- --ignored --nocapture
