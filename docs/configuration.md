@@ -134,7 +134,11 @@ it is refused.
 
 `auth login` prompts for the instance URL and then the email and API token, or
 the PAT. The token is not shown as you type or paste it, and Ctrl-C at that
-prompt turns the terminal's echo back on before login exits with status 130.
+prompt turns the terminal's echo back on before login exits: with status 130 on
+Unix, and on Windows with `STATUS_CONTROL_C_EXIT` (`0xC000013A`), as Ctrl-C
+would end it anyway. On Windows this applies in a console (Windows Terminal,
+PowerShell, `cmd`); Git Bash under mintty does not present a console, so the
+token is still shown there. Piped input is read as it is, on every platform.
 Login writes to the active profile's `env` map (the base `env` map without a
 profile), creating the file if needed, and does not contact the site.
 
