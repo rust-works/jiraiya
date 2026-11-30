@@ -36,6 +36,7 @@ use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
+use crate::cli::atlassian::jira::comment::comment_added_message;
 
 use super::catalogue_cache::CatalogueCache;
 use super::content_input::{require_content_input, resolve_content_input};
@@ -1090,11 +1091,9 @@ async fn run_jira_comment(
                 body.ok_or_else(|| anyhow::anyhow!("`body` is required when action is \"add\""))?;
             let adf = body_to_validated_adf(text)?;
             let visibility = visibility.map(parse_visibility).transpose()?;
-            client.add_comment(key, &adf, visibility.as_ref()).await?;
-            Ok(match visibility {
-                Some(v) => format!("Comment added to {key} (restricted to {v}).\n"),
-                None => format!("Comment added to {key}.\n"),
-            })
+            let created = client.add_comment(key, &adf, visibility.as_ref()).await?;
+            let message = comment_added_message(key, &created, visibility.as_ref())?;
+            Ok(format!("{message}\n"))
         }
         other => {
             anyhow::bail!("unknown comment action {other:?} (expected \"list\" or \"add\")")
@@ -1156,7 +1155,7 @@ fn parse_visibility(param: &JiraVisibilityParam) -> Result<JiraVisibility> {
             )
         }
     };
-    Ok(JiraVisibility { ty, target })
+    JiraVisibility::new(ty, target)
 }
 
 /// Returns development status (PRs, branches, repositories) for an issue.
@@ -5182,7 +5181,10 @@ mod tests {
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
                 "visibility": {"type": "group", "identifier": "0000-group-id"}
             })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "1"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "1",
+                "visibility": {"type": "group", "value": "a-group", "identifier": "0000-group-id"}
+            })))
             .expect(1)
             .mount(&server)
             .await;
@@ -5205,7 +5207,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             text,
-            "Comment added to PROJ-1 (restricted to group ID 0000-group-id).\n"
+            "Comment 1 added to PROJ-1 (restricted to group a-group).\n"
         );
     }
 
@@ -5248,7 +5250,10 @@ mod tests {
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
                 "visibility": {"type": "role", "value": "Administrators"}
             })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "1"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "1",
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
             .expect(1)
             .mount(&server)
             .await;
@@ -5368,6 +5373,16 @@ mod tests {
     fn parse_visibility_case_insensitive() {
         let v = parse_visibility(&visibility_param("ROLE", Some("Administrators"), None)).unwrap();
         assert!(matches!(v.ty, JiraVisibilityType::Role));
+    }
+
+    #[test]
+    fn parse_visibility_refuses_a_role_id_and_a_blank_name() {
+        let role_id = parse_visibility(&visibility_param("role", None, Some("10002"))).unwrap_err();
+        assert!(role_id
+            .to_string()
+            .contains("only a group can be given by ID"));
+        let blank = parse_visibility(&visibility_param("role", Some(""), None)).unwrap_err();
+        assert!(blank.to_string().contains("is blank"));
     }
 
     #[test]

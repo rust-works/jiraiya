@@ -459,6 +459,21 @@ fn unknown_watcher_account(key: &str, account_id: &str) -> anyhow::Error {
     )
 }
 
+/// A comment as the CLI and MCP report it, from Jira's comment object.
+fn comment_from_entry(entry: JiraCommentEntry) -> JiraComment {
+    JiraComment {
+        id: entry.id,
+        author: entry
+            .author
+            .and_then(|a| a.display_name)
+            .unwrap_or_default(),
+        body_adf: entry.body,
+        created: entry.created.unwrap_or_default(),
+        updated: entry.updated,
+        visibility: entry.visibility,
+    }
+}
+
 /// The request body for adding or editing a comment: the ADF `body`, and a
 /// `visibility` object when the comment is restricted.
 fn comment_body(
@@ -3051,6 +3066,57 @@ mod tests {
         let adf = ValidatedAdfDocument::empty();
         let result = client.add_comment("PROJ-1", &adf, None).await;
         assert!(result.is_ok());
+    }
+
+    /// The created comment comes back with the restriction Jira applied.
+    #[tokio::test]
+    async fn add_comment_returns_the_created_comment() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "200",
+                    "author": {"displayName": "Me"},
+                    "created": "2026-04-01T10:00:00.000+0000",
+                    "visibility": {"type": "role", "value": "Administrators"}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let created = client
+            .add_comment("PROJ-1", &ValidatedAdfDocument::empty(), None)
+            .await
+            .unwrap();
+        assert_eq!(created.id, "200");
+        assert_eq!(created.author, "Me");
+        assert_eq!(
+            created.visibility.map(|v| v.to_string()).as_deref(),
+            Some("role Administrators")
+        );
+    }
+
+    /// A 201 whose body is not a comment is an error that says the comment
+    /// was added, so the caller does not add it again blindly.
+    #[tokio::test]
+    async fn add_comment_unreadable_response_says_it_was_added() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(wiremock::ResponseTemplate::new(201).set_body_string("created"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client
+            .add_comment("PROJ-1", &ValidatedAdfDocument::empty(), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Jira added the comment"));
     }
 
     /// An unrestricted comment's body has no `visibility` key at all.
@@ -9692,14 +9758,7 @@ impl AtlassianClient {
 
             let page_count = resp.comments.len() as u32;
             for c in resp.comments {
-                all_comments.push(JiraComment {
-                    id: c.id,
-                    author: c.author.and_then(|a| a.display_name).unwrap_or_default(),
-                    body_adf: c.body,
-                    created: c.created.unwrap_or_default(),
-                    updated: c.updated,
-                    visibility: c.visibility,
-                });
+                all_comments.push(comment_from_entry(c));
             }
 
             if page_count == 0 {
@@ -9718,22 +9777,29 @@ impl AtlassianClient {
     }
 
     /// Adds a comment to a JIRA issue, optionally restricted to a group or
-    /// project role so that it is never visible to anyone else.
+    /// project role so that it is never visible to anyone else. Returns the
+    /// comment as Jira created it, so callers can report its ID and the
+    /// restriction Jira applied.
     pub async fn add_comment(
         &self,
         key: &str,
         body_adf: &ValidatedAdfDocument,
         visibility: Option<&JiraVisibility>,
-    ) -> Result<()> {
+    ) -> Result<JiraComment> {
         let url = format!("{}/comment", self.issue_url(key)?);
 
         let body = comment_body(body_adf, visibility)?;
 
         let response = self.post_json(&url, &body).await?;
 
-        Self::ensure_success(response).await?;
+        let entry: JiraCommentEntry = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Jira added the comment, but its response could not be read; check with \
+             `jira comment list` before adding it again",
+        )
+        .await?;
 
-        Ok(())
+        Ok(comment_from_entry(entry))
     }
 
     /// The URL of one comment on an issue.
@@ -9770,17 +9836,7 @@ impl AtlassianClient {
         )
         .await?;
 
-        Ok(JiraComment {
-            id: entry.id,
-            author: entry
-                .author
-                .and_then(|a| a.display_name)
-                .unwrap_or_default(),
-            body_adf: entry.body,
-            created: entry.created.unwrap_or_default(),
-            updated: entry.updated,
-            visibility: entry.visibility,
-        })
+        Ok(comment_from_entry(entry))
     }
 
     /// Deletes a comment from a JIRA issue.
