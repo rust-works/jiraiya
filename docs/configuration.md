@@ -281,7 +281,7 @@ environment only. See [log.md](log.md) for details.
 |--------------------------|------------------------------------------------------------------------|
 | `JIRAIYA_LOG_FILE`       | Override the log path (default `<state_dir>/jiraiya/log.jsonl`)        |
 | `JIRAIYA_LOG_DISABLE`    | `1` turns logging off                                                  |
-| `JIRAIYA_LOG_BODIES`     | `1` records request and response bodies                                |
+| `JIRAIYA_LOG_BODIES`     | `1` records request and response bodies (redacted, up to 64 KiB each)  |
 | `JIRAIYA_LOG_HEADERS`    | `1` records (redacted) request and response headers                    |
 | `JIRAIYA_LOG_MAX_SIZE`   | Rotate the log when it would exceed this size, e.g. `10mb` (Unix only) |
 | `JIRAIYA_LOG_KEEP_FILES` | Rotated files to keep (default `3`)                                    |

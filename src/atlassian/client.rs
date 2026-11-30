@@ -6,7 +6,6 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
-use std::time::Instant;
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -53,7 +52,8 @@ use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
 use crate::request_log;
 use crate::utils::http::{
-    connect_timeout, read_timeout, send_with_retry, send_with_retry_rebuilt, RetryError,
+    connect_timeout, read_timeout, send_with_retry, send_with_retry_rebuilt, Attempt, Capture,
+    RetryError, SentBody,
 };
 
 /// Service used for an authentication probe.
@@ -329,6 +329,10 @@ pub struct AtlassianClient {
     instance_url: String,
     auth_header: HeaderValue,
     auth_mode: AuthMode,
+    /// Who the credentials are, never the secret: the email for Basic auth,
+    /// `pat` for a bearer token. Recorded as the request log's
+    /// `auth_principal`.
+    principal: String,
 }
 
 /// The multipart form uploading `files` as JIRA attachments, streaming each.
@@ -8693,6 +8697,10 @@ impl AtlassianClient {
             }
             AtlassianAuth::Bearer { token } => format!("Bearer {}", token.expose_secret()),
         };
+        let principal = match auth {
+            AtlassianAuth::Basic { email, .. } => email.clone(),
+            AtlassianAuth::Bearer { .. } => "pat".to_string(),
+        };
         let mut auth_header =
             HeaderValue::from_str(&header).context("Invalid Atlassian authorization header")?;
         auth_header.set_sensitive(true);
@@ -8701,6 +8709,7 @@ impl AtlassianClient {
             instance_url: instance_url.trim_end_matches('/').to_string(),
             auth_header,
             auth_mode: auth.mode(),
+            principal,
         })
     }
 
@@ -8715,21 +8724,65 @@ impl AtlassianClient {
         &self.instance_url
     }
 
+    /// What the retry loop must capture for the request log: the bodies only
+    /// when the log is on and `JIRAIYA_LOG_BODIES` asks for them, since
+    /// capturing a response body means reading it before returning it.
+    fn log_capture() -> Capture {
+        Capture {
+            bodies: !request_log::disabled() && request_log::bodies_enabled(),
+        }
+    }
+
     /// Appends a best-effort HTTP record for one request attempt. The service
     /// tag is `confluence` for `/wiki/` paths and Confluence current-user probes, else `jira`.
-    fn log_request(
-        &self,
-        method: &str,
-        url: &str,
-        started: Instant,
-        result: &reqwest::Result<reqwest::Response>,
-    ) {
+    fn log_request(&self, method: &str, url: &str, attempt: &Attempt<'_>) {
         let service = if url.contains("/wiki/") || url.ends_with("/rest/api/user/current") {
             "confluence"
         } else {
             "jira"
         };
-        request_log::record_http_result(service, method, url, started, result);
+        let error = attempt.error.map(ToString::to_string);
+        request_log::record_http_with(
+            service,
+            method,
+            url,
+            attempt.started,
+            attempt.status,
+            error.as_deref(),
+            self.log_extra(attempt),
+        );
+    }
+
+    /// The principal, headers and bodies of `attempt` for its log record,
+    /// which gates, redacts and bounds them.
+    fn log_extra(&self, attempt: &Attempt<'_>) -> request_log::HttpExtra {
+        let content_type = |headers: Option<&reqwest::header::HeaderMap>| {
+            headers
+                .and_then(|headers| headers.get(reqwest::header::CONTENT_TYPE))
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+        let request_type = content_type(attempt.request_headers);
+        let response_type = content_type(attempt.response_headers);
+        request_log::HttpExtra {
+            auth_principal: Some(self.principal.clone()),
+            request_headers: attempt
+                .request_headers
+                .map(request_log::header_fields)
+                .unwrap_or_default(),
+            response_headers: attempt
+                .response_headers
+                .map(request_log::header_fields)
+                .unwrap_or_default(),
+            request_body: attempt.request_body.map(|body| match body {
+                SentBody::Bytes(bytes) => request_log::body_text(bytes, request_type.as_deref()),
+                SentBody::Streamed => request_log::STREAMED_BODY.to_string(),
+            }),
+            response_body: attempt
+                .response_body
+                .map(|bytes| request_log::body_text(bytes, response_type.as_deref())),
+            context: std::collections::BTreeMap::new(),
+        }
     }
 
     /// A request for `url` carrying the credentials, for the transport methods
@@ -8750,7 +8803,8 @@ impl AtlassianClient {
                 self.request(Method::GET, url)
                     .header("Accept", "application/json")
             },
-            |started, result| self.log_request("GET", url, started, result),
+            Self::log_capture(),
+            |attempt| self.log_request("GET", url, attempt),
         )
         .await
         .map_err(|error| transport_error(error, "GET"))
@@ -8771,7 +8825,8 @@ impl AtlassianClient {
                     .header("Content-Type", "application/json")
                     .json(body)
             },
-            |started, result| self.log_request("PUT", url, started, result),
+            Self::log_capture(),
+            |attempt| self.log_request("PUT", url, attempt),
         )
         .await
         .map_err(|error| transport_error(error, "PUT"))
@@ -8789,7 +8844,8 @@ impl AtlassianClient {
                     .header("Content-Type", "application/json")
                     .json(body)
             },
-            |started, result| self.log_request("POST", url, started, result),
+            Self::log_capture(),
+            |attempt| self.log_request("POST", url, attempt),
         )
         .await
         .map_err(|error| transport_error(error, "POST"))
@@ -8812,7 +8868,8 @@ impl AtlassianClient {
     pub async fn delete(&self, url: &str) -> Result<reqwest::Response> {
         send_with_retry(
             || self.request(Method::DELETE, url),
-            |started, result| self.log_request("DELETE", url, started, result),
+            Self::log_capture(),
+            |attempt| self.log_request("DELETE", url, attempt),
         )
         .await
         .map_err(|error| transport_error(error, "DELETE"))
@@ -8843,7 +8900,8 @@ impl AtlassianClient {
                 }
                 Ok(request)
             },
-            |started, result| self.log_request("POST", url, started, result),
+            Self::log_capture(),
+            |attempt| self.log_request("POST", url, attempt),
         )
         .await
         .map_err(|error| transport_error(error, "multipart POST"))
@@ -8853,7 +8911,8 @@ impl AtlassianClient {
     async fn get_json_raw_accept(&self, url: &str, accept: &str) -> Result<reqwest::Response> {
         send_with_retry(
             || self.request(Method::GET, url).header("Accept", accept),
-            |started, result| self.log_request("GET", url, started, result),
+            Self::log_capture(),
+            |attempt| self.log_request("GET", url, attempt),
         )
         .await
         .map_err(|error| transport_error(error, "GET"))
@@ -12725,5 +12784,110 @@ mod transport_tests {
             let body = String::from_utf8_lossy(&request.body);
             assert!(body.contains("the content"), "{body}");
         }
+    }
+}
+
+/// What the client gives the request log (rust-works/jiraiya#150).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod request_log_tests {
+    use super::*;
+    use crate::request_log::{test_sink, RequestLogContext, CTX};
+    use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    /// The records `client` writes for one POST to a mock server.
+    async fn records_of_a_post(client_for: impl Fn(&str) -> AtlassianClient) -> Vec<String> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 1})))
+            .mount(&server)
+            .await;
+        let client = client_for(&server.uri());
+        let ctx = RequestLogContext::mcp("client-log-test");
+        let id = ctx.invocation_id.clone();
+        let url = format!("{}/rest/api/3/issue", server.uri());
+        CTX.scope(ctx, async {
+            client
+                .post_json(&url, &serde_json::json!({"fields": {}}))
+                .await
+                .unwrap();
+        })
+        .await;
+        test_sink::records_for(&id)
+            .iter()
+            .map(|record| serde_json::to_string(record).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_request_names_the_principal_and_never_the_secret() {
+        let basic = records_of_a_post(|uri| {
+            AtlassianClient::new(uri, "user@test.com", "token-secret").unwrap()
+        })
+        .await;
+        assert_eq!(basic.len(), 1, "{basic:?}");
+        let record: serde_json::Value = serde_json::from_str(&basic[0]).unwrap();
+        assert_eq!(record["auth_principal"], "user@test.com");
+        assert_eq!(record["status_code"], 201);
+        assert_eq!(record["service"], "jira");
+        assert!(!basic[0].contains("token-secret"), "{}", basic[0]);
+
+        let bearer = records_of_a_post(|uri| {
+            AtlassianClient::with_auth(
+                uri,
+                &AtlassianAuth::Bearer {
+                    token: "private-pat".into(),
+                },
+            )
+            .unwrap()
+        })
+        .await;
+        assert_eq!(bearer.len(), 1, "{bearer:?}");
+        let record: serde_json::Value = serde_json::from_str(&bearer[0]).unwrap();
+        assert_eq!(record["auth_principal"], "pat");
+        assert!(!bearer[0].contains("private-pat"), "{}", bearer[0]);
+    }
+
+    #[test]
+    fn the_extras_hide_the_credentials_and_read_bodies_by_their_type() {
+        let client = AtlassianClient::new("https://h.example", "user@test.com", "secret").unwrap();
+        let mut sent = HeaderMap::new();
+        sent.insert(AUTHORIZATION, client.auth_header.clone());
+        sent.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let mut answer = HeaderMap::new();
+        answer.insert(CONTENT_TYPE, HeaderValue::from_static("image/png"));
+        let attempt = Attempt {
+            started: std::time::Instant::now(),
+            status: Some(200),
+            error: None,
+            request_headers: Some(&sent),
+            request_body: Some(SentBody::Bytes(br#"{"a":1}"#)),
+            response_headers: Some(&answer),
+            response_body: Some(b"\x89PNG"),
+        };
+        let extra = client.log_extra(&attempt);
+        assert_eq!(extra.auth_principal.as_deref(), Some("user@test.com"));
+        assert_eq!(extra.request_headers["authorization"], "REDACTED");
+        assert_eq!(extra.request_headers["content-type"], "application/json");
+        assert_eq!(extra.response_headers["content-type"], "image/png");
+        assert_eq!(extra.request_body.as_deref(), Some(r#"{"a":1}"#));
+        assert_eq!(
+            extra.response_body.as_deref(),
+            Some("<4 bytes of image/png, not recorded>")
+        );
+
+        let streamed = client.log_extra(&Attempt {
+            request_body: Some(SentBody::Streamed),
+            response_headers: None,
+            response_body: None,
+            ..attempt
+        });
+        assert_eq!(
+            streamed.request_body.as_deref(),
+            Some(request_log::STREAMED_BODY)
+        );
+        assert!(streamed.response_headers.is_empty());
+        assert!(streamed.response_body.is_none());
     }
 }
