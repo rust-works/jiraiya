@@ -1,11 +1,15 @@
 //! Helpers shared by the integration tests. Each `tests/*.rs` file is its own
-//! crate, so a file that needs them declares `mod common;`.
+//! crate, so a file that needs them declares `mod common;`. Their own tests are
+//! in `tests/common_test.rs`, so that they run once.
+
+// A crate that declares `mod common;` need not use every helper.
+#![allow(dead_code)]
 
 use std::time::Duration;
 
 /// Multiplies [`deadline`], for a machine slow enough that even the default
 /// is too short: `JIRAIYA_TEST_TIMEOUT_SCALE=4 cargo test`.
-const TIMEOUT_SCALE_VAR: &str = "JIRAIYA_TEST_TIMEOUT_SCALE";
+pub const TIMEOUT_SCALE_VAR: &str = "JIRAIYA_TEST_TIMEOUT_SCALE";
 
 /// [`deadline`] before scaling.
 const BASE_DEADLINE: Duration = Duration::from_secs(60);
@@ -31,7 +35,7 @@ pub fn deadline() -> Duration {
 ///
 /// If `raw` is not a finite positive number, so a mistyped scale fails loudly
 /// instead of being ignored.
-fn scaled(base: Duration, raw: Option<&str>) -> Duration {
+pub fn scaled(base: Duration, raw: Option<&str>) -> Duration {
     let Some(raw) = raw else {
         return base;
     };
@@ -44,43 +48,4 @@ fn scaled(base: Duration, raw: Option<&str>) -> Duration {
         panic!("{TIMEOUT_SCALE_VAR} must be a positive number, got {raw:?}");
     };
     Duration::try_from_secs_f64(base.as_secs_f64() * scale).unwrap_or(Duration::MAX)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const BASE: Duration = Duration::from_secs(10);
-
-    #[test]
-    fn an_unset_scale_keeps_the_base() {
-        assert_eq!(scaled(BASE, None), BASE);
-    }
-
-    #[test]
-    fn a_scale_multiplies_the_base() {
-        assert_eq!(scaled(BASE, Some("3")), Duration::from_secs(30));
-        assert_eq!(scaled(BASE, Some(" 2.5 ")), Duration::from_secs(25));
-        assert_eq!(scaled(BASE, Some("0.5")), Duration::from_secs(5));
-    }
-
-    #[test]
-    fn a_huge_scale_saturates() {
-        assert_eq!(scaled(BASE, Some("1e300")), Duration::MAX);
-    }
-
-    #[test]
-    fn a_scale_that_is_not_a_positive_number_is_refused() {
-        for raw in ["", "abc", "0", "-1", "NaN", "inf"] {
-            let message = std::panic::catch_unwind(|| scaled(BASE, Some(raw)))
-                .expect_err(raw)
-                .downcast::<String>()
-                .map(|message| *message)
-                .unwrap_or_default();
-            assert_eq!(
-                message,
-                format!("{TIMEOUT_SCALE_VAR} must be a positive number, got {raw:?}")
-            );
-        }
-    }
 }
