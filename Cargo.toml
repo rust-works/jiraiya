@@ -64,6 +64,12 @@ shlex = "2.0"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["fs", "hostname", "resource", "signal", "term", "user"] }
 
+# Turns off console echo at the `auth login` secret prompt on Windows
+# (rust-works/jiraiya#240, ADR-0091). Already in the tree for Windows targets
+# via tokio; the console-mode calls are the crate's only `unsafe`.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [features]
 mcp = ["dep:rmcp"]
 
@@ -150,6 +156,9 @@ case_sensitive_file_extension_comparisons = "allow"  # risky auto-fix
 # ── Restriction: panicking operations (STYLE-0003) ────────────────────
 unwrap_used  = "warn"
 expect_used  = "warn"
+
+# ── Restriction: unsafe (STYLE-0013) ──────────────────────────────────
+undocumented_unsafe_blocks = "warn"  # every `unsafe` block carries a `// SAFETY:` comment
 
 # ── Nursery ──────────────────────────────────────────────────────────
 option_if_let_else           = "allow"  # often less readable than if-let
