@@ -121,10 +121,13 @@ pub(crate) fn build_cql_from_filters(
         present(filters.title),
         present(filters.text),
     );
+    // Split on commas here too, so the MCP tool's `["page,blogpost"]`
+    // means what `--type page,blogpost` does.
     let types: Vec<&str> = filters
         .types
         .iter()
-        .map(|t| t.trim())
+        .flat_map(|t| t.split(','))
+        .map(str::trim)
         .filter(|t| !t.is_empty())
         .collect();
     let any_filter = space.is_some() || title.is_some() || text.is_some() || !types.is_empty();
@@ -456,7 +459,7 @@ mod tests {
 
     #[test]
     fn build_cql_from_text_and_types() {
-        let types = ["page".to_string(), " blogpost ".to_string(), String::new()];
+        let types = ["page".to_string(), " blogpost ,".to_string(), String::new()];
         assert_eq!(
             build_cql_from_filters(
                 None,
@@ -471,7 +474,7 @@ mod tests {
             .as_deref(),
             Some(r#"type IN ("page", "blogpost") AND space = "ENG" AND text ~ "roll \"out\"""#)
         );
-        let one = ["comment".to_string()];
+        let one = [",comment".to_string()];
         assert_eq!(
             build_cql_from_filters(
                 None,
