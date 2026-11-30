@@ -202,6 +202,47 @@ async fn all_tools_advertise_descriptions_and_param_schemas() -> Result<()> {
     Ok(())
 }
 
+/// `tools/list` carries every tool's annotations to the client: a title and
+/// all four hints (#177). `every_tool_is_annotated` in `src/mcp/server.rs`
+/// checks what they say.
+#[tokio::test]
+async fn all_tools_advertise_annotations() -> Result<()> {
+    let (client, server_handle) = spawn_server().await;
+    let tools = client.list_tools(Option::default()).await?;
+
+    let unannotated: Vec<&str> = tools
+        .tools
+        .iter()
+        .filter(|tool| {
+            tool.annotations.as_ref().is_none_or(|annotations| {
+                annotations.title.is_none()
+                    || annotations.read_only_hint.is_none()
+                    || annotations.destructive_hint.is_none()
+                    || annotations.idempotent_hint.is_none()
+                    || annotations.open_world_hint.is_none()
+            })
+        })
+        .map(|tool| tool.name.as_ref())
+        .collect();
+    assert!(
+        unannotated.is_empty(),
+        "tools without a full set of annotations: {unannotated:?}"
+    );
+    let read = tools
+        .tools
+        .iter()
+        .find(|tool| tool.name == "jira_read")
+        .unwrap();
+    assert_eq!(
+        read.annotations.as_ref().unwrap().read_only_hint,
+        Some(true)
+    );
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn list_tools_includes_confluence_and_atlassian_tools() -> Result<()> {
     let (client, server_handle) = spawn_server().await;
