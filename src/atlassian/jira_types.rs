@@ -36,6 +36,20 @@ pub struct JiraIssue {
     /// Assignee display name.
     pub assignee: Option<String>,
 
+    /// Assignee account ID, which `jira write --assignee` and the watcher
+    /// and user commands take. `None` when the issue is unassigned or Jira
+    /// gives no ID.
+    pub assignee_account_id: Option<String>,
+
+    /// Reporter display name. Absent when the issue has none or it was not
+    /// fetched, as in listings (unless `reporter` is asked for).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reporter: Option<String>,
+
+    /// Reporter account ID. Absent when the reporter is, or Jira gives no ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reporter_account_id: Option<String>,
+
     /// Priority name.
     pub priority: Option<String>,
 
@@ -63,7 +77,7 @@ pub struct JiraIssue {
 #[derive(Debug, Clone, Default)]
 pub enum FieldSelection {
     /// Only the standard fields jiraiya tracks (summary, description,
-    /// status, issuetype, assignee, priority, labels, parent).
+    /// status, issuetype, assignee, reporter, priority, labels, parent).
     #[default]
     Standard,
 
@@ -471,6 +485,9 @@ pub struct JiraComment {
     pub id: String,
     /// Author display name.
     pub author: String,
+    /// Author account ID, when Jira gives one (not for an anonymous or
+    /// deleted author).
+    pub author_account_id: Option<String>,
     /// Comment body as raw ADF JSON.
     pub body_adf: Option<serde_json::Value>,
     /// ISO 8601 creation timestamp.
@@ -484,8 +501,9 @@ pub struct JiraComment {
     pub visibility: Option<JiraReportedVisibility>,
 }
 
-/// A comment with its author's account ID, which [`JiraComment`] leaves out:
-/// what is needed to recognise a comment the caller wrote.
+/// A comment with its author's account ID: what is needed to recognise a
+/// comment the caller wrote. The ID is also on the comment itself, as
+/// [`JiraComment::author_account_id`].
 #[derive(Debug, Clone)]
 pub struct JiraAuthoredComment {
     /// The comment.
@@ -1314,6 +1332,9 @@ pub struct JiraChangelogEntry {
     pub id: String,
     /// Author display name.
     pub author: String,
+    /// Author account ID, when Jira gives one (not for a change made by an
+    /// anonymous or deleted user, or by Jira itself).
+    pub author_account_id: Option<String>,
     /// ISO 8601 timestamp.
     pub created: String,
     /// Changed items.
@@ -1898,7 +1919,14 @@ impl JiraIssueEnvelope {
             .unwrap_or_default();
         let status = extract_named_field(fields.remove("status"));
         let issue_type = extract_named_field(fields.remove("issuetype"));
-        let assignee = extract_display_name(fields.remove("assignee"));
+        let assignee_value = fields.remove("assignee");
+        let assignee_account_id = extract_account_id(assignee_value.as_ref());
+        let assignee = extract_display_name(assignee_value);
+        // Left among the custom fields too, as `parent` is, so that a listing
+        // asked for `reporter` can show it as a column.
+        let reporter_value = fields.get("reporter");
+        let reporter_account_id = extract_account_id(reporter_value);
+        let reporter = extract_display_name(reporter_value.cloned());
         let priority = extract_named_field(fields.remove("priority"));
         let labels = fields
             .remove("labels")
@@ -1932,6 +1960,9 @@ impl JiraIssueEnvelope {
             status,
             issue_type,
             assignee,
+            assignee_account_id,
+            reporter,
+            reporter_account_id,
             priority,
             labels,
             parent,
@@ -1949,6 +1980,13 @@ fn extract_named_field(value: Option<serde_json::Value>) -> Option<String> {
 fn extract_display_name(value: Option<serde_json::Value>) -> Option<String> {
     value
         .and_then(|v| v.get("displayName").cloned())
+        .and_then(|n| n.as_str().map(str::to_string))
+}
+
+/// The `accountId` of a user object, as Jira gives it for a person field.
+fn extract_account_id(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(|v| v.get("accountId"))
         .and_then(|n| n.as_str().map(str::to_string))
 }
 

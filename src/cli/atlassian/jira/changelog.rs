@@ -13,8 +13,9 @@ use crate::cli::atlassian::helpers::create_client;
 
 /// Shows change history for one or more JIRA issues.
 ///
-/// Change authors are display names, not account IDs. The help shown for the command
-/// is the `Changelog` variant's, in `jira.rs`.
+/// The table names each change's author; JSON and YAML output give the
+/// display name (`author`) and the account ID (`author_account_id`). The help
+/// shown for the command is the `Changelog` variant's, in `jira.rs`.
 #[derive(Parser)]
 pub struct ChangelogCommand {
     /// Issue keys, comma-separated (e.g., PROJ-1 or PROJ-1,PROJ-2).
@@ -267,6 +268,7 @@ mod tests {
         JiraChangelogEntry {
             id: id.to_string(),
             author: author.to_string(),
+            author_account_id: None,
             created: "2026-04-01T10:00:00.000+0000".to_string(),
             items,
         }
@@ -480,6 +482,9 @@ mod tests {
         assert!(msg.contains("404"), "{msg}");
     }
 
+    /// The invented account ID of the author in [`mount_changelog`].
+    const ALICE_ID: &str = "123456:00000000-0000-0000-0000-00000000000a";
+
     /// Mounts a changelog endpoint for `key` answering `status`, expected to
     /// be requested exactly once.
     async fn mount_changelog(server: &wiremock::MockServer, key: &str, status: u16) {
@@ -487,7 +492,7 @@ mod tests {
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "values": [{
                     "id": "100",
-                    "author": {"displayName": "Alice"},
+                    "author": {"displayName": "Alice", "accountId": ALICE_ID},
                     "created": "2026-04-01T10:00:00.000+0000",
                     "items": [{"field": "status", "fromString": "Open", "toString": "Done"}]
                 }],
@@ -562,6 +567,7 @@ mod tests {
         assert_eq!(json[1]["key"], "PROJ-1");
         assert!(json[1].get("error").is_none(), "{json}");
         assert_eq!(json[1]["entries"][0]["author"], "Alice");
+        assert_eq!(json[1]["entries"][0]["author_account_id"], ALICE_ID);
         assert_eq!(json[1]["entries"][0]["items"][0]["to_string"], "Done");
 
         let yaml = serde_norway::to_string(&changelogs).unwrap();

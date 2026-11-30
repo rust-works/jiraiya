@@ -40,6 +40,12 @@ pub enum ContentMetadata {
         issue_type: Option<String>,
         /// Assignee display name.
         assignee: Option<String>,
+        /// Assignee account ID.
+        assignee_account_id: Option<String>,
+        /// Reporter display name.
+        reporter: Option<String>,
+        /// Reporter account ID.
+        reporter_account_id: Option<String>,
         /// Priority name.
         priority: Option<String>,
         /// Labels.
@@ -123,6 +129,9 @@ mod tests {
             status: Some("Open".to_string()),
             issue_type: Some("Bug".to_string()),
             assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: Some("High".to_string()),
             labels: vec!["backend".to_string()],
             parent: None,
@@ -166,6 +175,9 @@ mod tests {
                 status: None,
                 issue_type: None,
                 assignee: None,
+                assignee_account_id: None,
+                reporter: None,
+                reporter_account_id: None,
                 priority: None,
                 labels: vec![],
                 parent: None,

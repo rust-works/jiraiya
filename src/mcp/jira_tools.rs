@@ -4316,8 +4316,8 @@ impl JiraiyaServer {
     /// Tool: get the change history for an issue.
     #[tool(
         description = "Get the change history for a JIRA issue. Returns YAML with one entry \
-                       per change (author, timestamp, items). The author is a display \
-                       name, not an account ID. \
+                       per change (author, author_account_id, timestamp, items): the author's \
+                       display name and account ID. \
                        Reads one issue per call: call it once per issue for several. \
                        Mirrors `jiraiya jira changelog`.",
         annotations(
@@ -8674,9 +8674,16 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "values": [{
                     "id": "1",
-                    "author": {"displayName": "Alice"},
+                    "author": {
+                        "displayName": "Alice",
+                        "accountId": "123456:00000000-0000-0000-0000-00000000000a"
+                    },
                     "created": "2026-04-21T00:00:00.000+0000",
                     "items": [{"field": "status", "fromString": "Open", "toString": "In Progress"}]
+                }, {
+                    "id": "2",
+                    "created": "2026-04-22T00:00:00.000+0000",
+                    "items": []
                 }],
                 "isLast": true
             })))
@@ -8684,7 +8691,17 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let yaml = changelog_yaml(&client, "PROJ-1", 50).await.unwrap();
-        assert!(yaml.contains("Alice"));
+        assert!(
+            yaml.contains(
+                "author: Alice\n  author_account_id: 123456:00000000-0000-0000-0000-00000000000a\n"
+            ),
+            "{yaml}"
+        );
+        // A change with no author (Jira's own) has neither.
+        assert!(
+            yaml.contains("author: ''\n  author_account_id: null\n"),
+            "{yaml}"
+        );
         assert!(yaml.contains("In Progress"));
     }
 

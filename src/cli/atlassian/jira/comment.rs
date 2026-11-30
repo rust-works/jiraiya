@@ -51,8 +51,8 @@ impl CommentCommand {
 
 /// Lists comments on a JIRA issue.
 ///
-/// Comment authors are display names, not account IDs; `jiraiya jira user
-/// search` finds a person's account ID.
+/// The table names each comment's author; JSON and YAML output give the
+/// display name (`author`) and the account ID (`author_account_id`).
 #[derive(Parser)]
 pub struct ListCommand {
     /// JIRA issue key (e.g., PROJ-123).
@@ -410,6 +410,7 @@ mod tests {
         JiraComment {
             id: id.to_string(),
             author: author.to_string(),
+            author_account_id: None,
             body_adf,
             created: "2026-04-01T10:30:00.000+0000".to_string(),
             updated: None,
@@ -504,6 +505,23 @@ mod tests {
              [empty]\n\n\
              --- ID 10003 | Carol | 2026-04-01T10:30:00 | restricted to group ? ---\n[empty]\n"
         );
+    }
+
+    #[test]
+    fn listed_comment_json_carries_the_author_account_id_and_the_table_does_not() {
+        let id = "123456:00000000-0000-0000-0000-00000000000a";
+        let mut comment = sample_comment("10001", "Alice", None);
+        assert_eq!(
+            serde_json::to_value(&comment).unwrap()["author_account_id"],
+            serde_json::Value::Null
+        );
+        comment.author_account_id = Some(id.to_string());
+        let json = serde_json::to_value(&comment).unwrap();
+        assert_eq!(json["author"], "Alice");
+        assert_eq!(json["author_account_id"], id);
+        let table = render_comments(&[comment]);
+        assert!(table.starts_with("--- ID 10001 | Alice | "), "{table}");
+        assert!(!table.contains(id), "{table}");
     }
 
     #[test]

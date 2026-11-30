@@ -107,6 +107,31 @@ pub struct JiraFrontmatter {
     )]
     pub assignee: Option<String>,
 
+    /// Assignee account ID. A write or create that is given one assigns the
+    /// issue to it, whatever `assignee` says.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_assignee_account_id"
+    )]
+    pub assignee_account_id: Option<String>,
+
+    /// Reporter display name (read-only: a write warns when it changes).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_reporter"
+    )]
+    pub reporter: Option<String>,
+
+    /// Reporter account ID (read-only, as `reporter` is).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_reporter_account_id"
+    )]
+    pub reporter_account_id: Option<String>,
+
     /// Priority name.
     #[serde(
         default,
@@ -185,6 +210,18 @@ pub struct JiraCreateFrontmatter {
     #[serde(deserialize_with = "deserialize_assignee")]
     pub assignee: Option<String>,
 
+    /// Assignee account ID, which takes the place of `assignee` when given.
+    #[serde(deserialize_with = "deserialize_assignee_account_id")]
+    pub assignee_account_id: Option<String>,
+
+    /// Reporter display name, which a create does not apply.
+    #[serde(deserialize_with = "deserialize_reporter")]
+    pub reporter: Option<String>,
+
+    /// Reporter account ID, which a create does not apply.
+    #[serde(deserialize_with = "deserialize_reporter_account_id")]
+    pub reporter_account_id: Option<String>,
+
     /// Priority name.
     #[serde(deserialize_with = "deserialize_priority")]
     pub priority: Option<String>,
@@ -255,7 +292,8 @@ fn deserialize_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 
 /// Reads a Confluence `title` or `space_key`, or a JIRA text field (`key`,
 /// `project`, `summary`, `status`, `issue_type`, `parent`, `assignee`,
-/// `priority`, or a label): a string, or a scalar that YAML reads as a number
+/// `assignee_account_id`, `reporter`, `reporter_account_id`, `priority`, or a
+/// label): a string, or a scalar that YAML reads as a number
 /// or a boolean (`title: 2024`), stringified. A null reads as `None`.
 ///
 /// A stringified number or boolean may differ from what was written
@@ -400,17 +438,24 @@ struct WrittenJira {
     #[serde(deserialize_with = "deserialize_written")]
     assignee: Option<String>,
     #[serde(deserialize_with = "deserialize_written")]
+    assignee_account_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_written")]
+    reporter: Option<String>,
+    #[serde(deserialize_with = "deserialize_written")]
+    reporter_account_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_written")]
     priority: Option<String>,
     labels: Option<Vec<Written>>,
 }
 
 impl WrittenJira {
     /// Gives each of `fields` (`key`, `summary`, `project`, `status`,
-    /// `issue_type`, `parent`, `assignee` and `priority`, in that order) and
+    /// `issue_type`, `parent`, `assignee`, `assignee_account_id`, `reporter`,
+    /// `reporter_account_id` and `priority`, in that order) and
     /// of `labels` the text `yaml`, the frontmatter they were parsed from,
     /// writes it with. A field that is absent or empty is left alone, and so
     /// is every field when `yaml` does not parse.
-    fn restore(yaml: &str, fields: [Option<&mut String>; 8], labels: &mut [String]) {
+    fn restore(yaml: &str, fields: [Option<&mut String>; 11], labels: &mut [String]) {
         // The frontmatter has been parsed, so this does not fail.
         let Ok(written) = serde_norway::from_str::<Self>(yaml) else {
             return;
@@ -423,6 +468,9 @@ impl WrittenJira {
             written.issue_type,
             written.parent,
             written.assignee,
+            written.assignee_account_id,
+            written.reporter,
+            written.reporter_account_id,
             written.priority,
         ];
         let written_labels = written.labels.unwrap_or_default();
@@ -457,6 +505,9 @@ impl JiraFrontmatter {
                 self.issue_type.as_mut(),
                 self.parent.as_mut(),
                 self.assignee.as_mut(),
+                self.assignee_account_id.as_mut(),
+                self.reporter.as_mut(),
+                self.reporter_account_id.as_mut(),
                 self.priority.as_mut(),
             ],
             &mut self.labels,
@@ -479,6 +530,9 @@ impl JiraCreateFrontmatter {
                 self.issue_type.as_mut(),
                 self.parent.as_mut(),
                 self.assignee.as_mut(),
+                self.assignee_account_id.as_mut(),
+                self.reporter.as_mut(),
+                self.reporter_account_id.as_mut(),
                 self.priority.as_mut(),
             ],
             &mut self.labels,
@@ -507,6 +561,9 @@ jira_text_deserializers! {
     deserialize_issue_type => "issue_type",
     deserialize_parent => "parent",
     deserialize_assignee => "assignee",
+    deserialize_assignee_account_id => "assignee_account_id",
+    deserialize_reporter => "reporter",
+    deserialize_reporter_account_id => "reporter_account_id",
     deserialize_priority => "priority",
 }
 
@@ -715,8 +772,12 @@ pub fn issue_to_jfm_document(issue: &JiraIssue, instance_url: &str) -> Result<Jf
     };
 
     let mut custom_scalars: BTreeMap<String, serde_norway::Value> = BTreeMap::new();
-    // The parent has a frontmatter key of its own.
-    for field in issue.custom_fields.iter().filter(|f| f.id != "parent") {
+    // The parent and the reporter have frontmatter keys of their own.
+    for field in issue
+        .custom_fields
+        .iter()
+        .filter(|f| !matches!(f.id.as_str(), "parent" | "reporter"))
+    {
         // Fields that share a name are keyed by ID, or all but one would be
         // lost from the map.
         let shared = issue
@@ -737,6 +798,9 @@ pub fn issue_to_jfm_document(issue: &JiraIssue, instance_url: &str) -> Result<Jf
             issue_type: issue.issue_type.clone(),
             parent: issue.parent.clone(),
             assignee: issue.assignee.clone(),
+            assignee_account_id: issue.assignee_account_id.clone(),
+            reporter: issue.reporter.clone(),
+            reporter_account_id: issue.reporter_account_id.clone(),
             priority: issue.priority.clone(),
             labels: issue.labels.clone(),
             custom_fields: custom_scalars,
@@ -1027,6 +1091,9 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             status,
             issue_type,
             assignee,
+            assignee_account_id,
+            reporter,
+            reporter_account_id,
             priority,
             labels,
             parent,
@@ -1039,6 +1106,9 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             issue_type: issue_type.clone(),
             parent: parent.clone(),
             assignee: assignee.clone(),
+            assignee_account_id: assignee_account_id.clone(),
+            reporter: reporter.clone(),
+            reporter_account_id: reporter_account_id.clone(),
             priority: priority.clone(),
             labels: labels.clone(),
             custom_fields: BTreeMap::new(),
@@ -1434,6 +1504,9 @@ mod tests {
                 issue_type: None,
                 parent: None,
                 assignee: None,
+                assignee_account_id: None,
+                reporter: None,
+                reporter_account_id: None,
                 priority: None,
                 labels: vec![],
                 custom_fields: BTreeMap::new(),
@@ -1460,6 +1533,9 @@ mod tests {
                 issue_type: Some("Bug".to_string()),
                 parent: None,
                 assignee: None,
+                assignee_account_id: None,
+                reporter: None,
+                reporter_account_id: None,
                 priority: None,
                 labels: vec!["test".to_string()],
                 custom_fields: BTreeMap::new(),
@@ -1500,6 +1576,9 @@ mod tests {
             status: Some("Open".to_string()),
             issue_type: Some("Bug".to_string()),
             assignee: Some("Alice".to_string()),
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: Some("High".to_string()),
             labels: vec!["backend".to_string()],
             custom_fields: Vec::new(),
@@ -1523,6 +1602,43 @@ mod tests {
     }
 
     #[test]
+    fn issue_to_jfm_gives_each_person_with_their_account_id() {
+        // Issue #321. The second ID is all digits, as an older, hexadecimal
+        // account ID can be, and must come back as written.
+        let (alice, bob) = (
+            "123456:00000000-0000-0000-0000-00000000000a",
+            "123456789012345678901234",
+        );
+        let mut issue = sample_issue();
+        issue.assignee_account_id = Some(alice.to_string());
+        issue.reporter = Some("Bob".to_string());
+        issue.reporter_account_id = Some(bob.to_string());
+        // Read with `--all-fields`, the reporter is among the fields too.
+        issue.custom_fields.push(JiraCustomField {
+            id: "reporter".to_string(),
+            name: "Reporter".to_string(),
+            value: serde_json::json!({"displayName": "Bob", "accountId": bob}),
+        });
+        let rendered = issue_to_jfm_document(&issue, "https://org.atlassian.net")
+            .unwrap()
+            .render()
+            .unwrap();
+        assert!(
+            rendered.contains(&format!("assignee: Alice\nassignee_account_id: {alice}\n")),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("custom_fields"), "{rendered}");
+
+        let parsed = JfmDocument::parse(&rendered).unwrap();
+        let JfmFrontmatter::Jira(fm) = parsed.frontmatter else {
+            panic!("Expected Jira frontmatter");
+        };
+        assert_eq!(fm.assignee_account_id.as_deref(), Some(alice));
+        assert_eq!(fm.reporter.as_deref(), Some("Bob"));
+        assert_eq!(fm.reporter_account_id.as_deref(), Some(bob));
+    }
+
+    #[test]
     fn issue_to_jfm_without_description() {
         let mut issue = sample_issue();
         issue.description_adf = None;
@@ -1540,6 +1656,9 @@ mod tests {
             status: None,
             issue_type: None,
             assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: None,
             labels: vec![],
             custom_fields: Vec::new(),
@@ -1577,6 +1696,9 @@ mod tests {
                 issue_type: None,
                 parent: None,
                 assignee: None,
+                assignee_account_id: None,
+                reporter: None,
+                reporter_account_id: None,
                 priority: None,
                 labels: vec![],
                 custom_fields: BTreeMap::new(),
@@ -1659,6 +1781,9 @@ mod tests {
             issue_type: None,
             parent: None,
             assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: None,
             labels: vec![],
             custom_fields: custom,
@@ -1851,6 +1976,9 @@ mod tests {
             status: None,
             issue_type: None,
             assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: None,
             labels: vec![],
             custom_fields: vec![JiraCustomField {
@@ -1885,6 +2013,9 @@ mod tests {
             status: None,
             issue_type: None,
             assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: None,
             labels: vec![],
             custom_fields: vec![JiraCustomField {
@@ -1919,6 +2050,9 @@ mod tests {
             status: None,
             issue_type: None,
             assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: None,
             labels: vec![],
             custom_fields: vec![
@@ -2066,6 +2200,9 @@ mod tests {
             status: None,
             issue_type: None,
             assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: None,
             labels: vec![],
             custom_fields: vec![JiraCustomField {
@@ -2120,6 +2257,9 @@ mod tests {
             status: None,
             issue_type: None,
             assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: None,
             labels: vec![],
             custom_fields: vec![JiraCustomField {
@@ -2226,6 +2366,9 @@ mod tests {
                 status: Some("Open".to_string()),
                 issue_type: Some("Bug".to_string()),
                 assignee: None,
+                assignee_account_id: None,
+                reporter: None,
+                reporter_account_id: None,
                 priority: None,
                 labels: vec![],
                 parent: Some("PROJ-40".to_string()),
@@ -2523,6 +2666,9 @@ mod tests {
             "issue_type",
             "parent",
             "assignee",
+            "assignee_account_id",
+            "reporter",
+            "reporter_account_id",
             "priority",
         ];
         for (written, wanted) in [
@@ -2544,9 +2690,12 @@ mod tests {
                 fm.issue_type.as_deref(),
                 fm.parent.as_deref(),
                 fm.assignee.as_deref(),
+                fm.assignee_account_id.as_deref(),
+                fm.reporter.as_deref(),
+                fm.reporter_account_id.as_deref(),
                 fm.priority.as_deref(),
             ];
-            assert_eq!(read, [Some(wanted); 7], "{written:?}");
+            assert_eq!(read, [Some(wanted); 10], "{written:?}");
             assert_eq!(fm.labels, [wanted, "7"], "{written:?}");
         }
         // The acceptance criteria of the issue, as such.
