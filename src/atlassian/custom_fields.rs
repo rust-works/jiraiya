@@ -1950,6 +1950,19 @@ content:
     }
 
     #[test]
+    fn another_unsupported_type_lists_what_can_be_set() {
+        let editmeta = meta(&[("customfield_20001", "Time", "timetracking", None)]);
+        let scalars = BTreeMap::from([("Time".to_string(), serde_norway::Value::from("1h"))]);
+        let err = resolve_custom_fields(&scalars, &[], &editmeta).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Unsupported field type 'timetracking' for 'Time'"),
+            "{msg}"
+        );
+        assert!(msg.contains("user (by account ID)"), "{msg}");
+    }
+
+    #[test]
     fn option_field_accepts_bool_and_number_scalars() {
         let editmeta = meta(&[
             (
@@ -2815,9 +2828,9 @@ content:
             ("Approvers", "[{displayName: Dan Example}]", None),
         ] {
             let err = user_payload(name, yaml).unwrap_err();
-            let without = err
-                .downcast_ref::<UserWithoutAccountId>()
-                .unwrap_or_else(|| panic!("{yaml}: {err:#}"));
+            let without = err.downcast_ref::<UserWithoutAccountId>();
+            assert!(without.is_some(), "{yaml}: {err:#}");
+            let without = without.unwrap();
             assert_eq!(without.field, name);
             assert_eq!(without.given.as_deref(), given, "{yaml}");
         }

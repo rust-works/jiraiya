@@ -8300,4 +8300,48 @@ mod tests {
         let yaml = run_jira_create(&client, &params).await.unwrap();
         assert!(yaml.contains("PROJ-100"), "{yaml}");
     }
+
+    #[tokio::test]
+    async fn run_jira_transition_refuses_a_user_field_with_a_pat_before_resolving_it() {
+        use crate::atlassian::jira_deployment::{ServerDcUnsupported, TRANSITION_USER_FIELD};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/PROJ-1/transitions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "transitions": [{"id": "21", "name": "Resolve", "hasScreen": true,
+                    "fields": user_screen()}]
+            })))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let fields = edit_fields(&[("Reviewer", serde_json::json!("jsmith"))]);
+        let err = run_jira_transition(
+            &client,
+            "PROJ-1",
+            Some("Resolve"),
+            None,
+            None,
+            None,
+            Some(&fields),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ServerDcUnsupported>(),
+            Some(&ServerDcUnsupported {
+                what: TRANSITION_USER_FIELD,
+                gap: ServerDcGap::AccountIds
+            }),
+            "{err:#}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
 }
