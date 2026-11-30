@@ -9,6 +9,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::atlassian::account_id::require_account_id;
 use crate::atlassian::auth::AuthMode;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_deployment::ServerDcGap;
@@ -241,6 +242,9 @@ impl AtlassianClient {
         limit: u32,
     ) -> Result<Vec<FilterEntry>> {
         self.require_jira_cloud("Searching Jira filters", ServerDcGap::CloudOnly)?;
+        if let Some(account_id) = owner_account_id {
+            require_account_id("The filter owner", account_id)?;
+        }
         let mut filters = Vec::new();
         let mut start_at: u32 = 0;
         loop {
@@ -592,7 +596,7 @@ mod tests {
             .and(path("/rest/api/3/filter/search"))
             .and(query_param("expand", FILTER_SEARCH_EXPAND))
             .and(query_param("filterName", "my bugs & more"))
-            .and(query_param("accountId", "acc-1"))
+            .and(query_param("accountId", "0000000000000000000acc01"))
             .and(query_param("maxResults", "50"))
             .and(query_param("startAt", "0"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -606,7 +610,7 @@ mod tests {
             .get_filters(
                 &FilterListScope::Search {
                     name: Some("my bugs & more".to_string()),
-                    owner_account_id: Some("acc-1".to_string()),
+                    owner_account_id: Some("0000000000000000000acc01".to_string()),
                 },
                 50,
             )
@@ -900,7 +904,7 @@ mod tests {
                 ],
                 "editPermissions": [
                     {"type": "projectRole", "project": {"id": "10001"}, "role": {"id": "10100"}},
-                    {"type": "user", "user": {"accountId": "acc-2"}}
+                    {"type": "user", "user": {"accountId": "0000000000000000000acc02"}}
                 ]
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
@@ -925,7 +929,7 @@ mod tests {
                         project: "PROJ".to_string(),
                         role: Some("Developers".to_string()),
                     },
-                    FilterShareSpec::User("acc-2".to_string()),
+                    FilterShareSpec::User("0000000000000000000acc02".to_string()),
                 ],
             )
             .await

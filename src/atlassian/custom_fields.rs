@@ -12,12 +12,12 @@ use std::collections::BTreeMap;
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use crate::atlassian::account_id::{is_account_id, not_an_account_id, ACCOUNT_ID_FORMS};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::document::CustomFieldSection;
 use crate::atlassian::jira_label::check_label;
 use crate::atlassian::jira_types::{EditMeta, EditMetaField};
-use crate::atlassian::jira_write::is_account_id;
 
 #[cfg(test)]
 use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
@@ -459,7 +459,10 @@ impl std::fmt::Display for UserWithoutAccountId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let field = &self.field;
         match &self.given {
-            Some(text) => write!(f, "user field '{field}': {text:?} is not an account ID")?,
+            Some(text) => write!(
+                f,
+                "user field '{field}': {text:?} is not an account ID ({ACCOUNT_ID_FORMS})"
+            )?,
             None => write!(f, "user field '{field}': the user has no `account_id`")?,
         }
         write!(
@@ -488,7 +491,7 @@ fn user_value(value: &serde_norway::Value, field: &EditMetaField) -> Result<serd
     match value {
         serde_norway::Value::Null => Ok(serde_json::Value::Null),
         serde_norway::Value::String(s) if s.trim().is_empty() => Ok(serde_json::Value::Null),
-        _ => Ok(serde_json::json!({ "accountId": account_id_of(value, field)? })),
+        _ => Ok(serde_json::json!({ "accountId": account_id_of(value, &field.name)? })),
     }
 }
 
@@ -501,7 +504,7 @@ fn user_list_value(
 ) -> Result<serde_json::Value> {
     user_list_elements(value)
         .iter()
-        .map(|user| Ok(serde_json::json!({ "accountId": account_id_of(user, field)? })))
+        .map(|user| Ok(serde_json::json!({ "accountId": account_id_of(user, &field.name)? })))
         .collect::<Result<Vec<_>>>()
         .map(serde_json::Value::Array)
 }
@@ -542,39 +545,25 @@ pub(crate) fn names_user_field(
 
 /// The account ID one user value names: a mapping's `account_id` (as a read
 /// writes it) or `accountId` (Jira's own key), or text shaped like an account
-/// ID. Text written as a flow mapping (`{account_id: ...}`) is read as that
-/// mapping, and an all-digit ID written without quotes is taken as text.
+/// ID (see [`crate::atlassian::account_id`]). Text written as a flow mapping
+/// (`{account_id: ...}`) is read as that mapping. A number is never one: no
+/// account ID is all digits.
 ///
 /// # Errors
 ///
 /// [`UserWithoutAccountId`] when the value names no account ID, such as a
 /// display name; another error when it is not a user value at all.
-fn account_id_of(value: &serde_norway::Value, field: &EditMetaField) -> Result<String> {
+pub(crate) fn account_id_of(value: &serde_norway::Value, field: &str) -> Result<String> {
     use serde_norway::Value as Y;
     let without = |given: Option<String>| -> anyhow::Error {
         UserWithoutAccountId {
-            field: field.name.clone(),
+            field: field.to_string(),
             given,
         }
         .into()
     };
     let not_a_user = || {
-        anyhow!(
-            "expected an account ID, or a mapping with `account_id`, for user field '{}'",
-            field.name
-        )
-    };
-    // An all-digit ID written without quotes: only a whole number keeps its
-    // digits.
-    let digits = |n: &serde_norway::Number| {
-        if n.is_u64() {
-            Ok(n.to_string())
-        } else {
-            Err(anyhow!(
-                "the account ID {n} for user field '{}' must be written in quotes",
-                field.name
-            ))
-        }
+        anyhow!("expected an account ID, or a mapping with `account_id`, for user field '{field}'")
     };
     let text = match value {
         Y::String(s) => match flow_collection(s) {
@@ -582,10 +571,10 @@ fn account_id_of(value: &serde_norway::Value, field: &EditMetaField) -> Result<S
             Some(_) => return Err(not_a_user()),
             None => s.trim().to_string(),
         },
-        Y::Number(n) => digits(n)?,
+        Y::Number(n) => n.to_string(),
         Y::Mapping(user) => match user.get("account_id").or_else(|| user.get("accountId")) {
             Some(Y::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
-            Some(Y::Number(n)) => digits(n)?,
+            Some(Y::Number(n)) => n.to_string(),
             _ => return Err(without(None)),
         },
         _ => return Err(not_a_user()),
@@ -917,15 +906,29 @@ pub fn apply_user_field_overrides(
         if fields.contains_key("assignee") {
             bail!("`assignee` collides with {other_source_label}; supply only one");
         }
-        fields.insert("assignee".to_string(), user_field_value(value));
+        fields.insert("assignee".to_string(), checked_user("assignee", value)?);
     }
     if let Some(value) = reporter {
         if fields.contains_key("reporter") {
             bail!("`reporter` collides with {other_source_label}; supply only one");
         }
-        fields.insert("reporter".to_string(), user_field_value(value));
+        fields.insert("reporter".to_string(), checked_user("reporter", value)?);
     }
     Ok(())
+}
+
+/// The payload for a typed `assignee` or `reporter` value (see
+/// [`user_field_value`]), refusing one that is not an account ID: only the
+/// empty string, and `-1` for the assignee, are taken as they are.
+fn checked_user(field: &str, value: &str) -> Result<serde_json::Value> {
+    let automatic = field == "assignee" && value == "-1";
+    if !value.is_empty() && !automatic && !is_account_id(value) {
+        bail!(
+            "{}. `jira user search` (MCP: `jira_user_search`) finds the account ID",
+            not_an_account_id(&format!("`{field}`"), value)
+        );
+    }
+    Ok(user_field_value(value))
 }
 
 /// Merges CLI `--set-field` overrides into a frontmatter scalar map,
@@ -1072,15 +1075,50 @@ mod tests {
     #[test]
     fn apply_user_field_overrides_inserts_assignee_and_reporter() {
         let mut fields = BTreeMap::new();
-        apply_user_field_overrides(&mut fields, Some("a1"), Some("r1"), "ignored").unwrap();
+        apply_user_field_overrides(
+            &mut fields,
+            Some("0000000000000000000000a1"),
+            Some("0000000000000000000000e1"),
+            "ignored",
+        )
+        .unwrap();
         assert_eq!(
             fields.get("assignee"),
-            Some(&serde_json::json!({"accountId": "a1"}))
+            Some(&serde_json::json!({"accountId": "0000000000000000000000a1"}))
         );
         assert_eq!(
             fields.get("reporter"),
-            Some(&serde_json::json!({"accountId": "r1"}))
+            Some(&serde_json::json!({"accountId": "0000000000000000000000e1"}))
         );
+    }
+
+    #[test]
+    fn apply_user_field_overrides_refuses_what_is_not_an_account_id() {
+        // The empty string clears either; `-1` is the assignee's automatic
+        // assignment, and nothing else is taken as it is (issue #384).
+        let mut fields = BTreeMap::new();
+        apply_user_field_overrides(&mut fields, Some("-1"), Some(""), "ignored").unwrap();
+        assert_eq!(fields["assignee"], serde_json::json!({"accountId": "-1"}));
+        assert_eq!(fields["reporter"], serde_json::Value::Null);
+        for (assignee, reporter, field, given) in [
+            (Some("Alice Smith"), None, "assignee", "Alice Smith"),
+            (Some("carol2"), None, "assignee", "carol2"),
+            (None, Some("-1"), "reporter", "-1"),
+            (None, Some("R2-D2"), "reporter", "R2-D2"),
+        ] {
+            let mut fields = BTreeMap::new();
+            let err = apply_user_field_overrides(&mut fields, assignee, reporter, "ignored")
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "`{field}` {given:?} is not an account ID: {ACCOUNT_ID_FORMS}. `jira user \
+                     search` (MCP: `jira_user_search`) finds the account ID"
+                )
+            );
+            assert!(fields.is_empty(), "{field}");
+        }
     }
 
     #[test]
@@ -2676,8 +2714,6 @@ content:
     /// Invented account IDs.
     const CAROL_ID: &str = "123456:00000000-0000-0000-0000-00000000000d";
     const DAN_ID: &str = "123456:00000000-0000-0000-0000-00000000000e";
-    /// An all-digit account ID, which YAML reads as a number when unquoted.
-    const ERIN_ID: &str = "5570581234";
 
     const USER_PICKER: &str = "com.atlassian.jira.plugin.system.customfieldtypes:userpicker";
     const MULTI_USER_PICKER: &str =
@@ -2756,15 +2792,6 @@ content:
         ] {
             assert_eq!(user_payload("Reviewer", &yaml).unwrap(), wanted, "{yaml}");
         }
-        // An all-digit ID written without quotes reads as a number.
-        assert_eq!(
-            user_payload("Reviewer", &format!("{{account_id: {ERIN_ID}}}")).unwrap(),
-            serde_json::json!({ "accountId": ERIN_ID })
-        );
-        assert_eq!(
-            user_payload("Reviewer", ERIN_ID).unwrap(),
-            serde_json::json!({ "accountId": ERIN_ID })
-        );
     }
 
     #[test]
@@ -2798,10 +2825,6 @@ content:
         ] {
             assert_eq!(user_payload("Approvers", &yaml).unwrap(), one, "{yaml}");
         }
-        assert_eq!(
-            user_payload("Approvers", ERIN_ID).unwrap(),
-            serde_json::json!([{ "accountId": ERIN_ID }])
-        );
         for yaml in ["~", "''", "[]"] {
             assert_eq!(
                 user_payload("Approvers", yaml).unwrap(),
@@ -2826,6 +2849,18 @@ content:
             ("Approvers", "[Carol Example]", Some("Carol Example")),
             ("Approvers", "Carol, Dan", Some("Carol")),
             ("Approvers", "[{displayName: Dan Example}]", None),
+            // Shaped like no account ID (issue #384).
+            ("Reviewer", "R2-D2", Some("R2-D2")),
+            ("Reviewer", "'-1'", Some("-1")),
+            (
+                "Approvers",
+                format!("['{CAROL_ID}', carol2]").as_str(),
+                Some("carol2"),
+            ),
+            // A number is never one, quoted or not.
+            ("Reviewer", "5570581234", Some("5570581234")),
+            ("Reviewer", "{account_id: -5}", Some("-5")),
+            ("Approvers", "[1.5]", Some("1.5")),
         ] {
             let err = user_payload(name, yaml).unwrap_err();
             let without = err.downcast_ref::<UserWithoutAccountId>();
@@ -2838,7 +2873,9 @@ content:
         assert_eq!(
             format!("{err:#}"),
             "Failed to convert custom field 'Reviewer' (customfield_20) to API value: user \
-             field 'Reviewer': \"Carol Example\" is not an account ID, and a user is not \
+             field 'Reviewer': \"Carol Example\" is not an account ID (an account ID is a \
+             number, a colon and a UUID (`123456:00000000-0000-0000-0000-000000000000`), 24 \
+             hexadecimal digits, or `qm:` and a service desk customer's ID), and a user is not \
              looked up by display name. Give the account ID, alone or as `{name: ..., \
              account_id: ...}`; `jira user search` (MCP: `jira_user_search`) finds it"
         );
@@ -2867,24 +2904,6 @@ content:
                 format!("{err:#}").contains(&format!(
                     "expected an account ID, or a mapping with `account_id`, for user field \
                      '{name}'"
-                )),
-                "{yaml}: {err:#}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_account_id_written_as_a_number_other_than_a_whole_one_needs_quotes() {
-        for yaml in ["-5", "1.5", "{account_id: -5}", "[1.5]"] {
-            let name = if yaml.starts_with('[') {
-                "Approvers"
-            } else {
-                "Reviewer"
-            };
-            let err = user_payload(name, yaml).unwrap_err();
-            assert!(
-                format!("{err:#}").contains(&format!(
-                    "for user field '{name}' must be written in quotes"
                 )),
                 "{yaml}: {err:#}"
             );

@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use tokio_util::io::ReaderStream;
 use tracing::debug;
 
+use crate::atlassian::account_id::require_account_id;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_hints;
 use crate::atlassian::adf_schema;
@@ -2293,8 +2294,9 @@ impl ConfluenceApi {
         target: WatchTarget<'_>,
         account_id: Option<&str>,
     ) -> Result<String> {
-        if account_id.is_some() {
+        if let Some(id) = account_id {
             self.require_cloud("Naming a Confluence watcher by account ID", Gap::AccountIds)?;
+            require_account_id("The watcher", id)?;
         }
         if matches!(target, WatchTarget::Label(_)) {
             self.require_cloud("Watching a Confluence label", Gap::CloudOnly)?;
@@ -2415,10 +2417,13 @@ impl ConfluenceApi {
         self.require_cloud("Changing Confluence page restrictions", Gap::CloudOnly)?;
         let base = self.restriction_operation_url(content_id, operation)?;
         match (account_id, group) {
-            (Some(acc), None) => Ok(ResolvedRestriction {
-                url: format!("{base}/user?accountId={}", query_value(acc)),
-                subject: RestrictionSubject::User(acc.to_string()),
-            }),
+            (Some(acc), None) => {
+                require_account_id("The user", acc)?;
+                Ok(ResolvedRestriction {
+                    url: format!("{base}/user?accountId={}", query_value(acc)),
+                    subject: RestrictionSubject::User(acc.to_string()),
+                })
+            }
             (None, Some(g)) => {
                 // Surrounding whitespace is never part of a group's name or ID.
                 let g = g.trim();
@@ -10654,7 +10659,10 @@ mod tests {
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/user/watch/space/ENG",
             ))
-            .and(wiremock::matchers::query_param("accountId", "acc-1"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "0000000000000000000acc01",
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"watching": true})),
@@ -10677,7 +10685,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let space = api
-            .watch_status(WatchTarget::Space("ENG"), Some("acc-1"))
+            .watch_status(WatchTarget::Space("ENG"), Some("0000000000000000000acc01"))
             .await
             .unwrap();
         assert!(space.watching);
@@ -10704,7 +10712,10 @@ mod tests {
                 .and(wiremock::matchers::path(
                     "/wiki/rest/api/user/watch/label/release-notes",
                 ))
-                .and(wiremock::matchers::query_param("accountId", "acc-1"))
+                .and(wiremock::matchers::query_param(
+                    "accountId",
+                    "0000000000000000000acc01",
+                ))
                 .respond_with(wiremock::ResponseTemplate::new(204))
                 .expect(1)
                 .mount(&server)
@@ -10716,9 +10727,13 @@ mod tests {
         let space = WatchTarget::Space("ENG");
         let label = WatchTarget::Label("release-notes");
         api.add_watcher(space, None).await.unwrap();
-        api.add_watcher(label, Some("acc-1")).await.unwrap();
+        api.add_watcher(label, Some("0000000000000000000acc01"))
+            .await
+            .unwrap();
         api.remove_watcher(space, None).await.unwrap();
-        api.remove_watcher(label, Some("acc-1")).await.unwrap();
+        api.remove_watcher(label, Some("0000000000000000000acc01"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -10728,7 +10743,10 @@ mod tests {
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/user/watch/content/12345",
             ))
-            .and(wiremock::matchers::query_param("accountId", "acc-1"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "0000000000000000000acc01",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
@@ -10737,7 +10755,10 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         assert!(api
-            .add_watcher(WatchTarget::Content("12345"), Some("acc-1"))
+            .add_watcher(
+                WatchTarget::Content("12345"),
+                Some("0000000000000000000acc01")
+            )
             .await
             .is_ok());
     }
@@ -10811,7 +10832,10 @@ mod tests {
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/restriction/byOperation/update/user",
             ))
-            .and(wiremock::matchers::query_param("accountId", "acc-1"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "0000000000000000000acc01",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
             .expect(1)
             .mount(&server)
@@ -10820,7 +10844,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         assert!(api
-            .grant_content_restriction("12345", "update", Some("acc-1"), None)
+            .grant_content_restriction("12345", "update", Some("0000000000000000000acc01"), None)
             .await
             .is_ok());
     }

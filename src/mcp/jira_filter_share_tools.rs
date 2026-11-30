@@ -598,17 +598,19 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/rest/api/3/filter/10000/permission"))
             .and(body_json(
-                serde_json::json!({"type": "user", "accountId": "acc-1"}),
+                serde_json::json!({"type": "user", "accountId": "0000000000000000000acc01"}),
             ))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!([
-                {"id": 3, "type": "user", "user": {"accountId": "acc-1", "displayName": "Alice"}}
+                {"id": 3, "type": "user", "user": {"accountId": "0000000000000000000acc01", "displayName": "Alice"}}
             ])))
             .expect(1)
             .mount(&server)
             .await;
         let yaml = filter_share_add_yaml(
             &mock_client(&server),
-            &add_params(serde_json::json!({"filter_id": "10000", "account_id": "acc-1"})),
+            &add_params(
+                serde_json::json!({"filter_id": "10000", "account_id": "0000000000000000000acc01"}),
+            ),
         )
         .await
         .unwrap();
@@ -956,13 +958,13 @@ mod tests {
         mount_filter_edits(&server, serde_json::json!([]), 1).await;
         mount_put_edits(
             &server,
-            serde_json::json!([{"type": "user", "user": {"accountId": "acc-1"}}]),
+            serde_json::json!([{"type": "user", "user": {"accountId": "0000000000000000000acc01"}}]),
         )
         .await;
         let yaml = filter_share_add_yaml(
             &mock_client(&server),
             &add_params(
-                serde_json::json!({"filter_id": "10000", "account_id": "acc-1", "edit": true}),
+                serde_json::json!({"filter_id": "10000", "account_id": "0000000000000000000acc01", "edit": true}),
             ),
         )
         .await

@@ -6391,27 +6391,31 @@ mod tests {
         mount_watchers(&server, &[]).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/watchers"))
-            .and(body_json(serde_json::json!("abc")))
+            .and(body_json(serde_json::json!("000000000000000000000abc")))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = watcher_add_yaml(&client, "PROJ-1", "abc").await.unwrap();
+        let yaml = watcher_add_yaml(&client, "PROJ-1", "000000000000000000000abc")
+            .await
+            .unwrap();
         assert_eq!(yaml, "status: ok\nchanged: true\n");
     }
 
     #[tokio::test]
     async fn watcher_add_yaml_already_watching_reports_no_change() {
         let server = MockServer::start().await;
-        mount_watchers(&server, &["abc"]).await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(204))
             .expect(0)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = watcher_add_yaml(&client, "PROJ-1", "abc").await.unwrap();
+        let yaml = watcher_add_yaml(&client, "PROJ-1", "000000000000000000000abc")
+            .await
+            .unwrap();
         assert_eq!(yaml, "status: ok\nchanged: false\n");
     }
 
@@ -6426,13 +6430,13 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/user"))
-            .and(query_param("accountId", "nobody"))
+            .and(query_param("accountId", "00000000000000000000dead"))
             .respond_with(ResponseTemplate::new(404))
             .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = watcher_add_yaml(&client, "PROJ-1", "nobody")
+        let err = watcher_add_yaml(&client, "PROJ-1", "00000000000000000000dead")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("jira_user_search"), "{err}");
@@ -6448,7 +6452,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = watcher_add_yaml(&client, "PROJ-1", "abc")
+        let err = watcher_add_yaml(&client, "PROJ-1", "000000000000000000000abc")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
@@ -6468,16 +6472,16 @@ mod tests {
     #[tokio::test]
     async fn watcher_remove_yaml_with_confirm_calls_api() {
         let server = MockServer::start().await;
-        mount_watchers(&server, &["abc"]).await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
         Mock::given(method("DELETE"))
             .and(path("/rest/api/3/issue/PROJ-1/watchers"))
-            .and(query_param("accountId", "abc"))
+            .and(query_param("accountId", "000000000000000000000abc"))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = watcher_remove_yaml(&client, "PROJ-1", "abc", true)
+        let yaml = watcher_remove_yaml(&client, "PROJ-1", "000000000000000000000abc", true)
             .await
             .unwrap();
         assert_eq!(yaml, "status: ok\nchanged: true\n");
@@ -6490,7 +6494,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/rest/api/3/user"))
             .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({"accountId": "abc", "displayName": "A", "active": true}),
+                serde_json::json!({"accountId": "000000000000000000000abc", "displayName": "A", "active": true}),
             ))
             .expect(1)
             .mount(&server)
@@ -6501,7 +6505,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = watcher_remove_yaml(&client, "PROJ-1", "abc", true)
+        let yaml = watcher_remove_yaml(&client, "PROJ-1", "000000000000000000000abc", true)
             .await
             .unwrap();
         assert_eq!(yaml, "status: ok\nchanged: false\n");
@@ -6510,14 +6514,14 @@ mod tests {
     #[tokio::test]
     async fn watcher_remove_yaml_propagates_api_errors() {
         let server = MockServer::start().await;
-        mount_watchers(&server, &["abc"]).await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
         Mock::given(method("DELETE"))
             .and(path("/rest/api/3/issue/PROJ-1/watchers"))
             .respond_with(ResponseTemplate::new(403).set_body_string("denied"))
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = watcher_remove_yaml(&client, "PROJ-1", "abc", true)
+        let err = watcher_remove_yaml(&client, "PROJ-1", "000000000000000000000abc", true)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));

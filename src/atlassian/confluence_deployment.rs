@@ -516,9 +516,21 @@ mod tests {
         let s = MockServer::start().await;
         let page = WatchTarget::Content("12345");
         let label = WatchTarget::Label("release");
-        refused!(s, |c| c.watch_status(page, Some("abc")), AccountIds);
-        refused!(s, |c| c.add_watcher(page, Some("abc")), AccountIds);
-        refused!(s, |c| c.remove_watcher(page, Some("abc")), AccountIds);
+        refused!(
+            s,
+            |c| c.watch_status(page, Some("0123456789abcdef01234567")),
+            AccountIds
+        );
+        refused!(
+            s,
+            |c| c.add_watcher(page, Some("0123456789abcdef01234567")),
+            AccountIds
+        );
+        refused!(
+            s,
+            |c| c.remove_watcher(page, Some("0123456789abcdef01234567")),
+            AccountIds
+        );
         refused!(s, |c| c.watch_status(label, None), CloudOnly);
         refused!(s, |c| c.add_watcher(label, None), CloudOnly);
         refused!(s, |c| c.remove_watcher(label, None), CloudOnly);
@@ -699,7 +711,7 @@ mod tests {
     async fn restrictions_and_groups_are_refused() {
         let s = MockServer::start().await;
         let restriction = cloud(&s)
-            .resolve_restriction("12345", "read", Some("abc"), None)
+            .resolve_restriction("12345", "read", Some("000000000000000000000abc"), None)
             .await
             .unwrap();
         refused!(s, |c| c.get_content_restrictions("12345"), CloudOnly);

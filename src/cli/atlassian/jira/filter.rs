@@ -742,7 +742,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/rest/api/3/filter/search"))
             .and(query_param("filterName", "bugs"))
-            .and(query_param("accountId", "acc-1"))
+            .and(query_param("accountId", "0000000000000000000acc01"))
             .and(query_param("maxResults", "50"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "values": [filter_json("10000", "Bugs")],
@@ -751,11 +751,17 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        parse(&["list", "--name", "bugs", "--owner", "acc-1"])
-            .unwrap()
-            .execute_with(client_for(&server))
-            .await
-            .unwrap();
+        parse(&[
+            "list",
+            "--name",
+            "bugs",
+            "--owner",
+            "0000000000000000000acc01",
+        ])
+        .unwrap()
+        .execute_with(client_for(&server))
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -896,8 +902,7 @@ mod tests {
         let mut answer = filter_json("10000", "Bugs");
         answer["sharePermissions"] =
             serde_json::json!([{"id": 7, "type": "group", "group": {"name": "devs"}}]);
-        answer["editPermissions"] =
-            serde_json::json!([{"id": 8, "type": "user", "user": {"accountId": "acc-2"}}]);
+        answer["editPermissions"] = serde_json::json!([{"id": 8, "type": "user", "user": {"accountId": "0000000000000000000acc02"}}]);
         Mock::given(method("POST"))
             .and(path("/rest/api/3/filter"))
             .and(body_json(serde_json::json!({
@@ -907,7 +912,7 @@ mod tests {
                     {"type": "group", "group": {"name": "devs"}},
                     {"type": "group", "group": {"groupId": "g-1"}}
                 ],
-                "editPermissions": [{"type": "user", "user": {"accountId": "acc-2"}}]
+                "editPermissions": [{"type": "user", "user": {"accountId": "0000000000000000000acc02"}}]
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(answer))
             .expect(1)
@@ -924,7 +929,7 @@ mod tests {
             "--share",
             "group-id:g-1",
             "--editor",
-            "user:acc-2",
+            "user:0000000000000000000acc02",
         ])
         .unwrap()
         .execute_with(client_for(&server))

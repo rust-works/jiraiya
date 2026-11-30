@@ -314,7 +314,7 @@ mod tests {
             command: RestrictionSubcommands::Grant(SubjectCommand {
                 id: "12345".to_string(),
                 operation: RestrictionOperation::Update,
-                account_id: Some("acc-1".to_string()),
+                account_id: Some("0000000000000000000acc01".to_string()),
                 group: None,
             }),
         }
@@ -515,7 +515,7 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let mut command = revoke_command(false, true);
         command.subject.group = None;
-        command.subject.account_id = Some("acc-1".to_string());
+        command.subject.account_id = Some("0000000000000000000acc01".to_string());
         let mut writer = Vec::<u8>::new();
         command
             .execute_with_io(&api, &mut io::Cursor::new(Vec::new()), &mut writer)
@@ -523,7 +523,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             String::from_utf8(writer).unwrap(),
-            "Would revoke read restriction on page 12345 from user acc-1.\n"
+            "Would revoke read restriction on page 12345 from user 0000000000000000000acc01.\n"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
     }

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 
+use crate::atlassian::account_id::{is_account_id, ACCOUNT_ID_FORMS};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
@@ -733,11 +734,10 @@ async fn plan_reporter(
     Ok(())
 }
 
-/// Fails unless `id`, the value of the frontmatter key `key`, looks like an
-/// Atlassian account ID: letters, digits, `:`, `-` and `_`, with at least one
-/// digit (`123456:00000000-0000-0000-0000-000000000000`, or the older
-/// 24-character hexadecimal form). A display name put there is refused here,
-/// before Jira answers with an error that does not say why.
+/// Fails unless `id`, the value of the frontmatter key `key`, has the shape
+/// of an Atlassian account ID (see [`crate::atlassian::account_id`]). A
+/// display name put there is refused here, before Jira answers with an error
+/// that does not say why.
 pub(crate) fn check_account_id(key: &str, id: &str) -> Result<()> {
     if !is_account_id(id) {
         // Only the assignee is also looked up by its display name.
@@ -749,19 +749,11 @@ pub(crate) fn check_account_id(key: &str, id: &str) -> Result<()> {
             _ => "Find",
         };
         bail!(
-            "`{key}` {id:?} is not an account ID. {instead} the account ID with `jira user \
-             search` (MCP: `jira_user_search`)"
+            "`{key}` {id:?} is not an account ID ({ACCOUNT_ID_FORMS}). {instead} the account ID \
+             with `jira user search` (MCP: `jira_user_search`)"
         );
     }
     Ok(())
-}
-
-/// Whether `id` has the shape of an Atlassian account ID: letters, digits,
-/// `:`, `-` and `_`, with at least one digit. See [`check_account_id`].
-pub(crate) fn is_account_id(id: &str) -> bool {
-    id.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
-        && id.chars().any(|c| c.is_ascii_digit())
 }
 
 /// The most users the site-wide lookup of an `assignee` reads: the thousand
@@ -2218,7 +2210,7 @@ mod tests {
         for id in [
             ALICE_ID,
             "5b10ac8d82e05b22cc7d4ef5",
-            "qm:0000-1111:2222_3333",
+            "qm:0000-1111:2222-3333",
         ] {
             check_account_id("assignee_account_id", id).unwrap();
         }
@@ -2450,8 +2442,8 @@ mod tests {
             assert_eq!(
                 err,
                 format!(
-                    "`reporter_account_id` {id:?} is not an account ID. Find the account ID with \
-                     `jira user search` (MCP: `jira_user_search`)"
+                    "`reporter_account_id` {id:?} is not an account ID ({ACCOUNT_ID_FORMS}). \
+                     Find the account ID with `jira user search` (MCP: `jira_user_search`)"
                 )
             );
         }

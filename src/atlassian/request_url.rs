@@ -897,8 +897,8 @@ mod builder_tests {
         );
         sends!(
             s,
-            api.grant_content_restriction(RAW, "read", Some(RAW), None),
-            format!("PUT {content}/restriction/byOperation/read/user?accountId={ENC}")
+            api.grant_content_restriction(RAW, "read", Some("0123456789abcdef01234567"), None),
+            format!("PUT {content}/restriction/byOperation/read/user?accountId=0123456789abcdef01234567")
         );
         // A group is looked up before the restriction is changed.
         sends!(
@@ -908,8 +908,8 @@ mod builder_tests {
         );
         sends!(
             s,
-            api.revoke_content_restriction(RAW, "read", Some(RAW), None),
-            format!("DELETE {content}/restriction/byOperation/read/user?accountId={ENC}")
+            api.revoke_content_restriction(RAW, "read", Some("0123456789abcdef01234567"), None),
+            format!("DELETE {content}/restriction/byOperation/read/user?accountId=0123456789abcdef01234567")
         );
         // A group is looked up before the restriction is changed.
         sends!(
@@ -945,8 +945,10 @@ mod builder_tests {
         );
         sends!(
             s,
-            api.watch_status(WatchTarget::Content(RAW), Some(RAW)),
-            format!("GET /wiki/rest/api/user/watch/content/{ENC}?accountId={ENC}")
+            api.watch_status(WatchTarget::Content(RAW), Some("0123456789abcdef01234567")),
+            format!(
+                "GET /wiki/rest/api/user/watch/content/{ENC}?accountId=0123456789abcdef01234567"
+            )
         );
         sends!(
             s,
@@ -955,13 +957,15 @@ mod builder_tests {
         );
         sends!(
             s,
-            api.remove_watcher(WatchTarget::Content(RAW), Some(RAW)),
-            format!("DELETE /wiki/rest/api/user/watch/content/{ENC}?accountId={ENC}")
+            api.remove_watcher(WatchTarget::Content(RAW), Some("0123456789abcdef01234567")),
+            format!(
+                "DELETE /wiki/rest/api/user/watch/content/{ENC}?accountId=0123456789abcdef01234567"
+            )
         );
         sends!(
             s,
-            api.watch_status(WatchTarget::Space(RAW), Some(RAW)),
-            format!("GET /wiki/rest/api/user/watch/space/{ENC}?accountId={ENC}")
+            api.watch_status(WatchTarget::Space(RAW), Some("0123456789abcdef01234567")),
+            format!("GET /wiki/rest/api/user/watch/space/{ENC}?accountId=0123456789abcdef01234567")
         );
         sends!(
             s,

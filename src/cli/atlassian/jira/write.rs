@@ -503,7 +503,7 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.set_fields = vec![field.to_string()];
-        c.assignee = Some("abc123".to_string());
+        c.assignee = Some("000000000000000000abc123".to_string());
         c.force = false;
         c.dry_run = true;
         let result = c.execute_with_client(client).await;
@@ -598,7 +598,7 @@ mod tests {
     #[tokio::test]
     async fn dry_run_with_only_user_fields_reads_nothing() {
         let mut c = cmd("PROJ-1");
-        c.assignee = Some("abc123".to_string());
+        c.assignee = Some("000000000000000000abc123".to_string());
         c.dry_run = true;
         c.dispatch(|| panic!("no value needs the site to check it"))
             .await
@@ -655,7 +655,7 @@ mod tests {
     fn dry_run_no_content_with_assignee() {
         let mut c = cmd("PROJ-1");
         c.no_content = true;
-        c.assignee = Some("abc123".to_string());
+        c.assignee = Some("000000000000000000abc123".to_string());
         c.force = false;
         c.dry_run = true;
 
@@ -981,7 +981,7 @@ mod tests {
         mount_issue(&server, "T").await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
-                "fields": {"assignee": {"accountId": "abc123"}}
+                "fields": {"assignee": {"accountId": "000000000000000000abc123"}}
             })))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
@@ -990,7 +990,7 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.file = Some(path);
-        c.assignee = Some("abc123".to_string());
+        c.assignee = Some("000000000000000000abc123".to_string());
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
@@ -999,7 +999,10 @@ mod tests {
     #[tokio::test]
     async fn execute_sets_the_reporter_from_the_document_unless_the_flag_overrides_it() {
         const ID: &str = "123456:00000000-0000-0000-0000-00000000000b";
-        for (flag, sent) in [(None, ID), (Some("rep123"), "rep123")] {
+        for (flag, sent) in [
+            (None, ID),
+            (Some("000000000000000000ae0123"), "000000000000000000ae0123"),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let path = write_document(
                 &dir,
@@ -1045,7 +1048,7 @@ mod tests {
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
             .and(wiremock::matchers::body_json(serde_json::json!({
-                "fields": {"assignee": {"accountId": "abc123"}}
+                "fields": {"assignee": {"accountId": "000000000000000000abc123"}}
             })))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
@@ -1054,7 +1057,7 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.no_content = true;
-        c.assignee = Some("abc123".to_string());
+        c.assignee = Some("000000000000000000abc123".to_string());
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
@@ -1087,7 +1090,7 @@ mod tests {
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
             .and(wiremock::matchers::body_json(serde_json::json!({
-                "fields": {"reporter": {"accountId": "rep123"}}
+                "fields": {"reporter": {"accountId": "000000000000000000ae0123"}}
             })))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
@@ -1096,7 +1099,7 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.no_content = true;
-        c.reporter = Some("rep123".to_string());
+        c.reporter = Some("000000000000000000ae0123".to_string());
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
@@ -1112,7 +1115,7 @@ mod tests {
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
             .and(wiremock::matchers::body_json(serde_json::json!({
-                "fields": {"assignee": {"accountId": "abc123"}}
+                "fields": {"assignee": {"accountId": "000000000000000000abc123"}}
             })))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
@@ -1120,7 +1123,7 @@ mod tests {
             .await;
 
         let mut c = cmd("PROJ-1");
-        c.assignee = Some("abc123".to_string());
+        c.assignee = Some("000000000000000000abc123".to_string());
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
@@ -1142,7 +1145,7 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.file = Some(path);
-        c.assignee = Some("abc123".to_string());
+        c.assignee = Some("000000000000000000abc123".to_string());
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();

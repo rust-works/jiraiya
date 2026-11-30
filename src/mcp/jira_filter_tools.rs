@@ -637,7 +637,7 @@ mod tests {
             .and(path("/rest/api/3/filter/10000"))
             .and(body_json(serde_json::json!({
                 "sharePermissions": [],
-                "editPermissions": [{"type": "user", "user": {"accountId": "acc-2"}}]
+                "editPermissions": [{"type": "user", "user": {"accountId": "0000000000000000000acc02"}}]
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
             .expect(1)
@@ -646,7 +646,7 @@ mod tests {
         let params: FilterUpdateParams = serde_json::from_value(serde_json::json!({
             "filter_id": "10000",
             "share": [],
-            "editors": [{"account_id": "acc-2"}]
+            "editors": [{"account_id": "0000000000000000000acc02"}]
         }))
         .unwrap();
         filter_update_yaml(&mock_client(&server), params)

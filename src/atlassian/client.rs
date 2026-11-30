@@ -14,6 +14,7 @@ use reqwest::{header::HeaderValue, Client, Method, RequestBuilder};
 
 use tokio_util::io::ReaderStream;
 
+use crate::atlassian::account_id::require_account_id;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::auth::{AtlassianAuth, AuthMode};
@@ -1295,10 +1296,13 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/rest/api/3/user"))
-            .and(wiremock::matchers::query_param("accountId", "good"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "00000000000000000000600d",
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "accountId": "good",
+                    "accountId": "00000000000000000000600d",
                     "displayName": "Good User",
                     "active": true
                 })),
@@ -1307,19 +1311,25 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/rest/api/3/user"))
-            .and(wiremock::matchers::query_param("accountId", "bad"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "00000000000000000000bad0",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not found"))
             .mount(&server)
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let ids = vec!["good".to_string(), "bad".to_string()];
+        let ids = vec![
+            "00000000000000000000600d".to_string(),
+            "00000000000000000000bad0".to_string(),
+        ];
         let results = client.get_jira_users(&ids).await.unwrap();
         assert_eq!(results.users.len(), 2);
-        assert_eq!(results.users[0].account_id, "good");
+        assert_eq!(results.users[0].account_id, "00000000000000000000600d");
         assert_eq!(results.users[0].display_name.as_deref(), Some("Good User"));
         assert!(results.users[0].error.is_none());
-        assert_eq!(results.users[1].account_id, "bad");
+        assert_eq!(results.users[1].account_id, "00000000000000000000bad0");
         assert!(results.users[1].error.is_some());
     }
 
@@ -1410,10 +1420,13 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/rest/api/user"))
-            .and(wiremock::matchers::query_param("accountId", "good"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "00000000000000000000600d",
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "accountId": "good",
+                    "accountId": "00000000000000000000600d",
                     "displayName": "Good User"
                 })),
             )
@@ -1421,13 +1434,19 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/rest/api/user"))
-            .and(wiremock::matchers::query_param("accountId", "bad"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "00000000000000000000bad0",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not found"))
             .mount(&server)
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let ids = vec!["good".to_string(), "bad".to_string()];
+        let ids = vec![
+            "00000000000000000000600d".to_string(),
+            "00000000000000000000bad0".to_string(),
+        ];
         let results = client.get_confluence_users(&ids).await.unwrap();
         assert_eq!(results.users.len(), 2);
         assert_eq!(results.users[0].display_name.as_deref(), Some("Good User"));
@@ -5551,10 +5570,14 @@ mod tests {
             .and(wiremock::matchers::path(
                 "/rest/api/3/user/assignable/search",
             ))
-            .and(wiremock::matchers::query_param("accountId", "abc123"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "000000000000000000abc123",
+            ))
             .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!([assignable_user("abc123", "Alice")])),
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    assignable_user("000000000000000000abc123", "Alice")
+                ])),
             )
             .expect(1)
             .mount(&server)
@@ -5563,7 +5586,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let scope = AssignableScope::Issue("PROJ-1".to_string());
         let result = client
-            .search_assignable_jira_users(&scope, Some(" "), Some(" abc123 "), 25)
+            .search_assignable_jira_users(&scope, Some(" "), Some(" 000000000000000000abc123 "), 25)
             .await
             .unwrap();
 
@@ -5572,7 +5595,7 @@ mod tests {
             received_queries(&server).await[0],
             pairs(&[
                 ("issueKey", "PROJ-1"),
-                ("accountId", "abc123"),
+                ("accountId", "000000000000000000abc123"),
                 ("startAt", "0"),
                 ("maxResults", "100"),
             ])
@@ -11592,7 +11615,10 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/rest/api/3/user"))
-            .and(wiremock::matchers::query_param("accountId", "abc"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "000000000000000000000abc",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(403))
             .expect(2)
             .mount(&server)
@@ -11605,11 +11631,11 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         assert!(!client
-            .remove_watcher_if_present("PROJ-1", "abc")
+            .remove_watcher_if_present("PROJ-1", "000000000000000000000abc")
             .await
             .unwrap());
         let err = client
-            .add_watcher_if_absent("PROJ-1", "abc")
+            .add_watcher_if_absent("PROJ-1", "000000000000000000000abc")
             .await
             .unwrap_err()
             .to_string();
@@ -11663,7 +11689,10 @@ mod tests {
                 .await;
             let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
             assert_eq!(
-                client.add_watcher_if_absent("PROJ-1", "abc").await.unwrap(),
+                client
+                    .add_watcher_if_absent("PROJ-1", "000000000000000000000abc")
+                    .await
+                    .unwrap(),
                 changed
             );
         }
@@ -11676,7 +11705,10 @@ mod tests {
             let server = wiremock::MockServer::start().await;
             mount_watcher_reads(&server, (&["me"], 3), (&["me"], after)).await;
             wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-                .and(wiremock::matchers::query_param("accountId", "abc"))
+                .and(wiremock::matchers::query_param(
+                    "accountId",
+                    "000000000000000000000abc",
+                ))
                 .respond_with(wiremock::ResponseTemplate::new(204))
                 .expect(1)
                 .mount(&server)
@@ -11684,7 +11716,7 @@ mod tests {
             let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
             assert_eq!(
                 client
-                    .remove_watcher_if_present("PROJ-1", "abc")
+                    .remove_watcher_if_present("PROJ-1", "000000000000000000000abc")
                     .await
                     .unwrap(),
                 changed
@@ -11714,12 +11746,12 @@ mod tests {
             .await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         assert!(!client
-            .remove_watcher_if_present("PROJ-1", "abc")
+            .remove_watcher_if_present("PROJ-1", "000000000000000000000abc")
             .await
             .unwrap());
     }
 
-    /// Jira may reject a malformed account ID with 400; that is explained like
+    /// Jira may reject an account ID it does not know with 400; that is explained like
     /// a 404.
     #[tokio::test]
     async fn add_watcher_explains_a_400_for_an_unknown_account() {
@@ -11737,12 +11769,12 @@ mod tests {
             .await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client
-            .add_watcher_if_absent("PROJ-1", "x y")
+            .add_watcher_if_absent("PROJ-1", "00000000000000000000dead")
             .await
             .unwrap_err()
             .to_string();
         assert!(
-            err.starts_with("Jira found no user with the account ID `x y`"),
+            err.starts_with("Jira found no user with the account ID `00000000000000000000dead`"),
             "{err}"
         );
     }
@@ -16385,6 +16417,11 @@ impl AtlassianClient {
     /// failures become stub records, so the batch only errors on a genuine auth
     /// failure (or transport error). Results preserve request order.
     pub async fn get_jira_users(&self, account_ids: &[String]) -> Result<JiraUserGetResults> {
+        if self.jira_user_id() == JiraUserId::AccountId {
+            for id in account_ids {
+                require_account_id("The user to look up", id)?;
+            }
+        }
         let lookups = account_ids.iter().map(|id| self.get_jira_user(id));
         let users = futures::future::join_all(lookups)
             .await
@@ -16455,6 +16492,9 @@ impl AtlassianClient {
             "Looking up a Confluence user by account ID",
             ConfluenceServerDcGap::AccountIds,
         )?;
+        for id in account_ids {
+            require_account_id("The user to look up", id)?;
+        }
         let lookups = account_ids.iter().map(|id| self.get_confluence_user(id));
         let users = futures::future::join_all(lookups)
             .await
@@ -18790,6 +18830,9 @@ impl AtlassianClient {
     /// again to tell whether it changed anything.
     pub async fn add_watcher_if_absent(&self, key: &str, account_id: &str) -> Result<bool> {
         let kind = self.jira_user_id();
+        if kind == JiraUserId::AccountId {
+            require_account_id("The watcher", account_id)?;
+        }
         let before = self.get_watchers(key).await?;
         if before
             .watchers
@@ -18819,6 +18862,9 @@ impl AtlassianClient {
     /// whether it changed anything.
     pub async fn remove_watcher_if_present(&self, key: &str, account_id: &str) -> Result<bool> {
         let kind = self.jira_user_id();
+        if kind == JiraUserId::AccountId {
+            require_account_id("The watcher", account_id)?;
+        }
         let before = self.get_watchers(key).await?;
         let listed = before
             .watchers
