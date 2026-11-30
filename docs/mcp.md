@@ -114,7 +114,7 @@ description ends with a `Mirrors \`jiraiya <subcommand>\`` reference, and each
 corresponding CLI subcommand's `--help` names its tool, following
 [STYLE-0029](STYLE_GUIDE.md#style-0029-mcp-tool--parameter-description-checklist).
 
-### Jira: core (15 tools)
+### Jira: core (16 tools)
 
 | Tool                   | Purpose                                                                                                                                                                                                                                                        |
 |------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -133,6 +133,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_dev`             | Development information (pull requests, branches, repositories) linked to an issue.                                                                                                                                                                            |
 | `jira_user_search`     | Resolve a display name or email to an `accountId`.                                                                                                                                                                                                             |
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                                                                          |
+| `jira_user_assignable` | List the users who can be assigned an issue (`key`) or new issues in `projects`; `query` narrows it, `account_id` checks one.                                                                                                                                  |
 
 ### Jira: everything else (83 tools)
 
