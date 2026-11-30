@@ -1662,8 +1662,16 @@ Arguments:
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
-  -h, --help             Print help (see more with '--help')
+      --format <FORMAT>
+          Input format [default: jfm] [possible values: jfm, adf]
+      --visibility-type <VISIBILITY_TYPE>
+          Restricts the comment to a group or project role. Pair with `--visibility-value` or `--visibility-id` [possible values: group, role]
+      --visibility-value <VISIBILITY_VALUE>
+          Group or project role name. Pair with `--visibility-type`
+      --visibility-id <VISIBILITY_ID>
+          Group ID, instead of a name (Atlassian prefers IDs for groups). Pair with `--visibility-type group`
+  -h, --help
+          Print help (see more with '--help')
 
 
 ================================================================================
@@ -1701,9 +1709,11 @@ Options:
       --format <FORMAT>
           Input format [default: jfm] [possible values: jfm, adf]
       --visibility-type <VISIBILITY_TYPE>
-          Visibility restriction kind. Pair with `--visibility-value` [possible values: group, role]
+          Restricts the comment to a group or project role. Pair with `--visibility-value` or `--visibility-id` [possible values: group, role]
       --visibility-value <VISIBILITY_VALUE>
-          Visibility group or role name. Pair with `--visibility-type`
+          Group or project role name. Pair with `--visibility-type`
+      --visibility-id <VISIBILITY_ID>
+          Group ID, instead of a name (Atlassian prefers IDs for groups). Pair with `--visibility-type group`
   -h, --help
           Print help (see more with '--help')
 

@@ -166,7 +166,7 @@ async fn run_execute_transition(
 
     if !resolved.comment_on_screen {
         if let Some(adf) = comment_adf.as_ref() {
-            client.add_comment(key, adf).await?;
+            client.add_comment(key, adf, None).await?;
         }
     }
 
