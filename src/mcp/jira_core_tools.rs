@@ -664,6 +664,7 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
             params.issue_type.as_deref(),
             vec![],
         )?;
+        resolved.site.check(client.instance_url())?;
         let plan = plan_create_fields(client, &resolved).await?;
         let mut warnings = resolved.warning_lines();
         warnings.extend(plan.warnings);
@@ -1356,7 +1357,9 @@ impl JiraiyaServer {
                        frontmatter (project is derived from `key:` when no `project:` is set) and \
                        the body becomes the description — enabling the read → edit → create \
                        round-trip. Explicit `project`/`summary`/`issue_type` override frontmatter \
-                       and a warning is returned when they do. Without a `document`, `custom_fields` \
+                       and a warning is returned when they do. A `document` whose `instance` names \
+                       another site is refused when it gives a `parent`, and otherwise created with \
+                       a warning. Without a `document`, `custom_fields` \
                        is an optional map of field name or canonical id (e.g. `{\"Story Points\": 8}` \
                        or `{\"Planned / Unplanned Work\": \"Unplanned\"}`) to value, resolved against \
                        the create screen and shaped for the API — use it to satisfy fields a project \
@@ -2974,10 +2977,15 @@ mod tests {
 
     #[tokio::test]
     async fn run_jira_create_from_a_sub_task_document_sends_its_parent() {
-        // Issue #182: a document read from a sub-task names its parent.
-        let doc = "---\ntype: jira\ninstance: https://example.atlassian.net\nkey: PROJ-51\n\
-                   summary: A sub-task\nissue_type: Sub-task\nparent: PROJ-48\n---\n\nBody\n";
+        // Issue #182: a document read from a sub-task names its parent. It
+        // is read from the site it is created on (issue #291: from another,
+        // its parent would be refused).
         let server = MockServer::start().await;
+        let doc = format!(
+            "---\ntype: jira\ninstance: {}\nkey: PROJ-51\nsummary: A sub-task\n\
+             issue_type: Sub-task\nparent: PROJ-48\n---\n\nBody\n",
+            server.uri()
+        );
         crate::test_support::mount_create_screen(
             &server,
             "PROJ",
@@ -3001,11 +3009,117 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
 
-        let mut params = jira_create_doc_params(doc, None);
+        let mut params = jira_create_doc_params(&doc, None);
         params.dry_run = true;
         let preview = run_jira_create(&client, &params).await.unwrap();
         assert!(preview.contains("key: PROJ-48"), "{preview}");
 
+        params.dry_run = false;
+        let yaml = run_jira_create(&client, &params).await.unwrap();
+        assert!(yaml.contains("PROJ-100"), "{yaml}");
+    }
+
+    // ── a document from another site, a numeric summary (#291) ────────
+
+    #[tokio::test]
+    async fn run_jira_create_refuses_a_parent_from_another_site_before_any_request() {
+        let doc = "---\ntype: jira\ninstance: https://other.example.net\nproject: PROJ\n\
+                   summary: Moved\nparent: PROJ-48\n---\n\nBody\n";
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        for dry_run in [false, true] {
+            let mut params = jira_create_doc_params(doc, None);
+            params.dry_run = dry_run;
+            let err = run_jira_create(&client, &params)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(
+                    "Refusing to create the issue under parent PROJ-48: the document's \
+                     `instance` is https://other.example.net, but the issue is being created on \
+                     http://"
+                ),
+                "dry_run={dry_run}: {err}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_from_another_site_without_a_parent_warns() {
+        let doc = "---\ntype: jira\ninstance: https://other.example.net\nproject: PROJ\n\
+                   summary: Moved\n---\n\nBody\n";
+        let server = MockServer::start().await;
+        mount_create_ok(&server).await;
+        let client = mock_client(&server.uri());
+        for dry_run in [true, false] {
+            let mut params = jira_create_doc_params(doc, None);
+            params.dry_run = dry_run;
+            let (result, warnings) =
+                crate::atlassian::warnings::collect(run_jira_create(&client, &params)).await;
+            let text = result.unwrap();
+            assert!(
+                text.contains(if dry_run {
+                    "/rest/api/3/issue"
+                } else {
+                    "PROJ-100"
+                }),
+                "{text}"
+            );
+            assert_eq!(warnings.len(), 1, "dry_run={dry_run}: {warnings:?}");
+            assert!(
+                warnings[0].starts_with(
+                    "the document's `instance` is https://other.example.net, but it is being \
+                     created on http://"
+                ),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_from_the_same_site_does_not_warn() {
+        // The site named with another scheme, letter case and a trailing
+        // slash is the same site.
+        let server = MockServer::start().await;
+        mount_create_ok(&server).await;
+        let client = mock_client(&server.uri());
+        let instance = server.uri().replace("http://", "HTTPS://") + "/";
+        let doc = format!(
+            "---\ntype: jira\ninstance: {instance}\nproject: PROJ\nsummary: Same\n---\n\nBody\n"
+        );
+        let (result, warnings) = crate::atlassian::warnings::collect(run_jira_create(
+            &client,
+            &jira_create_doc_params(&doc, None),
+        ))
+        .await;
+        assert!(result.unwrap().contains("PROJ-100"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_sends_a_numeric_summary_as_written() {
+        // Issue #291: `summary: 0x10` failed with "invalid type: integer `16`".
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_partial_json(serde_json::json!({
+                "fields": {"summary": "0x10"}
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100", "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let doc = "---\ntype: jira\nproject: PROJ\nsummary: 0x10\n---\n\nBody\n";
+        let mut params = jira_create_doc_params(doc, None);
+        params.dry_run = true;
+        let preview = run_jira_create(&client, &params).await.unwrap();
+        assert!(preview.contains("0x10"), "{preview}");
         params.dry_run = false;
         let yaml = run_jira_create(&client, &params).await.unwrap();
         assert!(yaml.contains("PROJ-100"), "{yaml}");
