@@ -140,13 +140,14 @@ This skill performs the complete end-to-end release process for jiraiya, from ve
     ```
 
 16. **Verify the Tagged Commit Before Pushing**
-    `release.yml` does not compare the tag with `Cargo.toml`, so verify locally while a bad tag can still be deleted:
+    `release.yml` stops before building when the tag is not `v` + the `Cargo.toml` version (`scripts/check_release_tag.py`), but a pushed tag is public and the other checks here are not in the workflow, so verify locally while a bad tag can still be deleted:
     ```bash
     # On main
     git merge-base --is-ancestor vX.Y.Z origin/main && echo ok
 
     # Versions at the tag: both must read the new version
     git show vX.Y.Z:Cargo.toml | grep -m1 '^version = '
+    python3 scripts/check_release_tag.py vX.Y.Z --manifest <(git show vX.Y.Z:Cargo.toml)   # the workflow's own check
     git show vX.Y.Z:Cargo.lock | grep -A1 '^name = "jiraiya"$'
 
     # Nothing left under [Unreleased] at the tag: must print nothing
@@ -186,7 +187,9 @@ This skill performs the complete end-to-end release process for jiraiya, from ve
     ```bash
     gh release view vX.Y.Z --json assets --jq '.assets[].name'
     ```
-    Expect `jiraiya-linux.tar.gz`, `jiraiya-linux-arm64.tar.gz`, `jiraiya-macos-arm64.tar.gz` and `jiraiya-windows.zip`, each holding `jiraiya` and `jiraiya-mcp`. A missing asset means a matrix leg failed, and `publish-crates` is blocked with it. After a transient failure (runner outage, network) `gh run rerun <run_id> --failed` recovers it, after `gh release delete-asset vX.Y.Z <asset-name>` if the upload then reports the asset already exists. A defect in the code or the workflow needs a patch release, because a re-run uses the tag's commit. Do not continue without the asset.
+    Expect `jiraiya-linux.tar.gz`, `jiraiya-linux-arm64.tar.gz`, `jiraiya-macos-arm64.tar.gz` and `jiraiya-windows.zip`, each holding `jiraiya` and `jiraiya-mcp`, and `SHA256SUMS` listing the four.
+
+    The workflow runs `check-version`, then the four `build-release` legs, then `publish-release`, then `publish-crates`, each only if everything before it succeeded. The legs hand their archives over as workflow artifacts, and `publish-release` creates the release with all of them at once (`gh release create` makes a draft, uploads, then publishes). So a failed leg means **no release and no crate**, not a partial release. After a transient failure (runner outage, network) `gh run rerun <run_id> --failed` re-runs the failed jobs and everything after them. If `publish-release` itself died part-way, delete the leftover draft (`gh release list` shows it as `Draft`; `gh release delete vX.Y.Z --yes`, without `--cleanup-tag`, which would delete the tag too) before re-running. A defect in the code or the workflow needs a patch release, because a re-run uses the tag's commit. Do not continue without every asset.
 
 22. **Verify crates.io Publication**
     ```bash
@@ -196,7 +199,8 @@ This skill performs the complete end-to-end release process for jiraiya, from ve
 23. **Verify the Released Binary Reports the New Version**
     ```bash
     d=$(mktemp -d)
-    gh release download vX.Y.Z --pattern 'jiraiya-macos-arm64.tar.gz' --dir "$d"   # pick the host platform's asset
+    gh release download vX.Y.Z --pattern 'jiraiya-macos-arm64.tar.gz' --pattern SHA256SUMS --dir "$d"   # pick the host platform's asset
+    (cd "$d" && shasum -a 256 --ignore-missing -c SHA256SUMS)   # the archive: OK
     tar xzf "$d/jiraiya-macos-arm64.tar.gz" -C "$d"
     "$d/jiraiya" --version                         # jiraiya X.Y.Z (<short sha> <date>)
     git rev-parse 'vX.Y.Z^{commit}'                # full SHA; it must start with <short sha>
@@ -234,17 +238,17 @@ This skill performs the complete end-to-end release process for jiraiya, from ve
 
 Pushing a `v*` tag triggers:
 
-| Workflow      | Purpose                                                |
-|---------------|--------------------------------------------------------|
-| `ci.yml`      | Tests, linting, Windows build (Coverage skips on tags) |
-| `release.yml` | GitHub release, binaries, crates.io publish            |
+| Workflow      | Purpose                                                                        |
+|---------------|--------------------------------------------------------------------------------|
+| `ci.yml`      | Tests, linting, Windows build (Coverage skips on tags)                         |
+| `release.yml` | Tag check, binaries, then the GitHub release, then crates.io (each gates next) |
 
 ## Important Notes
 
 - **Do NOT manually run `gh release create`** - CI handles this automatically
-- The release workflow creates the GitHub release from the tag
-- Cross-platform binaries (Linux x86_64 and arm64, macOS arm64, Windows) are built and attached
-- crates.io publication uses the `CARGO_REGISTRY_TOKEN` repository secret
+- The release workflow creates the GitHub release from the tag, only after every archive is built
+- Cross-platform binaries (Linux x86_64 and arm64, macOS arm64, Windows) are built with `--locked` and attached with `SHA256SUMS`
+- crates.io publication (`cargo publish --locked`) uses the `CARGO_REGISTRY_TOKEN` repository secret
 
 ## Commands Reference
 
