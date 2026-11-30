@@ -45,7 +45,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `jira changelog` (entries per issue)                                                | 50                |
 | `jira filter list`                                                                  | 50                |
 | `jira comment list`                                                                 | 0 (everything)    |
-| `jira user search`                                                                  | 25                |
+| `jira user search`, `jira user assignable`                                          | 25                |
 | `confluence search`, `confluence user search`, `confluence group search`            | 25                |
 | `confluence comment list`, `confluence comment replies`                             | 25                |
 | `confluence history`                                                                | 20                |
@@ -195,8 +195,9 @@ jiraiya jira write PROJ-123 --set-field "Labels=triage,backend" --dry-run
 ```
 
 `--assignee` and `--reporter` take an Atlassian account ID, which
-[`jira user search`](#users) finds. `""` clears the field; `--assignee -1`
-assigns automatically.
+[`jira user assignable --issue PROJ-123`](#users) (only the users Jira lets be
+assigned the issue) or `jira user search` finds. `""` clears the field;
+`--assignee -1` assigns automatically.
 
 #### `--set-field`
 
@@ -928,11 +929,32 @@ each saved, with the attachment ID in the file name.
 ```bash
 jiraiya jira user search --query "alice"                # display name or email
 jiraiya jira user get --account-id ACCOUNT_ID           # repeat for several
+jiraiya jira user assignable --issue PROJ-123           # who can be assigned it
+jiraiya jira user assignable --project PROJ --query al  # ... a new issue in PROJ
+jiraiya jira user assignable --project PROJ,OTHER       # ... issues in both
+jiraiya jira user assignable --issue PROJ-123 --account-id ACCOUNT_ID  # can they?
 ```
 
 Jira matches the query against the start of each word of a display name
 (`al` finds "Alice Smith", `lic` does not), and a full email address also finds
 its user; it is not a substring search on the name.
+
+`user search` finds every matching account on the site, including deactivated
+users, app accounts and users who cannot be assigned issues. `user assignable`
+lists only the users Jira accepts as the assignee: of an issue with `--issue`,
+or of a new issue in a project with `--project` (a key, case-sensitive; several
+comma-separated keys list the users who can be assigned issues in those
+projects). Without `--query` it lists all of them. `--account-id` checks one
+account, which is listed only if it can be assigned. Jira looks at no more than
+the first thousand users and filters each page after taking it, so the command
+reads on past a page with fewer users than it asked for, and stops at a page
+that adds no new user.
+
+A document's `assignee:` (a display name or email) is resolved the same way:
+among the users who can be assigned the issue on `jira write`, and among those
+who can be assigned issues in the project on `jira create`. When no single one
+matches, the error says so and names the `user assignable` command that lists
+them.
 
 ### History and development information
 
