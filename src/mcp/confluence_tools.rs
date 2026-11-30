@@ -493,10 +493,14 @@ pub struct ConfluenceRestrictionRevokeParams {
 /// Parameters for the `confluence_download` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceDownloadParams {
-    /// Root page or folder ID to download from. Either this or `space` must be
-    /// set.
+    /// Root page or folder ID to download from, or a blog post ID with
+    /// `blog: true`. Either this or `space` must be set.
     #[serde(default)]
     pub id: Option<String>,
+    /// The `id` is a blog post's, which is downloaded on its own (a blog post
+    /// has no children). Cannot be combined with `space`. Defaults to `false`.
+    #[serde(default)]
+    pub blog: bool,
     /// Space key to download from — every top-level page becomes a root.
     #[serde(default)]
     pub space: Option<String>,
@@ -680,26 +684,33 @@ pub struct ConfluenceCommentReplyParams {
 /// Parameters for the `confluence_comment_audit` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceCommentAuditParams {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `blog: true`.
     pub id: String,
+    /// The ID is a blog post's. Defaults to `false` (a page).
+    #[serde(default)]
+    pub blog: bool,
 }
 
 /// Parameters for the `confluence_comment_reanchor` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceCommentReanchorParams {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `blog: true`.
     pub id: String,
+    /// The ID is a blog post's. Defaults to `false` (a page).
+    #[serde(default)]
+    pub blog: bool,
     /// The inline comment ID to re-anchor.
     pub comment_id: String,
-    /// Exact text on the current page to move the comment's anchor to.
+    /// Exact text on the current page or blog post to move the comment's
+    /// anchor to.
     pub anchor_text: String,
     /// 1-based occurrence to anchor to when `anchor_text` appears more than
-    /// once on the page. Required for ambiguous anchors; rejected if out of
-    /// range.
+    /// once on the page or blog post. Required for ambiguous anchors; rejected
+    /// if out of range.
     #[serde(default)]
     pub match_index: Option<usize>,
     /// When true, validate and return what would change without writing the
-    /// page. Defaults to `false`.
+    /// page or blog post. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -1099,8 +1110,11 @@ pub struct ConfluenceFolderRestoreParams {
 /// Parameters for the `confluence_compare` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceCompareParams {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `blog: true`.
     pub id: String,
+    /// The ID is a blog post's. Defaults to `false` (a page).
+    #[serde(default)]
+    pub blog: bool,
     /// `from` version reference. Accepts `"latest"`, `"previous"`,
     /// `"v-N"` (e.g. `"v-2"`), a numeric version, or an ISO 8601 date or
     /// timestamp, meaning the latest version at or before it (UTC unless it has
@@ -1138,8 +1152,8 @@ pub struct ConfluenceCompareParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceCompareSectionParams {
     /// Cursor returned by an outline-mode `confluence_compare` call. The
-    /// cursor encodes the page ID and version pair, so this tool is
-    /// stateless across calls.
+    /// cursor encodes the page or blog post ID and version pair, so this tool
+    /// is stateless across calls.
     pub cursor: String,
     /// Output text format: `"unified"` (default), `"side_by_side"`, or
     /// `"markdown_inline"`.
@@ -1400,6 +1414,7 @@ pub async fn fetch_compare_yaml(
 
     let cmd = CompareCommand {
         id: params.id.clone(),
+        blog: params.blog,
         from: params
             .from
             .clone()
@@ -1699,8 +1714,12 @@ pub async fn reply_comment_result(
 }
 
 /// Builds the YAML output for the `confluence_comment_audit` tool.
-pub async fn audit_comments_yaml(api: &ConfluenceApi, id: &str) -> Result<String> {
-    let drifts = audit_inline_comments(api, id).await?;
+pub async fn audit_comments_yaml(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+) -> Result<String> {
+    let drifts = audit_inline_comments(api, content_type, id).await?;
     to_yaml(&drifts)
 }
 
@@ -1768,18 +1787,27 @@ pub async fn set_comment_resolved_result(
 
 /// Moves an inline comment's anchor and returns the outcome as YAML.
 ///
-/// With `dry_run`, the move is computed and validated but the page is not
-/// written.
+/// With `dry_run`, the move is computed and validated but the page or blog
+/// post is not written.
 pub async fn reanchor_comment_result(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     id: &str,
     comment_id: &str,
     anchor_text: &str,
     match_index: Option<usize>,
     dry_run: bool,
 ) -> Result<String> {
-    let outcome =
-        reanchor_inline_comment(api, id, comment_id, anchor_text, match_index, dry_run).await?;
+    let outcome = reanchor_inline_comment(
+        api,
+        content_type,
+        id,
+        comment_id,
+        anchor_text,
+        match_index,
+        dry_run,
+    )
+    .await?;
     to_yaml(&outcome)
 }
 
@@ -2981,7 +3009,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Recursively download a Confluence page or an entire space into a directory. \
                        Either `id` (root page or folder) or `space` (space key) must be \
-                       provided. Existing files are backed up before being replaced; see \
+                       provided. With `blog: true`, `id` is a blog post's, downloaded on its own \
+                       with its attachments if asked. Existing files are backed up before being replaced; see \
                        `on_conflict`. \
                        Set `include_attachments: true` to also fetch each page's attachment \
                        binaries into an `attachments/` subdirectory beside its content file. \
@@ -3418,14 +3447,15 @@ impl JiraiyaServer {
         Ok(build_truncated_result(yaml))
     }
 
-    /// Audits inline comments on a page for anchor drift.
+    /// Audits inline comments on a page or blog post for anchor drift.
     #[tool(
-        description = "Audit every inline comment on a Confluence page for anchor drift. \
+        description = "Audit every inline comment on a Confluence page, or a blog post with \
+                       `blog: true`, for anchor drift. \
                        Inline-comment anchors do NOT follow text edits: when the annotated text \
                        is rewritten, Confluence leaves the mark on whatever original characters \
                        survive, so comments end up torn across fragments, slid onto unrelated \
                        text, or dropped. This compares each comment's currently-anchored text \
-                       against the reviewer's original highlight (read from the page version \
+                       against the reviewer's original highlight (read from the version \
                        the comment was made on) and returns YAML with a per-comment \
                        `resolution_status` and `status` \
                        (`ok`/`torn`/`mark_lost`/`drifted`), the original vs. \
@@ -3446,16 +3476,21 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let yaml = audit_comments_yaml(&api, &params.id)
-            .await
-            .map_err(tool_error)?;
+        let yaml = audit_comments_yaml(
+            &api,
+            ConfluenceContentType::from_blog_flag(params.blog),
+            &params.id,
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
 
     /// Moves an inline comment's anchor to a new text run.
     #[tool(
         description = "Move an inline comment's anchor to a new run of text in a Confluence page's \
-                       current ADF, then write the page back in one update — the fix for a comment \
+                       current ADF (a blog post's with `blog: true`), then write it back in one \
+                       update — the fix for a comment \
                        flagged as `drifted`/`mark_lost` by `confluence_comment_audit`. Pass the \
                        inline `comment_id` and the exact `anchor_text` to move it to; \
                        `match_index` (1-based) disambiguates when the text occurs more than once. \
@@ -3480,6 +3515,7 @@ impl JiraiyaServer {
         let api = ConfluenceApi::new(client);
         let yaml = reanchor_comment_result(
             &api,
+            ConfluenceContentType::from_blog_flag(params.blog),
             &params.id,
             &params.comment_id,
             &params.anchor_text,
@@ -4063,7 +4099,8 @@ impl JiraiyaServer {
 
     /// Diffs two versions of a Confluence page.
     #[tool(
-        description = "Compare two versions of a Confluence page. Returns a structurally-aware \
+        description = "Compare two versions of a Confluence page, or a blog post with \
+                       `blog: true`. Returns a structurally-aware \
                        diff: walks the ADF tree, splits the document into heading-delimited \
                        sections, and reports per-block changes rather than character-level \
                        deltas over a serialization. Changes that leave the text alone (a \
@@ -4101,7 +4138,7 @@ impl JiraiyaServer {
     #[tool(
         description = "Drill into a section diff using a cursor returned by \
                        `confluence_compare` (outline mode). Stateless: the cursor encodes \
-                       the page ID and version pair. Output formats: \"unified\" (default), \
+                       the page or blog post ID and version pair. Output formats: \"unified\" (default), \
                        \"side_by_side\", \"markdown_inline\". Mirrors \
                        `jiraiya confluence compare section`.",
         annotations(
@@ -5073,6 +5110,11 @@ async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<Str
     if params.id.is_none() && params.space.is_none() {
         anyhow::bail!("confluence_download requires either `id` or `space`");
     }
+    // Before the output directory is made, which a refused call would leave.
+    crate::cli::atlassian::confluence::download::check_blog_source(
+        params.blog,
+        params.space.as_deref(),
+    )?;
 
     let format = parse_format(params.format.as_deref())?;
     let on_conflict = parse_on_conflict(params.on_conflict.as_deref())?;
@@ -5082,6 +5124,7 @@ async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<Str
 
     let download_params = DownloadParams {
         id: params.id,
+        blog: params.blog,
         space: params.space,
         output_dir: output_dir.clone(),
         format,
@@ -6561,6 +6604,7 @@ mod tests {
     async fn run_confluence_download_requires_id_or_space() {
         let params = ConfluenceDownloadParams {
             id: None,
+            blog: false,
             space: None,
             output_dir: None,
             title_filter: None,
@@ -6616,6 +6660,7 @@ mod tests {
 
         let params = ConfluenceDownloadParams {
             id: Some("12345".to_string()),
+            blog: false,
             space: None,
             output_dir: Some(tmp.path().to_string_lossy().to_string()),
             title_filter: None,
@@ -8956,6 +9001,7 @@ mod tests {
         let result = server
             .confluence_download(Parameters(ConfluenceDownloadParams {
                 id: None,
+                blog: false,
                 space: None,
                 output_dir: None,
                 title_filter: None,
@@ -9011,6 +9057,7 @@ mod tests {
         let result = server
             .confluence_download(Parameters(ConfluenceDownloadParams {
                 id: Some("12345".to_string()),
+                blog: false,
                 space: None,
                 output_dir: Some(tmp.path().to_string_lossy().to_string()),
                 title_filter: None,
@@ -9023,6 +9070,63 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_download_of_a_blog_post_reads_the_blog_post() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mock_blog_post_with_comment(&srv, "Shipped").await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let result = make_server()
+            .confluence_download(Parameters(ConfluenceDownloadParams {
+                id: Some("777".to_string()),
+                blog: true,
+                space: None,
+                output_dir: Some(tmp.path().to_string_lossy().to_string()),
+                title_filter: None,
+                concurrency: Some(1),
+                max_depth: None,
+                format: None,
+                include_attachments: None,
+                on_conflict: None,
+            }))
+            .await
+            .unwrap();
+        let yaml = result.content[0].as_text().unwrap().text.clone();
+        assert!(yaml.contains("777"), "{yaml}");
+        let jfm = std::fs::read_to_string(tmp.path().join("777-release-notes/index.md")).unwrap();
+        assert!(jfm.contains("content_type: blogpost"), "{jfm}");
+        let paths = request_paths(&srv).await;
+        assert!(paths.iter().all(|p| !p.contains("/pages/")), "{paths:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_download_refuses_a_blog_post_with_a_space() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let err = make_server()
+            .confluence_download(Parameters(ConfluenceDownloadParams {
+                id: Some("777".to_string()),
+                blog: true,
+                space: Some("ENG".to_string()),
+                output_dir: Some(tmp.path().to_string_lossy().to_string()),
+                title_filter: None,
+                concurrency: None,
+                max_depth: None,
+                format: None,
+                include_attachments: None,
+                on_conflict: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("a space cannot be given"), "{err:?}");
+        assert!(srv.received_requests().await.unwrap().is_empty());
     }
 
     // ── router registration ────────────────────────────────────────
@@ -11074,9 +11178,16 @@ mod tests {
     // ── confluence_compare / confluence_compare_section ────────────
 
     async fn mount_compare_endpoints(server: &wiremock::MockServer) {
+        mount_compare_endpoints_in(server, "pages").await;
+    }
+
+    /// [`mount_compare_endpoints`] for content 12 in the v2 `collection`.
+    async fn mount_compare_endpoints_in(server: &wiremock::MockServer, collection: &str) {
         // Versions list (newest-first).
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12/versions"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/{collection}/12/versions"
+            )))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "results": [
@@ -11090,7 +11201,7 @@ mod tests {
 
         // Page at version 1.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12"))
+            .and(wiremock::matchers::path(format!("/wiki/api/v2/{collection}/12")))
             .and(wiremock::matchers::query_param("version", "1"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "12",
@@ -11105,7 +11216,7 @@ mod tests {
 
         // Page at version 2.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12"))
+            .and(wiremock::matchers::path(format!("/wiki/api/v2/{collection}/12")))
             .and(wiremock::matchers::query_param("version", "2"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "12",
@@ -11137,6 +11248,7 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let params = ConfluenceCompareParams {
             id: "12".to_string(),
+            blog: false,
             from: None,
             to: None,
             detail: None,
@@ -11162,6 +11274,7 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let params = ConfluenceCompareParams {
             id: "12".to_string(),
+            blog: false,
             from: None,
             to: None,
             detail: Some("garbage".to_string()),
@@ -11189,6 +11302,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#background".to_string(),
             exact_whitespace: false,
+            content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
         }
         .encode()
         .unwrap();
@@ -11221,6 +11335,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#background".to_string(),
             exact_whitespace: false,
+            content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
         }
         .encode()
         .unwrap();
@@ -11242,6 +11357,7 @@ mod tests {
         let result = make_server()
             .confluence_compare(Parameters(ConfluenceCompareParams {
                 id: "12".to_string(),
+                blog: false,
                 from: None,
                 to: None,
                 detail: None,
@@ -11254,6 +11370,76 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    /// The paths of the requests `server` received.
+    async fn request_paths(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_compare_of_a_blog_post_reads_the_blogposts_collection() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        mount_compare_endpoints_in(&server, "blogposts").await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let result = make_server()
+            .confluence_compare(Parameters(ConfluenceCompareParams {
+                id: "12".to_string(),
+                blog: true,
+                from: None,
+                to: None,
+                detail: None,
+                include: None,
+                ignore_whitespace: None,
+                min_change_chars: None,
+                filter_sections: None,
+                budget: None,
+            }))
+            .await
+            .unwrap();
+        let yaml = result.content[0].as_text().unwrap().text.clone();
+        assert!(yaml.contains("content_type: blogpost"), "{yaml}");
+        assert!(yaml.contains("viewpage.action?pageId=12"), "{yaml}");
+        let paths = request_paths(&server).await;
+        assert!(paths.iter().all(|p| !p.contains("/pages/")), "{paths:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_compare_section_follows_a_blog_cursor_to_the_blog_post() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        mount_compare_endpoints_in(&server, "blogposts").await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let cursor = crate::atlassian::diff_format::Cursor {
+            page_id: "12".to_string(),
+            content_type: ConfluenceContentType::BlogPost,
+            from_v: 1,
+            to_v: 2,
+            section_path: "/h2#background".to_string(),
+            exact_whitespace: false,
+        }
+        .encode()
+        .unwrap();
+        let result = make_server()
+            .confluence_compare_section(Parameters(ConfluenceCompareSectionParams {
+                cursor,
+                format: None,
+            }))
+            .await
+            .unwrap();
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("version 14"), "{text}");
+        let paths = request_paths(&server).await;
+        assert!(paths.iter().all(|p| !p.contains("/pages/")), "{paths:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -11269,6 +11455,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#background".to_string(),
             exact_whitespace: false,
+            content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
         }
         .encode()
         .unwrap();
@@ -11289,6 +11476,7 @@ mod tests {
         let result = make_server()
             .confluence_compare(Parameters(ConfluenceCompareParams {
                 id: "12".to_string(),
+                blog: false,
                 from: None,
                 to: None,
                 detail: None,
@@ -11588,9 +11776,13 @@ mod tests {
         mock_page_with_anchor(&server, "12345", "some page text").await;
         mock_inline_comment_ic1(&server, "12345").await;
 
-        let yaml = audit_comments_yaml(&phase2d_mock_api(&server), "12345")
-            .await
-            .unwrap();
+        let yaml = audit_comments_yaml(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+        )
+        .await
+        .unwrap();
         assert!(yaml.contains("ic1"), "got: {yaml}");
         assert!(yaml.contains("mark_lost"), "got: {yaml}");
     }
@@ -11604,6 +11796,7 @@ mod tests {
 
         let yaml = reanchor_comment_result(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             "ic1",
             "fresh anchor",
@@ -11630,6 +11823,7 @@ mod tests {
 
         let yaml = reanchor_comment_result(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             "ic1",
             "fresh anchor",
@@ -11653,10 +11847,107 @@ mod tests {
         let result = server
             .confluence_comment_audit(Parameters(ConfluenceCommentAuditParams {
                 id: "12345".to_string(),
+                blog: false,
             }))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    /// Mounts blog post 777, whose body is `text`, its space, and inline
+    /// comment `ic1` on marker `aaa`.
+    async fn mock_blog_post_with_comment(server: &wiremock::MockServer, text: &str) {
+        let adf_value = format!(
+            "{{\"version\":1,\"type\":\"doc\",\"content\":[{{\"type\":\"paragraph\",\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}]}}",
+            serde_json::Value::String(text.to_string())
+        );
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777",
+                    "title": "Release notes",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "version": {"number": 1},
+                    "body": {"atlas_doc_format": {"value": adf_value}}
+                })),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/inline-comments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        {"id": "ic1", "version": {"authorId": "a", "createdAt": "t"},
+                         "properties": {"inlineMarkerRef": "aaa", "inlineOriginalSelection": "old"}}
+                    ]
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_comment_audit_of_a_blog_post_reads_the_blog_post() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mock_blog_post_with_comment(&srv, "some text").await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let result = make_server()
+            .confluence_comment_audit(Parameters(ConfluenceCommentAuditParams {
+                id: "777".to_string(),
+                blog: true,
+            }))
+            .await
+            .unwrap();
+        let yaml = result.content[0].as_text().unwrap().text.clone();
+        assert!(yaml.contains("comment_id: ic1"), "{yaml}");
+        assert!(yaml.contains("mark_lost"), "{yaml}");
+        let paths = request_paths(&srv).await;
+        assert!(paths.iter().all(|p| !p.contains("/pages/")), "{paths:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_comment_reanchor_of_a_blog_post_puts_the_blog_post() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mock_blog_post_with_comment(&srv, "fresh anchor").await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let result = make_server()
+            .confluence_comment_reanchor(Parameters(ConfluenceCommentReanchorParams {
+                id: "777".to_string(),
+                blog: true,
+                comment_id: "ic1".to_string(),
+                anchor_text: "fresh anchor".to_string(),
+                match_index: None,
+                dry_run: false,
+            }))
+            .await
+            .unwrap();
+        let yaml = result.content[0].as_text().unwrap().text.clone();
+        assert!(yaml.contains("dry_run: false"), "{yaml}");
+        let paths = request_paths(&srv).await;
+        assert!(paths.iter().all(|p| !p.contains("/pages/")), "{paths:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -11667,6 +11958,7 @@ mod tests {
         let result = server
             .confluence_comment_audit(Parameters(ConfluenceCommentAuditParams {
                 id: "12345".to_string(),
+                blog: false,
             }))
             .await;
         assert!(result.is_err());
@@ -11684,6 +11976,7 @@ mod tests {
         let result = server
             .confluence_comment_reanchor(Parameters(ConfluenceCommentReanchorParams {
                 id: "12345".to_string(),
+                blog: false,
                 comment_id: "ic1".to_string(),
                 anchor_text: "fresh anchor".to_string(),
                 match_index: None,
@@ -11702,6 +11995,7 @@ mod tests {
         let result = server
             .confluence_comment_reanchor(Parameters(ConfluenceCommentReanchorParams {
                 id: "12345".to_string(),
+                blog: false,
                 comment_id: "ic1".to_string(),
                 anchor_text: "fresh anchor".to_string(),
                 match_index: None,
@@ -12399,6 +12693,7 @@ mod tests {
         let result = make_server()
             .confluence_download(Parameters(ConfluenceDownloadParams {
                 id: Some("12345".to_string()),
+                blog: false,
                 space: None,
                 output_dir: None,
                 title_filter: None,
@@ -12458,6 +12753,7 @@ mod tests {
         let download = || {
             server.confluence_download(Parameters(ConfluenceDownloadParams {
                 id: Some("12345".to_string()),
+                blog: false,
                 space: None,
                 output_dir: Some("~/pages".to_string()),
                 title_filter: None,
@@ -12507,6 +12803,7 @@ mod tests {
         let error = make_server()
             .confluence_download(Parameters(ConfluenceDownloadParams {
                 id: Some("12345".to_string()),
+                blog: false,
                 space: None,
                 output_dir: None,
                 title_filter: None,

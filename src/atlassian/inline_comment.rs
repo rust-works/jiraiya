@@ -1,4 +1,5 @@
-//! Inline-comment drift auditing and re-anchoring for Confluence pages.
+//! Inline-comment drift auditing and re-anchoring for Confluence pages and
+//! blog posts.
 //!
 //! Confluence inline comments are anchored to a run of characters in the page
 //! ADF via an `annotation` mark carrying an `id`. When the underlying text is
@@ -9,7 +10,8 @@
 //!
 //! This module provides:
 //!
-//! - [`audit_inline_comments`] — read-only: for every inline comment on a page,
+//! - [`audit_inline_comments`] — read-only: for every inline comment on a page
+//!   or blog post,
 //!   compare the text currently bearing its annotation mark against the
 //!   reviewer's original highlight and classify the drift ([`DriftStatus`]).
 //!   Confluence stores the highlight on the comment
@@ -17,7 +19,8 @@
 //!   the first edit of a page, so it is read from the page version that was
 //!   current when the comment was made.
 //! - [`reanchor_inline_comment`] — write: move a comment's annotation mark to a
-//!   new run in the current-version ADF and PUT the page back in one update.
+//!   new run in the current-version ADF and PUT the page or blog post back in
+//!   one update.
 //! - [`check_write_anchors`] — read-only: before a write replaces a page's
 //!   body, find the open inline comments the new body would detach, and refuse
 //!   the write unless the caller allows it. [`check_restore_anchors`] does the
@@ -37,7 +40,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{
-    ConfluenceComment, ConfluenceContentType, PageStatus, VersionRestore,
+    CommentKind, ConfluenceComment, ConfluenceContentType, PageStatus, VersionRestore,
 };
 
 // ── Drift classification ────────────────────────────────────────────
@@ -117,19 +120,23 @@ pub struct ReanchorOutcome {
 
 // ── Orchestration ───────────────────────────────────────────────────
 
-/// Audits every inline comment on `page_id` for anchor drift.
+/// Audits every inline comment on the page or blog post `page_id` for anchor
+/// drift.
 ///
-/// Read-only. Fetches the current ADF, the inline comments and the page versions
+/// Read-only. Fetches the current ADF, the inline comments and the versions
 /// they were made on, then for each comment compares the currently-annotated
 /// text against the original highlight. Comments with no marker reference are
 /// skipped.
 pub async fn audit_inline_comments(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     page_id: &str,
 ) -> Result<Vec<CommentDrift>> {
-    let doc = fetch_page_adf(api, page_id).await?.doc;
-    let comments = api.get_page_inline_comments(page_id).await?;
-    let mut originals = original_selections(api, page_id, &comments).await?;
+    let doc = fetch_page_adf(api, content_type, page_id).await?.doc;
+    let comments = api
+        .get_comments_of(content_type, page_id, CommentKind::Inline)
+        .await?;
+    let mut originals = original_selections(api, content_type, page_id, &comments).await?;
 
     let mut reports = Vec::new();
     for comment in comments {
@@ -172,7 +179,8 @@ pub async fn audit_inline_comments(
 }
 
 /// Moves the annotation mark of inline comment `comment_id` to a new run of
-/// text (`anchor_text`) in the current-version ADF and writes the page back.
+/// text (`anchor_text`) in the current-version ADF of the page or blog post
+/// `page_id` and writes it back.
 ///
 /// `match_index` (1-based) disambiguates when `anchor_text` occurs more than
 /// once. The mark is removed from every run currently bearing it and re-applied
@@ -188,39 +196,45 @@ pub async fn audit_inline_comments(
 /// JFM, which would discard the annotation marks the anchor depends on.
 pub async fn reanchor_inline_comment(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     page_id: &str,
     comment_id: &str,
     anchor_text: &str,
     match_index: Option<usize>,
     dry_run: bool,
 ) -> Result<ReanchorOutcome> {
-    let comments = api.get_page_inline_comments(page_id).await?;
+    let comments = api
+        .get_comments_of(content_type, page_id, CommentKind::Inline)
+        .await?;
     let comment = comments
         .iter()
         .find(|c| c.id == comment_id)
-        .with_context(|| format!("inline comment {comment_id} not found on page {page_id}"))?;
+        .with_context(|| {
+            format!("inline comment {comment_id} not found on {content_type} {page_id}")
+        })?;
     let marker = comment.inline_marker_ref.clone().with_context(|| {
         format!("comment {comment_id} has no inline marker reference (is it an inline comment?)")
     })?;
     // Reported for context only, so history that cannot be read does not stop
     // the move.
-    let original_selection = original_selections(api, page_id, std::slice::from_ref(comment))
-        .await
-        .map_or_else(
-            |err| {
-                tracing::debug!("original highlight of {comment_id} not read: {err:#}");
-                comment.inline_original_selection.clone()
-            },
-            |mut selections| selections.remove(comment_id),
-        );
+    let original_selection =
+        original_selections(api, content_type, page_id, std::slice::from_ref(comment))
+            .await
+            .map_or_else(
+                |err| {
+                    tracing::debug!("original highlight of {comment_id} not read: {err:#}");
+                    comment.inline_original_selection.clone()
+                },
+                |mut selections| selections.remove(comment_id),
+            );
 
     let FetchedPage {
         mut doc,
         version,
         status,
-    } = fetch_page_adf(api, page_id).await?;
-    // The write refuses a trashed or archived page; so does a dry run.
-    PageStatus::of_page(page_id, status.as_deref())?;
+    } = fetch_page_adf(api, content_type, page_id).await?;
+    // The write refuses trashed or archived content; so does a dry run.
+    PageStatus::of_content(content_type, page_id, status.as_deref())?;
 
     let previous_runs = collect_annotation_runs(&doc, &marker);
     let previous_anchored_text = if previous_runs.is_empty() {
@@ -237,7 +251,8 @@ pub async fn reanchor_inline_comment(
     if !dry_run {
         // The new ADF is the old page with a mark moved: writing it over a newer
         // version would undo that version's changes.
-        api.update_content(page_id, &validated, None, version)
+        api.content(content_type)
+            .update_content(page_id, &validated, None, version)
             .await?;
     }
 
@@ -268,7 +283,8 @@ fn raw_adf(body: Option<&str>) -> Result<AdfDocument> {
     }
 }
 
-/// The current version of a page, as the re-anchor and audit read it.
+/// The current version of a page or blog post, as the re-anchor and audit
+/// read it.
 struct FetchedPage {
     /// The body; empty when there is none.
     doc: AdfDocument,
@@ -278,10 +294,14 @@ struct FetchedPage {
     status: Option<String>,
 }
 
-/// Fetches the current-version ADF of `page_id` as a typed [`AdfDocument`],
-/// with that version's number and status.
-async fn fetch_page_adf(api: &ConfluenceApi, page_id: &str) -> Result<FetchedPage> {
-    let page = api.get_content(page_id).await?;
+/// Fetches the current-version ADF of the page or blog post `page_id` as a
+/// typed [`AdfDocument`], with that version's number and status.
+async fn fetch_page_adf(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    page_id: &str,
+) -> Result<FetchedPage> {
+    let page = api.content(content_type).get_content(page_id).await?;
     let (version, status) = match page.metadata {
         ContentMetadata::Confluence {
             version, status, ..
@@ -304,6 +324,7 @@ async fn fetch_page_adf(api: &ConfluenceApi, page_id: &str) -> Result<FetchedPag
 /// Confluence stored on the comment.
 async fn original_selections(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     page_id: &str,
     comments: &[ConfluenceComment],
 ) -> Result<HashMap<String, String>> {
@@ -313,7 +334,9 @@ async fn original_selections(
         .iter()
         .any(|c| c.inline_marker_ref.is_some() && made_at(c).is_some());
     let versions = if dated {
-        api.list_page_versions(page_id, None, 0).await?.0
+        api.list_versions_of(content_type, page_id, None, 0)
+            .await?
+            .0
     } else {
         Vec::new()
     };
@@ -337,7 +360,9 @@ async fn original_selections(
             let page = match pages.entry(version.number) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let page = api.get_page_at_version(page_id, version.number).await?;
+                    let page = api
+                        .get_content_at_version(content_type, page_id, version.number)
+                        .await?;
                     entry.insert(page_adf(page.body_adf)?)
                 }
             };
@@ -1696,7 +1721,9 @@ mod tests {
         .await;
 
         let api = mock_api(&server);
-        let reports = audit_inline_comments(&api, "12345").await.unwrap();
+        let reports = audit_inline_comments(&api, ConfluenceContentType::Page, "12345")
+            .await
+            .unwrap();
 
         assert_eq!(reports[0].original_selection, "alpha text");
         assert_eq!(reports[0].status, DriftStatus::Drifted);
@@ -1739,7 +1766,9 @@ mod tests {
         .await;
 
         let api = mock_api(&server);
-        let reports = audit_inline_comments(&api, "12345").await.unwrap();
+        let reports = audit_inline_comments(&api, ConfluenceContentType::Page, "12345")
+            .await
+            .unwrap();
 
         assert_eq!(reports[0].original_selection, "stored");
         assert_eq!(reports[0].status, DriftStatus::Ok);
@@ -1773,7 +1802,9 @@ mod tests {
         .await;
 
         let api = mock_api(&server);
-        let drifts = audit_inline_comments(&api, "12345").await.unwrap();
+        let drifts = audit_inline_comments(&api, ConfluenceContentType::Page, "12345")
+            .await
+            .unwrap();
         assert_eq!(drifts.len(), 3);
 
         let ic1 = drifts.iter().find(|d| d.comment_id == "ic1").unwrap();
@@ -1823,9 +1854,17 @@ mod tests {
             .await;
 
         let api = mock_api(&server);
-        let outcome = reanchor_inline_comment(&api, "12345", "ic1", "200ms", None, false)
-            .await
-            .unwrap();
+        let outcome = reanchor_inline_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            "ic1",
+            "200ms",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome.new_anchor_text, "200ms");
         assert_eq!(outcome.previous_anchored_text.as_deref(), Some("old"));
         assert!(!outcome.dry_run);
@@ -1887,9 +1926,17 @@ mod tests {
             .await;
 
         let api = mock_api(&server);
-        let err = reanchor_inline_comment(&api, "12345", "ic1", "200ms", None, false)
-            .await
-            .unwrap_err();
+        let err = reanchor_inline_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            "ic1",
+            "200ms",
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("Version conflict"), "{err}");
     }
 
@@ -1916,9 +1963,17 @@ mod tests {
         // No PUT is mounted: if reanchor tried to write, update_content would 404.
 
         let api = mock_api(&server);
-        let outcome = reanchor_inline_comment(&api, "12345", "ic1", "200ms", None, true)
-            .await
-            .unwrap();
+        let outcome = reanchor_inline_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            "ic1",
+            "200ms",
+            None,
+            true,
+        )
+        .await
+        .unwrap();
         assert!(outcome.dry_run);
 
         let requests = server.received_requests().await.unwrap();
@@ -1964,9 +2019,17 @@ mod tests {
             .await;
 
             let api = mock_api(&server);
-            let err = reanchor_inline_comment(&api, "12345", "ic1", "200ms", None, true)
-                .await
-                .unwrap_err();
+            let err = reanchor_inline_comment(
+                &api,
+                ConfluenceContentType::Page,
+                "12345",
+                "ic1",
+                "200ms",
+                None,
+                true,
+            )
+            .await
+            .unwrap_err();
             assert!(err.to_string().contains(status), "{err}");
         }
     }
@@ -1976,9 +2039,17 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         mount_inline_comments(&server, "12345", serde_json::json!({ "results": [] })).await;
         let api = mock_api(&server);
-        let err = reanchor_inline_comment(&api, "12345", "nope", "x", None, false)
-            .await
-            .unwrap_err();
+        let err = reanchor_inline_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            "nope",
+            "x",
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("not found"));
     }
 
@@ -1996,9 +2067,17 @@ mod tests {
         )
         .await;
         let api = mock_api(&server);
-        let err = reanchor_inline_comment(&api, "12345", "ic1", "x", None, false)
-            .await
-            .unwrap_err();
+        let err = reanchor_inline_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            "ic1",
+            "x",
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("no inline marker reference"));
     }
 
@@ -2027,9 +2106,17 @@ mod tests {
             .await;
 
         let api = mock_api(&server);
-        let outcome = reanchor_inline_comment(&api, "12345", "ic1", "200ms", None, false)
-            .await
-            .unwrap();
+        let outcome = reanchor_inline_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            "ic1",
+            "200ms",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert!(outcome.previous_anchored_text.is_none());
         assert_eq!(outcome.new_anchor_text, "200ms");
     }
@@ -2053,7 +2140,9 @@ mod tests {
         .await;
 
         let api = mock_api(&server);
-        let drifts = audit_inline_comments(&api, "12345").await.unwrap();
+        let drifts = audit_inline_comments(&api, ConfluenceContentType::Page, "12345")
+            .await
+            .unwrap();
         // ic1 has no marker reference and is skipped.
         assert_eq!(drifts.len(), 1);
         assert_eq!(drifts[0].comment_id, "ic2");
@@ -2097,7 +2186,9 @@ mod tests {
         .await;
 
         let api = mock_api(&server);
-        let drifts = audit_inline_comments(&api, "12345").await.unwrap();
+        let drifts = audit_inline_comments(&api, ConfluenceContentType::Page, "12345")
+            .await
+            .unwrap();
         assert_eq!(drifts.len(), 1);
         assert_eq!(drifts[0].status, DriftStatus::MarkLost);
         // The empty page contains no occurrence of the original selection.
@@ -3016,6 +3107,209 @@ mod tests {
             warnings[0].starts_with("the inline comments of page 12345 could not be listed (")
                 && warnings[0].contains("so the restore of version 2 was not checked"),
             "{warnings:?}"
+        );
+    }
+
+    // ── blog posts ──────────────────────────────────────────────────
+
+    /// Mounts blog post 777 with `body` at `version`, its status, its space
+    /// and the inline comment `ic1` on marker `aaa`, made at 11:00 on day 1.
+    async fn mount_blog_post(
+        server: &wiremock::MockServer,
+        body: &AdfDocument,
+        version: u32,
+        status: &str,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777", "title": "Release notes", "status": status, "spaceId": "98",
+                    "version": {"number": version},
+                    "body": {"atlas_doc_format": {"value": serde_json::to_string(body).unwrap()}}
+                })),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/inline-comments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": [
+                    {"id": "ic1",
+                     "version": {"number": 1, "authorId": "a", "createdAt": "2026-05-01T11:00:00.000Z"},
+                     "properties": {"inlineMarkerRef": "aaa", "inlineOriginalSelection": "old"}}
+                ]})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// The paths of the requests `server` received.
+    async fn request_paths(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn audit_of_a_blog_post_reads_the_blog_post_its_comments_and_its_history() {
+        let server = wiremock::MockServer::start().await;
+        let before = doc(vec![vec![annotated("alpha text", "aaa")]]);
+        let after = doc(vec![vec![annotated("beta words", "aaa")]]);
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .and(wiremock::matchers::query_param("version", "1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777", "title": "Release notes", "status": "historical",
+                    "spaceId": "98", "version": {"number": 1},
+                    "body": {"atlas_doc_format": {"value": serde_json::to_string(&before).unwrap()}}
+                })),
+            )
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_blog_post(&server, &after, 2, "current").await;
+        let results: Vec<_> = [2, 1]
+            .iter()
+            .map(|n| serde_json::json!({"number": n, "createdAt": format!("2026-05-0{n}T10:00:00.000Z")}))
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/versions",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": results})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = mock_api(&server);
+        let reports = audit_inline_comments(&api, ConfluenceContentType::BlogPost, "777")
+            .await
+            .unwrap();
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].original_selection, "alpha text");
+        assert_eq!(reports[0].status, DriftStatus::Drifted);
+        let paths = request_paths(&server).await;
+        assert!(!paths.iter().any(|p| p.contains("/pages/")), "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn reanchor_of_a_blog_post_puts_the_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        let body = doc(vec![vec![
+            annotated("old", "aaa"),
+            AdfNode::text(" and 200ms here."),
+        ]]);
+        mount_blog_post(&server, &body, 3, "current").await;
+        // Its history cannot be read: the stored highlight is reported.
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"id": "777", "status": "current", "version": {"number": 4}}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = mock_api(&server);
+        let outcome = reanchor_inline_comment(
+            &api,
+            ConfluenceContentType::BlogPost,
+            "777",
+            "ic1",
+            "200ms",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.previous_anchored_text.as_deref(), Some("old"));
+        assert_eq!(outcome.original_selection.as_deref(), Some("old"));
+        let requests = server.received_requests().await.unwrap();
+        let put = requests
+            .iter()
+            .find(|r| r.method == wiremock::http::Method::PUT)
+            .unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&put.body).unwrap();
+        let updated: AdfDocument =
+            serde_json::from_str(sent["body"]["value"].as_str().unwrap()).unwrap();
+        assert_eq!(collect_annotation_runs(&updated, "aaa"), vec!["200ms"]);
+        let paths = request_paths(&server).await;
+        assert!(!paths.iter().any(|p| p.contains("/pages/")), "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn reanchor_refuses_a_trashed_blog_post_by_name_even_in_a_dry_run() {
+        let server = wiremock::MockServer::start().await;
+        let body = doc(vec![vec![annotated("old", "aaa"), AdfNode::text(" 200ms")]]);
+        mount_blog_post(&server, &body, 3, "trashed").await;
+
+        let api = mock_api(&server);
+        let err = reanchor_inline_comment(
+            &api,
+            ConfluenceContentType::BlogPost,
+            "777",
+            "ic1",
+            "200ms",
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.starts_with("Blog post 777 is trashed, so nothing was written"),
+            "{message}"
+        );
+        assert!(
+            message.contains("jiraiya confluence blog restore 777"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reanchor_names_the_blog_post_a_comment_is_not_on() {
+        let server = wiremock::MockServer::start().await;
+        let body = doc(vec![vec![annotated("old", "aaa")]]);
+        mount_blog_post(&server, &body, 3, "current").await;
+
+        let api = mock_api(&server);
+        let err = reanchor_inline_comment(
+            &api,
+            ConfluenceContentType::BlogPost,
+            "777",
+            "nope",
+            "old",
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "inline comment nope not found on blog post 777"
         );
     }
 

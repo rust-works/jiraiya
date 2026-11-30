@@ -336,7 +336,7 @@ impl ReplyCommand {
     }
 }
 
-/// Audits every inline comment on a page for anchor drift.
+/// Audits every inline comment on a page or blog post for anchor drift.
 ///
 /// Inline-comment anchors do NOT follow text edits: when the annotated text is
 /// rewritten, Confluence keeps the mark on whatever original characters survive.
@@ -344,8 +344,12 @@ impl ReplyCommand {
 /// original highlight and reports the drift. Read-only.
 #[derive(Parser)]
 pub struct AuditCommand {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `--blog`.
     pub id: String,
+
+    /// The ID is a blog post's.
+    #[arg(long)]
+    pub blog: bool,
 
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
@@ -353,40 +357,63 @@ pub struct AuditCommand {
 }
 
 impl AuditCommand {
-    /// Fetches inline comments and the page ADF, then reports drift.
+    /// Fetches inline comments and the page or blog post ADF, then reports
+    /// drift.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let drifts = audit_inline_comments(&api, &self.id).await?;
-        if output_as(&drifts, &self.output)? {
-            return Ok(());
-        }
-        print_drifts(&drifts);
-        Ok(())
+        run_audit(
+            &api,
+            ConfluenceContentType::from_blog_flag(self.blog),
+            &self.id,
+            &self.output,
+        )
+        .await
     }
 }
 
+/// Audits the inline comments of a page or blog post and prints the drift.
+async fn run_audit(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    output: &OutputFormat,
+) -> Result<()> {
+    let drifts = audit_inline_comments(api, content_type, id).await?;
+    if output_as(&drifts, output)? {
+        return Ok(());
+    }
+    print_drifts(&drifts);
+    Ok(())
+}
+
 /// Moves an inline comment's anchor to a new run of text in the current-version
-/// ADF and writes the page back.
+/// ADF and writes the page or blog post back.
 ///
 /// Operates entirely on ADF (it never round-trips through JFM, which would
 /// discard the annotation marks the anchor depends on). Destructive — the page
-/// is updated — so it prompts for confirmation unless `--force`.
+/// or blog post is updated — so it prompts for confirmation unless `--force`.
 #[derive(Parser)]
 pub struct ReanchorCommand {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `--blog`.
     pub id: String,
+
+    /// The ID is a blog post's.
+    #[arg(long)]
+    pub blog: bool,
 
     /// The inline comment ID to re-anchor.
     #[arg(long)]
     pub comment: String,
 
-    /// Exact text on the current page to move the comment's anchor to.
+    /// Exact text on the current page or blog post to move the comment's
+    /// anchor to.
     #[arg(long)]
     pub anchor_text: String,
 
     /// 1-based occurrence to anchor to when `--anchor-text` appears more than
-    /// once on the page. Required for ambiguous anchors; rejected if out of range.
+    /// once on the page or blog post. Required for ambiguous anchors; rejected
+    /// if out of range.
     #[arg(long)]
     pub match_index: Option<usize>,
 
@@ -394,8 +421,8 @@ pub struct ReanchorCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would change without writing the page. Reads the page and
-    /// its comments and makes every check the re-anchor makes.
+    /// Prints what would change without writing the page or blog post. Reads
+    /// it and its comments and makes every check the re-anchor makes.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -417,15 +444,17 @@ impl ReanchorCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        let content_type = ConfluenceContentType::from_blog_flag(self.blog);
         let prompt = format!(
-            "Re-anchor inline comment {} on page {} to {:?}? [y/N] ",
+            "Re-anchor inline comment {} on {content_type} {} to {:?}? [y/N] ",
             self.comment, self.id, self.anchor_text
         );
         let dry_run_message = if self.dry_run {
-            // Everything the re-anchor does short of writing the page, so the
-            // preview fails when the re-anchor would.
+            // Everything the re-anchor does short of writing the content, so
+            // the preview fails when the re-anchor would.
             let preview = reanchor_inline_comment(
                 api,
+                content_type,
                 &self.id,
                 &self.comment,
                 &self.anchor_text,
@@ -433,7 +462,7 @@ impl ReanchorCommand {
                 true,
             )
             .await?;
-            describe_reanchor_preview(&self.id, &preview)
+            describe_reanchor_preview(content_type, &self.id, &preview)
         } else {
             String::new()
         };
@@ -454,6 +483,7 @@ impl ReanchorCommand {
 
         let outcome = reanchor_inline_comment(
             api,
+            content_type,
             &self.id,
             &self.comment,
             &self.anchor_text,
@@ -471,9 +501,13 @@ impl ReanchorCommand {
 }
 
 /// The `comment reanchor --dry-run` report.
-fn describe_reanchor_preview(page_id: &str, preview: &ReanchorOutcome) -> String {
+fn describe_reanchor_preview(
+    content_type: ConfluenceContentType,
+    page_id: &str,
+    preview: &ReanchorOutcome,
+) -> String {
     let mut out = format!(
-        "Would re-anchor inline comment {} on page {page_id} to {:?}.",
+        "Would re-anchor inline comment {} on {content_type} {page_id} to {:?}.",
         preview.comment_id, preview.new_anchor_text
     );
     match &preview.previous_anchored_text {
@@ -658,7 +692,7 @@ fn print_drifts(drifts: &[CommentDrift]) {
         }
         if let Some(suggestion) = &drift.suggested_new_anchor {
             let count = drift.suggested_match_count.unwrap_or(0);
-            println!("  suggested: {suggestion:?} (appears {count}x on the current page)");
+            println!("  suggested: {suggestion:?} (appears {count}x in the current version)");
         }
     }
 }
@@ -2388,11 +2422,16 @@ mod tests {
     /// contains "the anchor"), its space, one inline comment `ic1` bearing
     /// marker `aaa`, and the page-update PUT.
     async fn mount_reanchor_fixture(server: &wiremock::MockServer) {
+        mount_reanchor_fixture_in(server, "pages", "12345").await;
+    }
+
+    /// [`mount_reanchor_fixture`] for content `id` in the v2 `collection`.
+    async fn mount_reanchor_fixture_in(server: &wiremock::MockServer, collection: &str, id: &str) {
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::path(format!("/wiki/api/v2/{collection}/{id}")))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "id": "12345",
+                    "id": id,
                     "title": "Mock",
                     "status": "current",
                     "spaceId": "98",
@@ -2413,9 +2452,9 @@ mod tests {
             .mount(server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path(
-                "/wiki/api/v2/pages/12345/inline-comments",
-            ))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/{collection}/{id}/inline-comments"
+            )))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "results": [
@@ -2427,7 +2466,9 @@ mod tests {
             .mount(server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/{collection}/{id}"
+            )))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
             .mount(server)
             .await;
@@ -2440,6 +2481,7 @@ mod tests {
 
         let cmd = AuditCommand {
             id: "12345".to_string(),
+            blog: false,
             output: OutputFormat::Yaml,
         };
         assert!(cmd.execute().await.is_err());
@@ -2458,6 +2500,7 @@ mod tests {
         let cmd = CommentCommand {
             command: CommentSubcommands::Audit(AuditCommand {
                 id: "12345".to_string(),
+                blog: false,
                 output: OutputFormat::Json,
             }),
         };
@@ -2478,6 +2521,7 @@ mod tests {
         set_atlassian_env(&server.uri());
         let cmd = AuditCommand {
             id: "12345".to_string(),
+            blog: false,
             output: OutputFormat::Table,
         };
         let result = cmd.execute().await;
@@ -2488,6 +2532,7 @@ mod tests {
     fn reanchor_command(force: bool, dry_run: bool) -> ReanchorCommand {
         ReanchorCommand {
             id: "12345".to_string(),
+            blog: false,
             comment: "ic1".to_string(),
             anchor_text: "the anchor".to_string(),
             match_index: None,
@@ -2573,6 +2618,116 @@ mod tests {
             assert!(!requests.is_empty());
             assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
         }
+    }
+
+    /// A re-anchor of blog post 777.
+    fn blog_reanchor_command(force: bool, dry_run: bool) -> ReanchorCommand {
+        ReanchorCommand {
+            id: "777".to_string(),
+            blog: true,
+            ..reanchor_command(force, dry_run)
+        }
+    }
+
+    #[tokio::test]
+    async fn reanchor_of_a_blog_post_dry_run_names_it_and_reads_only_the_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        mount_reanchor_fixture_in(&server, "blogposts", "777").await;
+        let api = mock_api(&server);
+        let mut reader = io::Cursor::new(Vec::new());
+        let mut writer: Vec<u8> = Vec::new();
+        blog_reanchor_command(false, true)
+            .execute_with_io(&api, &mut reader, &mut writer)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(writer).unwrap(),
+            "Would re-anchor inline comment ic1 on blog post 777 to \"the anchor\".\n  \
+             Anchored now: nothing\n  Originally highlighted: \"old\"\n"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        assert!(
+            requests.iter().all(|r| !r.url.path().contains("/pages/")),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reanchor_of_a_blog_post_asks_by_name_and_puts_the_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        mount_reanchor_fixture_in(&server, "blogposts", "777").await;
+        let api = mock_api(&server);
+        let mut reader = io::Cursor::new(b"y\n".to_vec());
+        let mut writer: Vec<u8> = Vec::new();
+        blog_reanchor_command(false, false)
+            .execute_with_io(&api, &mut reader, &mut writer)
+            .await
+            .unwrap();
+        let out = String::from_utf8(writer).unwrap();
+        assert!(
+            out.starts_with(
+                "Re-anchor inline comment ic1 on blog post 777 to \"the anchor\"? [y/N] "
+            ),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("Re-anchored inline comment ic1 to \"the anchor\".\n"),
+            "{out}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        let puts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(puts, ["/wiki/api/v2/blogposts/777"]);
+    }
+
+    #[tokio::test]
+    async fn run_audit_of_a_blog_post_reads_the_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        mount_reanchor_fixture_in(&server, "blogposts", "777").await;
+        let api = mock_api(&server);
+        run_audit(
+            &api,
+            ConfluenceContentType::BlogPost,
+            "777",
+            &OutputFormat::Json,
+        )
+        .await
+        .unwrap();
+        let paths: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert!(
+            paths.contains(&"/wiki/api/v2/blogposts/777/inline-comments".to_string()),
+            "{paths:?}"
+        );
+        assert!(paths.iter().all(|p| !p.contains("/pages/")), "{paths:?}");
+    }
+
+    #[test]
+    fn audit_and_reanchor_parse_the_blog_flag() {
+        let audit = AuditCommand::try_parse_from(["audit", "777", "--blog"]).unwrap();
+        assert!(audit.blog);
+        let reanchor = ReanchorCommand::try_parse_from([
+            "reanchor",
+            "777",
+            "--blog",
+            "--comment",
+            "ic1",
+            "--anchor-text",
+            "x",
+        ])
+        .unwrap();
+        assert!(reanchor.blog);
+        let page = AuditCommand::try_parse_from(["audit", "12345"]).unwrap();
+        assert!(!page.blog);
     }
 
     #[tokio::test]

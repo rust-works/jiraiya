@@ -1,4 +1,4 @@
-//! CLI command for diffing two Confluence page versions.
+//! CLI command for diffing two versions of a Confluence page or blog post.
 //!
 //! Wires up [`crate::atlassian::diff`] (structural ADF diff) and
 //! [`crate::atlassian::diff_format`] (output rendering) on top of the
@@ -10,21 +10,26 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::ContentMetadata;
 use crate::atlassian::confluence_api::{resolve_version, ConfluenceApi};
-use crate::atlassian::confluence_types::PageVersion;
+use crate::atlassian::confluence_types::{ConfluenceContentType, PageVersion};
 use crate::atlassian::diff::{diff_documents, DiffOptions};
 use crate::atlassian::diff_format::{
     render, render_section, CompareContext, CompareOutput, Cursor, Detail, Filter, Includes,
     SectionFormat, VersionInfo, DEFAULT_OUTPUT_BUDGET,
 };
+use crate::atlassian::request_url::query_value;
 use crate::cli::atlassian::format::{output_as, JsonlSerialize, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
 
-/// Compares two versions of a Confluence page.
+/// Compares two versions of a Confluence page or blog post.
 #[derive(Parser)]
 pub struct CompareCommand {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `--blog`.
     pub id: String,
+
+    /// The ID is a blog post's.
+    #[arg(long)]
+    pub blog: bool,
 
     /// `from` version reference. Accepts `latest`, `previous`, `v-N`, a
     /// numeric version, or an ISO 8601 date or timestamp, meaning the latest
@@ -146,7 +151,7 @@ pub struct CompareCommandGroup {
 /// Subcommands inside the compare group.
 #[derive(Subcommand)]
 pub enum CompareSubcommands {
-    /// Diff two versions of a Confluence page (mirrors the `confluence_compare` MCP tool).
+    /// Diff two versions of a Confluence page or blog post (mirrors the `confluence_compare` MCP tool).
     Run(CompareCommand),
     /// Drill in to a section diff using a cursor from a prior `run` (mirrors the `confluence_compare_section` MCP tool).
     Section(CompareSectionCommand),
@@ -189,8 +194,8 @@ impl JsonlSerialize for CompareOutput {
     }
 }
 
-/// Builds a [`CompareOutput`] for the given page and version pair. Used by
-/// both the CLI and the MCP tool so the schema stays in lockstep.
+/// Builds a [`CompareOutput`] for the given page or blog post and version
+/// pair. Used by both the CLI and the MCP tool so the schema stays in lockstep.
 pub async fn run_compare(
     api: &ConfluenceApi,
     instance_url: &str,
@@ -198,16 +203,21 @@ pub async fn run_compare(
 ) -> Result<CompareOutput> {
     // An unknown or refused include fails before any request.
     let includes = parse_includes(&cmd.include)?;
+    let content_type = ConfluenceContentType::from_blog_flag(cmd.blog);
 
     // 1. List versions (single fetch — feeds both `from` and `to` resolvers).
     //    The whole history is listed, so every selector reaches every
     //    version, however old.
     let (versions, _truncated) = api
-        .list_page_versions(&cmd.id, None, 0)
+        .list_versions_of(content_type, &cmd.id, None, 0)
         .await
-        .context("Failed to list page versions")?;
+        .with_context(|| format!("Failed to list {content_type} versions"))?;
     if versions.is_empty() {
-        anyhow::bail!("Page {} has no version history", cmd.id);
+        anyhow::bail!(
+            "{} {} has no version history",
+            content_type.capitalized(),
+            cmd.id
+        );
     }
 
     // 2. Resolve `to` first (with anchor = latest), then `from` relative to `to`.
@@ -224,8 +234,8 @@ pub async fn run_compare(
 
     // 3. Fetch each version. Both use `body-format=atlas_doc_format`.
     let (from_item, to_item) = tokio::try_join!(
-        api.get_page_at_version(&cmd.id, from_v),
-        api.get_page_at_version(&cmd.id, to_v),
+        api.get_content_at_version(content_type, &cmd.id, from_v),
+        api.get_content_at_version(content_type, &cmd.id, to_v),
     )?;
 
     // 4. Convert ADF JSON values to AdfDocument trees.
@@ -245,6 +255,7 @@ pub async fn run_compare(
 
     let ctx = CompareContext {
         page_id: cmd.id.clone(),
+        content_type,
         page_title: to_item.title.clone(),
         page_url: url,
         from_version: from_v_meta,
@@ -293,13 +304,32 @@ fn adf_from_item_body(
     }
 }
 
+/// The web address of the compared page or blog post.
+///
+/// A blog post's own link carries its publication date, which the version
+/// read does not return, so its address is the one Confluence redirects to
+/// that link.
 fn page_url(instance_url: &str, item: &crate::atlassian::api::ContentItem) -> Option<String> {
-    if let ContentMetadata::Confluence { space_key, .. } = &item.metadata {
-        if !space_key.is_empty() {
-            return Some(format!(
-                "{instance_url}/wiki/spaces/{space_key}/pages/{}",
-                item.id
-            ));
+    if let ContentMetadata::Confluence {
+        space_key,
+        content_type,
+        ..
+    } = &item.metadata
+    {
+        match content_type {
+            ConfluenceContentType::BlogPost => {
+                return Some(format!(
+                    "{instance_url}/wiki/pages/viewpage.action?pageId={}",
+                    query_value(&item.id)
+                ));
+            }
+            ConfluenceContentType::Page if !space_key.is_empty() => {
+                return Some(format!(
+                    "{instance_url}/wiki/spaces/{space_key}/pages/{}",
+                    item.id
+                ));
+            }
+            ConfluenceContentType::Page => {}
         }
     }
     None
@@ -343,16 +373,16 @@ impl CompareSectionCommand {
     }
 }
 
-/// Re-fetches the cursor's version pair and renders a single section's
-/// diff in the requested format.
+/// Re-fetches the cursor's version pair, of the page or blog post the
+/// cursor names, and renders a single section's diff in the requested format.
 pub async fn run_compare_section(
     api: &ConfluenceApi,
     cur: &Cursor,
     format: SectionFormat,
 ) -> Result<String> {
     let (from_item, to_item) = tokio::try_join!(
-        api.get_page_at_version(&cur.page_id, cur.from_v),
-        api.get_page_at_version(&cur.page_id, cur.to_v),
+        api.get_content_at_version(cur.content_type, &cur.page_id, cur.from_v),
+        api.get_content_at_version(cur.content_type, &cur.page_id, cur.to_v),
     )?;
     let from_doc = adf_from_item_body(&from_item, "from")?;
     let to_doc = adf_from_item_body(&to_item, "to")?;
@@ -437,6 +467,7 @@ mod tests {
     fn cmd(id: &str) -> CompareCommand {
         CompareCommand {
             id: id.to_string(),
+            blog: false,
             from: "previous".to_string(),
             to: "latest".to_string(),
             detail: DetailArg::Outline,
@@ -644,6 +675,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#background".to_string(),
             exact_whitespace: false,
+            content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
         };
         let text = run_compare_section(&api, &cur, SectionFormat::Unified)
             .await
@@ -823,6 +855,206 @@ mod tests {
         assert!(page_url("https://x.atlassian.net", &item).is_none());
     }
 
+    #[test]
+    fn page_url_of_a_blog_post_is_the_link_confluence_redirects_to_its_date() {
+        use crate::atlassian::api::{ContentItem, ContentMetadata};
+        let item = ContentItem {
+            id: "777".to_string(),
+            title: "T".to_string(),
+            body_adf: None,
+            metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::BlogPost,
+                space_key: "ENG".to_string(),
+                status: None,
+                version: Some(1),
+                parent_id: None,
+            },
+        };
+        assert_eq!(
+            page_url("https://x.atlassian.net", &item).as_deref(),
+            Some("https://x.atlassian.net/wiki/pages/viewpage.action?pageId=777")
+        );
+    }
+
+    // ── blog posts ────────────────────────────────────────────────
+
+    /// Mounts version `version` of blog post `id`.
+    async fn mount_blog_post(server: &wiremock::MockServer, id: &str, version: u32, body: &str) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/blogposts/{id}"
+            )))
+            .and(wiremock::matchers::query_param(
+                "version",
+                version.to_string(),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(page_response(
+                    id,
+                    "Release notes",
+                    version,
+                    body,
+                )),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts the version listing of blog post `id`.
+    async fn mount_blog_versions(
+        server: &wiremock::MockServer,
+        id: &str,
+        results: serde_json::Value,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/blogposts/{id}/versions"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(json!({ "results": results })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// The paths of the requests `server` received.
+    async fn request_paths(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn run_compare_of_a_blog_post_reads_the_blogposts_collection() {
+        let (server, api) = setup_api().await;
+        mount_blog_versions(
+            &server,
+            "777",
+            json!([
+                {"number": 2, "createdAt": "2026-05-08T10:00:00Z", "authorId": "a", "message": "", "minorEdit": false},
+                {"number": 1, "createdAt": "2026-05-07T10:00:00Z", "authorId": "b", "message": "", "minorEdit": false},
+            ]),
+        )
+        .await;
+        mount_blog_post(&server, "777", 1, "version 12").await;
+        mount_blog_post(&server, "777", 2, "version 14").await;
+        mount_space(&server).await;
+
+        let mut blog = cmd("777");
+        blog.blog = true;
+        let out = run_compare(&api, &server.uri(), &blog).await.unwrap();
+
+        assert_eq!(out.page.content_type, ConfluenceContentType::BlogPost);
+        assert_eq!(
+            out.page.url.as_deref(),
+            Some(format!("{}/wiki/pages/viewpage.action?pageId=777", server.uri()).as_str())
+        );
+        let yaml = to_yaml(&out).unwrap();
+        assert!(yaml.contains("content_type: blogpost"), "{yaml}");
+        // The drill-in cursor sends `compare section` to the blog post too.
+        let section = out
+            .sections
+            .iter()
+            .find(|s| s.path == "/h2#background")
+            .expect("background section");
+        let cursor = Cursor::decode(&section.cursor).unwrap();
+        assert_eq!(cursor.content_type, ConfluenceContentType::BlogPost);
+        let paths = request_paths(&server).await;
+        assert!(!paths.iter().any(|p| p.contains("/pages/")), "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn run_compare_of_a_page_leaves_the_content_type_out() {
+        let (server, api) = setup_api().await;
+        mount_versions(
+            &server,
+            "12",
+            json!([
+                {"number": 2, "createdAt": "2026-05-08T10:00:00Z", "authorId": "a", "message": "", "minorEdit": false},
+                {"number": 1, "createdAt": "2026-05-07T10:00:00Z", "authorId": "b", "message": "", "minorEdit": false},
+            ]),
+        )
+        .await;
+        mount_page(&server, "12", 1, "T", "version 12").await;
+        mount_page(&server, "12", 2, "T", "version 14").await;
+        mount_space(&server).await;
+
+        let out = run_compare(&api, &server.uri(), &cmd("12")).await.unwrap();
+        let yaml = to_yaml(&out).unwrap();
+        assert!(!yaml.contains("content_type"), "{yaml}");
+        let section = out.sections.first().expect("a section");
+        let decoded = base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            &section.cursor,
+        )
+        .unwrap();
+        let raw = String::from_utf8(decoded).unwrap();
+        assert!(!raw.contains("content_type"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn run_compare_of_a_blog_post_without_versions_names_the_blog_post() {
+        let (server, api) = setup_api().await;
+        mount_blog_versions(&server, "777", json!([])).await;
+        let mut blog = cmd("777");
+        blog.blog = true;
+        let err = run_compare(&api, &server.uri(), &blog).await.unwrap_err();
+        assert_eq!(err.to_string(), "Blog post 777 has no version history");
+    }
+
+    #[tokio::test]
+    async fn run_compare_of_a_blog_post_names_it_when_its_versions_cannot_be_listed() {
+        let (server, api) = setup_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/versions",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let mut blog = cmd("777");
+        blog.blog = true;
+        let err = run_compare(&api, &server.uri(), &blog).await.unwrap_err();
+        assert_eq!(err.to_string(), "Failed to list blog post versions");
+    }
+
+    #[tokio::test]
+    async fn run_compare_section_with_a_blog_cursor_reads_the_blog_post() {
+        let (server, api) = setup_api().await;
+        mount_blog_post(&server, "777", 1, "version 12").await;
+        mount_blog_post(&server, "777", 2, "version 14").await;
+        mount_space(&server).await;
+
+        let cur = Cursor {
+            page_id: "777".to_string(),
+            content_type: ConfluenceContentType::BlogPost,
+            from_v: 1,
+            to_v: 2,
+            section_path: "/h2#background".to_string(),
+            exact_whitespace: false,
+        };
+        let text = run_compare_section(&api, &cur, SectionFormat::Unified)
+            .await
+            .unwrap();
+        assert!(text.contains("version 14"), "{text}");
+        let paths = request_paths(&server).await;
+        assert!(!paths.iter().any(|p| p.contains("/pages/")), "{paths:?}");
+    }
+
+    #[test]
+    fn compare_run_parses_the_blog_flag() {
+        let cmd = CompareCommand::try_parse_from(["run", "777", "--blog"]).unwrap();
+        assert!(cmd.blog);
+        let cmd = CompareCommand::try_parse_from(["run", "12"]).unwrap();
+        assert!(!cmd.blog);
+    }
+
     // ── run_compare error: failed list_versions ───────────────────
 
     #[tokio::test]
@@ -962,6 +1194,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#background".to_string(),
             exact_whitespace: false,
+            content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
         };
         let text = run_compare_section(&api, &cur, SectionFormat::Unified)
             .await
@@ -991,6 +1224,7 @@ mod tests {
 
         let cmd = CompareCommand {
             id: "12".to_string(),
+            blog: false,
             from: "previous".to_string(),
             to: "latest".to_string(),
             detail: DetailArg::Outline,
@@ -1023,6 +1257,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#background".to_string(),
             exact_whitespace: false,
+            content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
         };
         let cmd = CompareSectionCommand {
             cursor: cur.encode().unwrap(),
@@ -1091,6 +1326,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#background".to_string(),
             exact_whitespace: false,
+            content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
         };
         let cmd = CompareSectionCommand {
             cursor: cur.encode().unwrap(),
@@ -1162,6 +1398,7 @@ mod tests {
 
         let cmd = CompareCommand {
             id: "12".to_string(),
+            blog: false,
             from: "previous".to_string(),
             to: "latest".to_string(),
             detail: DetailArg::Outline,
@@ -1208,6 +1445,7 @@ mod tests {
         let group = CompareCommandGroup {
             command: CompareSubcommands::Run(CompareCommand {
                 id: "12".to_string(),
+                blog: false,
                 from: "previous".to_string(),
                 to: "latest".to_string(),
                 detail: DetailArg::Outline,
@@ -1239,6 +1477,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#background".to_string(),
             exact_whitespace: false,
+            content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
         };
         let group = CompareCommandGroup {
             command: CompareSubcommands::Section(CompareSectionCommand {
@@ -1307,6 +1546,7 @@ mod tests {
         let out = CompareOutput {
             page: PageHeader {
                 id: "1".to_string(),
+                content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
                 title: "T".to_string(),
                 url: None,
             },

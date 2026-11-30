@@ -4392,6 +4392,19 @@ impl ConfluenceApi {
         Err(not_found.unwrap_or_else(|| anyhow::anyhow!("Content {page_id} not found")))
     }
 
+    /// [`Self::list_attachments`] for content whose type is known, asking only
+    /// its own collection.
+    pub async fn list_attachments_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<ConfluenceAttachmentPage> {
+        self.list_attachments_in(content_type.collection(), id, cursor, limit)
+            .await
+    }
+
     /// [`Self::list_attachments`] in one v2 `collection`.
     async fn list_attachments_in(
         &self,

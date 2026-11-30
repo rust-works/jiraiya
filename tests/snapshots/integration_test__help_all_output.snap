@@ -120,10 +120,10 @@ Commands:
   label        Manages labels on Confluence pages and blog posts
   attachment   Manages attachments on Confluence pages
   folder       Creates, reads, deletes and restores Confluence folders
-  download     Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool)
+  download     Recursively downloads a Confluence page tree, or a blog post (mirrors the `confluence_download` MCP tool)
   children     Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool)
   history      Lists version history (metadata) for a Confluence page or blog post (mirrors the `confluence_history` MCP tool)
-  compare      Compares two versions of a Confluence page (structural diff)
+  compare      Compares two versions of a Confluence page or blog post (structural diff)
   user         Confluence user operations
   group        Confluence group operations
   space        Confluence space operations
@@ -514,9 +514,10 @@ Audits inline comments for anchor drift (mirrors the `confluence_comment_audit` 
 Usage: audit [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID
+  <ID>  Confluence page ID, or blog post ID with `--blog`
 
 Options:
+      --blog             The ID is a blog post's
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
@@ -586,14 +587,15 @@ Moves an inline comment's anchor to a new text run (mirrors the `confluence_comm
 Usage: reanchor [OPTIONS] --comment <COMMENT> --anchor-text <ANCHOR_TEXT> <ID>
 
 Arguments:
-  <ID>  Confluence page ID
+  <ID>  Confluence page ID, or blog post ID with `--blog`
 
 Options:
+      --blog                       The ID is a blog post's
       --comment <COMMENT>          The inline comment ID to re-anchor
-      --anchor-text <ANCHOR_TEXT>  Exact text on the current page to move the comment's anchor to
-      --match-index <MATCH_INDEX>  1-based occurrence to anchor to when `--anchor-text` appears more than once on the page. Required for ambiguous anchors; rejected if out of range
+      --anchor-text <ANCHOR_TEXT>  Exact text on the current page or blog post to move the comment's anchor to
+      --match-index <MATCH_INDEX>  1-based occurrence to anchor to when `--anchor-text` appears more than once on the page or blog post. Required for ambiguous anchors; rejected if out of range
       --force                      Skips the confirmation prompt
-      --dry-run                    Prints what would change without writing the page. Reads the page and its comments and makes every check the re-anchor makes
+      --dry-run                    Prints what would change without writing the page or blog post. Reads it and its comments and makes every check the re-anchor makes
   -h, --help                       Print help
 
 
@@ -666,14 +668,14 @@ Options:
 
 ================================================================================
 
-jiraiya confluence compare - Compares two versions of a Confluence page (structural diff)
+jiraiya confluence compare - Compares two versions of a Confluence page or blog post (structural diff)
 
-Compares two versions of a Confluence page (structural diff)
+Compares two versions of a Confluence page or blog post (structural diff)
 
 Usage: compare <COMMAND>
 
 Commands:
-  run      Diff two versions of a Confluence page (mirrors the `confluence_compare` MCP tool)
+  run      Diff two versions of a Confluence page or blog post (mirrors the `confluence_compare` MCP tool)
   section  Drill in to a section diff using a cursor from a prior `run` (mirrors the `confluence_compare_section` MCP tool)
   help     Print this message or the help of the given subcommand(s)
 
@@ -683,16 +685,18 @@ Options:
 
 ================================================================================
 
-jiraiya confluence compare run - Diff two versions of a Confluence page (mirrors the `confluence_compare` MCP tool)
+jiraiya confluence compare run - Diff two versions of a Confluence page or blog post (mirrors the `confluence_compare` MCP tool)
 
-Diff two versions of a Confluence page (mirrors the `confluence_compare` MCP tool)
+Diff two versions of a Confluence page or blog post (mirrors the `confluence_compare` MCP tool)
 
 Usage: run [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID
+  <ID>  Confluence page ID, or blog post ID with `--blog`
 
 Options:
+      --blog
+          The ID is a blog post's
       --from <FROM>
           `from` version reference. Accepts `latest`, `previous`, `v-N`, a numeric version, or an ISO 8601 date or timestamp, meaning the latest version at or before it. Without an offset it is UTC; a date alone is its midnight [default: previous]
       --to <TO>
@@ -793,16 +797,17 @@ Options:
 
 ================================================================================
 
-jiraiya confluence download - Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool)
+jiraiya confluence download - Recursively downloads a Confluence page tree, or a blog post (mirrors the `confluence_download` MCP tool)
 
-Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool)
+Recursively downloads a Confluence page tree, or a blog post (mirrors the `confluence_download` MCP tool)
 
 Usage: download [OPTIONS] <ID|--space <SPACE>>
 
 Arguments:
-  [ID]  Root Confluence page or folder ID to start from
+  [ID]  Root Confluence page or folder ID to start from, or a blog post ID with `--blog`
 
 Options:
+      --blog                         The ID is a blog post's
       --space <SPACE>                Space key — downloads every top-level page in the space
       --output-dir <OUTPUT_DIR>      Output directory [default: .]
       --format <FORMAT>              Output format per page [default: jfm] [possible values: jfm, adf]
