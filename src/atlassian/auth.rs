@@ -529,6 +529,17 @@ pub(crate) mod test_util {
     use crate::atlassian::instance_url::ALLOW_INSECURE_HTTP_ENV;
     use crate::utils::settings::PROFILE_ENV_VAR;
 
+    /// The `_FILE` and `_COMMAND` forms of the token variables, which count as
+    /// a token just as the plain variables do, so a guard clears them too: a
+    /// developer's exported helper must neither run nor complete a test's
+    /// credentials.
+    const SECRET_COMPANIONS: [&str; 4] = [
+        "ATLASSIAN_API_TOKEN_FILE",
+        "ATLASSIAN_API_TOKEN_COMMAND",
+        "ATLASSIAN_PAT_FILE",
+        "ATLASSIAN_PAT_COMMAND",
+    ];
+
     /// Mutex shared by every test that mutates `HOME`, `JIRAIYA_PROFILE`, or
     /// the Atlassian credential env vars. Serialises those tests against each
     /// other so parallel execution doesn't race on process-wide env state.
@@ -567,6 +578,7 @@ pub(crate) mod test_util {
             ];
             let snapshot = keys
                 .into_iter()
+                .chain(SECRET_COMPANIONS)
                 .map(|k| (k, std::env::var(k).ok()))
                 .collect();
             Self {
@@ -575,24 +587,32 @@ pub(crate) mod test_util {
             }
         }
 
-        /// Clears the three Atlassian credential env vars plus
-        /// `JIRAIYA_PROFILE` and points `HOME` at a fresh empty tempdir so
-        /// `load_credentials()` returns `CredentialsNotFound` and settings
-        /// writes target the base `env` map. Useful for testing the Err
-        /// propagation path of code that calls `create_client()` and the
-        /// `HOME`-resolving credential-write wrappers.
+        /// Clears the Atlassian credential env vars (with the token
+        /// variables' `_FILE` and `_COMMAND` forms) plus `JIRAIYA_PROFILE`
+        /// and points `HOME` at a fresh empty tempdir so `load_credentials()`
+        /// returns `CredentialsNotFound` and settings writes target the base
+        /// `env` map. Useful for testing the Err propagation path of code that
+        /// calls `create_client()` and the `HOME`-resolving credential-write
+        /// wrappers.
         pub(crate) fn clear_credentials(&self) -> tempfile::TempDir {
             let dir = {
                 std::fs::create_dir_all("tmp").ok();
                 tempfile::TempDir::new_in("tmp").unwrap()
             };
             std::env::set_var("HOME", dir.path());
-            std::env::remove_var(PROFILE_ENV_VAR);
-            std::env::remove_var(ATLASSIAN_INSTANCE_URL);
-            std::env::remove_var(ATLASSIAN_INSTANCE_OVERRIDE_ENV);
-            std::env::remove_var(ATLASSIAN_EMAIL);
-            std::env::remove_var(ATLASSIAN_API_TOKEN);
-            std::env::remove_var(ATLASSIAN_PAT);
+            for key in [
+                PROFILE_ENV_VAR,
+                ATLASSIAN_INSTANCE_URL,
+                ATLASSIAN_INSTANCE_OVERRIDE_ENV,
+                ATLASSIAN_EMAIL,
+                ATLASSIAN_API_TOKEN,
+                ATLASSIAN_PAT,
+            ]
+            .into_iter()
+            .chain(SECRET_COMPANIONS)
+            {
+                std::env::remove_var(key);
+            }
             dir
         }
 
@@ -610,6 +630,9 @@ pub(crate) mod test_util {
             std::env::set_var(ATLASSIAN_EMAIL, "test@example.com");
             std::env::set_var(ATLASSIAN_API_TOKEN, "test-token");
             std::env::remove_var(ATLASSIAN_PAT);
+            for key in SECRET_COMPANIONS {
+                std::env::remove_var(key);
+            }
             dir
         }
     }
@@ -706,18 +729,8 @@ mod tests {
 
     use super::test_util::EnvGuard;
 
-    fn with_empty_home(_guard: &EnvGuard) -> tempfile::TempDir {
-        let dir = {
-            std::fs::create_dir_all("tmp").ok();
-            tempfile::TempDir::new_in("tmp").unwrap()
-        };
-        std::env::set_var("HOME", dir.path());
-        std::env::remove_var(crate::utils::settings::PROFILE_ENV_VAR);
-        std::env::remove_var(ATLASSIAN_INSTANCE_URL);
-        std::env::remove_var(ATLASSIAN_EMAIL);
-        std::env::remove_var(ATLASSIAN_API_TOKEN);
-        std::env::remove_var(ATLASSIAN_PAT);
-        dir
+    fn with_empty_home(guard: &EnvGuard) -> tempfile::TempDir {
+        guard.clear_credentials()
     }
 
     #[test]
