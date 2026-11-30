@@ -72,7 +72,7 @@ pub enum ConfluenceSubcommands {
     Publish(publish::PublishCommand),
     /// Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool).
     Restore(restore::RestoreCommand),
-    /// Moves or reparents a Confluence page (same-space only) (mirrors the `confluence_move` MCP tool).
+    /// Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool).
     Move(move_page::MoveCommand),
     /// Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool).
     Copy(copy::CopyCommand),
@@ -278,6 +278,7 @@ mod tests {
                 id: "12345".to_string(),
                 target: "456".to_string(),
                 position: move_page::MovePosition::Append,
+                allow_cross_space: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
@@ -304,6 +305,7 @@ mod tests {
                 id: "12345".to_string(),
                 target: "456".to_string(),
                 position: move_page::MovePosition::Append,
+                allow_cross_space: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };

@@ -1,12 +1,16 @@
 //! CLI command for moving/reparenting Confluence pages.
 //!
-//! Same-space only — cross-space moves are not supported by the v2 API.
+//! The page goes to the target's space. A target in another space is refused
+//! unless `--allow-cross-space` is passed, and the output names the space the
+//! page left.
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::{MovePosition as ApiMovePosition, MovedPage};
+use crate::atlassian::confluence_types::{
+    CrossSpaceMove, MovePosition as ApiMovePosition, MovedPage,
+};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Position for a Confluence page move.
@@ -31,9 +35,12 @@ impl From<MovePosition> for ApiMovePosition {
     }
 }
 
-/// Moves or reparents a Confluence page within its current space.
+/// Moves or reparents a Confluence page.
 ///
-/// Same-space only — cross-space moves are not supported by the v2 API.
+/// The page goes to the target's space. A target in another space is refused
+/// unless `--allow-cross-space` is passed: moving a page to another space
+/// changes its permissions, URL and search scope. The output reports the
+/// page's `space_key`, and `previous_space_key` when the space changed.
 #[derive(Parser)]
 pub struct MoveCommand {
     /// Confluence page ID to move.
@@ -46,6 +53,11 @@ pub struct MoveCommand {
     /// Position relative to the target.
     #[arg(long, value_enum, default_value_t = MovePosition::Append)]
     pub position: MovePosition,
+
+    /// Allow a target in another space, which moves the page to that space
+    /// and changes its permissions and URL.
+    #[arg(long)]
+    pub allow_cross_space: bool,
 }
 
 impl MoveCommand {
@@ -53,7 +65,24 @@ impl MoveCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        run_move(&api, &self.id, &self.target, self.position.into()).await
+        let cross_space = self.cross_space();
+        run_move(
+            &api,
+            &self.id,
+            &self.target,
+            self.position.into(),
+            cross_space,
+        )
+        .await
+    }
+
+    /// Whether the move may take the page into another space.
+    fn cross_space(&self) -> CrossSpaceMove {
+        if self.allow_cross_space {
+            CrossSpaceMove::Allow
+        } else {
+            CrossSpaceMove::Refuse(Some("pass --allow-cross-space"))
+        }
     }
 }
 
@@ -63,8 +92,11 @@ async fn run_move(
     page_id: &str,
     target_id: &str,
     position: ApiMovePosition,
+    cross_space: CrossSpaceMove,
 ) -> Result<()> {
-    let moved = api.move_page(page_id, target_id, position).await?;
+    let moved = api
+        .move_page(page_id, target_id, position, cross_space)
+        .await?;
     print_moved_page(&moved)
 }
 
@@ -88,6 +120,7 @@ mod tests {
             id: "12345".to_string(),
             target: "456".to_string(),
             position: MovePosition::Append,
+            allow_cross_space: false,
         };
         assert_eq!(cmd.id, "12345");
         assert_eq!(cmd.target, "456");
@@ -122,6 +155,8 @@ mod tests {
         let moved = MovedPage {
             id: "12345".to_string(),
             title: Some("Moved".to_string()),
+            space_key: Some("OPS".to_string()),
+            previous_space_key: Some("ENG".to_string()),
             parent_id: Some("456".to_string()),
             ancestors: Some(vec!["10".to_string(), "456".to_string()]),
             warning: None,
@@ -132,7 +167,25 @@ mod tests {
 
     // ── run_move ───────────────────────────────────────────────────
 
+    /// Mounts the space reads of page 12345 and target 456.
+    async fn mock_spaces(server: &wiremock::MockServer, page_space: &str, target_space: &str) {
+        for (id, key) in [("12345", page_space), ("456", target_space)] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/rest/api/content/{id}"
+                )))
+                .and(wiremock::matchers::query_param("expand", "space"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": id, "space": {"key": key}})),
+                )
+                .mount(server)
+                .await;
+        }
+    }
+
     async fn mock_move_endpoints(server: &wiremock::MockServer, position: &str) {
+        mock_spaces(server, "ENG", "ENG").await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path(format!(
                 "/wiki/rest/api/content/12345/move/{position}/456"
@@ -176,7 +229,14 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
-        let result = run_move(&api, "12345", "456", ApiMovePosition::Append).await;
+        let result = run_move(
+            &api,
+            "12345",
+            "456",
+            ApiMovePosition::Append,
+            CrossSpaceMove::Refuse(None),
+        )
+        .await;
         assert!(result.is_ok(), "got: {result:?}");
     }
 
@@ -187,7 +247,14 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
-        let result = run_move(&api, "12345", "456", ApiMovePosition::Before).await;
+        let result = run_move(
+            &api,
+            "12345",
+            "456",
+            ApiMovePosition::Before,
+            CrossSpaceMove::Refuse(None),
+        )
+        .await;
         assert!(result.is_ok());
     }
 
@@ -198,7 +265,14 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
-        let result = run_move(&api, "12345", "456", ApiMovePosition::After).await;
+        let result = run_move(
+            &api,
+            "12345",
+            "456",
+            ApiMovePosition::After,
+            CrossSpaceMove::Refuse(None),
+        )
+        .await;
         assert!(result.is_ok());
     }
 
@@ -221,6 +295,7 @@ mod tests {
             id: "12345".to_string(),
             target: "456".to_string(),
             position: MovePosition::Append,
+            allow_cross_space: false,
         };
         let _ = cmd.execute().await;
 
@@ -229,9 +304,53 @@ mod tests {
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
+    #[test]
+    fn cross_space_moves_are_refused_unless_allowed() {
+        let mut cmd = MoveCommand {
+            id: "12345".to_string(),
+            target: "456".to_string(),
+            position: MovePosition::Append,
+            allow_cross_space: false,
+        };
+        assert_eq!(
+            cmd.cross_space(),
+            CrossSpaceMove::Refuse(Some("pass --allow-cross-space"))
+        );
+        cmd.allow_cross_space = true;
+        assert_eq!(cmd.cross_space(), CrossSpaceMove::Allow);
+    }
+
+    #[tokio::test]
+    async fn run_move_refuses_a_target_in_another_space() {
+        let server = wiremock::MockServer::start().await;
+        mock_spaces(&server, "ENG", "OPS").await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        let err = run_move(
+            &api,
+            "12345",
+            "456",
+            ApiMovePosition::Append,
+            CrossSpaceMove::Refuse(Some("pass --allow-cross-space")),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("pass --allow-cross-space"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn run_move_propagates_api_error() {
         let server = wiremock::MockServer::start().await;
+        mock_spaces(&server, "ENG", "ENG").await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/move/append/456",
@@ -242,9 +361,15 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
-        let err = run_move(&api, "12345", "456", ApiMovePosition::Append)
-            .await
-            .unwrap_err();
+        let err = run_move(
+            &api,
+            "12345",
+            "456",
+            ApiMovePosition::Append,
+            CrossSpaceMove::Refuse(None),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("insufficient permissions"));
     }
 }
