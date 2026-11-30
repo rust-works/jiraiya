@@ -45,6 +45,7 @@ pub mod jira_deployment;
 pub mod jira_filter;
 pub mod jira_filter_share;
 pub mod jira_label;
+pub mod jira_notify;
 pub mod jira_types;
 pub mod jira_write;
 pub(crate) mod query_literal;

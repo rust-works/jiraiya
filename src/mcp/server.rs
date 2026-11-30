@@ -737,6 +737,7 @@ mod tests {
             "jira_vote_list",
             "jira_vote_add",
             "jira_vote_remove",
+            "jira_notify",
             "jira_worklog_list",
             "jira_worklog_add",
             "jira_worklog_update",

@@ -33,6 +33,7 @@ use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_label::{
     add_issue_labels, plan_label_removal, remove_planned_labels, requested_labels,
 };
+use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole, NotifySent};
 use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject, RankPosition};
 use crate::atlassian::jira_types::{
     JiraVersionRelease, JiraVisibilityChange, JiraWorklog, WorklogEstimate, WorklogEstimateMode,
@@ -1289,6 +1290,50 @@ pub(crate) async fn watcher_remove_yaml(
 // ─────────────────────────────────────────────────────────────────────────
 // Vote tools
 // ─────────────────────────────────────────────────────────────────────────
+
+/// Parameters for the `jira_notify` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct NotifyParams {
+    /// JIRA issue key (e.g., `PROJ-123`).
+    pub key: String,
+    /// The email's subject.
+    pub subject: String,
+    /// The body as JFM markdown, sent as text and as HTML. Omit it to send
+    /// only the subject.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The issue's people to notify: any of `reporter`, `assignee`,
+    /// `watchers` and `voters`.
+    #[serde(default)]
+    pub to: Vec<NotifyRole>,
+    /// Users to notify, by Atlassian account ID (not a display name or
+    /// email; resolve one with `jira_user_search`).
+    #[serde(default)]
+    pub users: Vec<String>,
+    /// Groups to notify, by name.
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// When true, return the request (method, path, body) without sending
+    /// it. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+pub(crate) async fn notify_yaml(client: &AtlassianClient, params: &NotifyParams) -> Result<String> {
+    let to = NotifyRecipients::new(&params.to, &params.users, &params.groups);
+    let notification =
+        JiraNotification::from_jfm(&params.subject, params.body.as_deref().unwrap_or(""), to)?;
+    if params.dry_run {
+        return dry_run_request_yaml(
+            "POST",
+            client.notify_issue_path(&params.key, &notification)?,
+            Some(notification.body()),
+        );
+    }
+    client.notify_issue(&params.key, &notification).await?;
+    serde_norway::to_string(&NotifySent::new(&params.key, &notification))
+        .context("Failed to serialize the notification report as YAML")
+}
 
 /// Parameters for the `jira_vote_list` and `jira_vote_add` tools.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -3473,6 +3518,41 @@ impl JiraiyaServer {
         let yaml = (async {
             let (client, _) = create_client()?;
             vote_remove_yaml(&client, &params.key, params.confirm).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    // ── notifications ──────────────────────────────────────────────
+
+    /// Tool: email people about an issue.
+    #[tool(
+        description = "Email people about a JIRA issue without adding a comment (Jira's \
+                       \"share\" notification). `subject` is required; `body` is JFM markdown, \
+                       sent as text and as HTML. Name at least one recipient: `to` (any of \
+                       `reporter`, `assignee`, `watchers`, `voters`), `users` (account IDs; \
+                       resolve one with `jira_user_search`) or `groups` (names). Jira queues \
+                       the email and reports no delivery result, and it skips recipients who \
+                       may not see the issue. Each call sends another email. Returns YAML \
+                       `{status: ok, key, to, note}`; `dry_run: true` returns the request \
+                       instead. On Server/Data Center, `users` is refused. Mirrors `jiraiya \
+                       jira notify`.",
+        annotations(
+            title = "Send Jira notification",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_notify(
+        &self,
+        Parameters(params): Parameters<NotifyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            notify_yaml(&client, &params).await
         })
         .await
         .map_err(tool_error)?;
@@ -6703,6 +6783,130 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    // ── notifications ──────────────────────────────────────────────
+
+    const NOTIFY_ACCOUNT: &str = "123456:00000000-0000-0000-0000-000000000001";
+
+    fn notify_params(dry_run: bool) -> NotifyParams {
+        NotifyParams {
+            key: "PROJ-1".into(),
+            subject: "Heads up".into(),
+            body: Some("See **this**.".into()),
+            to: vec![NotifyRole::Reporter, NotifyRole::Voters],
+            users: vec![NOTIFY_ACCOUNT.into()],
+            groups: vec!["devs".into()],
+            dry_run,
+        }
+    }
+
+    #[tokio::test]
+    async fn notify_yaml_sends_the_request_and_reports_the_recipients() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/notify"))
+            .and(body_json(serde_json::json!({
+                "subject": "Heads up",
+                "textBody": "See **this**.",
+                "htmlBody": "<p>See <strong>this</strong>.</p>",
+                "to": {
+                    "reporter": true,
+                    "voters": true,
+                    "users": [{"accountId": NOTIFY_ACCOUNT}],
+                    "groups": [{"name": "devs"}],
+                },
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let yaml = notify_yaml(&mock_client(&server.uri()), &notify_params(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            yaml,
+            "status: ok\nkey: PROJ-1\nto: the reporter, the voters, 1 user and 1 group\nnote: \
+             Jira queues the email and reports no delivery result, and it skips recipients who \
+             may not see the issue.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_yaml_dry_run_returns_the_request_without_sending() {
+        let server = MockServer::start().await;
+        let yaml = notify_yaml(&mock_client(&server.uri()), &notify_params(true))
+            .await
+            .unwrap();
+        assert!(yaml.starts_with("dry_run: true\nmethod: POST\n"), "{yaml}");
+        assert!(
+            yaml.contains("path: /rest/api/3/issue/PROJ-1/notify"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("accountId: 123456:"), "{yaml}");
+        assert!(
+            yaml.contains("htmlBody: <p>See <strong>this</strong>.</p>"),
+            "{yaml}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn notify_yaml_without_a_body_or_recipients() {
+        let server = MockServer::start().await;
+        let mut params = notify_params(true);
+        params.body = None;
+        let yaml = notify_yaml(&mock_client(&server.uri()), &params)
+            .await
+            .unwrap();
+        assert!(!yaml.contains("textBody"), "{yaml}");
+        params.to.clear();
+        params.users.clear();
+        params.groups.clear();
+        let err = notify_yaml(&mock_client(&server.uri()), &params)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("at least one recipient"), "{err}");
+    }
+
+    #[test]
+    fn notify_params_take_the_roles_in_lower_case() {
+        let params: NotifyParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1",
+            "subject": "s",
+            "to": ["reporter", "assignee", "watchers", "voters"],
+        }))
+        .unwrap();
+        assert_eq!(params.to.len(), 4);
+        assert!(params.body.is_none() && params.users.is_empty() && !params.dry_run);
+        assert!(serde_json::from_value::<NotifyParams>(serde_json::json!({
+            "key": "PROJ-1", "subject": "s", "to": ["Reporter"],
+        }))
+        .is_err());
+    }
+
+    /// `jira_notify`, driven through `create_client()`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_notify_handler_sends_and_reports_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/notify"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (_g, _home) = handler_env(&server);
+        let srv = JiraiyaServer::new();
+        let result = srv
+            .jira_notify(Parameters(notify_params(false)))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+
+        let mut params = notify_params(false);
+        params.subject = " ".into();
+        let err = srv.jira_notify(Parameters(params)).await.unwrap_err();
+        assert!(err.message.contains("needs a subject"), "{}", err.message);
     }
 
     // ── links ──────────────────────────────────────────────────────

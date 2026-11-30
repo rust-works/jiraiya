@@ -1185,4 +1185,29 @@ mod tests {
             .is_ok());
         assert!(sent(&s).await.is_empty());
     }
+
+    #[tokio::test]
+    async fn a_notification_routes_unless_it_names_users() {
+        use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole};
+        let s = MockServer::start().await;
+        let roles = [NotifyRole::Reporter, NotifyRole::Watchers];
+        let groups = ["devs".to_string()];
+        let to_people = NotifyRecipients::new(&roles, &[], &groups);
+        let people = JiraNotification::from_jfm("s", "b", to_people).unwrap();
+        routes!(
+            s,
+            |c| c.notify_issue("PROJ-1", &people),
+            "POST",
+            "issue/PROJ-1/notify"
+        );
+
+        let users = ["123456:00000000-0000-0000-0000-000000000001".to_string()];
+        let to_users = NotifyRecipients::new(&[], &users, &[]);
+        let named = JiraNotification::from_jfm("s", "b", to_users).unwrap();
+        refused!(
+            s,
+            |c| c.notify_issue("PROJ-1", &named),
+            ServerDcGap::AccountIds
+        );
+    }
 }
