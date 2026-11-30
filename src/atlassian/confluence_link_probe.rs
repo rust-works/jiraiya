@@ -12,7 +12,7 @@
 //!
 //! The probe sends real requests, so nothing runs it in normal CI: the
 //! `live_link_probe` integration test runs it only when asked to, and the
-//! `Confluence Link Probe` workflow runs that test on demand and weekly. The
+//! `Confluence Link Probe` workflow runs that test when started by hand. The
 //! module is built for tests and with the `live-probe` feature only.
 
 use std::collections::HashMap;
