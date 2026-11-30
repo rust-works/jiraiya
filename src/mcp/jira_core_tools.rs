@@ -30,7 +30,7 @@ use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip
 use crate::atlassian::jira_bulk::run_bulk_create;
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_types::{
-    FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityTarget, JiraVisibilityType,
+    FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange, JiraVisibilityType,
 };
 use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
 use crate::atlassian::request_url::path_segment;
@@ -363,20 +363,92 @@ pub struct JiraCommentParams {
     pub visibility: Option<JiraVisibilityParam>,
 }
 
-/// Visibility restriction payload for the `jira_comment` (add) and
-/// `jira_comment_edit` tools. Give exactly one of `value` and `identifier`.
+/// A visibility restriction, as the `jira_comment` (add),
+/// `jira_comment_edit`, `jira_worklog_add` and `jira_worklog_update` tools take
+/// it.
+///
+/// `{type, value}` takes a group or role name, `{type: group, identifier}` a
+/// group ID. Exactly one of `value` and `identifier`; a role is given by name
+/// only.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JiraVisibilityParam {
-    /// Restriction kind — `"group"` or `"role"`.
+    /// Restriction kind: `group` or `role` (in any case).
     #[serde(rename = "type")]
-    pub ty: String,
+    pub ty: JiraVisibilityKind,
     /// Group name or project role name.
     #[serde(default)]
     pub value: Option<String>,
     /// Group ID, instead of a name (Atlassian prefers IDs for groups).
     #[serde(default)]
     pub identifier: Option<String>,
+}
+
+impl JiraVisibilityParam {
+    /// The restriction to send on `item` (`"comment"`, `"worklog"`, named in
+    /// errors), validated.
+    pub(crate) fn to_visibility(&self, item: &str) -> Result<JiraVisibility> {
+        JiraVisibility::from_parts(
+            item,
+            self.ty.into(),
+            self.value.clone(),
+            self.identifier.clone(),
+        )
+    }
+}
+
+/// Whether a restriction targets a group or a project role. Read in any case
+/// (`"Group"`, `"ROLE"`), as `jira_comment` always has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, schemars::JsonSchema)]
+#[schemars(rename_all = "lowercase")]
+pub enum JiraVisibilityKind {
+    /// A Jira group.
+    Group,
+    /// A project role.
+    Role,
+}
+
+impl<'de> Deserialize<'de> for JiraVisibilityKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        match text.to_ascii_lowercase().as_str() {
+            "group" => Ok(Self::Group),
+            "role" => Ok(Self::Role),
+            _ => Err(serde::de::Error::custom(format!(
+                "unknown visibility type {text:?} (expected \"group\" or \"role\")"
+            ))),
+        }
+    }
+}
+
+impl From<JiraVisibilityKind> for JiraVisibilityType {
+    fn from(value: JiraVisibilityKind) -> Self {
+        match value {
+            JiraVisibilityKind::Group => Self::Group,
+            JiraVisibilityKind::Role => Self::Role,
+        }
+    }
+}
+
+/// The change an edit's `visibility` and `clear_visibility` ask for on
+/// `item`: a new restriction, its removal, or `None` to keep the current one.
+/// Refuses both at once.
+pub(crate) fn visibility_change(
+    item: &str,
+    visibility: Option<&JiraVisibilityParam>,
+    clear_visibility: bool,
+) -> Result<Option<JiraVisibilityChange>> {
+    match (visibility, clear_visibility) {
+        (Some(_), true) => anyhow::bail!(
+            "give `visibility` to restrict the {item} or `clear_visibility: true` to remove its \
+             restriction, not both"
+        ),
+        (None, true) => Ok(Some(JiraVisibilityChange::Remove)),
+        (visibility, false) => Ok(visibility
+            .map(|v| v.to_visibility(item))
+            .transpose()?
+            .map(JiraVisibilityChange::Restrict)),
+    }
 }
 
 /// Parameters for the `jira_comment_edit` tool.
@@ -397,11 +469,16 @@ pub struct JiraCommentEditParams {
     /// and a leading `~` against the home directory.
     #[serde(default)]
     pub body_path: Option<String>,
-    /// Optional visibility restriction. Many JIRA configurations only allow
-    /// the comment author to change visibility — JIRA's response is surfaced
-    /// as-is when permission is denied.
+    /// Optional visibility restriction to set; the comment's current one is
+    /// kept when omitted. Many JIRA configurations only allow the comment
+    /// author to change visibility — JIRA's response is surfaced as-is when
+    /// permission is denied.
     #[serde(default)]
     pub visibility: Option<JiraVisibilityParam>,
+    /// `true` removes the comment's restriction, so everyone who can see the
+    /// issue can read it. Not with `visibility`.
+    #[serde(default)]
+    pub clear_visibility: bool,
 }
 
 /// Parameters for the `jira_comment_delete` tool.
@@ -1188,7 +1265,7 @@ async fn run_jira_comment(
             let text =
                 body.ok_or_else(|| anyhow::anyhow!("`body` is required when action is \"add\""))?;
             let adf = body_to_validated_adf(text)?;
-            let visibility = visibility.map(parse_visibility).transpose()?;
+            let visibility = visibility.map(|v| v.to_visibility("comment")).transpose()?;
             let created = client.add_comment(key, &adf, visibility.as_ref()).await?;
             let message = comment_added_message(key, &created, visibility.as_ref())?;
             Ok(format!("{message}\n"))
@@ -1199,16 +1276,18 @@ async fn run_jira_comment(
     }
 }
 
-/// Edits an existing comment on an issue.
+/// Edits an existing comment on an issue, setting its restriction when
+/// `visibility` is given and removing it when `clear_visibility` is set.
 async fn run_jira_comment_edit(
     client: &AtlassianClient,
     key: &str,
     comment_id: &str,
     body: &str,
     visibility: Option<&JiraVisibilityParam>,
+    clear_visibility: bool,
 ) -> Result<String> {
+    let visibility = visibility_change("comment", visibility, clear_visibility)?;
     let adf = body_to_validated_adf(body)?;
-    let visibility = visibility.map(parse_visibility).transpose()?;
     let updated = client
         .update_comment(key, comment_id, &adf, visibility.as_ref())
         .await?;
@@ -1229,31 +1308,6 @@ async fn run_jira_comment_delete(
     }
     client.delete_comment(key, comment_id).await?;
     Ok(format!("Deleted comment {comment_id} on {key}.\n"))
-}
-
-fn parse_visibility(param: &JiraVisibilityParam) -> Result<JiraVisibility> {
-    let ty = match param.ty.to_ascii_lowercase().as_str() {
-        "group" => JiraVisibilityType::Group,
-        "role" => JiraVisibilityType::Role,
-        other => {
-            anyhow::bail!("unknown visibility type {other:?} (expected \"group\" or \"role\")")
-        }
-    };
-    let target = match (&param.value, &param.identifier) {
-        (Some(name), None) => JiraVisibilityTarget::Name(name.clone()),
-        (None, Some(id)) => JiraVisibilityTarget::Id(id.clone()),
-        (Some(_), Some(_)) => {
-            anyhow::bail!(
-                "give `visibility.value` (a name) or `visibility.identifier` (an ID), not both"
-            )
-        }
-        (None, None) => {
-            anyhow::bail!(
-                "`visibility` needs a `value` (group or role name) or an `identifier` (group ID)"
-            )
-        }
-    };
-    JiraVisibility::new(ty, target)
 }
 
 /// Returns development status (PRs, branches, repositories) for an issue.
@@ -1621,7 +1675,9 @@ impl JiraiyaServer {
                        reads) — not both. \
                        Optional \
                        `visibility = {type: \"group\"|\"role\", value: <name>}` (or \
-                       `identifier: <group id>` instead of `value`) updates the restriction. JIRA enforces stricter permissions on edit than on add (often \
+                       `identifier: <group id>` instead of `value`) sets the restriction, and \
+                       `clear_visibility: true` removes it; without either the current one is \
+                       kept. JIRA enforces stricter permissions on edit than on add (often \
                        only the original author can edit) — when JIRA refuses, its error message \
                        is surfaced verbatim. Returns the updated comment metadata as YAML."
     )]
@@ -1639,6 +1695,7 @@ impl JiraiyaServer {
             &params.comment_id,
             &body,
             params.visibility.as_ref(),
+            params.clear_visibility,
         )
         .await
         .map_err(tool_error)?;
@@ -1737,6 +1794,7 @@ impl JiraiyaServer {
 mod tests {
     use super::*;
     use crate::atlassian::auth::{ATLASSIAN_API_TOKEN, ATLASSIAN_EMAIL, ATLASSIAN_INSTANCE_URL};
+    use crate::atlassian::jira_types::JiraVisibilityTarget;
     use wiremock::matchers::{body_json, body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -3607,7 +3665,7 @@ mod tests {
         run_jira_comment(&client, "PROJ-1", "add", Some(document), 0, None)
             .await
             .unwrap();
-        run_jira_comment_edit(&client, "PROJ-1", "1", document, None)
+        run_jira_comment_edit(&client, "PROJ-1", "1", document, None, false)
             .await
             .unwrap();
         let report = run_jira_bulk_create(
@@ -5479,7 +5537,7 @@ mod tests {
     async fn run_jira_comment_edit_rejects_invalid_adf_nesting() {
         // Issue #714: invalid body short-circuits before the network call.
         let client = mock_client("http://127.0.0.1:1");
-        let err = run_jira_comment_edit(&client, "PROJ-1", "100", BAD_ADF_JFM, None)
+        let err = run_jira_comment_edit(&client, "PROJ-1", "100", BAD_ADF_JFM, None, false)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -5504,7 +5562,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let yaml = run_jira_comment_edit(&client, "PROJ-1", "100", "hello", None)
+        let yaml = run_jira_comment_edit(&client, "PROJ-1", "100", "hello", None, false)
             .await
             .unwrap();
         assert!(yaml.contains("id: '100'") || yaml.contains("id: \"100\""));
@@ -5543,6 +5601,7 @@ mod tests {
                 body: None,
                 body_path: Some(path.to_str().unwrap().to_string()),
                 visibility: None,
+                clear_visibility: false,
             }))
             .await
             .unwrap();
@@ -5620,6 +5679,7 @@ mod tests {
                 body: None,
                 body_path: None,
                 visibility: None,
+                clear_visibility: false,
             }))
             .await
             .unwrap_err();
@@ -5649,11 +5709,11 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let visibility = JiraVisibilityParam {
-            ty: "group".to_string(),
+            ty: JiraVisibilityKind::Group,
             value: Some("jira-administrators".to_string()),
             identifier: None,
         };
-        run_jira_comment_edit(&client, "PROJ-1", "100", "hello", Some(&visibility))
+        run_jira_comment_edit(&client, "PROJ-1", "100", "hello", Some(&visibility), false)
             .await
             .unwrap();
     }
@@ -5676,7 +5736,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let visibility = JiraVisibilityParam {
-            ty: "group".to_string(),
+            ty: JiraVisibilityKind::Group,
             value: None,
             identifier: Some("0000-group-id".to_string()),
         };
@@ -5700,7 +5760,7 @@ mod tests {
     async fn run_jira_comment_list_refuses_visibility() {
         let client = mock_client("http://127.0.0.1:1");
         let visibility = JiraVisibilityParam {
-            ty: "role".to_string(),
+            ty: JiraVisibilityKind::Role,
             value: Some("Administrators".to_string()),
             identifier: None,
         };
@@ -5714,14 +5774,18 @@ mod tests {
     async fn run_jira_comment_add_with_bad_visibility_makes_no_call() {
         let client = mock_client("http://127.0.0.1:1");
         let visibility = JiraVisibilityParam {
-            ty: "role".to_string(),
+            ty: JiraVisibilityKind::Role,
             value: None,
             identifier: None,
         };
         let err = run_jira_comment(&client, "PROJ-1", "add", Some("hi"), 0, Some(&visibility))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("needs a `value`"));
+        assert!(
+            err.to_string()
+                .starts_with("a comment restricted to a role needs exactly one of a name"),
+            "{err}"
+        );
     }
 
     /// Drives the `jira_comment` handler end-to-end, so the `visibility`
@@ -5770,7 +5834,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_jira_comment_edit(&client, "PROJ-1", "100", "hello", None)
+        let err = run_jira_comment_edit(&client, "PROJ-1", "100", "hello", None, false)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -5790,7 +5854,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_jira_comment_edit(&client, "PROJ-1", "9999", "hello", None)
+        let err = run_jira_comment_edit(&client, "PROJ-1", "9999", "hello", None, false)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -5798,35 +5862,108 @@ mod tests {
         assert!(msg.contains("Comment not found"));
     }
 
+    /// Removing a comment's restriction sends `"visibility": null`.
     #[tokio::test]
-    async fn run_jira_comment_edit_unknown_visibility_type() {
-        let client = mock_client("http://127.0.0.1:1");
-        let visibility = JiraVisibilityParam {
-            ty: "user".to_string(),
-            value: Some("alice".to_string()),
-            identifier: None,
-        };
-        let err = run_jira_comment_edit(&client, "PROJ-1", "100", "hello", Some(&visibility))
+    async fn run_jira_comment_edit_clears_visibility() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/100"))
+            .and(body_json(serde_json::json!({
+                "body": serde_json::to_value(body_to_validated_adf("hello").unwrap()).unwrap(),
+                "visibility": null
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "100",
+                "created": "2026-04-01T10:00:00.000+0000",
+                "body": null
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let yaml = run_jira_comment_edit(&client, "PROJ-1", "100", "hello", None, true)
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("unknown visibility type"));
+            .unwrap();
+        assert!(!yaml.contains("visibility"), "{yaml}");
     }
 
+    #[tokio::test]
+    async fn run_jira_comment_edit_refuses_a_restriction_and_its_removal() {
+        let client = mock_client("http://127.0.0.1:1");
+        let visibility = visibility_param("role", Some("Administrators"), None);
+        let err = run_jira_comment_edit(&client, "PROJ-1", "100", "hello", Some(&visibility), true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("`clear_visibility: true`"),
+            "{err}"
+        );
+    }
+
+    /// The `type` is read in any case, and an unknown one is refused while
+    /// the parameters are read.
+    #[test]
+    fn visibility_type_is_read_in_any_case() {
+        for (ty, kind) in [
+            ("group", JiraVisibilityKind::Group),
+            ("Role", JiraVisibilityKind::Role),
+            ("ROLE", JiraVisibilityKind::Role),
+        ] {
+            let param: JiraVisibilityParam =
+                serde_json::from_value(serde_json::json!({"type": ty, "value": "x"})).unwrap();
+            assert_eq!(param.ty, kind);
+        }
+        let err = serde_json::from_value::<JiraVisibilityParam>(
+            serde_json::json!({"type": "user", "value": "alice"}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown visibility type \"user\" (expected \"group\" or \"role\")"),
+            "{err}"
+        );
+        let err = serde_json::from_value::<JiraVisibilityParam>(
+            serde_json::json!({"type": 1, "value": "alice"}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("expected a string"), "{err}");
+    }
+
+    /// The schema offers the two kinds.
+    #[test]
+    fn visibility_type_schema_lists_the_kinds() {
+        let schema = serde_json::to_value(schemars::schema_for!(JiraVisibilityKind)).unwrap();
+        let kinds: Vec<&str> = schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|kind| kind["const"].as_str())
+            .collect();
+        assert_eq!(kinds, ["group", "role"], "{schema}");
+    }
+
+    /// Builds a parameter as a client would send it.
     fn visibility_param(
         ty: &str,
         value: Option<&str>,
         identifier: Option<&str>,
     ) -> JiraVisibilityParam {
-        JiraVisibilityParam {
-            ty: ty.to_string(),
-            value: value.map(str::to_string),
-            identifier: identifier.map(str::to_string),
-        }
+        serde_json::from_value(serde_json::json!({
+            "type": ty,
+            "value": value,
+            "identifier": identifier,
+        }))
+        .unwrap()
+    }
+
+    fn to_visibility(param: &JiraVisibilityParam) -> Result<JiraVisibility> {
+        param.to_visibility("comment")
     }
 
     #[test]
-    fn parse_visibility_group() {
-        let v = parse_visibility(&visibility_param("group", Some("jira-users"), None)).unwrap();
+    fn to_visibility_group() {
+        let v = to_visibility(&visibility_param("group", Some("jira-users"), None)).unwrap();
         assert!(matches!(v.ty, JiraVisibilityType::Group));
         assert_eq!(
             v.target,
@@ -5835,8 +5972,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_visibility_group_id() {
-        let v = parse_visibility(&visibility_param("group", None, Some("0000-group-id"))).unwrap();
+    fn to_visibility_group_id() {
+        let v = to_visibility(&visibility_param("group", None, Some("0000-group-id"))).unwrap();
         assert!(matches!(v.ty, JiraVisibilityType::Group));
         assert_eq!(
             v.target,
@@ -5845,8 +5982,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_visibility_role() {
-        let v = parse_visibility(&visibility_param("role", Some("Administrators"), None)).unwrap();
+    fn to_visibility_role() {
+        let v = to_visibility(&visibility_param("role", Some("Administrators"), None)).unwrap();
         assert!(matches!(v.ty, JiraVisibilityType::Role));
         assert_eq!(
             v.target,
@@ -5855,27 +5992,57 @@ mod tests {
     }
 
     #[test]
-    fn parse_visibility_case_insensitive() {
-        let v = parse_visibility(&visibility_param("ROLE", Some("Administrators"), None)).unwrap();
-        assert!(matches!(v.ty, JiraVisibilityType::Role));
-    }
-
-    #[test]
-    fn parse_visibility_refuses_a_role_id_and_a_blank_name() {
-        let role_id = parse_visibility(&visibility_param("role", None, Some("10002"))).unwrap_err();
+    fn to_visibility_refuses_a_role_id_and_a_blank_name() {
+        let role_id = to_visibility(&visibility_param("role", None, Some("10002"))).unwrap_err();
         assert!(role_id
             .to_string()
             .contains("only a group can be given by ID"));
-        let blank = parse_visibility(&visibility_param("role", Some(""), None)).unwrap_err();
-        assert!(blank.to_string().contains("is blank"));
+        let blank = to_visibility(&visibility_param("role", Some(""), None)).unwrap_err();
+        assert_eq!(
+            blank.to_string(),
+            "the role to restrict the comment to is blank"
+        );
     }
 
     #[test]
-    fn parse_visibility_needs_exactly_one_target() {
-        let both = parse_visibility(&visibility_param("group", Some("a"), Some("b"))).unwrap_err();
-        assert!(both.to_string().contains("not both"));
-        let neither = parse_visibility(&visibility_param("group", None, None)).unwrap_err();
-        assert!(neither.to_string().contains("needs a `value`"));
+    fn to_visibility_needs_exactly_one_target() {
+        for (value, identifier) in [(Some("a"), Some("b")), (None, None)] {
+            let err = to_visibility(&visibility_param("group", value, identifier)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("a comment restricted to a group needs exactly one of a name"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn visibility_change_keeps_sets_or_removes() {
+        let role = visibility_param("role", Some("Administrators"), None);
+        assert_eq!(visibility_change("worklog", None, false).unwrap(), None);
+        assert_eq!(
+            visibility_change("worklog", None, true).unwrap(),
+            Some(JiraVisibilityChange::Remove)
+        );
+        assert_eq!(
+            visibility_change("worklog", Some(&role), false).unwrap(),
+            Some(JiraVisibilityChange::Restrict(JiraVisibility {
+                ty: JiraVisibilityType::Role,
+                target: JiraVisibilityTarget::Name("Administrators".to_string()),
+            }))
+        );
+        let err = visibility_change("worklog", Some(&role), true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "give `visibility` to restrict the worklog or `clear_visibility: true` to remove its \
+             restriction, not both"
+        );
+        let blank = visibility_param("role", Some(" "), None);
+        let err = visibility_change("worklog", Some(&blank), false).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the role to restrict the worklog to is blank"
+        );
     }
 
     // ── run_jira_bulk_create ───────────────────────────────────────────────

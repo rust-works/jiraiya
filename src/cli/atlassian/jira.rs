@@ -26,6 +26,7 @@ pub(crate) mod sprint;
 pub(crate) mod transition;
 pub(crate) mod user;
 pub(crate) mod version;
+pub(crate) mod visibility;
 pub(crate) mod watcher;
 pub(crate) mod worklog;
 pub(crate) mod write;

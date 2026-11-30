@@ -3,18 +3,18 @@
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{
-    JiraWorklogList, JiraWorklogVisibility, WorklogEstimate, WorklogEstimateMode, WorklogWrite,
+    JiraVisibilityChange, JiraWorklogList, WorklogEstimate, WorklogEstimateMode, WorklogWrite,
     WorklogWriteOptions,
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::OutputFormat;
 use crate::cli::atlassian::helpers::create_client;
-use crate::cli::atlassian::jira::comment::CliVisibilityType;
+use crate::cli::atlassian::jira::visibility::{self, VisibilityArgs, VisibilityEditArgs};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::cli::format::write_output;
 
@@ -145,41 +145,9 @@ impl From<CliEditAdjustEstimate> for WorklogEstimateMode {
     }
 }
 
-/// Restricts a worklog to a group or project role: a name goes out as
-/// `value`, a group ID as `identifier`, and a role is given by name only.
-#[derive(Args, Debug, Default)]
-pub struct VisibilityArgs {
-    /// Restricts the worklog to a group or project role. Pair with
-    /// `--visibility-value` or `--visibility-id`.
-    #[arg(long, value_enum, requires = "visibility_target")]
-    pub visibility_type: Option<CliVisibilityType>,
-
-    /// Group or project role name. Pair with `--visibility-type`.
-    #[arg(long, group = "visibility_target", requires = "visibility_type")]
-    pub visibility_value: Option<String>,
-
-    /// Group ID, instead of a name (Atlassian prefers IDs for groups). Pair
-    /// with `--visibility-type group`.
-    #[arg(long, group = "visibility_target", requires = "visibility_type")]
-    pub visibility_id: Option<String>,
-}
-
-impl VisibilityArgs {
-    /// The restriction the flags ask for, or `None` when they ask for none.
-    /// Clap guarantees a type comes with exactly one of a name or an ID;
-    /// [`JiraWorklogVisibility::new`] refuses a blank one and a role given
-    /// by ID.
-    fn into_visibility(self) -> Result<Option<JiraWorklogVisibility>> {
-        self.visibility_type
-            .map(|ty| {
-                JiraWorklogVisibility::new(ty.into(), self.visibility_value, self.visibility_id)
-            })
-            .transpose()
-    }
-}
-
 /// Adds a worklog entry to a JIRA issue.
 #[derive(Parser)]
+#[command(mut_arg("visibility_type", visibility::type_help("worklog")))]
 pub struct AddCommand {
     /// JIRA issue key (e.g., PROJ-123).
     pub key: String,
@@ -235,7 +203,10 @@ impl AddCommand {
                 self.reduce_by,
             )?,
             notify_users: !self.no_notify,
-            visibility: self.visibility.into_visibility()?,
+            visibility: self
+                .visibility
+                .into_visibility("worklog")?
+                .map(JiraVisibilityChange::Restrict),
         };
         let (client, _instance_url) = create_client()?;
         run_add_worklog(
@@ -275,6 +246,10 @@ async fn run_add_worklog(
 
 /// Edits an existing worklog entry on a JIRA issue.
 #[derive(Parser)]
+#[command(
+    mut_arg("visibility_type", visibility::type_help("worklog")),
+    mut_arg("clear_visibility", visibility::clear_help("worklog"))
+)]
 pub struct EditCommand {
     /// JIRA issue key (e.g., PROJ-123).
     pub key: String,
@@ -310,9 +285,10 @@ pub struct EditCommand {
     #[arg(long)]
     pub no_notify: bool,
 
-    /// The restriction to set; the worklog's current one is kept when omitted.
+    /// The restriction to set or remove; the worklog's current one is kept
+    /// when omitted.
     #[command(flatten)]
-    pub visibility: VisibilityArgs,
+    pub visibility: VisibilityEditArgs,
 }
 
 impl EditCommand {
@@ -326,7 +302,7 @@ impl EditCommand {
                 None,
             )?,
             notify_users: !self.no_notify,
-            visibility: self.visibility.into_visibility()?,
+            visibility: self.visibility.into_change("worklog")?,
         };
         if self.time_spent.is_none()
             && self.started.is_none()
@@ -335,7 +311,7 @@ impl EditCommand {
         {
             anyhow::bail!(
                 "Nothing to update: pass at least one of --time-spent, --started, --comment, \
-                 --visibility-type, or --adjust-estimate new."
+                 --visibility-type, --clear-visibility, or --adjust-estimate new."
             );
         }
         let comment = comment_adf(self.comment.as_deref())?;
@@ -637,7 +613,10 @@ fn format_date(date: &str) -> &str {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::atlassian::jira_types::JiraWorklog;
+    use crate::atlassian::jira_types::{
+        JiraReportedVisibility, JiraVisibility, JiraVisibilityTarget, JiraVisibilityType,
+        JiraWorklog,
+    };
 
     fn sample_worklog(
         id: &str,
@@ -1133,7 +1112,7 @@ mod tests {
             adjust_estimate: None,
             new_estimate: None,
             no_notify: false,
-            visibility: VisibilityArgs::default(),
+            visibility: VisibilityEditArgs::default(),
         }
         .execute()
         .await
@@ -1214,7 +1193,7 @@ mod tests {
                 adjust_estimate: None,
                 new_estimate: None,
                 no_notify: false,
-                visibility: VisibilityArgs::default(),
+                visibility: VisibilityEditArgs::default(),
             }),
         };
         assert!(matches!(cmd.command, WorklogSubcommands::Edit(_)));
@@ -1251,7 +1230,7 @@ mod tests {
             adjust_estimate: None,
             new_estimate: None,
             no_notify: false,
-            visibility: VisibilityArgs::default(),
+            visibility: VisibilityEditArgs::default(),
         };
         let err = cmd.execute().await.unwrap_err();
         assert!(err.to_string().contains("Nothing to update"));
@@ -1292,7 +1271,7 @@ mod tests {
                 adjust_estimate: None,
                 new_estimate: None,
                 no_notify: false,
-                visibility: VisibilityArgs::default(),
+                visibility: VisibilityEditArgs::default(),
             }),
         }
         .execute()
@@ -1623,11 +1602,10 @@ mod tests {
         assert_eq!(cmd.reduce_by.as_deref(), Some("30m"));
         assert!(cmd.no_notify);
         assert_eq!(
-            cmd.visibility.into_visibility().unwrap().unwrap(),
-            JiraWorklogVisibility {
-                ty: "group".to_string(),
-                value: None,
-                identifier: Some("0000-group-id".to_string()),
+            cmd.visibility.into_visibility("worklog").unwrap().unwrap(),
+            JiraVisibility {
+                ty: JiraVisibilityType::Group,
+                target: JiraVisibilityTarget::Id("0000-group-id".to_string()),
             }
         );
     }
@@ -1840,6 +1818,44 @@ mod tests {
         );
     }
 
+    /// `--clear-visibility` alone is something to update, and sends
+    /// `"visibility": null`; it cannot be combined with a restriction, and
+    /// `add` does not take it.
+    #[tokio::test]
+    async fn edit_clears_a_restriction_alone() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        assert!(parse(&["add", "PROJ-1", "--time-spent", "1h", "--clear-visibility"]).is_err());
+        assert!(parse(&[
+            "edit",
+            "PROJ-1",
+            "10010",
+            "--clear-visibility",
+            "--visibility-type",
+            "role",
+            "--visibility-value",
+            "Developers",
+        ])
+        .is_err());
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"visibility": null}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let edit =
+            EditCommand::try_parse_from(["edit", "PROJ-1", "10010", "--clear-visibility"]).unwrap();
+        edit.execute().await.unwrap();
+        assert_eq!(only_query(&server).await, None);
+    }
+
     /// A new remaining estimate alone is something to update: Jira applies it
     /// to a body with no fields.
     #[tokio::test]
@@ -1995,13 +2011,13 @@ mod tests {
     fn rendered_worklogs_show_a_restriction_column_when_one_is_restricted() {
         let mut restricted =
             sample_worklog("10001", "Alice", "2h", 7200, "2026-04-16", Some("Fix"));
-        restricted.visibility = Some(JiraWorklogVisibility {
+        restricted.visibility = Some(JiraReportedVisibility {
             ty: "role".to_string(),
             value: Some("Administrators".to_string()),
             identifier: Some("Administrators".to_string()),
         });
         let mut short = sample_worklog("10002", "Bob", "1h", 3600, "2026-04-16", None);
-        short.visibility = Some(JiraWorklogVisibility {
+        short.visibility = Some(JiraReportedVisibility {
             ty: "role".to_string(),
             value: Some("Dev".to_string()),
             identifier: None,

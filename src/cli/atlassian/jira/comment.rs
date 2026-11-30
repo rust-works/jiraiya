@@ -1,18 +1,17 @@
 //! CLI commands for JIRA issue comments.
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::adf_to_markdown;
-use crate::atlassian::jira_types::{
-    JiraComment, JiraVisibility, JiraVisibilityTarget, JiraVisibilityType,
-};
+use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityChange};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
+use crate::cli::atlassian::jira::visibility::{self, VisibilityArgs, VisibilityEditArgs};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Manages comments on a JIRA issue.
@@ -76,6 +75,7 @@ impl ListCommand {
 
 /// Adds a comment to a JIRA issue.
 #[derive(Parser)]
+#[command(mut_arg("visibility_type", visibility::type_help("comment")))]
 pub struct AddCommand {
     /// JIRA issue key (e.g., PROJ-123).
     pub key: String,
@@ -96,7 +96,7 @@ impl AddCommand {
     /// Reads input, converts to ADF, and posts the comment.
     pub async fn execute(self) -> Result<()> {
         let adf = parse_comment_input(self.file.as_deref(), self.format)?;
-        let visibility = self.visibility.into_visibility()?;
+        let visibility = self.visibility.into_visibility("comment")?;
 
         let (client, _instance_url) = create_client()?;
         run_add_comment(&client, &self.key, &adf, visibility.as_ref()).await
@@ -105,6 +105,10 @@ impl AddCommand {
 
 /// Edits an existing comment on a JIRA issue.
 #[derive(Parser)]
+#[command(
+    mut_arg("visibility_type", visibility::type_help("comment")),
+    mut_arg("clear_visibility", visibility::clear_help("comment"))
+)]
 pub struct EditCommand {
     /// JIRA issue key (e.g., PROJ-123).
     pub key: String,
@@ -119,69 +123,17 @@ pub struct EditCommand {
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
 
-    /// The restriction to set; the comment's current one is kept when omitted.
+    /// The restriction to set or remove; the comment's current one is kept
+    /// when omitted.
     #[command(flatten)]
-    pub visibility: VisibilityArgs,
-}
-
-/// Restricts a comment to a group or project role.
-#[derive(Args, Debug, Default)]
-pub struct VisibilityArgs {
-    /// Restricts the comment to a group or project role. Pair with
-    /// `--visibility-value` or `--visibility-id`.
-    #[arg(long, value_enum, requires = "visibility_target")]
-    pub visibility_type: Option<CliVisibilityType>,
-
-    /// Group or project role name. Pair with `--visibility-type`.
-    #[arg(long, group = "visibility_target", requires = "visibility_type")]
-    pub visibility_value: Option<String>,
-
-    /// Group ID, instead of a name (Atlassian prefers IDs for groups). Pair
-    /// with `--visibility-type group`.
-    #[arg(long, group = "visibility_target", requires = "visibility_type")]
-    pub visibility_id: Option<String>,
-}
-
-impl VisibilityArgs {
-    /// The restriction the flags ask for, or `None` when they ask for none.
-    /// Clap guarantees a type comes with exactly one of a name or an ID;
-    /// [`JiraVisibility::new`] refuses a blank one and a role given by ID.
-    fn into_visibility(self) -> Result<Option<JiraVisibility>> {
-        let Some(ty) = self.visibility_type else {
-            return Ok(None);
-        };
-        let target = match (self.visibility_value, self.visibility_id) {
-            (Some(name), _) => JiraVisibilityTarget::Name(name),
-            (None, Some(id)) => JiraVisibilityTarget::Id(id),
-            (None, None) => return Ok(None),
-        };
-        JiraVisibility::new(ty.into(), target).map(Some)
-    }
-}
-
-/// Visibility restriction kind for the CLI.
-#[derive(Copy, Clone, Debug, ValueEnum)]
-pub enum CliVisibilityType {
-    /// Restrict to a JIRA group.
-    Group,
-    /// Restrict to a project role.
-    Role,
-}
-
-impl From<CliVisibilityType> for JiraVisibilityType {
-    fn from(value: CliVisibilityType) -> Self {
-        match value {
-            CliVisibilityType::Group => Self::Group,
-            CliVisibilityType::Role => Self::Role,
-        }
-    }
+    pub visibility: VisibilityEditArgs,
 }
 
 impl EditCommand {
     /// Reads input, converts to ADF, and updates the comment.
     pub async fn execute(self) -> Result<()> {
         let adf = parse_comment_input(self.file.as_deref(), self.format)?;
-        let visibility = self.visibility.into_visibility()?;
+        let visibility = self.visibility.into_change("comment")?;
 
         let (client, _instance_url) = create_client()?;
         run_edit_comment(
@@ -330,13 +282,14 @@ pub(crate) fn comment_added_message(
     }
 }
 
-/// Updates an existing comment on an issue.
+/// Updates an existing comment on an issue, changing its restriction when
+/// `visibility` is given.
 async fn run_edit_comment(
     client: &AtlassianClient,
     key: &str,
     comment_id: &str,
     adf: &ValidatedAdfDocument,
-    visibility: Option<&JiraVisibility>,
+    visibility: Option<&JiraVisibilityChange>,
 ) -> Result<()> {
     let updated = client
         .update_comment(key, comment_id, adf, visibility)
@@ -413,7 +366,10 @@ fn format_timestamp(ts: &str) -> &str {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::atlassian::jira_types::JiraCommentVisibility;
+    use crate::atlassian::jira_types::{
+        JiraReportedVisibility, JiraVisibilityTarget, JiraVisibilityType,
+    };
+    use crate::cli::atlassian::jira::visibility::CliVisibilityType;
     use std::fs;
 
     fn sample_comment(id: &str, author: &str, body_adf: Option<serde_json::Value>) -> JiraComment {
@@ -489,19 +445,19 @@ mod tests {
     #[test]
     fn rendered_comments_show_their_restriction() {
         let mut by_name = sample_comment("10001", "Alice", None);
-        by_name.visibility = Some(JiraCommentVisibility {
+        by_name.visibility = Some(JiraReportedVisibility {
             ty: "role".to_string(),
             value: Some("Administrators".to_string()),
             identifier: Some("Administrators".to_string()),
         });
         let mut by_id = sample_comment("10002", "Bob", None);
-        by_id.visibility = Some(JiraCommentVisibility {
+        by_id.visibility = Some(JiraReportedVisibility {
             ty: "group".to_string(),
             value: None,
             identifier: Some("0000-group-id".to_string()),
         });
         let mut unnamed = sample_comment("10003", "Carol", None);
-        unnamed.visibility = Some(JiraCommentVisibility {
+        unnamed.visibility = Some(JiraReportedVisibility {
             ty: "group".to_string(),
             value: None,
             identifier: None,
@@ -523,7 +479,7 @@ mod tests {
             .unwrap()
             .get("visibility")
             .is_none());
-        comment.visibility = Some(JiraCommentVisibility {
+        comment.visibility = Some(JiraReportedVisibility {
             ty: "role".to_string(),
             value: Some("Administrators".to_string()),
             identifier: None,
@@ -716,7 +672,7 @@ mod tests {
                 comment_id: "100".to_string(),
                 file: None,
                 format: ContentFormat::Jfm,
-                visibility: VisibilityArgs::default(),
+                visibility: VisibilityEditArgs::default(),
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::Edit(_)));
@@ -735,33 +691,30 @@ mod tests {
         assert!(matches!(cmd.command, CommentSubcommands::Delete(_)));
     }
 
-    #[test]
-    fn cli_visibility_type_into_group() {
-        let mapped: JiraVisibilityType = CliVisibilityType::Group.into();
-        assert!(matches!(mapped, JiraVisibilityType::Group));
-    }
-
-    #[test]
-    fn cli_visibility_type_into_role() {
-        let mapped: JiraVisibilityType = CliVisibilityType::Role.into();
-        assert!(matches!(mapped, JiraVisibilityType::Role));
-    }
-
     // ── visibility flags ───────────────────────────────────────────
 
-    /// Parses `comment <args>` and returns the visibility it asks for: an
+    /// Parses `comment <args>` and returns the visibility change it asks
+    /// for (an add's restriction as [`JiraVisibilityChange::Restrict`]): an
     /// error from clap or from [`JiraVisibility::new`].
-    fn parsed_visibility(args: &[&str]) -> Result<Option<JiraVisibility>> {
+    fn parsed_change(args: &[&str]) -> Result<Option<JiraVisibilityChange>> {
         let cmd =
             CommentCommand::try_parse_from(std::iter::once("comment").chain(args.iter().copied()))?;
-        let args = match cmd.command {
-            CommentSubcommands::Add(add) => add.visibility,
-            CommentSubcommands::Edit(edit) => edit.visibility,
-            CommentSubcommands::List(_) | CommentSubcommands::Delete(_) => {
-                VisibilityArgs::default()
-            }
-        };
-        args.into_visibility()
+        match cmd.command {
+            CommentSubcommands::Add(add) => Ok(add
+                .visibility
+                .into_visibility("comment")?
+                .map(JiraVisibilityChange::Restrict)),
+            CommentSubcommands::Edit(edit) => edit.visibility.into_change("comment"),
+            CommentSubcommands::List(_) | CommentSubcommands::Delete(_) => Ok(None),
+        }
+    }
+
+    /// [`parsed_change`]'s restriction, refusing a removal.
+    fn parsed_visibility(args: &[&str]) -> Result<Option<JiraVisibility>> {
+        Ok(parsed_change(args)?.map(|change| match change {
+            JiraVisibilityChange::Restrict(visibility) => visibility,
+            JiraVisibilityChange::Remove => panic!("{args:?} asks for a removal"),
+        }))
     }
 
     #[test]
@@ -866,16 +819,27 @@ mod tests {
     }
 
     #[test]
-    fn into_visibility_without_a_target_is_none() {
-        // Clap never produces this; the guard keeps the conversion total.
-        let args = VisibilityArgs {
-            visibility_type: Some(CliVisibilityType::Role),
-            ..VisibilityArgs::default()
-        };
-        assert!(args.into_visibility().unwrap().is_none());
+    fn edit_clears_the_restriction_and_add_cannot() {
+        assert_eq!(
+            parsed_change(&["edit", "PROJ-1", "100", "--clear-visibility"]).unwrap(),
+            Some(JiraVisibilityChange::Remove)
+        );
+        assert!(parsed_change(&["add", "PROJ-1", "--clear-visibility"]).is_err());
+        let err = parsed_change(&[
+            "edit",
+            "PROJ-1",
+            "100",
+            "--clear-visibility",
+            "--visibility-type",
+            "role",
+            "--visibility-value",
+            "Administrators",
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot be used with"), "{err}");
     }
 
-    fn created_comment(visibility: Option<JiraCommentVisibility>) -> JiraComment {
+    fn created_comment(visibility: Option<JiraReportedVisibility>) -> JiraComment {
         JiraComment {
             visibility,
             ..sample_comment("10010", "Me", None)
@@ -895,7 +859,7 @@ mod tests {
             comment_added_message("PROJ-1", &created_comment(None), None).unwrap(),
             "Comment 10010 added to PROJ-1."
         );
-        let applied = JiraCommentVisibility {
+        let applied = JiraReportedVisibility {
             ty: "role".to_string(),
             value: Some("Administrators".to_string()),
             identifier: Some("Administrators".to_string()),
@@ -1172,9 +1136,15 @@ mod tests {
             ty: JiraVisibilityType::Role,
             target: JiraVisibilityTarget::Name("Administrators".to_string()),
         };
-        run_edit_comment(&client, "PROJ-1", "100", &adf, Some(&visibility))
-            .await
-            .unwrap();
+        run_edit_comment(
+            &client,
+            "PROJ-1",
+            "100",
+            &adf,
+            Some(&JiraVisibilityChange::Restrict(visibility)),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1436,6 +1406,44 @@ mod tests {
         }
     }
 
+    /// A server that accepts one edit of comment 100 on PROJ-1, with a body
+    /// matching `expected`.
+    async fn mount_edit(expected: serde_json::Value) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/comment/100",
+            ))
+            .and(wiremock::matchers::body_partial_json(expected))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "100", "body": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Edits comment 100 on PROJ-1 through the command, with `visibility`.
+    async fn execute_edit(visibility: VisibilityEditArgs) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        fs::write(&file, "Revised note").unwrap();
+        CommentCommand {
+            command: CommentSubcommands::Edit(EditCommand {
+                key: "PROJ-1".to_string(),
+                comment_id: "100".to_string(),
+                file: Some(file.to_str().unwrap().to_string()),
+                format: ContentFormat::Jfm,
+                visibility,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
+
     /// `comment add` sends the restriction its flags ask for.
     #[tokio::test]
     async fn comment_command_execute_add_sends_visibility() {
@@ -1476,36 +1484,28 @@ mod tests {
     #[tokio::test]
     async fn comment_command_execute_edit_sends_visibility() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .and(wiremock::matchers::path(
-                "/rest/api/3/issue/PROJ-1/comment/100",
-            ))
-            .and(wiremock::matchers::body_partial_json(serde_json::json!({
-                "visibility": {"type": "role", "value": "Administrators"}
-            })))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"id": "100", "body": null})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
+        let server = mount_edit(
+            serde_json::json!({"visibility": {"type": "role", "value": "Administrators"}}),
+        )
+        .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("note.md");
-        fs::write(&file, "Revised note").unwrap();
-        CommentCommand {
-            command: CommentSubcommands::Edit(EditCommand {
-                key: "PROJ-1".to_string(),
-                comment_id: "100".to_string(),
-                file: Some(file.to_str().unwrap().to_string()),
-                format: ContentFormat::Jfm,
-                visibility: role_args(),
-            }),
-        }
-        .execute()
-        .await
-        .unwrap();
+        execute_edit(VisibilityEditArgs {
+            restrict: role_args(),
+            clear_visibility: false,
+        })
+        .await;
+    }
+
+    /// `comment edit --clear-visibility` sends `"visibility": null`.
+    #[tokio::test]
+    async fn comment_command_execute_edit_clears_visibility() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = mount_edit(serde_json::json!({"visibility": null})).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        execute_edit(VisibilityEditArgs {
+            clear_visibility: true,
+            ..VisibilityEditArgs::default()
+        })
+        .await;
     }
 }

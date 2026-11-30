@@ -1946,6 +1946,8 @@ Options:
           Group or project role name. Pair with `--visibility-type`
       --visibility-id <VISIBILITY_ID>
           Group ID, instead of a name (Atlassian prefers IDs for groups). Pair with `--visibility-type group`
+      --clear-visibility
+          Removes the comment's restriction, so everyone who can see the issue can see it. Conflicts with `--visibility-type`
   -h, --help
           Print help (see more with '--help')
 
@@ -3425,6 +3427,8 @@ Options:
           Group or project role name. Pair with `--visibility-type`
       --visibility-id <VISIBILITY_ID>
           Group ID, instead of a name (Atlassian prefers IDs for groups). Pair with `--visibility-type group`
+      --clear-visibility
+          Removes the worklog's restriction, so everyone who can see the issue can see it. Conflicts with `--visibility-type`
   -h, --help
           Print help (see more with '--help')
 
