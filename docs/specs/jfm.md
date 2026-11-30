@@ -672,9 +672,9 @@ The URL is the link mark's `href`, which the ADF schema types as a plain
 string, so any URL is accepted: an absolute URL, a fragment such as
 `[top](#section)`, or a relative reference such as
 `[x](/wiki/spaces/ENG/overview)`. Confluence stores most fragments and relative
-references as written, and replaces an `href` it cannot keep (such as `tel:`
-or `javascript:` links, or a bare path with a space) with `#`; Jira stores any
-`href` as written.
+references as written, and replaces an `href` it cannot keep (such as
+`javascript:` links, `tel:+15551234567`, or a bare path with a space) with `#`;
+Jira stores any `href` as written.
 
 A page write, a create and a comment on Confluence warn, naming the link's text,
 when Confluence will change an `href`, and still send it as written, so a page
@@ -684,13 +684,21 @@ observed on Confluence Cloud (for a bare fragment, see below):
 - an empty `href`, or one holding a line break, a tab, U+007F, a C1 control
   character such as U+0085, the separator U+2028 or U+2029, or `<`, `>`, `|`
   or a backtick;
-- a scheme other than `http`, `https`, `mailto`, `ftp`, `ftps`, `file`, `news`,
-  `nntp`, `irc`, `smb`, `ssh`, `git`, `svn`, `feed`, `itms`, `skype`, `notes`,
-  `facetime`, `urn` and `mvn` (so `tel:`, `javascript:`, `data:`, `sftp:` and
-  `ws:` among others), or nothing after the scheme (`mailto:`);
+- a scheme other than `http`, `https`, `mailto`, `tel`, `callto`, `ftp`,
+  `ftps`, `file`, `news`, `nntp`, `irc`, `irc6`, `smb`, `ssh`, `git`, `svn`,
+  `cvs`, `feed`, `itms`, `skype`, `notes`, `facetime`, `urn` and `mvn` (so
+  `javascript:`, `data:`, `sms:`, `sftp:` and `ws:` among others, whatever
+  follows: `foo:1` and `localhost:8080` too), or nothing after the scheme
+  (`mailto:`);
+- any of those schemes but the four below followed by anything but a letter
+  or a number (of any script) or `/` (rust-works/jiraiya#303). So
+  `tel:5551234567`, `tel:1/x`, `tel:/+1` and `mailto:é1` are kept, while
+  `tel:+15551234567`, `tel:(555)1234`, `tel:%2B1`, `tel: 1` and
+  `mailto:+1@example.com` become `#`;
 - an `http`, `https`, `ftp` or `ftps` URL without `//` and a host, or whose
-  host is an IP address in brackets (`http://[::1]/`) or starts with `-`, `_`
-  or `.`;
+  host is an IP address in brackets (`http://[::1]/`) or starts with anything
+  but a letter or a number (of any script) or `/` (`http://-/`,
+  `https://_a.com/`, `https://+a.com/`);
 - an absolute URL with a backslash;
 - a character outside ASCII other than a letter, a number or a space
   (rust-works/jiraiya#278). So an invisible format character
