@@ -508,12 +508,16 @@ async fn check_priority(
     create: &ResolvedJiraCreate,
     plan: &mut CreateFields,
 ) -> Result<()> {
-    let Some(requested) = create.priority.as_deref() else {
+    // The document's priority, unless an explicit value replaced it.
+    let Some(requested) = plan
+        .fields
+        .get("priority")
+        .and_then(|value| value.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+    else {
         return Ok(());
     };
-    if !plan.fields.contains_key("priority") {
-        return Ok(());
-    }
     let names: Vec<String> = client
         .get_priorities(Some(&create.project))
         .await
@@ -521,7 +525,7 @@ async fn check_priority(
         .into_iter()
         .map(|priority| priority.name)
         .collect();
-    let found = site_spelling(requested, &names).ok_or_else(|| {
+    let found = site_spelling(&requested, &names).ok_or_else(|| {
         anyhow::anyhow!(
             "`priority: {requested}` is not a priority of project {}; use one of: {}",
             create.project,
