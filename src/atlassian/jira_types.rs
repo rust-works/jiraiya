@@ -1293,12 +1293,13 @@ pub struct JiraWorklogList {
 ///
 /// Jira takes a name as `value` and an ID as `identifier`, and refuses a body
 /// that has both. For a group, `identifier` is the group ID; for a project
-/// role it is the role name, so a role is only ever given by name. This
-/// mirrors the comment visibility rules of rust-works/jiraiya#161.
+/// role it is the role name, so a role is only ever given by name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JiraWorklogVisibility {
-    /// `"group"` or `"role"`.
-    #[serde(rename = "type")]
+    /// `"group"` or `"role"`. Jira's schema does not require it, so a listed
+    /// worklog without one reads as an empty type rather than failing the
+    /// whole listing.
+    #[serde(rename = "type", default)]
     pub ty: String,
     /// Group name or project role name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1544,6 +1545,13 @@ impl Default for WorklogWriteOptions {
 }
 
 impl WorklogWriteOptions {
+    /// Whether an update that changes none of the worklog's fields still
+    /// changes something: a restriction, or a new remaining estimate (Jira
+    /// applies `adjustEstimate=new` to a body with no fields).
+    pub fn changes_something_alone(&self) -> bool {
+        self.visibility.is_some() || matches!(self.estimate, Some(WorklogEstimate::New(_)))
+    }
+
     /// The query parameters for `write`, in the order they are sent:
     /// `notifyUsers`, then the estimate adjustment. Empty when every option
     /// is Jira's default. Refuses a visibility on a delete, which has no body.
@@ -2937,5 +2945,23 @@ mod worklog_option_tests {
         let unnamed: JiraWorklogVisibility =
             serde_json::from_value(serde_json::json!({"type": "group"})).unwrap();
         assert_eq!(unnamed.to_string(), "group ?");
+        // Jira's schema does not require `type`.
+        let untyped: JiraWorklogVisibility =
+            serde_json::from_value(serde_json::json!({"identifier": "0000"})).unwrap();
+        assert_eq!(untyped.ty, "");
+    }
+
+    #[test]
+    fn only_a_restriction_or_a_new_estimate_changes_something_alone() {
+        let with = |estimate, visibility| WorklogWriteOptions {
+            estimate,
+            notify_users: false,
+            visibility,
+        };
+        assert!(!with(None, None).changes_something_alone());
+        assert!(!with(Some(WorklogEstimate::Leave), None).changes_something_alone());
+        assert!(!with(Some(WorklogEstimate::Auto), None).changes_something_alone());
+        assert!(with(Some(WorklogEstimate::New("1d".to_string())), None).changes_something_alone());
+        assert!(with(None, Some(role("Developers"))).changes_something_alone());
     }
 }

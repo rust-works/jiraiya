@@ -125,8 +125,8 @@ impl From<CliEditAdjustEstimate> for WorklogEstimateMode {
     }
 }
 
-/// Restricts a worklog to a group or project role, with the same flags and
-/// rules as `comment add` and `comment edit`.
+/// Restricts a worklog to a group or project role: a name goes out as
+/// `value`, a group ID as `identifier`, and a role is given by name only.
 #[derive(Args, Debug, Default)]
 pub struct VisibilityArgs {
     /// Restricts the worklog to a group or project role. Pair with
@@ -298,17 +298,6 @@ pub struct EditCommand {
 impl EditCommand {
     /// Updates the worklog entry.
     pub async fn execute(self) -> Result<()> {
-        if self.time_spent.is_none()
-            && self.started.is_none()
-            && self.comment.is_none()
-            && self.visibility.visibility_type.is_none()
-        {
-            anyhow::bail!(
-                "Nothing to update: pass at least one of --time-spent, --started, --comment, \
-                 or --visibility-type."
-            );
-        }
-        let comment = comment_adf(self.comment.as_deref())?;
         let options = WorklogWriteOptions {
             estimate: WorklogEstimate::from_parts(
                 WorklogWrite::Update,
@@ -319,6 +308,17 @@ impl EditCommand {
             notify_users: !self.no_notify,
             visibility: self.visibility.into_visibility()?,
         };
+        if self.time_spent.is_none()
+            && self.started.is_none()
+            && self.comment.is_none()
+            && !options.changes_something_alone()
+        {
+            anyhow::bail!(
+                "Nothing to update: pass at least one of --time-spent, --started, --comment, \
+                 --visibility-type, or --adjust-estimate new."
+            );
+        }
+        let comment = comment_adf(self.comment.as_deref())?;
         let (client, _instance_url) = create_client()?;
         run_edit_worklog(
             &client,
@@ -417,9 +417,15 @@ impl DeleteCommand {
             visibility: None,
         };
         if !self.force || self.dry_run {
-            let prompt = format!("Delete worklog {} on {}? [y/N] ", self.worklog_id, self.key);
-            let dry_run_message =
-                format!("Would delete worklog {} on {}.", self.worklog_id, self.key);
+            let effects = delete_effects(&options);
+            let prompt = format!(
+                "Delete worklog {} on {}{effects}? [y/N] ",
+                self.worklog_id, self.key
+            );
+            let dry_run_message = format!(
+                "Would delete worklog {} on {}{effects}.",
+                self.worklog_id, self.key
+            );
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -448,6 +454,35 @@ impl DeleteCommand {
         )?;
 
         Ok(())
+    }
+}
+
+/// What a delete's options do beyond removing the worklog, for the prompt and
+/// the dry run: ` (…)`, or empty when every option is Jira's default.
+fn delete_effects(options: &WorklogWriteOptions) -> String {
+    let mut effects = Vec::new();
+    match &options.estimate {
+        None => {}
+        Some(WorklogEstimate::Auto) => {
+            effects.push("remaining estimate increased by the time removed".to_string());
+        }
+        Some(WorklogEstimate::Leave) => {
+            effects.push("remaining estimate left unchanged".to_string());
+        }
+        Some(WorklogEstimate::New(estimate)) => {
+            effects.push(format!("remaining estimate set to {estimate}"));
+        }
+        Some(WorklogEstimate::Manual(amount)) => {
+            effects.push(format!("remaining estimate increased by {amount}"));
+        }
+    }
+    if !options.notify_users {
+        effects.push("watchers not emailed".to_string());
+    }
+    if effects.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", effects.join("; "))
     }
 }
 
@@ -1633,6 +1668,100 @@ mod tests {
             only_query(&server).await.as_deref(),
             Some("notifyUsers=false&adjustEstimate=leave")
         );
+    }
+
+    /// A new remaining estimate alone is something to update: Jira applies it
+    /// to a body with no fields.
+    #[tokio::test]
+    async fn edit_sends_a_new_estimate_alone() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({})))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let WorklogSubcommands::Edit(edit) = parse(&[
+            "edit",
+            "PROJ-1",
+            "10010",
+            "--adjust-estimate",
+            "new",
+            "--new-estimate",
+            "1d",
+        ])
+        .unwrap() else {
+            panic!("expected edit");
+        };
+        edit.execute().await.unwrap();
+        assert_eq!(
+            only_query(&server).await.as_deref(),
+            Some("adjustEstimate=new&newEstimate=1d")
+        );
+    }
+
+    #[test]
+    fn delete_effects_name_every_non_default_option() {
+        let with = |estimate, notify_users| WorklogWriteOptions {
+            estimate,
+            notify_users,
+            visibility: None,
+        };
+        assert_eq!(delete_effects(&with(None, true)), "");
+        assert_eq!(
+            delete_effects(&with(Some(WorklogEstimate::Auto), true)),
+            " (remaining estimate increased by the time removed)"
+        );
+        assert_eq!(
+            delete_effects(&with(Some(WorklogEstimate::Leave), false)),
+            " (remaining estimate left unchanged; watchers not emailed)"
+        );
+        assert_eq!(
+            delete_effects(&with(Some(WorklogEstimate::New("0m".to_string())), true)),
+            " (remaining estimate set to 0m)"
+        );
+        assert_eq!(
+            delete_effects(&with(Some(WorklogEstimate::Manual("1h".to_string())), true)),
+            " (remaining estimate increased by 1h)"
+        );
+        assert_eq!(
+            delete_effects(&with(None, false)),
+            " (watchers not emailed)"
+        );
+    }
+
+    /// The dry run (and the prompt) say what the options will do.
+    #[tokio::test]
+    async fn delete_dry_run_names_the_options() {
+        let WorklogSubcommands::Delete(delete) = parse(&[
+            "delete",
+            "PROJ-1",
+            "100",
+            "--dry-run",
+            "--adjust-estimate",
+            "new",
+            "--new-estimate",
+            "0m",
+            "--no-notify",
+        ])
+        .unwrap() else {
+            panic!("expected delete");
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        delete
+            .execute_with_io(&mock_client("http://127.0.0.1:1"), &mut input, &mut output)
+            .await
+            .unwrap();
+        assert!(String::from_utf8(output).unwrap().contains(
+            "Would delete worklog 100 on PROJ-1 (remaining estimate set to 0m; watchers not \
+             emailed)."
+        ));
     }
 
     #[tokio::test]

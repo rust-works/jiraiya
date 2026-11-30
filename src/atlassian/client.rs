@@ -10725,9 +10725,10 @@ mod tests {
                                 "identifier": "Developers"
                             }
                         },
-                        {"id": "101", "timeSpentSeconds": 60}
+                        {"id": "101", "timeSpentSeconds": 60},
+                        {"id": "102", "timeSpentSeconds": 60, "visibility": {"identifier": "0000"}}
                     ],
-                    "total": 2
+                    "total": 3
                 })),
             )
             .mount(&server)
@@ -10748,6 +10749,16 @@ mod tests {
             .unwrap()
             .get("visibility")
             .is_none());
+        // A restriction without a `type` does not fail the listing.
+        assert_eq!(
+            result.worklogs[2]
+                .visibility
+                .as_ref()
+                .unwrap()
+                .identifier
+                .as_deref(),
+            Some("0000")
+        );
     }
 
     #[tokio::test]
