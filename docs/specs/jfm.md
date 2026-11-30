@@ -683,7 +683,13 @@ observed on Confluence Cloud (for a bare fragment, see below):
 
 - an empty `href`, or one holding a line break, a tab, U+007F, a C1 control
   character such as U+0085, the separator U+2028 or U+2029, or `<`, `>`, `|`
-  or a backtick;
+  or a backtick. Confluence first trims spaces, tabs and line breaks from both
+  ends of an absolute URL and keeps it as written, so `\thttps://example.com/`
+  and `tel:1\n` are kept (a carriage return is stored as a line feed, which
+  is not reported). It trims nothing else, and nothing from a relative
+  reference: `\t/wiki/x`, `a\t`, a U+007F at either end and a space outside
+  ASCII before the scheme (U+00A0 or U+3000 in `\u{a0}https://example.com/`)
+  make it `#` (rust-works/jiraiya#314);
 - a scheme other than `http`, `https`, `mailto`, `tel`, `callto`, `ftp`,
   `ftps`, `file`, `news`, `nntp`, `irc`, `irc6`, `smb`, `ssh`, `git`, `svn`,
   `cvs`, `feed`, `itms`, `skype`, `notes`, `facetime`, `urn` and `mvn` (so

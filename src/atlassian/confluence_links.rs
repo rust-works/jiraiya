@@ -22,11 +22,12 @@
 //! (rust-works/jiraiya#204), with every format character, every noncharacter
 //! and a sample of every other category of character outside ASCII
 //! (rust-works/jiraiya#278), with some 400 bare fragments sent through every
-//! kind of request (rust-works/jiraiya#292), and with some 330 schemes and
-//! every ASCII character right after a scheme or as the first of a host
-//! (rust-works/jiraiya#303). An `href` it does not recognise is taken to be
-//! kept, so a form it misses goes unreported rather than being reported
-//! wrongly.
+//! kind of request (rust-works/jiraiya#292), with some 330 schemes and every
+//! ASCII character right after a scheme or as the first of a host
+//! (rust-works/jiraiya#303), and with whitespace and control characters at
+//! either end of an address (rust-works/jiraiya#314). An `href` it does not
+//! recognise is taken to be kept, so a form it misses goes unreported rather
+//! than being reported wrongly.
 //!
 //! A control character that XML 1.0 forbids is different: in an `href`, a
 //! link's `title` or another attribute, Confluence refuses the whole body with
@@ -466,9 +467,10 @@ fn unkept_character(href: &str) -> Option<Cow<'static, str>> {
 /// The byte range of an absolute `href`'s host (with any user and port), or
 /// `None` when it has no `//` after its scheme.
 fn host_range(href: &str) -> Option<std::ops::Range<usize>> {
-    let (scheme, rest) = split_scheme(href)?;
+    let lead = href.len() - href.trim_start_matches(is_trimmed_from_address).len();
+    let (scheme, rest) = split_scheme(&href[lead..])?;
     rest.strip_prefix("//")?;
-    let start = scheme.len() + "://".len();
+    let start = lead + scheme.len() + "://".len();
     let end = href[start..]
         .find(['/', '?', '#'])
         .map_or(href.len(), |at| start + at);
@@ -498,11 +500,15 @@ fn and_list(items: &[String]) -> String {
 /// Why Confluence replaces `href` with `#` for its form, or `None` when its
 /// form is one Confluence keeps.
 fn known_reason(href: &str) -> Option<Cow<'static, str>> {
-    let trimmed = href.trim();
-    if trimmed.is_empty() {
+    if href.trim().is_empty() {
         return Some(Cow::Borrowed("it is empty"));
     }
-    if href
+    let trimmed = href.trim_matches(is_trimmed_from_address);
+    let absolute = split_scheme(trimmed);
+    // Confluence trims an absolute address before checking it, so only its
+    // ends may hold a tab or a line break.
+    let checked = if absolute.is_some() { trimmed } else { href };
+    if checked
         .chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
     {
@@ -513,7 +519,16 @@ fn known_reason(href: &str) -> Option<Cow<'static, str>> {
     if href.contains(['<', '>', '|', '`']) {
         return Some(Cow::Borrowed("it holds `<`, `>`, `|` or a backtick"));
     }
-    let Some((scheme, rest)) = split_scheme(trimmed) else {
+    let Some((scheme, rest)) = absolute else {
+        if split_scheme(href.trim_start()).is_some() {
+            // Only a space Confluence does not trim, such as U+00A0, is
+            // before the scheme.
+            let c = trimmed.chars().next()?;
+            return Some(Cow::Owned(format!(
+                "it starts with {}, a space Confluence does not trim before a scheme; remove it",
+                char_name(c)
+            )));
+        }
         return relative_reason(href).map(Cow::Borrowed);
     };
     let scheme = scheme.to_ascii_lowercase();
@@ -551,6 +566,19 @@ fn known_reason(href: &str) -> Option<Cow<'static, str>> {
         return Some(Cow::Borrowed("it holds a backslash"));
     }
     None
+}
+
+/// Whether Confluence trims `c` from either end of an `href` before reading
+/// it as an absolute address: a space, a tab, a line feed or a carriage
+/// return (rust-works/jiraiya#314). It keeps the `href` as written, so
+/// `\thttps://example.com/\n` is kept, but stores a carriage return as a line
+/// feed. Java's `trim` also removes the other characters up to U+0020, but
+/// Confluence refuses a body that holds one ([`check_control_characters`]).
+/// It does not trim a space outside ASCII, such as U+00A0, and a relative
+/// `href` is not trimmed: `\t/wiki/x` and `\u{a0}https://example.com/`
+/// become `#`.
+fn is_trimmed_from_address(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 /// Whether Confluence keeps an absolute `href` whose part after the scheme
@@ -710,9 +738,10 @@ mod tests {
     /// The kinds of request, each of which Confluence Cloud was probed with.
     const WRITES: [LinkWrite; 3] = [LinkWrite::Create, LinkWrite::Update, LinkWrite::Comment];
 
-    /// `href`s Confluence Cloud stored as sent, read back from a test page
-    /// created with them, a page updated with them and a comment. Bare
-    /// fragments are in [`FRAGMENTS`].
+    /// `href`s Confluence Cloud stored as sent (but for a carriage return,
+    /// stored as a line feed), read back from a test page created with them,
+    /// a page updated with them and a comment. Bare fragments are in
+    /// [`FRAGMENTS`].
     const KEPT: &[&str] = &[
         "/wiki/spaces/X/pages/1",
         "relative/path.html",
@@ -889,6 +918,47 @@ mod tests {
         "irc://%h/x",
         "tel://.h/x",
         "file://~h/x",
+        // rust-works/jiraiya#314: Confluence trims a space, a tab or a line
+        // break from either end of an absolute address before checking it.
+        // It stores a carriage return as a line feed, which is not reported.
+        "\thttps://example.com/",
+        "https://example.com/\t",
+        "\nhttps://example.com/",
+        "https://example.com/\n",
+        "\rhttps://example.com/",
+        "https://example.com/\r",
+        "\r\nhttps://example.com/",
+        "https://example.com/\r\n",
+        "\nhttps://example.com/\r",
+        "\t\n https://example.com/",
+        " \thttps://example.com/ \n",
+        "\t\thttps://example.com/x\t\t",
+        "\thttps://example.com",
+        "https://example.com\t",
+        "https://example.com:8080\n",
+        "\thttps://example.com/a b",
+        "\tHTTPS://EXAMPLE.COM/",
+        "\ttel:1",
+        "tel:1\t",
+        "\ntel:1",
+        "tel:1\n",
+        "\tmailto:a@example.com",
+        "mailto:a@example.com\n",
+        "\tfile:///x",
+        "file:///x\r",
+        "\tssh://h",
+        "ssh://h\n",
+        "\turn:1",
+        "urn:1\t",
+        // A space outside ASCII is kept at the end of an absolute address,
+        // as anywhere after its scheme.
+        "https://example.com/\u{a0}",
+        "https://example.com/\u{3000}",
+        "https://example.com/\u{2003}",
+        "https://example.com/\u{1680}",
+        "https://example.com/\u{2007}",
+        "https://example.com/\u{202f}",
+        "tel:1\u{a0}",
     ];
 
     /// `href`s Confluence Cloud stored as `#`, read back from a test page
@@ -1181,6 +1251,75 @@ mod tests {
         "https://\u{2014}a.com/",
         "ftp://*a.com/",
         "ftp://]a.com/",
+        // rust-works/jiraiya#314: Confluence trims only a space, a tab or a
+        // line break from the ends of an absolute address, keeps none inside
+        // it, and trims nothing from a relative one.
+        "\u{7f}https://example.com/",
+        "https://example.com/\u{7f}",
+        "\u{85}https://example.com/",
+        "https://example.com/\u{85}",
+        "\u{9f}https://example.com/",
+        "https://example.com/\u{9f}",
+        "\u{2028}https://example.com/",
+        "https://example.com/\u{2028}",
+        "\u{2029}https://example.com/",
+        "https://example.com/\u{2029}",
+        "https://example.com/\u{feff}",
+        "\u{200b}https://example.com/",
+        "https://example.com/\u{200b}",
+        "\u{180e}https://example.com/",
+        "https://example.com/\u{180e}",
+        "\u{a0}https://example.com/",
+        "\u{3000}https://example.com/",
+        "\u{2003}https://example.com/",
+        "\u{1680}https://example.com/",
+        "\u{2007}https://example.com/",
+        "\u{202f}https://example.com/",
+        "\u{a0}tel:1",
+        "\u{3000}tel:1",
+        "\u{7f}tel:1",
+        "tel:1\u{7f}",
+        "\thttps://example.com/a\tb",
+        "https:\t//example.com/",
+        "https://\texample.com/",
+        "https\t://example.com/",
+        "mailto:\ta@example.com",
+        "tel:\t1",
+        "\tfoo:1",
+        "foo:1\t",
+        "\tjavascript:alert(1)",
+        "\ttel:",
+        "tel:\t",
+        "\thttps://",
+        "https://\t",
+        "\ttel:+1",
+        "\thttps://-a.com/",
+        "\thttps://example.com/a\\b",
+        "\thttps://example.com/a|b",
+        "\thttps://ex\u{2014}ample.com/",
+        "\t/wiki/x",
+        "/wiki/x\t",
+        "a\t",
+        "\ta",
+        "\n/wiki/x",
+        "/wiki/x\n",
+        "\r/wiki/x",
+        "/wiki/x\r",
+        "\t?q=1",
+        "?q=1\n",
+        "\t//example.com/x",
+        "//example.com/x\t",
+        "\t#x",
+        "\n#x",
+        " /wiki/x",
+        "/wiki/x ",
+        "\u{a0}/wiki/x",
+        "/wiki/x\u{a0}",
+        "\t",
+        "\n",
+        " \t ",
+        "\texample.com",
+        "example.com\n",
     ];
 
     /// What Confluence Cloud stored for a bare fragment.
@@ -1585,6 +1724,14 @@ mod tests {
         for (href, reason) in [
             ("", "it is empty"),
             ("a\nb", "control character"),
+            ("\thttps://example.com/a\tb", "control character"),
+            (
+                "\u{a0}https://example.com/",
+                "it starts with U+00A0, a space Confluence does not trim before a scheme; \
+                 remove it",
+            ),
+            ("\u{3000}tel:1", "it starts with U+3000,"),
+            ("\u{a0}/wiki/x", "`%20`"),
             ("a|b", "`|`"),
             ("foo:1", "no link of that scheme"),
             (
@@ -1626,6 +1773,7 @@ mod tests {
                  percent-encoded",
             ),
             ("https://ex\u{ad}ample.com", "remove it, since a host"),
+            ("\t https://ex\u{ad}ample.com/\n", "remove it, since a host"),
             ("https://ex\u{ad}ample.com?q", "remove it, since a host"),
             (
                 "https://example.com?q=\u{ad}",
