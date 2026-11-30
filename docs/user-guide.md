@@ -1745,7 +1745,9 @@ eng/
   leaves it, `overwrite` replaces it.
 - `--resume` skips pages whose files are already there and restores deleted
   pages and attachments. It does not fetch a skipped page again because the page
-  changed on the site.
+  changed on the site. `manifest.json` separates paths with `/` on every
+  platform, so a download started on Windows resumes on macOS or Linux, and the
+  reverse.
 - `--concurrency` (default 8) limits parallel requests. `--max-depth 0`, the
   default, is unlimited.
 - The command downloads all it can, then fails if any page or requested
