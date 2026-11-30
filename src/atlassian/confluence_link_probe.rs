@@ -625,6 +625,24 @@ mod tests {
     }
 
     #[test]
+    fn a_mismatch_passes_on_a_failed_write() {
+        /// A writer that takes nothing.
+        struct Refusing;
+        impl fmt::Write for Refusing {
+            fn write_str(&mut self, _: &str) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+        let mismatch = Mismatch {
+            write: LinkWrite::Create,
+            href: "/a",
+            expected: Stored::Kept,
+            stored: StoredHref::Missing,
+        };
+        assert!(fmt::write(&mut Refusing, format_args!("{mismatch}")).is_err());
+    }
+
+    #[test]
     fn a_scrubbed_error_names_the_page_by_its_title() {
         let e = anyhow::anyhow!("Page 5550001 not found").context("Failed to read the probe page");
         assert_eq!(
