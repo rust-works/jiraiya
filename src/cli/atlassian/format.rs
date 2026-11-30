@@ -26,10 +26,11 @@ use crate::atlassian::confluence_types::{
     ConfluenceUserSearchResults,
 };
 use crate::atlassian::jira_types::{
-    AgileBoardConfig, AgileBoardList, AgileIssueResults, AgileSprint, AgileSprintList, CreateMeta,
-    JiraDevStatus, JiraDevStatusSummary, JiraIssueCount, JiraProjectDetails, JiraProjectList,
-    JiraProjectVersionList, JiraSearchResult, JiraUserGetResults, JiraUserSearchResults,
-    JiraVersionDetails, JiraVotes, JiraWatcherList, JiraWorklogList,
+    AgileBoardConfig, AgileBoardList, AgileEpicList, AgileIssueResults, AgileSprint,
+    AgileSprintList, CreateMeta, JiraDevStatus, JiraDevStatusSummary, JiraIssueCount,
+    JiraProjectDetails, JiraProjectList, JiraProjectVersionList, JiraSearchResult,
+    JiraUserGetResults, JiraUserSearchResults, JiraVersionDetails, JiraVotes, JiraWatcherList,
+    JiraWorklogList,
 };
 
 /// Output/input format for Atlassian content (read/write/create commands).
@@ -96,6 +97,12 @@ impl JsonlSerialize for AgileBoardList {
 impl JsonlSerialize for AgileSprintList {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.sprints.iter(), out)
+    }
+}
+
+impl JsonlSerialize for AgileEpicList {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.epics.iter(), out)
     }
 }
 

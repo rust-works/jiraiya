@@ -6,7 +6,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::{AgileBoardConfig, AgileBoardList, RankPosition};
+use crate::atlassian::jira_types::{
+    AgileBoardColumnStatus, AgileBoardConfig, AgileBoardList, AgileEpicList, RankPosition,
+};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results, RankArgs};
@@ -34,6 +36,8 @@ pub enum BoardSubcommands {
     Backlog(BacklogCommand),
     /// Shows a board's columns, filter, estimation and rank field (mirrors the `jira_board_config` MCP tool).
     Config(ConfigCommand),
+    /// Lists the epics on a board (mirrors the `jira_board_epics` MCP tool).
+    Epics(EpicsCommand),
     /// Moves issues from a board's backlog onto the board (mirrors the `jira_board_add` MCP tool).
     Add(AddCommand),
 }
@@ -46,6 +50,7 @@ impl BoardCommand {
             BoardSubcommands::Issues(cmd) => cmd.execute().await,
             BoardSubcommands::Backlog(cmd) => cmd.execute().await,
             BoardSubcommands::Config(cmd) => cmd.execute().await,
+            BoardSubcommands::Epics(cmd) => cmd.execute().await,
             BoardSubcommands::Add(cmd) => cmd.execute().await,
         }
     }
@@ -185,6 +190,43 @@ impl ConfigCommand {
     }
 }
 
+/// Lists the epics on a board.
+#[derive(Parser)]
+pub struct EpicsCommand {
+    /// Board ID.
+    #[arg(long)]
+    pub board_id: u64,
+
+    /// List only the epics that are done (`true`) or not done (`false`);
+    /// omit for all.
+    #[arg(long, value_name = "BOOL")]
+    pub done: Option<bool>,
+
+    /// Maximum number of results, 0 for unlimited (default: 50).
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl EpicsCommand {
+    /// Fetches and displays the board's epics.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_board_epics(
+            &client,
+            self.board_id,
+            self.done,
+            self.limit,
+            &self.output,
+            &mut std::io::stdout(),
+        )
+        .await
+    }
+}
+
 /// Moves issues from a board's backlog onto the board: into the board's issue
 /// list, or for a kanban board with a backlog, into its first column.
 #[derive(Parser)]
@@ -288,6 +330,22 @@ async fn run_board_config(
         return Ok(());
     }
     write_board_config(&config, out)
+}
+
+/// Fetches and displays the epics on a board.
+async fn run_board_epics(
+    client: &AtlassianClient,
+    board_id: u64,
+    done: Option<bool>,
+    limit: u32,
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let epics = client.get_board_epics(board_id, done, limit).await?;
+    if write_output(&epics, output, out)? {
+        return Ok(());
+    }
+    write_epics(&epics, out)
 }
 
 /// Moves issues from a board's backlog onto the board and reports the result.
@@ -395,8 +453,69 @@ fn write_board_config(config: &AgileBoardConfig, out: &mut dyn Write) -> Result<
             column.name,
             limit(column.min),
             limit(column.max),
-            column.status_ids.join(",")
+            column
+                .statuses
+                .iter()
+                .map(status_label)
+                .collect::<Vec<_>>()
+                .join(", ")
         )?;
+    }
+    Ok(())
+}
+
+/// A column status as `Name (ID)`, or the bare ID when it has no name.
+fn status_label(status: &AgileBoardColumnStatus) -> String {
+    match &status.name {
+        Some(name) => format!("{name} ({})", status.id),
+        None => status.id.clone(),
+    }
+}
+
+/// Writes a board's epics as a table: ID, key, whether done, and the title.
+fn write_epics(epics: &AgileEpicList, out: &mut dyn Write) -> Result<()> {
+    if epics.epics.is_empty() {
+        writeln!(out, "No epics found.")?;
+        return Ok(());
+    }
+    // Widths count characters, as `{:<width$}` pads by characters.
+    let id_width = epics
+        .epics
+        .iter()
+        .map(|e| e.id.to_string().len())
+        .max()
+        .unwrap_or(0)
+        .max("ID".len());
+    let key_width = epics
+        .epics
+        .iter()
+        .map(|e| e.key.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("KEY".len());
+    writeln!(
+        out,
+        "{:<id_width$}  {:<key_width$}  DONE  TITLE",
+        "ID", "KEY"
+    )?;
+    writeln!(
+        out,
+        "{}  {}  ----  -----",
+        "-".repeat(id_width),
+        "-".repeat(key_width)
+    )?;
+    for epic in &epics.epics {
+        writeln!(
+            out,
+            "{:<id_width$}  {:<key_width$}  {:<4}  {}",
+            epic.id,
+            epic.key,
+            if epic.done { "yes" } else { "no" },
+            epic.title()
+        )?;
+    }
+    if let Some(note) = epics.truncation_note() {
+        writeln!(out, "\n{note}")?;
     }
     Ok(())
 }
@@ -460,8 +579,8 @@ fn print_boards(result: &AgileBoardList) {
 mod tests {
     use super::*;
     use crate::atlassian::jira_types::{
-        AgileBoard, AgileBoardColumn, AgileBoardConfigLocation, AgileBoardEstimation, JiraIssue,
-        JiraSearchResult,
+        AgileBoard, AgileBoardColumn, AgileBoardConfigLocation, AgileBoardEstimation, AgileEpic,
+        JiraIssue, JiraSearchResult,
     };
     use crate::test_support::failing_io::assert_every_write_failure_propagates;
 
@@ -859,6 +978,26 @@ mod tests {
             )
             .mount(server)
             .await;
+        // Status 10012 is not in Jira's status list.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/status"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"id": "10010", "name": "To Do", "statusCategory": {"key": "new"}},
+                    {"id": "10011", "name": "In Progress",
+                     "statusCategory": {"key": "indeterminate"}}
+                ])),
+            )
+            .mount(server)
+            .await;
+    }
+
+    fn bare_status(id: &str) -> AgileBoardColumnStatus {
+        AgileBoardColumnStatus {
+            id: id.into(),
+            name: None,
+            category: None,
+        }
     }
 
     #[tokio::test]
@@ -886,8 +1025,8 @@ mod tests {
              \n\
              COLUMN       MIN  MAX  STATUSES\n\
              -----------  ---  ---  --------\n\
-             To Do        -    -    10010\n\
-             In Progress  -    3    10011,10012\n"
+             To Do        -    -    To Do (10010)\n\
+             In Progress  -    3    In Progress (10011), 10012\n"
         );
     }
 
@@ -907,7 +1046,9 @@ mod tests {
         .unwrap();
         let yaml = String::from_utf8(out).unwrap();
         assert!(yaml.contains("rank_field_id: 10019"), "{yaml}");
-        assert!(yaml.contains("status_ids:"), "{yaml}");
+        assert!(yaml.contains("statuses:"), "{yaml}");
+        assert!(yaml.contains("name: In Progress"), "{yaml}");
+        assert!(yaml.contains("category: indeterminate"), "{yaml}");
     }
 
     #[test]
@@ -921,7 +1062,7 @@ mod tests {
             sub_query: None,
             columns: vec![AgileBoardColumn {
                 name: "Готово".into(),
-                status_ids: vec!["1".into()],
+                statuses: vec![bare_status("1")],
                 min: None,
                 max: Some(1000),
             }],
@@ -1077,7 +1218,7 @@ mod tests {
             sub_query: Some("resolution = EMPTY".into()),
             columns: vec![AgileBoardColumn {
                 name: "To Do".into(),
-                status_ids: vec!["1".into()],
+                statuses: vec![bare_status("1")],
                 min: Some(1),
                 max: None,
             }],
@@ -1091,6 +1232,157 @@ mod tests {
             ..bare_config()
         };
         assert_every_write_failure_propagates(|out| write_board_config(&config, out));
+    }
+
+    fn epic(id: u64, key: &str, name: Option<&str>, summary: &str, done: bool) -> AgileEpic {
+        AgileEpic {
+            id,
+            key: key.into(),
+            name: name.map(String::from),
+            summary: Some(summary.into()),
+            color: None,
+            done,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_board_epics_prints_a_table_from_the_request() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/3/epic"))
+            .and(wiremock::matchers::query_param("done", "false"))
+            .and(wiremock::matchers::query_param("maxResults", "1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": false,
+                    "values": [{"id": 11, "key": "PROJ-1", "name": "", "summary": "Checkout",
+                                "done": false}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut out = Vec::new();
+        run_board_epics(
+            &mock_client(&server.uri()),
+            3,
+            Some(false),
+            1,
+            &OutputFormat::Table,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "ID  KEY     DONE  TITLE\n\
+             --  ------  ----  -----\n\
+             11  PROJ-1  no    Checkout\n\
+             \n\
+             Showing the first 1 epics; more match. Raise --limit, or pass 0 for all, to see more.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_board_epics_writes_jsonl_and_reports_errors() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/3/epic"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": true,
+                    "values": [
+                        {"id": 11, "key": "PROJ-1", "name": "Checkout", "done": true},
+                        {"id": 12, "key": "PROJ-2", "summary": "Search", "done": false}
+                    ]
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/9/epic"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        let mut out = Vec::new();
+        run_board_epics(&client, 3, None, 50, &OutputFormat::Jsonl, &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<serde_json::Value> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert_eq!(lines[0]["key"], "PROJ-1");
+        assert_eq!(lines[0]["done"], true);
+        assert_eq!(lines[1]["summary"], "Search");
+
+        let err = run_board_epics(&client, 9, None, 50, &OutputFormat::Table, &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    #[test]
+    fn write_epics_sizes_columns_and_says_when_there_are_none() {
+        let list = AgileEpicList {
+            epics: vec![
+                epic(7, "P-1", Some("Ünïcode"), "ignored", true),
+                epic(12345, "PROJ-10", None, "By summary", false),
+            ],
+            total: 2,
+            has_more: false,
+        };
+        let mut out = Vec::new();
+        write_epics(&list, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "ID     KEY      DONE  TITLE\n\
+             -----  -------  ----  -----\n\
+             7      P-1      yes   Ünïcode\n\
+             12345  PROJ-10  no    By summary\n"
+        );
+
+        let empty = AgileEpicList {
+            epics: vec![],
+            total: 0,
+            has_more: false,
+        };
+        let mut out = Vec::new();
+        write_epics(&empty, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "No epics found.\n");
+    }
+
+    #[test]
+    fn write_epics_propagates_every_write_failure() {
+        let list = AgileEpicList {
+            epics: vec![epic(1, "P-1", Some("One"), "One", false)],
+            total: 2,
+            has_more: true,
+        };
+        let empty = AgileEpicList {
+            epics: vec![],
+            total: 0,
+            has_more: false,
+        };
+        assert_every_write_failure_propagates(|out| write_epics(&empty, out));
+        assert_every_write_failure_propagates(|out| write_epics(&list, out));
+    }
+
+    #[test]
+    fn epics_command_parses_done_and_rejects_anything_but_a_bool() {
+        let cmd =
+            EpicsCommand::try_parse_from(["epics", "--board-id", "3", "--done", "true"]).unwrap();
+        assert_eq!((cmd.board_id, cmd.done, cmd.limit), (3, Some(true), 50));
+        let cmd = EpicsCommand::try_parse_from(["epics", "--board-id", "3"]).unwrap();
+        assert_eq!(cmd.done, None);
+        assert!(
+            EpicsCommand::try_parse_from(["epics", "--board-id", "3", "--done", "yes"]).is_err()
+        );
     }
 
     #[tokio::test]
