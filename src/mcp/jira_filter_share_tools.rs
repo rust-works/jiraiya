@@ -81,7 +81,8 @@ pub struct FilterShareAddParams {
     /// Shares with this group, by ID.
     #[serde(default)]
     pub group_id: Option<String>,
-    /// Shares with this user (account ID, from `jira_user_search`).
+    /// Shares with this user (account ID, or on Server/Data Center a user
+    /// name, from `jira_user_search`).
     #[serde(default)]
     pub account_id: Option<String>,
     /// `true` shares with every logged-in user.
@@ -364,11 +365,11 @@ impl JiraiyaServer {
     #[tool(
         description = "Share a saved JIRA filter (by `filter_id`) with exactly one of: \
                        `project` (key or ID; add `role`, a name or ID, for one project role), \
-                       `group` (name), `group_id`, `account_id` (a user, from \
-                       `jira_user_search`), `authenticated: true` (every logged-in user) or \
-                       `global: true` (everyone; most sites refuse it). `edit: true` lets the \
-                       target edit the filter instead (not `authenticated` or `global`). Only \
-                       the owner can. Returns YAML for all of the filter's share (or edit) \
+                       `group` (name), `group_id` (Cloud only), `account_id` (a user, from \
+                       `jira_user_search`; a user name on Server/Data Center), \
+                       `authenticated: true` (every logged-in user) or `global: true` \
+                       (everyone; most sites refuse it). `edit: true` lets the target edit the \
+                       filter instead (not `authenticated` or `global`). Only the owner can. Returns YAML for all of the filter's share (or edit) \
                        permissions, renumbered. Mirrors `jiraiya jira filter share add`.",
         annotations(
             title = "Share Jira filter",
@@ -395,7 +396,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Remove one share permission (`permission_id`, from \
                        `jira_filter_share_list`) from a saved JIRA filter (`filter_id`), or one \
-                       edit permission with `edit: true`. Only the owner can. Pass `confirm: true` to authorise — without it the tool \
+                       edit permission with `edit: true` (on Server/Data Center that removes \
+                       the target's whole share, view included). Only the owner can. Pass `confirm: true` to authorise — without it the tool \
                        refuses and makes no API call. Fails, removing nothing, when the filter \
                        has no such permission (IDs change whenever its shares change). Returns \
                        YAML `{status: ok, shared_with (or editable_by), removed}`. Mirrors \

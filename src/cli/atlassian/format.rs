@@ -407,6 +407,8 @@ mod tests {
     fn sample_user(name: &str) -> JiraUser {
         JiraUser {
             account_id: name.to_string(),
+            name: None,
+            key: None,
             display_name: name.to_string(),
             email_address: None,
         }
@@ -753,6 +755,8 @@ mod tests {
             users: vec![
                 JiraUserSearchResult {
                     account_id: "u1".to_string(),
+                    name: None,
+                    key: None,
                     display_name: Some("Alice".to_string()),
                     email_address: Some("alice@example.com".to_string()),
                     active: true,
@@ -760,6 +764,8 @@ mod tests {
                 },
                 JiraUserSearchResult {
                     account_id: "u2".to_string(),
+                    name: None,
+                    key: None,
                     display_name: None,
                     email_address: None,
                     active: false,
@@ -781,6 +787,8 @@ mod tests {
             users: vec![
                 JiraUserRecord {
                     account_id: "u1".to_string(),
+                    name: None,
+                    key: None,
                     display_name: Some("Alice".to_string()),
                     email_address: Some("alice@example.com".to_string()),
                     active: Some(true),
@@ -789,6 +797,8 @@ mod tests {
                 },
                 JiraUserRecord {
                     account_id: "bad".to_string(),
+                    name: None,
+                    key: None,
                     display_name: None,
                     email_address: None,
                     active: None,

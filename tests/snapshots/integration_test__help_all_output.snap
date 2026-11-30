@@ -2599,7 +2599,7 @@ Options:
       --role <ROLE>        Shares with this role (name or ID) of `--project` instead of the whole project
       --group <NAME>       Shares with this group, by name
       --group-id <ID>      Shares with this group, by ID
-      --user <ACCOUNT_ID>  Shares with this user (an account ID, from `jira user search`)
+      --user <ACCOUNT_ID>  Shares with this user (an account ID, or on Server/Data Center a user name, from `jira user search`)
       --authenticated      Shares with every logged-in user
       --global             Shares with everyone, including anonymous users (most sites refuse it)
       --edit               Lets the target edit the filter (and so see it) instead of only see it
@@ -2651,7 +2651,7 @@ Arguments:
   <PERMISSION_ID>  Share permission ID (from `filter share list`), or edit permission ID with `--edit` (from `filter share list --edit`). Jira renumbers a filter's permissions whenever they change
 
 Options:
-      --edit     Removes an edit permission instead of a share
+      --edit     Removes an edit permission instead of a share. On Server/Data Center an edit permission is a share that also lets edit, so the target loses the view it gave too
       --force    Skips the confirmation prompt
       --dry-run  Prints what would be removed without changing anything
   -h, --help     Print help
@@ -2978,7 +2978,7 @@ Lists priorities, or those of one project (mirrors the `jira_priority_list` MCP 
 Usage: list [OPTIONS]
 
 Options:
-      --project <PROJECT>  Only the priorities of this project (e.g., "PROJ"). Jira Cloud only: refused on Server and Data Center
+      --project <PROJECT>  Only the priorities of this project (e.g., "PROJ"). On Server and Data Center this needs Data Center 9 or later
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help               Print help (see more with '--help')
 
@@ -3371,7 +3371,7 @@ Usage: user <COMMAND>
 
 Commands:
   search      Searches JIRA users by the start of a word in their display name, or by email (mirrors the `jira_user_search` MCP tool)
-  get         Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
+  get         Resolves account IDs (user names on Server/Data Center) to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
   assignable  Lists the users who can be assigned an issue, or new issues in one or more projects (mirrors the `jira_user_assignable` MCP tool)
   help        Print this message or the help of the given subcommand(s)
 
@@ -3391,7 +3391,7 @@ Options:
       --issue <KEY>      The issue to assign (e.g. `PROJ-123`)
       --project <KEY>    The project of a new issue, by key (case-sensitive). Several comma-separated keys list the users who can be assigned issues in those projects
       --query <QUERY>    Search text, matched like `jira user search`'s. Without it, every assignable user is listed
-      --account-id <ID>  Checks one account: it is listed only if it can be assigned. This is how to check an app account, which Jira leaves out of the list
+      --account-id <ID>  Checks one account: it is listed only if it can be assigned. This is how to check an app account, which Jira leaves out of the list. On Server/Data Center, give a user name
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
@@ -3399,14 +3399,14 @@ Options:
 
 ================================================================================
 
-jiraiya jira user get - Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
+jiraiya jira user get - Resolves account IDs (user names on Server/Data Center) to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
 
-Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
+Resolves account IDs (user names on Server/Data Center) to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
 
 Usage: get [OPTIONS] --account-id <ACCOUNT_ID>
 
 Options:
-      --account-id <ACCOUNT_ID>  Account ID to resolve (repeat for a bulk lookup). Unknown or deactivated IDs are returned as a stub record with an `error` field rather than failing the whole batch
+      --account-id <ACCOUNT_ID>  Account ID to resolve (repeat for a bulk lookup), or on Server/Data Center a user name. Unknown or deactivated IDs are returned as a stub record with an `error` field rather than failing the whole batch
   -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                     Print help (see more with '--help')
 
@@ -3420,7 +3420,7 @@ Searches JIRA users by the start of a word in their display name, or by email (m
 Usage: search [OPTIONS] --query <QUERY>
 
 Options:
-      --query <QUERY>    Search text. Jira matches it against the start of each word of a display name (`al` finds "Alice Smith", `lic` does not); a full email address also finds its user. It is not a general substring search
+      --query <QUERY>    Search text. Jira matches it against the start of each word of a display name (`al` finds "Alice Smith", `lic` does not); a full email address also finds its user. It is not a general substring search. Server and Data Center match the start of a user name, display name or email
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
@@ -3724,7 +3724,7 @@ Arguments:
   <KEY>  Issue key (e.g., "PROJ-123")
 
 Options:
-      --user <USER>  Account ID of the user to add (not a name or email: `jira user search` finds one)
+      --user <USER>  Account ID of the user to add, or on Server/Data Center their user name (not a display name or email: `jira user search` finds one)
   -h, --help         Print help
 
 
@@ -3756,7 +3756,7 @@ Arguments:
   <KEY>  Issue key (e.g., "PROJ-123")
 
 Options:
-      --user <USER>  Account ID of the user to remove (not a name or email: `jira user search` finds one)
+      --user <USER>  Account ID of the user to remove, or on Server/Data Center their user name (not a display name or email: `jira user search` finds one)
       --force        Skips the confirmation prompt
       --dry-run      Prints what would be removed without making any API calls
   -h, --help         Print help

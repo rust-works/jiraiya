@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use std::io::{self, BufRead, Write};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::JiraWatcherList;
+use crate::atlassian::jira_types::{named_by_user_name, JiraWatcherList};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
@@ -77,8 +77,8 @@ pub struct AddCommand {
     /// Issue key (e.g., "PROJ-123").
     pub key: String,
 
-    /// Account ID of the user to add (not a name or email: `jira user search`
-    /// finds one).
+    /// Account ID of the user to add, or on Server/Data Center their user
+    /// name (not a display name or email: `jira user search` finds one).
     #[arg(long)]
     pub user: String,
 }
@@ -115,8 +115,8 @@ pub struct RemoveCommand {
     /// Issue key (e.g., "PROJ-123").
     pub key: String,
 
-    /// Account ID of the user to remove (not a name or email: `jira user
-    /// search` finds one).
+    /// Account ID of the user to remove, or on Server/Data Center their user
+    /// name (not a display name or email: `jira user search` finds one).
     #[arg(long)]
     pub user: String,
 
@@ -196,15 +196,25 @@ fn print_watchers(result: &JiraWatcherList) {
         .max()
         .unwrap_or(4)
         .max(4);
+    let heading = if named_by_user_name(
+        result
+            .watchers
+            .iter()
+            .map(|w| (w.account_id.as_str(), w.name.as_deref())),
+    ) {
+        "USERNAME"
+    } else {
+        "ACCOUNT ID"
+    };
     let id_width = result
         .watchers
         .iter()
-        .map(|w| w.account_id.len())
+        .map(|w| w.id().len())
         .max()
         .unwrap_or(10)
         .max(10);
 
-    println!("{:<name_width$}  {:<id_width$}", "NAME", "ACCOUNT ID");
+    println!("{:<name_width$}  {:<id_width$}", "NAME", heading);
     println!(
         "{:<name_width$}  {:<id_width$}",
         "-".repeat(name_width),
@@ -214,7 +224,8 @@ fn print_watchers(result: &JiraWatcherList) {
     for watcher in &result.watchers {
         println!(
             "{:<name_width$}  {:<id_width$}",
-            watcher.display_name, watcher.account_id
+            watcher.display_name,
+            watcher.id()
         );
     }
 
@@ -232,6 +243,8 @@ mod tests {
             display_name: name.to_string(),
             email_address: None,
             account_id: account_id.to_string(),
+            name: None,
+            key: None,
         }
     }
 
@@ -913,5 +926,34 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("simulated write failure"));
+    }
+
+    /// Server and Data Center watchers have a user name and no account ID.
+    #[tokio::test]
+    async fn run_list_prints_server_watchers() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/2/issue/PROJ-1/watchers",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "watchCount": 1,
+                    "watchers": [{"name": "fred", "displayName": "Fred", "active": true}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        run_list(&client, "PROJ-1", &OutputFormat::Table)
+            .await
+            .unwrap();
     }
 }

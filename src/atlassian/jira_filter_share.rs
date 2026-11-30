@@ -18,6 +18,18 @@
 //! current list and callers remove only a permission it finds. Edit
 //! permissions are changed by reading the filter's list and writing it back
 //! with one added or removed.
+//!
+//! Server and Data Center (`/rest/api/2/filter/{id}/permission`, a personal
+//! access token) differ:
+//!
+//! - A share permission carries both `view` and `edit`, so a filter's edit
+//!   permissions are its share permissions with `edit` set. One is added by
+//!   posting a share with `edit: true`, and removed by deleting that share,
+//!   which takes away the view it gave too. There is no `editPermissions`
+//!   list, and `PUT /rest/api/2/filter/{id}` changes only the name, JQL and
+//!   description, so shares and editors cannot be set as whole lists.
+//! - A user share names the user by key (`userKey`), so the user name given
+//!   is looked up first. Groups have no IDs, only names.
 
 use std::collections::BTreeMap;
 
@@ -26,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_deployment::{JiraUserId, ServerDcGap};
 use crate::atlassian::jira_types::string_or_number;
 use crate::atlassian::request_url::path_segment;
 
@@ -62,12 +74,26 @@ pub struct FilterSharePermission {
     /// Group ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
-    /// User account ID.
+    /// User account ID (Jira Cloud).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_account_id: Option<String>,
+    /// User name (Server and Data Center).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    /// User key (Server and Data Center).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_key: Option<String>,
     /// User display name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_display_name: Option<String>,
+    /// Whether the share lets its target see the filter (Server and Data
+    /// Center; Cloud reports no such flag).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<bool>,
+    /// Whether the share lets its target edit the filter (Server and Data
+    /// Center, where edit permissions are shares with this set).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit: Option<bool>,
 }
 
 impl FilterSharePermission {
@@ -113,6 +139,7 @@ impl FilterSharePermission {
                 self.user_display_name
                     .as_deref()
                     .or(self.user_account_id.as_deref())
+                    .or(self.user_name.as_deref())
                     .unwrap_or("?")
             ),
             "authenticated" | "loggedin" => "all logged-in users".to_string(),
@@ -265,6 +292,10 @@ pub(crate) struct SharePermissionEntry {
     group: Option<ShareGroupEntry>,
     #[serde(default)]
     user: Option<ShareUserEntry>,
+    #[serde(default)]
+    view: Option<bool>,
+    #[serde(default)]
+    edit: Option<bool>,
 }
 
 /// Wire shape of a project, in a share permission and from
@@ -301,11 +332,16 @@ struct ShareGroupEntry {
     group_id: Option<String>,
 }
 
-/// Wire shape of a user in a share permission.
+/// Wire shape of a user in a share permission: an account ID on Jira Cloud,
+/// a user name and key on Server and Data Center.
 #[derive(Deserialize)]
 struct ShareUserEntry {
     #[serde(rename = "accountId", default)]
     account_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
     #[serde(rename = "displayName", default)]
     display_name: Option<String>,
 }
@@ -317,9 +353,10 @@ impl From<SharePermissionEntry> for FilterSharePermission {
             .map_or((None, None, None), |p| (p.id, p.key, p.name));
         let (role_id, role_name) = entry.role.map_or((None, None), |r| (r.id, r.name));
         let (group_name, group_id) = entry.group.map_or((None, None), |g| (g.name, g.group_id));
-        let (user_account_id, user_display_name) = entry
-            .user
-            .map_or((None, None), |u| (u.account_id, u.display_name));
+        let (user_account_id, user_name, user_key, user_display_name) =
+            entry.user.map_or((None, None, None, None), |u| {
+                (u.account_id, u.name, u.key, u.display_name)
+            });
         Self {
             id: entry.id.unwrap_or_default(),
             share_type: entry.share_type,
@@ -331,7 +368,11 @@ impl From<SharePermissionEntry> for FilterSharePermission {
             group_name,
             group_id,
             user_account_id,
+            user_name,
+            user_key,
             user_display_name,
+            view: entry.view,
+            edit: entry.edit,
         }
     }
 }
@@ -394,8 +435,10 @@ enum ResolvedShare {
     Group(String),
     /// A group, by ID.
     GroupId(String),
-    /// A user, by account ID.
+    /// A user, by account ID (Jira Cloud).
     User(String),
+    /// A user, by key (Server and Data Center).
+    UserKey(String),
     /// Every logged-in user.
     Authenticated,
     /// Everyone.
@@ -418,9 +461,20 @@ impl ResolvedShare {
             Self::Group(name) => serde_json::json!({"type": "group", "groupname": name}),
             Self::GroupId(id) => serde_json::json!({"type": "group", "groupId": id}),
             Self::User(account_id) => serde_json::json!({"type": "user", "accountId": account_id}),
+            Self::UserKey(key) => serde_json::json!({"type": "user", "userKey": key}),
             Self::Authenticated => serde_json::json!({"type": "authenticated"}),
             Self::Global => serde_json::json!({"type": "global"}),
         }
+    }
+
+    /// The `POST /rest/api/2/filter/{id}/permission` body on Server and Data
+    /// Center: the Cloud body with `view` and `edit`, which their reference
+    /// requires.
+    fn server_permission_body(&self, edit: bool) -> Value {
+        let mut body = self.permission_body();
+        body["view"] = Value::Bool(true);
+        body["edit"] = Value::Bool(edit);
+        body
     }
 
     /// The nested form a `sharePermissions` or `editPermissions` entry takes
@@ -441,6 +495,7 @@ impl ResolvedShare {
             Self::User(account_id) => {
                 serde_json::json!({"type": "user", "user": {"accountId": account_id}})
             }
+            Self::UserKey(key) => serde_json::json!({"type": "user", "user": {"key": key}}),
             Self::Authenticated => serde_json::json!({"type": "authenticated"}),
             Self::Global => serde_json::json!({"type": "global"}),
         }
@@ -502,10 +557,10 @@ impl<'a> ShareResolver<'a> {
         }
     }
 
-    /// Resolves `spec`, reading its project the first time it is named.
+    /// Resolves `spec`, reading its project the first time it is named. On
+    /// Server and Data Center a user (named by user name) is looked up for
+    /// their key, and a group ID is refused.
     async fn resolve(&mut self, spec: &FilterShareSpec) -> Result<ResolvedShare> {
-        self.client
-            .require_jira_cloud("Sharing a Jira filter", ServerDcGap::AccountIds)?;
         Ok(match spec {
             FilterShareSpec::Project { project, role } => {
                 if !self.projects.contains_key(project) {
@@ -526,15 +581,31 @@ impl<'a> ShareResolver<'a> {
                 }
             }
             FilterShareSpec::Group(name) => ResolvedShare::Group(name.clone()),
-            FilterShareSpec::GroupId(id) => ResolvedShare::GroupId(id.clone()),
-            FilterShareSpec::User(account_id) => ResolvedShare::User(account_id.clone()),
+            FilterShareSpec::GroupId(id) => {
+                self.client.require_jira_cloud(
+                    "Sharing a Jira filter with a group ID",
+                    ServerDcGap::GroupIds,
+                )?;
+                ResolvedShare::GroupId(id.clone())
+            }
+            FilterShareSpec::User(user) => match self.client.jira_user_id() {
+                JiraUserId::AccountId => ResolvedShare::User(user.clone()),
+                JiraUserId::UserName => {
+                    ResolvedShare::UserKey(self.client.jira_user_key(user).await?)
+                }
+            },
             FilterShareSpec::Authenticated => ResolvedShare::Authenticated,
             FilterShareSpec::Global => ResolvedShare::Global,
         })
     }
 
-    /// `specs` as `sharePermissions` entries.
+    /// `specs` as `sharePermissions` entries. Server and Data Center set no
+    /// whole list, so this is refused there before anything is sent.
     pub(crate) async fn share_inputs(&mut self, specs: &[FilterShareSpec]) -> Result<Vec<Value>> {
+        self.client.require_jira_cloud(
+            "Setting a Jira filter's shares or editors as a list",
+            ServerDcGap::ShareLists,
+        )?;
         let mut inputs = Vec::with_capacity(specs.len());
         for spec in specs {
             inputs.push(self.resolve(spec).await?.filter_input());
@@ -545,6 +616,10 @@ impl<'a> ShareResolver<'a> {
     /// `specs` as `editPermissions` entries, refusing every logged-in user
     /// and everyone before reading anything.
     pub(crate) async fn edit_inputs(&mut self, specs: &[FilterShareSpec]) -> Result<Vec<Value>> {
+        self.client.require_jira_cloud(
+            "Setting a Jira filter's shares or editors as a list",
+            ServerDcGap::ShareLists,
+        )?;
         specs.iter().try_for_each(FilterShareSpec::ensure_editor)?;
         self.share_inputs(specs).await
     }
@@ -566,14 +641,37 @@ fn written_back(filter_id: &str, permissions: &[FilterSharePermission]) -> Resul
 }
 
 impl AtlassianClient {
-    /// `{instance}/rest/api/3/filter/{id}/permission`.
+    /// `{instance}/rest/api/3/filter/{id}/permission`, or `/rest/api/2/…` on
+    /// Server and Data Center.
     fn filter_permission_url(&self, filter_id: &str) -> Result<String> {
-        self.require_jira_cloud("Sharing a Jira filter", ServerDcGap::AccountIds)?;
-        Ok(format!(
-            "{}/rest/api/3/filter/{}/permission",
-            self.instance_url(),
+        Ok(self.jira_api_url(&format!(
+            "filter/{}/permission",
             path_segment("filter ID", filter_id)?
-        ))
+        )))
+    }
+
+    /// The key of the Server or Data Center user named `name`
+    /// (`GET /rest/api/2/user?username=`), which a user share needs.
+    async fn jira_user_key(&self, name: &str) -> Result<String> {
+        let url =
+            reqwest::Url::parse_with_params(&self.jira_api_url("user"), &[("username", name)])
+                .context("Failed to build JIRA user get URL")?;
+        let response = self.get_json(url.as_str()).await?;
+        if response.status().as_u16() == 404 {
+            bail!(
+                "Jira found no user with the user name `{name}` (or none you may see), so the \
+                 filter was not shared. A user name is not a display name or an email address: \
+                 `jira user search` (MCP: `jira_user_search`) finds one"
+            );
+        }
+        let user: crate::atlassian::jira_types::JiraUserSearchEntry = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA user get response",
+        )
+        .await?;
+        user.key
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| anyhow!("Jira returned no key for user `{name}`"))
     }
 
     /// Lists a filter's share permissions
@@ -592,13 +690,13 @@ impl AtlassianClient {
         })
     }
 
-    /// Reads a project's ID and roles (`GET /rest/api/3/project/{key}`).
+    /// Reads a project's ID and roles (`GET /rest/api/3/project/{key}`, or
+    /// `/rest/api/2/…` on Server and Data Center).
     async fn share_project(&self, project: &str) -> Result<ShareProjectEntry> {
-        let url = format!(
-            "{}/rest/api/3/project/{}",
-            self.instance_url(),
+        let url = self.jira_api_url(&format!(
+            "project/{}",
             path_segment("project key", project)?
-        );
+        ));
         let response = self.get_json(&url).await?;
         Self::parse_json(
             Self::ensure_success(response)
@@ -617,10 +715,11 @@ impl AtlassianClient {
         spec: &FilterShareSpec,
     ) -> Result<FilterShareList> {
         let url = self.filter_permission_url(filter_id)?;
-        let body = ShareResolver::new(self)
-            .resolve(spec)
-            .await?
-            .permission_body();
+        let resolved = ShareResolver::new(self).resolve(spec).await?;
+        let body = match self.jira_user_id() {
+            JiraUserId::AccountId => resolved.permission_body(),
+            JiraUserId::UserName => resolved.server_permission_body(false),
+        };
         let response = self.post_json(&url, &body).await?;
         let entries: Vec<SharePermissionEntry> = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -677,12 +776,15 @@ impl AtlassianClient {
     /// Lists who besides its owner can edit a filter: the `editPermissions`
     /// of `GET /rest/api/3/filter/{id}`, which `GET .../permission` leaves
     /// out. Fails when the response has no `editPermissions` at all, since
-    /// writing back a list that was never read would drop every editor.
+    /// writing back a list that was never read would drop every editor. On
+    /// Server and Data Center they are the share permissions with `edit`
+    /// set.
     pub async fn get_filter_edit_permissions(&self, filter_id: &str) -> Result<FilterShareList> {
-        self.require_jira_cloud(
-            "Reading or changing who can edit a Jira filter",
-            ServerDcGap::AccountIds,
-        )?;
+        if self.jira_user_id() == JiraUserId::UserName {
+            let mut list = self.get_filter_share_permissions(filter_id).await?;
+            list.permissions.retain(|p| p.edit == Some(true));
+            return Ok(list);
+        }
         let filter = self.get_filter(filter_id).await?;
         let permissions = filter.edit_permissions.ok_or_else(|| {
             anyhow!(
@@ -722,12 +824,37 @@ impl AtlassianClient {
     /// folds a duplicate into one). The read and the write are not atomic: an
     /// edit permission another client adds between them is lost. Every
     /// logged-in user and everyone are refused before any request.
+    ///
+    /// Server and Data Center post one share permission with `edit: true`
+    /// (`POST /rest/api/2/filter/{id}/permission`) instead, and the edit
+    /// permissions are read from the share permissions Jira answers with.
     pub async fn add_filter_edit_permission(
         &self,
         filter_id: &str,
         spec: &FilterShareSpec,
     ) -> Result<FilterShareList> {
         spec.ensure_editor()?;
+        if self.jira_user_id() == JiraUserId::UserName {
+            let url = self.filter_permission_url(filter_id)?;
+            let body = ShareResolver::new(self)
+                .resolve(spec)
+                .await?
+                .server_permission_body(true);
+            let response = self.post_json(&url, &body).await?;
+            let entries: Vec<SharePermissionEntry> = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse filter share permissions response",
+            )
+            .await?;
+            return Ok(FilterShareList {
+                filter_id: filter_id.to_string(),
+                permissions: entries
+                    .into_iter()
+                    .map(FilterSharePermission::from)
+                    .filter(|p| p.edit == Some(true))
+                    .collect(),
+            });
+        }
         let current = self.get_filter_edit_permissions(filter_id).await?;
         let mut inputs = written_back(filter_id, &current.permissions)?;
         inputs.extend(
@@ -763,6 +890,10 @@ impl AtlassianClient {
     /// [`Self::find_filter_edit_permission`]) and returns the ones left. It
     /// reads the filter's list again and writes it back without that
     /// permission, refusing when its ID now names another one.
+    ///
+    /// On Server and Data Center the edit permission is a share permission,
+    /// so it is deleted (`DELETE /rest/api/2/filter/{id}/permission/{id}`),
+    /// which also takes away the view it gave.
     pub async fn remove_filter_edit_permission(
         &self,
         filter_id: &str,
@@ -793,6 +924,14 @@ impl AtlassianClient {
             .into_iter()
             .filter(|p| p.id != expected.id)
             .collect();
+        if self.jira_user_id() == JiraUserId::UserName {
+            self.delete_filter_share_permission(filter_id, &expected.id)
+                .await?;
+            return Ok(FilterShareList {
+                filter_id: filter_id.to_string(),
+                permissions: remaining,
+            });
+        }
         let inputs = written_back(filter_id, &remaining)?;
         self.put_filter_edit_permissions(filter_id, inputs).await
     }
@@ -879,7 +1018,11 @@ pub(crate) mod tests {
             group_name: None,
             group_id: None,
             user_account_id: None,
+            user_name: None,
+            user_key: None,
             user_display_name: None,
+            view: None,
+            edit: None,
         }
     }
 
@@ -1889,5 +2032,291 @@ pub(crate) mod tests {
             err.to_string().starts_with("Edit permissions go to"),
             "{err}"
         );
+    }
+
+    // ── Server and Data Center (a personal access token) ─────────────
+
+    fn pat(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// Share permissions as the 9.12 reference shows them: each with `view`
+    /// and `edit`, a user with a name and key and no account ID.
+    fn server_shares() -> serde_json::Value {
+        serde_json::json!([
+            {"id": 10000, "type": "group", "group": {"name": "jira-users"}, "view": true, "edit": false},
+            {
+                "id": 10010,
+                "type": "user",
+                "user": {"name": "fred", "key": "JIRAUSER10100", "displayName": "Fred F. User"},
+                "view": true,
+                "edit": true
+            },
+            {"id": 10020, "type": "project", "project": {"id": "10001", "key": "PROJ"}, "view": true, "edit": true}
+        ])
+    }
+
+    async fn mount_server_list(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/filter/300/permission"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(server_shares()))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn server_shares_carry_view_edit_and_the_user_name() {
+        let server = MockServer::start().await;
+        mount_server_list(&server).await;
+
+        let list = pat(&server)
+            .get_filter_share_permissions("300")
+            .await
+            .unwrap();
+        let [group, user, project] = list.permissions.as_slice() else {
+            panic!("{list:?}")
+        };
+        assert_eq!((group.view, group.edit), (Some(true), Some(false)));
+        assert_eq!(user.user_name.as_deref(), Some("fred"));
+        assert_eq!(user.user_key.as_deref(), Some("JIRAUSER10100"));
+        assert_eq!(user.user_account_id, None);
+        assert_eq!(user.describe(), "user Fred F. User");
+        assert_eq!(project.describe(), "project PROJ");
+
+        // Without a display name, the user name names the user.
+        let nameless = FilterSharePermission {
+            user_display_name: None,
+            ..user.clone()
+        };
+        assert_eq!(nameless.describe(), "user fred");
+
+        let json = serde_json::to_value(user).unwrap();
+        assert_eq!(json["user_name"], "fred");
+        assert_eq!(json["edit"], true);
+        assert!(json.get("user_account_id").is_none(), "{json}");
+    }
+
+    /// The edit permissions are the shares with `edit` set.
+    /// A user named by key writes back in the nested form, should a list
+    /// ever carry one.
+    #[test]
+    fn a_user_key_has_a_nested_form() {
+        assert_eq!(
+            ResolvedShare::UserKey("JIRAUSER10100".to_string()).filter_input(),
+            serde_json::json!({"type": "user", "user": {"key": "JIRAUSER10100"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn server_edit_permissions_are_the_shares_that_let_edit() {
+        let server = MockServer::start().await;
+        mount_server_list(&server).await;
+
+        let list = pat(&server)
+            .get_filter_edit_permissions("300")
+            .await
+            .unwrap();
+        let ids: Vec<&str> = list.permissions.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["10010", "10020"]);
+    }
+
+    async fn mount_server_user(server: &MockServer, name: &str, body: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user"))
+            .and(wiremock::matchers::query_param("username", name))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_server_add(server: &MockServer, body: serde_json::Value) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/filter/300/permission"))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(201).set_body_json(server_shares()))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// A user share names the user by key, so the user name is looked up.
+    #[tokio::test]
+    async fn server_share_with_a_user_looks_up_their_key() {
+        let server = MockServer::start().await;
+        mount_server_user(
+            &server,
+            "fred",
+            serde_json::json!({"name": "fred", "key": "JIRAUSER10100", "displayName": "Fred"}),
+        )
+        .await;
+        mount_server_add(
+            &server,
+            serde_json::json!({"type": "user", "userKey": "JIRAUSER10100", "view": true, "edit": false}),
+        )
+        .await;
+
+        let list = pat(&server)
+            .add_filter_share_permission("300", &FilterShareSpec::User("fred".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(list.permissions.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn server_share_sends_each_other_target_with_view() {
+        for (spec, body) in [
+            (
+                FilterShareSpec::Group("jira-users".to_string()),
+                serde_json::json!({"type": "group", "groupname": "jira-users"}),
+            ),
+            (
+                FilterShareSpec::Project {
+                    project: "PROJ".to_string(),
+                    role: None,
+                },
+                serde_json::json!({"type": "project", "projectId": "10001"}),
+            ),
+            (
+                FilterShareSpec::Project {
+                    project: "PROJ".to_string(),
+                    role: Some("developers".to_string()),
+                },
+                serde_json::json!({
+                    "type": "projectRole", "projectId": "10001", "projectRoleId": "10100"
+                }),
+            ),
+            (
+                FilterShareSpec::Authenticated,
+                serde_json::json!({"type": "authenticated"}),
+            ),
+            (
+                FilterShareSpec::Global,
+                serde_json::json!({"type": "global"}),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/2/project/PROJ"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(project_json()))
+                .mount(&server)
+                .await;
+            let mut body = body;
+            body["view"] = serde_json::Value::Bool(true);
+            body["edit"] = serde_json::Value::Bool(false);
+            mount_server_add(&server, body).await;
+
+            pat(&server)
+                .add_filter_share_permission("300", &spec)
+                .await
+                .unwrap();
+            let sent = server.received_requests().await.unwrap();
+            assert!(
+                sent.iter()
+                    .all(|r| r.url.path().starts_with("/rest/api/2/")),
+                "{spec:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn server_share_with_an_unknown_or_keyless_user_posts_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user"))
+            .and(wiremock::matchers::query_param("username", "ghost"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        mount_server_user(&server, "nokey", serde_json::json!({"name": "nokey"})).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = pat(&server);
+        let err = client
+            .add_filter_share_permission("300", &FilterShareSpec::User("ghost".to_string()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Jira found no user with the user name `ghost`"),
+            "{err}"
+        );
+        let err = client
+            .add_filter_share_permission("300", &FilterShareSpec::User("nokey".to_string()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "Jira returned no key for user `nokey`");
+    }
+
+    /// An edit permission is a share posted with `edit: true`; the answer's
+    /// shares that let edit are returned.
+    #[tokio::test]
+    async fn server_edit_permission_is_added_as_a_share_that_lets_edit() {
+        let server = MockServer::start().await;
+        mount_server_add(
+            &server,
+            serde_json::json!({"type": "group", "groupname": "jira-users", "view": true, "edit": true}),
+        )
+        .await;
+
+        let list = pat(&server)
+            .add_filter_edit_permission("300", &FilterShareSpec::Group("jira-users".to_string()))
+            .await
+            .unwrap();
+        let ids: Vec<&str> = list.permissions.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["10010", "10020"]);
+    }
+
+    /// Removing an edit permission deletes its share, after checking the ID
+    /// still names the same one; nothing is written back as a list.
+    #[tokio::test]
+    async fn server_edit_permission_is_removed_by_deleting_its_share() {
+        let server = MockServer::start().await;
+        mount_server_list(&server).await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/2/filter/300/permission/10010"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = pat(&server);
+        let expected = client
+            .find_filter_edit_permission("300", "10010")
+            .await
+            .unwrap();
+        let left = client
+            .remove_filter_edit_permission("300", &expected)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = left.permissions.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["10020"]);
+
+        // An ID that now names another share removes nothing.
+        let stale = FilterSharePermission {
+            user_name: Some("someone-else".to_string()),
+            ..expected
+        };
+        let err = client
+            .remove_filter_edit_permission("300", &stale)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("permission 10010 is now"), "{err}");
     }
 }

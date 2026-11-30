@@ -33,6 +33,11 @@ pub enum ServerDcGap {
     /// Users are named by Cloud account ID, which Server/Data Center do not
     /// have.
     AccountIds,
+    /// A group is named by ID, which Server/Data Center do not have.
+    GroupIds,
+    /// A filter's whole share or editor list is set at once, which
+    /// Server/Data Center do only one share at a time.
+    ShareLists,
 }
 
 impl ServerDcGap {
@@ -50,6 +55,15 @@ impl ServerDcGap {
             Self::AccountIds => {
                 "it names users by account ID, and Server and Data Center name them by user \
                  name instead"
+            }
+            Self::GroupIds => {
+                "it names a group by ID, and Server and Data Center name groups by name \
+                 instead (group:NAME)"
+            }
+            Self::ShareLists => {
+                "it sets a filter's whole share or editor list, and Server and Data Center \
+                 change them one share at a time instead (`jira filter share add/remove`, MCP \
+                 `jira_filter_share_add/remove`)"
             }
         }
     }
@@ -94,6 +108,60 @@ impl AtlassianClient {
         match self.auth_mode() {
             AuthMode::Basic => Ok(()),
             AuthMode::Bearer => Err(ServerDcUnsupported { what, gap }.into()),
+        }
+    }
+}
+
+/// What names a Jira user in requests and in the user's input: an account
+/// ID on Jira Cloud, a user name on Server and Data Center (which have no
+/// account IDs). The same arguments (`--account-id`, `--user`, `user:…`) take
+/// whichever the client's deployment uses.
+///
+/// A check of an account ID's shape applies only to [`Self::AccountId`]: a
+/// Server or Data Center user name would fail it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JiraUserId {
+    /// Jira Cloud's `accountId`.
+    AccountId,
+    /// Server and Data Center's user `name`, which their `username`
+    /// parameters take.
+    UserName,
+}
+
+impl JiraUserId {
+    /// The query parameter that names a user.
+    pub(crate) const fn param(self) -> &'static str {
+        match self {
+            Self::AccountId => "accountId",
+            Self::UserName => "username",
+        }
+    }
+
+    /// The noun for messages.
+    pub(crate) const fn noun(self) -> &'static str {
+        match self {
+            Self::AccountId => "account ID",
+            Self::UserName => "user name",
+        }
+    }
+
+    /// Whether `returned`, the ID of a user Jira returned, names the user
+    /// `wanted` names. User names are compared ignoring ASCII case, as
+    /// Server and Data Center compare them.
+    pub(crate) fn matches(self, returned: &str, wanted: &str) -> bool {
+        match self {
+            Self::AccountId => returned == wanted,
+            Self::UserName => !returned.is_empty() && returned.eq_ignore_ascii_case(wanted.trim()),
+        }
+    }
+}
+
+impl AtlassianClient {
+    /// How this client's deployment names users.
+    pub(crate) fn jira_user_id(&self) -> JiraUserId {
+        match self.auth_mode() {
+            AuthMode::Basic => JiraUserId::AccountId,
+            AuthMode::Bearer => JiraUserId::UserName,
         }
     }
 }
@@ -277,6 +345,8 @@ mod tests {
                 "only Jira Cloud lets an issue edit set",
             ),
             (ServerDcGap::AccountIds, "by account ID"),
+            (ServerDcGap::GroupIds, "names a group by ID"),
+            (ServerDcGap::ShareLists, "one share at a time"),
         ] {
             let err = server
                 .require_jira_cloud("Reading a Jira thing", gap)
@@ -791,7 +861,6 @@ mod tests {
         let gap = ServerDcGap::CloudOnly;
         let keys = ["PROJ-1".to_string()];
 
-        refused!(s, |c| c.get_priorities(Some("PROJ")), gap);
         refused!(s, |c| c.get_field_contexts("customfield_10010"), gap);
         refused!(s, |c| c.get_field_options("customfield_10010", None), gap);
         refused!(
@@ -840,22 +909,6 @@ mod tests {
     async fn account_id_calls_are_refused_with_a_pat() {
         let s = MockServer::start().await;
         let gap = ServerDcGap::AccountIds;
-        let group = FilterShareSpec::Group("team".to_string());
-
-        refused!(s, |c| c.get_myself(), gap);
-        refused!(s, |c| c.search_jira_users("al", 1), gap);
-        refused!(
-            s,
-            |c| c.search_assignable_jira_users(
-                &AssignableScope::Issue("PROJ-1".to_string()),
-                None,
-                None,
-                1
-            ),
-            gap
-        );
-        refused!(s, |c| c.get_jira_user("abc"), gap);
-        refused!(s, |c| c.get_jira_users(&["abc".to_string()]), gap);
         // A transition that sets a user field by account ID (issue #374).
         for user in [
             serde_json::json!({"accountId": "abc1"}),
@@ -868,13 +921,15 @@ mod tests {
                 gap
             );
         }
-        refused!(s, |c| c.get_watchers("PROJ-1"), gap);
-        refused!(s, |c| c.add_watcher("PROJ-1", "abc"), gap);
-        refused!(s, |c| c.remove_watcher("PROJ-1", "abc"), gap);
-        refused!(s, |c| c.get_filter_share_permissions("300"), gap);
-        refused!(s, |c| c.add_filter_share_permission("300", &group), gap);
-        refused!(s, |c| c.delete_filter_share_permission("300", "1"), gap);
-        refused!(s, |c| c.get_filter_edit_permissions("300"), gap);
+    }
+
+    /// A filter's whole share or editor list, and a group named by ID, have
+    /// no Server/Data Center form.
+    #[tokio::test]
+    async fn share_lists_and_group_ids_are_refused_with_a_pat() {
+        let s = MockServer::start().await;
+        let group = FilterShareSpec::Group("team".to_string());
+        let gap = ServerDcGap::ShareLists;
         refused!(
             s,
             |c| c.create_filter(
@@ -887,6 +942,119 @@ mod tests {
             ),
             gap
         );
+        refused!(
+            s,
+            |c| c.create_filter(
+                "F",
+                "project = PROJ",
+                None,
+                false,
+                &[],
+                std::slice::from_ref(&group)
+            ),
+            gap
+        );
+        for update in [
+            FilterUpdate {
+                share_permissions: Some(vec![]),
+                ..FilterUpdate::default()
+            },
+            FilterUpdate {
+                edit_permissions: Some(vec![group.clone()]),
+                ..FilterUpdate::default()
+            },
+        ] {
+            refused!(s, |c| c.update_filter("300", &update), gap);
+        }
+
+        let group_id = FilterShareSpec::GroupId("abc-123".to_string());
+        let gap = ServerDcGap::GroupIds;
+        refused!(s, |c| c.add_filter_share_permission("300", &group_id), gap);
+        refused!(s, |c| c.add_filter_edit_permission("300", &group_id), gap);
+    }
+
+    /// Runs `$call` with `$c` bound to a Cloud client and then to a PAT
+    /// client, against a server that answers 404 to everything. It must send
+    /// `$method /rest/api/3/$path` (whatever its query) with the first and
+    /// `$method /rest/api/2/$path` with the second, and nothing to the other
+    /// version: the user calls name users differently in the query.
+    macro_rules! routes_path {
+        ($server:ident, |$c:ident| $call:expr, $method:literal, $path:expr) => {{
+            for (client, version) in [(cloud(&$server), 3), (pat(&$server), 2)] {
+                $server.reset().await;
+                let $c = &client;
+                let _ = $call.await;
+                let sent = sent(&$server).await;
+                let expected = format!("{} /rest/api/{version}/{}", $method, $path);
+                assert!(
+                    sent.iter()
+                        .any(|r| r.split('?').next() == Some(expected.as_str())),
+                    "{}: wanted {expected}, sent {sent:?}",
+                    stringify!($call)
+                );
+                let other = format!("/rest/api/{}/", 5 - version);
+                assert!(
+                    !sent.iter().any(|r| r.contains(&other)),
+                    "{}: {sent:?}",
+                    stringify!($call)
+                );
+            }
+        }};
+    }
+
+    #[tokio::test]
+    async fn user_watcher_and_share_calls_route_by_auth_mode() {
+        let s = MockServer::start().await;
+        let group = FilterShareSpec::Group("team".to_string());
+        let issue = AssignableScope::Issue("PROJ-1".to_string());
+
+        routes_path!(s, |c| c.get_myself(), "GET", "myself");
+        routes_path!(s, |c| c.search_jira_users("al", 1), "GET", "user/search");
+        routes_path!(
+            s,
+            |c| c.search_assignable_jira_users(&issue, None, None, 1),
+            "GET",
+            "user/assignable/search"
+        );
+        routes_path!(s, |c| c.get_jira_user("abc"), "GET", "user");
+        routes_path!(s, |c| c.get_jira_users(&["abc".to_string()]), "GET", "user");
+        routes_path!(
+            s,
+            |c| c.get_watchers("PROJ-1"),
+            "GET",
+            "issue/PROJ-1/watchers"
+        );
+        routes_path!(
+            s,
+            |c| c.add_watcher("PROJ-1", "abc"),
+            "POST",
+            "issue/PROJ-1/watchers"
+        );
+        routes_path!(
+            s,
+            |c| c.remove_watcher("PROJ-1", "abc"),
+            "DELETE",
+            "issue/PROJ-1/watchers"
+        );
+        routes!(
+            s,
+            |c| c.get_filter_share_permissions("300"),
+            "GET",
+            "filter/300/permission"
+        );
+        routes!(
+            s,
+            |c| c.add_filter_share_permission("300", &group),
+            "POST",
+            "filter/300/permission"
+        );
+        routes!(
+            s,
+            |c| c.delete_filter_share_permission("300", "1"),
+            "DELETE",
+            "filter/300/permission/1"
+        );
+        routes_path!(s, |c| c.get_priorities(Some("PROJ")), "GET", "project/PROJ");
     }
 
     #[cfg(feature = "mcp")]

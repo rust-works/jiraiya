@@ -673,7 +673,11 @@ mod tests {
             group_name: None,
             group_id: None,
             user_account_id: None,
+            user_name: None,
+            user_key: None,
             user_display_name: None,
+            view: None,
+            edit: None,
         };
         let mut filter = sample_filter();
         filter.view_url = None;

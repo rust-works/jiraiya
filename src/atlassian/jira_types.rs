@@ -247,6 +247,11 @@ pub struct CreateMetaAllowedValue {
 
 /// A JIRA user, returned by `GET /rest/api/3/myself` and embedded in
 /// [`JiraWatcherList::watchers`].
+///
+/// Jira Cloud names a user by account ID. Server and Data Center have no
+/// account ID: they name a user by `name` (the user name) and `key`. Each
+/// field the deployment does not have is empty (`account_id`) or `None`, and
+/// left out of the output.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JiraUser {
     /// User display name.
@@ -257,9 +262,53 @@ pub struct JiraUser {
     #[serde(rename = "emailAddress")]
     pub email_address: Option<String>,
 
-    /// Account ID.
-    #[serde(rename = "accountId")]
+    /// Account ID (Jira Cloud); empty on Server and Data Center.
+    #[serde(
+        rename = "accountId",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub account_id: String,
+
+    /// User name (Server and Data Center).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    /// User key (Server and Data Center).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+impl JiraUser {
+    /// What names the user in requests: the account ID on Jira Cloud, the
+    /// user name on Server and Data Center (empty when Jira sent neither).
+    #[must_use]
+    pub fn id(&self) -> &str {
+        user_id(&self.account_id, self.name.as_deref())
+    }
+}
+
+/// Whether users given as `(account ID, user name)` pairs are named by user
+/// name (Server and Data Center): none has an account ID and some has a user
+/// name. Tables then head their ID column `USERNAME`.
+pub fn named_by_user_name<'a>(users: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> bool {
+    let mut any_name = false;
+    for (account_id, name) in users {
+        if !account_id.is_empty() {
+            return false;
+        }
+        any_name |= name.is_some();
+    }
+    any_name
+}
+
+/// The account ID when there is one, else the user name, else empty.
+fn user_id<'a>(account_id: &'a str, name: Option<&'a str>) -> &'a str {
+    if account_id.is_empty() {
+        name.unwrap_or_default()
+    } else {
+        account_id
+    }
 }
 
 /// Result from `GET /rest/api/3/issue/{key}/watchers`.
@@ -376,8 +425,16 @@ pub struct JiraIssueCount {
 /// users.
 #[derive(Debug, Clone, Serialize)]
 pub struct JiraUserSearchResult {
-    /// Account ID (unique identifier).
+    /// Account ID (unique identifier on Jira Cloud); empty on Server and Data
+    /// Center, which name users by [`Self::name`].
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub account_id: String,
+    /// User name (Server and Data Center).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// User key (Server and Data Center).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// Display name. May be absent on GDPR-redacted tenants.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -389,6 +446,29 @@ pub struct JiraUserSearchResult {
     /// Account type, e.g. `"atlassian"`, `"app"`, `"customer"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_type: Option<String>,
+}
+
+impl JiraUserSearchResult {
+    /// What names the user in requests: the account ID on Jira Cloud, the
+    /// user name on Server and Data Center.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        user_id(&self.account_id, self.name.as_deref())
+    }
+}
+
+impl From<JiraUserSearchEntry> for JiraUserSearchResult {
+    fn from(entry: JiraUserSearchEntry) -> Self {
+        Self {
+            account_id: entry.account_id,
+            name: entry.name,
+            key: entry.key,
+            display_name: entry.display_name,
+            email_address: entry.email_address,
+            active: entry.active,
+            account_type: entry.account_type,
+        }
+    }
 }
 
 /// Wrapper around [`JiraUserSearchResult`] hits from
@@ -452,8 +532,17 @@ impl AssignableScope {
 /// See [`JiraUserGetResults`] for the batch wrapper.
 #[derive(Debug, Clone, Serialize)]
 pub struct JiraUserRecord {
-    /// Account ID (always present — echoed back even when the lookup failed).
+    /// Account ID (always present on Jira Cloud — echoed back even when the
+    /// lookup failed); empty on Server and Data Center.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub account_id: String,
+    /// User name (Server and Data Center; echoed back even when the lookup
+    /// failed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// User key (Server and Data Center).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// Display name. Absent on GDPR-redacted tenants or failed lookups.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -470,6 +559,15 @@ pub struct JiraUserRecord {
     /// success.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl JiraUserRecord {
+    /// What names the user in requests: the account ID on Jira Cloud, the
+    /// user name on Server and Data Center.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        user_id(&self.account_id, self.name.as_deref())
+    }
 }
 
 /// Batch wrapper around [`JiraUserRecord`] from resolving one or more account
@@ -2320,8 +2418,13 @@ pub(crate) struct JiraWorklogEntry {
 
 #[derive(Deserialize)]
 pub(crate) struct JiraUserSearchEntry {
-    #[serde(rename = "accountId")]
+    /// Absent on Server and Data Center, which send `name` and `key`.
+    #[serde(rename = "accountId", default)]
     pub(crate) account_id: String,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    #[serde(default)]
+    pub(crate) key: Option<String>,
     #[serde(rename = "displayName", default)]
     pub(crate) display_name: Option<String>,
     #[serde(rename = "emailAddress", default)]
@@ -2849,6 +2952,18 @@ pub(crate) struct JiraListValuesPage {
     pub(crate) total: Option<u32>,
     #[serde(rename = "maxResults", default)]
     pub(crate) max_results: Option<u32>,
+}
+
+/// One page of `GET /rest/api/2/priority/page` (Server and Data Center).
+/// Atlassian's reference shows a bare array, while the endpoint's name and
+/// paging parameters suggest a page object, so either is read.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum JiraListPage {
+    /// A bare array of priorities.
+    Values(Vec<JiraListValueEntry>),
+    /// A page object (`values`, `isLast`, `total`).
+    Page(JiraListValuesPage),
 }
 
 /// A priority or a resolution: both have the same shape. Server and Data
