@@ -21,10 +21,12 @@
 //! 200 forms of `href` written to a test page and read back
 //! (rust-works/jiraiya#204), with every format character, every noncharacter
 //! and a sample of every other category of character outside ASCII
-//! (rust-works/jiraiya#278), and with some 400 bare fragments sent through
-//! every kind of request (rust-works/jiraiya#292). An `href` it does not
-//! recognise is taken to be kept, so a form it misses goes unreported rather
-//! than being reported wrongly.
+//! (rust-works/jiraiya#278), with some 400 bare fragments sent through every
+//! kind of request (rust-works/jiraiya#292), and with some 330 schemes and
+//! every ASCII character right after a scheme or as the first of a host
+//! (rust-works/jiraiya#303). An `href` it does not recognise is taken to be
+//! kept, so a form it misses goes unreported rather than being reported
+//! wrongly.
 //!
 //! A control character that XML 1.0 forbids is different: in an `href`, a
 //! link's `title` or another attribute, Confluence refuses the whole body with
@@ -53,9 +55,10 @@ const LINK_TITLE_WARNING: &str =
     "Confluence discards a link's title, so the document's link titles will not be stored";
 
 /// The schemes Confluence keeps, in lowercase. Any other scheme becomes `#`.
-const KEPT_SCHEMES: [&str; 20] = [
-    "facetime", "feed", "file", "ftp", "ftps", "git", "http", "https", "irc", "itms", "mailto",
-    "mvn", "news", "nntp", "notes", "skype", "smb", "ssh", "svn", "urn",
+const KEPT_SCHEMES: [&str; 24] = [
+    "callto", "cvs", "facetime", "feed", "file", "ftp", "ftps", "git", "http", "https", "irc",
+    "irc6", "itms", "mailto", "mvn", "news", "nntp", "notes", "skype", "smb", "ssh", "svn", "tel",
+    "urn",
 ];
 
 /// The schemes whose `href` Confluence keeps only with `//` and a host after
@@ -382,7 +385,6 @@ fn href_change(href: &str, write: LinkWrite) -> Option<HrefChange> {
         return dropped_characters(href);
     }
     known_reason(href)
-        .map(Cow::Borrowed)
         .or_else(|| unkept_character(href))
         .map(HrefChange::Hash)
 }
@@ -495,45 +497,81 @@ fn and_list(items: &[String]) -> String {
 
 /// Why Confluence replaces `href` with `#` for its form, or `None` when its
 /// form is one Confluence keeps.
-fn known_reason(href: &str) -> Option<&'static str> {
+fn known_reason(href: &str) -> Option<Cow<'static, str>> {
     let trimmed = href.trim();
     if trimmed.is_empty() {
-        return Some("it is empty");
+        return Some(Cow::Borrowed("it is empty"));
     }
     if href
         .chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
     {
-        return Some("it holds a tab, a line break or another control character");
+        return Some(Cow::Borrowed(
+            "it holds a tab, a line break or another control character",
+        ));
     }
     if href.contains(['<', '>', '|', '`']) {
-        return Some("it holds `<`, `>`, `|` or a backtick");
+        return Some(Cow::Borrowed("it holds `<`, `>`, `|` or a backtick"));
     }
     let Some((scheme, rest)) = split_scheme(trimmed) else {
-        return relative_reason(href);
+        return relative_reason(href).map(Cow::Borrowed);
     };
     let scheme = scheme.to_ascii_lowercase();
     if !KEPT_SCHEMES.contains(&scheme.as_str()) {
-        return Some("Confluence keeps no link of that scheme");
+        return Some(Cow::Borrowed("Confluence keeps no link of that scheme"));
     }
     if rest.is_empty() {
-        return Some("it has nothing after the scheme");
+        return Some(Cow::Borrowed("it has nothing after the scheme"));
     }
     if HOST_SCHEMES.contains(&scheme.as_str()) {
         match rest.strip_prefix("//").map(|after| after.chars().next()) {
-            None => return Some("it needs `//` after the scheme"),
-            Some(None) => return Some("it has no host"),
-            Some(Some('[')) => return Some("its host is an IP address in brackets"),
-            Some(Some('-' | '_' | '.')) => {
-                return Some("its host starts with `-`, `_` or `.`");
+            None => return Some(Cow::Borrowed("it needs `//` after the scheme")),
+            Some(None) => return Some(Cow::Borrowed("it has no host")),
+            Some(Some('[')) => {
+                return Some(Cow::Borrowed("its host is an IP address in brackets"));
+            }
+            Some(Some(c)) if !starts_kept(c) => {
+                return Some(Cow::Owned(format!(
+                    "its host starts with {}, and Confluence keeps only a host that starts \
+                     with a letter or a number",
+                    char_name(c)
+                )));
             }
             Some(Some(_)) => {}
         }
+    } else if let Some(c) = rest.chars().next().filter(|&c| !starts_kept(c)) {
+        return Some(Cow::Owned(format!(
+            "it has {} right after the scheme, and Confluence keeps only an address that has \
+             a letter, a number or `/` there",
+            char_name(c)
+        )));
     }
     if rest.contains('\\') {
-        return Some("it holds a backslash");
+        return Some(Cow::Borrowed("it holds a backslash"));
     }
     None
+}
+
+/// Whether Confluence keeps an absolute `href` whose part after the scheme
+/// (or, for a scheme with a host, whose host) starts with `c`: a letter or a
+/// number of any script, or `/` (rust-works/jiraiya#303). So `tel:123` and
+/// `tel:/+1` are kept but `tel:+1` is not.
+fn starts_kept(c: char) -> bool {
+    c == '/' || KEPT_START.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// A letter or a number.
+#[allow(clippy::unwrap_used)] // Compile-time constant regex pattern
+static KEPT_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\p{L}\p{N}]$").unwrap());
+
+/// `c` for a message: in backticks when it is printable ASCII, else as
+/// `U+XXXX`.
+fn char_name(c: char) -> String {
+    if c.is_ascii_graphic() {
+        format!("`{c}`")
+    } else {
+        code_point(c)
+    }
 }
 
 /// Why Confluence replaces a relative `href` (a path, query or fragment, or
@@ -783,6 +821,65 @@ mod tests {
         "a/b%3Ac",
         "/wiki/spaces/X/pages/1#section",
         "https://example.com/x#section",
+        // rust-works/jiraiya#303: `tel`, `callto`, `cvs` and `irc6` are kept
+        // schemes, and what follows a scheme's colon (or `//`, for a host)
+        // may start with a letter or a number of any script, or `/`.
+        "tel:123",
+        "tel:1",
+        "TEL:123",
+        "tel:0",
+        "tel:5551234567",
+        "tel:555-1234",
+        "tel:555.1234",
+        "tel:1 2",
+        "tel:1;ext=2",
+        "tel:1,2",
+        "tel:1*2",
+        "tel:1(2)",
+        "tel:1?a=b",
+        "tel:1#x",
+        "tel:1:2",
+        "tel:1@2",
+        "tel:1/x",
+        "tel:1/+",
+        "tel:a1",
+        "tel:/1",
+        "tel:/+1",
+        "tel://+1",
+        "tel:/",
+        "tel://",
+        "tel:\u{e9}1",
+        "tel:\u{663}",
+        "tel:\u{b2}1",
+        "tel:\u{216b}1",
+        "tel:\u{aa}1",
+        "callto:123",
+        "callto:x1",
+        "CALLTO:1",
+        "callto://x",
+        "cvs:x1",
+        "Cvs:1",
+        "cvs://h/x",
+        "irc6:x1",
+        "IRC6:1",
+        "irc6://h",
+        "mailto:1",
+        "mailto:\u{e9}1",
+        "mailto:/+1",
+        "mailto://+1",
+        "skype:1",
+        "skype:live:x",
+        "news:1",
+        "file:1",
+        "file:/",
+        "urn:1",
+        "urn:/",
+        "https:///a.com/",
+        "https://0a.com/",
+        "https://\u{e9}a.com/",
+        "https://\u{663}a.com/",
+        "https://\u{216b}a.com/",
+        "ftp://\u{b2}a.com/",
     ];
 
     /// `href`s Confluence Cloud stored as `#`, read back from a test page
@@ -978,6 +1075,88 @@ mod tests {
         "https://example.com/a\u{16eaf}b",
         "mailto:a\u{a9}b@example.com",
         "/wiki/a\u{20ac}b",
+        // rust-works/jiraiya#303: an unknown scheme is rewritten whatever
+        // follows it, and so is a kept scheme followed by anything but a
+        // letter, a number or `/` (for a host, after the `//`).
+        "foo:1",
+        "foo:123",
+        "foo:0",
+        "foo:1/x",
+        "sms:123",
+        "sip:123",
+        "fax:123",
+        "x:1",
+        "tele:1",
+        "tel2:1",
+        "ircs:x1",
+        "localhost:8080",
+        "example.com:8080",
+        "example.com:8080/x",
+        "http:1",
+        "ftp:1",
+        "tel:+1",
+        "tel:+",
+        "tel:+1/x",
+        "tel:-1",
+        "tel:.1",
+        "tel:%1",
+        "tel:%2B1",
+        "tel:(555)1234",
+        "tel:)1",
+        "tel: 1",
+        "tel:\u{a0}1",
+        "tel:!1",
+        "tel:\"1",
+        "tel:#1",
+        "tel:$1",
+        "tel:&1",
+        "tel:'1",
+        "tel:*1",
+        "tel:,1",
+        "tel::1",
+        "tel:;1",
+        "tel:=1",
+        "tel:?1",
+        "tel:@1",
+        "tel:[1",
+        "tel:]1",
+        "tel:^1",
+        "tel:_1",
+        "tel:{1",
+        "tel:}1",
+        "tel:~1",
+        "tel:\\1",
+        "tel:\u{2014}1",
+        "tel:\u{200b}1",
+        "tel:a\\b",
+        "tel:1\u{2014}2",
+        "callto:",
+        "callto:-1",
+        "callto:+15551234567",
+        "cvs:",
+        "cvs:+1",
+        "irc6:",
+        "irc6:+1",
+        "mailto:+1@x.com",
+        "mailto:%41@x.com",
+        "mailto:_a@x.com",
+        "mailto:.a@x.com",
+        "mailto:~a@x.com",
+        "skype:+15551234567",
+        "facetime:+15551234567",
+        "news:-x",
+        "urn:%1",
+        "file:+1",
+        "https://+a.com/",
+        "https://%a.com/",
+        "https://~a.com/",
+        "https://@a.com/",
+        "https://:a.com/",
+        "https://!a.com/",
+        "https://\u{a0}a.com/",
+        "https://\u{2014}a.com/",
+        "ftp://*a.com/",
+        "ftp://]a.com/",
     ];
 
     /// What Confluence Cloud stored for a bare fragment.
@@ -1383,12 +1562,24 @@ mod tests {
             ("", "it is empty"),
             ("a\nb", "control character"),
             ("a|b", "`|`"),
-            ("tel:+1", "no link of that scheme"),
+            ("foo:1", "no link of that scheme"),
+            (
+                "tel:+1",
+                "it has `+` right after the scheme, and Confluence keeps only an address that has \
+                 a letter, a number or `/` there",
+            ),
+            ("mailto:\u{a0}a@example.com", "it has U+00A0 right after"),
             ("mailto:", "nothing after the scheme"),
             ("https:x", "needs `//`"),
             ("https://", "no host"),
             ("http://[::1]/", "in brackets"),
             ("http://-/", "starts with `-`"),
+            (
+                "https://+a.com/",
+                "its host starts with `+`, and Confluence keeps only a host that starts with a \
+                 letter or a number",
+            ),
+            ("https://\u{2014}a.com/", "its host starts with U+2014,"),
             ("smb://h\\x", "backslash"),
             ("a b", "`%20`"),
             ("a(b)", "`%28`"),
@@ -1432,7 +1623,8 @@ mod tests {
             link_warnings(&doc, LinkWrite::Update),
             [
                 "Confluence will store the address of the link \"our desk\" as `#`, so it will \
-                 point nowhere: Confluence keeps no link of that scheme (\"tel:+1555\")"
+                 point nowhere: it has `+` right after the scheme, and Confluence keeps only an \
+                 address that has a letter, a number or `/` there (\"tel:+1555\")"
             ]
         );
     }
@@ -1440,7 +1632,7 @@ mod tests {
     #[test]
     fn links_are_found_at_any_depth_and_reported_once() {
         let doc = markdown_to_adf(
-            "- [a](https://example.com \"t\")\n\n> [x](tel:1) and [x](tel:1)\n\n| [y](a b) |\n|---|\n| [z](https://example.com) |",
+            "- [a](https://example.com \"t\")\n\n> [x](tel:+1) and [x](tel:+1)\n\n| [y](a b) |\n|---|\n| [z](https://example.com) |",
         )
         .unwrap();
         let warnings = link_warnings(&doc, LinkWrite::Update);
@@ -1455,7 +1647,7 @@ mod tests {
         let doc: AdfDocument = serde_json::from_value(serde_json::json!({
             "version": 1, "type": "doc", "content": [{"type": "paragraph", "content": [
                 {"type": "mention", "attrs": {"id": "a"},
-                 "marks": [{"type": "link", "attrs": {"href": "tel:1"}}]},
+                 "marks": [{"type": "link", "attrs": {"href": "tel:+1"}}]},
                 {"type": "text", "text": " ",
                  "marks": [{"type": "link", "attrs": {"href": "https://example.com", "title": null}}]}
             ]}]
@@ -1483,8 +1675,18 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_link_confluence_keeps_is_not_reported() {
+        // rust-works/jiraiya#303: Confluence keeps `tel:` without a leading
+        // `+`, and rewrites it with one.
+        let doc = markdown_to_adf("[desk](tel:5551234567) or [mobile](tel:+15551234567)").unwrap();
+        let warnings = link_warnings(&doc, LinkWrite::Create);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("\"mobile\""), "{warnings:?}");
+    }
+
+    #[test]
     fn check_links_reports_each_warning() {
-        let doc = markdown_to_adf("[a](https://example.com \"t\") [b](tel:1)").unwrap();
+        let doc = markdown_to_adf("[a](https://example.com \"t\") [b](tel:+1)").unwrap();
         let (checked, reported) = warnings::collect_sync(|| check_links(&doc, LinkWrite::Update));
         checked.unwrap();
         assert_eq!(reported, link_warnings(&doc, LinkWrite::Update));
@@ -1493,7 +1695,7 @@ mod tests {
 
     #[test]
     fn check_links_refuses_before_reporting() {
-        let doc = linked("tel:1\u{1}");
+        let doc = linked("tel:+1\u{1}");
         let (checked, reported) = warnings::collect_sync(|| check_links(&doc, LinkWrite::Update));
         assert!(checked.is_err());
         assert!(reported.is_empty(), "{reported:?}");
@@ -1558,7 +1760,7 @@ mod tests {
 
     #[test]
     fn a_link_split_across_marks_is_named_once_with_all_its_text() {
-        let doc = markdown_to_adf("Call [**our** desk](tel:1) now").unwrap();
+        let doc = markdown_to_adf("Call [**our** desk](tel:+1) now").unwrap();
         let mut doc = doc;
         let paragraph = doc.content[0].content.as_mut().unwrap();
         for node in paragraph.iter_mut() {

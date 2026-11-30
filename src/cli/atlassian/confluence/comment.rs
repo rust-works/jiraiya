@@ -1193,7 +1193,7 @@ mod tests {
         // Issues #124 and #204: a comment body warns about its links.
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("comment.md");
-        fs::write(&file_path, "[a](https://example.com \"t\") [b](tel:1)\n").unwrap();
+        fs::write(&file_path, "[a](https://example.com \"t\") [b](tel:+1)\n").unwrap();
         let (adf, warnings) = crate::atlassian::warnings::collect_sync(|| {
             parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm)
         });
