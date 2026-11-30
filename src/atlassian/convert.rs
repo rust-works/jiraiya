@@ -2415,7 +2415,8 @@ fn extract_cell_attrs(cell_text: &str) -> (String, Option<serde_json::Value>) {
     }
     if let Some((end_pos, attrs)) = parse_attrs(trimmed, 0) {
         let remaining = trimmed[end_pos..].trim_start().to_string();
-        report_ignored_attrs(&attrs, &trimmed[..end_pos], &PIPE_CELL_READS);
+        let written = format!("| {} {} |", &trimmed[..end_pos], excerpt(&remaining));
+        report_ignored_attrs(&attrs, &written, &PIPE_CELL_READS);
         let adf_attrs = build_cell_attrs(&attrs);
         (remaining, Some(adf_attrs))
     } else {
@@ -3069,15 +3070,33 @@ struct AttrsRead {
     names: &'static [&'static str],
     /// Those of `names` it reads as a flag; it reads the others as `key=value`.
     flags: &'static [&'static str],
-    /// The attributes it does not read that another form does, and where the
-    /// author can write them instead.
-    elsewhere: fn(&str) -> Option<&'static str>,
+    /// How many of the values written for the key `name`, one of `names`, it
+    /// reads, given all its attributes.
+    values_read: fn(&Attrs, &str) -> usize,
+    /// Where the author can write an attribute, given as its name and whether
+    /// it is a flag, that this form does not read but another form does.
+    elsewhere: fn(&str, bool) -> Option<&'static str>,
 }
 
 impl AttrsRead {
     /// Whether the form reads `name` written as a flag (`flag`) or as a key.
     fn reads(&self, name: &str, flag: bool) -> bool {
         self.names.contains(&name) && self.flags.contains(&name) == flag
+    }
+
+    /// The attributes it reads, as a warning lists them.
+    fn listed(&self) -> String {
+        let last = self.names.len().saturating_sub(1);
+        let mut listed = String::new();
+        for (i, name) in self.names.iter().enumerate() {
+            let separator = match i {
+                0 => "",
+                _ if i == last => " and ",
+                _ => ", ",
+            };
+            listed.push_str(&format!("{separator}`{name}`"));
+        }
+        listed
     }
 }
 
@@ -3086,8 +3105,14 @@ const BRACKETED_SPAN_READS: AttrsRead = AttrsRead {
     form: "bracketed span",
     names: &["underline", "annotation-id", "annotation-type"],
     flags: &["underline"],
-    elsewhere: |name| {
-        matches!(name, "color" | "bg" | "sub" | "sup").then_some(
+    // Each `annotation-id` is a comment, and the `annotation-type` in the
+    // same place among the types is its type.
+    values_read: |attrs, name| match name {
+        "annotation-type" => attrs.get_all("annotation-id").len(),
+        _ => usize::MAX,
+    },
+    elsewhere: |name, flag| {
+        SPAN_READS.reads(name, flag).then_some(
             "put a `:span[…]{…}` inside it, as in `[:span[x]{color=#ff0000}]{underline}`",
         )
     },
@@ -3098,8 +3123,9 @@ const SPAN_READS: AttrsRead = AttrsRead {
     form: "span",
     names: &["color", "bg", "sub", "sup"],
     flags: &["sub", "sup"],
-    elsewhere: |name| {
-        matches!(name, "underline" | "annotation-id" | "annotation-type").then_some(
+    values_read: |_, _| 1,
+    elsewhere: |name, flag| {
+        BRACKETED_SPAN_READS.reads(name, flag).then_some(
             "put the `:span` inside a bracketed span, as in \
              `[:span[x]{color=#ff0000}]{underline}`",
         )
@@ -3108,48 +3134,62 @@ const SPAN_READS: AttrsRead = AttrsRead {
 
 /// What the `{…}` prefix of a pipe-table cell reads.
 const PIPE_CELL_READS: AttrsRead = AttrsRead {
-    form: "pipe-table cell prefix",
+    form: "pipe-table cell",
     names: &["bg", "colspan", "rowspan", "colwidth", "localId", "valign"],
     flags: &[],
-    elsewhere: |_| None,
+    values_read: |_, _| 1,
+    elsewhere: |_, _| None,
 };
 
-/// Reports a warning for each attribute of `attrs`, written as `written`,
-/// that the form `read` describes does not read and so drops, in the order
-/// written.  A key the form reads as a flag, such as `underline=yes`, is not
-/// read either.
+/// `text` as a warning quotes it: whole if short, otherwise its start.
+fn excerpt(text: &str) -> Cow<'_, str> {
+    const MAX_CHARS: usize = 30;
+    match text.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => Cow::Owned(format!("{}…", &text[..end])),
+        None => Cow::Borrowed(text),
+    }
+}
+
+/// Reports a warning for each attribute of `attrs` that the form `read`
+/// describes does not read and so drops, in the order written, quoting the
+/// construct as `written`.  A key the form reads as a flag, such as
+/// `underline=yes`, is not read, nor is a value beyond those it reads of a
+/// key written more than once.
 fn report_ignored_attrs(attrs: &Attrs, written: &str, read: &AttrsRead) {
-    let names = read.names.iter().map(|name| format!("`{name}`"));
-    let names: Vec<String> = names.collect();
-    let reads = match names.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-        None => "nothing".to_string(),
-    };
     let mut seen = Vec::new();
     for name in attrs.keys_in_order() {
         if seen.contains(&name) {
             continue;
         }
         seen.push(name);
-        let mut ignored = Vec::new();
         if attrs.has_flag(name) && !read.reads(name, true) {
-            ignored.push(name.to_string());
+            report_ignored_attr(name, name, true, written, read);
         }
-        if !read.reads(name, false) {
-            ignored.extend(attrs.get_all(name).into_iter().map(|v| format_kv(name, v)));
-        }
-        for attr in ignored {
-            let mut message = format!(
-                "Ignored `{attr}` on the {} `{written}`, which reads only {reads}",
-                read.form
-            );
-            if let Some(instead) = (read.elsewhere)(name) {
-                message.push_str(&format!("; for `{name}`, {instead}"));
-            }
-            warnings::report(message);
+        let values = attrs.get_all(name);
+        let values_read = if read.reads(name, false) {
+            (read.values_read)(attrs, name)
+        } else {
+            0
+        };
+        for value in values.into_iter().skip(values_read) {
+            report_ignored_attr(&format_kv(name, value), name, false, written, read);
         }
     }
+}
+
+/// Reports that `read`'s form, quoted as `written`, ignores `attr`: the
+/// attribute named `name`, written as a flag (`flag`) or a key.
+fn report_ignored_attr(attr: &str, name: &str, flag: bool, written: &str, read: &AttrsRead) {
+    let mut message = format!("Ignored `{attr}` on the {} `{written}`, which ", read.form);
+    if read.reads(name, flag) {
+        message.push_str(&format!("has more `{name}` values than it reads"));
+    } else {
+        message.push_str(&format!("reads only {}", read.listed()));
+    }
+    if let Some(instead) = (read.elsewhere)(name, flag) {
+        message.push_str(&format!("; for `{name}`, {instead}"));
+    }
+    warnings::report(message);
 }
 
 /// Tries to parse a bracketed span `[text]{attrs}` starting at position `i`.
@@ -3188,11 +3228,8 @@ fn try_parse_bracketed_span(text: &str, i: usize, depth: usize) -> Option<(usize
     if marks.is_empty() {
         return None; // no recognized marks
     }
-    report_ignored_attrs(
-        &attrs,
-        &format!("[…]{}", &text[attrs_start..attrs_end]),
-        &BRACKETED_SPAN_READS,
-    );
+    let written = format!("[{}]{}", excerpt(span_text), &text[attrs_start..attrs_end]);
+    report_ignored_attrs(&attrs, &written, &BRACKETED_SPAN_READS);
 
     let inner = parse_inline_impl(span_text, false, depth + 1);
 
@@ -3310,7 +3347,11 @@ fn try_dispatch_inline_directive(
             if let Some(ref attrs) = d.attrs {
                 // The attributes follow the content and its closing `]`.
                 let attrs_start = pos + ":span[".len() + content.len() + 1;
-                let written = format!(":span[…]{}", &text[attrs_start..d.end_pos]);
+                let written = format!(
+                    ":span[{}]{}",
+                    excerpt(content),
+                    &text[attrs_start..d.end_pos]
+                );
                 report_ignored_attrs(attrs, &written, &SPAN_READS);
             }
             // Parse inner content to handle nested syntax (e.g., links).
@@ -6865,7 +6906,7 @@ mod tests {
             (
                 run("x", &["underline"]),
                 vec!["Ignored `color=#ff0000` on the bracketed span \
-                     `[…]{underline color=#ff0000}`, which reads only `underline`, \
+                     `[x]{underline color=#ff0000}`, which reads only `underline`, \
                      `annotation-id` and `annotation-type`; for `color`, put a \
                      `:span[…]{…}` inside it, as in `[:span[x]{color=#ff0000}]{underline}`"
                     .to_string()]
@@ -6876,7 +6917,7 @@ mod tests {
             (
                 run("x", &["textColor"]),
                 vec![
-                    "Ignored `underline` on the span `:span[…]{color=#ff0000 underline}`, \
+                    "Ignored `underline` on the span `:span[x]{color=#ff0000 underline}`, \
                      which reads only `color`, `bg`, `sub` and `sup`; for `underline`, put \
                      the `:span` inside a bracketed span, as in \
                      `[:span[x]{color=#ff0000}]{underline}`"
@@ -6909,13 +6950,77 @@ mod tests {
             .map(|w| w.split('`').nth(1).unwrap())
             .collect();
         assert_eq!(ignored, ["sup=1", "foo=a", "foo=b"]);
+
+        // A value beyond those a span reads of a repeated key: the second
+        // colour, and a comment type with no comment id for it.
+        for (md, marks, attr) in [
+            (
+                ":span[x]{color=#ff0000 color=#00ff00}",
+                &["textColor"][..],
+                "color=#00ff00",
+            ),
+            (
+                "[x]{underline annotation-type=t0}",
+                &["underline"],
+                "annotation-type=t0",
+            ),
+            (
+                "[x]{annotation-id=a annotation-type=t1 annotation-type=t2}",
+                &["annotation"],
+                "annotation-type=t2",
+            ),
+        ] {
+            let (runs, warnings) = span_marks_and_warnings(md);
+            assert_eq!(runs, run("x", marks), "{md}");
+            let name = attr.split('=').next().unwrap();
+            let form = if md.starts_with(':') {
+                "span"
+            } else {
+                "bracketed span"
+            };
+            assert_eq!(
+                warnings,
+                [format!(
+                    "Ignored `{attr}` on the {form} `{md}`, which has more `{name}` values \
+                     than it reads"
+                )],
+            );
+        }
+
+        // The hint is given only where the other span would read the
+        // attribute as written: a `:span` ignores `sub=1` and a `color` flag.
+        let (_, warnings) = span_marks_and_warnings("[x]{underline sub=1 color}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().all(|w| !w.contains("; for ")),
+            "{warnings:?}"
+        );
+
+        // Long text is shortened, and spans that differ only in their text
+        // each get a warning.
+        let (_, warnings) = span_marks_and_warnings(
+            "[a long piece of text that goes on and on]{underline color=red} \
+             [b]{underline color=red}",
+        );
+        let quoted: Vec<&str> = warnings
+            .iter()
+            .map(|w| w.split('`').nth(3).unwrap())
+            .collect();
+        assert_eq!(
+            quoted,
+            [
+                "[a long piece of text that goes…]{underline color=red}",
+                "[b]{underline color=red}"
+            ]
+        );
     }
 
     /// A pipe-table cell prefix reports each attribute it ignores, in a header
     /// or a body row, and keeps those it reads (rust-works/jiraiya#395).
     #[test]
     fn a_pipe_cell_prefix_reports_each_attribute_it_ignores() {
-        let md = "| {foo=1} H | {bar colspan=2} I |\n|---|---|\n| {valign=top baz=x} a | b |";
+        let md = "| {foo=1} H | {bar colspan=2} I |\n|---|---|\n\
+                  | {valign=top baz=x} a | {bg=#f00 bg=#0f0} b |";
         let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(md));
         let doc = doc.unwrap();
         let attrs: Vec<serde_json::Value> = doc.content[0]
@@ -6931,18 +7036,20 @@ mod tests {
                 serde_json::json!({}),
                 serde_json::json!({"colspan": 2}),
                 serde_json::json!({"valign": "top"}),
-                serde_json::Value::Null,
+                serde_json::json!({"background": "#f00"}),
             ]
         );
         assert_eq!(
             warnings,
             [
-                "Ignored `foo=1` on the pipe-table cell prefix `{foo=1}`, which reads only \
+                "Ignored `foo=1` on the pipe-table cell `| {foo=1} H |`, which reads only \
                  `bg`, `colspan`, `rowspan`, `colwidth`, `localId` and `valign`",
-                "Ignored `bar` on the pipe-table cell prefix `{bar colspan=2}`, which reads \
+                "Ignored `bar` on the pipe-table cell `| {bar colspan=2} I |`, which reads \
                  only `bg`, `colspan`, `rowspan`, `colwidth`, `localId` and `valign`",
-                "Ignored `baz=x` on the pipe-table cell prefix `{valign=top baz=x}`, which \
+                "Ignored `baz=x` on the pipe-table cell `| {valign=top baz=x} a |`, which \
                  reads only `bg`, `colspan`, `rowspan`, `colwidth`, `localId` and `valign`",
+                "Ignored `bg=#0f0` on the pipe-table cell `| {bg=#f00 bg=#0f0} b |`, which \
+                 has more `bg` values than it reads",
             ]
         );
     }
