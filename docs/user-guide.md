@@ -1335,7 +1335,8 @@ jiraiya confluence create --template 123456 --space ENG --title "Retro 12" --dry
 `template list` lists content templates: the global ones, or a space's with
 `--space`. `--blueprints` lists blueprint templates (those that come with
 Confluence and its apps) instead. Each shows its ID, name, space (or
-`(global)`), labels and description; it pages like `space list`.
+`(global)`), labels and description; it pages like `space list`. A label that
+is not global, such as a personal one, shows as `prefix:name` (`my:todo`).
 
 `template read` prints a template's body. JFM, the default, is the body alone,
 with no frontmatter, so it can be edited and created with `confluence create
@@ -1346,13 +1347,15 @@ placeholder text (shown in the editor until you type over it) as
 storage format Confluence keeps the template in.
 
 `create --template ID` creates a published page from the template's body,
-under `--parent` if given, and then adds the template's labels to it. It takes
+under `--parent` if given, and then adds the template's global labels to it. A
+label that is not global is left off the page, with a warning, and one that
+Confluence would refuse or split stops the create before the page is made. It takes
 no input file and needs `--space` and `--title`. Confluence's API does not fill
 template variables, so jiraiya does: `--var NAME=VALUE` puts VALUE on the page
 as text (a newline starts a new line). A variable given no value shows on the
 page as `{NAME}`, with a warning, since Confluence would otherwise show nothing
 in its place; a `--var` the template has no variable for is an error, before
-anything is sent. Placeholder text is kept: Confluence shows it in the editor
+anything is created. Placeholder text is kept: Confluence shows it in the editor
 and not on the published page. `--dry-run` reads the template, makes the
 create's checks and prints the page that would be created, with its labels.
 

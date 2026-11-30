@@ -148,6 +148,19 @@ struct TemplateSpace {
 #[derive(Deserialize)]
 struct TemplateLabel {
     name: String,
+    #[serde(default)]
+    prefix: Option<String>,
+}
+
+impl TemplateLabel {
+    /// The label as [`ConfluenceTemplate::labels`] lists it: a global label
+    /// by its name, any other as `prefix:name`.
+    fn listed(self) -> String {
+        match self.prefix {
+            Some(prefix) if prefix != "global" => format!("{prefix}:{}", self.name),
+            _ => self.name,
+        }
+    }
 }
 
 /// The `body` of a template, in the representations that were expanded.
@@ -192,7 +205,9 @@ pub struct ConfluenceTemplate {
     /// template.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space_key: Option<String>,
-    /// The labels a page created from the template is given.
+    /// The template's labels: a global label by its name, any other (such as
+    /// a personal `my` label) as `prefix:name`. A page created from the
+    /// template is given the global ones. No label name holds a `:`.
     pub labels: Vec<String>,
 }
 
@@ -204,7 +219,11 @@ impl From<TemplateEntry> for ConfluenceTemplate {
             description: entry.description.unwrap_or_default(),
             template_type: entry.template_type.unwrap_or_default(),
             space_key: entry.space.map(|space| space.key),
-            labels: entry.labels.into_iter().map(|label| label.name).collect(),
+            labels: entry
+                .labels
+                .into_iter()
+                .map(TemplateLabel::listed)
+                .collect(),
         }
     }
 }
@@ -254,23 +273,42 @@ pub fn render_template(format: TemplateFormat, body: &str) -> Result<String> {
     }
 }
 
-/// Parses `NAME=VALUE` pairs into the values of template variables. The name
-/// is trimmed; the value is kept as given, and may be empty.
+/// Parses `NAME=VALUE` pairs into the values of template variables, as
+/// [`variable_values`] reads them.
 ///
 /// # Errors
 ///
-/// Fails on a pair with no `=` or an empty name, and on a name given twice.
+/// Fails on a pair with no `=`, and as [`variable_values`] does.
 pub fn parse_variables(pairs: &[String]) -> Result<BTreeMap<String, String>> {
+    let pairs = pairs
+        .iter()
+        .map(|pair| {
+            pair.split_once('=')
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .with_context(|| {
+                    format!("Invalid template variable \"{pair}\"; expected NAME=VALUE")
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    variable_values(pairs)
+}
+
+/// The values of template variables, by name. Each name is trimmed; each
+/// value is kept as given, and may be empty.
+///
+/// # Errors
+///
+/// Fails on an empty name, and on a name given twice.
+pub fn variable_values(
+    pairs: impl IntoIterator<Item = (String, String)>,
+) -> Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
-    for pair in pairs {
-        let (name, value) = pair.split_once('=').with_context(|| {
-            format!("Invalid template variable \"{pair}\"; expected NAME=VALUE")
-        })?;
+    for (name, value) in pairs {
         let name = name.trim();
         if name.is_empty() {
-            anyhow::bail!("Invalid template variable \"{pair}\": the name is empty");
+            anyhow::bail!("A template variable's name is empty");
         }
-        if values.insert(name.to_string(), value.to_string()).is_some() {
+        if values.insert(name.to_string(), value).is_some() {
             anyhow::bail!("Template variable \"{name}\" is given more than once");
         }
     }
@@ -472,7 +510,11 @@ mod tests {
             "description": "Notes",
             "templateType": "page",
             "space": {"key": "ENG", "id": 1},
-            "labels": [{"prefix": "global", "name": "meeting", "id": "9"}]
+            "labels": [
+                {"prefix": "global", "name": "meeting", "id": "9"},
+                {"prefix": "my", "name": "todo"},
+                {"name": "bare"}
+            ]
         }))
         .unwrap();
         assert_eq!(
@@ -483,7 +525,11 @@ mod tests {
                 description: "Notes".to_string(),
                 template_type: "page".to_string(),
                 space_key: Some("ENG".to_string()),
-                labels: vec!["meeting".to_string()],
+                labels: vec![
+                    "meeting".to_string(),
+                    "my:todo".to_string(),
+                    "bare".to_string()
+                ],
             }
         );
         // A global template has no space, and may have no description.
@@ -568,12 +614,9 @@ mod tests {
             err(&["who"]),
             "Invalid template variable \"who\"; expected NAME=VALUE"
         );
+        assert_eq!(err(&[" =x"]), "A template variable's name is empty");
         assert_eq!(
-            err(&[" =x"]),
-            "Invalid template variable \" =x\": the name is empty"
-        );
-        assert_eq!(
-            err(&["who=a", "who=b"]),
+            err(&["who=a", " who =b"]),
             "Template variable \"who\" is given more than once"
         );
     }

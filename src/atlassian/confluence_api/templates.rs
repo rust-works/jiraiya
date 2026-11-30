@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 
 use super::server_dc::next_cursor;
-use super::{page_limit, ConfluenceApi, Gap};
+use super::{check_labels_can_be_added, label_names, page_limit, ConfluenceApi, Gap};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
@@ -40,11 +40,14 @@ pub struct TemplatePage {
     pub adf: ValidatedAdfDocument,
     /// The variables given no value, which show as their names in braces.
     pub unfilled: Vec<String>,
+    /// The template's global labels, which the page is given, checked as a
+    /// label add checks them.
+    pub labels: Vec<String>,
 }
 
 /// The offset a template listing's cursor names.
 fn template_cursor_offset(cursor: Option<&str>) -> Result<u64> {
-    let Some(cursor) = cursor else {
+    let Some(cursor) = cursor.filter(|cursor| !cursor.trim().is_empty()) else {
         return Ok(0);
     };
     cursor.trim().parse::<u64>().map_err(|_| {
@@ -53,6 +56,12 @@ fn template_cursor_offset(cursor: Option<&str>) -> Result<u64> {
              that the previous listing returned"
         )
     })
+}
+
+/// The warning for a template label that is not global, which a page
+/// created from the template is not given.
+pub(crate) fn personal_label_warning(label: &str) -> String {
+    format!("template label \"{label}\" is not a global label, so the page is not given it")
 }
 
 /// The warning for a template variable given no value.
@@ -174,11 +183,16 @@ impl ConfluenceApi {
     /// [`Self::create_from_template`]. Each variable given no value is
     /// reported through [`warnings::report`].
     ///
+    /// Its global labels are checked as a label add checks them, so that a
+    /// label Confluence would refuse or split stops the create before the
+    /// page is made. Each other label (such as a personal `my` label) is left
+    /// off the page, with a warning.
+    ///
     /// # Errors
     ///
-    /// Fails when `values` names a variable the template does not have, and
-    /// when its body is not valid ADF or holds a link a create would store
-    /// wrongly.
+    /// Fails when `values` names a variable the template does not have, when
+    /// its body is not valid ADF or holds a link a create would store wrongly,
+    /// and when a global label cannot be added.
     pub async fn template_page(
         &self,
         id: &str,
@@ -192,6 +206,17 @@ impl ConfluenceApi {
         let adf = ValidatedAdfDocument::try_new(filled.doc)
             .with_context(|| format!("The body of template {id} is not valid ADF"))?;
         check_links(&adf, LinkWrite::Create)?;
+        let (global, other): (Vec<String>, Vec<String>) = template
+            .labels
+            .iter()
+            .cloned()
+            .partition(|label| !label.contains(':'));
+        let labels = label_names(&global)
+            .and_then(|names| check_labels_can_be_added(&names).map(|()| names))
+            .with_context(|| format!("The labels of template {id} cannot be given to a page"))?;
+        for label in &other {
+            warnings::report(personal_label_warning(label));
+        }
         for name in &filled.unfilled {
             warnings::report(unfilled_warning(name));
         }
@@ -199,6 +224,7 @@ impl ConfluenceApi {
             template,
             adf,
             unfilled: filled.unfilled,
+            labels,
         })
     }
 
@@ -227,16 +253,14 @@ impl ConfluenceApi {
                 PageStatus::Current,
             )
             .await?;
-        if !page.template.labels.is_empty() {
-            self.add_labels(&id, &page.template.labels)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Created page {id} from template {}, but failed to add the template's \
+        if !page.labels.is_empty() {
+            self.add_labels(&id, &page.labels).await.with_context(|| {
+                format!(
+                    "Created page {id} from template {}, but failed to add the template's \
                          labels to it",
-                        page.template.id
-                    )
-                })?;
+                    page.template.id
+                )
+            })?;
         }
         Ok(id)
     }
@@ -316,7 +340,7 @@ mod tests {
         template
     }
 
-    /// The first request each test sends, as `METHOD path?query`.
+    /// Every request the server received, as `METHOD path?query`.
     async fn requests(server: &MockServer) -> Vec<String> {
         server
             .received_requests()
@@ -418,6 +442,74 @@ mod tests {
                 "GET /wiki/rest/api/template/page?spaceKey=ENG&limit=250&start=1"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn list_templates_reads_an_empty_cursor_as_the_start() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/page"))
+            .and(query_param_is_missing("start"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let page = cloud(&server)
+            .list_templates(TemplateKind::Content, None, Some(" "), 25)
+            .await
+            .unwrap();
+        assert!(page.results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn template_page_gives_only_the_global_labels() {
+        let server = MockServer::start().await;
+        let content = json!([{"type": "paragraph", "content": [{"type": "text", "text": "x"}]}]);
+        mount_template(
+            &server,
+            "77",
+            template_with(
+                &content,
+                json!([
+                    {"prefix": "global", "name": "meeting"},
+                    {"prefix": "my", "name": "todo"},
+                    {"prefix": "global", "name": "Meeting"}
+                ]),
+            ),
+        )
+        .await;
+        let (page, reported) =
+            warnings::collect(cloud(&server).template_page("77", &BTreeMap::new())).await;
+        let page = page.unwrap();
+        assert_eq!(page.template.labels, ["meeting", "my:todo", "Meeting"]);
+        assert_eq!(page.labels, ["meeting"]);
+        assert_eq!(reported, [personal_label_warning("my:todo")]);
+        assert_eq!(
+            reported[0],
+            "template label \"my:todo\" is not a global label, so the page is not given it"
+        );
+    }
+
+    #[tokio::test]
+    async fn template_page_refuses_a_label_confluence_would_not_add() {
+        let server = MockServer::start().await;
+        let content = json!([{"type": "paragraph", "content": [{"type": "text", "text": "x"}]}]);
+        mount_template(
+            &server,
+            "77",
+            template_with(&content, json!([{"prefix": "global", "name": "two words"}])),
+        )
+        .await;
+        let err = cloud(&server)
+            .template_page("77", &BTreeMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "The labels of template 77 cannot be given to a page"
+        );
+        assert!(format!("{err:#}").contains("\"two words\""), "{err:#}");
+        assert_eq!(requests(&server).await.len(), 1);
     }
 
     #[tokio::test]
