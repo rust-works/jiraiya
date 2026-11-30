@@ -47,7 +47,7 @@ use crate::utils::path::attachment_filename;
 use super::content_input::{require_content_input, resolve_content_input};
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
-use super::output_file::write_to_file_yaml;
+use super::output_file::{prepare_output_file, OutputFile};
 use super::server::JiraiyaServer;
 
 // ── Parameter structs ───────────────────────────────────────────────
@@ -64,9 +64,16 @@ pub struct ConfluenceReadParams {
     /// When set, writes the rendered content to this path and returns a
     /// short YAML summary (path/bytes/format) instead of the inline body.
     /// Useful for large pages that would otherwise blow past the context
-    /// window — the assistant can then read the file with offset/limit.
+    /// window — the assistant can then read the file with offset/limit. A
+    /// relative path resolves against the MCP server's working directory and
+    /// a leading `~` against the home directory; the summary's `path` is the
+    /// absolute path written. Fails, before fetching, if a file is already
+    /// there, unless `overwrite` is true.
     #[serde(default)]
     pub output_file: Option<String>,
+    /// Replaces a file already at `output_file`. Defaults to false.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
     /// Read a specific historical version instead of the current head (e.g.
     /// `3`). Confluence stores each version as an immutable snapshot; omit for
     /// the latest. Useful for seeing what a reviewer was reading when they
@@ -1825,7 +1832,9 @@ impl JiraiyaServer {
                        Pass `version` to read a specific historical version (an immutable snapshot) instead \
                        of the current head — useful for seeing what a reviewer was reading when they \
                        commented. When `output_file` is set, the content is written to that path and the \
-                       tool returns a short YAML summary (path/bytes/format) — useful for large pages. This \
+                       tool returns a short YAML summary (path/bytes/format, with the absolute path written) \
+                       — useful for large pages. A relative `output_file` resolves against the server's \
+                       working directory; an existing file is refused unless `overwrite` is true. This \
                        reads a single page; to fetch a whole page tree or an entire space to disk, use \
                        `confluence_download` instead. \
                        NOTE: inline-comment anchors do NOT follow text edits — to detect/repair drifted \
@@ -1839,14 +1848,12 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceReadParams>,
     ) -> Result<CallToolResult, McpError> {
         let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
-        let rendered = run_confluence_read(
-            &params.id,
-            format,
-            params.output_file.as_deref(),
-            params.version,
-        )
-        .await
-        .map_err(tool_error)?;
+        let output_file = prepare_output_file(params.output_file.as_deref(), params.overwrite)
+            .map_err(tool_error)?;
+        let rendered =
+            run_confluence_read(&params.id, format, output_file.as_ref(), params.version)
+                .await
+                .map_err(tool_error)?;
         Ok(whole_document_result(rendered))
     }
 
@@ -3023,7 +3030,7 @@ impl JiraiyaServer {
 async fn run_confluence_read(
     id: &str,
     format: ContentFormat,
-    output_file: Option<&str>,
+    output_file: Option<&OutputFile>,
     version: Option<u32>,
 ) -> Result<String> {
     let (client, instance_url) = create_client()?;
@@ -3035,7 +3042,7 @@ async fn run_confluence_read(
     let label = format_label(&format);
     let rendered = render_content_item(&item, format, &instance_url)?;
     match output_file {
-        Some(path) => write_to_file_yaml(path, &rendered, label),
+        Some(output) => output.write_yaml(&rendered, label),
         None => Ok(rendered),
     }
 }
@@ -3896,13 +3903,14 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let out_path = tmp.path().join("page.md");
-        let path_str = out_path.to_str().unwrap();
+        let output = OutputFile::prepare(out_path.to_str().unwrap(), false).unwrap();
 
-        let summary = run_confluence_read("12345", ContentFormat::Jfm, Some(path_str), None)
+        let summary = run_confluence_read("12345", ContentFormat::Jfm, Some(&output), None)
             .await
             .unwrap();
 
-        assert!(summary.contains(&format!("path: {path_str}")));
+        let written_path = std::fs::canonicalize(&out_path).unwrap();
+        assert!(summary.contains(&format!("path: {}", written_path.display())));
         assert!(summary.contains("format: jfm"));
         assert!(summary.contains("bytes:"));
         // Inline content must NOT leak into the summary.
@@ -3922,9 +3930,9 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let out_path = tmp.path().join("page.json");
-        let path_str = out_path.to_str().unwrap();
+        let output = OutputFile::prepare(out_path.to_str().unwrap(), false).unwrap();
 
-        let summary = run_confluence_read("12345", ContentFormat::Adf, Some(path_str), None)
+        let summary = run_confluence_read("12345", ContentFormat::Adf, Some(&output), None)
             .await
             .unwrap();
 
@@ -3940,15 +3948,34 @@ mod tests {
         mock_page(&server, "12345").await;
         let _env = EnvGuard::set(&server.uri());
 
-        let err = run_confluence_read(
-            "12345",
-            ContentFormat::Jfm,
-            Some("/nonexistent_dir_zxq/out.md"),
-            None,
-        )
-        .await
-        .unwrap_err();
+        let output = OutputFile::prepare("/nonexistent_dir_zxq/out.md", false).unwrap();
+        let err = run_confluence_read("12345", ContentFormat::Jfm, Some(&output), None)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("Failed to write"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_read_replaces_output_file_only_with_overwrite() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        mock_page(&server, "12345").await;
+        let _env = EnvGuard::set(&server.uri());
+        let tmp = tempfile::tempdir().unwrap();
+        let out_path = tmp.path().join("notes.md");
+        std::fs::write(&out_path, "keep me").unwrap();
+        let path_str = out_path.to_str().unwrap();
+
+        let error = prepare_output_file(Some(path_str), None).unwrap_err();
+        assert!(error.to_string().contains("overwrite: true"), "{error}");
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "keep me");
+
+        let output = prepare_output_file(Some(path_str), Some(true)).unwrap();
+        run_confluence_read("12345", ContentFormat::Jfm, output.as_ref(), None)
+            .await
+            .unwrap();
+        let written = std::fs::read_to_string(&out_path).unwrap();
+        assert!(written.contains("Mocked"), "{written}");
     }
 
     #[test]
@@ -4937,6 +4964,7 @@ mod tests {
             id: "12345".to_string(),
             format: Some("xml".to_string()),
             output_file: None,
+            overwrite: None,
             version: None,
         };
         let result = server.confluence_read(Parameters(params)).await;
@@ -4961,11 +4989,45 @@ mod tests {
                 id: "12345".to_string(),
                 format: Some("jfm".to_string()),
                 output_file: None,
+                overwrite: None,
                 version: None,
             }))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_read_handler_refuses_existing_output_file_before_fetching() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let tmp = tempfile::tempdir().unwrap();
+        let out_path = tmp.path().join("notes.md");
+        std::fs::write(&out_path, "keep me").unwrap();
+
+        let err = make_server()
+            .confluence_read(Parameters(ConfluenceReadParams {
+                id: "12345".to_string(),
+                format: None,
+                output_file: Some(out_path.to_str().unwrap().to_string()),
+                overwrite: None,
+                version: None,
+            }))
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.message.contains("Refusing to overwrite"),
+            "{}",
+            err.message
+        );
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "keep me");
     }
 
     #[tokio::test(flavor = "current_thread")]

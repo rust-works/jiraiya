@@ -202,6 +202,13 @@ not fill the assistant's context. The assistant can then read the file in
 parts. `confluence_download` and `jira_attachment_download` write to disk by
 design, and `confluence_attachment_download` takes an `output_path`.
 
+A relative `output_file` resolves against the MCP server's working directory,
+which the client chooses, and a leading `~` against the home directory. The
+summary's `path` is the absolute, canonical path that was written, so pass an
+absolute path or read the file back from `path`. An existing file is refused,
+before the issue or page is fetched, unless `overwrite` is `true`; with it the
+file is replaced whole.
+
 ### Downloads
 
 `jira_attachment_download`, `jira_attachment_images` and

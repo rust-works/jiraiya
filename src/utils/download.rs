@@ -58,17 +58,23 @@ pub(crate) fn ensure_nothing_overwritten(paths: &[PathBuf]) -> Result<()> {
     );
 }
 
+/// Fails if `path` holds a file, unless `overwrite`.
+pub(crate) fn ensure_not_overwritten(path: &Path, overwrite: bool) -> Result<()> {
+    if overwrite || !holds_a_file(path) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Refusing to overwrite {}, which already exists. {OVERWRITE_HINT}",
+        path.display()
+    );
+}
+
 /// Writes a downloaded file. A file already at `path` is replaced only with
 /// `overwrite`.
 pub(crate) fn save_download(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
     let context = || format!("Failed to write {}", path.display());
     if holds_a_file(path) {
-        if !overwrite {
-            anyhow::bail!(
-                "Refusing to overwrite {}, which already exists. {OVERWRITE_HINT}",
-                path.display()
-            );
-        }
+        ensure_not_overwritten(path, overwrite)?;
         return replace_file(path, bytes).with_context(context);
     }
     if path.exists() {
