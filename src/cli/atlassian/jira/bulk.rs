@@ -1712,6 +1712,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn execute_edit_reports_an_unreadable_edits_file() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.yaml");
+        let _env = AtlassianEnvGuard::new("http://127.0.0.1:1", "u@t.com", "tok");
+        let result = BulkCommand {
+            command: BulkSubcommands::Edit(EditCommand {
+                edits: Some(missing.to_string_lossy().into_owned()),
+                ..set_field_cmd(&[], &[], forced())
+            }),
+        }
+        .execute()
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
     async fn execute_dry_run_create_needs_no_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("batch.yaml");

@@ -15,6 +15,8 @@
 //! by ID (priorities, issue types, select options, components, versions) are
 //! matched against the options the field lists, by name or ID.
 
+use std::collections::BTreeMap;
+
 use anyhow::{bail, Context, Result};
 
 use crate::atlassian::client::AtlassianClient;
@@ -87,7 +89,7 @@ pub fn parse_field_edits(
 /// command line.
 #[must_use]
 pub fn field_edits_from_maps<'a>(
-    maps: impl IntoIterator<Item = (FieldEditOp, &'a std::collections::BTreeMap<String, String>)>,
+    maps: impl IntoIterator<Item = (FieldEditOp, &'a BTreeMap<String, String>)>,
 ) -> Vec<FieldEdit> {
     maps.into_iter()
         .flat_map(|(op, map)| {
@@ -116,19 +118,29 @@ pub async fn resolve_field_edits(
     keys: &[String],
     edits: &[FieldEdit],
 ) -> Result<(serde_json::Value, Vec<String>)> {
-    if edits.is_empty() {
-        bail!("Name at least one field to change");
-    }
     let fields = client.bulk_editable_fields(keys, None).await?;
     build_field_edits(edits, &fields)
 }
 
-/// How a field's value is sent, by the field's type.
+/// How a field's value is sent, by the field's type: as a multi-value
+/// field, which takes an operation, or as a single value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+enum Shape {
+    Multi(Multi),
+    Single(Kind),
+}
+
+/// The fields that take `ADD`, `REMOVE`, `REPLACE` and `REMOVE_ALL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Multi {
     Labels,
     Components,
     Versions,
+}
+
+/// The other fields a value can be given for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
     Version,
     Priority,
     IssueType,
@@ -150,52 +162,46 @@ enum Kind {
     Color,
 }
 
-impl Kind {
-    /// The kind of a field type as `GET /rest/api/3/bulk/issues/fields`
+impl Shape {
+    /// The shape of a field type as `GET /rest/api/3/bulk/issues/fields`
     /// names it, or `None` for a type a value cannot be given for.
     fn of(field_type: &str) -> Option<Self> {
         const CUSTOM: &str = "com.atlassian.jira.plugin.system.customfieldtypes:";
         let kind = match field_type {
-            "labels" => Self::Labels,
-            "components" => Self::Components,
-            "versions" | "fixVersions" => Self::Versions,
-            "priority" => Self::Priority,
-            "issuetype" => Self::IssueType,
-            "status" => Self::Status,
-            "duedate" => Self::Date,
-            "summary" => Self::Text,
-            "description" | "environment" => Self::RichText,
-            "assignee" | "reporter" => Self::User,
-            "timeoriginalestimate" => Self::OriginalEstimate,
-            "timetracking" => Self::TimeTracking,
-            "com.pyxis.greenhopper.jira:jsw-story-points" => Self::Number,
-            "com.pyxis.greenhopper.jira:jsw-issue-color" => Self::Color,
+            "labels" => Self::Multi(Multi::Labels),
+            "components" => Self::Multi(Multi::Components),
+            "versions" | "fixVersions" => Self::Multi(Multi::Versions),
+            "priority" => Self::Single(Kind::Priority),
+            "issuetype" => Self::Single(Kind::IssueType),
+            "status" => Self::Single(Kind::Status),
+            "duedate" => Self::Single(Kind::Date),
+            "summary" => Self::Single(Kind::Text),
+            "description" | "environment" => Self::Single(Kind::RichText),
+            "assignee" | "reporter" => Self::Single(Kind::User),
+            "timeoriginalestimate" => Self::Single(Kind::OriginalEstimate),
+            "timetracking" => Self::Single(Kind::TimeTracking),
+            "com.pyxis.greenhopper.jira:jsw-story-points" => Self::Single(Kind::Number),
+            "com.pyxis.greenhopper.jira:jsw-issue-color" => Self::Single(Kind::Color),
             other => match other.strip_prefix(CUSTOM)? {
-                "labels" => Self::Labels,
-                "multiversion" => Self::Versions,
-                "version" => Self::Version,
-                "select" | "radiobuttons" => Self::SingleSelect,
-                "multiselect" | "multicheckboxes" => Self::MultiSelect,
-                "datepicker" => Self::Date,
-                "datetime" => Self::DateTime,
-                "float" => Self::Number,
-                "textfield" => Self::Text,
-                "url" => Self::Url,
-                "textarea" => Self::RichText,
-                "userpicker" => Self::User,
-                "multiuserpicker" => Self::Users,
-                "grouppicker" => Self::Group,
-                "multigrouppicker" => Self::Groups,
+                "labels" => Self::Multi(Multi::Labels),
+                "multiversion" => Self::Multi(Multi::Versions),
+                "version" => Self::Single(Kind::Version),
+                "select" | "radiobuttons" => Self::Single(Kind::SingleSelect),
+                "multiselect" | "multicheckboxes" => Self::Single(Kind::MultiSelect),
+                "datepicker" => Self::Single(Kind::Date),
+                "datetime" => Self::Single(Kind::DateTime),
+                "float" => Self::Single(Kind::Number),
+                "textfield" => Self::Single(Kind::Text),
+                "url" => Self::Single(Kind::Url),
+                "textarea" => Self::Single(Kind::RichText),
+                "userpicker" => Self::Single(Kind::User),
+                "multiuserpicker" => Self::Single(Kind::Users),
+                "grouppicker" => Self::Single(Kind::Group),
+                "multigrouppicker" => Self::Single(Kind::Groups),
                 _ => return None,
             },
         };
         Some(kind)
-    }
-
-    /// Whether the field takes `ADD` and `REMOVE` (and is cleared with
-    /// `REMOVE_ALL`).
-    const fn is_multi_value(self) -> bool {
-        matches!(self, Self::Labels | Self::Components | Self::Versions)
     }
 }
 
@@ -227,6 +233,7 @@ pub fn build_field_edits(
         bail!("Name at least one field to change");
     }
     let mut input = serde_json::Map::new();
+    let mut lists: BTreeMap<&str, Vec<serde_json::Value>> = BTreeMap::new();
     let mut actions: Vec<String> = Vec::new();
     for edit in edits {
         let field = find_field(&edit.name, fields)?;
@@ -246,19 +253,15 @@ pub fn build_field_edits(
             )
         })?;
         match slot {
-            Slot::List(bucket, entry) => {
-                let list = input
-                    .entry(bucket)
-                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-                if let serde_json::Value::Array(items) = list {
-                    items.push(entry);
-                }
-            }
+            Slot::List(bucket, entry) => lists.entry(bucket).or_default().push(entry),
             Slot::Single(bucket, value) => {
                 input.insert(bucket.to_string(), value);
             }
         }
         actions.push(field.id.clone());
+    }
+    for (bucket, entries) in lists {
+        input.insert(bucket.to_string(), serde_json::Value::Array(entries));
     }
     Ok((serde_json::Value::Object(input), actions))
 }
@@ -314,7 +317,7 @@ fn find_field<'a>(name: &str, fields: &'a [BulkEditableField]) -> Result<&'a Bul
 
 /// The bucket and entry for one edit.
 fn edit_slot(edit: &FieldEdit, field: &BulkEditableField) -> Result<Slot> {
-    let Some(kind) = Kind::of(&field.field_type) else {
+    let Some(shape) = Shape::of(&field.field_type) else {
         bail!(
             "its type ({}) cannot be given a value here; write the edit as Jira's \
              `editedFieldsInput` instead (`--edits` on the command line, `edits` in the MCP tool)",
@@ -326,9 +329,10 @@ fn edit_slot(edit: &FieldEdit, field: &BulkEditableField) -> Result<Slot> {
         serde_norway::Value::Null => None,
         value => Some(value),
     };
-    if kind.is_multi_value() {
-        return multi_value_slot(kind, edit.op, text, field);
-    }
+    let kind = match shape {
+        Shape::Multi(multi) => return multi_value_slot(multi, edit.op, text, field),
+        Shape::Single(kind) => kind,
+    };
     if edit.op != FieldEditOp::Set {
         bail!("only labels, components and versions take values added or removed; set it instead");
     }
@@ -442,9 +446,6 @@ fn edit_slot(edit: &FieldEdit, field: &BulkEditableField) -> Result<Slot> {
             "colorFields",
             serde_json::json!({"fieldId": id, "color": {"name": as_text()?}}),
         ),
-        Kind::Labels | Kind::Components | Kind::Versions => {
-            return multi_value_slot(kind, edit.op, Some(value), field);
-        }
     };
     Ok(slot)
 }
@@ -452,7 +453,7 @@ fn edit_slot(edit: &FieldEdit, field: &BulkEditableField) -> Result<Slot> {
 /// The entry for a labels, components or versions field. Setting replaces
 /// the values; an empty set removes them all.
 fn multi_value_slot(
-    kind: Kind,
+    kind: Multi,
     op: FieldEditOp,
     value: Option<&serde_norway::Value>,
     field: &BulkEditableField,
@@ -471,7 +472,7 @@ fn multi_value_slot(
     };
     let id = field.id.as_str();
     let slot = match kind {
-        Kind::Labels => Slot::List(
+        Multi::Labels => Slot::List(
             "labelsFields",
             serde_json::json!({
                 "fieldId": id,
@@ -479,7 +480,7 @@ fn multi_value_slot(
                 "labels": values.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
             }),
         ),
-        Kind::Components => {
+        Multi::Components => {
             let components = values
                 .iter()
                 .map(|v| {
@@ -495,7 +496,7 @@ fn multi_value_slot(
                 }),
             )
         }
-        _ => {
+        Multi::Versions => {
             let versions = values
                 .iter()
                 .map(|v| Ok(serde_json::json!({"versionId": resolve_option(field, v)?})))
@@ -612,7 +613,6 @@ fn numeric_id(id: &str) -> Result<serde_json::Value> {
 mod tests {
     use super::*;
     use crate::atlassian::jira_bulk::BulkFieldOption;
-    use std::collections::BTreeMap;
 
     const CUSTOM: &str = "com.atlassian.jira.plugin.system.customfieldtypes:";
 
@@ -1129,26 +1129,35 @@ mod tests {
     #[test]
     fn every_known_type_has_a_kind() {
         for f in catalogue() {
-            let known = Kind::of(&f.field_type).is_some();
+            let known = Shape::of(&f.field_type).is_some();
             let unsupported = matches!(f.name.as_str(), "Rank" | "Region");
             assert_eq!(known, !unsupported, "{}", f.field_type);
         }
-        assert_eq!(Kind::of("summary"), Some(Kind::Text));
-        assert_eq!(Kind::of("description"), Some(Kind::RichText));
-        assert_eq!(Kind::of("reporter"), Some(Kind::User));
+        assert_eq!(Shape::of("summary"), Some(Shape::Single(Kind::Text)));
         assert_eq!(
-            Kind::of(&format!("{CUSTOM}radiobuttons")),
-            Some(Kind::SingleSelect)
+            Shape::of("description"),
+            Some(Shape::Single(Kind::RichText))
+        );
+        assert_eq!(Shape::of("reporter"), Some(Shape::Single(Kind::User)));
+        assert_eq!(
+            Shape::of(&format!("{CUSTOM}radiobuttons")),
+            Some(Shape::Single(Kind::SingleSelect))
         );
         assert_eq!(
-            Kind::of(&format!("{CUSTOM}multiselect")),
-            Some(Kind::MultiSelect)
+            Shape::of(&format!("{CUSTOM}multiselect")),
+            Some(Shape::Single(Kind::MultiSelect))
         );
-        assert_eq!(Kind::of(&format!("{CUSTOM}float")), Some(Kind::Number));
-        assert_eq!(Kind::of(&format!("{CUSTOM}userpicker")), Some(Kind::User));
         assert_eq!(
-            Kind::of(&format!("{CUSTOM}multiversion")),
-            Some(Kind::Versions)
+            Shape::of(&format!("{CUSTOM}float")),
+            Some(Shape::Single(Kind::Number))
+        );
+        assert_eq!(
+            Shape::of(&format!("{CUSTOM}userpicker")),
+            Some(Shape::Single(Kind::User))
+        );
+        assert_eq!(
+            Shape::of(&format!("{CUSTOM}multiversion")),
+            Some(Shape::Multi(Multi::Versions))
         );
     }
 }
