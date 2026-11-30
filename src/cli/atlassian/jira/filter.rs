@@ -12,6 +12,8 @@ use crate::cli::atlassian::format::{
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
+mod share;
+
 /// Manages saved JIRA filters.
 #[derive(Parser)]
 pub struct FilterCommand {
@@ -37,6 +39,8 @@ pub enum FilterSubcommands {
     Favourite(FavouriteCommand),
     /// Removes a filter from your favourites (mirrors the `jira_filter_favourite` MCP tool).
     Unfavourite(UnfavouriteCommand),
+    /// Lists, adds and removes who a filter is shared with, and shows or sets your default share scope (mirrors the `jira_filter_share_*` MCP tools).
+    Share(share::ShareCommand),
 }
 
 impl FilterCommand {
@@ -50,6 +54,7 @@ impl FilterCommand {
             FilterSubcommands::Delete(cmd) => cmd.execute().await,
             FilterSubcommands::Favourite(cmd) => cmd.execute().await,
             FilterSubcommands::Unfavourite(cmd) => cmd.execute().await,
+            FilterSubcommands::Share(cmd) => cmd.execute().await,
         }
     }
 
@@ -65,6 +70,7 @@ impl FilterCommand {
             FilterSubcommands::Delete(cmd) => cmd.execute_with(client).await,
             FilterSubcommands::Favourite(cmd) => cmd.execute_with(client).await,
             FilterSubcommands::Unfavourite(cmd) => cmd.execute_with(client).await,
+            FilterSubcommands::Share(cmd) => cmd.execute_with(client).await,
         }
     }
 }
@@ -433,6 +439,19 @@ fn print_filter(filter: &JiraFilter, out: &mut dyn std::io::Write) -> Result<()>
     if let Some(url) = &filter.view_url {
         writeln!(out, "URL:         {url}")?;
     }
+    if let Some(shares) = &filter.share_permissions {
+        if shares.is_empty() {
+            writeln!(out, "Shared with: nobody (private)")?;
+        }
+        for (i, share) in shares.iter().enumerate() {
+            let label = if i == 0 { "Shared with:" } else { "" };
+            writeln!(out, "{label:<12} {} (share {})", share.describe(), share.id)?;
+        }
+    }
+    for (i, edit) in filter.edit_permissions.iter().flatten().enumerate() {
+        let label = if i == 0 { "Editable by:" } else { "" };
+        writeln!(out, "{label:<12} {}", edit.describe())?;
+    }
     Ok(())
 }
 
@@ -479,6 +498,8 @@ mod tests {
             owner_account_id: Some("acc-1".to_string()),
             favourite: true,
             view_url: Some("https://example.atlassian.net/issues/?filter=10000".to_string()),
+            share_permissions: None,
+            edit_permissions: None,
         }
     }
 
@@ -576,6 +597,57 @@ mod tests {
     }
 
     #[test]
+    fn print_filter_shows_shares_and_edit_permissions() {
+        use crate::atlassian::jira_filter_share::FilterSharePermission;
+        let share = |id: &str, key: &str, role: Option<&str>| FilterSharePermission {
+            id: id.to_string(),
+            share_type: "project".to_string(),
+            project_id: None,
+            project_key: Some(key.to_string()),
+            project_name: None,
+            role_id: None,
+            role_name: role.map(str::to_string),
+            group_name: None,
+            group_id: None,
+            user_account_id: None,
+            user_display_name: None,
+        };
+        let mut filter = sample_filter();
+        filter.view_url = None;
+        filter.share_permissions = Some(vec![
+            share("7", "PROJ", None),
+            share("8", "PROJ", Some("Developers")),
+        ]);
+        filter.edit_permissions = Some(vec![share("9", "OPS", None), share("10", "DEV", None)]);
+        let mut out = Vec::new();
+        print_filter(&filter, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.ends_with(
+                "JQL:         type = Bug\n\
+                 Shared with: project PROJ (share 7)\n\
+                 \x20            project PROJ, role Developers (share 8)\n\
+                 Editable by: project OPS\n\
+                 \x20            project DEV\n"
+            ),
+            "{out}"
+        );
+        filter.share_permissions = Some(vec![]);
+        filter.edit_permissions = Some(vec![]);
+        let mut out = Vec::new();
+        print_filter(&filter, &mut out).unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .ends_with("JQL:         type = Bug\nShared with: nobody (private)\n"));
+        assert_every_write_failure_propagates_for(&filter);
+    }
+
+    fn assert_every_write_failure_propagates_for(filter: &JiraFilter) {
+        use crate::test_support::failing_io::assert_every_write_failure_propagates;
+        assert_every_write_failure_propagates(|out| print_filter(filter, out));
+    }
+
+    #[test]
     fn print_filter_skips_absent_fields() {
         let filter = JiraFilter {
             id: "1".to_string(),
@@ -586,6 +658,8 @@ mod tests {
             owner_account_id: None,
             favourite: false,
             view_url: None,
+            share_permissions: None,
+            edit_permissions: None,
         };
         let mut out = Vec::new();
         print_filter(&filter, &mut out).unwrap();

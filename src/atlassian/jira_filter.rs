@@ -1,13 +1,14 @@
 //! Saved JIRA filters (`/rest/api/3/filter`): listing, reading, creating,
 //! updating, deleting and favouriting them.
 //!
-//! Share permissions are not managed here: a new filter gets the account's
-//! default share scope.
+//! A new filter gets the account's default share scope; its share permissions
+//! are managed in [`super::jira_filter_share`].
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_filter_share::{FilterSharePermission, SharePermissionEntry};
 use crate::atlassian::request_url::{path_segment, query_value};
 
 /// Filters requested per page of `GET /rest/api/3/filter/search`.
@@ -41,6 +42,14 @@ pub struct JiraFilter {
     /// The filter's page in the JIRA web UI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view_url: Option<String>,
+    /// Who the filter is shared with (empty: only its owner), when the
+    /// response carries it; `GET /rest/api/3/filter/search` leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_permissions: Option<Vec<FilterSharePermission>>,
+    /// Who besides its owner can edit the filter, when the response carries
+    /// it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_permissions: Option<Vec<FilterSharePermission>>,
 }
 
 /// Filters returned by a listing.
@@ -104,6 +113,10 @@ struct FilterEntry {
     favourite: bool,
     #[serde(rename = "viewUrl", default)]
     view_url: Option<String>,
+    #[serde(rename = "sharePermissions", default)]
+    share_permissions: Option<Vec<SharePermissionEntry>>,
+    #[serde(rename = "editPermissions", default)]
+    edit_permissions: Option<Vec<SharePermissionEntry>>,
 }
 
 /// Wire shape of a filter's owner.
@@ -138,6 +151,12 @@ impl From<FilterEntry> for JiraFilter {
             owner_account_id,
             favourite: entry.favourite,
             view_url: entry.view_url,
+            share_permissions: entry
+                .share_permissions
+                .map(|p| p.into_iter().map(Into::into).collect()),
+            edit_permissions: entry
+                .edit_permissions
+                .map(|p| p.into_iter().map(Into::into).collect()),
         }
     }
 }
@@ -409,6 +428,26 @@ mod tests {
         assert!(filter.owner.is_none() && filter.owner_account_id.is_none());
         let yaml = serde_norway::to_string(&filter).unwrap();
         assert_eq!(yaml, "id: '7'\nname: x\nfavourite: false\n");
+    }
+
+    #[tokio::test]
+    async fn get_filter_maps_share_and_edit_permissions() {
+        use crate::atlassian::jira_filter_share::tests::{project_share_json, role_share_json};
+        let server = MockServer::start().await;
+        let mut body = filter_json("10000", "Bugs");
+        body["sharePermissions"] = serde_json::json!([role_share_json(2)]);
+        body["editPermissions"] = serde_json::json!([project_share_json(3)]);
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let filter = client(&server).get_filter("10000").await.unwrap();
+        let shares = filter.share_permissions.unwrap();
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0].describe(), "project PROJ, role Developers");
+        let edits = filter.edit_permissions.unwrap();
+        assert_eq!(edits[0].describe(), "project PROJ");
     }
 
     #[tokio::test]
