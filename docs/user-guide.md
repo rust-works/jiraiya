@@ -669,6 +669,8 @@ jiraiya jira project create-meta --project PROJ --issue-type Task
   before `jira create` when a project requires custom fields. The issue type
   name is case-sensitive; one the project does not have fails and lists the
   ones it has.
+- On Jira Server and Data Center, `issue-types` and `create-meta` need Jira 8.4
+  or later, which added the per-project create-screen endpoints.
 
 Use `-o yaml` or `-o json` for the full records.
 
@@ -1063,7 +1065,9 @@ The command then exits non-zero. An error that would fail every key alike
 where it happened, after the issues read before it are output. The
 `jira_changelog` MCP tool reads one issue per call. JSON and YAML output give each
 change's author by name (`author`) and account ID (`author_account_id`), which is
-null for a change Jira made itself.
+null for a change Jira made itself, and on Jira Server and Data Center, which
+have no account IDs. Those read an issue's whole history in one request and
+apply `--limit` to it, keeping the oldest changes, as Cloud's paging does.
 
 `jira dev` shows what Jira has from its development integrations, such as GitHub
 or Bitbucket.
@@ -1082,31 +1086,30 @@ Error: Reading a Jira issue is not supported on Jira Server/Data Center yet: it 
 
 These commands, and their MCP tools, work with a personal access token:
 
-| Area                    | Commands                                                                                                                   |
-|-------------------------|----------------------------------------------------------------------------------------------------------------------------|
-| Issues                  | `search` (and `--count`), `delete`, `label add/remove`, `link create/list/remove/types`, `link remote create/list/delete`  |
-| Transitions             | `transition list`, and `transition execute` without a comment, a rich-text field or a user field                           |
-| Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`              |
-| Votes                   | `vote list/add/remove` (voters have no account ID there, so that column is empty)                                          |
-| Attachments             | `attachment list/upload/download/delete`                                                                                   |
-| Projects and fields     | `project list`, `project read`, `project statuses`, `field list`, `priority list` (without `--project`), `resolution list` |
-| Versions and components | every `version` and `component` command                                                                                    |
-| Boards and sprints      | every `board`, `sprint`, `backlog` and `rank` command (agile 1.0)                                                          |
-| Filters                 | `filter show/create/update/delete` without shares or editors, `filter list --favourite`, `filter share default`            |
-| Other                   | `auth status`                                                                                                              |
+| Area                    | Commands                                                                                                                                                                 |
+|-------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Issues                  | `search` (and `--count`), `changelog`, `delete`, `label add/remove`, `link create/list/remove/types`, `link remote create/list/delete`                                   |
+| Transitions             | `transition list`, and `transition execute` without a comment, a rich-text field or a user field                                                                         |
+| Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`                                                            |
+| Votes                   | `vote list/add/remove` (voters have no account ID there, so that column is empty)                                                                                        |
+| Attachments             | `attachment list/upload/download/delete`                                                                                                                                 |
+| Projects and fields     | `project list`, `project read`, `project issue-types`, `project statuses`, `project create-meta`, `field list`, `priority list` (without `--project`), `resolution list` |
+| Versions and components | every `version` and `component` command                                                                                                                                  |
+| Boards and sprints      | every `board`, `sprint`, `backlog` and `rank` command (agile 1.0)                                                                                                        |
+| Filters                 | `filter show/create/update/delete` without shares or editors, `filter list --favourite`, `filter favourite/unfavourite`, `filter share default`                          |
+| Other                   | `auth status`                                                                                                                                                            |
 
 These are refused until each gets its Server/Data Center form:
 
 - **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `edit`,
   `create`, `comment list/add/edit`, `worklog list`, and a comment on
   `transition execute`, `worklog add` or `worklog edit`.
-- **Cloud-only endpoints**: `changelog`, `priority list --project`,
-  `field options`, `filter list` (except `--favourite`),
-  `filter favourite/unfavourite`, `move` and every `bulk` command (the bulk
-  endpoints are Cloud-only, even when the issues are picked with `--jql`).
+- **Cloud-only endpoints**: `priority list --project`, `field options`,
+  `filter list` and `filter list --mine` (Server and Data Center list only
+  favourite filters: use `--favourite`), `move` and every `bulk` command (the
+  bulk endpoints are Cloud-only, even when the issues are picked with
+  `--jql`).
 - **A field only Cloud lets an edit set**: `link parent`.
-- **A different response shape**: `project create-meta` and
-  `project issue-types`.
 - **Account and group IDs**: `user search/assignable/get`,
   `watcher list/add/remove`, `filter share add/list/remove`, shares or
   editors on `filter create/update`, and a user field set on
