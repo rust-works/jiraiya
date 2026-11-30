@@ -2086,9 +2086,11 @@ JFM FRONTMATTER (--format jfm):
     labels         list of labels
     custom_fields  map of custom field name -> value (overridden by --set-field)
     type           OPTIONAL, must be `jira`
-    instance       OPTIONAL, informational only; NOT used for routing. The
-                   target instance comes from --instance, else
-                   ATLASSIAN_INSTANCE_URL / settings.json.
+    instance       OPTIONAL, NOT used for routing. The target instance comes
+                   from --instance, else ATLASSIAN_INSTANCE_URL / settings.json.
+                   A document from another site is refused when it gives the
+                   parent (pass --set-field Parent=<KEY> instead), and
+                   otherwise created with a warning.
   `key` and `status` cannot be set on a new issue, and are noted in a warning, as
   are `custom_fields` the create cannot set, such as those of a `jira read
   --all-fields` document. Any other key, or a custom field name the site does not

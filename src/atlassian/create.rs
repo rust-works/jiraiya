@@ -134,6 +134,9 @@ pub struct ResolvedJiraCreate {
     pub shadowed: Vec<ShadowedField>,
     /// Frontmatter the create does not apply, one sentence each.
     pub notices: Vec<String>,
+    /// What the document says about its site, checked once the client is
+    /// built (see [`DocumentSite::check`]).
+    pub site: DocumentSite,
 }
 
 impl ResolvedJiraCreate {
@@ -261,7 +264,10 @@ fn parse_jira_create_frontmatter(yaml: Option<&str>) -> Result<JiraCreateFrontma
         // value.
         mapping.retain(|_, value| !value.is_null());
     }
-    serde_norway::from_value(value).context("Failed to parse JFM frontmatter YAML")
+    let mut fm: JiraCreateFrontmatter =
+        serde_norway::from_value(value).context("Failed to parse JFM frontmatter YAML")?;
+    fm.keep_text_as_written(yaml);
+    Ok(fm)
 }
 
 /// Resolves a JFM `document` plus explicit overrides into JIRA create fields.
@@ -333,6 +339,23 @@ pub fn resolve_jira_create(
         ));
     }
 
+    let set_fields = merge_set_field_overrides(BTreeMap::new(), set_field_overrides);
+    // Names are resolved against the site later; the plain ones are caught
+    // here, before anything is read.
+    let sets = |field: &str| {
+        set_fields
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case(field))
+    };
+    let (sets_description, sets_summary, sets_parent) =
+        (sets("description"), sets("summary"), sets("parent"));
+    let parent = non_blank(fm.parent);
+    let site = DocumentSite {
+        creates: Creates::Issue,
+        instance: fm.instance.trim().to_string(),
+        // A `--set-field` for the parent overrides the document's.
+        parent: parent.clone().filter(|_| !sets_parent),
+    };
     let resolved = ResolvedJiraCreate {
         project,
         issue_type,
@@ -341,26 +364,19 @@ pub fn resolve_jira_create(
         labels: fm.labels,
         adf,
         priority: non_blank(fm.priority),
-        parent: non_blank(fm.parent),
+        parent,
         assignee: non_blank(fm.assignee),
         custom_scalars: fm.custom_fields,
         custom_sections,
-        set_fields: merge_set_field_overrides(BTreeMap::new(), set_field_overrides),
+        set_fields,
         shadowed,
         notices,
+        site,
     };
-    // Names are resolved against the site later; the plain ones are caught
-    // here, before anything is read.
-    let sets = |field: &str| {
-        resolved
-            .set_fields
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case(field))
-    };
-    if resolved.has_body() && sets("description") {
+    if resolved.has_body() && sets_description {
         anyhow::bail!(DESCRIPTION_TWICE);
     }
-    if resolved.summary_explicit && sets("summary") {
+    if resolved.summary_explicit && sets_summary {
         anyhow::bail!(SUMMARY_TWICE);
     }
     Ok(resolved)
@@ -756,12 +772,25 @@ pub struct ResolvedConfluenceCreate {
 /// [`Self::check`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DocumentSite {
+    /// What the document creates, which names its parent.
+    pub creates: Creates,
     /// The frontmatter `instance`, trimmed. Empty when the document does not
     /// say.
     pub instance: String,
-    /// The frontmatter `parent_id` the create uses: `None` when the document
-    /// has none, or an explicit parent overrides it.
-    pub parent_id: Option<String>,
+    /// The document's parent the create uses (a page's `parent_id`, an
+    /// issue's `parent`): `None` when the document has none, or an explicit
+    /// parent overrides it.
+    pub parent: Option<String>,
+}
+
+/// What a create from a document makes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Creates {
+    /// A Confluence page or blog post, whose parent is a page ID.
+    #[default]
+    Page,
+    /// A JIRA issue, whose parent is an issue key.
+    Issue,
 }
 
 impl DocumentSite {
@@ -769,21 +798,34 @@ impl DocumentSite {
     /// is made on, before any request.
     ///
     /// A document from another site is refused when the create would use its
-    /// `parent_id`, since a page ID identifies a page only together with its
-    /// site (as a write refuses a document whose `page_id` is from another
-    /// site). Otherwise it is created, and a warning (see
-    /// [`crate::atlassian::warnings`]) says so.
+    /// parent, since a page ID or an issue key identifies a page or an issue
+    /// only together with its site (as a write refuses a document whose
+    /// `page_id` or `key` is from another site). Otherwise it is created, and a
+    /// warning (see [`crate::atlassian::warnings`]) says so.
     pub fn check(&self, instance_url: &str) -> Result<()> {
         if self.instance.is_empty() || same_site(&self.instance, instance_url) {
             return Ok(());
         }
-        if let Some(parent_id) = &self.parent_id {
+        if let Some(parent) = &self.parent {
+            let (what, id, explicit, key) = match self.creates {
+                Creates::Page => (
+                    "page",
+                    "a page ID names a page",
+                    "`--parent`, the `parent_id` parameter over MCP",
+                    "parent_id",
+                ),
+                Creates::Issue => (
+                    "issue",
+                    "an issue key names an issue",
+                    "`--set-field Parent=<KEY>` on the CLI",
+                    "parent",
+                ),
+            };
             anyhow::bail!(
-                "Refusing to create the page under parent {parent_id}: the document's `instance` \
-                 is {}, but the page is being created on {instance_url}, and a page ID names a \
-                 page only on its own site. Create it on that site, pass the parent explicitly \
-                 (`--parent`, the `parent_id` parameter over MCP), or change or remove the \
-                 `instance` and `parent_id` lines",
+                "Refusing to create the {what} under parent {parent}: the document's `instance` \
+                 is {}, but the {what} is being created on {instance_url}, and {id} only on its \
+                 own site. Create it on that site, pass the parent explicitly ({explicit}), or \
+                 change or remove the `instance` and `{key}` lines",
                 self.instance
             );
         }
@@ -920,8 +962,9 @@ pub fn resolve_confluence_create(
         })?;
 
     let site = DocumentSite {
+        creates: Creates::Page,
         instance: fm.instance.trim().to_string(),
-        parent_id: fm
+        parent: fm
             .parent_id
             .clone()
             .filter(|id| override_parent.is_none() && !id.trim().is_empty()),
@@ -1329,15 +1372,16 @@ mod tests {
         assert_eq!(
             resolve(None, doc),
             DocumentSite {
+                creates: Creates::Page,
                 instance: "https://a.example.net".to_string(),
-                parent_id: Some("42".to_string()),
+                parent: Some("42".to_string()),
             }
         );
         // An explicit parent is not the document's.
-        assert_eq!(resolve(Some("7"), doc).parent_id, None);
+        assert_eq!(resolve(Some("7"), doc).parent, None);
         // Nor is a blank one any parent.
         let blank = doc.replace("parent_id: 42", "parent_id: ' '");
-        assert_eq!(resolve(None, &blank).parent_id, None);
+        assert_eq!(resolve(None, &blank).parent, None);
         // A document without frontmatter says nothing about its site.
         assert_eq!(
             resolve_confluence_create(
@@ -1356,8 +1400,9 @@ mod tests {
     #[test]
     fn the_document_site_must_be_the_target_for_its_parent() {
         let site = |instance: &str, parent: Option<&str>| DocumentSite {
+            creates: Creates::Page,
             instance: instance.to_string(),
-            parent_id: parent.map(ToString::to_string),
+            parent: parent.map(ToString::to_string),
         };
         let check = |site: DocumentSite| {
             crate::atlassian::warnings::collect_sync(|| site.check("https://a.example.net"))
@@ -1389,6 +1434,96 @@ mod tests {
              remove the `instance` and `parent_id` lines"
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn jira_create_records_the_document_site() {
+        // Issue #291: what a JIRA document says about its site is kept for
+        // the check made once the client is built.
+        let doc = "---\ntype: jira\ninstance: ' https://a.example.net '\nproject: PROJ\n\
+                   summary: S\nparent: PROJ-48\n---\n\nB\n";
+        let resolve = |doc: &str, fields: Vec<(String, serde_norway::Value)>| {
+            resolve_jira_create(doc, None, None, None, fields)
+                .unwrap()
+                .site
+        };
+        assert_eq!(
+            resolve(doc, vec![]),
+            DocumentSite {
+                creates: Creates::Issue,
+                instance: "https://a.example.net".to_string(),
+                parent: Some("PROJ-48".to_string()),
+            }
+        );
+        // A `--set-field` for the parent overrides the document's, by its ID
+        // or its name.
+        for name in ["parent", "Parent"] {
+            let fields = vec![(name.to_string(), "PROJ-7".into())];
+            assert_eq!(resolve(doc, fields).parent, None, "{name}");
+        }
+        // A blank parent is none, and other fields leave the parent alone.
+        let blank = doc.replace("parent: PROJ-48", "parent: ' '");
+        assert_eq!(resolve(&blank, vec![]).parent, None);
+        let fields = vec![("Story Points".to_string(), 3.into())];
+        assert_eq!(resolve(doc, fields).parent.as_deref(), Some("PROJ-48"));
+        // A document without frontmatter says nothing about its site.
+        let site = resolve_jira_create("B\n", Some("PROJ"), Some("S"), None, vec![])
+            .unwrap()
+            .site;
+        assert_eq!((site.instance.as_str(), site.parent), ("", None));
+    }
+
+    #[test]
+    fn an_issue_from_another_site_is_refused_for_its_parent() {
+        let site = DocumentSite {
+            creates: Creates::Issue,
+            instance: "https://b.example.net".to_string(),
+            parent: Some("PROJ-48".to_string()),
+        };
+        let (result, warnings) =
+            crate::atlassian::warnings::collect_sync(|| site.check("https://a.example.net"));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Refusing to create the issue under parent PROJ-48: the document's `instance` is \
+             https://b.example.net, but the issue is being created on https://a.example.net, and \
+             an issue key names an issue only on its own site. Create it on that site, pass the \
+             parent explicitly (`--set-field Parent=<KEY>` on the CLI), or change or remove the \
+             `instance` and `parent` lines"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // Without the parent, it is reported as a page is.
+        let site = DocumentSite {
+            parent: None,
+            ..site
+        };
+        let (result, warnings) =
+            crate::atlassian::warnings::collect_sync(|| site.check("https://a.example.net"));
+        result.unwrap();
+        assert_eq!(
+            warnings,
+            [
+                "the document's `instance` is https://b.example.net, but it is being created on \
+                 https://a.example.net"
+            ]
+        );
+    }
+
+    #[test]
+    fn jira_create_reads_a_numeric_summary_as_written() {
+        // Issue #291: these failed with "invalid type: integer" (or floating
+        // point), and must not read as other digits.
+        for summary in ["2024", "1.10", "0x10", "+1", "True"] {
+            let doc = format!("---\ntype: jira\nproject: PROJ\nsummary: {summary}\n---\n\nB\n");
+            let r = resolve_jira_create(&doc, None, None, None, vec![]).unwrap();
+            assert_eq!(r.summary.as_deref(), Some(summary));
+        }
+        // A null summary is none, and a list is still refused.
+        let doc = "---\ntype: jira\nproject: PROJ\nsummary:\n---\n\nB\n";
+        let err = resolve_jira_create(doc, None, None, None, vec![]).unwrap_err();
+        assert_eq!(err.to_string(), SUMMARY_REQUIRED);
+        let doc = "---\ntype: jira\nproject: PROJ\nsummary: [a]\n---\n\nB\n";
+        let err = resolve_jira_create(doc, None, None, None, vec![]).unwrap_err();
+        assert!(format!("{err:#}").contains("a summary, as text"), "{err:#}");
     }
 
     #[test]

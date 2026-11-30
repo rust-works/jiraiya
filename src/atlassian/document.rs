@@ -64,7 +64,9 @@ pub struct JiraFrontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 
-    /// Issue summary (title).
+    /// Issue summary (title), read as written, even where YAML would read a
+    /// number (`summary: 0x10` is `0x10`).
+    #[serde(deserialize_with = "deserialize_summary")]
     pub summary: String,
 
     /// Issue status name.
@@ -107,14 +109,21 @@ pub struct JiraFrontmatter {
 /// round-trip and requires `instance` and `summary` — every field here is
 /// optional, so the create command can fall back to CLI flags for anything
 /// the document omits (or accept a document with no frontmatter at all).
-/// `instance` is irrelevant to create because the client is built from auth
-/// config, not the document. Keys no document may carry are rejected before
-/// this type is built (see [`crate::atlassian::create::resolve_jira_create`]).
+/// The client is built from auth config, not the document, so `instance` does
+/// not route the create; it is checked against the site the issue is created
+/// on (see [`crate::atlassian::create::DocumentSite`]). Keys no document may
+/// carry are rejected before this type is built (see
+/// [`crate::atlassian::create::resolve_jira_create`]).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct JiraCreateFrontmatter {
     /// Document type tag, when present. Used to reject `confluence` documents.
     pub r#type: Option<String>,
+
+    /// Atlassian instance base URL of the site the document was read from.
+    /// Empty when the document does not say.
+    #[serde(deserialize_with = "deserialize_text")]
+    pub instance: String,
 
     /// JIRA issue key (e.g., "PROJ-123"). The project is derived from it when
     /// no explicit project is given.
@@ -123,7 +132,9 @@ pub struct JiraCreateFrontmatter {
     /// Project key (e.g., "PROJ").
     pub project: Option<String>,
 
-    /// Issue summary (title).
+    /// Issue summary (title), read as written, even where YAML would read a
+    /// number (`summary: 0x10` is `0x10`).
+    #[serde(deserialize_with = "deserialize_optional_summary")]
     pub summary: Option<String>,
 
     /// Issue type name (Bug, Story, Task, etc.).
@@ -204,14 +215,15 @@ fn deserialize_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Reads a Confluence `title` or `space_key`: a string, or a scalar that YAML
-/// reads as a number or a boolean (`title: 2024`), stringified. A null reads
-/// as `None`.
+/// Reads a Confluence `title` or `space_key`, or a JIRA `summary`: a string,
+/// or a scalar that YAML reads as a number or a boolean (`title: 2024`),
+/// stringified. A null reads as `None`.
 ///
 /// A stringified number or boolean may differ from what was written
 /// (`title: 1.10` reads as `1.1`, `title: 0x10` as `16`), so a parse of the
 /// frontmatter then restores the text as written with
-/// [`ConfluenceFrontmatter::keep_text_as_written`].
+/// [`ConfluenceFrontmatter::keep_text_as_written`] (or the JIRA
+/// frontmatter's).
 struct TextVisitor {
     /// The key being read, named in errors.
     key: &'static str,
@@ -311,6 +323,61 @@ impl ConfluenceFrontmatter {
             }
         }
     }
+}
+
+/// The `summary` of the JIRA frontmatter `yaml`, as written (see
+/// [`WrittenVisitor`]). `None` when it has none, or a null one.
+fn written_summary(yaml: &str) -> Option<String> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Written {
+        #[serde(deserialize_with = "deserialize_written")]
+        summary: Option<String>,
+    }
+    // The frontmatter has been parsed, so this does not fail.
+    serde_norway::from_str::<Written>(yaml).ok()?.summary
+}
+
+impl JiraFrontmatter {
+    /// Gives `summary` the text `yaml`, the frontmatter it was parsed from,
+    /// writes it with (issue #291), as
+    /// [`ConfluenceFrontmatter::keep_text_as_written`] does for a title. An
+    /// empty summary is left alone.
+    pub(crate) fn keep_text_as_written(&mut self, yaml: &str) {
+        if self.summary.is_empty() {
+            return;
+        }
+        if let Some(written) = written_summary(yaml) {
+            self.summary = written;
+        }
+    }
+}
+
+impl JiraCreateFrontmatter {
+    /// Gives `summary` the text `yaml`, the frontmatter it was parsed from,
+    /// writes it with (see [`JiraFrontmatter::keep_text_as_written`]).
+    pub(crate) fn keep_text_as_written(&mut self, yaml: &str) {
+        if self.summary.as_deref().is_none_or(str::is_empty) {
+            return;
+        }
+        if let Some(written) = written_summary(yaml) {
+            self.summary = Some(written);
+        }
+    }
+}
+
+/// Deserializes a JIRA `summary` (see [`TextVisitor`]), empty when null.
+fn deserialize_summary<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(deserialize_optional_summary(deserializer)?.unwrap_or_default())
+}
+
+/// Deserializes a JIRA `summary` (see [`TextVisitor`]), `None` when null.
+fn deserialize_optional_summary<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    deserializer.deserialize_any(TextVisitor { key: "summary" })
 }
 
 /// Deserializes `title` (see [`TextVisitor`]), empty when null.
@@ -967,8 +1034,11 @@ impl JfmDocument {
 
         let mut frontmatter: JfmFrontmatter = serde_norway::from_str(frontmatter_yaml)
             .context("Failed to parse JFM frontmatter YAML")?;
-        if let JfmFrontmatter::Confluence(confluence) = &mut frontmatter {
-            confluence.keep_text_as_written(frontmatter_yaml);
+        match &mut frontmatter {
+            JfmFrontmatter::Jira(jira) => jira.keep_text_as_written(frontmatter_yaml),
+            JfmFrontmatter::Confluence(confluence) => {
+                confluence.keep_text_as_written(frontmatter_yaml);
+            }
         }
 
         Ok(Self { frontmatter, body })
@@ -2238,6 +2308,65 @@ mod tests {
         assert_eq!(fm.space_key, "16");
         fm.keep_text_as_written("space_key: 0x10\n");
         assert_eq!(fm.space_key, "0x10");
+    }
+
+    /// The frontmatter of a JIRA document with `yaml` after its `type`.
+    fn jira_frontmatter(yaml: &str) -> Result<JiraFrontmatter> {
+        let input = format!("---\ntype: jira\ninstance: https://a.example.net\n{yaml}---\n\nB\n");
+        let JfmFrontmatter::Jira(fm) = JfmDocument::parse(&input)?.frontmatter else {
+            panic!()
+        };
+        Ok(fm)
+    }
+
+    #[test]
+    fn a_jira_summary_reads_as_written() {
+        // Issue #291: `summary: 2024` failed with "invalid type: integer", and
+        // a number or boolean must not read otherwise than it is written.
+        for (written, wanted) in [
+            ("2024", "2024"),
+            ("1.10", "1.10"),
+            ("0x10", "0x10"),
+            ("0o17", "0o17"),
+            ("+1", "+1"),
+            ("-0", "-0"),
+            ("1e3", "1e3"),
+            ("True", "True"),
+            ("007", "007"),
+            ("'0x10'", "0x10"),
+            ("\"a\\tb\"", "a\tb"),
+            ("Fix login", "Fix login"),
+            ("~", ""),
+        ] {
+            let fm = jira_frontmatter(&format!("summary: {written}\n")).unwrap();
+            assert_eq!(fm.summary, wanted, "{written:?}");
+        }
+        // The summary is still required, and still text.
+        for yaml in ["", "summary: [1]\n"] {
+            assert!(jira_frontmatter(yaml).is_err(), "{yaml:?}");
+        }
+    }
+
+    #[test]
+    fn keeping_the_written_summary_leaves_an_empty_one_and_bad_yaml_alone() {
+        let mut fm = jira_frontmatter("summary: ''\n").unwrap();
+        fm.keep_text_as_written("summary: 0x10\n");
+        assert_eq!(fm.summary, "");
+        fm.summary = "16".to_string();
+        fm.keep_text_as_written("summary: [");
+        assert_eq!(fm.summary, "16");
+
+        let mut create = JiraCreateFrontmatter::default();
+        create.keep_text_as_written("summary: 0x10\n");
+        assert_eq!(create.summary, None);
+        create.summary = Some(String::new());
+        create.keep_text_as_written("summary: 0x10\n");
+        assert_eq!(create.summary.as_deref(), Some(""));
+        create.summary = Some("16".to_string());
+        create.keep_text_as_written("summary: [");
+        assert_eq!(create.summary.as_deref(), Some("16"));
+        create.keep_text_as_written("summary: 0x10\n");
+        assert_eq!(create.summary.as_deref(), Some("0x10"));
     }
 
     #[test]

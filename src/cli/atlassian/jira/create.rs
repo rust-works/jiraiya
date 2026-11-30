@@ -10,7 +10,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::create::{
     create_planned_jira_issue, offline_create_fields, plan_create_fields, resolve_jira_create,
-    ResolvedJiraCreate,
+    DocumentSite, ResolvedJiraCreate,
 };
 use crate::atlassian::custom_fields::parse_set_field;
 use crate::cli::atlassian::format::ContentFormat;
@@ -33,9 +33,11 @@ JFM FRONTMATTER (--format jfm):
     labels         list of labels
     custom_fields  map of custom field name -> value (overridden by --set-field)
     type           OPTIONAL, must be `jira`
-    instance       OPTIONAL, informational only; NOT used for routing. The
-                   target instance comes from --instance, else
-                   ATLASSIAN_INSTANCE_URL / settings.json.
+    instance       OPTIONAL, NOT used for routing. The target instance comes
+                   from --instance, else ATLASSIAN_INSTANCE_URL / settings.json.
+                   A document from another site is refused when it gives the
+                   parent (pass --set-field Parent=<KEY> instead), and
+                   otherwise created with a warning.
   `key` and `status` cannot be set on a new issue, and are noted in a warning, as
   are `custom_fields` the create cannot set, such as those of a `jira read
   --all-fields` document. Any other key, or a custom field name the site does not
@@ -132,6 +134,7 @@ impl CreateCommand {
         }
 
         let client = make_client()?;
+        params.site.check(client.instance_url())?;
         run_create(&client, &params).await
     }
 
@@ -211,6 +214,7 @@ impl CreateCommand {
             set_fields: BTreeMap::new(),
             shadowed: Vec::new(),
             notices: Vec::new(),
+            site: DocumentSite::default(),
         })
     }
 }
@@ -228,24 +232,27 @@ async fn dry_run<F>(params: &ResolvedJiraCreate, make_client: F) -> Result<()>
 where
     F: FnOnce() -> Result<AtlassianClient>,
 {
-    let resolved = if params.needs_lookup() {
-        match make_client() {
-            Ok(client) => {
-                let plan = plan_create_fields(&client, params).await?;
-                print_warnings(&plan.warnings);
-                Some(plan.fields)
-            }
-            // The rest of the input can still be checked offline.
-            Err(err) => {
-                eprintln!(
-                    "warning: the site was not read ({err:#}); the priority, assignee and custom \
-                     fields were not validated"
-                );
-                None
-            }
+    // A client is built to check the document's site too, which reads
+    // nothing. Without credentials the site is not known, so it is not checked.
+    let client = (params.needs_lookup() || !params.site.instance.is_empty()).then(make_client);
+    if let Some(Ok(client)) = &client {
+        params.site.check(client.instance_url())?;
+    }
+    let resolved = match client.filter(|_| params.needs_lookup()) {
+        None => Some(offline_create_fields(params)),
+        Some(Ok(client)) => {
+            let plan = plan_create_fields(&client, params).await?;
+            print_warnings(&plan.warnings);
+            Some(plan.fields)
         }
-    } else {
-        Some(offline_create_fields(params))
+        // The rest of the input can still be checked offline.
+        Some(Err(err)) => {
+            eprintln!(
+                "warning: the site was not read ({err:#}); the priority, assignee and custom \
+                 fields were not validated"
+            );
+            None
+        }
     };
     // The values as given, for when they could not be checked.
     let mut unchecked = params.custom_scalars.clone();
@@ -886,6 +893,7 @@ mod tests {
             set_fields: BTreeMap::new(),
             shadowed: Vec::new(),
             notices: Vec::new(),
+            site: DocumentSite::default(),
         }
     }
 
@@ -1212,11 +1220,15 @@ mod tests {
             .await;
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("sub.md");
+        // Read from the site it is created on (issue #291: from another, its
+        // parent would be refused).
         fs::write(
             &file_path,
-            "---\ntype: jira\ninstance: https://example.atlassian.net\nkey: PROJ-51\n\
-             summary: A sub-task\nstatus: To Do\nissue_type: Sub-task\nparent: PROJ-48\n---\n\n\
-             Body\n",
+            format!(
+                "---\ntype: jira\ninstance: {}/\nkey: PROJ-51\nsummary: A sub-task\n\
+                 status: To Do\nissue_type: Sub-task\nparent: PROJ-48\n---\n\nBody\n",
+                server.uri()
+            ),
         )
         .unwrap();
 
@@ -1478,6 +1490,166 @@ mod tests {
         params.parent = Some("PROJ-48".to_string());
 
         dry_run(&params, || Err(anyhow::anyhow!("no credentials")))
+            .await
+            .unwrap();
+    }
+
+    // ── a document from another site (issue #291) ─────────────────────
+
+    /// A document read from another site, with `extra` frontmatter.
+    fn other_site_doc(extra: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(
+            &file_path,
+            format!(
+                "---\ntype: jira\ninstance: https://other.example.net\nproject: PROJ\n\
+                 summary: Moved\n{extra}---\n\nBody\n"
+            ),
+        )
+        .unwrap();
+        (temp_dir, file_path)
+    }
+
+    #[tokio::test]
+    async fn a_document_from_another_site_is_refused_for_its_parent() {
+        // Its parent key names some other issue there, or none. Neither a
+        // create nor a dry run reaches the site.
+        let (_dir, file_path) = other_site_doc("parent: PROJ-48\n");
+        for dry_run in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            let client = mock_client(&server.uri());
+            let err = create_cmd(&file_path, &[], dry_run)
+                .dispatch(move || Ok(client))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(
+                    "Refusing to create the issue under parent PROJ-48: the document's \
+                     `instance` is https://other.example.net, but the issue is being created on \
+                     http://"
+                ),
+                "dry_run={dry_run}: {err}"
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_from_another_site_without_its_parent_is_created_with_a_warning() {
+        let (_dir, file_path) = other_site_doc("");
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100", "key": "PROJ-100", "self": "https://x/rest/api/3/issue/100"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        for dry_run in [true, false] {
+            let client = mock_client(&server.uri());
+            let (result, warnings) = crate::atlassian::warnings::collect(
+                create_cmd(&file_path, &[], dry_run).dispatch(move || Ok(client)),
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(warnings.len(), 1, "dry_run={dry_run}: {warnings:?}");
+            assert!(
+                warnings[0].starts_with(
+                    "the document's `instance` is https://other.example.net, but it is being \
+                     created on http://"
+                ),
+                "{warnings:?}"
+            );
+        }
+        // The dry run read nothing: the one request is the create.
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_parent_set_explicitly_is_not_refused_for_another_site() {
+        // `--set-field Parent=...` replaces the document's parent, so the
+        // document's site only draws the warning.
+        let (_dir, file_path) = other_site_doc("parent: PROJ-48\n");
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "parent": {"name": "Parent", "schema": {"type": "issuelink", "system": "parent"}}
+            }),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {"parent": {"key": "PROJ-7"}}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100", "key": "PROJ-100", "self": "https://x/rest/api/3/issue/100"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let (result, warnings) = crate::atlassian::warnings::collect(
+            create_cmd(&file_path, &["Parent=PROJ-7"], false).dispatch(move || Ok(client)),
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_without_credentials_does_not_check_the_site() {
+        // Without a client the site is not known; the input is still
+        // previewed, with the parent unchecked.
+        for extra in ["", "parent: PROJ-48\n"] {
+            let (_dir, file_path) = other_site_doc(extra);
+            let (result, warnings) = crate::atlassian::warnings::collect(
+                create_cmd(&file_path, &[], true)
+                    .dispatch(|| anyhow::bail!("no credentials configured")),
+            )
+            .await;
+            result.unwrap();
+            assert!(warnings.is_empty(), "{extra:?}: {warnings:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_numeric_summary_is_created_as_written() {
+        // Issue #291: `summary: 0x10` failed with "invalid type: integer `16`".
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(
+            &file_path,
+            "---\ntype: jira\nproject: PROJ\nsummary: 0x10\n---\n\nBody\n",
+        )
+        .unwrap();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {"summary": "0x10"}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100", "key": "PROJ-100", "self": "https://x/rest/api/3/issue/100"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        create_cmd(&file_path, &[], false)
+            .dispatch(move || Ok(client))
             .await
             .unwrap();
     }
