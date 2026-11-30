@@ -1121,6 +1121,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.61.2",
  "wiremock",
  "yaml-rust2",
 ]

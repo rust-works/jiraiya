@@ -10,7 +10,7 @@ use crate::atlassian::client::{AtlassianClient, AuthService};
 use crate::utils::env::SystemEnv;
 use crate::utils::settings::{active_profile_from, profile_suffix, Settings};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod hidden_input;
 
 /// Manages Atlassian credentials.
@@ -222,8 +222,8 @@ fn prompt_secret(message: &str) -> Result<String> {
     print!("{message}");
     io::stdout().flush().context("Failed to flush stdout")?;
 
-    #[cfg(unix)]
-    let _hidden = hidden_input::HiddenInput::start();
+    #[cfg(any(unix, windows))]
+    let _hidden = hidden_input::hide_stdin();
     read_prompt_input(&mut io::stdin().lock())
 }
 
