@@ -768,6 +768,10 @@ mod server_tests {
     /// How long a mock site takes to answer one page.
     const PAGE: Duration = Duration::from_millis(200);
 
+    /// How long a mock site holds the one request a test cancels during:
+    /// longer than the cancel takes to arrive, even on a loaded machine.
+    const HELD: Duration = Duration::from_secs(2);
+
     /// A listing that never ends: each request is answered, slowly, with one
     /// more item and the way to the next page.
     struct Endless {
@@ -876,7 +880,7 @@ mod server_tests {
         let record = this_call().unwrap();
 
         // A page sent as the cancel arrived may still be on its way.
-        tokio::time::sleep(PAGE).await;
+        tokio::time::sleep(PAGE * 3).await;
         let sent = requests(site, None).await;
         tokio::time::sleep(PAGE * 5).await;
         assert_eq!(requests(site, None).await, sent, "{tool} went on paging");
@@ -1097,7 +1101,7 @@ mod server_tests {
         let endpoint = "/wiki/api/v2/pages/5061";
         let space = "/wiki/api/v2/spaces/98765";
         mount(&site, "GET", endpoint, confluence_page(), Duration::ZERO).await;
-        mount(&site, "GET", space, json!({"key": "S"}), PAGE * 3).await;
+        mount(&site, "GET", space, json!({"key": "S"}), HELD).await;
         let out = tempfile::tempdir().unwrap();
         let file = out.path().join("page.md");
 
@@ -1122,7 +1126,7 @@ mod server_tests {
         let site = MockServer::start().await;
         let _home = guard.set_credentials(&site.uri());
         let endpoint = "/wiki/api/v2/pages/5062";
-        mount(&site, "GET", endpoint, confluence_page(), PAGE * 3).await;
+        mount(&site, "GET", endpoint, confluence_page(), HELD).await;
         let (client, _server) = Box::pin(connect(ProgressClient::default())).await;
         let params = ReadResourceRequestParams::new("confluence://page/5062");
         tokio::select! {
@@ -1131,7 +1135,7 @@ mod server_tests {
         }
         // Past the page's answer, after which the read would look up its
         // space.
-        tokio::time::sleep(PAGE * 8).await;
+        tokio::time::sleep(HELD + PAGE * 5).await;
         assert_eq!(requests(&site, None).await, 1);
     }
 
@@ -1182,7 +1186,7 @@ mod server_tests {
             "GET",
             endpoint,
             json!({"transitions": [{"id": "31", "name": "Done"}]}),
-            PAGE * 5,
+            HELD,
         )
         .await;
         Mock::given(method("POST"))
