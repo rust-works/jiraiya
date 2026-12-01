@@ -211,6 +211,8 @@ Listing commands accept `-o table|json|yaml|yamls|jsonl`.
 # Read a page (current or a historical version)
 jiraiya confluence read 12345678
 jiraiya confluence read 12345678 --version 3
+# Read it as it shows, with macros expanded (read-only)
+jiraiya confluence read 12345678 --rendered
 
 # Search, create, update
 jiraiya confluence search --space ENG --title auth
