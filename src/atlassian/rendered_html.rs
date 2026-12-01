@@ -252,7 +252,8 @@ pub(crate) fn sanitize(text: &str) -> String {
 
 /// The tree being built from the tokens.
 struct TreeBuilder {
-    /// The open elements, the root first.
+    root: Element,
+    /// The elements open under the root, the outermost first.
     open: Vec<Element>,
     /// How many elements of each name are open beyond the depth limit.
     overflow: HashMap<String, usize>,
@@ -266,7 +267,8 @@ struct TreeBuilder {
 impl TreeBuilder {
     fn new(limits: Limits) -> Self {
         Self {
-            open: vec![Element::default()],
+            root: Element::default(),
+            open: Vec::new(),
             overflow: HashMap::new(),
             dropping: None,
             nodes: 0,
@@ -279,18 +281,21 @@ impl TreeBuilder {
         self.nodes >= self.limits.nodes
     }
 
+    /// The innermost open element.
+    fn current(&mut self) -> &mut Element {
+        self.open.last_mut().unwrap_or(&mut self.root)
+    }
+
     fn append(&mut self, node: Node) {
         self.nodes += 1;
-        if let Some(parent) = self.open.last_mut() {
-            parent.children.push(node);
-        }
+        self.current().children.push(node);
     }
 
     fn text(&mut self, text: &str) {
         if self.dropping.is_some() {
             return;
         }
-        if let Some(Node::Text(run)) = self.open.last_mut().and_then(|e| e.children.last_mut()) {
+        if let Some(Node::Text(run)) = self.current().children.last_mut() {
             run.push_str(text);
             return;
         }
@@ -321,7 +326,7 @@ impl TreeBuilder {
         self.close_implied(name);
         if VOID_ELEMENTS.contains(&name) || self_closing {
             self.append(Node::Element(element));
-        } else if self.open.len() > self.limits.depth {
+        } else if self.open.len() >= self.limits.depth {
             if BLOCK_ELEMENTS.contains(&name) {
                 self.text(" ");
             }
@@ -343,7 +348,7 @@ impl TreeBuilder {
             "tbody" | "tfoot" | "thead" => (&["tbody", "tfoot", "thead"], &["table"]),
             _ => return,
         };
-        for index in (1..self.open.len()).rev() {
+        for index in (0..self.open.len()).rev() {
             let open = self.open[index].name.as_str();
             if ended.contains(&open) {
                 self.close_to(index);
@@ -357,13 +362,17 @@ impl TreeBuilder {
 
     /// Closes the open element at `index` and every one inside it.
     fn close_to(&mut self, index: usize) {
-        while self.open.len() > index.max(1) {
-            let Some(element) = self.open.pop() else {
-                return;
-            };
-            if let Some(parent) = self.open.last_mut() {
-                parent.children.push(Node::Element(element));
-            }
+        let closed = self
+            .open
+            .split_off(index)
+            .into_iter()
+            .rev()
+            .reduce(|inner, mut outer| {
+                outer.children.push(Node::Element(inner));
+                outer
+            });
+        if let Some(element) = closed {
+            self.current().children.push(Node::Element(element));
         }
     }
 
@@ -385,15 +394,13 @@ impl TreeBuilder {
             return;
         }
         if let Some(index) = self.open.iter().rposition(|e| e.name == name) {
-            if index > 0 {
-                self.close_to(index);
-            }
+            self.close_to(index);
         }
     }
 
     fn finish(mut self) -> Element {
-        self.close_to(1);
-        self.open.pop().unwrap_or_default()
+        self.close_to(0);
+        self.root
     }
 }
 
@@ -1634,6 +1641,11 @@ mod tests {
             "<p><a href=\"mailto:a@example.com?subject=a (b)\u{202e}\">x</a></p>",
             "[x](mailto:a@example.com?subject=a%20%28b%29)",
         );
+        // A mail address is not encoded as a web address is.
+        assert_markdown(
+            "<p><a href=\"mailto:&quot;a b&quot; &lt;c&gt;@example.com\">x</a></p>",
+            "[x](mailto:%22a%20b%22%20%3Cc%3E@example.com)",
+        );
         let long = format!(
             "<p><a href=\"https://example.com/{}\">x</a></p>",
             "a".repeat(3000)
@@ -1940,7 +1952,7 @@ mod tests {
         }
         // The input is cut between characters.
         let limits = Limits {
-            html_bytes: 5,
+            html_bytes: 6,
             ..Limits::default()
         };
         assert_eq!(
@@ -1981,6 +1993,11 @@ mod tests {
                 "<tr><td><pre>c</pre></td></tr>".repeat(50)
             ),
             format!("<p><strong><a href=\"https://example.com\">{long}</a></strong></p>"),
+            // Cells that fit one by one, in a row that does not.
+            format!(
+                "<table><tr>{}</tr><tr><td>b</td></tr></table>",
+                "<th>fifteen letters</th>".repeat(4)
+            ),
         ] {
             let text = within(&html, limits);
             assert!(
