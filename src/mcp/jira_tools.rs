@@ -1356,8 +1356,9 @@ pub struct AssignParams {
     /// can be assigned the issue), an Atlassian account ID, `me`, `none`
     /// (unassign) or `default` (the project's default assignee).
     pub user: String,
-    /// When true, look the user up and return the request (method, path,
-    /// body) without sending it. Defaults to `false`.
+    /// When true, return the request (method, path, body) without sending
+    /// it. A name, email or `me` is still looked up; nothing else is checked,
+    /// not even that the issue exists. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -3645,8 +3646,10 @@ impl JiraiyaServer {
                        email several users match is refused with each of them listed; \
                        `jira_user_assignable` lists who can be assigned. Returns YAML \
                        `{status: ok, key, assignee: user|none|default, account_id, \
-                       display_name}`; `dry_run: true` returns the request instead. Jira \
-                       Cloud only. Mirrors `jiraiya jira assign`.",
+                       display_name}`; `dry_run: true` returns the request instead. Use \
+                       this to change only the assignee (it takes names, `me` and \
+                       `default`); use `jira_write` to change it together with other \
+                       fields. Jira Cloud only. Mirrors `jiraiya jira assign`.",
         annotations(
             title = "Assign Jira issue",
             read_only_hint = false,

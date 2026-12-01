@@ -1806,7 +1806,7 @@ Arguments:
   <USER>  The assignee: a display name or email (looked up among the users who can be assigned the issue), an account ID, `me`, `none` (unassign) or `default` (the project's default assignee)
 
 Options:
-      --dry-run  Looks the assignee up and shows the request without sending it
+      --dry-run  Shows the request without sending it. A name, email or `me` is still looked up; nothing else is checked
   -h, --help     Print help (see more with '--help')
 
 

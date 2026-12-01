@@ -653,15 +653,17 @@ looked up among the users who can be assigned the issue, matched in full and
 ignoring case, as a document's `assignee:` is (an app account that can be
 assigned is found too). A name that matches nobody is refused, and one that
 several users match is refused with each of them listed (name, email when Jira
-shows it, and account ID): give their email or account ID instead. A value with
-the [shape of an account ID](#updating-fields-alone) is sent as written. `me`,
+shows it, and account ID): give their account ID instead. An email matches only
+where Jira shows it to you; many users hide theirs. A value with the
+[shape of an account ID](#updating-fields-alone) is sent as written. `me`,
 `none` and `default` are keywords in any case; give someone whose name is one
 of them by email or account ID. `default` leaves the choice to Jira, which uses
 the project's default assignee (the project lead, or nobody).
 
-`--dry-run` makes the same lookups and prints the request (`PUT` path and JSON
-body) without sending it. Every form is sent as an account ID, so the command
-is Jira Cloud only. The MCP `jira_assign` tool takes `key`, `user` and
+`--dry-run` prints the request (`PUT` path and JSON body) without sending it.
+It still looks up a name, email or `me`, but with an account ID, `none` or
+`default` it makes no request, so it does not check that the issue exists. Every
+form is sent as an account ID, so the command is Jira Cloud only. The MCP `jira_assign` tool takes `key`, `user` and
 `dry_run`.
 
 ### Transitions

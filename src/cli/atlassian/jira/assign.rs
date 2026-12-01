@@ -24,7 +24,8 @@ pub struct AssignCommand {
     #[arg(value_name = "USER")]
     pub user: String,
 
-    /// Looks the assignee up and shows the request without sending it.
+    /// Shows the request without sending it. A name, email or `me` is still
+    /// looked up; nothing else is checked.
     #[arg(long)]
     pub dry_run: bool,
 }

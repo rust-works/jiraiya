@@ -871,8 +871,8 @@ pub(crate) async fn resolve_assignee(
 
 /// Finds the one active user `assignee` (a display name, email or account ID)
 /// names among the users who can be assigned `scope`. `otherwise` tells the
-/// caller what to do when there is no such single user; a name that several
-/// users can be assigned by is refused with each of them listed.
+/// caller what to do when there is no such single user. A value that matches
+/// several of them is refused with each one listed.
 ///
 /// Jira's assignable search never lists app accounts by name, though some can
 /// be assigned. So when it matches no one, the name is looked up site-wide,
@@ -916,35 +916,39 @@ pub(crate) async fn resolve_assignee_user(
             scope.describe()
         ),
     };
+    // Several matches are listed here, since the assignable listing leaves out
+    // an app account among them; with none, it is where to look.
+    let next = if assignable.is_empty() {
+        format!(
+            "; `jira user assignable {}` (`jira_user_assignable`) lists them.",
+            scope.cli_flag()
+        )
+    } else {
+        format!(". The matches: {}.", candidates(&assignable))
+    };
     bail!(
         "assignee `{assignee}` matches {} active users who can be assigned {}, so it cannot be \
-         applied{}; `jira user assignable {}` (`jira_user_assignable`) lists them.{refused} \
-         {otherwise}",
+         applied{next}{refused} {otherwise}",
         assignable.len(),
         scope.describe(),
-        candidates(&assignable),
-        scope.cli_flag(),
     )
 }
 
-/// The users an ambiguous `assignee` matched, for its error: ` (` each one's
-/// display name, email when Jira shows it, and account ID `)`, or nothing
-/// when there are none.
+/// The users an ambiguous `assignee` matched, for its error: each one's
+/// display name, email when Jira shows it, and account ID, joined by `; `.
 fn candidates(users: &[JiraUserSearchResult]) -> String {
-    if users.is_empty() {
-        return String::new();
-    }
     let listed: Vec<String> = users
         .iter()
         .map(|user| {
             let name = user.display_name.as_deref().unwrap_or("(no name)");
-            match user.email_address.as_deref() {
-                Some(email) => format!("{name} <{email}>, account ID {}", user.account_id),
-                None => format!("{name}, account ID {}", user.account_id),
-            }
+            let email = match user.email_address.as_deref() {
+                Some(email) if !email.is_empty() => format!(" <{email}>"),
+                _ => String::new(),
+            };
+            format!("{name}{email} (account ID {})", user.account_id)
         })
         .collect();
-    format!(": {}", listed.join("; "))
+    listed.join("; ")
 }
 
 /// The active users whose display name or email is `assignee`, ignoring case,
@@ -2858,12 +2862,14 @@ mod tests {
         let err = plan(&server, &doc).await.unwrap_err().to_string();
         assert!(
             err.contains(
-                "matches 2 active users who can be assigned PROJ-1, so it cannot be applied: \
-                 Deploy Bot, account ID app-1; deploy bot, account ID human-1; `jira user"
+                "matches 2 active users who can be assigned PROJ-1, so it cannot be applied. \
+                 The matches: Deploy Bot (account ID app-1); deploy bot (account ID human-1). \
+                 Give"
             ),
             "{err}"
         );
         assert!(!err.contains("either"), "{err}");
+        assert!(!err.contains("lists them"), "{err}");
     }
 
     #[tokio::test]
