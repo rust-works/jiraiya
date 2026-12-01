@@ -183,23 +183,39 @@ Center. See also
 | `Refusing to create the issue under parent ...` | A Jira document read from another site. Create it there, pass the parent, or fix its `instance:` line.              |
 | `Page ... is trashed` (or `archived`)           | Restore a trashed page with `confluence restore`, then read it again.                                               |
 | `... is already published`                      | `publish` takes only a never-published draft. Check the pending changes in the editor, then publish there.          |
+| `... its draft in the Confluence editor ...`    | Publish or discard the changes in the editor, or discard them with `--overwrite-editor-draft`.                      |
 | `Unknown Confluence frontmatter key(s): ...`    | Remove the key.                                                                                                     |
 | `Unknown JIRA frontmatter key(s): ...`          | Remove the key, or put a custom field under `custom_fields:`.                                                       |
 | `Unknown custom field '...'`                    | The field is not on that screen, or the name differs in case. The error lists the fields that are.                  |
 
 The rules are in the [JFM specification](specs/jfm.md#writing-a-confluence-document-back).
 
+## A change is refused for the editor's draft
+
+A write, patch, re-anchor or version restore of a published page or blog post is
+refused when its draft in the Confluence editor differs from it, because the
+change can discard what the draft holds. Open the page in the editor: publish
+the changes there, or discard them, then try again. A page that someone only
+opened in the editor normally passes.
+
+When the draft holds nothing worth keeping, as after
+`confluence restore --version --restore-title`, which leaves the old title in
+it, or after you have already overridden the check once, pass
+`--overwrite-editor-draft` (`overwrite_editor_draft: true` over MCP). The rules
+are in
+[changes refused for the editor's draft](specs/jfm.md#changes-refused-for-the-editors-draft).
+
 ## The Confluence editor shows an old title, doubled text or lost edits
 
-Confluence does not keep a published page's draft in its editor in step with
-changes made through the API, so after a jiraiya change the editor can show
+Confluence changes a published page's draft in its editor when the page is
+changed through the API, so after an overridden change the editor can show
 something other than the page:
 
 - after `confluence restore --version --restore-title`, the title the restore
   replaced;
 - after a write that published a change already pending in the editor, that
   change twice;
-- after a write while edits were pending, the written page without them.
+- after a write or restore while edits were pending, the page without them.
 
 Publishing from the editor then publishes what it shows. Compare it with the
 page (`confluence read`) and fix it before publishing. jiraiya cannot publish

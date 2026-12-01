@@ -417,8 +417,15 @@ moved up when the page was deleted stay where they are.
 `confluence_publish` and `confluence_blog_publish` publish only a draft that has
 never been published. The unpublished changes of a published page or blog post
 live in its Confluence editor draft, which the API cannot publish reliably.
-Confluence also does not keep that draft in step with the write and restore
-tools, so after one, the editor can show a stale title, doubled text or lost
+
+The write and restore tools change that draft, and can discard what it holds, so
+`confluence_write`, `confluence_blog_write`, `confluence_patch`,
+`confluence_blog_patch`, `confluence_comment_reanchor` and a `version` restore
+with `confluence_restore` or `confluence_blog_restore` refuse, dry run
+included, a published page or blog post whose draft differs from it. Ask the
+user to publish or discard the changes in the editor, or, once they agree to
+lose them, set `overwrite_editor_draft: true`; the result then warns. After an
+overridden change, the editor can show a stale title, doubled text or lost
 edits: check it there before publishing from it (see
 [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
 
@@ -731,10 +738,12 @@ version you read. Dropping the highlight of an open inline comment is refused,
 as `confluence_write` refuses it, unless `detach_comments: true`. So is an edit
 of a page or blog post holding media whose attachment Confluence cannot find,
 such as one in the trash, anywhere in the body, unless `unlink_media: true`:
-the untouched part is written back too. Jira cannot
-make an update conditional, so `jira_patch` reads the description again just
-before the update and refuses the edit if it has changed. A change made between
-that read and the update is still overwritten. Only the description is sent.
+the untouched part is written back too. A published page or blog post whose
+draft in the Confluence editor differs from it is refused unless
+`overwrite_editor_draft: true`. Jira cannot make an update conditional, so
+`jira_patch` reads the description again just before the update and refuses the
+edit if it has changed. A change made between that read and the update is still
+overwritten. Only the description is sent.
 
 ### Downloads
 
@@ -906,35 +915,35 @@ clone not yet made is named `<clone of PROJ-123>`.
 A dry run also makes the read-only checks the real call makes, so it fails
 where that call would fail before writing. These read from the site:
 
-| Tool                          | What a dry run reads                                                                                                                                |
-|-------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
-| `jira_create`                 | the create screen, when custom fields are given; the user and site fields, for a document                                                           |
-| `jira_clone`                  | the original (and each sub-task) with every field, and its edit screen; the create screens; the user and site fields                                |
-| `jira_edit`                   | the edit screen, to resolve field names and values                                                                                                  |
-| `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                                                                              |
-| `jira_assign`                 | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                      |
-| `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen |
-| `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                   |
-| `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names     |
-| `jira_link_remove`            | the link, to name it                                                                                                                                |
-| `jira_link_remote_delete`     | the remote link, to name it                                                                                                                         |
-| `jira_bulk_delete`            | the issues `jql` matches, or the issues `keys` names, to refuse a key that names none; their sub-tasks                                              |
-| `jira_bulk_watch`             | the issues `jql` matches                                                                                                                            |
-| `jira_bulk_unwatch`           | the issues `jql` matches                                                                                                                            |
-| `confluence_create`           | the space; the pages that may hold the title; the parent                                                                                            |
-| `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles)); the inline comments, when a commented span changes     |
-| `confluence_delete`           | the page's status                                                                                                                                   |
-| `confluence_publish`          | the page                                                                                                                                            |
-| `confluence_restore`          | the page; with `version`, that version's body, when the page has inline-comment spans, and the inline comments, when the restore changes one        |
-| `confluence_blog_create`      | the space                                                                                                                                           |
-| `confluence_blog_write`       | the blog post; the inline comments, when a commented span changes                                                                                   |
-| `confluence_blog_delete`      | the blog post's status                                                                                                                              |
-| `confluence_blog_publish`     | the blog post; the site's time zone and the blog posts that may hold the title                                                                      |
-| `confluence_blog_restore`     | the blog post; the blog posts of its date that may hold the title; with `version`, as `confluence_restore`                                          |
-| `confluence_comment_reanchor` | the page (or, with `blog: true`, the blog post) and its inline comments                                                                             |
-| `confluence_folder_create`    | the space; the folders that may hold the title; the parent                                                                                          |
-| `confluence_folder_delete`    | the folder's status                                                                                                                                 |
-| `confluence_folder_restore`   | the folder; the folders of its space that may hold its title                                                                                        |
+| Tool                          | What a dry run reads                                                                                                                                                 |
+|-------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `jira_create`                 | the create screen, when custom fields are given; the user and site fields, for a document                                                                            |
+| `jira_clone`                  | the original (and each sub-task) with every field, and its edit screen; the create screens; the user and site fields                                                 |
+| `jira_edit`                   | the edit screen, to resolve field names and values                                                                                                                   |
+| `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                                                                                               |
+| `jira_assign`                 | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                       |
+| `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen                  |
+| `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                                    |
+| `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names                      |
+| `jira_link_remove`            | the link, to name it                                                                                                                                                 |
+| `jira_link_remote_delete`     | the remote link, to name it                                                                                                                                          |
+| `jira_bulk_delete`            | the issues `jql` matches, or the issues `keys` names, to refuse a key that names none; their sub-tasks                                                               |
+| `jira_bulk_watch`             | the issues `jql` matches                                                                                                                                             |
+| `jira_bulk_unwatch`           | the issues `jql` matches                                                                                                                                             |
+| `confluence_create`           | the space; the pages that may hold the title; the parent                                                                                                             |
+| `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles)); the inline comments, when a commented span changes; the editor's draft  |
+| `confluence_delete`           | the page's status                                                                                                                                                    |
+| `confluence_publish`          | the page                                                                                                                                                             |
+| `confluence_restore`          | the page; with `version`, that version's body, when the page has inline-comment spans, and the inline comments, when the restore changes one, and the editor's draft |
+| `confluence_blog_create`      | the space                                                                                                                                                            |
+| `confluence_blog_write`       | the blog post; the inline comments, when a commented span changes; the editor's draft                                                                                |
+| `confluence_blog_delete`      | the blog post's status                                                                                                                                               |
+| `confluence_blog_publish`     | the blog post; the site's time zone and the blog posts that may hold the title                                                                                       |
+| `confluence_blog_restore`     | the blog post; the blog posts of its date that may hold the title; with `version`, as `confluence_restore`                                                           |
+| `confluence_comment_reanchor` | the page (or, with `blog: true`, the blog post) and its inline comments, and its editor draft                                                                        |
+| `confluence_folder_create`    | the space; the folders that may hold the title; the parent                                                                                                           |
+| `confluence_folder_delete`    | the folder's status                                                                                                                                                  |
+| `confluence_folder_restore`   | the folder; the folders of its space that may hold its title                                                                                                         |
 
 The other dry runs make no API calls. Without credentials, `confluence_create`,
 `confluence_write` and their blog post counterparts return the preview with a

@@ -284,27 +284,76 @@ another parent, a write of it is refused until the page is moved back
 
 Besides its published versions, a published page or blog post has a draft in
 the Confluence editor, which holds the changes nobody has published yet. jiraiya
-reads and writes only the published content, but Confluence does not keep that
-draft in step with changes made through the API. After a jiraiya change the
-draft can hold something other than the page, and anyone who then publishes
-from the editor publishes that:
+reads and writes only the published content, but Confluence also changes that
+draft when content is changed through the API, and unpublished edits can be
+lost. On a Confluence Cloud site, with edits typed in the editor and not
+published (Confluence documents none of this):
 
-- **A version restore that restores the title** (`confluence restore --version
-  --restore-title`, or `confluence blog restore`) leaves the old title in the
-  draft, while the body follows.
-  Publishing from the editor would put back the title the restore replaced.
-- **A write that publishes the draft's own pending change** can merge that
-  change into the draft a second time, doubling the edited text.
-- **A write while the draft has pending changes** can replace them with the
-  written content, so the unpublished edits are lost.
+| Change through the API                                                                                   | The editor's draft afterwards                                                                            |
+|----------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------|
+| First write after the edits                                                                              | The body edits are merged with the written body. The written title replaces an unpublished title change. |
+| The next write, with nothing typed in between                                                            | The written title and body: **the edits are lost**.                                                      |
+| Version restore, with or without its title                                                               | The restored body: **the body edits are lost**. The title is left as the draft had it.                   |
+| Completing a task, adding an inline comment, moving the page, or moving it to the trash and restoring it | The edits are kept.                                                                                      |
 
-So after changing a page through jiraiya, check it in the Confluence editor
-before publishing from there.
+So a title restore (`--restore-title`) leaves the old title in the draft, and
+publishing from the editor would put it back. An editor session that was open
+during the restore was seen to take up the restored title instead.
+
+#### Changes Refused for the Editor's Draft
+
+These changes, which write a new body over a published page or blog post, read
+its draft (`get-draft=true`) first:
+
+| CLI                                                       | MCP                                                 |
+|-----------------------------------------------------------|-----------------------------------------------------|
+| `confluence write`, `blog write`                          | `confluence_write`, `confluence_blog_write`         |
+| `confluence edit`, `blog edit`                            | none                                                |
+| `confluence patch`, `blog patch`                          | `confluence_patch`, `confluence_blog_patch`         |
+| `confluence comment reanchor`                             | `confluence_comment_reanchor`                       |
+| `confluence restore --version`, `blog restore --version`  | `confluence_restore`, `confluence_blog_restore`     |
+
+When the draft's title or body differs from the published one, it may hold
+unpublished changes, and the change is refused, dry run included, naming what
+differs. Publish or discard those changes in the editor first, or pass
+`--overwrite-editor-draft` (`overwrite_editor_draft: true` over MCP) to make
+the change anyway, with a warning. `--force` does not skip the check, and
+`edit`, which has no such flag, keeps the document to be written with it. A
+draft that cannot be read refuses the change too.
+
+The check does not predict whether a particular write would merge the edits or
+lose them: a write that merges them is followed by one that does not. For the
+same reason, after a write that merged them the draft still differs, and the
+next change is refused. A draft that is merely out of date, such as one with
+the old title after a title restore, is refused as well, since it cannot be
+told from an unpublished edit.
+
+Confluence and its editor change a draft in ways nobody typed, which the
+comparison sets aside:
+
+- every `localId`, and the `annotation` marks of inline comments, which a write
+  that detaches a comment leaves in the draft;
+- the `breakout` mark of the default width, which the editor adds to a page that
+  is only opened;
+- attributes whose names start `__`, a macro's `_parentId`, a macro's
+  `layout` of `default` and its placeholder image;
+- the order of a node's marks, empty `attrs` and `marks`, and the page's URL in
+  front of a link to one of its anchors.
+
+Any other difference counts, even one no one made on purpose. A page without a
+draft (one published with `confluence publish` has none until it is edited) is
+not checked, nor is a draft page or blog post, which a write updates itself, nor
+a write skipped as [unchanged](#unchanged-writes). The draft is read before the
+change is sent, so an edit saved in between is not seen.
+
+After overriding the check, look at the page in the editor before publishing
+from there. Confluence was also seen to merge a published change into a draft
+that already held it, doubling the edited text.
 
 `confluence publish` and `confluence blog publish` (`confluence_publish` and
-`confluence_blog_publish` over MCP) therefore publish only a draft that has
-never been published, and refuse a published page or blog post. The API offers
-no reliable way to publish a published item's draft:
+`confluence_blog_publish` over MCP) publish only a draft that has never been
+published, and refuse a published page or blog post. The API offers no reliable
+way to publish a published item's draft:
 
 - no endpoint publishes it, so a client would have to send the draft's title
   and body itself, and Confluence's own v1 "publish draft" request publishes
@@ -314,9 +363,6 @@ no reliable way to publish a published item's draft:
   higher when it was untouched, and its `createdAt` follows every change. A
   draft that differs from the page looks the same whether it holds real edits
   or a stale title.
-
-These were observed with drafts written through the API. Drafts made in the
-editor were not tested, so an open editor session may behave differently.
 
 #### Unchanged Writes
 
@@ -871,9 +917,10 @@ confuse the editors, and one comment would highlight two runs of text. The ids
 of the blocks being replaced may come back.
 
 The edited body is validated and checked as a write's body is: on Confluence,
-for the links Confluence would change and for open inline comments whose
-highlight it drops (refused unless detaching is allowed; see
-[Inline Comments](#inline-comments)). As every write does, it gives a task or
+for the links Confluence would change, for open inline comments whose highlight
+it drops (refused unless detaching is allowed; see
+[Inline Comments](#inline-comments)) and against
+[the editor's draft](#changes-refused-for-the-editors-draft). As every write does, it gives a task or
 decision whose `localId` is null the id `""`. A Confluence edit is sent on
 condition that the page is still at the version it was read at (see
 [Version Conflicts](#version-conflicts)). Jira has no such condition, so the
