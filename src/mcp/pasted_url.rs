@@ -62,16 +62,19 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
     if !tool.starts_with("confluence_") {
         return None;
     }
+    // `keys` holds space keys on `confluence_space_list` alone.
+    if param == "keys" {
+        return (tool == "confluence_space_list").then_some(RefKind::Space);
+    }
     match param {
         "space" | "space_key" => Some(RefKind::Space),
-        "keys" if tool == "confluence_space_list" => Some(RefKind::Space),
-        "page_id" | "parent_id" | "target_id" => Some(RefKind::Page),
         "blog_post_id" => Some(RefKind::BlogPost),
         "content_id" => Some(RefKind::Content),
         "id" if NOT_CONTENT_ID_TOOLS.contains(&tool) => None,
         "id" if tool.starts_with("confluence_blog_") => Some(RefKind::BlogPost),
         "id" if CONTENT_ID_TOOLS.contains(&tool) => Some(RefKind::Content),
-        "id" => Some(RefKind::Page),
+        // Any other tool's `id` is a page or folder.
+        "id" | "page_id" | "parent_id" | "target_id" => Some(RefKind::Page),
         _ => None,
     }
 }
@@ -128,9 +131,10 @@ pub fn describe_parameters(tool: &str, schema: &mut JsonObject) {
 }
 
 /// Replaces each URL among `tool`'s key and ID arguments with the key or ID
-/// it names, and returns the URLs. An integer parameter (per `schema`) given
-/// a string gets a number. Other arguments, and keys and IDs given bare, are
-/// left as they are.
+/// it names, and returns the URLs.
+///
+/// An integer parameter (per `schema`) given a string gets a number. Other
+/// arguments, and keys and IDs given bare, are left as they are.
 ///
 /// # Errors
 ///
@@ -183,10 +187,7 @@ mod tests {
     use serde_json::json;
 
     fn object(value: Value) -> JsonObject {
-        match value {
-            Value::Object(object) => object,
-            _ => panic!("not an object"),
-        }
+        serde_json::from_value(value).unwrap()
     }
 
     #[test]
@@ -264,27 +265,37 @@ mod tests {
     #[test]
     fn every_key_or_id_parameter_takes_a_url() {
         let server = JiraiyaServer::new();
-        let mut missing = Vec::new();
-        let mut described = 0;
-        for route in server.tool_router.map.values() {
-            let tool = route.attr.name.as_ref();
-            let Some(properties) = route.attr.input_schema.get("properties") else {
-                continue;
-            };
-            for (param, property) in properties.as_object().unwrap() {
-                let site_tool = tool.starts_with("jira_") || tool.starts_with("confluence_");
-                if site_tool
+        let parameters: Vec<(&str, &String, &Value)> = server
+            .tool_router
+            .map
+            .values()
+            .flat_map(|route| {
+                let tool: &str = route.attr.name.as_ref();
+                route
+                    .attr
+                    .input_schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .map(move |(param, property)| (tool, param, property))
+            })
+            .collect();
+        let missing: Vec<_> = parameters
+            .iter()
+            .filter(|(tool, param, _)| {
+                (tool.starts_with("jira_") || tool.starts_with("confluence_"))
                     && NAMES.contains(&param.as_str())
                     && kind_of(tool, param).is_none()
                     && !NOT_URL.contains(&(tool, param.as_str()))
-                {
-                    missing.push(format!("{tool} {param}"));
-                }
-                if kind_of(tool, param).is_some() {
-                    let description = property["description"].as_str().unwrap_or_default();
-                    assert!(description.contains("URL"), "{tool} {param}: {description}");
-                    described += 1;
-                }
+            })
+            .collect();
+        let mut described = 0;
+        for (tool, param, property) in &parameters {
+            if kind_of(tool, param).is_some() {
+                let description = property["description"].as_str().unwrap_or_default();
+                assert!(description.contains("URL"), "{tool} {param}: {description}");
+                described += 1;
             }
         }
         assert!(missing.is_empty(), "{missing:#?}");
@@ -306,6 +317,7 @@ mod tests {
             "sprint_id": {"type": ["integer", "null"], "description": "Sprint ID."},
             "keys": {"type": ["array", "null"], "items": {"type": "string"}},
             "jql": {"type": "string", "description": "JQL."},
+            "parent": {"anyOf": [{"type": "string"}], "description": "Parent."},
         }}));
         describe_parameters("jira_x", &mut schema);
         let p = &schema["properties"];
@@ -318,6 +330,12 @@ mod tests {
         assert_eq!(p["sprint_id"]["type"], json!(["integer", "null", "string"]));
         assert_eq!(p["keys"]["description"], "Each may be an issue URL.");
         assert_eq!(p["jql"]["description"], "JQL.");
+        // A property without a `type` gains the sentence and nothing else.
+        assert_eq!(
+            p["parent"]["description"],
+            "Parent. Also takes the issue's URL."
+        );
+        assert!(p["parent"].get("type").is_none());
         // A schema without properties is left alone.
         let mut empty = JsonObject::new();
         describe_parameters("jira_x", &mut empty);

@@ -171,10 +171,12 @@ impl ServerHandler for JiraiyaServer {
                             target,
                             cancel::with_task_call(
                                 task_call,
-                                crate::atlassian::pasted_url::with_pasted_urls(
+                                // Boxed: the scope would make this
+                                // future too large to keep inline.
+                                Box::pin(crate::atlassian::pasted_url::with_pasted_urls(
                                     pasted,
                                     self.tool_router.call(tcc),
-                                ),
+                                )),
                             ),
                         );
                         let (result, reported) = warnings::collect(call).await;
