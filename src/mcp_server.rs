@@ -39,8 +39,12 @@ async fn main() {
     }
     mcp::log_startup_event();
     // A refused `JIRAIYA_PROFILE` or `JIRAIYA_INSTANCE` is named now, not
-    // only by each call it refuses (rust-works/jiraiya#415).
-    mcp::log_server_selection();
+    // only by each call it refuses (rust-works/jiraiya#415). Not when the
+    // settings stop the server: reading them again would warn that they are
+    // ignored just before the error that says otherwise.
+    if mcp_settings.is_ok() {
+        mcp::log_server_selection();
+    }
     // The tools the `JIRAIYA_MCP_*` variables and settings select
     // (rust-works/jiraiya#441); an invalid selection stops the server here.
     let served =

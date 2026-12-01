@@ -139,10 +139,13 @@ the [tool selection](#tool-selection), the server still starts, and says so:
 - at start-up it logs a warning on stderr (with a broken file, the filter is
   `RUST_LOG`, otherwise `warn`);
 - `atlassian_auth_status` reports it as `settings_error`, which is absent when
-  the file loads or there is none.
+  the file loads or there is none;
+- a call that then fails for want of a profile, instance or credentials, the
+  status tool with `profile` or `instance` included, says in its error that
+  `settings.json` is ignored.
 
-Both name the file, the kind of mistake and its line and column, and never
-quote the file, which holds credentials:
+Each names the file, the kind of mistake and its line and column, and never
+quotes the file, which holds credentials:
 
 ```text
 Failed to parse settings file: /home/me/.jiraiya/settings.json: invalid type at line 3 column 24
