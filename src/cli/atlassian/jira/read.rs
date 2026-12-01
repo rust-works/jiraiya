@@ -156,15 +156,17 @@ pub(crate) async fn run_read_many(
         .bulk_fetch_issues(keys, selection.unwrap_or_default())
         .await?;
 
-    let text = match format {
+    let (text, failure) = match format {
         ContentFormat::Jfm => {
-            let mut documents = Vec::new();
-            for entry in &entries {
-                if let BulkOutcome::Read(issue) = &entry.outcome {
-                    documents.push(issue_to_jfm_document(issue, instance_url)?.render()?);
-                }
-            }
-            documents.join("\n")
+            let rendered = render_jfm(entries, instance_url);
+            let documents: Vec<&str> = rendered
+                .iter()
+                .filter_map(|entry| match &entry.outcome {
+                    BulkOutcome::Read(document) => Some(document.as_str()),
+                    BulkOutcome::Failed(_) => None,
+                })
+                .collect();
+            (documents.join("\n"), bulk_failure_error(&rendered))
         }
         ContentFormat::Adf => {
             let items: Vec<AdfItem> = entries
@@ -181,7 +183,9 @@ pub(crate) async fn run_read_many(
                     },
                 })
                 .collect();
-            serde_json::to_string_pretty(&items).context("Failed to serialize ADF JSON")?
+            let text =
+                serde_json::to_string_pretty(&items).context("Failed to serialize ADF JSON")?;
+            (text, bulk_failure_error(&entries))
         }
     };
     output_text(&text, out_file)?;
@@ -189,10 +193,35 @@ pub(crate) async fn run_read_many(
         eprintln!("Saved to: {path}");
     }
 
-    match bulk_failure_error(&entries) {
+    match failure {
         Some(err) => Err(err),
         None => Ok(()),
     }
+}
+
+/// Renders each issue of a bulk read as a JFM document. An issue that cannot
+/// be rendered fails alone, so it does not stop the others.
+pub(crate) fn render_jfm(
+    entries: Vec<BulkEntry<JiraIssue>>,
+    instance_url: &str,
+) -> Vec<BulkEntry<String>> {
+    entries
+        .into_iter()
+        .map(|entry| BulkEntry {
+            outcome: match entry.outcome {
+                BulkOutcome::Read(issue) => {
+                    match issue_to_jfm_document(&issue, instance_url).and_then(|doc| doc.render()) {
+                        Ok(document) => BulkOutcome::Read(document),
+                        Err(err) => BulkOutcome::Failed(format!(
+                            "the issue was read but could not be rendered as JFM: {err:#}"
+                        )),
+                    }
+                }
+                BulkOutcome::Failed(error) => BulkOutcome::Failed(error),
+            },
+            key: entry.key,
+        })
+        .collect()
 }
 
 /// One issue of a several-key ADF read.
@@ -238,6 +267,8 @@ pub(crate) fn bulk_failure_error<T>(entries: &[BulkEntry<T>]) -> Option<anyhow::
         entries.len()
     );
     for (key, error) in failures {
+        // Keep a multi-line reason under its key.
+        let error = error.replace('\n', "\n    ");
         message.push_str(&format!("\n  {key}: {error}"));
     }
     Some(anyhow::anyhow!(message))
@@ -473,6 +504,57 @@ mod tests {
         let sent: serde_json::Value =
             serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
         assert_eq!(sent["fields"][9], "customfield_10001");
+    }
+
+    #[tokio::test]
+    async fn run_read_many_fails_an_issue_it_cannot_render_alone() {
+        let server = wiremock::MockServer::start().await;
+        let mut broken = bulk_issue("10002", "PROJ-2", "unused");
+        broken["fields"]["description"] = serde_json::json!({"type": "doc", "content": "x"});
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"issues": [bulk_issue("10001", "PROJ-1", "First body"), broken]}),
+            ))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("issues.md");
+
+        let err = run_read_many(
+            &client(&server),
+            "https://example.atlassian.net",
+            &strings(&["PROJ-1", "PROJ-2"]),
+            &ContentFormat::Jfm,
+            None,
+            Some(out.to_str().unwrap()),
+        )
+        .await
+        .unwrap_err();
+
+        let message = err.to_string();
+        assert!(
+            message.starts_with(
+                "Could not read 1 of 2 issues:\n  PROJ-2: the issue was read but could not be \
+                 rendered as JFM: "
+            ),
+            "{message}"
+        );
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("First body"), "{text}");
+        assert!(!text.contains("PROJ-2"), "{text}");
+    }
+
+    #[test]
+    fn bulk_failure_error_keeps_a_multi_line_reason_under_its_key() {
+        let entries: Vec<BulkEntry<()>> = vec![BulkEntry {
+            key: "PROJ-1".to_string(),
+            outcome: BulkOutcome::Failed("first line\nsecond line".to_string()),
+        }];
+        assert_eq!(
+            bulk_failure_error(&entries).unwrap().to_string(),
+            "Could not read 1 of 1 issues:\n  PROJ-1: first line\n    second line"
+        );
     }
 
     #[test]
