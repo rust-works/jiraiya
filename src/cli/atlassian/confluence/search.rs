@@ -721,4 +721,28 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("400"));
     }
+
+    /// Without `--web`, `execute` runs the search.
+    #[tokio::test(flavor = "current_thread")]
+    async fn execute_without_web_searches() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
+            .and(wiremock::matchers::query_param("cql", "type = page"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _home = guard.set_credentials(&server.uri());
+
+        SearchCommand::try_parse_from(["search", "--cql", "type = page"])
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+    }
 }
