@@ -7,7 +7,10 @@ jiraiya is configured through environment variables, with a per-user
 
 The file lives at `~/.jiraiya/settings.json`. It is optional; a missing file
 means environment variables only. A file that exists but fails to parse
-produces a warning and is then ignored.
+produces a warning and is then ignored. The warning names the file, the kind of
+mistake and its line and column, never the file's contents. For the MCP server,
+see [A settings file that cannot be
+loaded](mcp.md#a-settings-file-that-cannot-be-loaded).
 
 ```json
 {

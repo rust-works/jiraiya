@@ -30,18 +30,24 @@ async fn main() {
     let log_level = mcp_settings
         .as_ref()
         .ok()
-        .and_then(|settings| settings.log_level.clone());
+        .and_then(|(settings, _)| settings.log_level.clone());
     let _ = mcp::try_init_tracing(log_level.as_deref());
+    // A settings.json that is being ignored is reported now that there is
+    // somewhere to log it, on stderr (rust-works/jiraiya#522).
+    if let Ok((_, Some(failure))) = &mcp_settings {
+        Settings::warn_bootstrap_failure(failure);
+    }
     mcp::log_startup_event();
     // A refused `JIRAIYA_PROFILE` or `JIRAIYA_INSTANCE` is named now, not
     // only by each call it refuses (rust-works/jiraiya#415).
     mcp::log_server_selection();
     // The tools the `JIRAIYA_MCP_*` variables and settings select
     // (rust-works/jiraiya#441); an invalid selection stops the server here.
-    let served = match mcp_settings.and_then(|settings| mcp::build_server(&SystemEnv, &settings)) {
-        Ok(server) => mcp::serve_server(server, stdio()).await,
-        Err(e) => Err(e),
-    };
+    let served =
+        match mcp_settings.and_then(|(settings, _)| mcp::build_server(&SystemEnv, &settings)) {
+            Ok(server) => mcp::serve_server(server, stdio()).await,
+            Err(e) => Err(e),
+        };
     if let Err(e) = served {
         let mut stderr = std::io::stderr().lock();
         let _ = mcp::write_error_chain(&mut stderr, &e);

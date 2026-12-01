@@ -389,8 +389,12 @@ static LOAD_WARN_DEDUP: LoadWarnDedup = LoadWarnDedup::new();
 /// Warns that settings failed to load and defaults are being used, unless
 /// `dedup` has already reported this exact failure. Takes the dedup as a
 /// parameter so a test can assert the once-only behaviour on a private one.
+///
+/// A warning nothing would receive, because no subscriber is installed yet or
+/// it filters warnings out, is not counted as reported, so it cannot suppress
+/// a later one (rust-works/jiraiya#522).
 fn warn_settings_fallback(dedup: &LoadWarnDedup, message: &str) {
-    if dedup.observe(Some(message)) {
+    if tracing::enabled!(tracing::Level::WARN) && dedup.observe(Some(message)) {
         tracing::warn!(
             "{message}; falling back to default settings for this invocation — \
              any settings.json configuration is being ignored"
@@ -474,14 +478,23 @@ impl Settings {
     /// for every read buried the refusal it explains. A successful load resets
     /// this, so a long-lived process warns again if the file breaks again.
     pub fn load_or_warn_default() -> Self {
+        Self::load_or_warn_default_with_failure().0
+    }
+
+    /// [`Self::load_or_warn_default`], also returning why the file was
+    /// ignored when it was, for a caller that reports it
+    /// (rust-works/jiraiya#522).
+    #[must_use]
+    pub fn load_or_warn_default_with_failure() -> (Self, Option<String>) {
         match Self::load() {
             Ok(settings) => {
                 LOAD_WARN_DEDUP.observe(None);
-                settings
+                (settings, None)
             }
             Err(e) => {
-                warn_settings_fallback(&LOAD_WARN_DEDUP, &format!("{e:#}"));
-                Self::default()
+                let failure = format!("{e:#}");
+                warn_settings_fallback(&LOAD_WARN_DEDUP, &failure);
+                (Self::default(), Some(failure))
             }
         }
     }
@@ -502,22 +515,24 @@ impl Settings {
     /// otherwise start with every tool exposed, the opposite of what the file
     /// asks for.
     ///
+    /// With the defaults comes why the file was ignored. Nothing is logged
+    /// here, because the server calls this before it installs tracing (the log
+    /// level is in the file): pass the failure to
+    /// [`Self::warn_bootstrap_failure`] afterwards (rust-works/jiraiya#522).
+    ///
     /// # Errors
     ///
     /// As described above.
-    pub fn load_mcp_checked() -> Result<McpSettings> {
+    pub fn load_mcp_checked() -> Result<(McpSettings, Option<String>)> {
         Self::load_mcp_checked_at(Self::get_settings_path())
     }
 
     /// [`Self::load_mcp_checked`] for the settings path `path` resolved to:
     /// with no home directory, there is no file to read, so the defaults.
-    fn load_mcp_checked_at(path: Result<PathBuf>) -> Result<McpSettings> {
+    fn load_mcp_checked_at(path: Result<PathBuf>) -> Result<(McpSettings, Option<String>)> {
         match path {
             Ok(path) => Self::load_mcp_checked_from(&path),
-            Err(e) => {
-                warn_settings_fallback(&LOAD_WARN_DEDUP, &format!("{e:#}"));
-                Ok(McpSettings::default())
-            }
+            Err(e) => Ok((McpSettings::default(), Some(format!("{e:#}")))),
         }
     }
 
@@ -526,9 +541,9 @@ impl Settings {
     /// # Errors
     ///
     /// When the file cannot be loaded and names a tool-selection key.
-    pub fn load_mcp_checked_from(path: &Path) -> Result<McpSettings> {
+    pub fn load_mcp_checked_from(path: &Path) -> Result<(McpSettings, Option<String>)> {
         match Self::load_from_path(path) {
-            Ok(settings) => Ok(settings.mcp),
+            Ok(settings) => Ok((settings.mcp, None)),
             Err(e) => {
                 let text = fs::read_to_string(path).unwrap_or_default();
                 if MCP_TOOL_SELECTION_KEYS
@@ -540,8 +555,7 @@ impl Settings {
                          loaded, so the server does not start",
                     ));
                 }
-                warn_settings_fallback(&LOAD_WARN_DEDUP, &format!("{e:#}"));
-                Ok(McpSettings::default())
+                Ok((McpSettings::default(), Some(format!("{e:#}"))))
             }
         }
     }
@@ -1276,6 +1290,25 @@ mod tests {
         assert_eq!(logs.matches("broken A").count(), 1, "{logs}");
         assert_eq!(logs.matches("broken B").count(), 1, "{logs}");
         assert!(logs.contains("falling back to default settings"), "{logs}");
+    }
+
+    #[test]
+    fn a_warning_nothing_receives_does_not_suppress_a_later_one() {
+        // rust-works/jiraiya#522: the MCP server read a broken file before it
+        // installed tracing, and the dedup then silenced every later read.
+        let dedup = LoadWarnDedup::new();
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            warn_settings_fallback(&dedup, "broken");
+        });
+        let filtered = crate::test_support::capture_at(tracing::Level::ERROR, || {
+            warn_settings_fallback(&dedup, "broken");
+        });
+        assert!(filtered.is_empty(), "{filtered}");
+        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
+            warn_settings_fallback(&dedup, "broken");
+            warn_settings_fallback(&dedup, "broken");
+        });
+        assert_eq!(logs.matches("broken").count(), 1, "{logs}");
     }
 
     /// rust-works/jiraiya#522: the file holds credentials, so a parse error
@@ -2176,10 +2209,9 @@ mod tests {
     fn load_mcp_checked_refuses_a_broken_file_that_selects_tools() {
         let (_tmp, path) = temp_settings_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        assert!(Settings::load_mcp_checked_from(&path)
-            .unwrap()
-            .read_only
-            .is_none());
+        let (settings, failure) = Settings::load_mcp_checked_from(&path).unwrap();
+        assert!(settings.read_only.is_none());
+        assert_eq!(failure, None);
 
         fs::write(&path, r#"{ "mcp": { "read_only": "true" } }"#).unwrap();
         let err = Settings::load_mcp_checked_from(&path).unwrap_err();
@@ -2189,21 +2221,32 @@ mod tests {
             "{err:#}"
         );
 
+        // Any other broken file: the defaults, and why, with nothing logged
+        // yet (rust-works/jiraiya#522).
         fs::write(&path, r#"{ "mcp": { "log_level": 3 } }"#).unwrap();
-        let settings = Settings::load_mcp_checked_from(&path).unwrap();
-        assert!(settings.log_level.is_none());
+        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
+            let (settings, failure) = Settings::load_mcp_checked_from(&path).unwrap();
+            assert!(settings.log_level.is_none());
+            let failure = failure.unwrap();
+            assert!(
+                failure.contains("settings.json: invalid type at line 1"),
+                "{failure}"
+            );
+        });
+        assert!(logs.is_empty(), "{logs}");
 
         fs::write(&path, r#"{ "mcp": { "read_only": true, "x": 1 } }"#).unwrap();
-        let settings = Settings::load_mcp_checked_from(&path).unwrap();
+        let (settings, _) = Settings::load_mcp_checked_from(&path).unwrap();
         assert_eq!(settings.read_only, Some(true));
         assert_eq!(settings.other.keys().collect::<Vec<_>>(), ["x"]);
     }
 
     #[test]
     fn load_mcp_checked_without_a_home_directory_is_the_defaults() {
-        let settings =
+        let (settings, failure) =
             Settings::load_mcp_checked_at(Err(anyhow::anyhow!("no home directory"))).unwrap();
         assert!(settings.read_only.is_none() && settings.other.is_empty());
+        assert_eq!(failure.as_deref(), Some("no home directory"));
     }
 
     #[test]

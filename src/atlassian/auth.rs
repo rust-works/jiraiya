@@ -715,6 +715,11 @@ pub struct AtlassianScopeStatus {
 /// Aggregate credential status across every known Atlassian scope.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AuthStatus {
+    /// Why `settings.json` cannot be loaded, so that it is ignored: the file
+    /// and where the problem is, never its contents. Absent when it loads, or
+    /// when there is none (rust-works/jiraiya#522).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_error: Option<String>,
     /// One entry per scope. Currently a single default scope, the one
     /// requests use; kept as a list so future multi-instance support does not
     /// require a schema change.
@@ -733,11 +738,12 @@ pub struct AuthStatus {
 /// only. Safe to call with no credentials configured (returns a scope with
 /// every flag `false`).
 pub fn status() -> AuthStatus {
-    status_with(
-        &Settings::load_or_warn_default(),
-        &SystemEnv,
-        &current_call_target().unwrap_or_default(),
-    )
+    let (settings, settings_error) = Settings::load_or_warn_default_with_failure();
+    let target = current_call_target().unwrap_or_default();
+    AuthStatus {
+        settings_error,
+        ..status_with(&settings, &SystemEnv, &target)
+    }
 }
 
 /// [`status`] over injected settings and process environment `raw`, for the
@@ -813,6 +819,7 @@ pub(crate) fn status_with(
         })
         .collect();
     AuthStatus {
+        settings_error: None,
         scopes: vec![scope],
         profiles,
     }
@@ -892,6 +899,7 @@ fn configuration_state(scope: &AtlassianScopeStatus) -> ConfigurationState {
 #[cfg(all(test, feature = "mcp"))]
 pub(crate) fn status_from(env: &impl EnvSource) -> AuthStatus {
     AuthStatus {
+        settings_error: None,
         scopes: vec![scope_status_from(env)],
         profiles: Vec::new(),
     }
