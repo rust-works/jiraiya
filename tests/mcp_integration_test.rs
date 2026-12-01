@@ -65,6 +65,7 @@ async fn list_tools_includes_jira_extension_tools() -> Result<()> {
         "jira_issue_rank",
         "jira_sprint_read",
         "jira_changelog",
+        "jira_changelog_many",
         "jira_delete",
         "jira_field_list",
         "jira_field_options",
@@ -109,6 +110,7 @@ async fn list_tools_includes_all_jira_tools() -> Result<()> {
     for expected in [
         "jira_read",
         "jira_read_to_file",
+        "jira_read_many",
         "jira_search",
         "jira_create",
         "jira_bulk_create",
@@ -316,6 +318,10 @@ async fn jira_extension_tools_route_through_mcp() -> Result<()> {
         ),
         ("jira_sprint_read", serde_json::json!({"sprint_id": 1})),
         ("jira_changelog", serde_json::json!({"key": "PROJ-1"})),
+        (
+            "jira_changelog_many",
+            serde_json::json!({"keys": ["PROJ-1", "PROJ-2"]}),
+        ),
         (
             "jira_delete",
             serde_json::json!({"key": "PROJ-1", "confirm": true}),

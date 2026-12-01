@@ -1,15 +1,25 @@
 //! CLI command for reading JIRA issues.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
+use serde::Serialize;
 
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::document::issue_to_jfm_document;
 use crate::atlassian::jira_api::JiraApi;
-use crate::atlassian::jira_types::FieldSelection;
+use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
+use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::cli::atlassian::format::ContentFormat;
-use crate::cli::atlassian::helpers::{create_client, run_read, run_read_jira_with_fields};
+use crate::cli::atlassian::helpers::{
+    create_client, issue_fields_value, output_text, run_read, run_read_jira_with_fields,
+};
 use crate::cli::atlassian::pasted_url;
 
-/// Fetches a JIRA issue and outputs it as JFM markdown or ADF JSON.
+/// Fetches one or more JIRA issues and outputs them as JFM markdown or ADF
+/// JSON.
+///
+/// Several keys are read with `POST /rest/api/3/issue/bulkfetch`, up to 100
+/// per request, on Jira Cloud only; see [`run_read_many`].
 ///
 /// In JFM output, `assignee` and `reporter` are display names, each followed
 /// by the person's account ID (`assignee_account_id`, `reporter_account_id`);
@@ -19,9 +29,15 @@ use crate::cli::atlassian::pasted_url;
 /// multi-user field); with `--format adf` it is Jira's raw user object.
 #[derive(Parser)]
 pub struct ReadCommand {
-    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
-    #[arg(value_parser = pasted_url::issue_key)]
-    pub key: String,
+    /// JIRA issue keys (e.g., PROJ-123), one or more, separated by spaces or
+    /// commas. Each also takes the issue's URL.
+    #[arg(
+        required = true,
+        num_args = 1..,
+        value_delimiter = ',',
+        value_parser = pasted_url::issue_key
+    )]
+    pub keys: Vec<String>,
 
     /// Output file (writes to stdout if omitted).
     #[arg(long = "out-file", value_name = "PATH")]
@@ -54,6 +70,11 @@ impl ReadCommand {
             self.out_file = Some(output);
         }
 
+        let keys = dedupe_keys(&self.keys);
+        if keys.is_empty() {
+            anyhow::bail!("No issue keys provided. Pass one or more keys, e.g. PROJ-1 PROJ-2");
+        }
+
         let (client, instance_url) = create_client()?;
 
         let selection = if self.all_fields {
@@ -64,9 +85,21 @@ impl ReadCommand {
             None
         };
 
+        if keys.len() > 1 {
+            return run_read_many(
+                &client,
+                &instance_url,
+                &keys,
+                &self.format,
+                selection,
+                self.out_file.as_deref(),
+            )
+            .await;
+        }
+        let key = &keys[0];
         if let Some(sel) = selection {
             run_read_jira_with_fields(
-                &self.key,
+                key,
                 self.out_file.as_deref(),
                 &self.format,
                 sel,
@@ -77,7 +110,7 @@ impl ReadCommand {
         } else {
             let api = JiraApi::new(client);
             run_read(
-                &self.key,
+                key,
                 self.out_file.as_deref(),
                 &self.format,
                 &api,
@@ -88,6 +121,128 @@ impl ReadCommand {
     }
 }
 
+/// The keys given, trimmed, without blanks or repeats (the first occurrence
+/// keeps its place).
+pub(crate) fn dedupe_keys(keys: &[String]) -> Vec<String> {
+    let mut unique: Vec<String> = Vec::new();
+    for key in keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
+        if !unique.iter().any(|k| k == key) {
+            unique.push(key.to_string());
+        }
+    }
+    unique
+}
+
+/// Reads several issues with [`AtlassianClient::bulk_fetch_issues`] and
+/// outputs them, to `out_file` or standard output.
+///
+/// JFM output is each issue's document in turn, separated by a blank line;
+/// each document's frontmatter gives its `key`. ADF output is a JSON array
+/// of `{key, adf}`, `adf` being what a read of that one issue outputs, and
+/// `{key, error}` for a key that could not be read.
+///
+/// A key that could not be read does not stop the others: they are output,
+/// and then the returned error names each failed key.
+pub(crate) async fn run_read_many(
+    client: &AtlassianClient,
+    instance_url: &str,
+    keys: &[String],
+    format: &ContentFormat,
+    selection: Option<FieldSelection>,
+    out_file: Option<&str>,
+) -> Result<()> {
+    let selected = selection.is_some();
+    let entries = client
+        .bulk_fetch_issues(keys, selection.unwrap_or_default())
+        .await?;
+
+    let text = match format {
+        ContentFormat::Jfm => {
+            let mut documents = Vec::new();
+            for entry in &entries {
+                if let BulkOutcome::Read(issue) = &entry.outcome {
+                    documents.push(issue_to_jfm_document(issue, instance_url)?.render()?);
+                }
+            }
+            documents.join("\n")
+        }
+        ContentFormat::Adf => {
+            let items: Vec<AdfItem> = entries
+                .iter()
+                .map(|entry| AdfItem {
+                    key: &entry.key,
+                    adf: match &entry.outcome {
+                        BulkOutcome::Read(issue) => Some(issue_adf_value(issue, selected)),
+                        BulkOutcome::Failed(_) => None,
+                    },
+                    error: match &entry.outcome {
+                        BulkOutcome::Read(_) => None,
+                        BulkOutcome::Failed(error) => Some(error),
+                    },
+                })
+                .collect();
+            serde_json::to_string_pretty(&items).context("Failed to serialize ADF JSON")?
+        }
+    };
+    output_text(&text, out_file)?;
+    if let Some(path) = out_file {
+        eprintln!("Saved to: {path}");
+    }
+
+    match bulk_failure_error(&entries) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// One issue of a several-key ADF read.
+#[derive(Serialize)]
+struct AdfItem<'a> {
+    key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adf: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a String>,
+}
+
+/// An issue in ADF form, as `jira read --format adf` outputs it: the
+/// description, or, when fields were `selected`, a JSON object of the
+/// description and each field, keyed by field ID.
+pub(crate) fn issue_adf_value(issue: &JiraIssue, selected: bool) -> serde_json::Value {
+    if selected {
+        issue_fields_value(issue)
+    } else {
+        issue
+            .description_adf
+            .clone()
+            .unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// The error naming every key of a bulk read that could not be read, or
+/// `None` when all were.
+pub(crate) fn bulk_failure_error<T>(entries: &[BulkEntry<T>]) -> Option<anyhow::Error> {
+    let failures: Vec<(&str, &str)> = entries
+        .iter()
+        .filter_map(|entry| match &entry.outcome {
+            BulkOutcome::Failed(error) => Some((entry.key.as_str(), error.as_str())),
+            BulkOutcome::Read(_) => None,
+        })
+        .collect();
+    if failures.is_empty() {
+        return None;
+    }
+    let mut message = format!(
+        "Could not read {} of {} issues:",
+        failures.len(),
+        entries.len()
+    );
+    for (key, error) in failures {
+        message.push_str(&format!("\n  {key}: {error}"));
+    }
+    Some(anyhow::anyhow!(message))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -96,14 +251,14 @@ mod tests {
     #[test]
     fn read_command_struct_fields() {
         let cmd = ReadCommand {
-            key: "PROJ-42".to_string(),
+            keys: vec!["PROJ-42".to_string()],
             out_file: Some("out.md".to_string()),
             output: None,
             format: ContentFormat::Adf,
             fields: vec![],
             all_fields: false,
         };
-        assert_eq!(cmd.key, "PROJ-42");
+        assert_eq!(cmd.keys, ["PROJ-42"]);
         assert_eq!(cmd.out_file.as_deref(), Some("out.md"));
         assert!(matches!(cmd.format, ContentFormat::Adf));
     }
@@ -111,7 +266,7 @@ mod tests {
     #[test]
     fn read_command_default_format() {
         let cmd = ReadCommand {
-            key: "PROJ-1".to_string(),
+            keys: vec!["PROJ-1".to_string()],
             out_file: None,
             output: None,
             format: ContentFormat::default(),
@@ -127,7 +282,7 @@ mod tests {
     #[test]
     fn read_command_with_field_selection() {
         let cmd = ReadCommand {
-            key: "PROJ-9".to_string(),
+            keys: vec!["PROJ-9".to_string()],
             out_file: None,
             output: None,
             format: ContentFormat::Jfm,
@@ -140,7 +295,7 @@ mod tests {
     #[test]
     fn read_command_all_fields() {
         let cmd = ReadCommand {
-            key: "PROJ-9".to_string(),
+            keys: vec!["PROJ-9".to_string()],
             out_file: None,
             output: None,
             format: ContentFormat::Jfm,
@@ -158,7 +313,7 @@ mod tests {
         // The deprecated `--output` (file destination) is folded into
         // `out_file` with a warning before the credential-less client is built.
         let cmd = ReadCommand {
-            key: "PROJ-1".to_string(),
+            keys: vec!["PROJ-1".to_string()],
             out_file: None,
             output: Some("issue.md".to_string()),
             format: ContentFormat::Jfm,
@@ -166,5 +321,226 @@ mod tests {
             all_fields: false,
         };
         assert!(cmd.execute().await.is_err());
+    }
+
+    // ── several keys ───────────────────────────────────────────────
+
+    fn bulk_issue(id: &str, key: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "key": key,
+            "fields": {
+                "summary": format!("Summary of {key}"),
+                "description": {
+                    "version": 1,
+                    "type": "doc",
+                    "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]
+                },
+                "customfield_10001": 8
+            }
+        })
+    }
+
+    async fn mount_bulk(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [
+                        bulk_issue("10001", "PROJ-1", "First body"),
+                        bulk_issue("10002", "PROJ-2", "Second body")
+                    ],
+                    "issueErrors": [],
+                    "names": {"customfield_10001": "Story Points"}
+                })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    fn client(server: &wiremock::MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap()
+    }
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| (*k).to_string()).collect()
+    }
+
+    #[test]
+    fn dedupe_keys_trims_and_drops_blanks_and_repeats() {
+        assert_eq!(
+            dedupe_keys(&strings(&[" PROJ-2", "PROJ-1", "", "PROJ-2 "])),
+            ["PROJ-2", "PROJ-1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_read_many_writes_each_document_in_the_order_asked() {
+        let server = wiremock::MockServer::start().await;
+        mount_bulk(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("issues.md");
+
+        run_read_many(
+            &client(&server),
+            "https://example.atlassian.net",
+            &strings(&["PROJ-2", "PROJ-1"]),
+            &ContentFormat::Jfm,
+            None,
+            Some(out.to_str().unwrap()),
+        )
+        .await
+        .unwrap();
+
+        let text = std::fs::read_to_string(&out).unwrap();
+        let second = text.find("key: PROJ-2").unwrap();
+        let first = text.find("key: PROJ-1").unwrap();
+        assert!(second < first, "{text}");
+        assert!(text.contains("Second body\n\n---\n"), "{text}");
+        assert!(text.contains("First body"), "{text}");
+        assert_eq!(
+            text.matches("instance: https://example.atlassian.net")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn run_read_many_outputs_what_was_read_and_names_each_failed_key() {
+        let server = wiremock::MockServer::start().await;
+        mount_bulk(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("issues.json");
+
+        let err = run_read_many(
+            &client(&server),
+            "https://example.atlassian.net",
+            &strings(&["PROJ-1", "PROJ-404", "PROJ-2"]),
+            &ContentFormat::Adf,
+            None,
+            Some(out.to_str().unwrap()),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Could not read 1 of 3 issues:\n  PROJ-404: {}",
+                crate::atlassian::jira_bulk_read::NOT_RETURNED
+            )
+        );
+        let items: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(items[0]["key"], "PROJ-1");
+        assert_eq!(items[0]["adf"]["type"], "doc");
+        assert_eq!(
+            items[0]["adf"]["content"][0]["content"][0]["text"],
+            "First body"
+        );
+        assert_eq!(items[1]["key"], "PROJ-404");
+        assert!(items[1].get("adf").is_none());
+        assert_eq!(
+            items[1]["error"],
+            crate::atlassian::jira_bulk_read::NOT_RETURNED
+        );
+        assert_eq!(items[2]["key"], "PROJ-2");
+    }
+
+    #[tokio::test]
+    async fn run_read_many_with_fields_gives_each_field_in_adf() {
+        let server = wiremock::MockServer::start().await;
+        mount_bulk(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("issues.json");
+
+        run_read_many(
+            &client(&server),
+            "https://example.atlassian.net",
+            &strings(&["PROJ-1", "PROJ-2"]),
+            &ContentFormat::Adf,
+            Some(FieldSelection::Named(strings(&["customfield_10001"]))),
+            Some(out.to_str().unwrap()),
+        )
+        .await
+        .unwrap();
+
+        let items: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(items[1]["adf"]["customfield_10001"], 8);
+        assert_eq!(items[1]["adf"]["description"]["type"], "doc");
+        let sent: serde_json::Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(sent["fields"][9], "customfield_10001");
+    }
+
+    #[test]
+    fn bulk_failure_error_is_none_when_all_were_read() {
+        let entries: Vec<BulkEntry<()>> = vec![];
+        assert!(bulk_failure_error(&entries).is_none());
+    }
+
+    #[tokio::test]
+    async fn read_command_execute_refuses_blank_keys() {
+        let cmd = ReadCommand {
+            keys: strings(&[" ", ""]),
+            out_file: None,
+            output: None,
+            format: ContentFormat::Jfm,
+            fields: vec![],
+            all_fields: false,
+        };
+        let err = cmd.execute().await.unwrap_err();
+        assert!(
+            err.to_string().starts_with("No issue keys provided"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_command_execute_reads_several_keys_in_bulk() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let server = wiremock::MockServer::start().await;
+        mount_bulk(&server).await;
+        let _home = guard.set_credentials(&server.uri());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("issues.md");
+
+        let cmd = ReadCommand {
+            keys: strings(&["PROJ-1", "PROJ-2", "PROJ-1"]),
+            out_file: Some(out.to_str().unwrap().to_string()),
+            output: None,
+            format: ContentFormat::Jfm,
+            fields: vec![],
+            all_fields: true,
+        };
+        cmd.execute().await.unwrap();
+
+        let sent: serde_json::Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "issueIdsOrKeys": ["PROJ-1", "PROJ-2"],
+                "fields": ["*all"],
+                "expand": ["names"]
+            })
+        );
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("Story Points: 8"), "{text}");
+    }
+
+    #[test]
+    fn several_keys_parse_from_spaces_and_commas() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            read: ReadCommand,
+        }
+        let cli = Cli::try_parse_from(["read", "PROJ-1,PROJ-2", "PROJ-3"]).unwrap();
+        assert_eq!(cli.read.keys, ["PROJ-1", "PROJ-2", "PROJ-3"]);
+        assert!(Cli::try_parse_from(["read"]).is_err());
     }
 }

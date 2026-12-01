@@ -52,7 +52,15 @@ pub struct JiraCommand {
 /// JIRA subcommands.
 #[derive(Subcommand)]
 pub enum JiraSubcommands {
-    /// Fetches a JIRA issue and outputs it as JFM markdown or ADF JSON (mirrors the `jira_read` MCP tool).
+    /// Fetches JIRA issues and outputs them as JFM markdown or ADF JSON (mirrors the `jira_read` and `jira_read_many` MCP tools).
+    ///
+    /// Several keys are read together, up to 100 per request (Jira Cloud
+    /// only). JFM output is each issue's document in turn, separated by a
+    /// blank line, and `--format adf` gives a JSON array of `{key, adf}`. A
+    /// key that cannot be read does not stop the others: the issues that
+    /// were read are still output, each failed key is named with its reason
+    /// (and has an `{key, error}` entry in ADF output), and the command exits
+    /// non-zero. Repeated keys are read once.
     Read(read::ReadCommand),
     /// Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool).
     Write(write::WriteCommand),
@@ -105,15 +113,19 @@ pub enum JiraSubcommands {
     Link(link::LinkCommand),
     /// Adds or removes labels on a JIRA issue incrementally.
     Label(label::LabelCommand),
-    /// Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool, which reads one issue per call).
+    /// Shows change history for JIRA issues (mirrors the `jira_changelog` and `jira_changelog_many` MCP tools).
     ///
     /// A key that cannot be read does not stop the others: the issues that
     /// were read are still output, each failed key is named with its reason
     /// (and has an `error` entry in JSON or YAML output), and the command
-    /// exits non-zero. An error that would fail every key alike (rejected
-    /// credentials, an unreachable site, a server error) stops at that key.
-    /// Repeated keys are read once. JSON and YAML output give each author's
-    /// account ID (`author_account_id`) as well as their name.
+    /// exits non-zero. Repeated keys are read once. JSON and YAML output give
+    /// each author's account ID (`author_account_id`) as well as their name.
+    ///
+    /// On Jira Cloud, several keys are read together with Jira's bulk
+    /// changelog endpoint, and their times are in UTC; an error from it
+    /// stops the whole run. Otherwise each key is read in turn, and an error
+    /// that would fail every key alike (rejected credentials, an unreachable
+    /// site, a server error) stops at that key.
     Changelog(changelog::ChangelogCommand),
     /// Lists, uploads, downloads and deletes JIRA issue attachments.
     Attachment(attachment::AttachmentCommand),
@@ -183,7 +195,7 @@ mod tests {
     fn jira_subcommands_read_variant() {
         let cmd = JiraCommand {
             command: JiraSubcommands::Read(read::ReadCommand {
-                key: "PROJ-1".to_string(),
+                keys: vec!["PROJ-1".to_string()],
                 out_file: None,
                 output: None,
                 format: ContentFormat::Jfm,

@@ -117,6 +117,12 @@ pub async fn run_read_jira_with_fields(
 ///
 /// Shared by `jira read --format adf --fields` and the MCP `jira_read` tool.
 pub(crate) fn issue_fields_json(issue: &JiraIssue) -> Result<String> {
+    serde_json::to_string_pretty(&issue_fields_value(issue))
+        .context("Failed to serialize fields as JSON")
+}
+
+/// The JSON object [`issue_fields_json`] renders.
+pub(crate) fn issue_fields_value(issue: &JiraIssue) -> serde_json::Value {
     let mut fields = serde_json::Map::new();
     if let Some(desc) = &issue.description_adf {
         fields.insert("description".to_string(), desc.clone());
@@ -124,8 +130,7 @@ pub(crate) fn issue_fields_json(issue: &JiraIssue) -> Result<String> {
     for cf in &issue.custom_fields {
         fields.insert(cf.id.clone(), cf.value.clone());
     }
-    serde_json::to_string_pretty(&serde_json::Value::Object(fields))
-        .context("Failed to serialize fields as JSON")
+    serde_json::Value::Object(fields)
 }
 
 /// Parses input content and converts it to ADF, returning the raw document

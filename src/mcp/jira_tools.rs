@@ -41,6 +41,8 @@ use crate::atlassian::jira_types::{
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::changelog::collect_changelogs;
+use crate::cli::atlassian::jira::read::dedupe_keys;
 use crate::cli::atlassian::jira::visibility::Caller;
 use crate::cli::atlassian::jira::worklog::{check_worklog_added, check_worklog_edited};
 use crate::mcp::jira_core_tools::{visibility_change, JiraVisibilityParam};
@@ -2269,6 +2271,38 @@ pub struct ChangelogParams {
     pub limit: u32,
 }
 
+/// Parameters for the `jira_changelog_many` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ChangelogManyParams {
+    /// JIRA issue keys or IDs (e.g. `["PROJ-1", "PROJ-2"]`). Repeats are read
+    /// once.
+    pub keys: Vec<String>,
+    /// Maximum number of entries per issue, the oldest kept. `0` means
+    /// unlimited (default 50).
+    #[serde(default = "default_limit_50")]
+    pub limit: u32,
+}
+
+/// The changelogs of several issues as YAML: `{key, entries}` per issue read
+/// and `{key, error}` per key that could not be, in the order asked, as
+/// `jiraiya jira changelog -o yaml` gives them. An error that is not about
+/// one issue fails the whole call.
+pub(crate) async fn changelog_many_yaml(
+    client: &AtlassianClient,
+    keys: &[String],
+    limit: u32,
+) -> Result<String> {
+    let keys = dedupe_keys(keys);
+    if keys.is_empty() {
+        anyhow::bail!("Give at least one issue key in `keys`");
+    }
+    let collected = collect_changelogs(client, &keys, limit).await;
+    if let Some(stopped) = collected.stopped {
+        return Err(stopped);
+    }
+    serde_norway::to_string(&collected.changelogs).context("Failed to serialize changelogs as YAML")
+}
+
 pub(crate) async fn changelog_yaml(
     client: &AtlassianClient,
     key: &str,
@@ -4424,7 +4458,7 @@ impl JiraiyaServer {
                        per change (author, author_account_id, timestamp, items): the author's \
                        display name and account ID (null on Jira Server and Data Center, \
                        which have no account IDs). \
-                       Reads one issue per call: call it once per issue for several. \
+                       Reads one issue; `jira_changelog_many` reads several in one call. \
                        Mirrors `jiraiya jira changelog`.",
         annotations(
             title = "Show Jira issue changelog",
@@ -4441,6 +4475,38 @@ impl JiraiyaServer {
         let yaml = (async {
             let (client, _) = create_client()?;
             changelog_yaml(&client, &params.key, params.limit).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: get the change history of several issues.
+    #[tool(
+        description = "Get the change history of several JIRA issues in one call. Returns a \
+                       YAML list in the order asked: `{key, entries}` per issue, each entry \
+                       a change as `jira_changelog` gives it (author, author_account_id, \
+                       timestamp, items), oldest first and at most `limit` per issue \
+                       (default 50, `0` for all), and `{key, error}` for a key that does not \
+                       exist or that you cannot see, which does not fail the others. On Jira \
+                       Cloud the issues are read together with Jira's bulk changelog \
+                       endpoint, and times are in UTC; on Server and Data Center each issue \
+                       is read in turn. Mirrors `jiraiya jira changelog KEY1,KEY2`.",
+        annotations(
+            title = "Show Jira changelogs in bulk",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_changelog_many(
+        &self,
+        Parameters(params): Parameters<ChangelogManyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            changelog_many_yaml(&client, &params.keys, params.limit).await
         })
         .await
         .map_err(tool_error)?;
@@ -9062,6 +9128,95 @@ mod tests {
         let client = mock_client(&server.uri());
         let err = changelog_yaml(&client, "PROJ-1", 50).await.unwrap_err();
         assert!(err.to_string().contains("500"));
+    }
+
+    #[tokio::test]
+    async fn changelog_many_yaml_reads_in_bulk_and_lists_each_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(body_json(serde_json::json!({
+                "issueIdsOrKeys": ["PROJ-1", "PROJ-404"],
+                "fields": ["summary"]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"id": "10001", "key": "PROJ-1", "fields": {}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/changelog/bulkfetch"))
+            .and(body_json(serde_json::json!({
+                "issueIdsOrKeys": ["10001"],
+                "maxResults": 1000
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issueChangeLogs": [{"issueId": "10001", "changeHistories": [{
+                    "id": "1",
+                    "author": {"displayName": "Alice"},
+                    "created": 1_775_037_600_000_i64,
+                    "items": [{"field": "status", "fromString": "Open", "toString": "Done"}]
+                }]}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let keys = [
+            "PROJ-1".to_string(),
+            "PROJ-404".to_string(),
+            "PROJ-1".to_string(),
+        ];
+        let yaml = changelog_many_yaml(&client, &keys, 50).await.unwrap();
+        assert!(yaml.starts_with("- key: PROJ-1\n  entries:\n"), "{yaml}");
+        assert!(yaml.contains("created: 2026-04-01T10:00:00.000Z"), "{yaml}");
+        assert!(yaml.contains("- key: PROJ-404\n  error: "), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn changelog_many_yaml_fails_when_the_run_stops_or_no_key_is_given() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let keys = ["PROJ-1".to_string(), "PROJ-2".to_string()];
+        let err = changelog_many_yaml(&client, &keys, 50).await.unwrap_err();
+        assert_eq!(err.to_string(), "Could not read the changelogs of 2 issues");
+
+        let err = changelog_many_yaml(&client, &[], 50).await.unwrap_err();
+        assert_eq!(err.to_string(), "Give at least one issue key in `keys`");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_changelog_many_handler_reads_through_the_client() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [], "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _home = guard.set_credentials(&server.uri());
+
+        // One key reads that issue's changelog directly.
+        let result = JiraiyaServer::new()
+            .jira_changelog_many(Parameters(ChangelogManyParams {
+                keys: vec!["PROJ-1".to_string()],
+                limit: 50,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.content[0].as_text().unwrap().text,
+            "- key: PROJ-1\n  entries: []\n"
+        );
     }
 
     #[tokio::test]
