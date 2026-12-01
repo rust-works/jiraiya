@@ -1378,6 +1378,11 @@ the page first:
   Use `confluence move` to move a page.
 - Drafts stay drafts: `confluence publish` publishes one. Trashed and archived
   pages are not written.
+- A document with the page's own title and body is not written, since
+  Confluence would store it as a new, identical version. The write says
+  `No changes detected` and sends nothing; `--allow-unchanged` writes the new
+  version anyway (see
+  [Unchanged Writes](specs/jfm.md#unchanged-writes)).
 - A body that drops the `annotation-id` span of an open inline comment is
   refused, naming the comments, since Confluence would keep them open but
   attached to no text. `--detach-comments` writes it anyway. A span kept around

@@ -314,6 +314,28 @@ no reliable way to publish a published item's draft:
 These were observed with drafts written through the API. Drafts made in the
 editor were not tested, so an open editor session may behave differently.
 
+#### Unchanged Writes
+
+Confluence stores every update as a new version, even one whose body and title
+are the page's own, and tells the page's watchers about it. So a write of a
+document with the page's (or blog post's) current title and body sends no
+update: `confluence write` and `confluence blog write` print `No changes
+detected` and exit successfully, as `confluence edit` does when the document is
+accepted unedited, and the `confluence_write` and `confluence_blog_write` MCP
+tools return the same message. A dry run reports it in place of the request.
+`--allow-unchanged` (`allow_unchanged: true` over MCP) writes a new version
+anyway.
+
+The document's frontmatter is checked first, so a document that describes
+another page, or asks for a change a write cannot make, is still refused. The
+body is compared as ADF with the page's stored body, so a document read and
+written back counts as unchanged however its markdown is spelt. The comparison
+sets aside only what Confluence keeps for itself and JFM does not carry:
+attributes whose names start `__`, a macro's `_parentId`, a `localId` that is
+empty or `null` (and any other `null` attribute), an empty `attrs` or `marks`,
+and the order of a node's marks. Any other difference, a non-empty `localId`
+included, is a change and is written.
+
 #### Older Versions
 
 A document read with `confluence read --version` says `status: historical`.
@@ -333,7 +355,8 @@ again and reapply the change, or overwrite the newer version with
 confirmation prompt and does not override a conflict.
 
 A successful write creates a new version, so a document has to be read again
-before it can be written a second time.
+before it can be written a second time. A write that changes nothing creates
+none (see [Unchanged Writes](#unchanged-writes)), so the document stays current.
 
 The update is also conditional on the version the write was planned against, so
 a change made between the check and the update (while a confirmation prompt or
