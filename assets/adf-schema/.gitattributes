@@ -1,0 +1,3 @@
+# full.json is hashed byte for byte (provenance.json's full_json_sha256, the
+# drift check and adf-schema-codegen), so never convert its line endings.
+full.json -text
