@@ -988,9 +988,14 @@ impl<'a> MarkdownParser<'a> {
         if !line.starts_with('{') {
             return;
         }
-        let Some((_, attrs)) = parse_attrs(line, 0) else {
+        // A line with text after its attributes is text: taking it as
+        // attributes would drop that text.
+        let Some((end, attrs)) = parse_attrs(line, 0) else {
             return;
         };
+        if end != line.len() {
+            return;
+        }
 
         let marks = block_marks(&attrs);
 
@@ -4486,10 +4491,15 @@ fn render_block_children(children: &[AdfNode], output: &mut String, opts: &Rende
 /// string cannot be parsed as a number.
 ///
 /// Strings without a `.` or exponent are parsed as integers (so `"800"` stays
-/// `800`, not `800.0`); strings with a decimal point are parsed as floats.
+/// `800`, not `800.0`); strings with a decimal point are parsed as floats. A
+/// float too large to hold, such as `1e999`, is not a number, since JSON has
+/// none for it.
 fn parse_numeric_attr(s: &str) -> Option<serde_json::Value> {
     if s.contains('.') || s.contains('e') || s.contains('E') {
-        s.parse::<f64>().ok().map(serde_json::Value::from)
+        s.parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(serde_json::Value::from)
     } else {
         s.parse::<i64>().ok().map(serde_json::Value::from)
     }
@@ -8079,6 +8089,75 @@ g
             let expected = format!("{ignored}, which reads only {EXTERNAL_IMAGE_LISTED}{hint}");
             assert_eq!(conversion_warnings(md), [expected], "{md}");
         }
+    }
+
+    /// A file image drops the address written for it, which ADF has no place
+    /// for, an `annotation-type` with no comment, and a size too large for
+    /// JSON, each with a warning (rust-works/jiraiya#411).
+    #[test]
+    fn a_block_image_reports_an_address_a_lone_type_and_an_overflowing_size() {
+        let line =
+            "![a](https://example.com/a.png){id=x collection=c annotation-type=inlineComment}";
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(line));
+        let doc = doc.unwrap();
+        let media = &doc.content[0].content.as_ref().unwrap()[0];
+        assert_eq!(
+            media.attrs,
+            Some(serde_json::json!({"type": "file", "id": "x", "collection": "c", "alt": "a"}))
+        );
+        assert_eq!(media.marks, None);
+        assert_eq!(
+            warnings,
+            [
+                "A file image has no address in ADF, so https://example.com/a.png is dropped \
+                 from the image"
+                    .to_string(),
+                format!(
+                    "Ignored `annotation-type=inlineComment` on the file image `{line}`, which \
+                     reads `annotation-type` only with an `annotation-id`"
+                ),
+            ]
+        );
+
+        let line = "![a](https://example.com/a.png){width=1e999 imageWidth=1.5e999}";
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(line));
+        let doc = doc.unwrap();
+        assert_eq!(
+            doc.content[0].attrs,
+            Some(serde_json::json!({"layout": "center"}))
+        );
+        assert_eq!(
+            warnings,
+            [
+                format!(
+                    "Ignored `width=1e999` on the external image `{line}`, which reads `width` \
+                     only as a number"
+                ),
+                format!(
+                    "Ignored `imageWidth=1.5e999` on the external image `{line}`, which reads \
+                     `imageWidth` only as a number"
+                ),
+            ]
+        );
+    }
+
+    /// A `{…}` line with text after its attributes is text, so the text is
+    /// kept, and gives no warning (rust-works/jiraiya#411).
+    #[test]
+    fn an_attribute_line_with_text_after_it_stays_text() {
+        let (doc, warnings) = warnings::collect_sync(|| {
+            markdown_to_adf(
+                "```\nx\n```\n{wrap=true} trailing text\n\npara\n{align=center} and more}",
+            )
+        });
+        let doc = doc.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(doc.content[0].attrs, None);
+        let text = |node: &AdfNode| node.content.as_ref().unwrap()[0].text.clone().unwrap();
+        assert_eq!(text(&doc.content[1]), "{wrap=true} trailing text");
+        assert_eq!(doc.content[2].marks, None);
+        assert_eq!(doc.content[3].node_type, "paragraph");
+        assert_eq!(text(&doc.content[3]), "{align=center} and more}");
     }
 
     /// The attributes a block's attribute line reads, as its warnings list
