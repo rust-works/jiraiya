@@ -317,7 +317,7 @@ async fn plan_issue(
         frontmatter.issue_type = issue_type;
         frontmatter.summary = summary;
         frontmatter.parent = parent;
-    }
+    } // patchcov: coverage ignore-line reason="unreachable: issue_to_jfm_document always gives Jira frontmatter; llvm-cov counts this brace as the untaken else"
     let text = document.render()?;
     let set_fields = if is_top {
         options.set_fields.clone()
@@ -632,7 +632,7 @@ impl ClonePlan {
                         .collect(),
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?; // patchcov: coverage ignore-line reason="create_body fails only if serializing a JSON value fails, which it cannot"
         serde_norway::to_string(&ClonePlanPreview {
             dry_run: true,
             warnings: &self.warnings,
@@ -814,11 +814,13 @@ async fn copy_attachments(
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,
         Err(err) => {
+            // patchcov: coverage ignore reason="creating a temporary directory fails only if the OS temp dir is unusable, which a test cannot arrange without breaking every other test"
             failed.push(format!(
                 "the attachments of {original} were not copied to {key}: Failed to create a \
                  temporary directory: {err}"
             ));
             return (Vec::new(), failed);
+            // patchcov: coverage end
         }
     };
     let mut files: Vec<PathBuf> = Vec::with_capacity(attachments.len());
@@ -1912,6 +1914,100 @@ mod tests {
         assert_eq!(
             preview["clones"][0]["create"]["body"]["fields"]["customfield_100"],
             Value::Null
+        );
+    }
+
+    #[tokio::test]
+    async fn fields_may_give_the_summary_and_description() {
+        let server = MockServer::start().await;
+        mount_issue(
+            &server,
+            "PROJ-3",
+            json!({"summary": "Story", "issuetype": {"name": "Task"}}),
+            json!({}),
+        )
+        .await;
+        mount_screens(&server, "PROJ", &[("Task", "10001", task_screen())]).await;
+        let client = client(&server);
+        let options = CloneOptions {
+            set_fields: vec![
+                ("Summary".to_string(), "From a field".into()),
+                ("Description".to_string(), "Text".into()),
+            ],
+            ..CloneOptions::default()
+        };
+
+        let plan = plan_clone(&client, "PROJ-3", &options).await.unwrap();
+
+        let preview: Value = serde_norway::from_str(&plan.dry_run_yaml().unwrap()).unwrap();
+        let fields = &preview["clones"][0]["create"]["body"]["fields"];
+        assert_eq!(fields["summary"], "From a field");
+        assert_eq!(
+            fields["description"]["content"][0]["content"][0]["text"],
+            "Text"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_summary_given_twice_is_refused() {
+        let server = MockServer::start().await;
+        mount_original(&server).await;
+        let options = CloneOptions {
+            summary: Some("A".to_string()),
+            set_fields: vec![("Summary".to_string(), "B".into())],
+            ..CloneOptions::default()
+        };
+
+        let err = plan_clone(&client(&server), "PROJ-1", &options)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.to_string(), "Failed to clone PROJ-1");
+        assert!(format!("{err:#}").contains("summary"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_subtask_screen_without_a_parent_is_reported() {
+        let server = MockServer::start().await;
+        mount_original(&server).await;
+        let mut screen = subtask_screen();
+        screen.as_object_mut().unwrap().remove("parent");
+        mount_screens(
+            &server,
+            "OTHER",
+            &[
+                ("Task", "10001", task_screen()),
+                ("Sub-task", "10002", screen),
+            ],
+        )
+        .await;
+        crate::test_support::mount_project_priorities(&server, "OTHER", &["Medium"]).await;
+        mount_create(&server, "CLONE - Original", "OTHER-10").await;
+        mount_create(&server, "Sub", "OTHER-11").await;
+        mount_links(&server, 201).await;
+        let client = client(&server);
+        let options = CloneOptions {
+            project: Some("OTHER".to_string()),
+            with_subtasks: true,
+            set_fields: vec![("Fix versions".to_string(), "".into())],
+            ..CloneOptions::default()
+        };
+
+        let plan = plan_clone(&client, "PROJ-1", &options).await.unwrap();
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.starts_with("PROJ-2: `parent` is not set")),
+            "{:?}",
+            plan.warnings
+        );
+        run_clone(&client, plan).await.unwrap();
+
+        let creates = json_bodies(&server, "POST", "/rest/api/3/issue").await;
+        assert!(
+            creates[1]["fields"].get("parent").is_none(),
+            "{}",
+            creates[1]
         );
     }
 

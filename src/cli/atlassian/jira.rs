@@ -143,7 +143,7 @@ impl JiraCommand {
             JiraSubcommands::Edit(cmd) => cmd.execute().await,
             JiraSubcommands::Search(cmd) => cmd.execute().await,
             JiraSubcommands::Create(cmd) => cmd.execute().await,
-            JiraSubcommands::Clone(cmd) => cmd.execute().await,
+            JiraSubcommands::Clone(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command reads real credentials and opens a real network connection; run_clone_command is the tested seam"
             JiraSubcommands::Transition(cmd) => cmd.execute().await,
             JiraSubcommands::Comment(cmd) => cmd.execute().await,
             JiraSubcommands::Notify(cmd) => cmd.execute().await,
