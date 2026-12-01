@@ -20,10 +20,13 @@ use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner
 use crate::atlassian::warnings;
 
 mod cards;
+mod delimiters;
+mod emphasis;
 mod escape;
 mod extensions;
 mod media;
 
+use emphasis::{bare_url_before_closer, resolve_emphasis, DelimiterRun, SyntaxBounds};
 use escape::{
     append_item_attrs, brackets_need_escape, escape_directive_text, guard_lines, link_destination,
     shield_quoted_values, split_destination, unescape_destination, unescape_directive_text,
@@ -2531,6 +2534,12 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
     let mut nodes = Vec::new();
     let mut chars = text.char_indices().peekable();
     let mut plain_start = 0;
+    // The `*` and `_` runs, and where other syntax starts and ends, for
+    // resolving emphasis once the text has been read.
+    let mut delims: Vec<DelimiterRun> = Vec::new();
+    let mut bounds = SyntaxBounds::new(text.len());
+    // The cards made of bare URLs, which are text where emphasis covers them.
+    let mut bare_urls: Vec<usize> = Vec::new();
     // The end of the last run of shortcodes found to be text.  The later
     // shortcodes of a run end it at the same place and are glued to the
     // colon before them, so they are text too, and the run is not walked
@@ -2540,36 +2549,20 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
     while let Some(&(i, ch)) = chars.peek() {
         match ch {
             '*' | '_' => {
-                if let Some((end, content, is_bold)) = try_parse_emphasis(text, i) {
-                    flush_plain(text, plain_start, i, &mut nodes);
-                    let mark = if is_bold {
-                        AdfMark::strong()
-                    } else {
-                        AdfMark::em()
-                    };
-                    let inner = parse_inline_impl(content, false, depth + 1);
-                    for mut node in inner {
-                        prepend_mark(&mut node, mark.clone());
-                        nodes.push(node);
-                    }
-                    // Advance past the consumed characters
-                    while chars.peek().is_some_and(|&(idx, _)| idx < end) {
-                        chars.next();
-                    }
-                    plain_start = end;
-                    continue;
-                }
-                // For underscores, skip the entire delimiter run so that
-                // individual `_` chars within a `__` or `___` run are not
-                // re-tried as separate emphasis openers (CommonMark treats
-                // consecutive underscores as a single delimiter run).
-                if ch == '_' {
-                    while chars.peek().is_some_and(|&(_, c)| c == '_') {
-                        chars.next();
-                    }
-                } else {
+                // A delimiter run: whether it opens or closes emphasis, and
+                // what, is settled once the whole text has been read.
+                let run_end = i + text[i..].bytes().take_while(|&b| b == ch as u8).count();
+                flush_plain(text, plain_start, i, &mut nodes);
+                delims.push(DelimiterRun {
+                    ch: ch as u8,
+                    start: i,
+                    end: run_end,
+                    node_index: nodes.len(),
+                });
+                while chars.peek().is_some_and(|&(idx, _)| idx < run_end) {
                     chars.next();
                 }
+                plain_start = run_end;
             }
             '~' => {
                 if let Some((end, content)) = try_parse_strikethrough(text, i) {
@@ -2582,6 +2575,7 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                     while chars.peek().is_some_and(|&(idx, _)| idx < end) {
                         chars.next();
                     }
+                    bounds.mark(i, end);
                     plain_start = end;
                     continue;
                 }
@@ -2594,6 +2588,7 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                     while chars.peek().is_some_and(|&(idx, _)| idx < end) {
                         chars.next();
                     }
+                    bounds.mark(i, end);
                     plain_start = end;
                     continue;
                 }
@@ -2614,6 +2609,7 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                     while chars.peek().is_some_and(|&(idx, _)| idx < end) {
                         chars.next();
                     }
+                    bounds.mark(i, end);
                     plain_start = end;
                     continue;
                 }
@@ -2624,6 +2620,7 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                     while chars.peek().is_some_and(|&(idx, _)| idx < end) {
                         chars.next();
                     }
+                    bounds.mark(i, end);
                     plain_start = end;
                     continue;
                 }
@@ -2637,6 +2634,7 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                     while chars.peek().is_some_and(|&(idx, _)| idx < end) {
                         chars.next();
                     }
+                    bounds.mark(i, end);
                     plain_start = end;
                     continue;
                 }
@@ -2651,6 +2649,7 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                             while chars.peek().is_some_and(|&(idx, _)| idx < final_end) {
                                 chars.next();
                             }
+                            bounds.mark(i, final_end);
                             plain_start = final_end;
                             continue;
                         }
@@ -2681,6 +2680,7 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                     while chars.peek().is_some_and(|&(idx, _)| idx < end) {
                         chars.next();
                     }
+                    bounds.mark(i, end);
                     plain_start = end;
                     continue;
                 }
@@ -2699,18 +2699,25 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                     while chars.peek().is_some_and(|&(idx, _)| idx < end) {
                         chars.next();
                     }
+                    bounds.mark(i, end);
                     plain_start = end;
                 }
             }
             'h' if auto_inline_card
                 && (text[i..].starts_with("http://") || text[i..].starts_with("https://")) =>
             {
-                if let Some((end, url)) = try_parse_bare_url(text, i) {
+                let found = try_parse_bare_url(text, i).and_then(|(_, url)| {
+                    let url = bare_url_before_closer(url, &delims);
+                    (url.len() > "https://".len()).then_some((i + url.len(), url))
+                });
+                if let Some((end, url)) = found {
                     flush_plain(text, plain_start, i, &mut nodes);
+                    bare_urls.push(nodes.len());
                     nodes.push(AdfNode::inline_card(url));
                     while chars.peek().is_some_and(|&(idx, _)| idx < end) {
                         chars.next();
                     }
+                    bounds.mark(i, end);
                     plain_start = end;
                     continue;
                 }
@@ -2727,6 +2734,7 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 chars.next(); // consume the '\'
                 chars.next(); // consume the 'n'
                 plain_start = chars.peek().map_or(text.len(), |&(idx, _)| idx);
+                bounds.mark(i, plain_start);
             }
             '\\' if i + 1 < text.len() && !text[i..].starts_with("\\\n") => {
                 // Backslash escape: skip the backslash and treat the next
@@ -2740,6 +2748,7 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                               // not re-interpreted as a special character (e.g. `*`, `_`, `:`).
                 plain_start = chars.peek().map_or(text.len(), |&(idx, _)| idx);
                 chars.next(); // consume the escaped character
+                bounds.mark(i, chars.peek().map_or(text.len(), |&(idx, _)| idx));
             }
             '\\' if text[i..].starts_with("\\\n") => {
                 // Backslash line break → hardBreak node.
@@ -2772,6 +2781,9 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
             nodes.push(AdfNode::text(remaining));
         }
     }
+
+    // Pair the `*` and `_` runs and mark what they enclose.
+    let mut nodes = resolve_emphasis(text, nodes, &delims, &bounds, &bare_urls);
 
     // Merge adjacent unmarked text nodes that can arise from backslash
     // escape handling (e.g. `"2"` + `". text"` → `"2. text"`).
@@ -2901,22 +2913,6 @@ fn prepend_mark(node: &mut AdfNode, mark: AdfMark) {
     }
 }
 
-/// Returns `true` when an underscore delimiter run of `len` bytes starting at
-/// byte position `delim_pos` in `text` is flanked by alphanumeric characters on
-/// **both** sides — meaning it sits inside a word and must NOT open or close an
-/// emphasis span per CommonMark.
-fn is_intraword_underscore(text: &str, delim_pos: usize, len: usize) -> bool {
-    let before = text[..delim_pos]
-        .chars()
-        .next_back()
-        .is_some_and(char::is_alphanumeric);
-    let after = text[delim_pos + len..]
-        .chars()
-        .next()
-        .is_some_and(char::is_alphanumeric);
-    before && after
-}
-
 /// Finds the first occurrence of `needle` in `haystack`, skipping over
 /// backslash-escaped characters (e.g. `\*` is not matched when searching
 /// for `*`).
@@ -2952,89 +2948,6 @@ fn find_unescaped_char(haystack: &str, ch: u8) -> Option<usize> {
         }
         i += 1;
     }
-    None
-}
-
-/// Tries to parse ***bold+italic***, **bold**, *italic* (or underscore variants) starting at position `i`.
-/// Returns (end_position, inner_content, is_bold).
-///
-/// The triple-delimiter case (`***` / `___`) is checked first so that `***text***` is parsed as
-/// bold wrapping italic content, rather than having the `**` branch consume the wrong closing
-/// delimiter and leave stray `*` characters in the text (see issue #401).
-///
-/// For underscore delimiters, intraword positions are rejected per CommonMark: a `_` flanked
-/// by alphanumeric characters on both sides must not open or close emphasis (see issue #438).
-fn try_parse_emphasis(text: &str, i: usize) -> Option<(usize, &str, bool)> {
-    let rest = &text[i..];
-
-    // Bold+italic: *** or ___
-    // Parse as bold wrapping italic: the inner content will be recursively parsed and pick up
-    // the inner * / _ as an em mark.
-    if rest.starts_with("***") || rest.starts_with("___") {
-        let is_underscore = rest.starts_with("___");
-        if is_underscore && is_intraword_underscore(text, i, 3) {
-            return None;
-        }
-        let triple = &rest[..3];
-        let after = &rest[3..];
-        if let Some(close) = find_unescaped(after, triple) {
-            if close > 0 {
-                let close_pos = i + 3 + close;
-                if is_underscore && is_intraword_underscore(text, close_pos, 3) {
-                    return None;
-                }
-                // Return a slice that includes the inner italic delimiters from the
-                // original text: for `***text***`, return `*text*`.  The recursive
-                // parse_inline call will then pick up the inner `*…*` as an em mark.
-                let content = &rest[2..=3 + close];
-                let end = i + 3 + close + 3;
-                return Some((end, content, true));
-            }
-        }
-    }
-
-    // Bold: ** or __
-    if rest.starts_with("**") || rest.starts_with("__") {
-        let is_underscore = rest.starts_with("__");
-        if is_underscore && is_intraword_underscore(text, i, 2) {
-            return None;
-        }
-        let delimiter = &rest[..2];
-        let after = &rest[2..];
-        let close = find_unescaped(after, delimiter)?;
-        if close == 0 {
-            return None;
-        }
-        let close_pos = i + 2 + close;
-        if is_underscore && is_intraword_underscore(text, close_pos, 2) {
-            return None;
-        }
-        let content = &after[..close];
-        let end = i + 2 + close + 2;
-        return Some((end, content, true));
-    }
-
-    // Italic: * or _
-    if rest.starts_with('*') || rest.starts_with('_') {
-        let delim_char = rest.as_bytes()[0];
-        let is_underscore = delim_char == b'_';
-        if is_underscore && is_intraword_underscore(text, i, 1) {
-            return None;
-        }
-        let after = &rest[1..];
-        let close = find_unescaped_char(after, delim_char)?;
-        if close == 0 {
-            return None;
-        }
-        let close_pos = i + 1 + close;
-        if is_underscore && is_intraword_underscore(text, close_pos, 1) {
-            return None;
-        }
-        let content = &after[..close];
-        let end = i + 1 + close + 1;
-        return Some((end, content, false));
-    }
-
     None
 }
 
@@ -5859,25 +5772,108 @@ fn render_inline_nodes<'a>(
     buf: &mut InlineBuf,
     opts: &RenderOptions,
 ) {
-    let mut nodes = nodes.into_iter().peekable();
-    while let Some(node) = nodes.next() {
-        // Two code spans with nothing between them would read as one span with
-        // the wrong delimiters.  Text nodes whose marks match are one run of
-        // text to Atlassian, so such code is written as one span.
-        if !is_inline_code(node) {
-            render_inline_node(node, buf, opts);
-            continue;
-        }
-        let mut joined = node.clone();
-        while let Some(next) =
-            nodes.next_if(|next| is_inline_code(next) && next.marks == node.marks)
-        {
-            if let (Some(text), Some(more)) = (joined.text.as_mut(), next.text.as_deref()) {
-                text.push_str(more);
+    let nodes: Vec<&AdfNode> = nodes.into_iter().collect();
+    render_emphasis_level(&nodes, 0, None, buf, opts);
+}
+
+/// Renders `nodes`, whose marks before `depth` are written around them
+/// already; `around` is the emphasis mark written just outside them.
+///
+/// Neighbouring text that starts with the same bold or italic mark is written
+/// under one delimiter pair, so ADF bold `a ` then bold italic `b` is
+/// `**a *b***`, which reads back as it was, rather than `**a *****b***`.  Two
+/// texts with the very same marks stay apart.  Bold is `**` and italic `*`,
+/// except that `_` is used by a pair opening where a `*` one has just closed,
+/// so that the two are not one run (`**a**__b__`), and by a bold that fills an
+/// italic exactly (`*__a__*`), since `***a***` is bold italic the other way
+/// round (rust-works/jiraiya#492).
+fn render_emphasis_level(
+    nodes: &[&AdfNode],
+    depth: usize,
+    around: Option<&str>,
+    buf: &mut InlineBuf,
+    opts: &RenderOptions,
+) {
+    let mut i = 0;
+    while i < nodes.len() {
+        let node = nodes[i];
+        let Some(mark) = leading_emphasis(node, depth) else {
+            if depth > 0 {
+                render_text(node, &node.marks.as_deref().unwrap_or(&[])[depth..], buf);
+                i += 1;
+                continue;
             }
+            // Two code spans with nothing between them would read as one span
+            // with the wrong delimiters.  Text nodes whose marks match are one
+            // run of text to Atlassian, so such code is written as one span.
+            let mut joined = node.clone();
+            i += 1;
+            if is_inline_code(node) {
+                while let Some(next) = nodes
+                    .get(i)
+                    .filter(|next| is_inline_code(next) && next.marks == node.marks)
+                {
+                    if let (Some(text), Some(more)) = (joined.text.as_mut(), next.text.as_deref()) {
+                        text.push_str(more);
+                    }
+                    i += 1;
+                }
+            }
+            render_inline_node(&joined, buf, opts);
+            continue;
+        };
+        let mut end = i + 1;
+        while nodes.get(end).is_some_and(|next| {
+            leading_emphasis(next, depth) == Some(mark)
+                // Two texts with the same marks, and no further emphasis to
+                // tell them apart, get a pair each.
+                && (next.marks != nodes[end - 1].marks
+                    || leading_emphasis(next, depth + 1).is_some())
+        }) {
+            end += 1;
         }
-        render_inline_node(&joined, buf, opts);
+        let strong = mark.mark_type == "strong";
+        let underscores = match buf.just_closed() {
+            // An `_` cannot close before a letter.
+            Some(previous) => {
+                previous == b'*' && !nodes.get(end).is_some_and(|n| starts_a_word(n, depth))
+            }
+            None => strong && around == Some("em") && i == 0 && end == nodes.len(),
+        };
+        let delimiter = match (strong, underscores) {
+            (true, false) => "**",
+            (true, true) => "__",
+            (false, false) => "*",
+            (false, true) => "_",
+        };
+        buf.emphasis(delimiter, true);
+        render_emphasis_level(&nodes[i..end], depth + 1, Some(&mark.mark_type), buf, opts);
+        buf.emphasis(delimiter, false);
+        i = end;
     }
+}
+
+/// Whether a node is written as a letter or digit when the marks before
+/// `depth` are written already.
+fn starts_a_word(node: &AdfNode, depth: usize) -> bool {
+    node.marks.as_deref().map_or(0, <[AdfMark]>::len) == depth
+        && node
+            .text
+            .as_deref()
+            .is_some_and(|text| text.starts_with(char::is_alphanumeric))
+}
+
+/// The bold or italic mark at `depth` of a text node written as text, which
+/// can be shared with its neighbours.
+fn leading_emphasis(node: &AdfNode, depth: usize) -> Option<&AdfMark> {
+    let marks = node.marks.as_deref()?;
+    let mark = marks.get(depth)?;
+    (matches!(mark.mark_type.as_str(), "strong" | "em")
+        && marks[..depth]
+            .iter()
+            .all(|m| matches!(m.mark_type.as_str(), "strong" | "em"))
+        && writes_as_text(node))
+    .then_some(mark)
 }
 
 /// Whether `node` is text carrying a `code` mark.
@@ -5926,74 +5922,7 @@ fn render_unsupported_inline(node: &AdfNode, output: &mut String) {
 /// Renders a single inline ADF node to markdown.
 fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptions) {
     match node.node_type.as_str() {
-        "text" => {
-            let text = node.text.as_deref().unwrap_or("");
-            let marks = node.marks.as_deref().unwrap_or(&[]);
-            let has_code = marks.iter().any(|m| m.mark_type == "code");
-            // A carriage return at the end of a line is read as part of the
-            // line break and no escape stands for it, and neither a code span
-            // nor a link destination can hold a line break: keep such a node
-            // whole.
-            // A link destination is written on one line, too.
-            let multiline_link = marks
-                .iter()
-                .any(|m| m.mark_type == "link" && link_href(m).contains(['\n', '\r']));
-            // So is one with a mark, or part of a mark, that there is no syntax
-            // for.
-            let unwritable_mark = !marks.iter().all(is_writable_text_mark);
-            if text.ends_with('\r')
-                || (has_code && text.contains('\n'))
-                || multiline_link
-                || unwritable_mark
-            {
-                let mut unsupported = String::new();
-                render_unsupported_inline(node, &mut unsupported);
-                // Inside brackets, an attribute value's own must not be counted.
-                if output.is_bracketed() {
-                    unsupported = shield_quoted_values(&unsupported, BRACKET_CHARS).into_owned();
-                }
-                output.syntax(&unsupported);
-                return;
-            }
-            // Issue #477: Escape literal backslashes before the newline
-            // encoding below so they are not consumed as JFM escape
-            // sequences on round-trip.  Code marks emit content verbatim,
-            // so backslash escaping is skipped for them.
-            let owned;
-            let text = if !has_code {
-                owned = text.replace('\\', "\\\\");
-                owned.as_str()
-            } else {
-                text
-            };
-            // Issue #454: A literal newline inside a text node is escaped
-            // as the two-character sequence `\n` so it survives round-trip
-            // as a single text node instead of splitting into paragraphs or
-            // being converted to hardBreak nodes.
-            let owned_nl;
-            let text = if text.contains('\n') {
-                owned_nl = text.replace('\n', "\\n");
-                owned_nl.as_str()
-            } else {
-                text
-            };
-            // Issue #510: Two or more trailing spaces at the end of a text
-            // node would be misinterpreted as a hardBreak marker on
-            // round-trip (and collapse the following paragraph).  Escape the
-            // last space with a backslash so the parser treats it as a
-            // literal space instead of a line-break signal.
-            let owned_ts;
-            let text = if !has_code && text.ends_with("  ") {
-                let mut s = text.to_string();
-                // Insert backslash before the final space: "foo  " → "foo \ "
-                s.insert(s.len() - 1, '\\');
-                owned_ts = s;
-                owned_ts.as_str()
-            } else {
-                text
-            };
-            render_marked_text(text, marks, output);
-        }
+        "text" => render_text(node, node.marks.as_deref().unwrap_or(&[]), output),
         // A line break has no syntax for a comment on it, nor for an id.
         // Formatting on one shows nothing, and is not written.
         "hardBreak"
@@ -6060,6 +5989,90 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
             }
         }
     }
+}
+
+/// Renders a text node under `marks`, the part of its marks not already
+/// written around it.
+fn render_text(node: &AdfNode, marks: &[AdfMark], output: &mut InlineBuf) {
+    let text = node.text.as_deref().unwrap_or("");
+    let has_code = marks.iter().any(|m| m.mark_type == "code");
+    // A carriage return at the end of a line is read as part of the
+    // line break and no escape stands for it, and neither a code span
+    // nor a link destination can hold a line break: keep such a node
+    // whole.
+    // A link destination is written on one line, too.
+    let multiline_link = marks
+        .iter()
+        .any(|m| m.mark_type == "link" && link_href(m).contains(['\n', '\r']));
+    // So is one with a mark, or part of a mark, that there is no syntax
+    // for.
+    let unwritable_mark = !marks.iter().all(is_writable_text_mark);
+    if text.ends_with('\r')
+        || (has_code && text.contains('\n'))
+        || multiline_link
+        || unwritable_mark
+    {
+        let mut unsupported = String::new();
+        render_unsupported_inline(node, &mut unsupported);
+        // Inside brackets, an attribute value's own must not be counted.
+        if output.is_bracketed() {
+            unsupported = shield_quoted_values(&unsupported, BRACKET_CHARS).into_owned();
+        }
+        output.syntax(&unsupported);
+        return;
+    }
+    // Issue #477: Escape literal backslashes before the newline
+    // encoding below so they are not consumed as JFM escape
+    // sequences on round-trip.  Code marks emit content verbatim,
+    // so backslash escaping is skipped for them.
+    let owned;
+    let text = if !has_code {
+        owned = text.replace('\\', "\\\\");
+        owned.as_str()
+    } else {
+        text
+    };
+    // Issue #454: A literal newline inside a text node is escaped
+    // as the two-character sequence `\n` so it survives round-trip
+    // as a single text node instead of splitting into paragraphs or
+    // being converted to hardBreak nodes.
+    let owned_nl;
+    let text = if text.contains('\n') {
+        owned_nl = text.replace('\n', "\\n");
+        owned_nl.as_str()
+    } else {
+        text
+    };
+    // Issue #510: Two or more trailing spaces at the end of a text
+    // node would be misinterpreted as a hardBreak marker on
+    // round-trip (and collapse the following paragraph).  Escape the
+    // last space with a backslash so the parser treats it as a
+    // literal space instead of a line-break signal.
+    let owned_ts;
+    let text = if !has_code && text.ends_with("  ") {
+        let mut s = text.to_string();
+        // Insert backslash before the final space: "foo  " → "foo \ "
+        s.insert(s.len() - 1, '\\');
+        owned_ts = s;
+        owned_ts.as_str()
+    } else {
+        text
+    };
+    render_marked_text(text, marks, output);
+}
+
+/// Whether a text node is written as text, rather than preserved whole as
+/// `:adf-unsupported[]` because something about it has no syntax.
+fn writes_as_text(node: &AdfNode) -> bool {
+    let text = node.text.as_deref().unwrap_or("");
+    let marks = node.marks.as_deref().unwrap_or(&[]);
+    node.node_type == "text"
+        && !marks.iter().any(|m| m.mark_type == "code")
+        && !text.ends_with('\r')
+        && !marks
+            .iter()
+            .any(|m| m.mark_type == "link" && link_href(m).contains(['\n', '\r']))
+        && marks.iter().all(is_writable_text_mark)
 }
 
 /// Whether JFM has syntax for all of a mark on text.  A link has only its
@@ -6266,11 +6279,9 @@ fn render_non_text_inline_body(
 /// markdown round-trips back to the original mark sequence because the parser
 /// reconstructs marks outside-in from the nested delimiter structure.
 ///
-/// When both `strong` and `em` are present, em is rendered with `_` instead of
-/// `*` to avoid ambiguity (e.g., `_**text**_` rather than `***text***`).  The
-/// single exception is `[strong, em]` (exactly those two marks in that order),
-/// which is rendered as `***text***` to preserve the familiar compact form;
-/// the parser's triple-delimiter rule round-trips it back to `[strong, em]`.
+/// Bold is `**` and italic `*`, so `[strong, em]` is `***text***`, which the
+/// parser reads as bold then italic.  Bold directly inside italic is `__`, as
+/// `*__text__*`, to tell `[em, strong]` from it.
 fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
     if marks.iter().any(|m| m.mark_type == "code") {
         let mut code = String::new();
@@ -6280,33 +6291,14 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
     }
 
     let has_link = marks.iter().any(|m| m.mark_type == "link");
-    let has_strong = marks.iter().any(|m| m.mark_type == "strong");
-    let has_em = marks.iter().any(|m| m.mark_type == "em");
+    // Bold directly inside italic, which is written `__`.
+    let strong_in_em = marks
+        .windows(2)
+        .any(|pair| pair[0].mark_type == "em" && pair[1].mark_type == "strong");
 
-    // Compact form for the common [strong, em] case: ***text***.  em is
-    // rendered with `*` here (as part of the `***` triple delimiter), so
-    // underscores in the content don't need escaping.
-    if marks.len() == 2 && marks[0].mark_type == "strong" && marks[1].mark_type == "em" {
-        let escaped = escape_emphasis_markers(text);
-        let escaped = escape_emoji_shortcodes(&escaped);
-        let escaped = escape_backticks(&escaped);
-        let escaped = escape_tilde_runs(&escaped, false);
-        let escaped = escape_bare_urls(&escaped);
-        let escaped = escape_autolinks(&escaped);
-        output.syntax("***");
-        output.literal(&escaped);
-        output.syntax("***");
-        return;
-    }
-
-    // When both strong and em are present (in any order), em uses `_` instead
-    // of `*` to avoid the `***` triple-delimiter ambiguity.  Otherwise em uses
-    // `*`, which sidesteps intraword-underscore pitfalls for plain em text.
-    let em_delim = if has_strong && has_em { "_" } else { "*" };
-
-    // Text must also escape `_` when em renders as `_..._` — otherwise any
-    // underscore in the content would close the emphasis span early.
-    let escaped = if em_delim == "_" {
+    // Text must also escape `_` when bold renders as `__..__` — otherwise an
+    // underscore in the content could close the emphasis span early.
+    let escaped = if strong_in_em {
         escape_emphasis_markers_with_underscore(text)
     } else {
         escape_emphasis_markers(text)
@@ -6342,11 +6334,16 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
     while i < marks.len() {
         match marks[i].mark_type.as_str() {
             "em" => {
-                wrappers.push((em_delim.to_string(), em_delim.to_string()));
+                wrappers.push(("*".to_string(), "*".to_string()));
                 i += 1;
             }
             "strong" => {
-                wrappers.push(("**".to_string(), "**".to_string()));
+                let delimiter = if i > 0 && marks[i - 1].mark_type == "em" {
+                    "__"
+                } else {
+                    "**"
+                };
+                wrappers.push((delimiter.to_string(), delimiter.to_string()));
                 i += 1;
             }
             "strike" => {
@@ -6378,13 +6375,25 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
     }
 
     shield_wrapper_attrs(&mut wrappers, output.is_bracketed());
-    // The first wrapper is the outermost.
+    let is_emphasis = |delimiter: &str| matches!(delimiter, "*" | "**" | "__");
+    // The first wrapper is the outermost.  The parser reads what is inside
+    // any other wrapper on its own, so emphasis cannot pair across it.
     for (open, _) in &wrappers {
-        output.syntax(open);
+        if is_emphasis(open) {
+            output.emphasis(open, true);
+        } else {
+            output.syntax(open);
+            output.open_scope();
+        }
     }
     output.literal(&escaped);
     for (_, close) in wrappers.iter().rev() {
-        output.syntax(close);
+        if is_emphasis(close) {
+            output.emphasis(close, false);
+        } else {
+            output.close_scope();
+            output.syntax(close);
+        }
     }
 }
 
@@ -6410,7 +6419,7 @@ fn shield_wrapper_attrs(wrappers: &mut [(String, String)], in_brackets: bool) {
             }
         }
         brackets |= open.ends_with('[');
-        emphasis |= matches!(open.as_str(), "*" | "_" | "**" | "~~");
+        emphasis |= matches!(open.as_str(), "*" | "_" | "**" | "__" | "~~");
     }
 }
 
@@ -8606,9 +8615,16 @@ x
             let content = vec![AdfNode::text_with_marks("x", vec![AdfMark::link(href)])];
             assert_eq!(paragraph_jfm(content), format!("[x]({md})\n"), "{href:?}");
         }
+        // A link is read before emphasis, so a `*` in its destination closes
+        // nothing and needs no escape.
         let marks = vec![AdfMark::em(), AdfMark::link("a*b")];
         let content = vec![AdfNode::text_with_marks("x", marks)];
-        assert_eq!(paragraph_jfm(content), "*[x](a\\*b)*\n");
+        let jfm = paragraph_jfm(content.clone());
+        assert_eq!(jfm, "*[x](a*b)*\n");
+        assert_eq!(
+            markdown_to_adf(&jfm).unwrap().content[0],
+            AdfNode::paragraph(content)
+        );
     }
 
     #[test]
