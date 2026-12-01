@@ -336,8 +336,9 @@ comparison sets aside:
   that detaches a comment leaves in the draft;
 - the `breakout` mark of the default width, which the editor adds to a page that
   is only opened;
-- attributes whose names start `__`, a macro's `_parentId`, a macro's
-  `layout` of `default` and its placeholder image;
+- attributes whose names start `__`, a macro's `_parentId` and
+  `_referencedContentId` and its placeholder image, and a `layout` of `default`
+  on a table or macro;
 - the order of a node's marks, empty `attrs` and `marks`, and the page's URL in
   front of a link to one of its anchors.
 
