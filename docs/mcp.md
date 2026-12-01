@@ -130,6 +130,24 @@ tools the server exposes; see [Tool selection](#tool-selection).
 needs a restart. `max_response_bytes` and credentials are read on each tool
 call, so changes take effect without restarting.
 
+### A settings file that cannot be loaded
+
+A `settings.json` that exists but cannot be read or parsed is ignored: its
+profiles, credentials and `mcp` settings have no effect. Unless it configures
+the [tool selection](#tool-selection), the server still starts, and says so:
+
+- at start-up it logs a warning on stderr (with a broken file, the filter is
+  `RUST_LOG`, otherwise `warn`);
+- `atlassian_auth_status` reports it as `settings_error`, which is absent when
+  the file loads or there is none.
+
+Both name the file, the kind of mistake and its line and column, and never
+quote the file, which holds credentials:
+
+```text
+Failed to parse settings file: /home/me/.jiraiya/settings.json: invalid type at line 3 column 24
+```
+
 ## Tool selection
 
 By default the server exposes all of its tools. Every session pays for their
@@ -185,8 +203,9 @@ tool exposed that was meant to be hidden:
 - a `settings.json` that cannot be parsed (a `"read_only": "true"` string, for
   example) and names one of the four keys.
 
-Any other unreadable `settings.json` is still ignored with a warning, as
-before. The variables in the client's `env` block do not depend on the file:
+Any other unreadable `settings.json` is still ignored with a warning (see
+[A settings file that cannot be loaded](#a-settings-file-that-cannot-be-loaded)).
+The variables in the client's `env` block do not depend on the file:
 
 ```json
 {
@@ -451,11 +470,11 @@ the site. The user guide lists
 
 ### Shared and log (3 tools)
 
-| Tool                    | Purpose                                                                                                | CLI equivalent        |
-|-------------------------|--------------------------------------------------------------------------------------------------------|-----------------------|
-| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source, for the server and every profile. Contacts no server. | `jiraiya auth status` |
-| `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.              | `jiraiya convert`     |
-| `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).             | `jiraiya log`         |
+| Tool                    | Purpose                                                                                                                                                   | CLI equivalent        |
+|-------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------|
+| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source, for the server and every profile, and any `settings_error`. Contacts no server. | `jiraiya auth status` |
+| `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.                                                                 | `jiraiya convert`     |
+| `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).                                                                | `jiraiya log`         |
 
 ### Annotations
 
@@ -1241,6 +1260,10 @@ assistant's context, use `jira_read_to_file` or `confluence_read_to_file` (with
   error (exit status 2). Remove the `args` list from the client
   configuration, and set options such as the profile through its `env` block
   (`JIRAIYA_PROFILE`, not `--profile`).
+- **Profiles or settings have no effect.** `settings.json` may not load.
+  Look for the warning on stderr, or for `settings_error` in
+  `atlassian_auth_status`; see
+  [A settings file that cannot be loaded](#a-settings-file-that-cannot-be-loaded).
 - **Authentication errors.** Call `atlassian_auth_status` to see which
   credentials the server process can see, without resolving secrets. Its
   `instance_url` is the site requests go to and `instance_source` names the

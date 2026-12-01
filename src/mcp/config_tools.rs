@@ -34,7 +34,10 @@ impl JiraiyaServer {
                        which signs in and prints the authenticated user). `profiles` lists every \
                        settings.json profile, any of which the Jira and Confluence tools' `profile` \
                        parameter can select; given `profile` or `instance`, the first scope \
-                       reports that selection. `mcp_tools`, present when the server is \
+                       reports that selection. `settings_error`, present when settings.json \
+                       cannot be loaded and so is ignored (its profiles and settings have no \
+                       effect), names the file and where the problem is, never its contents. \
+                       `mcp_tools`, present when the server is \
                        configured to expose only some of its tools, gives that configuration \
                        (read_only, toolsets, enabled_tools, disabled_tools) and how many \
                        tools are exposed. Read-only. Output is YAML.",
@@ -107,6 +110,7 @@ mod tests {
             assert!(text.contains(expected));
             assert!(!text.contains("never-return"));
             assert!(!text.contains("mcp_tools"));
+            assert!(!text.contains("settings_error"));
         }
     }
 
