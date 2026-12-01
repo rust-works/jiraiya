@@ -671,8 +671,8 @@ mod tests {
         }
     }
 
-    /// Every tool that deletes, removes or revokes takes a `confirm` boolean
-    /// that cannot default to `true`, and says so in its description
+    /// Every tool that deletes, removes or revokes takes an optional `confirm`
+    /// boolean that defaults to `false`, and says so in its description
     /// (ADR-0027).
     #[test]
     fn every_destructive_tool_requires_confirm() {
@@ -697,12 +697,16 @@ mod tests {
                 "{} has no boolean `confirm` parameter",
                 tool.name
             );
+            // rust-works/jiraiya#489: a required `confirm` failed a dry run,
+            // and a call without it, with serde's "missing field" error
+            // instead of the refusal, so it is optional and defaults to
+            // `false`.
             let required = schema["required"]
                 .as_array()
                 .is_some_and(|required| required.iter().any(|name| name == "confirm"));
             assert!(
-                required || schema["properties"]["confirm"]["default"] == false,
-                "{} runs without the caller passing `confirm`",
+                !required && schema["properties"]["confirm"]["default"] == false,
+                "{}'s `confirm` must be optional and default to `false`",
                 tool.name
             );
             assert!(

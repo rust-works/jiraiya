@@ -267,7 +267,9 @@ pub struct ConfluenceWriteParams {
 pub struct ConfluenceDeleteParams {
     /// Confluence page ID.
     pub id: String,
-    /// Must be `true` to confirm this destructive operation.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
     /// Deletes the page permanently instead of moving it to the trash. A page
     /// not yet in the trash is moved there first; a page already there can
@@ -437,7 +439,9 @@ pub struct ConfluenceWatcherRemoveParams {
     /// The page, space or label, and the user to stop watching it.
     #[serde(flatten)]
     pub watch: ConfluenceWatchParams,
-    /// Must be set to `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
 }
 
@@ -489,7 +493,9 @@ pub struct ConfluenceRestrictionRevokeParams {
     /// be set.
     #[serde(default)]
     pub group: Option<String>,
-    /// Must be set to `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
 }
 
@@ -750,7 +756,9 @@ pub struct ConfluenceCommentDeleteParams {
     pub comment_id: String,
     /// `"footer"` or `"inline"` — the v2 API uses separate endpoints.
     pub kind: String,
-    /// Must be `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
 }
 
@@ -805,7 +813,9 @@ pub struct ConfluenceLabelRemoveParams {
     pub blog: bool,
     /// Labels to remove.
     pub labels: Vec<String>,
-    /// Must be set to `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
 }
 
@@ -927,7 +937,9 @@ pub struct ConfluenceAttachmentDownloadParams {
 pub struct ConfluenceAttachmentDeleteParams {
     /// Attachment ID.
     pub attachment_id: String,
-    /// Must be set to `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
     /// Permanently purge the attachment instead of moving it to trash
     /// (requires space admin). Defaults to false.
