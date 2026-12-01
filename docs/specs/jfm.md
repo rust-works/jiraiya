@@ -1557,6 +1557,9 @@ conversion:
 
 - an image's title (`![alt](url "title")` or `![alt](url (title))`), which ADF
   has no place for;
+- the address of a file image, one with `type=file` or an `id`, such as the
+  `https://example.com/a.png` of `![a](https://example.com/a.png){id=…}`: ADF
+  finds a file by its `id`, and has no place for an address;
 - the address of an image inside a link, which keeps only its alt text;
 - a link on an inline node that cannot carry one, such as a mention;
 - a `:::tr` row with no cells, which Confluence refuses;
@@ -1679,7 +1682,8 @@ and `uniqueId` (on a code block), and `list` (on any list).
 `indent` and `order` are whole numbers, `breakoutWidth` a number, `wrap` and
 `hideLineNumbers` `true` or `false`, and `list` only `separate`. An attribute
 the line does not read under its block, or a value it cannot use, is dropped
-with a [warning](#conversion-warnings).
+with a [warning](#conversion-warnings). The line holds nothing but its `{…}`:
+a line with text after it, such as `{align=center} more`, is text.
 
 `align`, `indent`, `breakout` and `fontSize` are marks, and a block takes only
 the marks Confluence and Jira keep on it where it stands. Any other is refused
@@ -1981,7 +1985,8 @@ In both forms `layout`, `widthType` and `mode` belong to the `mediaSingle`. Its
 of an external image itself is `imageWidth` and `imageHeight`.
 
 The sizes (`width`, `height`, `mediaWidth`, `imageWidth`, `imageHeight`) and
-`border-size` are numbers. An attribute an image does not read, such as an
+`border-size` are numbers, and an `annotation-type` needs an `annotation-id`.
+An attribute an image does not read, such as an
 `imageWidth` on a file image, or a value it cannot use, is dropped with a
 [warning](#conversion-warnings).
 
