@@ -6,83 +6,123 @@
 //! differences set aside, so a write can skip an update that would change
 //! nothing but the version number.
 //!
-//! It errs towards "changed": anything not listed in [`normalize`] counts, so a
-//! real edit is never mistaken for none.
+//! It errs towards "changed": only the members of a node and of its `attrs`
+//! listed at [`same_body`] are set aside, and attribute values (a macro's
+//! `parameters`, a card's `data`) are compared as they are, so a real edit is
+//! never mistaken for none.
 
 use serde_json::{Map, Value};
 
 use crate::atlassian::adf::AdfDocument;
 
+/// The placeholder `localId` some content is stored with, which JFM does not
+/// write.
+const NIL_LOCAL_ID: &str = "00000000-0000-0000-0000-000000000000";
+
 /// Whether writing `written` would store the body `stored` already holds.
 ///
-/// Set aside on both sides:
+/// Set aside on both sides, on each node and mark:
 ///
 /// - attributes whose names start `__`, which Atlassian's editors add for
 ///   their own use and JFM does not carry;
 /// - `_parentId` in a macro's `macroParams`, the ID of the content holding the
 ///   macro, which Confluence fills in;
-/// - a `localId` that is empty, and any attribute that is `null`;
+/// - a `localId` that is empty, `null` or the all-zero placeholder, and any
+///   attribute that is `null`;
 /// - an empty `attrs` object or `marks` list, which say the same as none;
 /// - the order of a node's marks, which are a set.
 pub(crate) fn same_body(written: &AdfDocument, stored: &Value) -> bool {
     // A document that cannot be serialized is not skipped.
-    serde_json::to_value(written).is_ok_and(|written| normalize(&written) == normalize(stored))
+    serde_json::to_value(written).is_ok_and(|written| node(&written) == node(stored))
 }
 
-/// `value` with what [`same_body`] sets aside removed, and marks in a fixed
-/// order.
-fn normalize(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(normalize_object(map, false)),
-        Value::Array(items) => Value::Array(items.iter().map(normalize).collect()),
-        other => other.clone(),
-    }
-}
-
-/// [`normalize`] for an object; `in_macro_params` says it is a macro's
-/// `macroParams`.
-fn normalize_object(map: &Map<String, Value>, in_macro_params: bool) -> Map<String, Value> {
+/// A node, mark or the document, with what [`same_body`] sets aside removed
+/// and its marks in a fixed order.
+fn node(value: &Value) -> Value {
+    let Value::Object(members) = value else {
+        return value.clone();
+    };
     let mut out = Map::new();
-    for (key, value) in map {
-        if is_set_aside(key, value, in_macro_params) {
-            continue;
-        }
+    for (key, value) in members {
         let value = match (key.as_str(), value) {
-            ("macroParams", Value::Object(params)) => Value::Object(normalize_object(params, true)),
-            ("marks", Value::Array(marks)) => Value::Array(sorted_marks(marks)),
-            _ => normalize(value),
+            ("attrs", Value::Object(attrs)) => normalize_attrs(attrs),
+            ("marks", Value::Array(marks)) => sorted_marks(marks),
+            ("content", Value::Array(children)) => {
+                Value::Array(children.iter().map(node).collect())
+            }
+            ("localId", id) if is_blank_local_id(id) => continue,
+            ("parameters", parameters) => without_macro_parent(parameters),
+            (_, value) => value.clone(),
         };
-        let empty = match (key.as_str(), &value) {
-            ("attrs", Value::Object(attrs)) => attrs.is_empty(),
-            ("marks", Value::Array(marks)) => marks.is_empty(),
-            _ => false,
-        };
-        if !empty {
+        if !value.is_null() {
             out.insert(key.clone(), value);
         }
     }
-    out
+    Value::Object(out)
 }
 
-/// Whether the member `key: value` is one [`same_body`] ignores.
-fn is_set_aside(key: &str, value: &Value, in_macro_params: bool) -> bool {
-    key.starts_with("__")
-        || (in_macro_params && key == "_parentId")
-        || value.is_null()
-        || (key == "localId" && value.as_str().is_some_and(str::is_empty))
+/// A node's or mark's `attrs`, without the members [`same_body`] sets aside;
+/// `null` when none is left.
+fn normalize_attrs(attrs: &Map<String, Value>) -> Value {
+    let mut out = Map::new();
+    for (key, value) in attrs {
+        if key.starts_with("__")
+            || value.is_null()
+            || (key == "localId" && is_blank_local_id(value))
+        {
+            continue;
+        }
+        let value = if key == "parameters" {
+            without_macro_parent(value)
+        } else {
+            value.clone()
+        };
+        out.insert(key.clone(), value);
+    }
+    if out.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(out)
+    }
 }
 
-/// `marks`, normalized and in the order of their JSON text.
-fn sorted_marks(marks: &[Value]) -> Vec<Value> {
+/// Whether `id` is a `localId` that identifies nothing.
+fn is_blank_local_id(id: &Value) -> bool {
+    match id {
+        Value::Null => true,
+        Value::String(id) => id.is_empty() || id == NIL_LOCAL_ID,
+        _ => false,
+    }
+}
+
+/// A macro's `parameters` without the `_parentId` of its `macroParams`, and
+/// otherwise as they are.
+fn without_macro_parent(parameters: &Value) -> Value {
+    let mut parameters = parameters.clone();
+    if let Some(params) = parameters
+        .get_mut("macroParams")
+        .and_then(Value::as_object_mut)
+    {
+        params.remove("_parentId");
+    }
+    parameters
+}
+
+/// `marks`, each normalized, in the order of their JSON text; `null` when
+/// there are none.
+fn sorted_marks(marks: &[Value]) -> Value {
+    if marks.is_empty() {
+        return Value::Null;
+    }
     let mut keyed: Vec<(String, Value)> = marks
         .iter()
         .map(|mark| {
-            let mark = normalize(mark);
+            let mark = node(mark);
             (canonical(&mark), mark)
         })
         .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    keyed.into_iter().map(|(_, mark)| mark).collect()
+    Value::Array(keyed.into_iter().map(|(_, mark)| mark).collect())
 }
 
 /// JSON text of `value` with every object's keys in order, whatever order the
@@ -225,6 +265,73 @@ mod tests {
 
         let changed = doc(json!([toc(json!({"maxLevel": {"value": "3"}}))]));
         assert!(!same_body(&adf(&changed), &stored));
+    }
+
+    #[test]
+    fn a_macros_parameters_are_compared_as_they_are() {
+        let macro_node = |params: Value| {
+            json!({"type": "extension", "attrs": {
+                "extensionKey": "code",
+                "parameters": {"macroParams": params, "marks": ["a", "b"]}
+            }})
+        };
+        let stored = doc(json!([macro_node(json!({
+            "__bodyContent": {"value": "old"}, "language": null
+        }))]));
+        // JFM carries parameters word for word, so each of these is an edit.
+        for params in [
+            json!({"__bodyContent": {"value": "new"}, "language": null}),
+            json!({"__bodyContent": {"value": "old"}}),
+        ] {
+            assert!(!same_body(&adf(&doc(json!([macro_node(params)]))), &stored));
+        }
+        let mut reordered =
+            macro_node(json!({"__bodyContent": {"value": "old"}, "language": null}));
+        reordered["attrs"]["parameters"]["marks"] = json!(["b", "a"]);
+        assert!(!same_body(&adf(&doc(json!([reordered]))), &stored));
+    }
+
+    #[test]
+    fn a_node_level_macros_parent_id_is_set_aside() {
+        let expand = |parent: &str| {
+            json!({"type": "expand", "attrs": {"title": "More"},
+                   "parameters": {"macroParams": {"_parentId": {"value": parent}}},
+                   "content": [paragraph("x")]})
+        };
+        let stored = doc(json!([expand("1")]));
+        assert!(same_body(&adf(&doc(json!([expand("2")]))), &stored));
+    }
+
+    #[test]
+    fn the_placeholder_local_id_is_set_aside() {
+        let list = |attrs: Value| {
+            json!({"type": "taskList", "attrs": attrs, "content": [
+                {"type": "taskItem", "attrs": {"localId": "abc", "state": "TODO"}}
+            ]})
+        };
+        let stored = doc(json!([list(json!({"localId": NIL_LOCAL_ID}))]));
+        assert!(same_body(&adf(&doc(json!([list(json!({}))]))), &stored));
+
+        let mut top_level = paragraph("x");
+        top_level["localId"] = json!(NIL_LOCAL_ID);
+        assert!(same_body(
+            &adf(&doc(json!([paragraph("x")]))),
+            &doc(json!([top_level]))
+        ));
+    }
+
+    #[test]
+    fn a_stored_body_of_another_shape_is_a_change() {
+        let written = adf(&doc(json!([paragraph("x")])));
+        let mut numbered = paragraph("x");
+        numbered["attrs"] = json!({"localId": 5});
+        for stored in [
+            doc(json!(["x"])),
+            doc(json!([numbered])),
+            doc(json!({"type": "paragraph"})),
+        ] {
+            assert!(!same_body(&written, &stored), "{stored}");
+        }
     }
 
     #[test]
