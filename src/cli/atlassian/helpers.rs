@@ -2229,6 +2229,25 @@ mod tests {
         assert!(sent[0]["description"].is_object(), "{sent:?}");
     }
 
+    #[tokio::test]
+    async fn jira_edit_refuses_a_changed_description_that_is_not_valid_adf() {
+        // Nothing is mounted: a request would fail with another error.
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let issue = edit_issue();
+        let original = issue_to_jfm_document(&issue, &server.uri())
+            .unwrap()
+            .render()
+            .unwrap();
+        // A heading may not be quoted.
+        let changed = replaced(&original, &[("\nBody", "\n> # Body")]);
+        let err = apply_jira_edit("PROJ-1", &client, &issue, &original, &changed)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid ADF nesting"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     #[test]
     fn jira_plan_says_what_happens_to_the_description() {
         let issue = edit_issue();
@@ -2381,9 +2400,13 @@ mod tests {
         let mut api = respellable();
         let original = api.content.clone();
         // Someone published version 2 while the editor was open.
-        if let ContentMetadata::Confluence { version, .. } = &mut api.content.metadata {
-            *version = Some(2);
-        }
+        api.content.metadata = ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::Page,
+            space_key: "ENG".to_string(),
+            status: Some("current".to_string()),
+            version: Some(2),
+            parent_id: None,
+        };
         apply_edit(&api, &original, RESPELT).await.unwrap();
         assert!(!api.was_update_called());
     }
