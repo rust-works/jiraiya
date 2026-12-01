@@ -674,6 +674,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_draft_request_that_cannot_be_sent_refuses_the_write() {
+        // A port out of range, so that nothing is sent anywhere.
+        let api = ConfluenceApi::new(
+            AtlassianClient::new("http://127.0.0.1:99999", "u@t.com", "token").unwrap(),
+        );
+        let err = check_write_draft(
+            &api,
+            "12345",
+            &page("current", ConfluenceContentType::Page),
+            REFUSE,
+        )
+        .await
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("Failed to fetch the editor's draft of a Confluence page"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn server_data_center_is_left_to_refuse_the_write_itself() {
         let server = MockServer::start().await;
         let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));

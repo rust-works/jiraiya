@@ -1063,6 +1063,22 @@ mod draft_tests {
     }
 
     #[test]
+    fn a_local_id_and_parameters_held_by_the_node_itself_are_set_aside_too() {
+        let expand = |local_id: &str, parent: &str, depth: &str| {
+            doc(json!([{
+                "type": "expand", "localId": local_id,
+                "parameters": {"macroParams": {
+                    "_parentId": {"value": parent}, "depth": {"value": depth}
+                }},
+                "content": [paragraph("x")]
+            }]))
+        };
+        let published = expand("a", "", "2");
+        assert!(same_draft(&published, &expand("b", "9", "2")));
+        assert!(!same_draft(&published, &expand("a", "", "3")));
+    }
+
+    #[test]
     fn the_default_layout_the_draft_spells_out_on_a_table_is_set_aside() {
         let table = |layout: Option<&str>| {
             let mut node = json!({"type": "table", "content": []});

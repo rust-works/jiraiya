@@ -2516,6 +2516,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confluence_edit_of_content_read_without_a_version_is_written() {
+        const SITE: &str = "https://example.atlassian.net";
+        let mut api = commented(ConfluenceContentType::Page);
+        api.content.metadata = ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::Page,
+            space_key: "ENG".to_string(),
+            status: Some("current".to_string()),
+            version: None,
+            parent_id: None,
+        };
+        let edited = content_item_to_document(&api.content, SITE)
+            .unwrap()
+            .render()
+            .unwrap()
+            .replace("The [", "Then [");
+        apply_page_edit("12345", &api, SITE, &api.content, &edited)
+            .await
+            .unwrap();
+        assert!(api.was_update_called());
+    }
+
+    #[tokio::test]
     async fn confluence_edit_refuses_to_unlink_media_confluence_cannot_find() {
         const SITE: &str = "https://example.atlassian.net";
         // An inline file and an image whose attachments are in the trash, as
