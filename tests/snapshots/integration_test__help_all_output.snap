@@ -739,7 +739,7 @@ Options:
       --detail <DETAIL>
           Detail level: `summary`, `outline`, or `full` [default: outline] [possible values: summary, outline, full]
       --include <INCLUDE>
-          Top-level fields to include. Comma-separated. Accepted values: `body`, `title`, `metadata`. Defaults to `body,title,metadata` [default: body,title,metadata]
+          Top-level fields to include. Comma-separated. Accepted values: `body`, `title`, `metadata`. Defaults to `body,title,metadata`. The summary counts the body's changes, so without `body` they are zero [default: body,title,metadata]
       --ignore-whitespace[=<IGNORE_WHITESPACE>]
           Collapses runs of whitespace inside text to a single space before diffing. Pass `--ignore-whitespace=false` to report whitespace changes [default: true] [possible values: true, false]
       --min-change-chars <MIN_CHANGE_CHARS>
