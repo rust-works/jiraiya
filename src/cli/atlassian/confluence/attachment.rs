@@ -380,8 +380,9 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without deleting it, or why the delete
-    /// would be refused. Reads the attachment to name it and check its status.
+    /// Prints what would be deleted without deleting it, and fails for an
+    /// attachment already in the trash unless `--purge` is given. Reads the
+    /// attachment to name it and check its status.
     #[arg(long)]
     pub dry_run: bool,
 
@@ -427,7 +428,8 @@ impl DeleteCommand {
                         refusal
                     }
                 })?;
-            let target = if status.as_deref() == Some("trashed") {
+            let trashed = status.as_deref() == Some("trashed");
+            let target = if trashed {
                 format!("trashed {name}")
             } else {
                 name
@@ -453,6 +455,19 @@ impl DeleteCommand {
             match outcome {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
                 GuardOutcome::Proceed => {}
+            }
+
+            // The question was about a trashed attachment. One restored while
+            // it waited is not purged (rust-works/jiraiya#494).
+            if trashed {
+                let now = api.attachment_delete_target(&self.attachment_id).await?;
+                if now.status.as_deref() != Some("trashed") {
+                    anyhow::bail!(
+                        "Attachment {} changed while you were asked, so nothing was deleted: it \
+                         is no longer in the trash. Run the command again",
+                        self.attachment_id
+                    );
+                }
             }
         }
 
@@ -1089,6 +1104,45 @@ mod tests {
         let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"y\n").await;
         assert_eq!(result.unwrap_err().to_string(), TRASHED_REFUSAL);
         assert_eq!(out, "Delete attachment att-1 (a.png on page 12345)? [y/N] ");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// A purge asked about a trashed attachment does not go ahead once it has
+    /// been restored.
+    #[tokio::test]
+    async fn delete_with_purge_of_an_attachment_restored_while_asked_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_in(&server, "trashed", 1).await;
+        mount_attachment_in(&server, "current", u64::MAX).await;
+
+        let cmd = delete_att(false, false, true);
+        let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"y\n").await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Attachment att-1 changed while you were asked, so nothing was deleted: it is no \
+             longer in the trash. Run the command again"
+        );
+        assert_eq!(
+            out,
+            "Permanently purge trashed attachment att-1 (a.png on page 12345)? [y/N] "
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// One that cannot be read again after the answer is not purged either.
+    #[tokio::test]
+    async fn delete_with_purge_of_an_attachment_gone_while_asked_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_in(&server, "trashed", 1).await;
+
+        let cmd = delete_att(false, false, true);
+        let (result, _out) = run_delete_with_io(cmd, &delete_test_api(&server), b"y\n").await;
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Attachment att-1 does not exist"),
+            "{err}"
+        );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
