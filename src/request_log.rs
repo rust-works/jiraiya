@@ -406,6 +406,7 @@ pub(crate) mod test_sink {
 
     /// The records written so far that `keep` accepts, in order, whatever
     /// invocation each was linked to.
+    #[cfg(feature = "mcp")]
     pub(crate) fn records_matching(keep: impl Fn(&LogRecord) -> bool) -> Vec<LogRecord> {
         RECORDS
             .lock()
