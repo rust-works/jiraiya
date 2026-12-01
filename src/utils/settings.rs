@@ -234,10 +234,15 @@ impl EnvSource for SettingsEnv {
 
 /// A borrowed [`SettingsEnv`]: the settings/profile fallback over an
 /// already-loaded [`Settings`], for callers that keep using the `Settings`
-/// afterwards. Built by [`Settings::env_source`].
-#[derive(Debug)]
+/// afterwards.
+///
+/// Built by [`Settings::env_source`] over the process environment, or by
+/// [`Settings::env_source_with`] over an injected one.
 pub struct SettingsEnvRef<'a> {
     settings: &'a Settings,
+    /// The raw layer in front of the settings: the process environment in
+    /// production, an injected one in a seam (rust-works/jiraiya#429).
+    raw: &'a dyn EnvSource,
     active_profile: Option<String>,
     /// Whether the process environment is left out for the credential
     /// variables, so only the settings layer answers them (see
@@ -264,6 +269,18 @@ impl EnvSource for NoProcessEnv {
     }
 }
 
+impl std::fmt::Debug for SettingsEnvRef<'_> {
+    /// The raw layer is left out: it is an environment, not a value of this
+    /// source.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsEnvRef")
+            .field("settings", self.settings)
+            .field("active_profile", &self.active_profile)
+            .field("settings_only", &self.settings_only)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SettingsEnvRef<'_> {
     /// The profile whose `env` map this source reads instead of the base
     /// one, or `None` when no profile is active.
@@ -279,7 +296,7 @@ impl EnvSource for SettingsEnvRef<'_> {
         if self.settings_only && is_profile_only_key(key) {
             self.settings.resolve_with(&NoProcessEnv, profile, key)
         } else {
-            self.settings.resolve_with(&SystemEnv, profile, key)
+            self.settings.resolve_with(&self.raw, profile, key)
         }
     }
 
@@ -289,16 +306,15 @@ impl EnvSource for SettingsEnvRef<'_> {
             self.settings
                 .resolve_sources_with(&NoProcessEnv, profile, keys)
         } else {
-            self.settings
-                .resolve_sources_with(&SystemEnv, profile, keys)
+            self.settings.resolve_sources_with(&self.raw, profile, keys)
         }
     }
 
-    /// The process environment, even under a profile: a profile's
-    /// `NAME_ENV` names a variable the process environment supplies
-    /// (rust-works/jiraiya#421).
+    /// The raw layer (the process environment, unless one was injected),
+    /// even under a profile: a profile's `NAME_ENV` names a variable the
+    /// process environment supplies (rust-works/jiraiya#421).
     fn process_var(&self, key: &str) -> Option<String> {
-        SystemEnv.var(key)
+        self.raw.process_var(key)
     }
 }
 
@@ -519,9 +535,20 @@ impl Settings {
     /// (rust-works/jiraiya#415).
     #[must_use]
     pub fn env_source(&self) -> SettingsEnvRef<'_> {
-        let active_profile = active_profile_from(&SystemEnv);
+        self.env_source_with(&SystemEnv)
+    }
+
+    /// [`Settings::env_source`] over the injected environment `raw` instead
+    /// of the process one: `raw` is the layer in front of the settings, and
+    /// its `JIRAIYA_PROFILE` selects the profile. For the seams that take
+    /// their environment as a parameter, so they read no process state
+    /// (rust-works/jiraiya#429).
+    #[must_use]
+    pub fn env_source_with<'a>(&'a self, raw: &'a dyn EnvSource) -> SettingsEnvRef<'a> {
+        let active_profile = active_profile_from(&raw);
         SettingsEnvRef {
             settings: self,
+            raw,
             settings_only: active_profile.is_some(),
             active_profile,
         }
@@ -541,8 +568,21 @@ impl Settings {
     /// work (an `_ENV`'s variable is read from the process environment).
     #[must_use]
     pub fn profile_env_source(&self, profile: &str) -> SettingsEnvRef<'_> {
+        self.profile_env_source_with(&SystemEnv, profile)
+    }
+
+    /// [`Settings::profile_env_source`] with the injected environment `raw`
+    /// in place of the process one, for the variables the profile does not
+    /// answer alone (rust-works/jiraiya#429).
+    #[must_use]
+    pub fn profile_env_source_with<'a>(
+        &'a self,
+        raw: &'a dyn EnvSource,
+        profile: &str,
+    ) -> SettingsEnvRef<'a> {
         SettingsEnvRef {
             settings: self,
+            raw,
             active_profile: Some(profile.to_string()),
             settings_only: true,
         }
@@ -1142,6 +1182,10 @@ mod tests {
 
     #[test]
     fn settings_get_env_var() {
+        // `get_env_var` reads the process environment, `JIRAIYA_PROFILE`
+        // included, which other tests set under this lock; the guard clears
+        // it for the test (rust-works/jiraiya#429).
+        let _guard = HomeGuard::take();
         // Create a temporary directory (use current dir to avoid TMPDIR issues in tarpaulin)
         let temp_dir = {
             std::fs::create_dir_all("tmp").ok();
@@ -1596,7 +1640,11 @@ mod tests {
         // SettingsEnv::var uses.
         let settings =
             settings_with_env(&[("JIRAIYA_TEST_SETTINGS_ENV_REF_K", "from-settings")], &[]);
-        let env_ref = settings.env_source();
+        // An injected, empty environment: the process one would let a test
+        // that sets `JIRAIYA_PROFILE` select a profile here
+        // (rust-works/jiraiya#429).
+        let raw = MapEnv::new();
+        let env_ref = settings.env_source_with(&raw);
         assert_eq!(
             env_ref.var("JIRAIYA_TEST_SETTINGS_ENV_REF_K"),
             Some("from-settings".to_string())
@@ -1714,8 +1762,7 @@ mod tests {
 
     /// rust-works/jiraiya#176: a profile an MCP tool call selects answers its
     /// credential variables itself, while jiraiya's other settings still
-    /// come from the process environment first. The variables are unique to
-    /// this test, so setting them races no other.
+    /// come from the raw environment first.
     #[test]
     fn profile_env_source_isolates_only_the_credential_variables() {
         let settings: Settings = serde_json::from_str(
@@ -1726,19 +1773,21 @@ mod tests {
                     "JIRAIYA_I176_TUNING": "profile"}}}}"#,
         )
         .unwrap();
-        std::env::set_var("ATLASSIAN_I176_CRED", "process");
-        std::env::set_var("JIRAIYA_I176_TUNING", "process");
-        let env = settings.profile_env_source("p");
-        let (cred, tuning, base, cred_sources) = (
-            env.var("ATLASSIAN_I176_CRED"),
-            env.var("JIRAIYA_I176_TUNING"),
-            env.var("ATLASSIAN_I176_ONLY_BASE"),
+        let raw = MapEnv::new()
+            .with("ATLASSIAN_I176_CRED", "process")
+            .with("JIRAIYA_I176_TUNING", "process");
+        let env = settings.profile_env_source_with(&raw, "p");
+        assert_eq!(env.var("ATLASSIAN_I176_CRED").as_deref(), Some("profile"));
+        assert_eq!(env.var("JIRAIYA_I176_TUNING").as_deref(), Some("process"));
+        assert_eq!(env.var("ATLASSIAN_I176_ONLY_BASE"), None);
+        assert_eq!(
             env.var_sources(&SecretKeys {
                 value: "ATLASSIAN_I176_CRED",
                 file: "ATLASSIAN_I176_CRED_FILE",
                 command: "ATLASSIAN_I176_CRED_COMMAND",
                 env: "ATLASSIAN_I176_CRED_ENV",
             }),
+            sources(Some("profile"), Some("/profile/file"), None, None)
         );
         let tuning_sources = env.var_sources(&SecretKeys {
             value: "JIRAIYA_I176_TUNING",
@@ -1746,21 +1795,60 @@ mod tests {
             command: "X_I176_CMD",
             env: "X_I176_ENV",
         });
-        // The process environment answers `process_var` even for a
-        // credential-shaped name the profile's map also sets (#421).
-        let cred_process = env.process_var("ATLASSIAN_I176_CRED");
-        std::env::remove_var("ATLASSIAN_I176_CRED");
-        std::env::remove_var("JIRAIYA_I176_TUNING");
-        assert_eq!(cred.as_deref(), Some("profile"));
-        assert_eq!(tuning.as_deref(), Some("process"));
-        assert_eq!(base, None);
-        assert_eq!(
-            cred_sources,
-            sources(Some("profile"), Some("/profile/file"), None, None)
-        );
         assert_eq!(tuning_sources.value.as_deref(), Some("process"));
-        assert_eq!(cred_process.as_deref(), Some("process"));
+        // The raw layer answers `process_var` even for a credential-shaped
+        // name the profile's map also sets (#421).
+        assert_eq!(
+            env.process_var("ATLASSIAN_I176_CRED").as_deref(),
+            Some("process")
+        );
         assert_eq!(env.active_profile(), Some("p"));
+    }
+
+    /// rust-works/jiraiya#429: an injected environment is the whole raw
+    /// layer, `JIRAIYA_PROFILE` included, so a seam handed one reads no
+    /// process state.
+    #[test]
+    fn env_source_with_reads_the_injected_environment_alone() {
+        let settings = settings_with_env(
+            &[("ATLASSIAN_I429", "base"), ("JIRAIYA_I429", "base")],
+            &[("ATLASSIAN_I429", "work"), ("JIRAIYA_I429", "work")],
+        );
+        // No profile: the raw layer wins over the base `env`.
+        let raw = MapEnv::new().with("JIRAIYA_I429", "raw");
+        let env = settings.env_source_with(&raw);
+        assert_eq!(env.active_profile(), None);
+        assert_eq!(env.var("JIRAIYA_I429").as_deref(), Some("raw"));
+        assert_eq!(env.var("ATLASSIAN_I429").as_deref(), Some("base"));
+        let keys = SecretKeys {
+            value: "JIRAIYA_I429",
+            file: "JIRAIYA_I429_FILE",
+            command: "JIRAIYA_I429_COMMAND",
+            env: "JIRAIYA_I429_ENV",
+        };
+        assert_eq!(env.var_sources(&keys).value.as_deref(), Some("raw"));
+        assert_eq!(env.process_var("JIRAIYA_I429").as_deref(), Some("raw"));
+
+        // The injected `JIRAIYA_PROFILE` selects the profile, which then
+        // answers its credential variables alone.
+        let raw = MapEnv::new()
+            .with(PROFILE_ENV_VAR, "work")
+            .with("ATLASSIAN_I429", "raw");
+        let env = settings.env_source_with(&raw);
+        assert_eq!(env.active_profile(), Some("work"));
+        assert_eq!(env.var("ATLASSIAN_I429").as_deref(), Some("work"));
+        assert_eq!(env.var("JIRAIYA_I429").as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn a_settings_env_ref_debug_names_its_profile_but_not_its_raw_layer() {
+        let settings = settings_with_env(&[], &[]);
+        let raw = MapEnv::new().with("JIRAIYA_I429_RAW_ONLY", "raw-value");
+        let debug = format!("{:?}", settings.profile_env_source_with(&raw, "work"));
+        assert!(debug.starts_with("SettingsEnvRef {"), "{debug}");
+        assert!(debug.contains(r#"active_profile: Some("work")"#), "{debug}");
+        assert!(debug.contains("settings_only: true"), "{debug}");
+        assert!(!debug.contains("raw-value"), "{debug}");
     }
 
     #[test]

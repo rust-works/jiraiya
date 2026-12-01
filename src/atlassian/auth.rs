@@ -271,7 +271,7 @@ pub(crate) fn load_credentials_for_target(
     let target = call.effective(raw);
     let instance = target.instance.as_deref();
     let Some(profile) = target.profile.as_deref() else {
-        let env = settings.env_source();
+        let env = settings.env_source_with(raw);
         return load_credentials_from(&env, None, instance);
     };
     let process_wide = active_profile_from(raw).as_deref() == Some(profile);
@@ -284,7 +284,7 @@ pub(crate) fn load_credentials_for_target(
         Vec::new()
     };
     let loaded = load_credentials_from(
-        &settings.profile_env_source(profile),
+        &settings.profile_env_source_with(raw, profile),
         Some(profile),
         instance,
     );
@@ -419,12 +419,12 @@ pub(crate) fn check_call_target_with(
         settings.validate_profile(profile)?;
     }
     let allow_insecure_http = match target.profile.as_deref() {
-        Some(profile) => allow_insecure_http(&settings.profile_env_source(profile)),
-        None => allow_insecure_http(&settings.env_source()),
+        Some(profile) => allow_insecure_http(&settings.profile_env_source_with(raw, profile)),
+        None => allow_insecure_http(&settings.env_source_with(raw)),
     };
     let own_instance = match target.profile.as_deref() {
         Some(profile) => settings
-            .profile_env_source(profile)
+            .profile_env_source_with(raw, profile)
             .var(ATLASSIAN_INSTANCE_URL)
             .filter(|url| !url.trim().is_empty())
             .map(|url| validate_instance_url(&url, allow_insecure_http))
@@ -451,11 +451,14 @@ pub(crate) fn check_call_target_with(
             let (own, has_pat) = match target.profile.as_deref() {
                 Some(profile) => (
                     own_instance.iter().cloned().collect(),
-                    secret_var_is_set(&settings.profile_env_source(profile), ATLASSIAN_PAT),
+                    secret_var_is_set(
+                        &settings.profile_env_source_with(raw, profile),
+                        ATLASSIAN_PAT,
+                    ),
                 ),
                 None => (
                     server_instance_urls(settings, raw),
-                    secret_var_is_set(&settings.env_source(), ATLASSIAN_PAT),
+                    secret_var_is_set(&settings.env_source_with(raw), ATLASSIAN_PAT),
                 ),
             };
             // An Atlassian account's API token works on every Cloud site it
@@ -751,9 +754,10 @@ pub(crate) fn status_with(
         (url, source)
     });
     let scope = if let Some(profile) = target.profile.as_deref() {
-        let mut scope = profile_scope_status(settings, profile);
+        let mut scope = profile_scope_status(settings, raw, profile);
         scope.name = "default".to_string();
-        let allow_insecure_http = allow_insecure_http(&settings.profile_env_source(profile));
+        let allow_insecure_http =
+            allow_insecure_http(&settings.profile_env_source_with(raw, profile));
         let configured_source = EnvValueSource::SettingsProfile(profile.to_string());
         apply_effective_instance(
             &mut scope,
@@ -766,7 +770,7 @@ pub(crate) fn status_with(
         let configured_source = settings
             .resolve_with_source(raw, None, ATLASSIAN_INSTANCE_URL)
             .map(|(_, source)| source);
-        let env = settings.env_source();
+        let env = settings.env_source_with(raw);
         let allow_insecure_http = allow_insecure_http(&env);
         let mut scope = scope_status_with(&env, allow_insecure_http);
         let env_instance = raw
@@ -789,7 +793,7 @@ pub(crate) fn status_with(
         .profile_names()
         .into_iter()
         .map(|name| {
-            let mut scope = profile_scope_status(settings, name);
+            let mut scope = profile_scope_status(settings, raw, name);
             if scope.instance_url.is_some() {
                 scope.instance_source = Some(format!(
                     "{ATLASSIAN_INSTANCE_URL} from {}",
@@ -806,9 +810,14 @@ pub(crate) fn status_with(
 }
 
 /// The presence status of `profile`'s own `env` map, as a tool call that
-/// selects it reads it: no process environment, no secret resolved.
-fn profile_scope_status(settings: &Settings, profile: &str) -> AtlassianScopeStatus {
-    let env = settings.profile_env_source(profile);
+/// selects it reads it: no process environment for the credentials (`raw`
+/// answers only the other variables), no secret resolved.
+fn profile_scope_status(
+    settings: &Settings,
+    raw: &impl EnvSource,
+    profile: &str,
+) -> AtlassianScopeStatus {
+    let env = settings.profile_env_source_with(raw, profile);
     let mut scope = scope_status_with(&env, allow_insecure_http(&env));
     scope.name = profile.to_string();
     scope.profile = Some(profile.to_string());
@@ -1140,7 +1149,10 @@ pub(crate) mod test_util {
         /// Sets the three Atlassian credential env vars to point at a wiremock
         /// (or any HTTP) endpoint. The matching `HOME` is replaced with a
         /// fresh tempdir so any `~/.jiraiya/settings.json` on the developer's
-        /// machine does not bleed in.
+        /// machine does not bleed in, and a `JIRAIYA_PROFILE` or
+        /// `JIRAIYA_INSTANCE` exported in the developer's shell is cleared,
+        /// so neither selects another profile or site
+        /// (rust-works/jiraiya#429).
         pub(crate) fn set_credentials(&self, instance_url: &str) -> tempfile::TempDir {
             let dir = {
                 std::fs::create_dir_all("tmp").ok();
@@ -1150,8 +1162,14 @@ pub(crate) mod test_util {
             std::env::set_var(ATLASSIAN_INSTANCE_URL, instance_url);
             std::env::set_var(ATLASSIAN_EMAIL, "test@example.com");
             std::env::set_var(ATLASSIAN_API_TOKEN, "test-token");
-            std::env::remove_var(ATLASSIAN_PAT);
-            for key in SECRET_COMPANIONS {
+            for key in [
+                PROFILE_ENV_VAR,
+                ATLASSIAN_INSTANCE_OVERRIDE_ENV,
+                ATLASSIAN_PAT,
+            ]
+            .into_iter()
+            .chain(SECRET_COMPANIONS)
+            {
                 std::env::remove_var(key);
             }
             dir
@@ -2338,6 +2356,114 @@ mod tests {
             &target(None, Some("https://a.example")),
         );
         assert!(msg.ends_with("configured: (none)"), "{msg}");
+    }
+
+    /// What the seams make of `settings` and the injected environments,
+    /// for comparing with and without a process environment: the checks of
+    /// a few selections, the status of three, the credentials loaded for
+    /// three, and the server's selection problems.
+    type SeamResults = (
+        Vec<Result<CheckedCallTarget, String>>,
+        Vec<AuthStatus>,
+        Vec<Result<(String, AtlassianAuth), String>>,
+        Vec<String>,
+    );
+
+    fn seam_results(settings: &Settings, raw: &MapEnv, with_profile: &MapEnv) -> SeamResults {
+        let checks = [
+            target(None, Some("https://WORK.atlassian.net:443/")),
+            target(None, Some("https://jira.oss.example/jira")),
+            target(None, None),
+            target(Some("oss"), Some("https://jira.oss.example/jira/")),
+            target(Some("work"), Some("https://base.atlassian.net")),
+            target(Some("oss"), Some("https://work.atlassian.net")),
+        ]
+        .iter()
+        .map(|t| check_call_target_with(settings, raw, t).map_err(|e| format!("{e:#}")))
+        .collect();
+        let statuses = [target(None, None), target(Some("oss"), None)]
+            .iter()
+            .map(|t| status_with(settings, raw, t))
+            .chain([status_with(settings, with_profile, &target(None, None))])
+            .collect();
+        let loads = [
+            (raw, target(None, Some("https://work.atlassian.net"))),
+            (raw, target(Some("oss"), None)),
+            (with_profile, target(None, None)),
+        ]
+        .into_iter()
+        .map(|(env, t)| {
+            load_credentials_for_target(settings, env, &t)
+                .map(|c| (c.instance_url, c.auth))
+                .map_err(|e| format!("{e:#}"))
+        })
+        .collect();
+        let problems = server_selection_problems(settings, with_profile)
+            .into_iter()
+            .chain(server_selection_problems(settings, raw))
+            .collect();
+        (checks, statuses, loads, problems)
+    }
+
+    /// rust-works/jiraiya#429: the seams read only the environment they are
+    /// handed. Every variable the process could set to change their answer
+    /// is set, under the guard, to a value that would: a PAT (which would
+    /// end the Cloud-to-Cloud exception), a token, another site, a
+    /// `JIRAIYA_PROFILE` naming the profile with a PAT, and the `http://`
+    /// opt-in. The answers do not change.
+    #[test]
+    fn the_seams_ignore_a_conflicting_process_environment() {
+        let settings = settings(TWO_PROFILES);
+        let raw = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, "https://env.atlassian.net")
+            .with(ATLASSIAN_EMAIL, "env@example.com")
+            .with(ATLASSIAN_API_TOKEN, "env-token")
+            .with(
+                ATLASSIAN_INSTANCE_OVERRIDE_ENV,
+                "https://flag.atlassian.net",
+            );
+        let with_profile = MapEnv::new().with(PROFILE_ENV_VAR, "work");
+
+        let guard = EnvGuard::take();
+        let _home = guard.clear_credentials();
+        std::env::remove_var(ALLOW_INSECURE_HTTP_ENV);
+        let expected = seam_results(&settings, &raw, &with_profile);
+
+        for (key, value) in [
+            (ATLASSIAN_PAT, "process-pat"),
+            (ATLASSIAN_API_TOKEN, "process-token"),
+            (ATLASSIAN_EMAIL, "process@example.com"),
+            (ATLASSIAN_INSTANCE_URL, "http://process.example"),
+            (ATLASSIAN_INSTANCE_OVERRIDE_ENV, "http://process.example"),
+            (PROFILE_ENV_VAR, "oss"),
+            (ALLOW_INSECURE_HTTP_ENV, "1"),
+        ] {
+            std::env::set_var(key, value);
+        }
+        let actual = seam_results(&settings, &raw, &with_profile);
+        drop(guard);
+
+        assert_eq!(actual, expected);
+        // The issue's failure: a process PAT no longer refuses the server's
+        // Cloud token another Cloud site.
+        let (checks, statuses, loads, problems) = actual;
+        assert_eq!(
+            checks[0].as_ref().unwrap().instance_url.as_deref(),
+            Some("https://work.atlassian.net")
+        );
+        assert!(checks[1].is_err() && checks[5].is_err(), "{checks:?}");
+        assert!(!statuses[0].scopes[0].has_pat, "{statuses:?}");
+        assert_eq!(statuses[2].scopes[0].profile.as_deref(), Some("work"));
+        assert_eq!(
+            loads[0].as_ref().unwrap().1,
+            AtlassianAuth::Basic {
+                email: "env@example.com".to_string(),
+                api_token: Secret::from("env-token"),
+            }
+        );
+        assert_eq!(loads[1].as_ref().unwrap().1.mode(), AuthMode::Bearer);
+        assert_eq!(loads[2].as_ref().unwrap().0, "https://work.atlassian.net");
+        assert!(problems.is_empty(), "{problems:?}");
     }
 
     #[test]
