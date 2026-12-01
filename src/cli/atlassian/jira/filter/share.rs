@@ -9,7 +9,8 @@ use crate::atlassian::jira_filter_share::{
     DefaultShareScope, FilterShareList, FilterShareSpec, ShareScope,
 };
 use crate::cli::atlassian::format::{
-    output_as, write_items_jsonl, write_scalar_jsonl, JsonlSerialize, OutputFormat,
+    print_listing, write_items_jsonl, write_scalar_jsonl, Cell, JsonlSerialize, Listing,
+    OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -90,10 +91,7 @@ impl ShareListCommand {
         } else {
             client.get_filter_share_permissions(&self.filter_id).await?
         };
-        if output_as(&shares, &self.output)? {
-            return Ok(());
-        }
-        print_shares(&shares, self.edit, &mut std::io::stdout())
+        print_listing(&shares, &self.output, || shares_listing(&shares, self.edit))
     }
 }
 
@@ -171,10 +169,7 @@ impl ShareAddCommand {
                 .add_filter_share_permission(&self.filter_id, &spec)
                 .await?
         };
-        if output_as(&shares, &self.output)? {
-            return Ok(());
-        }
-        print_added(&shares, self.edit, &mut std::io::stdout())
+        print_listing(&shares, &self.output, || added_listing(&shares, self.edit))
     }
 
     /// The target the flags name. Clap requires exactly one, and `--role`
@@ -346,10 +341,9 @@ impl ShareDefaultCommand {
             Some(scope) => client.set_default_share_scope(scope).await?,
             None => client.get_default_share_scope().await?,
         };
-        if output_as(&scope, &self.output)? {
-            return Ok(());
-        }
-        print_default_scope(&scope, self.set.is_some(), &mut std::io::stdout())
+        print_listing(&scope, &self.output, || {
+            default_scope_listing(&scope, self.set.is_some())
+        })
     }
 }
 
@@ -365,73 +359,72 @@ impl JsonlSerialize for DefaultShareScope {
     }
 }
 
-/// Prints a filter's share (or edit) permissions after one was added.
-fn print_added(shares: &FilterShareList, edit: bool, out: &mut dyn std::io::Write) -> Result<()> {
-    if edit {
-        writeln!(
-            out,
+/// A filter's share (or edit) permissions after one was added: the listing,
+/// headed in `table` by what changed.
+fn added_listing(shares: &FilterShareList, edit: bool) -> Listing {
+    let heading = if edit {
+        format!(
             "Changed who can edit filter {}. Its edit permissions are now:",
             shares.filter_id
-        )?;
+        )
     } else {
-        writeln!(
-            out,
+        format!(
             "Shared filter {}. Its share permissions are now:",
             shares.filter_id
-        )?;
-    }
-    print_shares(shares, edit, out)
+        )
+    };
+    let text = format!("{heading}\n{}", shares_text(shares, edit));
+    shares_listing(shares, edit).text(text)
 }
 
-/// Prints the default share scope, saying whether it was just set.
-fn print_default_scope(
-    scope: &DefaultShareScope,
-    set: bool,
-    out: &mut dyn std::io::Write,
-) -> Result<()> {
+/// The default share scope, saying in `table` whether it was just set.
+fn default_scope_listing(scope: &DefaultShareScope, set: bool) -> Listing {
     let verb = if set { "is now" } else { "is" };
-    writeln!(
-        out,
-        "Your default share scope for new filters and dashboards {verb} {}.",
+    let text = format!(
+        "Your default share scope for new filters and dashboards {verb} {}.\n",
         scope.scope
-    )?;
-    Ok(())
+    );
+    let row = vec![Cell::new(&scope.scope)];
+    Listing::new(Table::new(["SCOPE"]).rows([row])).text(text)
 }
 
-/// Prints share (or edit) permissions as a table of ID and who they share
-/// with (or who can edit).
-fn print_shares(shares: &FilterShareList, edit: bool, out: &mut dyn std::io::Write) -> Result<()> {
-    if shares.permissions.is_empty() {
-        if edit {
-            writeln!(out, "Only the owner can edit filter {}.", shares.filter_id)?;
-        } else {
-            writeln!(
-                out,
-                "Filter {} is not shared: only its owner and editors can see it.",
-                shares.filter_id
-            )?;
-        }
-        return Ok(());
-    }
-    let id_width = shares
-        .permissions
-        .iter()
-        .map(|p| p.id.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("ID".len());
+/// A filter's share (or edit) permissions: their IDs and who they share with
+/// (or who can edit).
+fn shares_table(shares: &FilterShareList, edit: bool) -> Table {
     let header = if edit { "EDITABLE BY" } else { "SHARED WITH" };
-    writeln!(out, "{:<id_width$}  {header}", "ID")?;
-    for p in &shares.permissions {
+    let rows = shares.permissions.iter().map(|p| {
         // Server and Data Center keep editing in the share itself.
         let can_edit = if !edit && p.edit == Some(true) {
             " (can edit)"
         } else {
             ""
         };
-        writeln!(out, "{:<id_width$}  {}{can_edit}", p.id, p.describe())?;
+        vec![
+            Cell::new(&p.id),
+            Cell::new(format!("{}{can_edit}", p.describe())),
+        ]
+    });
+    Table::new(["ID", header]).without_rule().rows(rows)
+}
+
+/// What `-o table` shows for share (or edit) permissions.
+fn shares_text(shares: &FilterShareList, edit: bool) -> String {
+    if !shares.permissions.is_empty() {
+        return shares_table(shares, edit).text();
     }
-    Ok(())
+    if edit {
+        format!("Only the owner can edit filter {}.\n", shares.filter_id)
+    } else {
+        format!(
+            "Filter {} is not shared: only its owner and editors can see it.\n",
+            shares.filter_id
+        )
+    }
+}
+
+/// A filter's share (or edit) permissions as a listing.
+fn shares_listing(shares: &FilterShareList, edit: bool) -> Listing {
+    Listing::new(shares_table(shares, edit)).text(shares_text(shares, edit))
 }
 
 #[cfg(test)]
@@ -548,75 +541,56 @@ mod tests {
         }
     }
 
-    /// A Server/Data Center share that lets edit says so in the share list,
-    /// but not among the editors, where every one does.
     #[test]
-    fn print_shares_marks_a_server_share_that_lets_edit() {
+    fn shares_listing_marks_a_server_share_that_lets_edit() {
         let mut shares = sample_shares();
         shares.permissions[0].edit = Some(true);
         shares.permissions[1].edit = Some(false);
-        let mut out = Vec::new();
-        print_shares(&shares, false, &mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
+        let out = shares_listing(&shares, false).table_view();
         assert!(out.contains(" (can edit)\n"), "{out}");
         assert_eq!(out.matches("(can edit)").count(), 1, "{out}");
-        let mut out = Vec::new();
-        print_shares(&shares, true, &mut out).unwrap();
-        assert!(!String::from_utf8(out).unwrap().contains("(can edit)"));
+        let out = shares_listing(&shares, true).table_view();
+        assert!(!out.contains("(can edit)"));
     }
 
     #[test]
-    fn print_shares_lists_each_permission() {
-        let mut out = Vec::new();
-        print_shares(&sample_shares(), false, &mut out).unwrap();
+    fn shares_listing_lists_each_permission() {
+        let listing = shares_listing(&sample_shares(), false);
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            listing.table_view(),
             "ID     SHARED WITH\n\
              7      project PROJ\n\
              20002  project PROJ, role Developers\n"
         );
+        assert_eq!(
+            listing.csv_view(),
+            "ID,SHARED WITH\r\n7,project PROJ\r\n20002,\"project PROJ, role Developers\"\r\n"
+        );
     }
 
     #[test]
-    fn print_added_heads_the_table() {
-        let mut out = Vec::new();
-        print_added(&sample_shares(), false, &mut out).unwrap();
-        assert!(String::from_utf8(out).unwrap().starts_with(
+    fn added_listing_heads_the_table() {
+        let listing = added_listing(&sample_shares(), false);
+        assert!(listing.table_view().starts_with(
             "Shared filter 10000. Its share permissions are now:\nID     SHARED WITH\n"
         ));
-        use crate::test_support::failing_io::assert_every_write_failure_propagates;
-        let shares = sample_shares();
-        assert_every_write_failure_propagates(|out| print_added(&shares, false, out));
+        assert!(listing.plain_view().starts_with("7\tproject PROJ\n"));
     }
 
     #[test]
-    fn print_shares_says_when_nothing_is_shared() {
-        let mut out = Vec::new();
-        print_shares(
+    fn shares_listing_says_when_nothing_is_shared() {
+        let listing = shares_listing(
             &FilterShareList {
                 filter_id: "10000".to_string(),
                 permissions: vec![],
             },
             false,
-            &mut out,
-        )
-        .unwrap();
+        );
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            listing.table_view(),
             "Filter 10000 is not shared: only its owner and editors can see it.\n"
         );
-    }
-
-    #[test]
-    fn print_shares_propagates_every_write_failure() {
-        use crate::test_support::failing_io::assert_every_write_failure_propagates;
-        let shares = sample_shares();
-        assert_every_write_failure_propagates(|out| print_shares(&shares, false, out));
-        let empty = FilterShareList {
-            filter_id: "1".to_string(),
-            permissions: vec![],
-        };
-        assert_every_write_failure_propagates(|out| print_shares(&empty, false, out));
+        assert_eq!(listing.csv_view(), "ID,SHARED WITH\r\n");
     }
 
     #[test]
@@ -965,20 +939,20 @@ mod tests {
     }
 
     #[test]
-    fn print_default_scope_says_whether_it_was_set() {
+    fn default_scope_listing_says_whether_it_was_set() {
         let scope = DefaultShareScope {
             scope: "PRIVATE".to_string(),
         };
-        let mut out = Vec::new();
-        print_default_scope(&scope, false, &mut out).unwrap();
-        print_default_scope(&scope, true, &mut out).unwrap();
         assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "Your default share scope for new filters and dashboards is PRIVATE.\n\
-             Your default share scope for new filters and dashboards is now PRIVATE.\n"
+            default_scope_listing(&scope, false).table_view(),
+            "Your default share scope for new filters and dashboards is PRIVATE.\n"
         );
-        use crate::test_support::failing_io::assert_every_write_failure_propagates;
-        assert_every_write_failure_propagates(|out| print_default_scope(&scope, true, out));
+        let listing = default_scope_listing(&scope, true);
+        assert_eq!(
+            listing.table_view(),
+            "Your default share scope for new filters and dashboards is now PRIVATE.\n"
+        );
+        assert_eq!(listing.csv_view(), "SCOPE\r\nPRIVATE\r\n");
     }
 
     #[tokio::test]
@@ -1039,29 +1013,24 @@ mod tests {
     }
 
     #[test]
-    fn print_shares_and_added_name_edit_permissions() {
-        use crate::test_support::failing_io::assert_every_write_failure_propagates;
-        let mut out = Vec::new();
-        print_added(&sample_shares(), true, &mut out).unwrap();
+    fn shares_and_added_listings_name_edit_permissions() {
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            added_listing(&sample_shares(), true).table_view(),
             "Changed who can edit filter 10000. Its edit permissions are now:\n\
              ID     EDITABLE BY\n\
              7      project PROJ\n\
              20002  project PROJ, role Developers\n"
         );
-        let mut out = Vec::new();
         let empty = FilterShareList {
             filter_id: "10000".to_string(),
             permissions: vec![],
         };
-        print_shares(&empty, true, &mut out).unwrap();
+        let listing = shares_listing(&empty, true);
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            listing.table_view(),
             "Only the owner can edit filter 10000.\n"
         );
-        assert_every_write_failure_propagates(|out| print_added(&sample_shares(), true, out));
-        assert_every_write_failure_propagates(|out| print_shares(&empty, true, out));
+        assert_eq!(listing.csv_view(), "ID,EDITABLE BY\r\n");
     }
 
     #[test]

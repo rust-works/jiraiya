@@ -8,7 +8,7 @@ use std::io::{self, BufRead, Write};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{named_by_user_name, JiraWatcherList};
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -66,11 +66,7 @@ impl ListCommand {
 /// Fetches and displays watchers using the given client.
 async fn run_list(client: &AtlassianClient, key: &str, output: &OutputFormat) -> Result<()> {
     let result = client.get_watchers(key).await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_watchers(&result);
-    Ok(())
+    print_listing(&result, output, || watchers_listing(&result))
 }
 
 /// Adds a user as a watcher on an issue.
@@ -186,20 +182,8 @@ impl RemoveCommand {
     }
 }
 
-/// Prints watchers as a formatted table.
-fn print_watchers(result: &JiraWatcherList) {
-    if result.watchers.is_empty() {
-        println!("No watchers found.");
-        return;
-    }
-
-    let name_width = result
-        .watchers
-        .iter()
-        .map(|w| w.display_name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
+/// The watchers as a listing.
+fn watchers_listing(result: &JiraWatcherList) -> Listing {
     let heading = if named_by_user_name(
         result
             .watchers
@@ -210,30 +194,15 @@ fn print_watchers(result: &JiraWatcherList) {
     } else {
         "ACCOUNT ID"
     };
-    let id_width = result
+    let columns = [Column::new("NAME"), Column::new(heading).min_width(10)];
+    let rows = result
         .watchers
         .iter()
-        .map(|w| w.id().len())
-        .max()
-        .unwrap_or(10)
-        .max(10);
-
-    println!("{:<name_width$}  {:<id_width$}", "NAME", heading);
-    println!(
-        "{:<name_width$}  {:<id_width$}",
-        "-".repeat(name_width),
-        "-".repeat(id_width),
-    );
-
-    for watcher in &result.watchers {
-        println!(
-            "{:<name_width$}  {:<id_width$}",
-            watcher.display_name,
-            watcher.id()
-        );
-    }
-
-    println!("\n{} watcher(s) total.", result.watch_count);
+        .map(|watcher| vec![Cell::new(&watcher.display_name), Cell::new(watcher.id())]);
+    // The rule spans the identifiers, the last column.
+    Listing::new(Table::new(columns).full_rule().rows(rows))
+        .empty_text("No watchers found.")
+        .note(format!("{} watcher(s) total.", result.watch_count))
 }
 
 #[cfg(test)]
@@ -241,6 +210,7 @@ fn print_watchers(result: &JiraWatcherList) {
 mod tests {
     use super::*;
     use crate::atlassian::jira_types::JiraUser;
+    use crate::cli::atlassian::format::Columnar;
 
     fn sample_user(name: &str, account_id: &str) -> JiraUser {
         JiraUser {
@@ -303,30 +273,43 @@ mod tests {
     // -- print_watchers ------------------------------------------------
 
     #[test]
-    fn print_watchers_empty() {
+    fn watchers_listing_without_watchers() {
         let result = JiraWatcherList {
             watchers: vec![],
             watch_count: 0,
         };
-        print_watchers(&result);
+        assert_eq!(
+            watchers_listing(&result).table_view(),
+            "No watchers found.\n"
+        );
     }
 
     #[test]
-    fn print_watchers_with_data() {
+    fn watchers_listing_orders_its_columns() {
         let result = JiraWatcherList {
             watchers: vec![sample_user("Alice", "abc123"), sample_user("Bob", "def456")],
             watch_count: 2,
         };
-        print_watchers(&result);
+        let listing = watchers_listing(&result);
+        assert_eq!(
+            listing.csv_view(),
+            "NAME,ACCOUNT ID\r\nAlice,abc123\r\nBob,def456\r\n"
+        );
+        assert_eq!(
+            listing.table_view(),
+            "NAME   ACCOUNT ID\n-----  ----------\nAlice  abc123\nBob    def456\n\
+             \n2 watcher(s) total.\n"
+        );
     }
 
     #[test]
-    fn print_watchers_count_exceeds_list() {
+    fn watchers_listing_count_exceeds_list() {
         let result = JiraWatcherList {
             watchers: vec![sample_user("Alice", "abc123")],
             watch_count: 5,
         };
-        print_watchers(&result);
+        let (_, notes) = watchers_listing(&result).rendered(Columnar::Plain);
+        assert_eq!(notes, "5 watcher(s) total.\n");
     }
 
     // -- run_list -------------------------------------------------------

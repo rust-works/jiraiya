@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraComponent;
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
@@ -60,11 +60,9 @@ impl ListCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let components = client.get_project_components(&self.project).await?;
-        if output_as(&components, &self.output)? {
-            return Ok(());
-        }
-        print_components(&components);
-        Ok(())
+        print_listing(&components, &self.output, || {
+            components_listing(&components)
+        })
     }
 }
 
@@ -202,21 +200,21 @@ impl DeleteCommand {
     }
 }
 
-/// Prints components as a simple table.
-fn print_components(components: &[JiraComponent]) {
-    if components.is_empty() {
-        println!("No components.");
-        return;
-    }
-    println!("{:<12} {:<30} DESCRIPTION", "ID", "NAME");
-    for c in components {
-        println!(
-            "{:<12} {:<30} {}",
-            c.id,
-            c.name,
-            c.description.as_deref().unwrap_or("")
-        );
-    }
+/// The components as a listing.
+fn components_listing(components: &[JiraComponent]) -> Listing {
+    let columns = [
+        Column::new("ID").min_width(12),
+        Column::new("NAME").min_width(30),
+        Column::new("DESCRIPTION"),
+    ];
+    let rows = components.iter().map(|c| {
+        vec![
+            Cell::new(&c.id),
+            Cell::new(&c.name),
+            Cell::new(c.description.clone().unwrap_or_default()),
+        ]
+    });
+    Listing::new(Table::new(columns).without_rule().rows(rows)).empty_text("No components.")
 }
 
 #[cfg(test)]
@@ -253,13 +251,30 @@ mod tests {
     }
 
     #[test]
-    fn print_components_empty_and_populated() {
-        print_components(&[]);
-        print_components(&[JiraComponent {
-            id: "1".to_string(),
-            name: "Backend".to_string(),
-            description: Some("Server".to_string()),
-        }]);
+    fn components_listing_empty_and_populated() {
+        assert_eq!(components_listing(&[]).table_view(), "No components.\n");
+        let listing = components_listing(&[
+            JiraComponent {
+                id: "1".to_string(),
+                name: "Backend".to_string(),
+                description: Some("Server".to_string()),
+            },
+            JiraComponent {
+                id: "2".to_string(),
+                name: "UI".to_string(),
+                description: None,
+            },
+        ]);
+        assert_eq!(
+            listing.csv_view(),
+            "ID,NAME,DESCRIPTION\r\n1,Backend,Server\r\n2,UI,\r\n"
+        );
+        assert_eq!(
+            listing.table_view(),
+            "ID            NAME                            DESCRIPTION\n\
+             1             Backend                         Server\n\
+             2             UI\n"
+        );
     }
 
     #[tokio::test]

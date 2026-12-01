@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraResolution;
-use crate::cli::atlassian::format::{format_columns, output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Lists JIRA issue resolutions.
@@ -51,42 +51,28 @@ impl ListCommand {
 /// Fetches and displays resolutions.
 async fn run_list_resolutions(client: &AtlassianClient, output: &OutputFormat) -> Result<()> {
     let resolutions = client.get_resolutions().await?;
-    if output_as(&resolutions, output)? {
-        return Ok(());
-    }
-    print!("{}", format_resolutions(&resolutions));
-    Ok(())
+    print_listing(&resolutions, output, || resolutions_listing(&resolutions))
 }
 
-/// Formats resolutions as a table.
-fn format_resolutions(resolutions: &[JiraResolution]) -> String {
-    if resolutions.is_empty() {
-        return "No resolutions found.\n".to_string();
-    }
+/// The resolutions as a listing.
+fn resolutions_listing(resolutions: &[JiraResolution]) -> Listing {
     // Server and Data Center do not say which is the default.
-    if resolutions.iter().all(|r| r.is_default.is_none()) {
-        let rows: Vec<Vec<String>> = resolutions
-            .iter()
-            .map(|r| vec![r.id.clone(), r.name.clone()])
-            .collect();
-        return format_columns(&["ID", "NAME"], &rows);
-    }
-    let rows: Vec<Vec<String>> = resolutions
-        .iter()
-        .map(|r| {
-            vec![
-                r.id.clone(),
-                if r.is_default == Some(true) {
-                    "yes"
-                } else {
-                    "-"
-                }
-                .to_string(),
-                r.name.clone(),
-            ]
-        })
-        .collect();
-    format_columns(&["ID", "DEFAULT", "NAME"], &rows)
+    let with_default = resolutions.iter().any(|r| r.is_default.is_some());
+    let headers: &[&str] = if with_default {
+        &["ID", "DEFAULT", "NAME"]
+    } else {
+        &["ID", "NAME"]
+    };
+    let rows = resolutions.iter().map(|r| {
+        let mut row = vec![Cell::new(&r.id)];
+        if with_default {
+            row.push(Cell::mark(r.is_default == Some(true)));
+        }
+        row.push(Cell::new(&r.name));
+        row
+    });
+    let table = Table::new(headers.iter().copied()).full_rule().rows(rows);
+    Listing::new(table).empty_text("No resolutions found.")
 }
 
 #[cfg(test)]
@@ -99,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    fn format_resolutions_without_defaults_drops_the_column() {
+    fn resolutions_listing_without_defaults_drops_the_column() {
         let fixed = JiraResolution {
             id: "1".to_string(),
             name: "Fixed".to_string(),
@@ -107,7 +93,7 @@ mod tests {
             is_default: None,
         };
         assert_eq!(
-            format_resolutions(&[fixed]),
+            resolutions_listing(&[fixed]).table_view(),
             "ID  NAME\n\
              --  -----\n\
              1   Fixed\n"
@@ -115,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn format_resolutions_table() {
+    fn resolutions_listing_table() {
         let resolutions = [
             JiraResolution {
                 id: "1".to_string(),
@@ -131,7 +117,11 @@ mod tests {
             },
         ];
         assert_eq!(
-            format_resolutions(&resolutions),
+            resolutions_listing(&resolutions).csv_view(),
+            "ID,DEFAULT,NAME\r\n1,yes,Fixed\r\n10000,no,Won't Do\r\n"
+        );
+        assert_eq!(
+            resolutions_listing(&resolutions).table_view(),
             "ID     DEFAULT  NAME\n\
              -----  -------  --------\n\
              1      yes      Fixed\n\
@@ -140,8 +130,11 @@ mod tests {
     }
 
     #[test]
-    fn format_resolutions_empty() {
-        assert_eq!(format_resolutions(&[]), "No resolutions found.\n");
+    fn resolutions_listing_empty() {
+        assert_eq!(
+            resolutions_listing(&[]).table_view(),
+            "No resolutions found.\n"
+        );
     }
 
     #[tokio::test]

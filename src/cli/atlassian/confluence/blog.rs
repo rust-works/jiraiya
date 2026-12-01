@@ -12,7 +12,9 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{BlogPostSummaryPage, ConfluenceContentType};
-use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
+use crate::cli::atlassian::format::{
+    print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::{create_client, run_edit};
 
 use super::create::CreateCommand;
@@ -194,63 +196,25 @@ async fn run_list(api: &ConfluenceApi, cmd: &ListCommand) -> Result<()> {
             cmd.limit,
         )
         .await?;
-    if !output_as(&posts, &cmd.output)? {
-        print_posts(&posts);
-    }
-    Ok(())
+    print_listing(&posts, &cmd.output, || posts_listing(&posts))
 }
 
-/// Prints blog post summaries as a table.
-fn print_posts(posts: &BlogPostSummaryPage) {
-    if posts.results.is_empty() {
-        println!("No blog posts found.");
-        return;
-    }
-
-    let posts_of = || posts.results.iter();
-    let id_width = column_width("ID", posts_of().map(|p| p.id.as_str()));
-    let status_width = column_width("STATUS", posts_of().map(|p| p.status.as_str()));
-    let space_width = column_width(
-        "SPACE",
-        posts_of().map(|p| p.space_id.as_deref().unwrap_or("-")),
-    );
-    let created_width = column_width(
-        "CREATED",
-        posts_of().map(|p| p.created_at.as_deref().unwrap_or("-")),
-    );
-
-    println!(
-        "{:<id_width$}  {:<status_width$}  {:<space_width$}  {:<created_width$}  TITLE",
-        "ID", "STATUS", "SPACE", "CREATED",
-    );
-    println!(
-        "{}  {}  {}  {}  {}",
-        "-".repeat(id_width),
-        "-".repeat(status_width),
-        "-".repeat(space_width),
-        "-".repeat(created_width),
-        "-".repeat(5),
-    );
-    for post in &posts.results {
-        println!(
-            "{:<id_width$}  {:<status_width$}  {:<space_width$}  {:<created_width$}  {}",
-            post.id,
-            post.status,
-            post.space_id.as_deref().unwrap_or("-"),
-            post.created_at.as_deref().unwrap_or("-"),
-            post.title,
-        );
-    }
-
-    if let Some(cursor) = &posts.next_cursor {
-        println!();
-        println!("Next page: --cursor {cursor}");
-    }
-}
-
-/// The width of a table column: its widest value, or its header.
-fn column_width<'a>(header: &str, values: impl Iterator<Item = &'a str>) -> usize {
-    values.map(str::len).max().unwrap_or(0).max(header.len())
+/// Blog post summaries as a listing.
+fn posts_listing(posts: &BlogPostSummaryPage) -> Listing {
+    let columns = ["ID", "STATUS", "SPACE", "CREATED", "TITLE"];
+    let rows = posts.results.iter().map(|post| {
+        vec![
+            Cell::new(&post.id),
+            Cell::new(&post.status),
+            Cell::optional(post.space_id.as_deref()),
+            Cell::optional(post.created_at.as_deref()),
+            Cell::new(&post.title),
+        ]
+    });
+    let next = posts.next_cursor.as_ref();
+    Listing::new(Table::new(columns).rows(rows))
+        .empty_text("No blog posts found.")
+        .maybe_note(next.map(|cursor| format!("Next page: --cursor {cursor}")))
 }
 
 /// Fetches a blog post and outputs it as JFM markdown or ADF JSON.
@@ -797,12 +761,16 @@ mod tests {
     }
 
     #[test]
-    fn print_posts_handles_empty_partial_and_continued_listings() {
-        print_posts(&BlogPostSummaryPage {
+    fn posts_listing_handles_empty_partial_and_continued_listings() {
+        let empty = posts_listing(&BlogPostSummaryPage {
             results: vec![],
             next_cursor: None,
         });
-        print_posts(&BlogPostSummaryPage {
+        assert_eq!(empty.table_view(), "No blog posts found.\n");
+        assert_eq!(empty.csv_view(), "ID,STATUS,SPACE,CREATED,TITLE\r\n");
+        assert_eq!(empty.plain_view(), "");
+
+        let continued = posts_listing(&BlogPostSummaryPage {
             results: vec![BlogPostSummary {
                 id: "1".to_string(),
                 title: "Bare".to_string(),
@@ -813,8 +781,14 @@ mod tests {
             }],
             next_cursor: Some("NEXT".to_string()),
         });
-        assert_eq!(column_width("CREATED", ["-"].into_iter()), 7);
-        assert_eq!(column_width("ID", ["12345"].into_iter()), 5);
+        assert_eq!(
+            continued.table_view(),
+            "ID  STATUS  SPACE  CREATED  TITLE\n\
+             --  ------  -----  -------  -----\n\
+             1           -      -        Bare\n\
+             \nNext page: --cursor NEXT\n"
+        );
+        assert_eq!(continued.plain_view(), "1\t\t\t\tBare\n");
     }
 
     #[tokio::test]

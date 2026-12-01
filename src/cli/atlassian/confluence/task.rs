@@ -9,10 +9,9 @@ use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_task::{
     ConfluenceTask, TaskPage, TaskQuery, TaskStatus, TaskStatusChange,
 };
-use crate::cli::atlassian::format::OutputFormat;
+use crate::cli::atlassian::format::{write_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
-use crate::cli::format::write_output;
 
 /// Lists, completes and reopens Confluence tasks.
 #[derive(Parser)]
@@ -164,66 +163,27 @@ async fn run_list(
     let page = api
         .list_tasks(&filter, cmd.cursor.as_deref(), cmd.limit)
         .await?;
-    if write_output(&page, &cmd.output, out)? {
-        return Ok(());
-    }
-    write_task_table(&page, out)
+    write_listing(&page, &cmd.output, out, || tasks_listing(&page))
 }
 
-/// Writes tasks as a table, the free-text column last.
-fn write_task_table(page: &TaskPage, out: &mut (dyn Write + Send)) -> Result<()> {
-    if page.results.is_empty() {
-        writeln!(out, "No tasks found.")?;
-        return Ok(());
-    }
-
-    const HEADERS: [&str; 6] = ["ID", "STATUS", "DUE", "ASSIGNEE", "CONTAINER", "TEXT"];
-    let rows: Vec<[String; 6]> = page
-        .results
-        .iter()
-        .map(|t| {
-            [
-                t.id.clone(),
-                t.status.clone(),
-                t.due_at.clone().unwrap_or_else(|| "-".to_string()),
-                t.assigned_to.clone().unwrap_or_else(|| "-".to_string()),
-                t.container(),
-                t.text.clone(),
-            ]
-        })
-        .collect();
-    let mut widths = HEADERS.map(str::len);
-    for row in &rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.chars().count());
-        }
-    }
-    let write_row = |out: &mut (dyn Write + Send), cells: [&str; 6]| -> io::Result<()> {
-        let mut line = String::new();
-        for (cell, width) in cells.iter().zip(widths).take(5) {
-            line.push_str(&format!("{cell:<width$}  "));
-        }
-        line.push_str(cells[5]);
-        writeln!(out, "{}", line.trim_end())
-    };
-
-    write_row(out, HEADERS)?;
-    let rules = widths.map(|width| "-".repeat(width));
-    write_row(
-        out,
-        [
-            &rules[0], &rules[1], &rules[2], &rules[3], &rules[4], "----",
-        ],
-    )?;
-    for row in &rows {
-        write_row(out, [&row[0], &row[1], &row[2], &row[3], &row[4], &row[5]])?;
-    }
-
-    if let Some(cursor) = &page.next_cursor {
-        writeln!(out)?;
-        writeln!(out, "Next page: --cursor {cursor}")?;
-    }
-    Ok(())
+/// Tasks as a listing, the free-text column last.
+fn tasks_listing(page: &TaskPage) -> Listing {
+    let columns = ["ID", "STATUS", "DUE", "ASSIGNEE", "CONTAINER", "TEXT"];
+    let rows = page.results.iter().map(|t| {
+        let container = t.container();
+        vec![
+            Cell::new(&t.id),
+            Cell::new(&t.status),
+            Cell::optional(t.due_at.as_deref()),
+            Cell::optional(t.assigned_to.as_deref()),
+            Cell::optional((container != "-").then_some(container)),
+            Cell::new(&t.text),
+        ]
+    });
+    let next = page.next_cursor.as_ref();
+    Listing::new(Table::new(columns).rows(rows))
+        .empty_text("No tasks found.")
+        .maybe_note(next.map(|cursor| format!("Next page: --cursor {cursor}")))
 }
 
 /// Shows one Confluence task.
@@ -254,14 +214,12 @@ async fn run_get(
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let task = api.get_task(id).await?;
-    if write_output(&task, output, out)? {
-        return Ok(());
-    }
-    write_task_fields(&task, out)
+    write_listing(&task, output, out, || task_listing(&task))
 }
 
-/// Writes one task as `Field: value` lines, skipping fields it lacks.
-fn write_task_fields(task: &ConfluenceTask, out: &mut (dyn Write + Send)) -> Result<()> {
+/// One task: `Field: value` lines in `table`, and a row per field in `csv`
+/// and `plain`, skipping the fields it lacks.
+fn task_listing(task: &ConfluenceTask) -> Listing {
     let fields = [
         ("ID", Some(task.id.as_str())),
         ("Status", Some(task.status.as_str())),
@@ -278,12 +236,16 @@ fn write_task_fields(task: &ConfluenceTask, out: &mut (dyn Write + Send)) -> Res
         ("Completed", task.completed_at.as_deref()),
         ("Updated", task.updated_at.as_deref()),
     ];
-    for (name, value) in fields {
-        if let Some(value) = value {
-            writeln!(out, "{name}: {value}")?;
-        }
-    }
-    Ok(())
+    let present = || {
+        fields
+            .iter()
+            .filter_map(|(name, value)| value.map(|value| (*name, value)))
+    };
+    let lines: Vec<String> = present()
+        .map(|(name, value)| format!("{name}: {value}\n"))
+        .collect();
+    let text = lines.concat();
+    Listing::new(Table::fields(present())).text(text)
 }
 
 /// Completes or reopens one task.

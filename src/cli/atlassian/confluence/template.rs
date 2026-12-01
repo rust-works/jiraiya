@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_template::{ConfluenceTemplatePage, TemplateFormat, TemplateKind};
-use crate::cli::atlassian::format::{format_columns, output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 
@@ -91,38 +91,28 @@ async fn run_list(api: &ConfluenceApi, cmd: &ListCommand) -> Result<()> {
             cmd.limit,
         )
         .await?;
-    if output_as(&page, &cmd.output)? {
-        return Ok(());
-    }
-    print!("{}", templates_table(&page));
-    Ok(())
+    print_listing(&page, &cmd.output, || templates_listing(&page))
 }
 
-/// The templates of `page` as a table, with the cursor of the next page.
-fn templates_table(page: &ConfluenceTemplatePage) -> String {
-    if page.results.is_empty() {
-        return "No templates found.\n".to_string();
-    }
-    let rows: Vec<Vec<String>> = page
-        .results
-        .iter()
-        .map(|t| {
-            vec![
-                t.id.clone(),
-                t.name.clone(),
-                t.space_key
-                    .clone()
-                    .unwrap_or_else(|| "(global)".to_string()),
-                t.labels.join(","),
-                t.description.clone(),
-            ]
-        })
-        .collect();
-    let mut table = format_columns(&["ID", "NAME", "SPACE", "LABELS", "DESCRIPTION"], &rows);
-    if let Some(cursor) = &page.next_cursor {
-        table.push_str(&format!("\nNext page: --cursor {cursor}\n"));
-    }
-    table
+/// The templates of `page` as a listing, with the cursor of the next page.
+fn templates_listing(page: &ConfluenceTemplatePage) -> Listing {
+    let rows = page.results.iter().map(|t| {
+        let space = t.space_key.as_deref();
+        vec![
+            Cell::new(&t.id),
+            Cell::new(&t.name),
+            Cell::new(space.unwrap_or_default()).shown_as(space.unwrap_or("(global)")),
+            Cell::new(t.labels.join(",")),
+            Cell::new(&t.description),
+        ]
+    });
+    let table = Table::new(["ID", "NAME", "SPACE", "LABELS", "DESCRIPTION"])
+        .full_rule()
+        .rows(rows);
+    let next = page.next_cursor.as_ref();
+    Listing::new(table)
+        .empty_text("No templates found.")
+        .maybe_note(next.map(|cursor| format!("Next page: --cursor {cursor}")))
 }
 
 /// Prints a Confluence template's body.
@@ -220,7 +210,12 @@ mod tests {
             next_cursor: Some("2".to_string()),
         };
         assert_eq!(
-            templates_table(&page),
+            templates_listing(&page).csv_view(),
+            "ID,NAME,SPACE,LABELS,DESCRIPTION\r\n1,Template 1,ENG,\"a,b\",About it\r\n\
+             22,Template 22,,,About it\r\n"
+        );
+        assert_eq!(
+            templates_listing(&page).table_view(),
             "ID  NAME         SPACE     LABELS  DESCRIPTION\n\
              --  -----------  --------  ------  -----------\n\
              1   Template 1   ENG       a,b     About it\n\
@@ -231,7 +226,10 @@ mod tests {
             results: vec![],
             next_cursor: None,
         };
-        assert_eq!(templates_table(&empty), "No templates found.\n");
+        assert_eq!(
+            templates_listing(&empty).table_view(),
+            "No templates found.\n"
+        );
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use std::io::{self, BufRead, Write};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{named_by_user_name, JiraVotes};
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{write_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -71,10 +71,7 @@ async fn run_list(
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
     let votes = client.get_votes(key).await?;
-    if output_as(&votes, output)? {
-        return Ok(());
-    }
-    print_votes(&votes, writer)
+    write_listing(&votes, output, writer, || votes_listing(&votes))
 }
 
 /// Adds your vote to an issue.
@@ -176,61 +173,53 @@ impl RemoveCommand {
     }
 }
 
-/// Prints the votes as a summary line and a table of the voters listed.
-fn print_votes(votes: &JiraVotes, writer: &mut (dyn Write + Send)) -> Result<()> {
+/// An issue's votes: `table` shows a summary line and a table of the voters
+/// listed; `csv` and `plain` show those voters, and the summary as a footnote.
+fn votes_listing(votes: &JiraVotes) -> Listing {
     let yours = if votes.has_voted {
         "you have voted"
     } else {
         "you have not voted"
     };
-    writeln!(writer, "{} vote(s); {yours}.", votes.votes)?;
+    let summary = format!("{} vote(s); {yours}.", votes.votes);
 
-    if !votes.voters.is_empty() {
-        let name_width = votes
+    let heading = if named_by_user_name(
+        votes
             .voters
             .iter()
-            .map(|v| v.display_name.chars().count())
-            .max()
-            .unwrap_or(4)
-            .max(4);
-        let heading = if named_by_user_name(
-            votes
-                .voters
-                .iter()
-                .map(|v| (v.account_id.as_str(), v.name.as_deref())),
-        ) {
-            "USERNAME"
-        } else {
-            "ACCOUNT ID"
-        };
-        writeln!(writer)?;
-        writeln!(writer, "{:<name_width$}  {heading}", "NAME")?;
-        writeln!(
-            writer,
-            "{:<name_width$}  {}",
-            "-".repeat(name_width),
-            "-".repeat(heading.len())
-        )?;
-        for voter in &votes.voters {
-            writeln!(
-                writer,
-                "{:<name_width$}  {}",
-                voter.display_name,
-                voter.id()
-            )?;
-        }
-    }
+            .map(|v| (v.account_id.as_str(), v.name.as_deref())),
+    ) {
+        "USERNAME"
+    } else {
+        "ACCOUNT ID"
+    };
+    let rows = votes
+        .voters
+        .iter()
+        .map(|voter| vec![Cell::new(&voter.display_name), Cell::new(voter.id())]);
+    let table = Table::new(["NAME", heading]).rows(rows);
 
     let listed = votes.voters.len();
-    if listed < votes.votes as usize {
-        writeln!(
-            writer,
-            "\nJira listed {listed} of the {} voter(s): it shows voters only to users allowed \
-             to see them.",
+    let hidden = (listed < votes.votes as usize).then(|| {
+        format!(
+            "Jira listed {listed} of the {} voter(s): it shows voters only to users allowed to \
+             see them.",
             votes.votes
-        )?;
+        )
+    });
+
+    let mut text = format!("{summary}\n");
+    if !votes.voters.is_empty() {
+        text.push('\n');
+        text.push_str(&table.text());
     }
-    Ok(())
+    if let Some(hidden) = &hidden {
+        text.push_str(&format!("\n{hidden}\n"));
+    }
+    Listing::new(table)
+        .text(text)
+        .note(summary)
+        .maybe_note(hidden)
 }
 
 #[cfg(test)]
@@ -238,6 +227,7 @@ fn print_votes(votes: &JiraVotes, writer: &mut (dyn Write + Send)) -> Result<()>
 mod tests {
     use super::*;
     use crate::atlassian::jira_types::JiraUser;
+    use crate::cli::atlassian::format::Columnar;
     use crate::test_support::failing_io::FailingWriter;
 
     const VOTES_PATH: &str = "/rest/api/3/issue/PROJ-1/votes";
@@ -282,15 +272,13 @@ mod tests {
     }
 
     fn printed(votes: &JiraVotes) -> String {
-        let mut out = Vec::new();
-        print_votes(votes, &mut out).unwrap();
-        String::from_utf8(out).unwrap()
+        votes_listing(votes).table_view()
     }
 
-    // -- print_votes ----------------------------------------------------
+    // -- votes_listing --------------------------------------------------
 
     #[test]
-    fn print_votes_without_votes() {
+    fn votes_listing_without_votes() {
         let out = printed(&JiraVotes {
             votes: 0,
             has_voted: false,
@@ -300,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn print_votes_lists_the_voters() {
+    fn votes_listing_lists_the_voters() {
         let out = printed(&JiraVotes {
             votes: 2,
             has_voted: true,
@@ -320,7 +308,7 @@ mod tests {
     /// The name column is as wide as the longest name in characters, not
     /// bytes.
     #[test]
-    fn print_votes_sizes_names_by_characters() {
+    fn votes_listing_sizes_names_by_characters() {
         let out = printed(&JiraVotes {
             votes: 1,
             has_voted: false,
@@ -334,7 +322,7 @@ mod tests {
     /// Jira hides voters from users not allowed to see them; the count is
     /// not presented as if nobody voted.
     #[test]
-    fn print_votes_says_when_voters_are_hidden() {
+    fn votes_listing_says_when_voters_are_hidden() {
         let out = printed(&JiraVotes {
             votes: 3,
             has_voted: false,
@@ -348,28 +336,34 @@ mod tests {
         );
     }
 
-    /// Every write of the summary, the table and the hidden-voters note
-    /// reports its failure.
     #[test]
-    fn print_votes_propagates_every_failed_write() {
-        use crate::test_support::failing_io::assert_every_write_failure_propagates;
+    fn votes_listing_shows_the_voters_as_rows_and_the_summary_apart() {
         let votes = JiraVotes {
             votes: 3,
             has_voted: true,
             voters: vec![voter("Alice", "abc123")],
         };
-        assert_every_write_failure_propagates(|writer| print_votes(&votes, writer));
+        let (rows, notes) = votes_listing(&votes).rendered(Columnar::Csv);
+        assert_eq!(rows, "NAME,ACCOUNT ID\r\nAlice,abc123\r\n");
+        assert_eq!(
+            notes,
+            "3 vote(s); you have voted.\nJira listed 1 of the 3 voter(s): it shows voters only \
+             to users allowed to see them.\n"
+        );
     }
 
     #[test]
-    fn print_votes_propagates_a_failed_write() {
+    fn votes_listing_propagates_a_failed_write() {
         let votes = JiraVotes {
             votes: 1,
             has_voted: true,
             voters: vec![voter("Alice", "abc123")],
         };
-        let err = print_votes(&votes, &mut FailingWriter).unwrap_err();
-        assert!(err.to_string().contains("simulated write failure"));
+        let err = write_listing(&votes, &OutputFormat::Table, &mut FailingWriter, || {
+            votes_listing(&votes)
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("simulated write failure"));
     }
 
     // -- run_list -------------------------------------------------------
@@ -393,7 +387,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_list_json_output_writes_nothing_to_the_table_writer() {
+    async fn run_list_writes_json_to_the_writer() {
         let server = wiremock::MockServer::start().await;
         mount_votes(&server, 1, false).await;
         let mut out = Vec::new();
@@ -405,7 +399,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(out.is_empty());
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["votes"], 1);
     }
 
     #[tokio::test]
@@ -727,7 +722,7 @@ mod tests {
 
     /// Server and Data Center voters have a user name and no account ID.
     #[test]
-    fn print_votes_names_server_voters_by_user_name() {
+    fn votes_listing_names_server_voters_by_user_name() {
         let fred = JiraUser {
             name: Some("fred".to_string()),
             ..voter("Fred", "")

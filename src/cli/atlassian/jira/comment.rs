@@ -9,7 +9,9 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityChange};
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
+use crate::cli::atlassian::format::{
+    print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::atlassian::jira::visibility::{
     self, check_visibility_applied, Caller, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
@@ -252,11 +254,7 @@ async fn run_list_comments(
     output: &OutputFormat,
 ) -> Result<()> {
     let comments = client.get_comments(key, limit).await?;
-    if output_as(&comments, output)? {
-        return Ok(());
-    }
-    print_comments(&comments);
-    Ok(())
+    print_listing(&comments, output, || comments_listing(&comments))
 }
 
 /// Posts a comment to an issue, restricted when `visibility` is given.
@@ -345,9 +343,21 @@ async fn run_edit_comment(
     Ok(())
 }
 
-/// Prints comments in a readable format.
-fn print_comments(comments: &[JiraComment]) {
-    print!("{}", render_comments(comments));
+/// The comments as a listing: `table` shows a block for each; `csv` and
+/// `plain` show a row for each, with the whole body.
+fn comments_listing(comments: &[JiraComment]) -> Listing {
+    let columns = ["ID", "AUTHOR", "CREATED", "RESTRICTED TO", "BODY"];
+    let rows = comments.iter().map(|comment| {
+        let restriction = comment.visibility.as_ref().map(ToString::to_string);
+        vec![
+            Cell::new(&comment.id),
+            Cell::new(&comment.author),
+            Cell::new(&comment.created),
+            Cell::new(restriction.unwrap_or_default()),
+            Cell::new(format_comment_body(&comment.body_adf)),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows)).text(render_comments(comments))
 }
 
 /// Renders comments for display. Each header leads with the comment ID, which
@@ -431,46 +441,67 @@ mod tests {
     // ── print_comments ─────────────────────────────────────────────
 
     #[test]
-    fn print_comments_empty() {
-        print_comments(&[]);
+    fn comments_listing_without_comments() {
+        let listing = comments_listing(&[]);
+        assert_eq!(listing.table_view(), "No comments.\n");
+        assert_eq!(
+            listing.csv_view(),
+            "ID,AUTHOR,CREATED,RESTRICTED TO,BODY\r\n"
+        );
     }
 
     #[test]
-    fn print_comments_with_adf_body() {
+    fn comments_listing_with_adf_body() {
         let adf = serde_json::json!({
             "version": 1,
             "type": "doc",
             "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Hello world"}]}]
         });
         let comments = vec![sample_comment("1", "Alice", Some(adf))];
-        print_comments(&comments);
+        assert_eq!(
+            comments_listing(&comments).plain_view(),
+            "1\tAlice\t2026-04-01T10:30:00.000+0000\t\tHello world\n"
+        );
     }
 
     #[test]
-    fn print_comments_with_null_body() {
+    fn comments_listing_with_null_body() {
         let comments = vec![sample_comment("1", "Bob", None)];
-        print_comments(&comments);
+        assert!(comments_listing(&comments).table_view().contains("[empty]"));
     }
 
     #[test]
-    fn print_comments_with_invalid_adf() {
+    fn comments_listing_with_invalid_adf() {
         let invalid = serde_json::json!({"not": "adf"});
         let comments = vec![sample_comment("1", "Carol", Some(invalid))];
-        print_comments(&comments);
+        assert!(comments_listing(&comments)
+            .csv_view()
+            .ends_with(",[ADF content]\r\n"));
     }
 
     #[test]
-    fn print_comments_multiple() {
+    fn comments_listing_orders_its_columns() {
         let adf = serde_json::json!({
             "version": 1,
             "type": "doc",
-            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "First"}]}]
+            "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "First, \"quoted\""}]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "Second"}]}
+            ]
         });
         let comments = vec![
             sample_comment("1", "Alice", Some(adf)),
             sample_comment("2", "Bob", None),
         ];
-        print_comments(&comments);
+        let listing = comments_listing(&comments);
+        assert_eq!(
+            listing.csv_view(),
+            "ID,AUTHOR,CREATED,RESTRICTED TO,BODY\r\n\
+             1,Alice,2026-04-01T10:30:00.000+0000,,\"First, \"\"quoted\"\"\n\nSecond\"\r\n\
+             2,Bob,2026-04-01T10:30:00.000+0000,,[empty]\r\n"
+        );
+        // A body's line breaks do not break a plain row.
+        assert_eq!(listing.plain_view().lines().count(), 2);
     }
 
     #[test]

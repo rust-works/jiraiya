@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{JiraField, JiraFieldOption};
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Manages JIRA field definitions and options.
@@ -94,11 +94,7 @@ async fn run_list_fields(
 ) -> Result<()> {
     let fields = client.get_fields().await?;
     let filtered = filter_fields(&fields, search);
-    if output_as(&filtered, output)? {
-        return Ok(());
-    }
-    print_fields(&filtered);
-    Ok(())
+    print_listing(&filtered, output, || fields_listing(&filtered))
 }
 
 /// Fetches and displays options for a custom field.
@@ -109,11 +105,7 @@ async fn run_field_options(
     output: &OutputFormat,
 ) -> Result<()> {
     let options = client.get_field_options(field_id, context_id).await?;
-    if output_as(&options, output)? {
-        return Ok(());
-    }
-    print_options(&options);
-    Ok(())
+    print_listing(&options, output, || options_listing(&options))
 }
 
 /// Filters fields by a case-insensitive substring match on the name.
@@ -130,94 +122,45 @@ fn filter_fields<'a>(fields: &'a [JiraField], search: Option<&str>) -> Vec<&'a J
     }
 }
 
-/// Prints fields as a formatted table.
-fn print_fields(fields: &[&JiraField]) {
-    if fields.is_empty() {
-        println!("No fields found.");
-        return;
-    }
-
-    let id_width = fields.iter().map(|f| f.id.len()).max().unwrap_or(2).max(2);
-    let type_width = fields
-        .iter()
-        .filter_map(|f| f.schema_type.as_ref().map(String::len))
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    println!(
-        "{:<id_width$}  {:<6}  {:<type_width$}  NAME",
-        "ID", "CUSTOM", "TYPE"
-    );
-    let name_sep = "-".repeat(4);
-    println!(
-        "{:<id_width$}  {:<6}  {:<type_width$}  {name_sep}",
-        "-".repeat(id_width),
-        "-".repeat(6),
-        "-".repeat(type_width),
-    );
-
-    for field in fields {
-        let custom = if field.custom { "yes" } else { "no" };
-        let schema = field.schema_type.as_deref().unwrap_or("-");
-        println!(
-            "{:<id_width$}  {:<6}  {:<type_width$}  {}",
-            field.id, custom, schema, field.name
-        );
-    }
+/// The field definitions as a listing.
+fn fields_listing(fields: &[&JiraField]) -> Listing {
+    let rows = fields.iter().map(|field| {
+        vec![
+            Cell::new(&field.id),
+            Cell::new(if field.custom { "yes" } else { "no" }),
+            Cell::optional(field.schema_type.as_deref()),
+            Cell::new(&field.name),
+        ]
+    });
+    Listing::new(Table::new(["ID", "CUSTOM", "TYPE", "NAME"]).rows(rows))
+        .empty_text("No fields found.")
 }
 
-/// Prints field options as a formatted table.
-fn print_options(options: &[JiraFieldOption]) {
-    print!("{}", format_options(options));
-}
-
-/// Formats field options as a table. A disabled option's value ends with
-/// `(disabled)`, and a `PARENT` column, holding a cascading-select child's
+/// The field options as a listing. A `PARENT` column, showing each child's
 /// parent value (or `id <ID>` for a parent not in the listing), appears
 /// when any option has a parent.
-fn format_options(options: &[JiraFieldOption]) -> String {
-    if options.is_empty() {
-        return "No options found.\n".to_string();
-    }
-
-    let parent_of = |o: &JiraFieldOption| -> String {
-        o.parent_value
-            .clone()
-            .or_else(|| o.parent_id.as_ref().map(|id| format!("id {id}")))
-            .unwrap_or_else(|| "-".to_string())
-    };
+fn options_listing(options: &[JiraFieldOption]) -> Listing {
     let with_parents = options.iter().any(|o| o.parent_id.is_some());
-
-    let id_width = options.iter().map(|o| o.id.len()).max().unwrap_or(2).max(2);
-    let parent_width = options
-        .iter()
-        .map(|o| parent_of(o).chars().count())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-
-    let mut table = String::new();
-    let mut row = |id: &str, parent: &str, value: &str| {
-        let line = if with_parents {
-            format!("{id:<id_width$}  {parent:<parent_width$}  {value}")
-        } else {
-            format!("{id:<id_width$}  {value}")
-        };
-        table.push_str(&line);
-        table.push('\n');
-    };
-    row("ID", "PARENT", "VALUE");
-    row(&"-".repeat(id_width), &"-".repeat(parent_width), "-----");
-    for option in options {
-        let value = if option.disabled {
-            format!("{} (disabled)", option.value)
-        } else {
-            option.value.clone()
-        };
-        row(&option.id, &parent_of(option), &value);
+    let mut columns = vec![Column::new("ID")];
+    if with_parents {
+        columns.push(Column::new("PARENT"));
     }
-    table
+    columns.push(Column::new("VALUE"));
+    let rows = options.iter().map(|option| {
+        let mut row = vec![Cell::new(&option.id)];
+        if with_parents {
+            row.push(Cell::optional(option.parent_value.clone().or_else(|| {
+                option.parent_id.as_ref().map(|id| format!("id {id}"))
+            })));
+        }
+        row.push(if option.disabled {
+            Cell::new(format!("{} (disabled)", option.value))
+        } else {
+            Cell::new(&option.value)
+        });
+        row
+    });
+    Listing::new(Table::new(columns).rows(rows)).empty_text("No options found.")
 }
 
 #[cfg(test)]
@@ -289,67 +232,60 @@ mod tests {
     // ── print_fields ───────────────────────────────────────────────
 
     #[test]
-    fn print_fields_empty() {
-        print_fields(&[]);
+    fn fields_listing_without_fields() {
+        assert_eq!(fields_listing(&[]).table_view(), "No fields found.\n");
     }
 
     #[test]
-    fn print_fields_with_data() {
+    fn fields_listing_orders_its_columns() {
         let fields = [
             sample_field("summary", "Summary", false, Some("string")),
             sample_field("customfield_10001", "Story Points", true, Some("number")),
         ];
         let refs: Vec<&JiraField> = fields.iter().collect();
-        print_fields(&refs);
+        assert_eq!(
+            fields_listing(&refs).csv_view(),
+            "ID,CUSTOM,TYPE,NAME\r\nsummary,no,string,Summary\r\n\
+             customfield_10001,yes,number,Story Points\r\n"
+        );
     }
 
     #[test]
-    fn print_fields_no_schema() {
+    fn fields_listing_without_a_schema() {
         let fields = [sample_field("labels", "Labels", false, None)];
         let refs: Vec<&JiraField> = fields.iter().collect();
-        print_fields(&refs);
-    }
-
-    #[test]
-    fn print_fields_richtext() {
-        let fields = [sample_field_full(
-            "customfield_10088",
-            "Acceptance Criteria",
-            true,
-            Some("richtext"),
-            Some("com.atlassian.jira.plugin.system.customfieldtypes:textarea"),
-        )];
-        let refs: Vec<&JiraField> = fields.iter().collect();
-        print_fields(&refs);
+        assert_eq!(
+            fields_listing(&refs).table_view(),
+            "ID      CUSTOM  TYPE  NAME\n------  ------  ----  ----\n\
+             labels  no      -     Labels\n"
+        );
     }
 
     // ── print_options ──────────────────────────────────────────────
 
     #[test]
-    fn print_options_empty() {
-        print_options(&[]);
-    }
-
-    #[test]
-    fn print_options_with_data() {
+    fn options_listing_orders_its_columns() {
         let options = vec![
             sample_option("1", "High"),
             sample_option("2", "Medium"),
             sample_option("3", "Low"),
         ];
-        print_options(&options);
+        assert_eq!(
+            options_listing(&options).csv_view(),
+            "ID,VALUE\r\n1,High\r\n2,Medium\r\n3,Low\r\n"
+        );
     }
 
     #[test]
     fn format_options_empty() {
-        assert_eq!(format_options(&[]), "No options found.\n");
+        assert_eq!(options_listing(&[]).table_view(), "No options found.\n");
     }
 
     #[test]
     fn format_options_plain_select_has_no_parent_column() {
         let options = vec![sample_option("1", "High"), sample_option("22", "Low")];
         assert_eq!(
-            format_options(&options),
+            options_listing(&options).table_view(),
             "ID  VALUE\n\
              --  -----\n\
              1   High\n\
@@ -363,7 +299,7 @@ mod tests {
         retired.disabled = true;
         let options = vec![sample_option("1", "Current"), retired];
         assert_eq!(
-            format_options(&options),
+            options_listing(&options).table_view(),
             "ID  VALUE\n\
              --  -----\n\
              1   Current\n\
@@ -382,7 +318,7 @@ mod tests {
         orphan.disabled = true;
         let options = vec![sample_option("1", "Australia"), child, orphan];
         assert_eq!(
-            format_options(&options),
+            options_listing(&options).table_view(),
             "ID  PARENT     VALUE\n\
              --  ---------  -----\n\
              1   -          Australia\n\

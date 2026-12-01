@@ -8,7 +8,7 @@ use std::io::{self, BufRead, Write};
 use crate::atlassian::confluence_api::{label_names, ConfluenceApi, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_types::{ConfluenceContentType, ConfluenceLabel};
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -95,11 +95,7 @@ async fn run_list(
 
 /// Formats and displays labels in the requested output format.
 fn display_labels(labels: &Vec<ConfluenceLabel>, output: &OutputFormat) -> Result<()> {
-    if output_as(labels, output)? {
-        return Ok(());
-    }
-    print_labels(labels);
-    Ok(())
+    print_listing(labels, output, || labels_listing(labels))
 }
 
 /// Adds labels to a Confluence page or blog post.
@@ -276,39 +272,14 @@ impl RemoveCommand {
     }
 }
 
-/// Prints labels as a formatted table.
-fn print_labels(labels: &[crate::atlassian::confluence_types::ConfluenceLabel]) {
-    if labels.is_empty() {
-        println!("No labels found.");
-        return;
-    }
-
-    let name_width = labels
+/// Labels as a listing.
+fn labels_listing(labels: &[crate::atlassian::confluence_types::ConfluenceLabel]) -> Listing {
+    let rows = labels
         .iter()
-        .map(|l| l.name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let prefix_width = labels
-        .iter()
-        .map(|l| l.prefix.len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-
-    println!("{:<name_width$}  {:<prefix_width$}", "NAME", "PREFIX");
-    println!(
-        "{:<name_width$}  {:<prefix_width$}",
-        "-".repeat(name_width),
-        "-".repeat(prefix_width),
-    );
-
-    for label in labels {
-        println!(
-            "{:<name_width$}  {:<prefix_width$}",
-            label.name, label.prefix
-        );
-    }
+        .map(|label| vec![Cell::new(&label.name), Cell::new(&label.prefix)]);
+    // The rule spans the prefixes, the last column.
+    Listing::new(Table::new(["NAME", "PREFIX"]).full_rule().rows(rows))
+        .empty_text("No labels found.")
 }
 
 #[cfg(test)]
@@ -395,17 +366,26 @@ mod tests {
     // ── print_labels ──────────────────────────────────────────────
 
     #[test]
-    fn print_labels_empty() {
-        print_labels(&[]);
+    fn labels_listing_without_labels() {
+        assert_eq!(labels_listing(&[]).table_view(), "No labels found.\n");
     }
 
     #[test]
-    fn print_labels_with_entries() {
+    fn labels_listing_orders_its_columns() {
         let labels = vec![
             sample_label("1", "architecture", "global"),
             sample_label("2", "draft", "global"),
         ];
-        print_labels(&labels);
+        let listing = labels_listing(&labels);
+        assert_eq!(
+            listing.csv_view(),
+            "NAME,PREFIX\r\narchitecture,global\r\ndraft,global\r\n"
+        );
+        assert_eq!(
+            listing.table_view(),
+            "NAME          PREFIX\n------------  ------\narchitecture  global\n\
+             draft         global\n"
+        );
     }
 
     // ── print confirmations ───────────────────────────────────────

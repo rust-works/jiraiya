@@ -322,6 +322,89 @@ mod tests {
         );
     }
 
+    /// Every listing that takes `-o table` takes `csv` and `plain`: each
+    /// `--output` with named formats offers the whole shared set, and each
+    /// `list` or `search` command has it, so a new listing cannot be missed.
+    #[test]
+    fn every_listing_takes_every_output_format() {
+        use crate::cli::format::OutputFormat;
+        use clap::{CommandFactory, ValueEnum};
+
+        // `log` prints records as lines, in formats of its own.
+        const OWN_FORMATS: [&str; 1] = ["jiraiya log"];
+        // Prints the ids of the embedded resources, one per line.
+        const UNFORMATTED: [&str; 1] = ["jiraiya resources list"];
+
+        /// Every command's path, whether it runs something, and the formats
+        /// its `-o`/`--output` names, if it has that flag.
+        fn walk(
+            cmd: &clap::Command,
+            path: &str,
+            out: &mut Vec<(String, bool, Option<Vec<String>>)>,
+        ) {
+            let formats = cmd
+                .get_arguments()
+                .filter(|a| a.get_long() == Some("output") || a.get_short() == Some('o'))
+                .map(|a| {
+                    a.get_possible_values()
+                        .iter()
+                        .map(|v| v.get_name().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .find(|values| !values.is_empty());
+            let subcommands: Vec<_> = cmd
+                .get_subcommands()
+                .filter(|s| s.get_name() != "help")
+                .collect();
+            out.push((path.to_string(), subcommands.is_empty(), formats));
+            for sub in subcommands {
+                walk(sub, &format!("{path} {}", sub.get_name()), out);
+            }
+        }
+
+        let shared: Vec<String> = OutputFormat::value_variants()
+            .iter()
+            .filter_map(ValueEnum::to_possible_value)
+            .map(|v| v.get_name().to_string())
+            .collect();
+        for format in ["table", "csv", "plain"] {
+            assert!(shared.iter().any(|f| f == format), "no `{format}` format");
+        }
+
+        let mut cmd = Cli::command();
+        cmd.build();
+        let mut all = Vec::new();
+        walk(&cmd, "jiraiya", &mut all);
+
+        let mut listings = 0;
+        for (path, leaf, formats) in &all {
+            if OWN_FORMATS.contains(&path.as_str()) {
+                continue;
+            }
+            if let Some(formats) = formats {
+                assert_eq!(
+                    formats, &shared,
+                    "`{path} --output` should take the shared output formats"
+                );
+                listings += 1;
+            }
+            let lists = path.ends_with(" list") || path.ends_with(" search");
+            if *leaf && lists && !UNFORMATTED.contains(&path.as_str()) {
+                assert!(
+                    formats.is_some(),
+                    "`{path}` lists something, so it should take `-o`"
+                );
+            }
+        }
+        assert!(listings >= 60, "only {listings} commands take `-o`");
+        for exception in OWN_FORMATS.iter().chain(&UNFORMATTED) {
+            assert!(
+                all.iter().any(|(path, _, _)| path == exception),
+                "`{exception}` is no longer a command"
+            );
+        }
+    }
+
     /// Generalises the #1420 audit: no subcommand anywhere in the tree may
     /// define an arg whose id collides with a root `global = true` arg. The
     /// failure mode is silent at parse time and only surfaces as a downcast

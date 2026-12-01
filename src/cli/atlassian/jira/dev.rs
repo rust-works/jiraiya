@@ -8,7 +8,7 @@ use crate::atlassian::jira_types::{
     JiraDevBranch, JiraDevCommit, JiraDevPullRequest, JiraDevRepository, JiraDevStatus,
     JiraDevStatusSummary,
 };
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 
@@ -87,238 +87,221 @@ async fn run_dev_status(
 ) -> Result<()> {
     if summary {
         let summary_data = client.get_dev_status_summary(key).await?;
-        if output_as(&summary_data, output)? {
-            return Ok(());
-        }
-        print_summary(key, &summary_data);
-        return Ok(());
+        return print_listing(&summary_data, output, || {
+            summary_listing(key, &summary_data)
+        });
     }
 
     let status = client.get_dev_status(key, data_type, app_type).await?;
-    if output_as(&status, output)? {
-        return Ok(());
-    }
-    print_dev_status(key, &status);
-    Ok(())
+    print_listing(&status, output, || dev_status_listing(key, &status))
 }
 
-/// Prints a development status summary as a formatted table.
-fn print_summary(key: &str, summary: &JiraDevStatusSummary) {
-    if summary.pullrequest.count == 0 && summary.branch.count == 0 && summary.repository.count == 0
-    {
-        println!("{key}: no development information.");
-        return;
-    }
+/// What `table` says of an issue with no linked development work.
+fn no_development(key: &str) -> String {
+    format!("{key}: no development information.\n")
+}
 
-    println!("{key}:");
-
+/// A development status summary: a count of each kind and its providers.
+fn summary_listing(key: &str, summary: &JiraDevStatusSummary) -> Listing {
     let rows = [
         ("pullrequest", &summary.pullrequest),
         ("branch", &summary.branch),
         ("repository", &summary.repository),
     ];
+    let columns = [
+        Column::new("TYPE"),
+        Column::new("COUNT").right(),
+        Column::new("PROVIDERS"),
+    ];
+    let table = Table::new(columns)
+        .indented(2)
+        .rows(rows.iter().map(|(name, count)| {
+            let providers = (!count.providers.is_empty()).then(|| {
+                // Show the display name, appending the instance-type identifier
+                // only when it differs (e.g. "Bitbucket Server (stash)"), so a
+                // provider whose name matches its key reads as plain "GitHub".
+                count
+                    .providers
+                    .iter()
+                    .map(|p| {
+                        if p.name == p.instance_type {
+                            p.name.clone()
+                        } else {
+                            format!("{} ({})", p.name, p.instance_type)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            vec![
+                Cell::new(*name),
+                Cell::new(count.count.to_string()),
+                Cell::optional(providers),
+            ]
+        }));
 
-    let type_w = rows.iter().map(|(t, _)| t.len()).max().unwrap_or(4).max(4);
-
-    println!("  {:<type_w$}  {:>5}  PROVIDERS", "TYPE", "COUNT");
-    println!(
-        "  {:<type_w$}  {:>5}  {}",
-        "-".repeat(type_w),
-        "-----",
-        "-".repeat(9),
-    );
-
-    for (name, count) in &rows {
-        let providers = if count.providers.is_empty() {
-            "-".to_string()
-        } else {
-            // Show the display name, appending the instance-type identifier
-            // only when it differs (e.g. "Bitbucket Server (stash)"), so a
-            // provider whose name matches its key reads as plain "GitHub".
-            count
-                .providers
-                .iter()
-                .map(|p| {
-                    if p.name == p.instance_type {
-                        p.name.clone()
-                    } else {
-                        format!("{} ({})", p.name, p.instance_type)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        println!("  {:<type_w$}  {:>5}  {}", name, count.count, providers);
-    }
+    let text = if rows.iter().all(|(_, count)| count.count == 0) {
+        no_development(key)
+    } else {
+        format!("{key}:\n{}", table.text())
+    };
+    Listing::new(table).text(text)
 }
 
-/// Prints development status as formatted tables.
-fn print_dev_status(key: &str, status: &JiraDevStatus) {
-    if status.pull_requests.is_empty()
-        && status.branches.is_empty()
-        && status.repositories.is_empty()
-    {
-        println!("{key}: no development information.");
-        return;
-    }
-
+/// An issue's development status: `table` shows a table for each kind it has;
+/// `csv` and `plain` show one table of them all, named in its `TYPE` column.
+fn dev_status_listing(key: &str, status: &JiraDevStatus) -> Listing {
+    let mut sections = Vec::new();
     if !status.pull_requests.is_empty() {
-        print_pull_requests(&status.pull_requests);
+        let table = pull_requests_table(&status.pull_requests);
+        sections.push(format!("Pull Requests:\n{}", table.text()));
     }
-
     if !status.branches.is_empty() {
-        if !status.pull_requests.is_empty() {
-            println!();
-        }
-        print_branches(&status.branches);
+        let table = branches_table(&status.branches);
+        sections.push(format!("Branches:\n{}", table.text()));
     }
-
     if !status.repositories.is_empty() {
-        if !status.pull_requests.is_empty() || !status.branches.is_empty() {
-            println!();
+        let table = repositories_table(&status.repositories);
+        sections.push(format!("Repositories:\n{}", table.text()));
+    }
+    let text = if sections.is_empty() {
+        no_development(key)
+    } else {
+        sections.join("\n")
+    };
+    Listing::new(combined_table(status)).text(text)
+}
+
+/// Every pull request, branch, repository and commit of `status` as one table,
+/// each row filling the columns its kind has.
+fn combined_table(status: &JiraDevStatus) -> Table {
+    const COLUMNS: [&str; 11] = [
+        "TYPE", "ID", "STATUS", "AUTHOR", "REPO", "SOURCE", "TARGET", "NAME", "COMMIT", "URL",
+        "MESSAGE",
+    ];
+    let row = |values: &[(&str, &str)]| -> Vec<Cell> {
+        COLUMNS
+            .iter()
+            .map(|column| {
+                let value = values.iter().find(|(name, _)| name == column);
+                Cell::new(value.map_or("", |(_, value)| value))
+            })
+            .collect()
+    };
+    let mut table = Table::new(COLUMNS);
+    for pr in &status.pull_requests {
+        table.push(row(&[
+            ("TYPE", "pullrequest"),
+            ("ID", &pr.id),
+            ("STATUS", &pr.status),
+            ("AUTHOR", pr.author.as_deref().unwrap_or_default()),
+            ("REPO", &pr.repository_name),
+            ("SOURCE", &pr.source_branch),
+            ("TARGET", &pr.destination_branch),
+            ("NAME", &pr.name),
+        ]));
+    }
+    for branch in &status.branches {
+        let commit = branch.last_commit.as_ref();
+        table.push(row(&[
+            ("TYPE", "branch"),
+            ("REPO", &branch.repository_name),
+            ("NAME", &branch.name),
+            ("COMMIT", commit.map_or("", |c| &c.display_id)),
+            ("URL", &branch.url),
+        ]));
+    }
+    for repo in &status.repositories {
+        table.push(row(&[
+            ("TYPE", "repository"),
+            ("NAME", &repo.name),
+            ("URL", &repo.url),
+        ]));
+        for commit in &repo.commits {
+            table.push(row(&[
+                ("TYPE", "commit"),
+                ("AUTHOR", commit.author.as_deref().unwrap_or_default()),
+                ("REPO", &repo.name),
+                ("COMMIT", &commit.display_id),
+                ("MESSAGE", &commit.message),
+            ]));
         }
-        print_repositories(&status.repositories);
     }
+    table
 }
 
-/// Prints pull requests as a formatted table.
-fn print_pull_requests(prs: &[JiraDevPullRequest]) {
-    let id_w = prs.iter().map(|p| p.id.len()).max().unwrap_or(2).max(2);
-    let status_w = prs.iter().map(|p| p.status.len()).max().unwrap_or(6).max(6);
-    let author_w = prs
-        .iter()
-        .map(|p| p.author.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    let repo_w = prs
-        .iter()
-        .map(|p| p.repository_name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let src_w = prs
-        .iter()
-        .map(|p| p.source_branch.len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    let dst_w = prs
-        .iter()
-        .map(|p| p.destination_branch.len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-
-    println!("Pull Requests:");
-    println!(
-        "  {:<id_w$}  {:<status_w$}  {:<author_w$}  {:<repo_w$}  {:<src_w$}  {:<dst_w$}  NAME",
-        "ID", "STATUS", "AUTHOR", "REPO", "SOURCE", "TARGET"
-    );
-    println!(
-        "  {:<id_w$}  {:<status_w$}  {:<author_w$}  {:<repo_w$}  {:<src_w$}  {:<dst_w$}  {}",
-        "-".repeat(id_w),
-        "-".repeat(status_w),
-        "-".repeat(author_w),
-        "-".repeat(repo_w),
-        "-".repeat(src_w),
-        "-".repeat(dst_w),
-        "-".repeat(4),
-    );
-
-    for pr in prs {
-        let author = pr.author.as_deref().unwrap_or("-");
-        println!(
-            "  {:<id_w$}  {:<status_w$}  {:<author_w$}  {:<repo_w$}  {:<src_w$}  {:<dst_w$}  {}",
-            pr.id,
-            pr.status,
-            author,
-            pr.repository_name,
-            pr.source_branch,
-            pr.destination_branch,
-            pr.name
-        );
-    }
+/// Pull requests as a table.
+fn pull_requests_table(prs: &[JiraDevPullRequest]) -> Table {
+    let columns = ["ID", "STATUS", "AUTHOR", "REPO", "SOURCE", "TARGET", "NAME"];
+    Table::new(columns).indented(2).rows(prs.iter().map(|pr| {
+        vec![
+            Cell::new(&pr.id),
+            Cell::new(&pr.status),
+            Cell::optional(pr.author.as_deref()),
+            Cell::new(&pr.repository_name),
+            Cell::new(&pr.source_branch),
+            Cell::new(&pr.destination_branch),
+            Cell::new(&pr.name),
+        ]
+    }))
 }
 
-/// Prints branches as a formatted table.
-fn print_branches(branches: &[JiraDevBranch]) {
-    let repo_w = branches
-        .iter()
-        .map(|b| b.repository_name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let name_w = branches
-        .iter()
-        .map(|b| b.name.len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    let commit_w = 7; // short SHA length
-
-    println!("Branches:");
-    println!(
-        "  {:<repo_w$}  {:<name_w$}  {:<commit_w$}  URL",
-        "REPO", "BRANCH", "COMMIT"
-    );
-    println!(
-        "  {:<repo_w$}  {:<name_w$}  {:<commit_w$}  {}",
-        "-".repeat(repo_w),
-        "-".repeat(name_w),
-        "-".repeat(commit_w),
-        "-".repeat(3),
-    );
-
-    for branch in branches {
-        let commit = branch
-            .last_commit
-            .as_ref()
-            .map_or("-", |c| c.display_id.as_str());
-        println!(
-            "  {:<repo_w$}  {:<name_w$}  {:<commit_w$}  {}",
-            branch.repository_name, branch.name, commit, branch.url
-        );
-    }
+/// Branches as a table.
+fn branches_table(branches: &[JiraDevBranch]) -> Table {
+    let columns = [
+        Column::new("REPO"),
+        Column::new("BRANCH"),
+        // The length of a short SHA.
+        Column::new("COMMIT").min_width(7),
+        Column::new("URL"),
+    ];
+    Table::new(columns)
+        .indented(2)
+        .rows(branches.iter().map(|branch| {
+            let commit = branch.last_commit.as_ref().map(|c| &c.display_id);
+            vec![
+                Cell::new(&branch.repository_name),
+                Cell::new(&branch.name),
+                Cell::optional(commit.map(String::as_str)),
+                Cell::new(&branch.url),
+            ]
+        }))
 }
 
-/// Prints repositories as a formatted table, including commits.
-fn print_repositories(repos: &[JiraDevRepository]) {
-    let name_w = repos.iter().map(|r| r.name.len()).max().unwrap_or(4).max(4);
-
-    println!("Repositories:");
-    println!("  {:<name_w$}  URL", "NAME");
-    println!("  {:<name_w$}  {}", "-".repeat(name_w), "-".repeat(3));
-
+/// Repositories as a table, each with its commits under it.
+fn repositories_table(repos: &[JiraDevRepository]) -> Table {
+    let mut table = Table::new(["NAME", "URL"]).indented(2);
     for repo in repos {
-        println!("  {:<name_w$}  {}", repo.name, repo.url);
-        if !repo.commits.is_empty() {
-            print_commits(&repo.commits);
-        }
+        let commits = if repo.commits.is_empty() {
+            String::new()
+        } else {
+            commits_table(&repo.commits).text()
+        };
+        table.push_with_detail(vec![Cell::new(&repo.name), Cell::new(&repo.url)], commits);
     }
+    table
 }
 
-/// Prints commits as a sub-table indented under a repository.
-fn print_commits(commits: &[JiraDevCommit]) {
-    let sha_w = 7; // short SHA
-    let author_w = commits
-        .iter()
-        .map(|c| c.author.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-
-    println!("    {:<sha_w$}  {:<author_w$}  MESSAGE", "SHA", "AUTHOR");
-
-    for commit in commits {
-        let author = commit.author.as_deref().unwrap_or("-");
-        // Truncate message to first line.
-        let msg = commit.message.lines().next().unwrap_or("");
-        println!(
-            "    {:<sha_w$}  {:<author_w$}  {}",
-            commit.display_id, author, msg
-        );
-    }
+/// Commits as the sub-table under their repository.
+fn commits_table(commits: &[JiraDevCommit]) -> Table {
+    let columns = [
+        // The length of a short SHA.
+        Column::new("SHA").min_width(7),
+        Column::new("AUTHOR"),
+        Column::new("MESSAGE"),
+    ];
+    Table::new(columns)
+        .indented(4)
+        .without_rule()
+        .rows(commits.iter().map(|commit| {
+            // The first line of the message stands for the whole.
+            let subject = commit.message.lines().next().unwrap_or("");
+            vec![
+                Cell::new(&commit.display_id),
+                Cell::optional(commit.author.as_deref()),
+                Cell::new(&commit.message).shown_as(subject),
+            ]
+        }))
 }
 
 #[cfg(test)]
@@ -393,57 +376,106 @@ mod tests {
     // ── print helpers ─────────────────────────────────────────────
 
     #[test]
-    fn print_dev_status_empty() {
+    fn dev_status_listing_without_development() {
         let status = JiraDevStatus {
             pull_requests: vec![],
             branches: vec![],
             repositories: vec![],
         };
-        print_dev_status("PROJ-1", &status);
+        let listing = dev_status_listing("PROJ-1", &status);
+        assert_eq!(
+            listing.table_view(),
+            "PROJ-1: no development information.\n"
+        );
+        assert_eq!(listing.plain_view(), "");
     }
 
     #[test]
-    fn print_dev_status_with_prs() {
+    fn dev_status_listing_with_prs() {
         let status = JiraDevStatus {
             pull_requests: vec![sample_pr()],
             branches: vec![],
             repositories: vec![],
         };
-        print_dev_status("PROJ-1", &status);
+        assert_eq!(
+            dev_status_listing("PROJ-1", &status).table_view(),
+            "Pull Requests:\n  \
+             ID   STATUS  AUTHOR    REPO      SOURCE     TARGET  NAME\n  \
+             ---  ------  --------  --------  ---------  ------  ----\n  \
+             #42  MERGED  John Doe  org/repo  fix-login  main    Fix login bug\n"
+        );
     }
 
     #[test]
-    fn print_dev_status_with_branches() {
+    fn dev_status_listing_with_branches() {
+        let mut bare = sample_branch();
+        bare.last_commit = None;
         let status = JiraDevStatus {
             pull_requests: vec![],
-            branches: vec![sample_branch()],
+            branches: vec![sample_branch(), bare],
             repositories: vec![],
         };
-        print_dev_status("PROJ-1", &status);
+        let table = dev_status_listing("PROJ-1", &status).table_view();
+        assert!(table.starts_with("Branches:\n  REPO "), "{table}");
+        assert!(
+            table.contains("feature/new-ui  abc123d  https://"),
+            "{table}"
+        );
+        assert!(
+            table.contains("feature/new-ui  -        https://"),
+            "{table}"
+        );
     }
 
     #[test]
-    fn print_dev_status_with_repositories() {
+    fn dev_status_listing_with_repositories() {
+        let mut empty = sample_repo();
+        empty.commits = vec![];
         let status = JiraDevStatus {
             pull_requests: vec![],
             branches: vec![],
-            repositories: vec![sample_repo()],
+            repositories: vec![sample_repo(), empty],
         };
-        print_dev_status("PROJ-1", &status);
+        assert_eq!(
+            dev_status_listing("PROJ-1", &status).table_view(),
+            "Repositories:\n  \
+             NAME      URL\n  \
+             --------  ---\n  \
+             org/repo  https://github.com/org/repo\n    \
+             SHA      AUTHOR    MESSAGE\n    \
+             abc123d  John Doe  Fix issue PROJ-123\n  \
+             org/repo  https://github.com/org/repo\n"
+        );
     }
 
     #[test]
-    fn print_dev_status_all_sections() {
+    fn dev_status_listing_puts_every_kind_in_one_table_of_rows() {
+        let mut repo = sample_repo();
+        repo.commits[0].message = "Subject\n\nBody, with a comma".to_string();
         let status = JiraDevStatus {
             pull_requests: vec![sample_pr()],
             branches: vec![sample_branch()],
-            repositories: vec![sample_repo()],
+            repositories: vec![repo],
         };
-        print_dev_status("PROJ-1", &status);
+        let listing = dev_status_listing("PROJ-1", &status);
+        let table = listing.table_view();
+        assert!(table.contains("\n\nBranches:\n"), "{table}");
+        assert!(table.contains("\n\nRepositories:\n"), "{table}");
+        // The table keeps a commit message to its first line.
+        assert!(table.ends_with("John Doe  Subject\n"), "{table}");
+        assert_eq!(
+            listing.csv_view(),
+            "TYPE,ID,STATUS,AUTHOR,REPO,SOURCE,TARGET,NAME,COMMIT,URL,MESSAGE\r\n\
+             pullrequest,#42,MERGED,John Doe,org/repo,fix-login,main,Fix login bug,,,\r\n\
+             branch,,,,org/repo,,,feature/new-ui,abc123d,\
+             https://github.com/org/repo/tree/feature/new-ui,\r\n\
+             repository,,,,,,,org/repo,,https://github.com/org/repo,\r\n\
+             commit,,,John Doe,org/repo,,,,abc123d,,\"Subject\n\nBody, with a comma\"\r\n"
+        );
     }
 
     #[test]
-    fn print_summary_empty() {
+    fn summary_listing_without_development() {
         let summary = JiraDevStatusSummary {
             pullrequest: JiraDevStatusCount {
                 count: 0,
@@ -458,11 +490,19 @@ mod tests {
                 providers: vec![],
             },
         };
-        print_summary("PROJ-1", &summary);
+        let listing = summary_listing("PROJ-1", &summary);
+        assert_eq!(
+            listing.table_view(),
+            "PROJ-1: no development information.\n"
+        );
+        assert_eq!(
+            listing.csv_view(),
+            "TYPE,COUNT,PROVIDERS\r\npullrequest,0,\r\nbranch,0,\r\nrepository,0,\r\n"
+        );
     }
 
     #[test]
-    fn print_summary_with_data() {
+    fn summary_listing_orders_its_columns() {
         let summary = JiraDevStatusSummary {
             pullrequest: JiraDevStatusCount {
                 count: 2,
@@ -483,13 +523,21 @@ mod tests {
                 ],
             },
         };
-        print_summary("PROJ-1", &summary);
-    }
-
-    #[test]
-    fn print_commits_table() {
-        let commits = vec![sample_commit()];
-        print_commits(&commits);
+        let listing = summary_listing("PROJ-1", &summary);
+        assert_eq!(
+            listing.table_view(),
+            "PROJ-1:\n  \
+             TYPE         COUNT  PROVIDERS\n  \
+             -----------  -----  ---------\n  \
+             pullrequest      2  GitHub\n  \
+             branch           1  GitHub\n  \
+             repository       1  GitHub, Bitbucket Server (stash)\n"
+        );
+        assert_eq!(
+            listing.plain_view(),
+            "pullrequest\t2\tGitHub\nbranch\t1\tGitHub\n\
+             repository\t1\tGitHub, Bitbucket Server (stash)\n"
+        );
     }
 
     // ── struct fields ─────────────────────────────────────────────

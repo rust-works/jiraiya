@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{ConfluenceUserGetResults, ConfluenceUserSearchResults};
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Confluence user operations.
@@ -67,66 +67,33 @@ async fn run_search(
     output: &OutputFormat,
 ) -> Result<()> {
     let result = client.search_confluence_users(query, limit).await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_user_results(&result);
-    Ok(())
+    print_listing(&result, output, || users_listing(&result))
 }
 
-/// Prints user search results as a formatted table.
-fn print_user_results(result: &ConfluenceUserSearchResults) {
-    if result.users.is_empty() {
-        println!("No users found.");
-        return;
-    }
+/// An empty table of Confluence users.
+fn user_columns() -> Table {
+    Table::new([
+        Column::new("ACCOUNT_ID").min_width(10),
+        Column::new("NAME"),
+        Column::new("EMAIL"),
+    ])
+}
 
-    // Calculate column widths
-    let id_width = result
-        .users
-        .iter()
-        .map(|u| u.account_id.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(10)
-        .max(10);
-    let name_width = result
-        .users
-        .iter()
-        .map(|u| u.display_name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    // Header
-    let email_sep = "-".repeat(5);
-    println!(
-        "{:<id_width$}  {:<name_width$}  EMAIL",
-        "ACCOUNT_ID", "NAME"
-    );
-    println!(
-        "{:<id_width$}  {:<name_width$}  {email_sep}",
-        "-".repeat(id_width),
-        "-".repeat(name_width),
-    );
-
-    // Rows
-    for user in &result.users {
-        let email = user.email.as_deref().unwrap_or("-");
-        let account_id = user.account_id.as_deref().unwrap_or("-");
-        println!(
-            "{:<id_width$}  {:<name_width$}  {email}",
-            account_id, user.display_name
-        );
-    }
-
-    // Pagination note
-    if result.total > result.users.len() as u32 {
-        println!(
-            "\nShowing {} of {} results.",
-            result.users.len(),
-            result.total
-        );
-    }
+/// User search results as a listing.
+fn users_listing(result: &ConfluenceUserSearchResults) -> Listing {
+    let rows = result.users.iter().map(|user| {
+        vec![
+            Cell::optional(user.account_id.as_deref()),
+            Cell::new(&user.display_name),
+            Cell::optional(user.email.as_deref()),
+        ]
+    });
+    let shown = result.users.len();
+    let more = (result.total > shown as u32)
+        .then(|| format!("Showing {shown} of {} results.", result.total));
+    Listing::new(user_columns().rows(rows))
+        .empty_text("No users found.")
+        .maybe_note(more)
 }
 
 /// Resolves Confluence account IDs to user records (the reverse of `search`).
@@ -158,60 +125,26 @@ async fn run_get(
     output: &OutputFormat,
 ) -> Result<()> {
     let result = client.get_confluence_users(account_ids).await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_user_get_results(&result);
-    Ok(())
+    print_listing(&result, output, || user_records_listing(&result))
 }
 
-/// Prints resolved Confluence user records as a formatted table.
-fn print_user_get_results(result: &ConfluenceUserGetResults) {
-    if result.users.is_empty() {
-        println!("No users resolved.");
-        return;
-    }
-
-    let id_width = result
-        .users
-        .iter()
-        .map(|u| u.account_id.len())
-        .max()
-        .unwrap_or(10)
-        .max(10);
-    let name_width = result
-        .users
-        .iter()
-        .map(|u| u.display_name.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    let email_sep = "-".repeat(5);
-    println!(
-        "{:<id_width$}  {:<name_width$}  EMAIL",
-        "ACCOUNT_ID", "NAME"
-    );
-    println!(
-        "{:<id_width$}  {:<name_width$}  {email_sep}",
-        "-".repeat(id_width),
-        "-".repeat(name_width),
-    );
-
-    for user in &result.users {
+/// Resolved Confluence user records as a listing.
+fn user_records_listing(result: &ConfluenceUserGetResults) -> Listing {
+    let rows = result.users.iter().map(|user| {
         // A failed lookup carries only account_id + error; surface the reason
         // in the NAME column so a table reader still sees what went wrong.
         let name = match (&user.display_name, &user.error) {
-            (Some(name), _) => name.clone(),
-            (None, Some(err)) => format!("({err})"),
-            (None, None) => "-".to_string(),
+            (Some(name), _) => Cell::new(name),
+            (None, Some(err)) => Cell::new(format!("({err})")),
+            (None, None) => Cell::optional(None::<String>),
         };
-        let email = user.email.as_deref().unwrap_or("-");
-        println!(
-            "{:<id_width$}  {:<name_width$}  {email}",
-            user.account_id, name
-        );
-    }
+        vec![
+            Cell::new(&user.account_id),
+            name,
+            Cell::optional(user.email.as_deref()),
+        ]
+    });
+    Listing::new(user_columns().rows(rows)).empty_text("No users resolved.")
 }
 
 #[cfg(test)]
@@ -244,16 +177,16 @@ mod tests {
     // ── print_user_results ────────────────────────────────────────
 
     #[test]
-    fn print_results_empty() {
+    fn users_listing_without_users() {
         let result = ConfluenceUserSearchResults {
             users: vec![],
             total: 0,
         };
-        print_user_results(&result);
+        assert_eq!(users_listing(&result).table_view(), "No users found.\n");
     }
 
     #[test]
-    fn print_results_with_users() {
+    fn users_listing_orders_its_columns() {
         let result = ConfluenceUserSearchResults {
             users: vec![
                 sample_user(Some("abc123"), "Alice Smith", Some("alice@example.com")),
@@ -261,29 +194,37 @@ mod tests {
             ],
             total: 2,
         };
-        print_user_results(&result);
+        assert_eq!(
+            users_listing(&result).csv_view(),
+            "ACCOUNT_ID,NAME,EMAIL\r\nabc123,Alice Smith,alice@example.com\r\n\
+             def456,Bob Jones,bob@example.com\r\n"
+        );
     }
 
     #[test]
-    fn print_results_with_missing_email() {
+    fn users_listing_with_missing_email() {
         let result = ConfluenceUserSearchResults {
             users: vec![sample_user(Some("abc123"), "Alice Smith", None)],
             total: 1,
         };
-        print_user_results(&result);
+        assert_eq!(
+            users_listing(&result).plain_view(),
+            "abc123\tAlice Smith\t\n"
+        );
     }
 
     #[test]
-    fn print_results_with_missing_account_id() {
+    fn users_listing_with_missing_account_id() {
         let result = ConfluenceUserSearchResults {
             users: vec![sample_user(None, "App User", None)],
             total: 1,
         };
-        print_user_results(&result);
+        let table = users_listing(&result).table_view();
+        assert!(table.ends_with("\n-           App User  -\n"), "{table}");
     }
 
     #[test]
-    fn print_results_with_pagination() {
+    fn users_listing_notes_further_results() {
         let result = ConfluenceUserSearchResults {
             users: vec![sample_user(
                 Some("abc123"),
@@ -292,7 +233,8 @@ mod tests {
             )],
             total: 50,
         };
-        print_user_results(&result);
+        let table = users_listing(&result).table_view();
+        assert!(table.ends_with("\nShowing 1 of 50 results.\n"), "{table}");
     }
 
     // ── UserSearchCommand struct ──────────────────────────────────
@@ -418,12 +360,13 @@ mod tests {
     }
 
     #[test]
-    fn print_get_results_empty() {
-        print_user_get_results(&ConfluenceUserGetResults { users: vec![] });
+    fn user_records_listing_without_users() {
+        let listing = user_records_listing(&ConfluenceUserGetResults { users: vec![] });
+        assert_eq!(listing.table_view(), "No users resolved.\n");
     }
 
     #[test]
-    fn print_get_results_with_users_and_error() {
+    fn user_records_listing_shows_a_failed_lookup_as_the_name() {
         let result = ConfluenceUserGetResults {
             users: vec![
                 sample_record("abc123", Some("Alice Smith"), None),
@@ -432,7 +375,10 @@ mod tests {
                 sample_record("noinfo", None, None),
             ],
         };
-        print_user_get_results(&result);
+        assert_eq!(
+            user_records_listing(&result).csv_view(),
+            "ACCOUNT_ID,NAME,EMAIL\r\nabc123,Alice Smith,\r\nbad,(HTTP 404),\r\nnoinfo,,\r\n"
+        );
     }
 
     #[tokio::test]

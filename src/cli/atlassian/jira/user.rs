@@ -7,7 +7,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{
     named_by_user_name, AssignableScope, JiraUserGetResults, JiraUserSearchResults,
 };
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 
@@ -76,61 +76,35 @@ async fn run_search(
     output: &OutputFormat,
 ) -> Result<()> {
     let result = client.search_jira_users(query, limit).await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_user_results(&result);
-    Ok(())
+    print_listing(&result, output, || users_listing(&result))
 }
 
-/// Prints JIRA user search results as a formatted table.
-fn print_user_results(result: &JiraUserSearchResults) {
-    if result.users.is_empty() {
-        println!("No users found.");
-        return;
-    }
+/// The columns of a user listing, the first headed for the identifier the
+/// site names users by.
+fn user_columns<'a>(users: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Table {
+    Table::new([
+        Column::new(id_heading(users)).min_width(10),
+        Column::new("NAME"),
+        Column::new("ACTIVE"),
+        Column::new("EMAIL"),
+    ])
+}
 
-    let heading = id_heading(
-        result
-            .users
-            .iter()
-            .map(|u| (u.account_id.as_str(), u.name.as_deref())),
-    );
-    let id_width = result
+/// JIRA user search results as a listing.
+fn users_listing(result: &JiraUserSearchResults) -> Listing {
+    let ids = result
         .users
         .iter()
-        .map(|u| u.id().len())
-        .max()
-        .unwrap_or(10)
-        .max(10);
-    let name_width = result
-        .users
-        .iter()
-        .map(|u| u.display_name.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    println!(
-        "{heading:<id_width$}  {:<name_width$}  ACTIVE  EMAIL",
-        "NAME"
-    );
-    println!(
-        "{:<id_width$}  {:<name_width$}  ------  -----",
-        "-".repeat(id_width),
-        "-".repeat(name_width),
-    );
-
-    for user in &result.users {
-        let name = user.display_name.as_deref().unwrap_or("-");
-        let email = user.email_address.as_deref().unwrap_or("-");
-        let active = if user.active { "yes" } else { "no" };
-        println!(
-            "{:<id_width$}  {:<name_width$}  {active:<6}  {email}",
-            user.id(),
-            name,
-        );
-    }
+        .map(|u| (u.account_id.as_str(), u.name.as_deref()));
+    let rows = result.users.iter().map(|user| {
+        vec![
+            Cell::new(user.id()),
+            Cell::optional(user.display_name.as_deref()),
+            Cell::new(if user.active { "yes" } else { "no" }),
+            Cell::optional(user.email_address.as_deref()),
+        ]
+    });
+    Listing::new(user_columns(ids).rows(rows)).empty_text("No users found.")
 }
 
 /// The heading of a user table's ID column: `ACCOUNT_ID`, or `USERNAME` for
@@ -212,11 +186,7 @@ async fn run_assignable(client: &AtlassianClient, cmd: &UserAssignableCommand) -
             cmd.limit,
         )
         .await?;
-    if output_as(&result, &cmd.output)? {
-        return Ok(());
-    }
-    print_user_results(&result);
-    Ok(())
+    print_listing(&result, &cmd.output, || users_listing(&result))
 }
 
 /// Resolves JIRA account IDs to user records (the reverse of `search`).
@@ -247,71 +217,32 @@ async fn run_get(
     output: &OutputFormat,
 ) -> Result<()> {
     let result = client.get_jira_users(account_ids).await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_user_get_results(&result);
-    Ok(())
+    print_listing(&result, output, || user_records_listing(&result))
 }
 
-/// Prints resolved JIRA user records as a formatted table.
-fn print_user_get_results(result: &JiraUserGetResults) {
-    if result.users.is_empty() {
-        println!("No users resolved.");
-        return;
-    }
-
-    let heading = id_heading(
-        result
-            .users
-            .iter()
-            .map(|u| (u.account_id.as_str(), u.name.as_deref())),
-    );
-    let id_width = result
+/// Resolved JIRA user records as a listing.
+fn user_records_listing(result: &JiraUserGetResults) -> Listing {
+    let ids = result
         .users
         .iter()
-        .map(|u| u.id().len())
-        .max()
-        .unwrap_or(10)
-        .max(10);
-    let name_width = result
-        .users
-        .iter()
-        .map(|u| u.display_name.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    println!(
-        "{heading:<id_width$}  {:<name_width$}  ACTIVE  EMAIL",
-        "NAME"
-    );
-    println!(
-        "{:<id_width$}  {:<name_width$}  ------  -----",
-        "-".repeat(id_width),
-        "-".repeat(name_width),
-    );
-
-    for user in &result.users {
+        .map(|u| (u.account_id.as_str(), u.name.as_deref()));
+    let rows = result.users.iter().map(|user| {
         // A failed lookup carries only account_id + error; surface the reason
         // in the NAME column so a table reader still sees what went wrong.
         let name = match (&user.display_name, &user.error) {
-            (Some(name), _) => name.clone(),
-            (None, Some(err)) => format!("({err})"),
-            (None, None) => "-".to_string(),
+            (Some(name), _) => Cell::new(name),
+            (None, Some(err)) => Cell::new(format!("({err})")),
+            (None, None) => Cell::optional(None::<String>),
         };
-        let active = match user.active {
-            Some(true) => "yes",
-            Some(false) => "no",
-            None => "-",
-        };
-        let email = user.email_address.as_deref().unwrap_or("-");
-        println!(
-            "{:<id_width$}  {:<name_width$}  {active:<6}  {email}",
-            user.id(),
+        let active = user.active.map(|active| if active { "yes" } else { "no" });
+        vec![
+            Cell::new(user.id()),
             name,
-        );
-    }
+            Cell::optional(active),
+            Cell::optional(user.email_address.as_deref()),
+        ]
+    });
+    Listing::new(user_columns(ids).rows(rows)).empty_text("No users resolved.")
 }
 
 #[cfg(test)]
@@ -372,16 +303,16 @@ mod tests {
     }
 
     #[test]
-    fn print_results_empty() {
+    fn users_listing_without_users() {
         let result = JiraUserSearchResults {
             users: vec![],
             count: 0,
         };
-        print_user_results(&result);
+        assert_eq!(users_listing(&result).table_view(), "No users found.\n");
     }
 
     #[test]
-    fn print_results_with_users() {
+    fn users_listing_orders_its_columns() {
         let result = JiraUserSearchResults {
             users: vec![
                 sample_user("abc123", Some("Alice"), Some("alice@example.com"), true),
@@ -390,7 +321,11 @@ mod tests {
             ],
             count: 3,
         };
-        print_user_results(&result);
+        assert_eq!(
+            users_listing(&result).csv_view(),
+            "ACCOUNT_ID,NAME,ACTIVE,EMAIL\r\nabc123,Alice,yes,alice@example.com\r\n\
+             def456,Bob,yes,\r\nghi789,,no,\r\n"
+        );
     }
 
     #[test]
@@ -728,12 +663,13 @@ mod tests {
     }
 
     #[test]
-    fn print_get_results_empty() {
-        print_user_get_results(&JiraUserGetResults { users: vec![] });
+    fn user_records_listing_without_users() {
+        let listing = user_records_listing(&JiraUserGetResults { users: vec![] });
+        assert_eq!(listing.table_view(), "No users resolved.\n");
     }
 
     #[test]
-    fn print_get_results_with_users_and_error() {
+    fn user_records_listing_shows_a_failed_lookup_as_the_name() {
         let result = JiraUserGetResults {
             users: vec![
                 sample_record("abc123", Some("Alice"), Some(true), None),
@@ -741,7 +677,11 @@ mod tests {
                 sample_record("bad", None, None, Some("HTTP 404")),
             ],
         };
-        print_user_get_results(&result);
+        assert_eq!(
+            user_records_listing(&result).csv_view(),
+            "ACCOUNT_ID,NAME,ACTIVE,EMAIL\r\nabc123,Alice,yes,\r\ngone1,,no,\r\n\
+             bad,(HTTP 404),,\r\n"
+        );
     }
 
     #[tokio::test]

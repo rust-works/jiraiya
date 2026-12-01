@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceAttachmentPage};
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -223,69 +223,29 @@ async fn run_list(
 
 /// Formats and displays attachments in the requested output format.
 fn display_attachments(page: &ConfluenceAttachmentPage, output: &OutputFormat) -> Result<()> {
-    if output_as(page, output)? {
-        return Ok(());
-    }
-    print_attachments(page);
-    Ok(())
+    print_listing(page, output, || attachments_listing(page))
 }
 
-/// Prints attachments as a formatted table.
-fn print_attachments(page: &ConfluenceAttachmentPage) {
-    if page.results.is_empty() {
-        println!("No attachments found.");
-        return;
-    }
-
-    let id_width = page
-        .results
-        .iter()
-        .map(|a| a.id.len())
-        .max()
-        .unwrap_or(2)
-        .max(2);
-    let title_width = page
-        .results
-        .iter()
-        .map(|a| a.title.len())
-        .max()
-        .unwrap_or(5)
-        .max(5);
-    let media_width = page
-        .results
-        .iter()
-        .map(|a| a.media_type.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(10)
-        .max(10);
-
-    println!(
-        "{:<id_width$}  {:<title_width$}  {:<media_width$}  {:>10}",
-        "ID", "TITLE", "MEDIA-TYPE", "SIZE"
-    );
-    println!(
-        "{:<id_width$}  {:<title_width$}  {:<media_width$}  {:>10}",
-        "-".repeat(id_width),
-        "-".repeat(title_width),
-        "-".repeat(media_width),
-        "-".repeat(10),
-    );
-
-    for a in &page.results {
-        let media = a.media_type.as_deref().unwrap_or("-");
-        let size = a
-            .file_size
-            .map_or_else(|| "-".to_string(), |s| s.to_string());
-        println!(
-            "{:<id_width$}  {:<title_width$}  {:<media_width$}  {:>10}",
-            a.id, a.title, media, size,
-        );
-    }
-
-    if let Some(cursor) = &page.next_cursor {
-        println!();
-        println!("Next page: --cursor {cursor}");
-    }
+/// A page of attachments as a listing, with their sizes in bytes.
+fn attachments_listing(page: &ConfluenceAttachmentPage) -> Listing {
+    let columns = [
+        Column::new("ID"),
+        Column::new("TITLE"),
+        Column::new("MEDIA-TYPE"),
+        Column::new("SIZE").right().min_width(10),
+    ];
+    let rows = page.results.iter().map(|a| {
+        vec![
+            Cell::new(&a.id),
+            Cell::new(&a.title),
+            Cell::optional(a.media_type.as_deref()),
+            Cell::optional(a.file_size.map(|s| s.to_string())),
+        ]
+    });
+    let next = page.next_cursor.as_ref();
+    Listing::new(Table::new(columns).full_rule().rows(rows))
+        .empty_text("No attachments found.")
+        .maybe_note(next.map(|cursor| format!("Next page: --cursor {cursor}")))
 }
 
 /// Downloads an attachment binary by ID.
@@ -462,6 +422,7 @@ fn format_delete_prompt(target: &str, purge: bool) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::await_holding_lock)]
 mod tests {
     use super::*;
+    use crate::cli::atlassian::format::Columnar;
     use std::io::Cursor;
 
     fn sample_attachment(id: &str, title: &str) -> ConfluenceAttachment {
@@ -569,9 +530,24 @@ mod tests {
     }
 
     #[test]
-    fn print_attachments_with_cursor() {
-        let page = sample_page(vec![sample_attachment("a", "x.txt")], Some("NEXT"));
-        print_attachments(&page);
+    fn attachments_listing_orders_its_columns_and_notes_the_cursor() {
+        let mut bare = sample_attachment("b", "y.bin");
+        bare.media_type = None;
+        bare.file_size = None;
+        let page = sample_page(vec![sample_attachment("a", "x.txt"), bare], Some("NEXT"));
+        let listing = attachments_listing(&page);
+        assert_eq!(
+            listing.csv_view(),
+            "ID,TITLE,MEDIA-TYPE,SIZE\r\na,x.txt,text/plain,42\r\nb,y.bin,,\r\n"
+        );
+        assert_eq!(
+            listing.table_view(),
+            "ID  TITLE  MEDIA-TYPE        SIZE\n\
+             --  -----  ----------  ----------\n\
+             a   x.txt  text/plain          42\n\
+             b   y.bin  -                    -\n\
+             \nNext page: --cursor NEXT\n"
+        );
     }
 
     // ── format_delete_prompt ───────────────────────────────────────
@@ -1258,8 +1234,9 @@ mod tests {
     }
 
     #[test]
-    fn print_attachments_without_cursor() {
+    fn attachments_listing_without_a_cursor_has_no_note() {
         let page = sample_page(vec![sample_attachment("a", "x.txt")], None);
-        print_attachments(&page);
+        let (_, notes) = attachments_listing(&page).rendered(Columnar::Csv);
+        assert_eq!(notes, "");
     }
 }

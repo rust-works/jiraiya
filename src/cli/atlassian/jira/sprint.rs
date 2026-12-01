@@ -7,15 +7,14 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{AgileSprint, AgileSprintList};
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{
+    print_listing, write_listing, Cell, Column, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results};
-use crate::cli::atlassian::jira::search::{
-    print_issue_table, resolve_selected_fields, selected_ids,
-};
+use crate::cli::atlassian::jira::search::{issue_listing, resolve_selected_fields, selected_ids};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::cli::format::write_output;
 
 /// Manages JIRA agile sprints.
 #[derive(Parser)]
@@ -353,11 +352,7 @@ async fn run_list_sprints(
     output: &OutputFormat,
 ) -> Result<()> {
     let result = client.get_sprints(board_id, state, limit).await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_sprints(&result);
-    Ok(())
+    print_listing(&result, output, || sprints_listing(&result))
 }
 
 /// Fetches and displays one sprint.
@@ -368,26 +363,34 @@ async fn run_read_sprint(
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let sprint = client.get_sprint(sprint_id).await?;
-    if write_output(&sprint, output, out)? {
-        return Ok(());
-    }
-    write_sprint(&sprint, out)
+    write_listing(&sprint, output, out, || sprint_listing(&sprint))
 }
 
-/// Writes one sprint as labelled lines.
-fn write_sprint(sprint: &AgileSprint, out: &mut dyn Write) -> Result<()> {
-    writeln!(out, "Sprint {}: {}", sprint.id, sprint.name)?;
-    writeln!(out, "State: {}", sprint.state)?;
-    writeln!(
-        out,
-        "Start: {}",
-        sprint.start_date.as_deref().unwrap_or("-")
-    )?;
-    writeln!(out, "End:   {}", sprint.end_date.as_deref().unwrap_or("-"))?;
-    if let Some(goal) = sprint.goal.as_deref().filter(|g| !g.is_empty()) {
-        writeln!(out, "Goal:  {goal}")?;
+/// One sprint: labelled lines in `table`, and a row per field in `csv` and
+/// `plain`.
+fn sprint_listing(sprint: &AgileSprint) -> Listing {
+    let start = sprint.start_date.as_deref();
+    let end = sprint.end_date.as_deref();
+    let goal = sprint.goal.as_deref().filter(|g| !g.is_empty());
+    let mut text = format!("Sprint {}: {}\n", sprint.id, sprint.name);
+    text.push_str(&format!("State: {}\n", sprint.state));
+    text.push_str(&format!("Start: {}\n", start.unwrap_or("-")));
+    text.push_str(&format!("End:   {}\n", end.unwrap_or("-")));
+    if let Some(goal) = goal {
+        text.push_str(&format!("Goal:  {goal}\n"));
     }
-    Ok(())
+    let id = sprint.id.to_string();
+    let mut table = Table::fields([
+        ("ID", Cell::new(id)),
+        ("Name", Cell::new(&sprint.name)),
+        ("State", Cell::new(&sprint.state)),
+        ("Start", Cell::optional(start)),
+        ("End", Cell::optional(end)),
+    ]);
+    if let Some(goal) = goal {
+        table.push(vec!["Goal".into(), goal.into()]);
+    }
+    Listing::new(table).text(text)
 }
 
 /// Fetches and displays issues in a sprint.
@@ -403,11 +406,7 @@ async fn run_sprint_issues(
     let result = client
         .get_sprint_issues(sprint_id, jql, limit, &selected_ids(&fields))
         .await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_issue_table(&result, &fields);
-    Ok(())
+    print_listing(&result, output, || issue_listing(&result, &fields))
 }
 
 /// Adds issues to a sprint and reports the result for each issue.
@@ -470,50 +469,34 @@ async fn run_update_sprint(
     Ok(())
 }
 
-/// Prints sprints as a formatted table.
-fn print_sprints(result: &AgileSprintList) {
-    if result.sprints.is_empty() {
-        println!("No sprints found.");
-        return;
-    }
+/// The sprints as a listing.
+fn sprints_listing(result: &AgileSprintList) -> Listing {
+    let columns = [
+        Column::new("ID"),
+        Column::new("STATE"),
+        Column::new("START").min_width(10),
+        Column::new("END").min_width(10),
+        Column::new("NAME"),
+    ];
+    let rows = result.sprints.iter().map(|sprint| {
+        vec![
+            Cell::new(sprint.id.to_string()),
+            Cell::new(&sprint.state),
+            date_cell(sprint.start_date.as_deref()),
+            date_cell(sprint.end_date.as_deref()),
+            Cell::new(&sprint.name),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows))
+        .empty_text("No sprints found.")
+        .maybe_note(result.truncation_note())
+}
 
-    let id_width = result
-        .sprints
-        .iter()
-        .map(|s| s.id.to_string().len())
-        .max()
-        .unwrap_or(2)
-        .max(2);
-    let state_width = result
-        .sprints
-        .iter()
-        .map(|s| s.state.len())
-        .max()
-        .unwrap_or(5)
-        .max(5);
-
-    println!(
-        "{:<id_width$}  {:<state_width$}  START       END         NAME",
-        "ID", "STATE"
-    );
-    let name_sep = "-".repeat(4);
-    println!(
-        "{:<id_width$}  {:<state_width$}  ----------  ----------  {name_sep}",
-        "-".repeat(id_width),
-        "-".repeat(state_width),
-    );
-
-    for sprint in &result.sprints {
-        let start = format_date(sprint.start_date.as_deref());
-        let end = format_date(sprint.end_date.as_deref());
-        println!(
-            "{:<id_width$}  {:<state_width$}  {:<10}  {:<10}  {}",
-            sprint.id, sprint.state, start, end, sprint.name
-        );
-    }
-
-    if let Some(note) = result.truncation_note() {
-        println!("\n{note}");
+/// A timestamp: whole in `csv` and `plain`, its date in `table`.
+fn date_cell(date: Option<&str>) -> Cell {
+    match date {
+        Some(whole) => Cell::new(whole).shown_as(format_date(date)),
+        None => Cell::optional(date),
     }
 }
 
@@ -598,24 +581,24 @@ mod tests {
     // ── print_sprints ──────────────────────────────────────────────
 
     #[test]
-    fn print_sprints_empty() {
+    fn sprints_listing_without_sprints() {
         let result = AgileSprintList {
             sprints: vec![],
             total: 0,
             has_more: false,
         };
-        print_sprints(&result);
+        assert_eq!(sprints_listing(&result).table_view(), "No sprints found.\n");
     }
 
     #[test]
-    fn print_sprints_with_data() {
+    fn sprints_listing_shows_dates_whole_in_the_data_formats() {
         let result = AgileSprintList {
             sprints: vec![
                 sample_sprint(
                     10,
                     "Sprint 1",
                     "closed",
-                    Some("2026-03-01"),
+                    Some("2026-03-01T09:00:00.000Z"),
                     Some("2026-03-14"),
                     Some("MVP"),
                 ),
@@ -624,33 +607,50 @@ mod tests {
             total: 2,
             has_more: false,
         };
-        print_sprints(&result);
+        let listing = sprints_listing(&result);
+        assert_eq!(
+            listing.csv_view(),
+            "ID,STATE,START,END,NAME\r\n\
+             10,closed,2026-03-01T09:00:00.000Z,2026-03-14,Sprint 1\r\n\
+             11,active,2026-03-15,,Sprint 2\r\n"
+        );
+        assert_eq!(
+            listing.table_view(),
+            "ID  STATE   START       END         NAME\n\
+             --  ------  ----------  ----------  ----\n\
+             10  closed  2026-03-01  2026-03-14  Sprint 1\n\
+             11  active  2026-03-15  -           Sprint 2\n"
+        );
     }
 
     #[test]
-    fn print_sprints_with_pagination() {
+    fn sprints_listing_notes_further_sprints() {
         let result = AgileSprintList {
             sprints: vec![sample_sprint(10, "Sprint 1", "active", None, None, None)],
             total: 50,
             has_more: true,
         };
-        print_sprints(&result);
+        let table = sprints_listing(&result).table_view();
+        assert!(table.contains("\n\nShowing 1 of 50 sprints."), "{table}");
     }
 
-    // ── print_sprint_issues ────────────────────────────────────────
+    // ── sprint issue listings ───────────────────────────────────────
 
     #[test]
-    fn print_sprint_issues_empty() {
+    fn sissues_empty() {
         let result = JiraSearchResult {
             issues: vec![],
             total: 0,
             has_more: false,
         };
-        print_issue_table(&result, &[]);
+        assert_eq!(
+            issue_listing(&result, &[]).table_view(),
+            "No issues found.\n"
+        );
     }
 
     #[test]
-    fn print_sprint_issues_with_data() {
+    fn sissues_with_data() {
         let result = JiraSearchResult {
             issues: vec![
                 sample_issue("PROJ-1", "Fix login", Some("Open"), Some("Alice")),
@@ -659,17 +659,21 @@ mod tests {
             total: 2,
             has_more: false,
         };
-        print_issue_table(&result, &[]);
+        assert_eq!(
+            issue_listing(&result, &[]).plain_view(),
+            "PROJ-1\tOpen\tAlice\tFix login\nPROJ-2\t\t\tAdd feature\n"
+        );
     }
 
     #[test]
-    fn print_sprint_issues_with_pagination() {
+    fn sissues_with_pagination() {
         let result = JiraSearchResult {
             issues: vec![sample_issue("PROJ-1", "Issue", Some("Open"), None)],
             total: 100,
             has_more: false,
         };
-        print_issue_table(&result, &[]);
+        let table = issue_listing(&result, &[]).table_view();
+        assert!(table.contains("\nShowing 1 of 100 "), "{table}");
     }
 
     // ── dispatch ───────────────────────────────────────────────────
@@ -952,10 +956,8 @@ mod tests {
                 Some("2027-01-18T00:00:00.000Z"),
                 goal,
             );
-            let mut out = Vec::new();
-            write_sprint(&sprint, &mut out).unwrap();
             assert_eq!(
-                String::from_utf8(out).unwrap(),
+                sprint_listing(&sprint).table_view(),
                 "Sprint 4: Sprint 4\n\
                  State: future\n\
                  Start: -\n\
@@ -965,10 +967,15 @@ mod tests {
     }
 
     #[test]
-    fn write_sprint_propagates_every_write_failure() {
-        use crate::test_support::failing_io::assert_every_write_failure_propagates;
+    fn sprint_listing_shows_a_row_per_field() {
         let sprint = sample_sprint(4, "Sprint 4", "active", None, None, Some("Ship it"));
-        assert_every_write_failure_propagates(|out| write_sprint(&sprint, out));
+        let listing = sprint_listing(&sprint);
+        assert_eq!(
+            listing.csv_view(),
+            "FIELD,VALUE\r\nID,4\r\nName,Sprint 4\r\nState,active\r\nStart,\r\nEnd,\r\n\
+             Goal,Ship it\r\n"
+        );
+        assert!(listing.table_view().ends_with("Goal:  Ship it\n"));
     }
 
     #[tokio::test]

@@ -11,11 +11,10 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{ConfluenceFolder, NewFolder};
-use crate::cli::atlassian::format::{format_columns, OutputFormat};
+use crate::cli::atlassian::format::{write_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::cli::format::write_output;
 
 /// Creates, reads, deletes and restores Confluence folders.
 #[derive(Parser)]
@@ -145,44 +144,34 @@ impl GetFolderCommand {
     /// Reads the folder and writes it in the chosen format.
     async fn run(self, api: &ConfluenceApi, writer: &mut (dyn Write + Send)) -> Result<()> {
         let folder = api.get_folder(&self.id).await?;
-        if write_output(&folder, &self.output, writer)? {
-            return Ok(());
-        }
-        write!(writer, "{}", folder_table(&folder))?;
-        Ok(())
+        write_listing(&folder, &self.output, writer, || folder_listing(&folder))
     }
 }
 
 /// A folder as a two-column table of its fields.
-fn folder_table(folder: &ConfluenceFolder) -> String {
+fn folder_listing(folder: &ConfluenceFolder) -> Listing {
     let space = match &folder.space_key {
         Some(key) => format!("{key} (ID {})", folder.space_id),
         None => folder.space_id.clone(),
     };
-    let ancestors = if folder.ancestors.is_empty() {
-        "-".to_string()
-    } else {
+    let ancestors = (!folder.ancestors.is_empty()).then(|| {
         folder
             .ancestors
             .iter()
             .map(|a| format!("{} {}", a.content_type, a.id))
             .collect::<Vec<_>>()
             .join(" > ")
-    };
+    });
     let rows = [
-        ("ID", folder.id.clone()),
-        ("TITLE", folder.title.clone()),
-        ("STATUS", folder.status.clone()),
-        ("SPACE", space),
-        ("PARENT", folder.parent().unwrap_or_else(|| "-".to_string())),
-        ("ANCESTORS", ancestors),
-        ("URL", folder.url.clone().unwrap_or_else(|| "-".to_string())),
+        ("ID", Cell::new(&folder.id)),
+        ("TITLE", Cell::new(&folder.title)),
+        ("STATUS", Cell::new(&folder.status)),
+        ("SPACE", Cell::new(space)),
+        ("PARENT", Cell::optional(folder.parent())),
+        ("ANCESTORS", Cell::optional(ancestors)),
+        ("URL", Cell::optional(folder.url.as_deref())),
     ];
-    let rows: Vec<Vec<String>> = rows
-        .into_iter()
-        .map(|(field, value)| vec![field.to_string(), value])
-        .collect();
-    format_columns(&["FIELD", "VALUE"], &rows)
+    Listing::new(Table::fields(rows))
 }
 
 /// Moves a Confluence folder to the trash.
@@ -596,7 +585,7 @@ mod tests {
             ancestors: Vec::new(),
             url: None,
         };
-        let table = folder_table(&folder);
+        let table = folder_listing(&folder).table_view();
         assert!(table.contains("SPACE      98765\n"), "{table}");
         assert!(table.contains("PARENT     -\n"), "{table}");
         assert!(table.contains("ANCESTORS  -\n"), "{table}");
@@ -617,13 +606,18 @@ mod tests {
             ],
             ..folder
         };
-        let table = folder_table(&nested);
+        let table = folder_listing(&nested).table_view();
         assert!(table.contains("PARENT     200\n"), "{table}");
         assert!(
             table.contains("ANCESTORS  page 100 > folder 200\n"),
             "{table}"
         );
         assert_eq!(nested.children_destination(), "200");
+        assert_eq!(
+            folder_listing(&nested).csv_view(),
+            "FIELD,VALUE\r\nID,555\r\nTITLE,Plans\r\nSTATUS,trashed\r\nSPACE,98765\r\n\
+             PARENT,200\r\nANCESTORS,page 100 > folder 200\r\nURL,\r\n"
+        );
     }
 
     fn delete_command(force: bool, dry_run: bool) -> DeleteFolderCommand {

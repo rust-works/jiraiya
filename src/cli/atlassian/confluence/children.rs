@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{ChildPage, PAGE_CONTENT_TYPE};
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 
@@ -122,17 +122,13 @@ pub async fn run_children(
         }
     }
 
-    if output_as(&entries, output)? {
-        return Ok(());
-    }
-
-    if recursive {
-        print_tree(&entries);
-    } else {
-        print_table(&entries);
-    }
-
-    Ok(())
+    print_listing(&entries, output, || {
+        if recursive {
+            tree_listing(&entries)
+        } else {
+            children_listing(&entries)
+        }
+    })
 }
 
 /// Fetches the top-level page list for either a page id or space key.
@@ -215,63 +211,67 @@ fn display_title(entry: &ChildrenEntry) -> String {
     format!("{}{}", entry.title, type_suffix(entry))
 }
 
-/// Prints a flat table of top-level entries.
-fn print_table(entries: &[ChildrenEntry]) {
-    if entries.is_empty() {
-        println!("No pages found.");
-        return;
-    }
+/// What a listing of children says when there are none.
+const NO_PAGES: &str = "No pages found.";
 
-    let id_width = entries.iter().map(|e| e.id.len()).max().unwrap_or(2).max(2);
-    let status_width = entries
-        .iter()
-        .map(|e| e.status.len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-
-    println!("{:<id_width$}  {:<status_width$}  TITLE", "ID", "STATUS");
-    println!(
-        "{:<id_width$}  {:<status_width$}  {}",
-        "-".repeat(id_width),
-        "-".repeat(status_width),
-        "-".repeat(5),
-    );
-    for entry in entries {
-        println!(
-            "{:<id_width$}  {:<status_width$}  {}",
-            entry.id,
-            entry.status,
-            display_title(entry)
-        );
-    }
+/// The top-level entries as a listing.
+fn children_listing(entries: &[ChildrenEntry]) -> Listing {
+    let rows = entries.iter().map(|entry| {
+        vec![
+            Cell::new(&entry.id),
+            Cell::new(&entry.status),
+            Cell::new(display_title(entry)),
+        ]
+    });
+    Listing::new(Table::new(["ID", "STATUS", "TITLE"]).rows(rows)).empty_text(NO_PAGES)
 }
 
-/// Prints an indented tree of entries.
-fn print_tree(entries: &[ChildrenEntry]) {
-    if entries.is_empty() {
-        println!("No pages found.");
-        return;
-    }
+/// The entries and their descendants: an indented tree in `table`, and in
+/// `csv` and `plain` a row each, parents first, naming the parent they are
+/// listed under.
+fn tree_listing(entries: &[ChildrenEntry]) -> Listing {
+    let mut table = Table::new(["ID", "STATUS", "TITLE", "PARENT"]);
+    push_tree_rows(&mut table, entries, "");
+    let mut text = if entries.is_empty() {
+        format!("{NO_PAGES}\n")
+    } else {
+        String::new()
+    };
     let last = entries.len().saturating_sub(1);
     for (i, entry) in entries.iter().enumerate() {
-        print_tree_node(entry, "", i == last);
+        push_tree_node(&mut text, entry, "", i == last);
+    }
+    Listing::new(table).text(text)
+}
+
+/// Adds a row for each of `entries`, listed under `parent`, and for their
+/// descendants.
+fn push_tree_rows(table: &mut Table, entries: &[ChildrenEntry], parent: &str) {
+    for entry in entries {
+        table.push(vec![
+            Cell::new(&entry.id),
+            Cell::new(&entry.status),
+            Cell::new(display_title(entry)),
+            Cell::new(parent),
+        ]);
+        push_tree_rows(table, &entry.children, &entry.id);
     }
 }
 
-fn print_tree_node(entry: &ChildrenEntry, prefix: &str, is_last: bool) {
+/// Adds an entry's line of the tree, and those of its descendants.
+fn push_tree_node(text: &mut String, entry: &ChildrenEntry, prefix: &str, is_last: bool) {
     let connector = if is_last { "└── " } else { "├── " };
-    println!(
-        "{prefix}{connector}{} ({}){}",
+    text.push_str(&format!(
+        "{prefix}{connector}{} ({}){}\n",
         entry.title,
         entry.id,
         type_suffix(entry)
-    );
+    ));
 
     let child_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
     let last = entry.children.len().saturating_sub(1);
     for (i, child) in entry.children.iter().enumerate() {
-        print_tree_node(child, &child_prefix, i == last);
+        push_tree_node(text, child, &child_prefix, i == last);
     }
 }
 
@@ -481,26 +481,33 @@ mod tests {
     // ── print_table / print_tree ───────────────────────────────────
 
     #[test]
-    fn print_table_empty() {
-        print_table(&[]);
+    fn children_listing_without_pages() {
+        let listing = children_listing(&[]);
+        assert_eq!(listing.table_view(), "No pages found.\n");
+        assert_eq!(listing.csv_view(), "ID,STATUS,TITLE\r\n");
     }
 
     #[test]
-    fn print_table_with_entries() {
-        let entries = vec![
-            ChildrenEntry::from(sample_child("123", "One")),
-            ChildrenEntry::from(sample_child("456", "Two")),
-        ];
-        print_table(&entries);
+    fn children_listing_orders_its_columns() {
+        let mut folder = ChildrenEntry::from(sample_child("456", "Two"));
+        folder.content_type = Some("folder".to_string());
+        let entries = vec![ChildrenEntry::from(sample_child("123", "One")), folder];
+        let listing = children_listing(&entries);
+        assert_eq!(
+            listing.csv_view(),
+            "ID,STATUS,TITLE\r\n123,current,One\r\n456,current,Two [folder]\r\n"
+        );
     }
 
     #[test]
-    fn print_tree_empty() {
-        print_tree(&[]);
+    fn tree_listing_without_pages() {
+        let listing = tree_listing(&[]);
+        assert_eq!(listing.table_view(), "No pages found.\n");
+        assert_eq!(listing.csv_view(), "ID,STATUS,TITLE,PARENT\r\n");
     }
 
     #[test]
-    fn print_tree_nested() {
+    fn tree_listing_draws_the_tree_and_names_each_parent_in_rows() {
         let mut root = ChildrenEntry::from(sample_child("1", "Root"));
         let mut mid = ChildrenEntry::from(sample_child("2", "Mid"));
         mid.children
@@ -508,7 +515,16 @@ mod tests {
         root.children.push(mid);
         root.children
             .push(ChildrenEntry::from(sample_child("4", "Sibling")));
-        print_tree(&[root]);
+        let listing = tree_listing(&[root]);
+        assert_eq!(
+            listing.table_view(),
+            "└── Root (1)\n    ├── Mid (2)\n    │   └── Leaf (3)\n    └── Sibling (4)\n"
+        );
+        assert_eq!(
+            listing.plain_view(),
+            "1\tcurrent\tRoot\t\n2\tcurrent\tMid\t1\n3\tcurrent\tLeaf\t2\n\
+             4\tcurrent\tSibling\t1\n"
+        );
     }
 
     // ── run_children (wiremock) ────────────────────────────────────
