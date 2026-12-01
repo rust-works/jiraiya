@@ -396,6 +396,16 @@ request, made only after Confluence answers the tool's request with a 404 or a
 400. When Confluence's answer to it does not say, the error offers the advice
 as a possibility.
 
+`confluence_comment_edit`, `confluence_comment_reply`,
+`confluence_comment_replies` and `confluence_comment_delete` refuse a comment
+that is not of the `kind` given, saying which it is. `confluence_comment_resolve`
+and `confluence_comment_reopen` refuse a footer comment, and
+`confluence_comment_reanchor` says when the comment is a footer comment, a reply
+or on another page. `confluence_comment_delete` also refuses a comment that has
+replies unless `orphan_replies: true`; with it, the result lists them under
+[`warnings`](#warnings) (see [Comments](user-guide.md#comments-1) for what
+becomes of them).
+
 `confluence_read`, `confluence_read_to_file`, `confluence_write`,
 `confluence_patch`, `confluence_delete`, `confluence_publish` and
 `confluence_restore`, given a blog post's `id`, fail with an error naming
@@ -1151,10 +1161,12 @@ Some tools also give warnings of their own: a create whose frontmatter an
 argument overrides or that leaves part of a document out, a dry run that could
 not read the site, a page or blog post write or version restore that leaves
 part of a document out, detaches inline comments or whose links Confluence will
-change, and a blog post publish or restore whose title could not be checked. A
+change, a blog post publish or restore whose title could not be checked, and a
+comment delete that leaves replies behind. A
 result that is a YAML document (the dry-run previews of `confluence_create`,
 `confluence_blog_create`, `confluence_write`, `confluence_blog_write`,
 `confluence_restore`, `confluence_blog_publish` and `confluence_blog_restore`,
+the result of `confluence_comment_delete`,
 and both the preview and the created issue of a `jira_create` from a
 `document`) lists every one of them
 under a first `warnings` key of that document, quoted the same way, so it still
