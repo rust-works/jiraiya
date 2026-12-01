@@ -9,7 +9,7 @@
 
 use jiraiya::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use jiraiya::atlassian::adf_schema::{validate_document, AdfSchemaViolation};
-use jiraiya::atlassian::adf_validated::body_to_validated_adf;
+use jiraiya::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use jiraiya::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use serde_json::json;
 
@@ -2595,4 +2595,35 @@ fn code_blocks_in_random_nested_lists_survive_everywhere() {
         }
     }
     report.assert_clean();
+}
+
+// ── Pages made in the Confluence editor ─────────────────────────────
+
+/// A panel inserted in the Confluence editor carries a `breakout` mark, which
+/// `full.json` does not allow on a panel. Confluence stores it, so a page
+/// holding one reads and writes back unchanged, in JFM and in ADF
+/// (issue #484).
+#[test]
+fn an_editor_made_panel_writes_back() {
+    // The panel as Confluence returns it.
+    let stored: AdfDocument = serde_json::from_value(json!({
+        "type": "doc", "version": 1, "content": [{
+            "type": "panel", "attrs": {"panelType": "info"},
+            "marks": [{"type": "breakout", "attrs": {"mode": "wide", "width": 760}}],
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "editor panel"}]}]
+        }]
+    }))
+    .unwrap();
+    assert_eq!(validate_document(&stored), vec![]);
+    assert_eq!(round_trip_difference(&stored), None);
+
+    let jfm = adf_to_markdown(&stored).unwrap();
+    assert_eq!(
+        jfm,
+        ":::panel{type=info}\neditor panel\n:::\n{breakout=wide breakoutWidth=760}\n"
+    );
+    // A JFM write (CLI and MCP) and an ADF write each send the mark.
+    assert_eq!(body_to_validated_adf(&jfm).unwrap().content, stored.content);
+    let adf = ValidatedAdfDocument::try_new(stored.clone()).unwrap();
+    assert_eq!(adf.content, stored.content);
 }

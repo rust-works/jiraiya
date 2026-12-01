@@ -149,6 +149,12 @@ const INLINE_MARKS_ENTRIES: &[(&str, &[&str])] = &[
 /// `__confluenceADFMigrationUnsupportedContentInternalExtension__` block to
 /// the page; Jira refused each with an opaque 400 `INVALID_INPUT`.
 /// [`BLOCK_MARKS_REFUSED_UNDER`] narrows these lists under some parents.
+///
+/// `breakout` on a `panel` departs from `full.json`, which gives a panel no
+/// marks: the Confluence editor puts `breakout {mode: wide, width: 760}` on
+/// every panel it inserts, and Confluence keeps the mark on a top-level panel
+/// (issue rust-works/jiraiya#484), so a page holding one must write back. Jira
+/// refuses it with a 400, as it does a code block's `breakout` in a quote.
 const BLOCK_MARKS_ENTRIES: &[(&str, &[&str])] = &[
     ("blockquote", NO_BLOCK_MARKS),
     ("bulletList", NO_BLOCK_MARKS),
@@ -159,7 +165,7 @@ const BLOCK_MARKS_ENTRIES: &[(&str, &[&str])] = &[
     ("layoutSection", BREAKOUT_BLOCK_MARKS),
     ("nestedExpand", NO_BLOCK_MARKS),
     ("orderedList", NO_BLOCK_MARKS),
-    ("panel", NO_BLOCK_MARKS),
+    ("panel", BREAKOUT_BLOCK_MARKS),
     ("paragraph", PARAGRAPH_BLOCK_MARKS),
     ("rule", NO_BLOCK_MARKS),
     ("tableCell", TABLE_CELL_BLOCK_MARKS),
@@ -191,6 +197,18 @@ const NO_CODE_BREAKOUT_PARENTS: &[&str] = &[
     "tableHeader",
 ];
 
+/// Containers whose panels take no `breakout`: Confluence keeps the mark only
+/// on a top-level panel and drops it in each of these (issue
+/// rust-works/jiraiya#484).
+const NO_PANEL_BREAKOUT_PARENTS: &[&str] = &[
+    "bodiedExtension",
+    "expand",
+    "layoutColumn",
+    "nestedExpand",
+    "tableCell",
+    "tableHeader",
+];
+
 /// `(node, parents, marks)`: marks that `node` takes elsewhere (see
 /// [`BLOCK_MARKS_ENTRIES`]) but loses under any of `parents`.
 ///
@@ -202,6 +220,7 @@ const NO_CODE_BREAKOUT_PARENTS: &[&str] = &[
 const BLOCK_MARKS_REFUSED_UNDER: &[(&str, &[&str], &[&str])] = &[
     ("codeBlock", NO_CODE_BREAKOUT_PARENTS, &["breakout"]),
     ("expand", &["layoutColumn"], &["breakout"]),
+    ("panel", NO_PANEL_BREAKOUT_PARENTS, &["breakout"]),
     ("heading", UNALIGNED_PARENTS, &["alignment", "indentation"]),
     (
         "paragraph",
@@ -1492,14 +1511,13 @@ mod tests {
     }
 
     #[test]
-    fn lists_quotes_rules_and_panels_take_no_marks() {
+    fn lists_quotes_and_rules_take_no_marks() {
         for node_type in [
             "blockquote",
             "bulletList",
             "decisionList",
             "nestedExpand",
             "orderedList",
-            "panel",
             "rule",
             "taskList",
         ] {
@@ -1517,7 +1535,7 @@ mod tests {
 
     #[test]
     fn wide_blocks_take_breakout_only() {
-        for node_type in ["codeBlock", "expand", "layoutSection"] {
+        for node_type in ["codeBlock", "expand", "layoutSection", "panel"] {
             assert!(run_block(block(node_type, vec![breakout()])).is_empty());
             for m in [align(), indent()] {
                 let mark_type = m.mark_type.clone();
@@ -1548,6 +1566,27 @@ mod tests {
             disallowed(&v),
             vec![("breakout", "expand inside layoutColumn")]
         );
+    }
+
+    #[test]
+    fn panel_breakout_depends_on_the_parent() {
+        // The Confluence editor stores this on every panel it inserts
+        // (issue rust-works/jiraiya#484).
+        let editor = AdfMark::breakout("wide", Some(760));
+        let full_width = AdfMark::breakout("full-width", None);
+        for m in [breakout(), editor.clone(), full_width] {
+            assert!(run_block_under("doc", block("panel", vec![m])).is_empty());
+        }
+        for parent in NO_PANEL_BREAKOUT_PARENTS {
+            let v = run_block_under(parent, block("panel", vec![editor.clone()]));
+            assert_eq!(
+                disallowed(&v),
+                vec![("breakout", format!("panel inside {parent}").as_str())]
+            );
+        }
+        for parent in ["bodiedSyncBlock", "futureContainer"] {
+            assert!(run_block_under(parent, block("panel", vec![breakout()])).is_empty());
+        }
     }
 
     #[test]
