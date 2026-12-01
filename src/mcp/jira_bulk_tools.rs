@@ -101,6 +101,10 @@ struct SubmittedReport {
 
 /// Previews (for `dry_run`) or submits `body`, waiting for the task when asked.
 /// `subtask_count` is set only for a delete, whose `issue_count` includes them.
+///
+/// Whatever is read to build `body` goes under
+/// [`TaskCall::read_before_submitting`], so that a cancelled call stops
+/// reading.
 async fn submit_yaml(
     client: &AtlassianClient,
     operation: BulkOperation,
@@ -408,32 +412,36 @@ pub(crate) async fn move_yaml(
             (name.trim().to_string(), value)
         })
         .collect();
-    let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
-    let types = client.get_project_all_issue_types(&params.project).await?;
-    let issue_type = resolve_issue_type(&params.project, &params.issue_type, &types)?;
-    check_move_parent(issue_type, params.parent.as_deref())?;
-    let mappings = resolve_move_mappings(
-        client,
-        &keys,
-        &params.project,
-        issue_type,
-        &status_map,
-        &fields,
-    )
-    .await?;
-    let body = move_request_body(
-        &keys,
-        &params.project,
-        &issue_type.id,
-        params.parent.as_deref(),
-        &mappings,
-        params.send_notification.unwrap_or(true),
-    )?;
+    let reads = async {
+        let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+        let types = client.get_project_all_issue_types(&params.project).await?;
+        let issue_type = resolve_issue_type(&params.project, &params.issue_type, &types)?;
+        check_move_parent(issue_type, params.parent.as_deref())?;
+        let mappings = resolve_move_mappings(
+            client,
+            &keys,
+            &params.project,
+            issue_type,
+            &status_map,
+            &fields,
+        )
+        .await?;
+        let body = move_request_body(
+            &keys,
+            &params.project,
+            &issue_type.id,
+            params.parent.as_deref(),
+            &mappings,
+            params.send_notification.unwrap_or(true),
+        )?;
+        Ok((keys.len(), body))
+    };
+    let (count, body) = wait.call.read_before_submitting(reads).await?;
     submit_yaml(
         client,
         BulkOperation::Move,
         body,
-        keys.len(),
+        count,
         None,
         params.dry_run,
         wait,
@@ -447,16 +455,20 @@ pub(crate) async fn bulk_transition_yaml(
     wait: Wait,
 ) -> Result<String> {
     require_confirm("transition issues", params.confirm, params.dry_run)?;
-    let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
-    let groups = client.bulk_transitions(&keys).await?;
-    ensure_every_issue_grouped(&keys, &groups)?;
-    let plan = plan_bulk_transition(&params.transition, &groups)?;
-    let body = transition_request_body(&plan, params.send_notification.unwrap_or(true));
+    let reads = async {
+        let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+        let groups = client.bulk_transitions(&keys).await?;
+        ensure_every_issue_grouped(&keys, &groups)?;
+        let plan = plan_bulk_transition(&params.transition, &groups)?;
+        let body = transition_request_body(&plan, params.send_notification.unwrap_or(true));
+        Ok((keys.len(), body))
+    };
+    let (count, body) = wait.call.read_before_submitting(reads).await?;
     submit_yaml(
         client,
         BulkOperation::Transition,
         body,
-        keys.len(),
+        count,
         None,
         params.dry_run,
         wait,
@@ -485,42 +497,48 @@ pub(crate) async fn bulk_edit_yaml(
         (FieldEditOp::Remove, &params.remove_fields),
     ]);
     let explicit_actions = params.actions.as_ref().filter(|a| !a.is_empty());
-    let (keys, edits, actions) = match (&params.edits, field_edits.is_empty()) {
-        (Some(_), false) => {
-            bail!("Pass `edits` or `set_fields`/`add_fields`/`remove_fields`, not both")
-        }
-        (None, true) => bail!(
-            "Name the change: pass `set_fields`, `add_fields` or `remove_fields`, or Jira's \
-             `editedFieldsInput` as `edits`"
-        ),
-        (Some(edits), true) => {
-            let actions = match explicit_actions {
-                Some(actions) => actions.clone(),
-                None => derive_edit_actions(edits)?,
-            };
-            let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
-            (keys, edits.clone(), actions)
-        }
-        (None, false) => {
-            if explicit_actions.is_some() {
-                bail!("`actions` goes with `edits`; the `*_fields` maps name their own fields");
+    let reads = async {
+        let (keys, edits, actions) = match (&params.edits, field_edits.is_empty()) {
+            (Some(_), false) => {
+                bail!("Pass `edits` or `set_fields`/`add_fields`/`remove_fields`, not both")
             }
-            let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
-            let (edits, actions) = resolve_field_edits(client, &keys, &field_edits).await?;
-            (keys, edits, actions)
-        }
+            (None, true) => bail!(
+                "Name the change: pass `set_fields`, `add_fields` or `remove_fields`, or Jira's \
+                 `editedFieldsInput` as `edits`"
+            ),
+            (Some(edits), true) => {
+                let actions = match explicit_actions {
+                    Some(actions) => actions.clone(),
+                    None => derive_edit_actions(edits)?,
+                };
+                let keys =
+                    resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+                (keys, edits.clone(), actions)
+            }
+            (None, false) => {
+                if explicit_actions.is_some() {
+                    bail!("`actions` goes with `edits`; the `*_fields` maps name their own fields");
+                }
+                let keys =
+                    resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+                let (edits, actions) = resolve_field_edits(client, &keys, &field_edits).await?;
+                (keys, edits, actions)
+            }
+        };
+        let body = edit_request_body(
+            &keys,
+            &edits,
+            &actions,
+            params.send_notification.unwrap_or(true),
+        );
+        Ok((keys.len(), body))
     };
-    let body = edit_request_body(
-        &keys,
-        &edits,
-        &actions,
-        params.send_notification.unwrap_or(true),
-    );
+    let (count, body) = wait.call.read_before_submitting(reads).await?;
     submit_yaml(
         client,
         BulkOperation::Edit,
         body,
-        keys.len(),
+        count,
         None,
         params.dry_run,
         wait,
@@ -578,13 +596,17 @@ pub(crate) async fn bulk_delete_yaml(
     wait: Wait,
 ) -> Result<String> {
     check_delete_params(params)?;
-    let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
-    // A key Jira does not know would otherwise be counted as deleted
-    // (rust-works/jiraiya#490); a query only returns issues that exist.
-    if !params.keys.is_empty() {
-        client.check_bulk_delete_keys(&keys).await?;
-    }
-    let subtasks = client.bulk_delete_subtasks(&keys).await?;
+    let reads = async {
+        let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+        // A key Jira does not know would otherwise be counted as deleted
+        // (rust-works/jiraiya#490); a query only returns issues that exist.
+        if !params.keys.is_empty() {
+            client.check_bulk_delete_keys(&keys).await?;
+        }
+        let subtasks = client.bulk_delete_subtasks(&keys).await?;
+        Ok((keys, subtasks))
+    };
+    let (keys, subtasks) = wait.call.read_before_submitting(reads).await?;
     let total = keys.len() + subtasks.len();
     if let Some(expected) = params.expected_issue_count {
         if expected != total {
@@ -655,7 +677,8 @@ pub(crate) async fn bulk_watch_yaml(
     params: &BulkWatchParams,
     wait: Wait,
 ) -> Result<String> {
-    let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+    let reads = resolve_issue_selection(client, &params.keys, params.jql.as_deref());
+    let keys = wait.call.read_before_submitting(reads).await?;
     let body = watch_request_body(&keys);
     if params.dry_run {
         let outcome = if operation == BulkOperation::Unwatch {
