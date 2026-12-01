@@ -16,7 +16,8 @@ use rmcp::{
 use serde_json::json;
 
 use crate::atlassian::api::{AtlassianApi, ContentItem};
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{ConfluenceApi, READ_MCP};
+use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::document::content_item_to_document;
 use crate::atlassian::error::{is_missing_item, AtlassianError};
 use crate::atlassian::jira_api::JiraApi;
@@ -174,17 +175,22 @@ struct FetchFailed {
 
 impl FetchFailed {
     fn new(what: String, err: anyhow::Error) -> Self {
-        let missing = matches!(
-            err.chain().next().and_then(|top| top.downcast_ref::<AtlassianError>()),
-            Some(AtlassianError::ApiRequestFailed { status, body })
-                if is_missing_item(*status, body)
-        );
         Self {
             what,
-            missing,
+            missing: names_the_item_missing(&err),
             source: err.into(),
         }
     }
+}
+
+/// Whether `err` is the answer to a fetch's own request saying that the item
+/// does not exist.
+fn names_the_item_missing(err: &anyhow::Error) -> bool {
+    matches!(
+        err.chain().next().and_then(|top| top.downcast_ref::<AtlassianError>()),
+        Some(AtlassianError::ApiRequestFailed { status, body })
+            if is_missing_item(*status, body)
+    )
 }
 
 /// Checks that `value`, the identifier in `uri`, can be sent as the one URL
@@ -302,9 +308,17 @@ pub async fn read_resource(uri: &ResourceUri, raw_uri: &str) -> Result<ReadResou
             let (client, instance_url) =
                 create_client().context("Failed to load Atlassian credentials")?;
             let api = ConfluenceApi::new(client);
-            let item = api.get_content(id).await.map_err(|err| {
-                FetchFailed::new(format!("Failed to fetch Confluence page {id}"), err)
-            })?;
+            let item = api.get_content(id).await;
+            // Told by the request's own failure, before a hint goes over it.
+            let missing = item.as_ref().is_err_and(names_the_item_missing);
+            // When the ID is not a page's, the error says what it is.
+            let item = api
+                .hint_content_type(item, ConfluenceContentType::Page, id, READ_MCP)
+                .await
+                .map_err(|err| FetchFailed {
+                    missing,
+                    ..FetchFailed::new(format!("Failed to fetch Confluence page {id}"), err)
+                })?;
             let (text, mime) = render_content_item(&item, &instance_url, *format)?;
             Ok(ReadResourceResult::new(vec![ResourceContents::text(
                 text, raw_uri,
@@ -1181,6 +1195,36 @@ mod tests {
             "unexpected message: {}",
             mcp.message
         );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_resource_of_a_folders_id_is_not_found_and_says_what_it_is() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_read_as_other_content(&server, "777", "folder").await;
+
+        let _guard = env_lock();
+        let _env = EnvGuard::set(&[
+            ("ATLASSIAN_INSTANCE_URL", server.uri()),
+            ("ATLASSIAN_EMAIL", "test@example.com".to_string()),
+            ("ATLASSIAN_API_TOKEN", "fake-token".to_string()),
+        ]);
+
+        let uri = ResourceUri::parse("confluence://page/777").unwrap();
+        let err = read_resource(&uri, "confluence://page/777")
+            .await
+            .expect_err("a folder is not a page");
+        let mcp = read_error("confluence://page/777", err);
+        // The hint goes over the 404, which still says the page is missing.
+        assert_eq!(mcp.code, ErrorCode::RESOURCE_NOT_FOUND);
+        for part in [
+            "Failed to fetch Confluence page 777",
+            "777 is a folder, not a page: use `confluence_folder_get` for a folder",
+            "HTTP 404",
+        ] {
+            assert!(mcp.message.contains(part), "{part}: {}", mcp.message);
+        }
+        crate::test_support::assert_content_type_looked_up(&server, "777").await;
     }
 
     #[allow(clippy::await_holding_lock)]

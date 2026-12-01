@@ -848,6 +848,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folders_id_names_the_command_that_deletes_it() {
+        use crate::test_support::{assert_content_type_looked_up, mount_read_as_other_content};
+        for (force, dry_run, draft) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, false),
+            (true, false, true),
+        ] {
+            let server = MockServer::start().await;
+            mount_read_as_other_content(&server, "777", "folder").await;
+            let api =
+                ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+            let cmd = DeleteCommand {
+                id: "777".to_string(),
+                force,
+                dry_run,
+                purge: false,
+                draft,
+            };
+            let (result, out) = run_as(ConfluenceContentType::Page, &api, cmd, b"y\n").await;
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "777 is a folder, not a page: use `confluence folder delete` for a folder"
+            );
+            assert_eq!(out, "");
+            assert!(deletes(&server).await.is_empty());
+            assert_content_type_looked_up(&server, "777").await;
+        }
+    }
+
+    #[tokio::test]
     async fn a_page_gone_after_the_question_is_not_taken_for_a_blog_post() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))

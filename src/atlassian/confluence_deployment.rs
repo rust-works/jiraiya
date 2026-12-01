@@ -509,6 +509,18 @@ mod tests {
             assert!(!error.to_string().contains("--blog"), "{error:#}");
             assert!(sent(&s).await.is_empty());
         }
+        // Nor does a request that takes a page or a blog post.
+        let failed: Result<()> = Err(crate::atlassian::error::AtlassianError::ApiRequestFailed {
+            status: 404,
+            body: "Cannot find content with id 12345".to_string(),
+        }
+        .into());
+        let error = pat(&s)
+            .hint_page_or_blog_post(failed, "12345", BLOG_FLAG_CLI)
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("folder"), "{error:#}");
+        assert!(sent(&s).await.is_empty());
     }
 
     #[tokio::test]

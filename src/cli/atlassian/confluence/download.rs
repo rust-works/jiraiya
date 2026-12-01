@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::atlassian::api::AtlassianApi;
-use crate::atlassian::confluence_api::{ConfluenceApi, ContentTypeHint, BLOG_FLAG_CLI};
+use crate::atlassian::confluence_api::{ConfluenceApi, ContentTypeHint, DOWNLOAD_CLI};
 use crate::atlassian::confluence_types::{
     ChildPage, ConfluenceAttachment, ConfluenceContentType, PAGE_CONTENT_TYPE,
 };
@@ -186,8 +186,9 @@ pub struct DownloadParams {
     /// The ID is a blog post's, downloaded on its own.
     pub blog: bool,
     /// How the caller says the ID is a blog post's or a page's, named when a
-    /// download is given the other type's ID: [`BLOG_FLAG_CLI`] or
-    /// [`crate::atlassian::confluence_api::BLOG_FLAG_MCP`].
+    /// download is given the other type's ID, or with `blog` a folder's:
+    /// [`DOWNLOAD_CLI`] or
+    /// [`crate::atlassian::confluence_api::DOWNLOAD_MCP`].
     pub content_type_hint: ContentTypeHint,
     /// Space key — download all top-level pages in the space.
     pub space: Option<String>,
@@ -217,7 +218,7 @@ impl DownloadParams {
         Self {
             id: cmd.id,
             blog: cmd.blog,
-            content_type_hint: BLOG_FLAG_CLI,
+            content_type_hint: DOWNLOAD_CLI,
             space: cmd.space,
             output_dir: cmd.output_dir,
             format: cmd.format,
@@ -2118,7 +2119,7 @@ mod tests {
         DownloadParams {
             id: Some("12345".to_string()),
             blog: false,
-            content_type_hint: BLOG_FLAG_CLI,
+            content_type_hint: DOWNLOAD_CLI,
             space: None,
             output_dir: output_dir.to_path_buf(),
             format: ContentFormat::Jfm,
@@ -3634,10 +3635,7 @@ mod tests {
     async fn the_other_content_types_id_names_the_callers_flag() {
         for blog in [false, true] {
             let asked = ConfluenceContentType::from_blog_flag(blog);
-            for flag in [
-                BLOG_FLAG_CLI,
-                crate::atlassian::confluence_api::BLOG_FLAG_MCP,
-            ] {
+            for flag in [DOWNLOAD_CLI, crate::atlassian::confluence_api::DOWNLOAD_MCP] {
                 let server = wiremock::MockServer::start().await;
                 crate::test_support::mount_read_as_the_other_type(&server, "777", asked).await;
                 let api = build_arc_api(&server);
@@ -3666,6 +3664,27 @@ mod tests {
                 assert!(!temp.path().join("manifest.json").exists());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_folders_id_downloaded_as_a_blog_post_says_to_drop_the_flag() {
+        use crate::test_support::{assert_content_type_looked_up, mount_read_as_other_content};
+        let server = wiremock::MockServer::start().await;
+        mount_read_as_other_content(&server, "777", "folder").await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let params = DownloadParams {
+            id: Some("777".to_string()),
+            blog: true,
+            ..base_params(temp.path(), server.uri())
+        };
+        let err = run_download(&api, &params).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "777 is a folder, not a blog post: drop `--blog` to download what a folder holds"
+        );
+        assert_content_type_looked_up(&server, "777").await;
+        assert!(!temp.path().join("manifest.json").exists());
     }
 
     // ── cancellation (rust-works/jiraiya#417) ──────────────────────

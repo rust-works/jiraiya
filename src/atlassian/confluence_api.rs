@@ -54,6 +54,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceContainerEntry,
     ConfluenceContentSpaceResponse,
     ConfluenceContentType,
+    ConfluenceContentTypeResponse,
     ConfluenceCreateRequest,
     ConfluenceCreateResponse,
     ConfluenceCreatedComment,
@@ -454,7 +455,7 @@ fn is_not_found(error: &anyhow::Error) -> bool {
     )
 }
 
-/// What a caller says to do with an ID that is the other content type's.
+/// What a caller says to do with an ID that is not the content it asked for.
 ///
 /// The advice is in the caller's own spelling (a CLI flag or command, or an
 /// MCP parameter or tool). Given to [`ConfluenceApi::hint_content_type`].
@@ -464,6 +465,10 @@ pub struct ContentTypeHint {
     pub blog_post: &'static str,
     /// What to do with a page's ID that was read as a blog post's.
     pub page: &'static str,
+    /// What to do with a folder's ID.
+    pub folder: &'static str,
+    /// What to do with the ID of anything else.
+    pub other: OtherContentAdvice,
 }
 
 impl ContentTypeHint {
@@ -474,36 +479,162 @@ impl ContentTypeHint {
             ConfluenceContentType::BlogPost => self.blog_post,
         }
     }
+
+    /// The advice for an ID that is `kind` content.
+    fn advice_for(self, kind: OtherContent) -> &'static str {
+        match kind {
+            OtherContent::Folder => self.folder,
+            OtherContent::Whiteboard
+            | OtherContent::Database
+            | OtherContent::Embed
+            | OtherContent::Slide => self.other.unreadable,
+            OtherContent::Attachment => self.other.attachment,
+            OtherContent::Comment => self.other.comment,
+        }
+    }
+}
+
+/// The part of a [`ContentTypeHint`] for the content that is neither a page, a
+/// blog post nor a folder. It differs only between the CLI and MCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtherContentAdvice {
+    /// What to do with a whiteboard, database, embed or slide, none of which
+    /// jiraiya reads.
+    pub unreadable: &'static str,
+    /// What to do with an attachment's ID.
+    pub attachment: &'static str,
+    /// What to do with a comment's ID.
+    pub comment: &'static str,
+}
+
+/// [`OtherContentAdvice`] in the CLI's spelling.
+const OTHER_CLI: OtherContentAdvice = OtherContentAdvice {
+    unreadable: "jiraiya cannot read, edit or delete one, but `confluence children` lists what \
+                 is under it",
+    attachment: "give an attachment's ID to `confluence attachment download` or `delete`",
+    comment: "give a comment's ID to `confluence comment replies`, `reply`, `edit` or `delete`",
+};
+
+/// [`OtherContentAdvice`] in MCP's spelling.
+const OTHER_MCP: OtherContentAdvice = OtherContentAdvice {
+    unreadable: "jiraiya cannot read, edit or delete one, but `confluence_children` lists what \
+                 is under it",
+    attachment: "give an attachment's ID to `confluence_attachment_download` or \
+                 `confluence_attachment_delete`",
+    comment: "give a comment's ID to `confluence_comment_replies`, `confluence_comment_reply`, \
+              `confluence_comment_edit` or `confluence_comment_delete`",
+};
+
+/// Content that is neither a page nor a blog post.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OtherContent {
+    Folder,
+    Whiteboard,
+    Database,
+    Embed,
+    Slide,
+    Attachment,
+    Comment,
+}
+
+impl OtherContent {
+    /// The content whose type Confluence calls `name`, or `None` for a page,
+    /// a blog post and a type not listed here.
+    fn from_type(name: &str) -> Option<Self> {
+        Some(match name {
+            "folder" => Self::Folder,
+            "whiteboard" => Self::Whiteboard,
+            "database" => Self::Database,
+            "embed" => Self::Embed,
+            "slide" => Self::Slide,
+            "attachment" => Self::Attachment,
+            "comment" => Self::Comment,
+            _ => return None,
+        })
+    }
+
+    /// The name of this content in messages, with its article.
+    fn described(self) -> &'static str {
+        match self {
+            Self::Folder => "a folder",
+            Self::Whiteboard => "a whiteboard",
+            Self::Database => "a database",
+            Self::Embed => "an embed",
+            Self::Slide => "a slide",
+            Self::Attachment => "an attachment",
+            Self::Comment => "a comment",
+        }
+    }
 }
 
 /// The hint of a CLI command that reads a blog post when given `--blog`.
 pub const BLOG_FLAG_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "pass `--blog` for a blog post",
     page: "drop `--blog` for a page",
+    folder: "use `confluence folder get` or `confluence children` for a folder",
+    other: OTHER_CLI,
 };
 
 /// The hint of an MCP tool that reads a blog post when given `blog: true`.
 pub const BLOG_FLAG_MCP: ContentTypeHint = ContentTypeHint {
     blog_post: "pass `blog: true` for a blog post",
     page: "drop `blog: true` for a page",
+    folder: "use `confluence_folder_get` or `confluence_children` for a folder",
+    other: OTHER_MCP,
+};
+
+/// The hint of `confluence download` and `confluence download --blog`.
+pub const DOWNLOAD_CLI: ContentTypeHint = ContentTypeHint {
+    folder: "drop `--blog` to download what a folder holds",
+    ..BLOG_FLAG_CLI
+};
+
+/// The hint of the `confluence_download` tool.
+pub const DOWNLOAD_MCP: ContentTypeHint = ContentTypeHint {
+    folder: "drop `blog: true` to download what a folder holds",
+    ..BLOG_FLAG_MCP
+};
+
+/// The hint of `confluence attachment list` and `upload`, which take a page's
+/// ID and a blog post's alike: given to
+/// [`ConfluenceApi::hint_page_or_blog_post`].
+pub const ATTACHMENTS_CLI: ContentTypeHint = ContentTypeHint {
+    folder: "a folder holds no attachments (`confluence folder get` shows it)",
+    ..BLOG_FLAG_CLI
+};
+
+/// The hint of the `confluence_attachment_list` and
+/// `confluence_attachment_upload` tools: see [`ATTACHMENTS_CLI`].
+pub const ATTACHMENTS_MCP: ContentTypeHint = ContentTypeHint {
+    folder: "a folder holds no attachments (`confluence_folder_get` shows it)",
+    ..BLOG_FLAG_MCP
 };
 
 /// The hint of `confluence read` and `confluence blog read`.
 pub const READ_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence blog read` for a blog post",
     page: "use `confluence read` for a page",
+    folder: "use `confluence folder get` for a folder, or `confluence children` to list what it \
+             holds",
+    other: OTHER_CLI,
 };
 
 /// The hint of `confluence write` and `confluence blog write`.
 pub const WRITE_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence blog write` for a blog post",
     page: "use `confluence write` for a page",
+    folder: "a folder has no body (`confluence folder get` shows it)",
+    other: OTHER_CLI,
 };
 
-/// The hint of the `confluence_read` and `confluence_blog_read` tools.
+/// The hint of the `confluence_read` and `confluence_blog_read` tools, and of
+/// the `confluence://` resource.
 pub const READ_MCP: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence_blog_read` for a blog post",
     page: "use `confluence_read` for a page",
+    folder: "use `confluence_folder_get` for a folder, or `confluence_children` to list what it \
+             holds",
+    other: OTHER_MCP,
 };
 
 /// The hint of the `confluence_read_to_file` and
@@ -511,73 +642,91 @@ pub const READ_MCP: ContentTypeHint = ContentTypeHint {
 pub const READ_TO_FILE_MCP: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence_blog_read_to_file` for a blog post",
     page: "use `confluence_read_to_file` for a page",
+    ..READ_MCP
 };
 
 /// The hint of the `confluence_write` and `confluence_blog_write` tools.
 pub const WRITE_MCP: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence_blog_write` for a blog post",
     page: "use `confluence_write` for a page",
+    folder: "a folder has no body (`confluence_folder_get` shows it)",
+    other: OTHER_MCP,
 };
 
 /// The hint of `confluence patch` and `confluence blog patch`.
 pub const PATCH_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence blog patch` for a blog post",
     page: "use `confluence patch` for a page",
+    ..WRITE_CLI
 };
 
 /// The hint of the `confluence_patch` and `confluence_blog_patch` tools.
 pub const PATCH_MCP: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence_blog_patch` for a blog post",
     page: "use `confluence_patch` for a page",
+    ..WRITE_MCP
 };
 
 /// The hint of `confluence edit` and `confluence blog edit`.
 pub const EDIT_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence blog edit` for a blog post",
     page: "use `confluence edit` for a page",
+    ..WRITE_CLI
 };
 
 /// The hint of `confluence delete` and `confluence blog delete`.
 pub const DELETE_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence blog delete` for a blog post",
     page: "use `confluence delete` for a page",
+    folder: "use `confluence folder delete` for a folder",
+    other: OTHER_CLI,
 };
 
 /// The hint of `confluence publish` and `confluence blog publish`.
 pub const PUBLISH_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence blog publish` for a blog post",
     page: "use `confluence publish` for a page",
+    folder: "a folder has no draft to publish (`confluence folder get` shows it)",
+    other: OTHER_CLI,
 };
 
 /// The hint of `confluence restore` and `confluence blog restore`.
 pub const RESTORE_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence blog restore` for a blog post",
     page: "use `confluence restore` for a page",
+    folder: "use `confluence folder restore` to restore a folder from the trash",
+    other: OTHER_CLI,
 };
 
 /// The hint of the `confluence_delete` and `confluence_blog_delete` tools.
 pub const DELETE_MCP: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence_blog_delete` for a blog post",
     page: "use `confluence_delete` for a page",
+    folder: "use `confluence_folder_delete` for a folder",
+    other: OTHER_MCP,
 };
 
 /// The hint of the `confluence_publish` and `confluence_blog_publish` tools.
 pub const PUBLISH_MCP: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence_blog_publish` for a blog post",
     page: "use `confluence_publish` for a page",
+    folder: "a folder has no draft to publish (`confluence_folder_get` shows it)",
+    other: OTHER_MCP,
 };
 
 /// The hint of the `confluence_restore` and `confluence_blog_restore` tools.
 pub const RESTORE_MCP: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence_blog_restore` for a blog post",
     page: "use `confluence_restore` for a page",
+    folder: "use `confluence_folder_restore` to restore a folder from the trash",
+    other: OTHER_MCP,
 };
 
 /// Whether a failed request of one content type may have failed because its
-/// ID is the other's. Confluence answers a page request for a blog post's ID,
-/// and a blog post request for a page's, with a 404, or with a 400 ("Invalid
-/// input") for the comment listings. An answer that no Atlassian API serves
-/// the address is not one.
+/// ID is something else's. Confluence answers a page request for a blog post's
+/// or a folder's ID, and a blog post request for a page's, with a 404, or with
+/// a 400 ("Invalid input") for the comment listings. An answer that no
+/// Atlassian API serves the address is not one.
 fn may_be_another_content_type(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<AtlassianError>(),
@@ -819,17 +968,19 @@ impl ConfluenceApi {
 
 impl ConfluenceApi {
     /// `result`, with `hint`'s advice when it is a failed request of
-    /// `content_type` content `id` and `id` is the other content type's.
+    /// `content_type` content `id` and `id` is something else.
     ///
     /// Commands read a page unless told the ID is a blog post's (or read only
-    /// one type), and Confluence answers a request for the other type's ID as
+    /// one type), and Confluence answers a request for another type's ID as
     /// it would for missing content. So when a request fails with a 404 or
     /// 400, one more request asks for the other type with the ID. If there is
     /// such content, the error says what it is and gives the advice in the
     /// caller's spelling ([`BLOG_FLAG_CLI`], [`BLOG_FLAG_MCP`], [`READ_CLI`]
-    /// and the like). If there is none, the error is returned as it was. If the
-    /// answer does not say, the advice is given as a possibility. A success and
-    /// any other failure are returned unchanged with no request.
+    /// and the like). If the answer does not say, the advice is given as a
+    /// possibility. If there is none, a last request asks what kind of content
+    /// the ID is, and a folder, whiteboard or the like is named in the same
+    /// way; otherwise the error is returned as it was. A success and any other
+    /// failure are returned unchanged with no request.
     pub async fn hint_content_type<T>(
         &self,
         result: Result<T>,
@@ -849,9 +1000,49 @@ impl ConfluenceApi {
                 other.noun(),
                 content_type.noun()
             )),
-            Some(false) => error,
+            Some(false) => {
+                self.name_other_content(error, id, content_type.noun(), hint)
+                    .await
+            }
             None => error.context(format!("If {id} is a {}, {advice}", other.noun())),
         })
+    }
+
+    /// [`Self::hint_content_type`] for a request that takes a page's ID and a
+    /// blog post's alike, such as an attachment listing: only content that is
+    /// neither is named.
+    pub async fn hint_page_or_blog_post<T>(
+        &self,
+        result: Result<T>,
+        id: &str,
+        hint: ContentTypeHint,
+    ) -> Result<T> {
+        match result {
+            Err(error) if may_be_another_content_type(&error) => Err(self
+                .name_other_content(error, id, "page or blog post", hint)
+                .await),
+            result => result,
+        }
+    }
+
+    /// `error`, saying what `id` is and giving `hint`'s advice when it is
+    /// neither a page nor a blog post, and unchanged otherwise. `wanted` is
+    /// what the failed request was for.
+    async fn name_other_content(
+        &self,
+        error: anyhow::Error,
+        id: &str,
+        wanted: &str,
+        hint: ContentTypeHint,
+    ) -> anyhow::Error {
+        match self.other_content(id).await {
+            Some(kind) => error.context(format!(
+                "{id} is {}, not a {wanted}: {}",
+                kind.described(),
+                hint.advice_for(kind)
+            )),
+            None => error,
+        }
     }
 
     /// [`Self::hint_content_type`] with `hint`, or `result` unchanged without
@@ -894,6 +1085,27 @@ impl ConfluenceApi {
             400 | 404 => Some(false),
             _ => None,
         }
+    }
+
+    /// What content `id` is, when it is neither a page nor a blog post. `None`
+    /// when it is one of those, when there is no such content, and when
+    /// Confluence's answer does not say.
+    ///
+    /// Under a personal access token it asks nothing, as Server and Data
+    /// Center have no v2 API to ask.
+    async fn other_content(&self, id: &str) -> Option<OtherContent> {
+        self.require_cloud("Asking what kind of content an ID is", Gap::CloudOnly)
+            .ok()?;
+        // The v1 content resource, as v2 has no read that takes the ID of any
+        // content. Without a status it would not find trashed content.
+        let url = format!("{}?status=any", self.content_url(id).ok()?);
+        let response = self.client.get_json(&url).await.ok()?;
+        let response = AtlassianClient::ensure_success(response).await.ok()?;
+        let content: ConfluenceContentTypeResponse =
+            AtlassianClient::parse_json(response, "Failed to parse Confluence content response")
+                .await
+                .ok()?;
+        OtherContent::from_type(&content.content_type)
     }
 }
 
@@ -20381,7 +20593,7 @@ mod tests {
     }
 
     /// Every hint, with the request and the content type it is for.
-    const HINTS: [ContentTypeHint; 14] = [
+    const HINTS: [ContentTypeHint; 20] = [
         BLOG_FLAG_CLI,
         BLOG_FLAG_MCP,
         READ_CLI,
@@ -20396,6 +20608,12 @@ mod tests {
         DELETE_MCP,
         PUBLISH_MCP,
         RESTORE_MCP,
+        PATCH_CLI,
+        PATCH_MCP,
+        DOWNLOAD_CLI,
+        DOWNLOAD_MCP,
+        ATTACHMENTS_CLI,
+        ATTACHMENTS_MCP,
     ];
 
     #[tokio::test]
@@ -20490,8 +20708,185 @@ mod tests {
                     "use `confluence_blog_restore` for a blog post",
                     "use `confluence_restore` for a page"
                 ),
+                (
+                    "use `confluence blog patch` for a blog post",
+                    "use `confluence patch` for a page"
+                ),
+                (
+                    "use `confluence_blog_patch` for a blog post",
+                    "use `confluence_patch` for a page"
+                ),
+                ("pass `--blog` for a blog post", "drop `--blog` for a page"),
+                (
+                    "pass `blog: true` for a blog post",
+                    "drop `blog: true` for a page"
+                ),
+                ("pass `--blog` for a blog post", "drop `--blog` for a page"),
+                (
+                    "pass `blog: true` for a blog post",
+                    "drop `blog: true` for a page"
+                ),
             ]
         );
+    }
+
+    #[test]
+    fn each_hint_names_its_callers_folder_command() {
+        let advice: Vec<_> = HINTS.iter().map(|h| h.folder).collect();
+        assert_eq!(
+            advice,
+            [
+                "use `confluence folder get` or `confluence children` for a folder",
+                "use `confluence_folder_get` or `confluence_children` for a folder",
+                "use `confluence folder get` for a folder, or `confluence children` to list \
+                 what it holds",
+                "a folder has no body (`confluence folder get` shows it)",
+                "use `confluence_folder_get` for a folder, or `confluence_children` to list \
+                 what it holds",
+                "use `confluence_folder_get` for a folder, or `confluence_children` to list \
+                 what it holds",
+                "a folder has no body (`confluence_folder_get` shows it)",
+                "a folder has no body (`confluence folder get` shows it)",
+                "use `confluence folder delete` for a folder",
+                "a folder has no draft to publish (`confluence folder get` shows it)",
+                "use `confluence folder restore` to restore a folder from the trash",
+                "use `confluence_folder_delete` for a folder",
+                "a folder has no draft to publish (`confluence_folder_get` shows it)",
+                "use `confluence_folder_restore` to restore a folder from the trash",
+                "a folder has no body (`confluence folder get` shows it)",
+                "a folder has no body (`confluence_folder_get` shows it)",
+                "drop `--blog` to download what a folder holds",
+                "drop `blog: true` to download what a folder holds",
+                "a folder holds no attachments (`confluence folder get` shows it)",
+                "a folder holds no attachments (`confluence_folder_get` shows it)",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_hint_spells_the_rest_of_its_advice_as_its_caller_does() {
+        for hint in HINTS {
+            // Only the CLI's spellings have a space after `confluence`.
+            let cli = !hint.folder.contains("confluence_") && !hint.folder.contains("blog: true");
+            assert_eq!(
+                hint.other,
+                if cli { OTHER_CLI } else { OTHER_MCP },
+                "{hint:?}"
+            );
+        }
+    }
+
+    /// The request that asks what content 777 is.
+    const TYPE_LOOKUP: &str = "GET /wiki/rest/api/content/777?status=any";
+
+    #[tokio::test]
+    async fn other_content_is_named_with_the_callers_advice() {
+        for (found, described, advice) in [
+            (
+                "folder",
+                "a folder",
+                "use `confluence folder get` or `confluence children` for a folder",
+            ),
+            ("whiteboard", "a whiteboard", OTHER_CLI.unreadable),
+            ("database", "a database", OTHER_CLI.unreadable),
+            ("embed", "an embed", OTHER_CLI.unreadable),
+            ("slide", "a slide", OTHER_CLI.unreadable),
+            ("attachment", "an attachment", OTHER_CLI.attachment),
+            ("comment", "a comment", OTHER_CLI.comment),
+        ] {
+            for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+                for (status, body) in [(404, NOT_FOUND_404), (400, INVALID_400)] {
+                    let (server, api) = mock_api().await;
+                    mount_probe(&server, asked.other(), 404).await;
+                    crate::test_support::mount_content_type(&server, "777", Some(found)).await;
+                    let error = api
+                        .hint_content_type(failure(status, body), asked, "777", BLOG_FLAG_CLI)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        format!("777 is {described}, not a {}: {advice}", asked.noun())
+                    );
+                    // The request's own failure is kept beneath the hint.
+                    let full = format!("{error:#}");
+                    assert!(full.contains(&format!("HTTP {status}")), "{full}");
+                    assert!(error.downcast_ref::<AtlassianError>().is_some());
+                    assert_eq!(
+                        requested(&server).await,
+                        [
+                            format!("GET /wiki/api/v2/{}/777", asked.other().collection()),
+                            TYPE_LOOKUP.to_string(),
+                        ]
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_for_a_page_or_blog_post_names_only_other_content() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_content_type(&server, "777", Some("folder")).await;
+        let error = api
+            .hint_page_or_blog_post(failure(404, NOT_FOUND_404), "777", ATTACHMENTS_MCP)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "777 is a folder, not a page or blog post: a folder holds no attachments \
+             (`confluence_folder_get` shows it)"
+        );
+        // Neither type is asked for: the request took both.
+        assert_eq!(requested(&server).await, [TYPE_LOOKUP]);
+    }
+
+    #[tokio::test]
+    async fn a_type_lookup_that_names_no_other_content_keeps_the_error() {
+        let answer = |content_type: &str| {
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": "777", "type": content_type}))
+        };
+        for response in [
+            // The types the probes cover, and one unknown.
+            answer("page"),
+            answer("blogpost"),
+            answer("ac:com.example:thing"),
+            // No such content, and no answer.
+            wiremock::ResponseTemplate::new(404),
+            wiremock::ResponseTemplate::new(400),
+            wiremock::ResponseTemplate::new(403),
+            wiremock::ResponseTemplate::new(500),
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "777"})),
+            wiremock::ResponseTemplate::new(200).set_body_string("<html></html>"),
+        ] {
+            let (server, api) = mock_api().await;
+            mount_probe(&server, ConfluenceContentType::BlogPost, 404).await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/rest/api/content/777"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let kept = format!("{:#}", failure(404, NOT_FOUND_404).unwrap_err());
+            let error = api
+                .hint_content_type(
+                    failure(404, NOT_FOUND_404),
+                    ConfluenceContentType::Page,
+                    "777",
+                    BLOG_FLAG_CLI,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(format!("{error:#}"), kept);
+            let error = api
+                .hint_page_or_blog_post(failure(404, NOT_FOUND_404), "777", ATTACHMENTS_CLI)
+                .await
+                .unwrap_err();
+            assert_eq!(format!("{error:#}"), kept);
+            assert_eq!(
+                requested(&server).await,
+                ["GET /wiki/api/v2/blogposts/777", TYPE_LOOKUP, TYPE_LOOKUP]
+            );
+        }
     }
 
     #[tokio::test]
@@ -20542,11 +20937,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_id_the_other_type_lacks_keeps_the_error() {
+    async fn an_id_no_content_has_keeps_the_error() {
         for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
             for probe in [404, 400] {
                 let (server, api) = mock_api().await;
                 mount_probe(&server, asked.other(), probe).await;
+                crate::test_support::mount_content_type(&server, "777", None).await;
                 let error = api
                     .hint_content_type(failure(404, NOT_FOUND_404), asked, "777", BLOG_FLAG_CLI)
                     .await
@@ -20557,10 +20953,10 @@ mod tests {
                 );
                 assert_eq!(
                     requested(&server).await,
-                    [format!(
-                        "GET /wiki/api/v2/{}/777",
-                        asked.other().collection()
-                    )]
+                    [
+                        format!("GET /wiki/api/v2/{}/777", asked.other().collection()),
+                        TYPE_LOOKUP.to_string(),
+                    ]
                 );
             }
         }
@@ -20632,6 +21028,17 @@ mod tests {
                     .unwrap(),
                 5
             );
+            assert_eq!(
+                api.hint_page_or_blog_post(Ok(5), "777", ATTACHMENTS_CLI)
+                    .await
+                    .unwrap(),
+                5
+            );
+            let error = api
+                .hint_page_or_blog_post::<()>(failure(403, "forbidden"), "777", ATTACHMENTS_CLI)
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains("777"), "{error:#}");
             // Failures that do not say the content is missing.
             for result in [
                 failure(403, "forbidden"),
