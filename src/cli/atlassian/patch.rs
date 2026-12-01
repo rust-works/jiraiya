@@ -1,0 +1,276 @@
+//! The arguments and the run shared by `confluence patch`, `confluence blog
+//! patch` and `jira patch`, which edit one part of a body in place (#444).
+
+use anyhow::{bail, Result};
+use clap::Args;
+
+use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
+use crate::atlassian::api::{AtlassianApi, ContentItem};
+use crate::atlassian::content_patch::{
+    parse_fragment, plan_patch, send_patch, PatchChecks, PatchPlan, PatchProduct,
+};
+use crate::cli::atlassian::format::ContentFormat;
+use crate::cli::atlassian::helpers::{confirm_apply, print_write_warnings, read_input};
+
+/// What to edit, and how.
+#[derive(Args, Debug, Clone)]
+pub struct PatchArgs {
+    /// File holding the section's new content, JFM without frontmatter (reads
+    /// from stdin if omitted or "-"). Not read with `--find`.
+    pub file: Option<String>,
+
+    /// The heading of the section to edit, as `read` shows it or as plain
+    /// text; a leading `##` gives its level. The section is the heading and
+    /// what follows it, up to the next heading of its level or higher in the
+    /// same container (the body, a layout column, an expand, a panel or a
+    /// table cell). Its body is replaced, and the heading kept; with `--find`,
+    /// only the section's body is searched.
+    #[arg(long, value_name = "HEADING", required_unless_present = "find")]
+    pub section: Option<String>,
+
+    /// The level of the section's heading (1 to 6), to choose among headings
+    /// of the same text.
+    #[arg(long, requires = "section", value_parser = clap::value_parser!(u8).range(1..=6))]
+    pub level: Option<u8>,
+
+    /// Which of the headings that match to take, counting from 1 in document
+    /// order. Without it, more than one match is refused.
+    #[arg(long, value_name = "N", requires = "section")]
+    pub occurrence: Option<usize>,
+
+    /// Adds the content at the end of the section, after any subsections,
+    /// instead of replacing its body.
+    #[arg(long, requires = "section", conflicts_with = "find")]
+    pub append: bool,
+
+    /// Replaces this text instead of a section's body. The match is literal
+    /// and case-sensitive, in the text of the body (code included, but not
+    /// link targets or macro parameters), and must lie within one run of
+    /// formatting. The replacement keeps that formatting.
+    #[arg(
+        long,
+        value_name = "TEXT",
+        requires = "replace",
+        conflicts_with = "file"
+    )]
+    pub find: Option<String>,
+
+    /// The text that replaces `--find`. An empty one deletes the match.
+    #[arg(long, value_name = "TEXT", requires = "find")]
+    pub replace: Option<String>,
+
+    /// Replaces every match of `--find`. Without it or `--nth`, more than one
+    /// match is refused, listing them.
+    #[arg(long, requires = "find", conflicts_with = "nth")]
+    pub all: bool,
+
+    /// Replaces only match N of `--find`, counting from 1 in document order.
+    #[arg(long, value_name = "N", requires = "find")]
+    pub nth: Option<usize>,
+
+    /// Format of the new content: JFM markdown, or an ADF document whose
+    /// blocks are the content.
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
+    pub format: ContentFormat,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Shows the section or matches the edit applies to and the change as a
+    /// diff, without writing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl PatchArgs {
+    /// The edit asked for, reading the new content when there is one.
+    pub(crate) fn edit(&self, product: PatchProduct) -> Result<PatchEdit> {
+        let section = self.section.as_ref().map(|heading| SectionSelector {
+            heading: heading.clone(),
+            level: self.level,
+            occurrence: self.occurrence,
+        });
+        if let Some(find) = &self.find {
+            let matches = match (self.all, self.nth) {
+                (true, _) => Matches::All,
+                (false, Some(n)) => Matches::Nth(n),
+                (false, None) => Matches::Only,
+            };
+            return Ok(PatchEdit::FindReplace {
+                section,
+                find: find.clone(),
+                replace: self.replace.clone().unwrap_or_default(),
+                matches,
+            });
+        }
+        let Some(section) = section else {
+            bail!("Name the section to edit with --section, or the text to replace with --find");
+        };
+        let input = read_input(self.file.as_deref())?;
+        let content = parse_fragment(&input, matches!(self.format, ContentFormat::Adf), product)?;
+        Ok(if self.append {
+            PatchEdit::AppendToSection { section, content }
+        } else {
+            PatchEdit::ReplaceSection { section, content }
+        })
+    }
+}
+
+/// Plans `edit` of `current`, shows it, and unless it is a dry run sends it,
+/// asking first unless `force`.
+pub(crate) async fn run_patch(
+    api: &dyn AtlassianApi,
+    current: &ContentItem,
+    edit: &PatchEdit,
+    checks: PatchChecks,
+    noun: &str,
+    args: &PatchArgs,
+) -> Result<()> {
+    let plan = plan_patch(api, current, edit, checks).await?;
+    print_write_warnings(&plan.warnings);
+    print_plan(&plan, noun, args.dry_run);
+    if args.dry_run {
+        return Ok(());
+    }
+    if !args.force && !confirm_apply()? {
+        return Ok(());
+    }
+    send_patch(api, &plan).await?;
+    println!("Updated {noun} {}.", plan.id);
+    Ok(())
+}
+
+/// Prints what `plan` changes.
+fn print_plan(plan: &PatchPlan, noun: &str, dry_run: bool) {
+    let heading = if dry_run {
+        "Dry run of the edit"
+    } else {
+        "Edit"
+    };
+    println!("{heading} of {noun} {}: {}", plan.id, plan.summary);
+    println!("  Target: {}", plan.target);
+    if let (Some(base), Some(next)) = (plan.base_version, plan.next_version) {
+        println!("  Version: {base} -> {next}");
+    }
+    println!();
+    print!("{}", plan.diff);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: PatchArgs,
+    }
+
+    fn parse(args: &[&str]) -> Result<PatchArgs, clap::Error> {
+        Cli::try_parse_from(std::iter::once("patch").chain(args.iter().copied())).map(|c| c.args)
+    }
+
+    #[test]
+    fn a_find_needs_no_section_and_no_file() {
+        let args = parse(&["--find", "a", "--replace", "b", "--nth", "2"]).unwrap();
+        assert_eq!(
+            args.edit(PatchProduct::Confluence).unwrap(),
+            PatchEdit::FindReplace {
+                section: None,
+                find: "a".to_string(),
+                replace: "b".to_string(),
+                matches: Matches::Nth(2),
+            }
+        );
+        let args = parse(&["--find", "a", "--replace", "", "--all", "--section", "S"]).unwrap();
+        assert!(matches!(
+            args.edit(PatchProduct::Jira).unwrap(),
+            PatchEdit::FindReplace {
+                section: Some(_),
+                matches: Matches::All,
+                ..
+            }
+        ));
+        let args = parse(&["--find", "a", "--replace", "b"]).unwrap();
+        assert!(matches!(
+            args.edit(PatchProduct::Jira).unwrap(),
+            PatchEdit::FindReplace {
+                matches: Matches::Only,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn conflicting_or_missing_flags_are_refused() {
+        for args in [
+            &[][..],
+            &["--find", "a"],
+            &["--replace", "b", "--section", "S"],
+            &[
+                "--section",
+                "S",
+                "--append",
+                "--find",
+                "a",
+                "--replace",
+                "b",
+            ],
+            &["--find", "a", "--replace", "b", "--all", "--nth", "1"],
+            &["--find", "a", "--replace", "b", "file.md"],
+            &["--level", "2", "--find", "a", "--replace", "b"],
+            &["--section", "S", "--level", "7"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_section_edit_reads_its_content_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("section.md");
+        std::fs::write(&file, "New text.\n").unwrap();
+        let file = file.to_str().unwrap();
+        let args = parse(&["--section", "## S", "--occurrence", "2", file]).unwrap();
+        let PatchEdit::ReplaceSection { section, content } =
+            args.edit(PatchProduct::Confluence).unwrap()
+        else {
+            panic!("not a replace");
+        };
+        assert_eq!(section.heading, "## S");
+        assert_eq!(section.occurrence, Some(2));
+        assert_eq!(content[0].node_type, "paragraph");
+
+        let args = parse(&["--section", "S", "--append", file]).unwrap();
+        assert!(matches!(
+            args.edit(PatchProduct::Jira).unwrap(),
+            PatchEdit::AppendToSection { .. }
+        ));
+
+        std::fs::write(
+            dir.path().join("section.json"),
+            "{\"version\":1,\"type\":\"doc\",\"content\":[]}",
+        )
+        .unwrap();
+        let json = dir.path().join("section.json");
+        let args = parse(&["--section", "S", "--format", "adf", json.to_str().unwrap()]).unwrap();
+        assert!(matches!(
+            args.edit(PatchProduct::Confluence).unwrap(),
+            PatchEdit::ReplaceSection { content, .. } if content.is_empty()
+        ));
+    }
+
+    #[test]
+    fn an_edit_without_a_section_or_a_find_is_refused() {
+        let mut args = parse(&["--section", "S"]).unwrap();
+        args.section = None;
+        let err = args.edit(PatchProduct::Jira).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "Name the section to edit with --section, or the text to replace with --find"
+        );
+    }
+}

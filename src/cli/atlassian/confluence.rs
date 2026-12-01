@@ -16,6 +16,7 @@ pub(crate) mod history;
 pub(crate) mod label;
 pub(crate) mod long_task;
 pub(crate) mod move_page;
+pub(crate) mod patch;
 pub(crate) mod publish;
 pub(crate) mod read;
 pub(crate) mod restore;
@@ -64,6 +65,12 @@ pub enum ConfluenceSubcommands {
     /// open comment would detach it (it stays open but highlights nothing), so
     /// such a write is refused unless `--detach-comments` is given.
     Write(write::WriteCommand),
+    /// Edits one section of a Confluence page in place (mirrors the `confluence_patch` MCP tool).
+    ///
+    /// Replaces the body under a heading, appends to it, or replaces text,
+    /// leaving the rest of the page identical in ADF, inline-comment
+    /// highlights and macros included. `--dry-run` shows the change as a diff.
+    Patch(patch::PatchCommand),
     /// Interactive fetch-edit-push cycle for a Confluence page.
     Edit(edit::EditCommand),
     /// Searches Confluence content using CQL (mirrors the `confluence_search` MCP tool).
@@ -122,6 +129,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Comment(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Read(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Write(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Patch(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Edit(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Search(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Create(cmd) => cmd.execute().await,

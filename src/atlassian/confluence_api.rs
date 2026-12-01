@@ -420,6 +420,18 @@ pub const WRITE_MCP: ContentTypeHint = ContentTypeHint {
     page: "use `confluence_write` for a page",
 };
 
+/// The hint of `confluence patch` and `confluence blog patch`.
+pub const PATCH_CLI: ContentTypeHint = ContentTypeHint {
+    blog_post: "use `confluence blog patch` for a blog post",
+    page: "use `confluence patch` for a page",
+};
+
+/// The hint of the `confluence_patch` and `confluence_blog_patch` tools.
+pub const PATCH_MCP: ContentTypeHint = ContentTypeHint {
+    blog_post: "use `confluence_blog_patch` for a blog post",
+    page: "use `confluence_patch` for a page",
+};
+
 /// The hint of `confluence edit` and `confluence blog edit`.
 pub const EDIT_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence blog edit` for a blog post",

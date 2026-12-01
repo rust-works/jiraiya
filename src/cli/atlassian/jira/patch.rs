@@ -1,0 +1,130 @@
+//! CLI command for editing one section of a JIRA issue's description.
+
+use anyhow::Result;
+use clap::Parser;
+
+use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::content_patch::{PatchChecks, PatchProduct};
+use crate::atlassian::inline_comment::OnDetach;
+use crate::atlassian::jira_api::JiraApi;
+use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::patch::{run_patch, PatchArgs};
+
+/// Edits one section of a JIRA issue's description in place.
+///
+/// Replaces the body of the section under a heading (`--section`), appends
+/// to it (`--append`), or replaces text (`--find`/`--replace`), leaving the
+/// rest of the description as it is in ADF. Only the description is sent.
+///
+/// JIRA cannot refuse an update made on a stale read, so the description is
+/// read again just before the update, and the edit refused if it has changed
+/// since it was made. A change made between that read and the update is still
+/// overwritten.
+#[derive(Parser)]
+pub struct PatchCommand {
+    /// JIRA issue key (e.g., PROJ-123).
+    pub key: String,
+
+    /// What to edit.
+    #[command(flatten)]
+    pub args: PatchArgs,
+}
+
+impl PatchCommand {
+    /// Edits the issue's description.
+    pub async fn execute(self) -> Result<()> {
+        self.dispatch(|| create_client().map(|(client, _)| client))
+            .await
+    }
+
+    /// Runs the command, building a client with `make_client` once the edit
+    /// has been read.
+    async fn dispatch<F>(self, make_client: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+    {
+        let edit = self.args.edit(PatchProduct::Jira)?;
+        let client = make_client()?;
+        client.require_jira_cloud("Editing a Jira issue's description", ServerDcGap::RichText)?;
+        let api = JiraApi::new(client);
+        let current = api.get_content(&self.key).await?;
+        let checks = PatchChecks {
+            expected_version: None,
+            on_detach: OnDetach::Allow,
+        };
+        run_patch(&api, &current, &edit, checks, "issue", &self.args).await
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::cli::atlassian::format::ContentFormat;
+    use crate::test_support::{mount_sectioned_issue, put_bodies, sectioned_body};
+
+    fn command() -> PatchCommand {
+        PatchCommand {
+            key: "PROJ-1".to_string(),
+            args: PatchArgs {
+                file: None,
+                section: Some("Usage".to_string()),
+                level: None,
+                occurrence: None,
+                append: false,
+                find: Some("Call".to_string()),
+                replace: Some("Use".to_string()),
+                all: false,
+                nth: None,
+                format: ContentFormat::Jfm,
+                force: true,
+                dry_run: false,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_find_in_the_description_sends_only_the_description() {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_issue(&server).await;
+        command()
+            .dispatch(|| AtlassianClient::new(&server.uri(), "u@t.com", "token"))
+            .await
+            .unwrap();
+        let mut expected = sectioned_body();
+        expected["content"][3]["content"][0]["text"] = serde_json::json!("Use it.");
+        assert_eq!(
+            put_bodies(&server).await,
+            [serde_json::json!({"fields": {"description": expected}})]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_personal_access_token_is_refused_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let err = command()
+            .dispatch(|| Ok(crate::test_support::pat_client(&server.uri())))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("not supported on Jira Server/Data Center"),
+            "{err}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn execute_patches_with_the_environments_credentials() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_issue(&server).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let mut cmd = command();
+        cmd.args.dry_run = true;
+        cmd.execute().await.unwrap();
+        assert!(put_bodies(&server).await.is_empty());
+    }
+}

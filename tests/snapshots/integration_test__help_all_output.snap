@@ -108,6 +108,7 @@ Commands:
   comment      Manages comments on a Confluence page or blog post
   read         Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
   write        Pushes content to a Confluence page (mirrors the `confluence_write` MCP tool)
+  patch        Edits one section of a Confluence page in place (mirrors the `confluence_patch` MCP tool)
   edit         Interactive fetch-edit-push cycle for a Confluence page
   search       Searches Confluence content using CQL (mirrors the `confluence_search` MCP tool)
   create       Creates a new Confluence page (mirrors the `confluence_create` MCP tool)
@@ -264,6 +265,7 @@ Commands:
   read     Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool)
   edit     Interactive fetch-edit-push cycle for a blog post
   write    Pushes content to a blog post (mirrors the `confluence_blog_write` MCP tool)
+  patch    Edits one section of a blog post in place (mirrors the `confluence_blog_patch` MCP tool)
   create   Creates a new blog post (mirrors the `confluence_blog_create` MCP tool)
   delete   Deletes a blog post (mirrors the `confluence_blog_delete` MCP tool)
   publish  Publishes a draft blog post that has never been published (mirrors the `confluence_blog_publish` MCP tool)
@@ -343,6 +345,35 @@ Options:
       --limit <LIMIT>    Maximum number of blog posts to return per response (1-250), 0 for every one [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence blog patch - Edits one section of a blog post in place (mirrors the `confluence_blog_patch` MCP tool)
+
+Edits one section of a blog post in place (mirrors the `confluence_blog_patch` MCP tool)
+
+Usage: patch [OPTIONS] <ID> [FILE]
+
+Arguments:
+  <ID>    Confluence blog post ID (e.g., 12345678)
+  [FILE]  File holding the section's new content, JFM without frontmatter (reads from stdin if omitted or "-"). Not read with `--find`
+
+Options:
+      --section <HEADING>  The heading of the section to edit, as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container (the body, a layout column, an expand, a panel or a table cell). Its body is replaced, and the heading kept; with `--find`, only the section's body is searched
+      --level <LEVEL>      The level of the section's heading (1 to 6), to choose among headings of the same text
+      --occurrence <N>     Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
+      --append             Adds the content at the end of the section, after any subsections, instead of replacing its body
+      --find <TEXT>        Replaces this text instead of a section's body. The match is literal and case-sensitive, in the text of the body (code included, but not link targets or macro parameters), and must lie within one run of formatting. The replacement keeps that formatting
+      --replace <TEXT>     The text that replaces `--find`. An empty one deletes the match
+      --all                Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
+      --nth <N>            Replaces only match N of `--find`, counting from 1 in document order
+      --format <FORMAT>    Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
+      --force              Skips the confirmation prompt
+      --dry-run            Shows the section or matches the edit applies to and the change as a diff, without writing
+      --version <N>        The version of the blog post the edit is based on, as `blog read` shows it. The edit is refused when the blog post is at another version
+      --detach-comments    Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
+  -h, --help               Print help (see more with '--help')
 
 
 ================================================================================
@@ -1097,6 +1128,35 @@ Options:
 
 ================================================================================
 
+jiraiya confluence patch - Edits one section of a Confluence page in place (mirrors the `confluence_patch` MCP tool)
+
+Edits one section of a Confluence page in place (mirrors the `confluence_patch` MCP tool)
+
+Usage: patch [OPTIONS] <ID> [FILE]
+
+Arguments:
+  <ID>    Confluence page ID (e.g., 12345678)
+  [FILE]  File holding the section's new content, JFM without frontmatter (reads from stdin if omitted or "-"). Not read with `--find`
+
+Options:
+      --section <HEADING>  The heading of the section to edit, as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container (the body, a layout column, an expand, a panel or a table cell). Its body is replaced, and the heading kept; with `--find`, only the section's body is searched
+      --level <LEVEL>      The level of the section's heading (1 to 6), to choose among headings of the same text
+      --occurrence <N>     Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
+      --append             Adds the content at the end of the section, after any subsections, instead of replacing its body
+      --find <TEXT>        Replaces this text instead of a section's body. The match is literal and case-sensitive, in the text of the body (code included, but not link targets or macro parameters), and must lie within one run of formatting. The replacement keeps that formatting
+      --replace <TEXT>     The text that replaces `--find`. An empty one deletes the match
+      --all                Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
+      --nth <N>            Replaces only match N of `--find`, counting from 1 in document order
+      --format <FORMAT>    Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
+      --force              Skips the confirmation prompt
+      --dry-run            Shows the section or matches the edit applies to and the change as a diff, without writing
+      --version <N>        The version of the page the edit is based on, as `read` shows it. The edit is refused when the page is at another version
+      --detach-comments    Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya confluence publish - Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool)
 
 Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool)
@@ -1690,6 +1750,7 @@ Usage: jira [OPTIONS] <COMMAND>
 Commands:
   read        Fetches JIRA issues and outputs them as JFM markdown or ADF JSON (mirrors the `jira_read` and `jira_read_many` MCP tools)
   write       Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
+  patch       Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool)
   edit        Interactive fetch-edit-push cycle for a JIRA issue
   search      Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
   create      Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
@@ -3075,6 +3136,33 @@ Options:
       --user <ACCOUNT_ID>  A user to notify, by account ID (repeatable). Find one with `jira user search`
       --group <NAME>       A group to notify, by name (repeatable)
       --dry-run            Shows the request without sending it
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira patch - Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool)
+
+Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool)
+
+Usage: patch [OPTIONS] <KEY> [FILE]
+
+Arguments:
+  <KEY>   JIRA issue key (e.g., PROJ-123)
+  [FILE]  File holding the section's new content, JFM without frontmatter (reads from stdin if omitted or "-"). Not read with `--find`
+
+Options:
+      --section <HEADING>  The heading of the section to edit, as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container (the body, a layout column, an expand, a panel or a table cell). Its body is replaced, and the heading kept; with `--find`, only the section's body is searched
+      --level <LEVEL>      The level of the section's heading (1 to 6), to choose among headings of the same text
+      --occurrence <N>     Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
+      --append             Adds the content at the end of the section, after any subsections, instead of replacing its body
+      --find <TEXT>        Replaces this text instead of a section's body. The match is literal and case-sensitive, in the text of the body (code included, but not link targets or macro parameters), and must lie within one run of formatting. The replacement keeps that formatting
+      --replace <TEXT>     The text that replaces `--find`. An empty one deletes the match
+      --all                Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
+      --nth <N>            Replaces only match N of `--find`, counting from 1 in document order
+      --format <FORMAT>    Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
+      --force              Skips the confirmation prompt
+      --dry-run            Shows the section or matches the edit applies to and the change as a diff, without writing
   -h, --help               Print help (see more with '--help')
 
 

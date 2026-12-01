@@ -17,6 +17,7 @@ use crate::cli::atlassian::helpers::{create_client, run_edit};
 
 use super::create::CreateCommand;
 use super::delete::DeleteCommand;
+use super::patch::PatchCommand;
 use super::publish::PublishCommand;
 use super::read::run_read_content;
 use super::restore::RestoreCommand;
@@ -55,6 +56,12 @@ pub enum BlogSubcommands {
     /// detach it, so such a write is refused unless `--detach-comments` is
     /// given.
     Write(WriteBlogCommand),
+    /// Edits one section of a blog post in place (mirrors the `confluence_blog_patch` MCP tool).
+    ///
+    /// Replaces the body under a heading, appends to it, or replaces text,
+    /// leaving the rest of the blog post identical in ADF, inline-comment
+    /// highlights and macros included. `--dry-run` shows the change as a diff.
+    Patch(PatchBlogCommand),
     /// Creates a new blog post (mirrors the `confluence_blog_create` MCP tool).
     Create(CreateBlogCommand),
     /// Deletes a blog post (mirrors the `confluence_blog_delete` MCP tool).
@@ -93,6 +100,11 @@ impl BlogCommand {
             BlogSubcommands::Edit(cmd) => cmd.execute().await,
             BlogSubcommands::Write(cmd) => {
                 WriteCommand::from(cmd)
+                    .execute_as(ConfluenceContentType::BlogPost)
+                    .await
+            }
+            BlogSubcommands::Patch(cmd) => {
+                PatchCommand::from(cmd)
                     .execute_as(ConfluenceContentType::BlogPost)
                     .await
             }
@@ -378,6 +390,48 @@ impl From<WriteBlogCommand> for WriteCommand {
             unlink_media: cmd.unlink_media,
             force: cmd.force,
             dry_run: cmd.dry_run,
+        }
+    }
+}
+
+/// Edits one section of a blog post in place.
+///
+/// Replaces the body of the section under a heading (`--section`), appends
+/// to it (`--append`), or replaces text (`--find`/`--replace`), leaving the
+/// rest of the blog post as it is in ADF. The edit is written on condition
+/// that nobody changed the blog post since it was read; `--version` also
+/// refuses one that is no longer at the version you read.
+///
+/// An edit that drops the highlight of an open inline comment is refused (dry
+/// run included) unless `--detach-comments` is given; `--force` does not skip
+/// this check.
+#[derive(Parser)]
+pub struct PatchBlogCommand {
+    /// Confluence blog post ID (e.g., 12345678).
+    pub id: String,
+
+    /// What to edit.
+    #[command(flatten)]
+    pub args: crate::cli::atlassian::patch::PatchArgs,
+
+    /// The version of the blog post the edit is based on, as `blog read`
+    /// shows it. The edit is refused when the blog post is at another version.
+    #[arg(long, value_name = "N")]
+    pub version: Option<u32>,
+
+    /// Makes an edit that drops the highlight of open inline comments,
+    /// detaching them from the text. Without it such an edit is refused.
+    #[arg(long)]
+    pub detach_comments: bool,
+}
+
+impl From<PatchBlogCommand> for PatchCommand {
+    fn from(cmd: PatchBlogCommand) -> Self {
+        Self {
+            id: cmd.id,
+            args: cmd.args,
+            version: cmd.version,
+            detach_comments: cmd.detach_comments,
         }
     }
 }
@@ -1036,5 +1090,40 @@ mod tests {
         for command in commands {
             assert!(BlogCommand { command }.execute().await.is_err());
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn patch_edits_a_section_of_the_blog_post() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        use crate::test_support::{mount_sectioned_content, put_bodies};
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_content(&server, ConfluenceContentType::BlogPost, "777").await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let command = BlogSubcommands::Patch(PatchBlogCommand {
+            id: "777".to_string(),
+            args: crate::cli::atlassian::patch::PatchArgs {
+                file: None,
+                section: None,
+                level: None,
+                occurrence: None,
+                append: false,
+                find: Some("Run".to_string()),
+                replace: Some("Start".to_string()),
+                all: false,
+                nth: None,
+                format: ContentFormat::Jfm,
+                force: true,
+                dry_run: false,
+            },
+            version: Some(3),
+            detach_comments: false,
+        });
+        BlogCommand { command }.execute().await.unwrap();
+        let sent = put_bodies(&server).await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0]["body"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Start it."));
     }
 }
