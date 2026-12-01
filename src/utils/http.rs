@@ -1296,38 +1296,51 @@ mod tests {
     /// A body cut short after its headers is a read error, which is returned,
     /// and logged with the status that came before it when bodies are
     /// captured.
+    ///
+    /// The server is one-shot: it accepts a single connection. The client's
+    /// side is checked before the server is awaited, because a client that
+    /// never reached the listener (as when the machine runs out of local
+    /// ports) would leave the server waiting forever for an accept that never
+    /// comes (rust-works/jiraiya#435). The whole test is bounded too, so any
+    /// other stall fails it rather than hanging it.
     #[tokio::test]
     async fn a_body_that_fails_to_read_is_logged_with_its_status() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        for (status, capture) in [(200, true), (404, false)] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/x", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = [0u8; 1024];
-                let _ = socket.read(&mut request).await.unwrap();
-                let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\n\r\nshort");
-                socket.write_all(head.as_bytes()).await.unwrap();
-            });
-            let client = reqwest::Client::new();
-            let seen = std::sync::Mutex::new(Vec::new());
-            let result = send_with_retry(
-                || client.get(&url),
-                Capture { bodies: capture },
-                |attempt| seen.lock().unwrap().push(Seen::of(attempt)),
-            )
-            .await;
-            server.await.unwrap();
-            assert!(matches!(result, Err(RetryError::Send(_))), "{result:?}");
-            let seen = seen.into_inner().unwrap();
-            assert_eq!(seen.len(), 1, "{seen:?}");
-            assert_eq!(seen[0].status, Some(status));
-            // Without capture the attempt was logged before the body was
-            // read, so only a captured read shows the error.
-            assert_eq!(seen[0].error, capture);
-            assert_eq!(seen[0].response_body, None);
-        }
+        let test = async {
+            for (status, capture) in [(200, true), (404, false)] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/x", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = [0u8; 1024];
+                    let _ = socket.read(&mut request).await.unwrap();
+                    let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\n\r\nshort");
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                });
+                let client = reqwest::Client::new();
+                let seen = std::sync::Mutex::new(Vec::new());
+                let result = send_with_retry(
+                    || client.get(&url),
+                    Capture { bodies: capture },
+                    |attempt| seen.lock().unwrap().push(Seen::of(attempt)),
+                )
+                .await;
+                assert!(matches!(result, Err(RetryError::Send(_))), "{result:?}");
+                let seen = seen.into_inner().unwrap();
+                assert_eq!(seen.len(), 1, "{seen:?}");
+                assert_eq!(seen[0].status, Some(status), "{result:?}");
+                // Without capture the attempt was logged before the body was
+                // read, so only a captured read shows the error.
+                assert_eq!(seen[0].error, capture);
+                assert_eq!(seen[0].response_body, None);
+                // The client got a status, so the server has answered.
+                server.await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), test)
+            .await
+            .expect("the test timed out");
     }
 
     // ── a form that cannot be built (rust-works/jiraiya#239) ────────────────────
