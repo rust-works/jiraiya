@@ -152,13 +152,14 @@ fn binary_warns_of_attributes_a_block_image_and_attribute_line_ignore() {
 
 /// The warning for `**Note: **text`.
 const LITERAL_NOTE_WARNING: &str =
-    "warning: Left `**` as text in `**Note: **text`, where it does not make bold: spaces and \
-     punctuation just inside it can stop it pairing, so move them outside; if it is meant as \
-     text, write `\\*\\*` or use a code span\n";
+    "warning: Left `**` as text in `**Note: **text`, where it pairs with nothing, which a space \
+     or punctuation just inside it can cause, so move those outside; read the page again if an \
+     earlier version saved this file, or, if the `**` is meant as text, write `\\*\\*` or use \
+     a code span\n";
 
 #[test]
 fn binary_warns_of_delimiters_left_as_text() {
-    // Issue #564: asterisks which look meant as bold, and are left as text,
+    // Issue #564: asterisks which look meant as formatting, and are left as text,
     // are a `warning:` line; ordinary ones are not.
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("in.md");
