@@ -676,6 +676,20 @@ It is returned as a tool error (`isError: true`), like a missing or mistyped
 argument. Keys inside a map-valued parameter, such as `fields` or `set_fields`,
 are not checked, and a `_meta` key inside the arguments is ignored.
 
+### Rendered reads
+
+`confluence_read` and `confluence_blog_read` take `rendered: true` to return a
+page or blog post as it shows rather than its source: Confluence expands its
+macros (include, excerpt-include, the table of contents, Jira issues and
+others), and the server converts the result to readable markdown, running and
+fetching nothing in it. The answer is read-only. Its frontmatter says
+`type: confluence-rendered`, and every tool that takes a body refuses it, whole
+or without its frontmatter, so read without `rendered` to edit. `rendered`
+cannot be combined with `format`; `version` works with it. An answer over the
+[response size cap](#response-size-cap) is cut short; the `*_to_file` sibling
+writes it all. See
+[Reading a page as it shows](user-guide.md#reading-a-page-as-it-shows).
+
 ### `*_to_file` tools
 
 `jira_read_to_file`, `confluence_read_to_file` and
@@ -1181,15 +1195,17 @@ warnings above still come in their own block after any of these.
 
 ### Response size cap
 
-Every tool except `jira_read`, `confluence_read` and `atlassian_convert` caps
-its response: an oversized one is truncated on a UTF-8
+Every tool except `jira_read`, `confluence_read`, `confluence_blog_read` and
+`atlassian_convert` caps its response: an oversized one is truncated on a UTF-8
 boundary, a `[output truncated]` marker is appended, and a second JSON payload,
 `{"truncated": true, "original_bytes": N, "limit_bytes": L}`, tells the caller
 what happened so it can narrow the query. The cap defaults to 100 KB and is set
 by `mcp.max_response_bytes` in `settings.json`; `0` disables it.
 
-Those three return a document whole, since one cut short and written back would
-delete the rest of the issue or page. To keep a large document out of the
+Those four return a document whole, since one cut short and written back would
+delete the rest of the issue or page. A rendered read (`rendered: true`, see
+[Rendered reads](#rendered-reads)) is never written back, so it is capped like
+the other tools. To keep a large document out of the
 assistant's context, use `jira_read_to_file` or `confluence_read_to_file` (with
 `overwrite: true` to refresh a file written earlier), and ask searches and listings for fewer results with `limit`.
 

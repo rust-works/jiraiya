@@ -76,6 +76,37 @@ version: 2
 Blog post body here.
 ```
 
+### Rendered Views
+
+A rendered view (`confluence read --rendered`, `confluence blog read
+--rendered`, or `rendered: true` on the MCP read tools) is a page or blog post
+as it shows, with its macros expanded by Confluence. It is **not** a JFM
+document and is never written back: its body is readable markdown converted from
+Confluence's rendered HTML, not a form of the page's ADF.
+
+```text
+---
+type: confluence-rendered
+read_only: true
+instance: https://myorg.atlassian.net
+page_id: '12345'
+title: Architecture Overview
+space_key: ENG
+status: current
+version: 7
+---
+
+<!-- jiraiya:rendered-read-only: a rendered view, ... -->
+
+Page text, with what its macros show.
+```
+
+Everything that takes a body (a write, create, section edit, comment,
+description or conversion) refuses a rendered view: input whose frontmatter has
+`type: confluence-rendered`, or which has a line starting
+`<!-- jiraiya:rendered-read-only` outside its code blocks. To edit the page,
+read it without the rendered option.
+
 ### JIRA Frontmatter Fields
 
 | Field                 | Required | Description                                                               |
@@ -2369,6 +2400,7 @@ else:
 | `\|` above a `\|---\|` line            | `\\|`               | Table                             |
 | `{align=…}` and other block attrs   | `\{`               | Attributes of the block above     |
 | Spaces or tabs                      | `\ `               | Lost or list-nesting indentation  |
+| `<!-- jiraiya:rendered-read-only`   | `\<!--`            | [Rendered view](#rendered-views)  |
 
 Only the first line of a paragraph can start a heading, quote, list or table, so
 the lines after a `hardBreak` are escaped only for what can interrupt them. A

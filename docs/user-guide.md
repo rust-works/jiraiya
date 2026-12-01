@@ -1582,6 +1582,7 @@ jiraiya confluence read 12345678
 jiraiya confluence read 12345678 --out-file page.md
 jiraiya confluence read 12345678 --format adf
 jiraiya confluence read 12345678 --version 3          # an older version
+jiraiya confluence read 12345678 --rendered           # as the page shows, read-only
 
 jiraiya confluence write 12345678 page.md --dry-run
 jiraiya confluence write 12345678 page.md             # asks first
@@ -1649,6 +1650,52 @@ write then also needs the page read again if you published.
 keeping the old title after `restore --restore-title`, is refused the same way.
 What the comparison ignores is listed in
 [changes refused for the editor's draft](specs/jfm.md#changes-refused-for-the-editors-draft).
+
+### Reading a page as it shows
+
+A normal read returns the page's source, where a macro is a placeholder such as
+`::extension{}`: an include does not show what it includes. `--rendered` returns
+what the page shows instead:
+
+```bash
+jiraiya confluence read 12345678 --rendered
+jiraiya confluence blog read 23456789 --rendered --out-file post.rendered.md
+```
+
+Confluence expands the macros (include, excerpt-include, the table of contents,
+Jira issues tables and counts, and others) and renders the page for export
+(`body-format=export_view`), which jiraiya converts to readable markdown. It
+takes `--version`, but not `--format`.
+
+The result is **read-only**. Its frontmatter says `type: confluence-rendered`
+and `read_only: true`, its body starts with a
+`<!-- jiraiya:rendered-read-only … -->` line, and every command that takes a
+body (`write`, `create`, `patch`, `edit`, comments, Jira writes and `convert`)
+refuses it, since writing it back would replace the page's macros with their
+output. To change the page, read it without `--rendered`. The refusal relies on
+the frontmatter or that line, so it cannot recognise text copied out from under
+them.
+
+What the conversion keeps:
+
+- Headings, paragraphs, lists, task lists, tables, quotes, panels, code blocks,
+  links and the text of every macro Confluence expanded.
+- Links to `http`, `https` and `mailto` addresses, absolute. Other links are
+  left as their text.
+- Images are named, as `(image: diagram.png)`, never downloaded, and their
+  addresses are left out. A chart is an image followed by its data table.
+- A mention is the person's name alone.
+
+What Confluence fills in only in a browser is named instead of shown: a single
+Jira issue's summary and status (`(issue details not rendered by Confluence)`
+after its link), a page tree, and a macro the site cannot render
+(`(unrendered macro: name)`). An error a macro reports is shown as its text.
+
+The page is untrusted content: nothing in it is run or fetched, scripts, styles
+and control characters are removed, and its text is escaped so that it cannot
+become markup. A very large page is cut short, with a
+`(rendered output truncated …)` line at the end: jiraiya converts up to 8 MiB
+of HTML into at most 2 MiB of markdown.
 
 ### Editing one section
 
@@ -1942,6 +1989,7 @@ jiraiya confluence blog list --space ENG                  # every space's withou
 jiraiya confluence blog list --space ENG --status trashed --sort -created-date
 jiraiya confluence blog read 23456789 --out-file post.md
 jiraiya confluence blog read 23456789 --version 2          # an older version
+jiraiya confluence blog read 23456789 --rendered           # with macros expanded
 jiraiya confluence blog edit 23456789                     # in your editor
 jiraiya confluence blog write 23456789 post.md --dry-run
 jiraiya confluence blog write 23456789 post.md            # asks first
@@ -2504,6 +2552,7 @@ work too.
 
 These are refused until each gets its Server/Data Center form:
 
+- **Rendered reads** (`read --rendered`), which use REST API v2.
 - **Bodies** (ADF on Cloud, storage format there): `read`, `write`, `edit`,
   `create`, `publish`, `restore` from the trash, `download`, `compare`, every
   `blog` command that reads or writes a body, and
