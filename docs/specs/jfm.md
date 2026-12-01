@@ -1295,9 +1295,10 @@ JFM departs from CommonMark in these ways:
   or close: `**a\ **b` is bold `a `, and `x*__a__*y` is `a`, italic and bold.
 - Where bold and italic open and close at the same two runs, as in
   `***both***`, the marks are bold then italic.
-- A bare URL ends before a `*` or `_` run that could close emphasis opened
-  before it, so `**https://example.com**` is the URL in bold, as text rather
-  than a [smart link card](#smart-link-cards).
+- A bare URL ends before a `*` or `_` run at its end, or a `**` within it,
+  that closes emphasis still open before it, so `**https://example.com**` is
+  the URL in bold, as text rather than a [smart link
+  card](#smart-link-cards). With no such emphasis open, the URL keeps them.
 - Emphasis inside emphasis of the same kind adds nothing (see **Repeated
   marks** above).
 
