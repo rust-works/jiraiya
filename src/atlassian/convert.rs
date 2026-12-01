@@ -7764,6 +7764,7 @@ e
 
 | {colspan=2 rowspan=1 colwidth=100,200 valign=top localId=p1} f |
 |---|
+{layout=wide numbered=false width=700 localId=pt displayMode=fixed fragmentLocalId=f2 fragmentName=G}
 
 :::extension{type=t key=k layout=default params='{"a":1}' text=x localId=x1}
 g
