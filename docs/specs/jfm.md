@@ -330,11 +330,13 @@ The document's frontmatter is checked first, so a document that describes
 another page, or asks for a change a write cannot make, is still refused. The
 body is compared as ADF with the page's stored body, so a document read and
 written back counts as unchanged however its markdown is spelt. The comparison
-sets aside only what Confluence keeps for itself and JFM does not carry:
-attributes whose names start `__`, a macro's `_parentId`, a `localId` that is
-empty or `null` (and any other `null` attribute), an empty `attrs` or `marks`,
-and the order of a node's marks. Any other difference, a non-empty `localId`
-included, is a change and is written.
+sets aside only what Confluence keeps for itself and JFM does not carry, on
+each node and mark: attributes whose names start `__`, a macro's `_parentId`, a
+`localId` that is empty, `null` or all zeros (and any other `null` attribute),
+an empty `attrs` or `marks`, and the order of a node's marks. Any other
+difference is a change and is written, a real `localId` included; attribute
+values such as a macro's `parameters` are compared exactly, as JFM carries
+them word for word.
 
 #### Older Versions
 
