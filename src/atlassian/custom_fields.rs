@@ -3368,9 +3368,12 @@ content:
                 vec!["Red".to_string(), "Blue".to_string()];
             for value in [serde_norway::Value::Null, text(""), text("  ")] {
                 let scalars = BTreeMap::from([(name.to_string(), value.clone())]);
-                let out = resolve_custom_fields(&scalars, &[], &meta)
-                    .unwrap_or_else(|e| panic!("{name} = {value:?}: {e:#}"));
-                assert_eq!(&out["customfield_1"], expected, "{name} = {value:?}");
+                let out = resolve_custom_fields(&scalars, &[], &meta).map_err(|e| e.to_string());
+                assert_eq!(
+                    out.as_ref().map(|out| &out["customfield_1"]),
+                    Ok(expected),
+                    "{name} = {value:?}"
+                );
             }
         }
     }
