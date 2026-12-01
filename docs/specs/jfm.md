@@ -1229,6 +1229,69 @@ ADF v1.
 > conflicting marks (issue #1047). Without that validator the API would
 > reject such a document as an opaque `INVALID_INPUT`.
 
+### Bold and italic
+
+`**bold**` and `__bold__` are bold, `*italic*` and `_italic_` italic. Which
+runs of `*` and `_` open and close them is decided by CommonMark's rules, so
+the two nest and share runs as they do there:
+
+| JFM            | Reads as                                  |
+|----------------|-------------------------------------------|
+| `***both***`   | `both`, bold and italic                   |
+| `**a *b***`    | bold `a `, bold italic `b`                |
+| `*a **b***`    | italic `a `, bold italic `b`              |
+| `***a** b*`    | bold italic `a`, italic ` b`              |
+| `***a* b**`    | bold italic `a`, bold ` b`                |
+| `*foo**bar**`  | `*foo`, bold `bar`                        |
+| `** a **`      | the text `** a **`                        |
+
+- A run opens emphasis only where what follows it is not a space, and closes it
+  only where what precedes it is not a space. A run with punctuation on its
+  inner side also needs a space, punctuation or the end of the text on its
+  outer side: `**Note:** text` is bold, `**Note:**text` is not.
+- `_` does not open or close inside a word: `snake_case_name` is text.
+- A closing run pairs with the nearest run that can open it, two delimiters
+  from each for bold and one for italic. Where either run can both open and
+  close, two whose lengths add to a multiple of 3 do not pair unless both
+  lengths are multiples of 3 (`*foo**bar*` is italic `foo**bar`).
+- Code spans, links, bracketed spans, directives, strikethrough and autolinks
+  are read first: emphasis does not open inside one and close outside it, or
+  the other way round.
+- A delimiter left without a partner is text. `\*` and `\_` are always text.
+
+Delimiters that make no emphasis are not an error and give no warning, so a
+space left inside them (`**Note: **`) leaves the asterisks on the page. Put the
+space outside (`**Note:** `), or escape it to keep it bold (`**Note:\ **`).
+
+JFM departs from CommonMark in these ways:
+
+- An escaped character, a link, span, code span, directive or other syntax, and
+  a run of the other delimiter character, beside a run count as neither a space
+  nor punctuation on that side, and let an `_` run open or close there. So a
+  backslash before a character, a space included, lets the run beside it open
+  or close: `**a\ **b` is bold `a `, and `x*__a__*y` is `a`, italic and bold.
+- Where bold and italic open and close at the same two runs, as in
+  `***both***`, the marks are bold then italic.
+- A bare URL ends before a `*` or `_` run that could close emphasis opened
+  before it, so `**https://example.com**` is the URL in bold, as text rather
+  than a [smart link card](#smart-link-cards).
+- Emphasis inside emphasis of the same kind adds nothing (see **Repeated
+  marks** above).
+
+ADF to JFM conversion writes bold as `**` and italic as `*`, and neighbouring
+text that shares a mark under one pair (`**a *b***`). So that what it writes
+reads back as it was, it also:
+
+- escapes a space or punctuation character at the edge of the text
+  (`**Note:\ **text`);
+- writes a pair with `_` instead, where a `*` pair would run into the one
+  before it (`**a**__b__`) or would pair wrongly, and for bold directly inside
+  italic (`*__a__*`);
+- escapes a letter beside an `_` pair that must open or close next to it; and
+- where nothing else will do, writes the empty span `[]{underline}`, which adds
+  nothing, beside a delimiter. This takes formatting that changes several times
+  inside one word.
+
 ### Links
 
 `[text](url)` is a link. A title may follow the URL, in double or single
@@ -2473,6 +2536,7 @@ Most are added only where the text would otherwise be read as markup:
 |----------------------------------|--------------------------|-----------------------------------|
 | `*` in text                      | `\*`                     | Spurious bold/italic              |
 | `_` other than within a word     | `\_`                     | Spurious bold/italic              |
+| Space just inside `**` or `*`    | `**\ a**`                | Delimiters read as text           |
 | `` ` `` in text                  | `` \` ``                 | Spurious code spans               |
 | `~~` or `~~~`, `~` in struck text| `\~\~`                   | Strikethrough and code fences     |
 | `[` that would open a link/span  | `see \[docs](below)`     | Spurious links and spans          |
