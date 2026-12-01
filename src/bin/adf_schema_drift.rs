@@ -174,7 +174,7 @@ mod tests {
         assert!(dir.path().join("drift-report.md").exists());
         assert!(!dir.path().join("drift-report.json").exists());
         let stdout = String::from_utf8(buf).unwrap();
-        // A version-only bump is not drift (issue #427).
+        // A version-only bump is not drift (jiraiya #427).
         assert!(stdout.contains("drift=false"));
         assert!(stdout.contains("version_changed=true"));
         assert!(stdout.contains("schema_changed=false"));
