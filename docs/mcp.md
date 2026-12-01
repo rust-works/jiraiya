@@ -416,6 +416,16 @@ page tools. A `dry_run` gives the same error. `confluence_compare`'s errors
 name its `from` and `to` parameters, as in
 `` Failed to resolve `from` "previous" `` for a page with one version.
 
+The same tools, given an `id` that is neither a page's nor a blog post's, name
+what it is: one more request, made only after both have failed to find it. For a
+folder the error points to `confluence_folder_get`, `confluence_folder_delete`,
+`confluence_folder_restore` or `confluence_children`, as the failed tool needs;
+for a whiteboard, database, embed or slide to `confluence_children`; and for an
+attachment or comment to the tools that take its ID.
+`confluence_attachment_list`, `confluence_attachment_upload` and the
+`confluence://` resource do so too. See
+[the CLI's account](user-guide.md#ids-that-are-neither-a-page-nor-a-blog-post).
+
 `confluence_restore` without `version` brings a trashed page back under the
 space's home page, not under its former parent, which Confluence's API no longer
 reports. The result names the parent the page is under, and a dry run says where
