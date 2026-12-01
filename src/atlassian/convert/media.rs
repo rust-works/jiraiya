@@ -169,6 +169,8 @@ pub(super) struct ImageWarnings {
     file: bool,
     /// The line, trimmed, as written.
     line: String,
+    /// The image's alt text, as written.
+    alt: String,
 }
 
 impl ImageWarnings {
@@ -182,23 +184,13 @@ impl ImageWarnings {
         } else {
             &EXTERNAL_IMAGE_READS
         };
-        report_ignored_attrs(&self.attrs, &image_quote(&self.line), read);
-    }
-}
-
-/// An image line as a warning quotes it: with its alt text shortened.
-fn image_quote(line: &str) -> String {
-    // A linked image's starts after the `[` of its link.
-    let start = usize::from(line.starts_with("[!["));
-    let image = &line[start..];
-    match image_alt_end(image) {
-        Some(alt_end) => format!(
-            "{}![{}]{}",
-            &line[..start],
-            excerpt(&image[2..alt_end]),
-            &image[alt_end + 1..]
-        ),
-        None => line.to_string(),
+        // The line as written, with its alt text shortened.
+        let quote = self.line.replacen(
+            &format!("![{}]", self.alt),
+            &format!("![{}]", excerpt(&self.alt)),
+            1,
+        );
+        report_ignored_attrs(&self.attrs, &quote, read);
     }
 }
 
@@ -223,10 +215,10 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<(AdfNode, Image
         return None;
     }
 
-    let (alt, written) = parse_image_syntax(line)?;
+    let (written_alt, written) = parse_image_syntax(line)?;
     let (destination, title) = split_destination(written);
     let url = unescape_destination(destination);
-    let alt = unescape_directive_text(alt);
+    let alt = unescape_directive_text(written_alt);
 
     let paren_open = image_alt_end(line)? + 1; // index of '('
     let img_end = find_link_end(line, paren_open)? + 1;
@@ -316,6 +308,7 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<(AdfNode, Image
         attrs,
         file: is_file,
         line: line.to_string(),
+        alt: written_alt.to_string(),
     };
     Some((node, warnings))
 }
