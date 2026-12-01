@@ -183,6 +183,9 @@ jiraiya jira search --jql 'project = PROJ AND assignee = currentUser()' -o json
 # Create an issue from a JFM file
 jiraiya jira create issue.md --project PROJ --type Task --summary "Fix bug"
 
+# Clone an issue with its sub-tasks, links and attachments
+jiraiya jira clone PROJ-123 --with-subtasks --with-links --with-attachments
+
 # Workflow transitions
 jiraiya jira transition list PROJ-123
 jiraiya jira transition execute PROJ-123 "In Progress"

@@ -251,7 +251,7 @@ description ends with a `Mirrors \`jiraiya <subcommand>\`` reference, and each
 corresponding CLI subcommand's `--help` names its tool, following
 [STYLE-0029](STYLE_GUIDE.md#style-0029-mcp-tool--parameter-description-checklist).
 
-### Jira: core (16 tools)
+### Jira: core (17 tools)
 
 | Tool                   | Purpose                                                                                                                                                                                                                                                        |
 |------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -259,6 +259,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_read_to_file`    | `jira_read` into a local file (`output_file`, with `overwrite`); returns a summary. See [`*_to_file` tools](#_to_file-tools).                                                                                                                                  |
 | `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both, or a saved filter's `filter_id` on its own. `has_more` says the limit cut the results. `fields` adds fields to each issue; `count: true` returns a count.     |
 | `jira_create`          | Create an issue. `custom_fields` takes a `{name-or-id: value}` map resolved against the create screen.                                                                                                                                                         |
+| `jira_clone`           | Clone an issue: the fields its create screen accepts (each one not copied is named under `warnings`) and a `Cloners` link; `with_subtasks`, `with_links`, `with_attachments` copy those too.                                                                   |
 | `jira_bulk_create`     | Create many issues and link them in one call. See [Bulk create](#bulk-create-jira_bulk_create).                                                                                                                                                                |
 | `jira_write`           | Update an issue's description, `assignee`, `reporter`, or raw-id `fields`; a JFM document also applies edited frontmatter.                                                                                                                                     |
 | `jira_edit`            | Set fields by display name or id (labels, selects, story points, rich-text fields, parent, user pickers by account ID, version pickers by name or ID), coercing values to the API shape; `null` or `""` clears it. Mirrors `jiraiya jira write --set-field`.   |
@@ -786,7 +787,7 @@ These behave as the CLI does:
 ### `dry_run: true`
 
 These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
-`jira_create`, `jira_write`, `jira_edit`, `jira_link_create`,
+`jira_create`, `jira_clone`, `jira_write`, `jira_edit`, `jira_link_create`,
 `jira_link_parent`, `jira_link_remove`, `jira_link_remote_create`,
 `jira_link_remote_delete`, `jira_move`, `jira_bulk_transition`,
 `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`,
@@ -822,12 +823,19 @@ Where the delete would be refused (a trashed item without `purge`, a draft
 without `draft`, `draft` on anything else, or a folder that is not current),
 the dry run fails with `Deleting page 12345 would be refused` and the reason.
 
+A clone creates several issues and links, so the dry run of `jira_clone`
+returns `dry_run: true` and a list of `clones` instead: each issue it would
+create, with its `original`, the `create` request (`method`, `path` and
+`body`), the `links` it would make and the `attachments` it would copy. A
+clone not yet made is named `<clone of PROJ-123>`.
+
 A dry run also makes the read-only checks the real call makes, so it fails
 where that call would fail before writing. These read from the site:
 
 | Tool                          | What a dry run reads                                                                                                                                |
 |-------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
 | `jira_create`                 | the create screen, when custom fields are given; the user and site fields, for a document                                                           |
+| `jira_clone`                  | the original (and each sub-task) with every field, and its edit screen; the create screens; the user and site fields                                |
 | `jira_edit`                   | the edit screen, to resolve field names and values                                                                                                  |
 | `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                                                                              |
 | `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen |
