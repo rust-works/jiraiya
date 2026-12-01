@@ -150,7 +150,18 @@ pub struct McpSettings {
     /// `JIRAIYA_MCP_DISABLED_TOOLS` overrides it.
     #[serde(default)]
     pub disabled_tools: Option<Vec<String>>,
+
+    /// Every other key in the section, which the server ignores. Kept so the
+    /// MCP server can refuse a misspelling of a tool-selection key
+    /// (rust-works/jiraiya#441) rather than start with every tool exposed.
+    #[serde(flatten)]
+    pub other: std::collections::BTreeMap<String, serde_json::Value>,
 }
+
+/// The `mcp` keys that choose which tools the MCP server exposes
+/// (rust-works/jiraiya#441).
+pub const MCP_TOOL_SELECTION_KEYS: [&str; 4] =
+    ["read_only", "toolsets", "enabled_tools", "disabled_tools"];
 
 /// Settings loaded from $HOME/.jiraiya/settings.json.
 #[derive(Debug, Default, Deserialize)]
@@ -462,6 +473,51 @@ impl Settings {
     /// [`Self::load_or_warn_default`] (issue #1744).
     pub fn load_mcp() -> McpSettings {
         Self::load_or_warn_default().mcp
+    }
+
+    /// Loads the [`mcp`](McpSettings) section for the MCP server: as
+    /// [`Self::load_mcp`] does, except that a `settings.json` that cannot be
+    /// loaded and names a tool-selection key ([`MCP_TOOL_SELECTION_KEYS`]) is
+    /// an error rather than defaults (rust-works/jiraiya#441). The server would
+    /// otherwise start with every tool exposed, the opposite of what the file
+    /// asks for.
+    ///
+    /// # Errors
+    ///
+    /// As described above.
+    pub fn load_mcp_checked() -> Result<McpSettings> {
+        match Self::get_settings_path() {
+            Ok(path) => Self::load_mcp_checked_from(&path),
+            Err(e) => {
+                warn_settings_fallback(&LOAD_WARN_DEDUP, &format!("{e:#}"));
+                Ok(McpSettings::default())
+            }
+        }
+    }
+
+    /// [`Self::load_mcp_checked`] for the settings file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be loaded and names a tool-selection key.
+    pub fn load_mcp_checked_from(path: &Path) -> Result<McpSettings> {
+        match Self::load_from_path(path) {
+            Ok(settings) => Ok(settings.mcp),
+            Err(e) => {
+                let text = fs::read_to_string(path).unwrap_or_default();
+                if MCP_TOOL_SELECTION_KEYS
+                    .iter()
+                    .any(|key| text.contains(&format!("\"{key}\"")))
+                {
+                    return Err(e.context(
+                        "settings.json configures the MCP tool selection but cannot be \
+                         loaded, so the server does not start",
+                    ));
+                }
+                warn_settings_fallback(&LOAD_WARN_DEDUP, &format!("{e:#}"));
+                Ok(McpSettings::default())
+            }
+        }
     }
 
     /// Records a bootstrap settings failure after tracing has been installed.
@@ -2025,6 +2081,43 @@ mod tests {
         assert!(settings.mcp.toolsets.is_none());
         assert!(settings.mcp.enabled_tools.is_none());
         assert!(settings.mcp.disabled_tools.is_none());
+    }
+
+    /// rust-works/jiraiya#441: a settings file that cannot be loaded stops
+    /// the MCP server when it configures the tool selection, and is ignored as
+    /// before otherwise.
+    #[test]
+    fn load_mcp_checked_refuses_a_broken_file_that_selects_tools() {
+        let (_tmp, path) = temp_settings_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(Settings::load_mcp_checked_from(&path)
+            .unwrap()
+            .read_only
+            .is_none());
+
+        fs::write(&path, r#"{ "mcp": { "read_only": "true" } }"#).unwrap();
+        let err = Settings::load_mcp_checked_from(&path).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("settings.json configures the MCP tool selection"),
+            "{err:#}"
+        );
+
+        fs::write(&path, r#"{ "mcp": { "log_level": 3 } }"#).unwrap();
+        let settings = Settings::load_mcp_checked_from(&path).unwrap();
+        assert!(settings.log_level.is_none());
+
+        fs::write(&path, r#"{ "mcp": { "read_only": true, "x": 1 } }"#).unwrap();
+        let settings = Settings::load_mcp_checked_from(&path).unwrap();
+        assert_eq!(settings.read_only, Some(true));
+        assert_eq!(settings.other.keys().collect::<Vec<_>>(), ["x"]);
+    }
+
+    #[test]
+    fn load_mcp_checked_reads_the_default_location() {
+        // Whatever the developer's settings hold, the call must not panic;
+        // the path-specific behaviour is pinned above.
+        let _ = Settings::load_mcp_checked();
     }
 
     #[test]

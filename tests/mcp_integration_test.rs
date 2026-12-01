@@ -1462,6 +1462,11 @@ async fn mcp_binary_handshakes_and_exits() -> Result<()> {
     let mut child = Command::new(bin)
         // Keep the developer's real request log out of it (rust-works/jiraiya#225).
         .env("JIRAIYA_LOG_DISABLE", "1")
+        // Nor a tool selection of theirs (rust-works/jiraiya#441).
+        .env_remove("JIRAIYA_MCP_READ_ONLY")
+        .env_remove("JIRAIYA_MCP_TOOLSETS")
+        .env_remove("JIRAIYA_MCP_ENABLED_TOOLS")
+        .env_remove("JIRAIYA_MCP_DISABLED_TOOLS")
         .stdin(Stdio::piped())
         // Nothing reads them, so a pipe could fill and stall the server.
         .stdout(Stdio::null())
@@ -1504,6 +1509,11 @@ async fn mcp_binary_reports_error_on_bad_handshake() -> Result<()> {
     let mut child = Command::new(bin)
         // Keep the developer's real request log out of it (rust-works/jiraiya#225).
         .env("JIRAIYA_LOG_DISABLE", "1")
+        // Nor a tool selection of theirs (rust-works/jiraiya#441).
+        .env_remove("JIRAIYA_MCP_READ_ONLY")
+        .env_remove("JIRAIYA_MCP_TOOLSETS")
+        .env_remove("JIRAIYA_MCP_ENABLED_TOOLS")
+        .env_remove("JIRAIYA_MCP_DISABLED_TOOLS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1624,6 +1634,11 @@ async fn mcp_binary_stdout_is_pure_json_rpc() -> Result<()> {
     let mut child = Command::new(bin)
         // Keep the developer's real request log out of it (rust-works/jiraiya#225).
         .env("JIRAIYA_LOG_DISABLE", "1")
+        // Nor a tool selection of theirs (rust-works/jiraiya#441).
+        .env_remove("JIRAIYA_MCP_READ_ONLY")
+        .env_remove("JIRAIYA_MCP_TOOLSETS")
+        .env_remove("JIRAIYA_MCP_ENABLED_TOOLS")
+        .env_remove("JIRAIYA_MCP_DISABLED_TOOLS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // Only stdout is checked; an unread stderr pipe could fill and stall
@@ -2876,6 +2891,35 @@ async fn toolsets_and_tool_lists_filter_the_list_and_the_calls() -> Result<()> {
         let text = block_texts(&result).concat();
         assert!(text.contains(reason), "{tool}: {text}");
     }
+
+    // With jira_read and confluence_read hidden, their resources are too;
+    // the embedded specs are not.
+    let templates = client.list_resource_templates(Option::default()).await?;
+    let templates: Vec<_> = templates
+        .resource_templates
+        .iter()
+        .map(|template| template.uri_template.as_str())
+        .collect();
+    assert_eq!(templates, ["jiraiya://specs/{name}"]);
+    let listed = client.list_resources(Option::default()).await?;
+    assert!(listed
+        .resources
+        .iter()
+        .any(|resource| resource.uri == "jiraiya://specs/jfm"));
+    let outcome = client
+        .read_resource(ReadResourceRequestParams::new("jira://issue/PROJ-1"))
+        .await;
+    let Err(rmcp::ServiceError::McpError(err)) = outcome else {
+        panic!("expected a JSON-RPC error: {outcome:?}");
+    };
+    assert!(
+        err.message.contains("as jira_read is not"),
+        "{}",
+        err.message
+    );
+    client
+        .read_resource(ReadResourceRequestParams::new("jiraiya://specs/jfm"))
+        .await?;
     client.cancel().await?;
     let _ = server_handle.await;
     Ok(())
@@ -2894,6 +2938,9 @@ async fn mcp_binary_in_read_only_mode_refuses_a_write() -> Result<()> {
     let mut child = Command::new(bin)
         .env("JIRAIYA_LOG_DISABLE", "1")
         .env("HOME", home.path())
+        .env_remove("JIRAIYA_MCP_ENABLED_TOOLS")
+        .env_remove("JIRAIYA_MCP_DISABLED_TOOLS")
+        .env_remove("JIRAIYA_MCP_TOOLSETS")
         .env("JIRAIYA_MCP_READ_ONLY", "true")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2960,6 +3007,9 @@ async fn mcp_binary_refuses_an_unknown_toolset() -> Result<()> {
     let child = Command::new(bin)
         .env("JIRAIYA_LOG_DISABLE", "1")
         .env("HOME", home.path())
+        .env_remove("JIRAIYA_MCP_ENABLED_TOOLS")
+        .env_remove("JIRAIYA_MCP_DISABLED_TOOLS")
+        .env_remove("JIRAIYA_MCP_READ_ONLY")
         .env("JIRAIYA_MCP_TOOLSETS", "jira-core,jira-everything")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

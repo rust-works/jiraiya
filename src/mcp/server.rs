@@ -280,7 +280,11 @@ impl ServerHandler for JiraiyaServer {
         _request: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        Ok(resources::list_resources_result())
+        let mut result = resources::list_resources_result();
+        result
+            .resources
+            .retain(|resource| self.tool_access.resource_refusal(&resource.uri).is_none());
+        Ok(result)
     }
 
     async fn list_resource_templates(
@@ -288,15 +292,28 @@ impl ServerHandler for JiraiyaServer {
         _request: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        Ok(resources::list_resource_templates_result())
+        let mut result = resources::list_resource_templates_result();
+        result.resource_templates.retain(|template| {
+            self.tool_access
+                .resource_refusal(&template.uri_template)
+                .is_none()
+        });
+        Ok(result)
     }
 
+    /// Reads a `jira://`, `confluence://` or `jiraiya://` resource. A
+    /// `jira://` or `confluence://` resource is refused when the server's tool
+    /// selection hides `jira_read` or `confluence_read`, the tool it stands in
+    /// for (rust-works/jiraiya#441).
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri;
+        if let Some(refusal) = self.tool_access.resource_refusal(&uri) {
+            return Err(resources::not_found(&uri, refusal));
+        }
         let parsed =
             resources::ResourceUri::parse(&uri).map_err(|err| resources::not_found(&uri, err))?;
         resources::read_resource(&parsed, &uri)

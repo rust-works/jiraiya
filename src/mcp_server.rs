@@ -24,15 +24,21 @@ async fn main() {
     let McpArgs {} = McpArgs::parse();
     // MCP defaults from `settings.json` (issue #620): the log level seeds the
     // tracing filter's fallback, but `RUST_LOG` still wins when set.
-    let mcp_settings = Settings::load_mcp();
-    let _ = mcp::try_init_tracing(mcp_settings.log_level.as_deref());
+    // A settings.json that cannot be loaded but configures the tool
+    // selection (rust-works/jiraiya#441) is an error, reported below.
+    let mcp_settings = Settings::load_mcp_checked();
+    let log_level = mcp_settings
+        .as_ref()
+        .ok()
+        .and_then(|settings| settings.log_level.clone());
+    let _ = mcp::try_init_tracing(log_level.as_deref());
     mcp::log_startup_event();
     // A refused `JIRAIYA_PROFILE` or `JIRAIYA_INSTANCE` is named now, not
     // only by each call it refuses (rust-works/jiraiya#415).
     mcp::log_server_selection();
     // The tools the `JIRAIYA_MCP_*` variables and settings select
     // (rust-works/jiraiya#441); an invalid selection stops the server here.
-    let served = match mcp::build_server(&SystemEnv, &mcp_settings) {
+    let served = match mcp_settings.and_then(|settings| mcp::build_server(&SystemEnv, &settings)) {
         Ok(server) => mcp::serve_server(server, stdio()).await,
         Err(e) => Err(e),
     };
