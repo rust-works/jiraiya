@@ -9,12 +9,12 @@
 
 # jiraiya
 
-[![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD%203--Clause-blue.svg)](LICENSE)
-
 <picture>
   <source media="(max-width: 600px)" srcset="docs/images/blank.svg">
   <img src="docs/images/jiraiya.svg" align="right" width="160" alt="The kanji 油 (abura, oil) brushed on Jiraiya's toad-summoning scroll, with a toad beside it, in ukiyo-e style">
 </picture>
+
+[![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD%203--Clause-blue.svg)](LICENSE)
 
 jiraiya is a command-line tool and an MCP server for Jira and Confluence. It
 reads and writes issues, pages and comments as **JFM** (JIRA-Flavored
