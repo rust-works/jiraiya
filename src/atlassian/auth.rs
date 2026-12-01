@@ -11,6 +11,7 @@ use crate::atlassian::error::AtlassianError;
 use crate::atlassian::instance_url::{
     allow_insecure_http, is_cloud_url, validate_instance_url, ALLOW_INSECURE_HTTP_ENV,
 };
+use crate::atlassian::pasted_url;
 use crate::utils::env::{EnvSource, SystemEnv};
 use crate::utils::secret::Secret;
 use crate::utils::secret_env::{secret_var, secret_var_is_set, secret_vars_set};
@@ -122,12 +123,20 @@ pub struct AtlassianCredentials {
 /// it reads its credentials from its own `env` map alone, and
 /// `JIRAIYA_INSTANCE` must be a site of them. See
 /// `load_credentials_for_target`.
+///
+/// A key or ID the command or tool call was given as a URL must be on the
+/// site the credentials are for (rust-works/jiraiya#440): one on another
+/// site is refused here, before any request, by
+/// [`pasted_url::check_pasted_urls`].
 pub fn load_credentials() -> Result<AtlassianCredentials> {
     let target = current_call_target().unwrap_or_default();
-    if target.is_empty() && active_profile_from(&SystemEnv).is_none() {
-        return load_credentials_with_instance(instance_override().as_deref());
-    }
-    load_credentials_for_target(&Settings::load_or_warn_default(), &SystemEnv, &target)
+    let credentials = if target.is_empty() && active_profile_from(&SystemEnv).is_none() {
+        load_credentials_with_instance(instance_override().as_deref())?
+    } else {
+        load_credentials_for_target(&Settings::load_or_warn_default(), &SystemEnv, &target)?
+    };
+    pasted_url::check_pasted_urls(&credentials.instance_url)?;
+    Ok(credentials)
 }
 
 /// The site and credentials one MCP tool call selects with its `profile` and

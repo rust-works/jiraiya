@@ -1,0 +1,818 @@
+//! Keys and IDs given as the web address they were copied from
+//! (rust-works/jiraiya#440).
+//!
+//! Wherever a command or MCP tool takes a Jira issue key or a Confluence
+//! page, blog post, space, board or sprint ID, it also takes the URL a browser
+//! shows for it. [`resolve`] turns such a URL into the bare key or ID, so the
+//! request is exactly the one the bare value makes; any other input passes
+//! through unchanged. Nothing is ever requested from the URL: even a tiny link
+//! (`/wiki/x/<code>`) is decoded locally, so no credentials can go to the host
+//! it names.
+//!
+//! The URL must name the site the command sends requests to. That site is
+//! only known once credentials resolve (`--instance`, `--profile`, a tool
+//! call's `instance`), so each resolved URL is kept for the call by
+//! [`with_pasted_urls`], and [`crate::atlassian::auth::load_credentials`]
+//! refuses the call with [`check_pasted_urls`] before any request when one is
+//! for another site. The comparison is the one rust-works/jiraiya#154 and
+//! rust-works/jiraiya#399 make: the whole origin, plus a Server/Data Center
+//! context path.
+//!
+//! The CLI attaches the parsers in `crate::cli::atlassian::pasted_url` to each
+//! argument; the MCP server rewrites the arguments of each tool call in
+//! `crate::mcp::pasted_url`.
+
+use std::fmt;
+
+use anyhow::{bail, Result};
+use base64::Engine;
+use url::Url;
+
+/// What a key or ID argument names, which decides the URL forms it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefKind {
+    /// A Jira issue key.
+    Issue,
+    /// A Confluence page (or folder) ID.
+    Page,
+    /// A Confluence blog post ID.
+    BlogPost,
+    /// A Confluence page or blog post ID, for commands that take either.
+    Content,
+    /// A Confluence space key.
+    Space,
+    /// A Jira board ID.
+    Board,
+    /// A Jira sprint ID.
+    Sprint,
+}
+
+impl RefKind {
+    /// What the kind names, for messages.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Issue => "issue key",
+            Self::Page => "page ID",
+            Self::BlogPost => "blog post ID",
+            Self::Content => "page or blog post ID",
+            Self::Space => "space key",
+            Self::Board => "board ID",
+            Self::Sprint => "sprint ID",
+        }
+    }
+
+    /// The URL forms the kind takes, for messages.
+    fn forms(self) -> &'static str {
+        match self {
+            Self::Issue => {
+                "https://<site>/browse/PROJ-123, or a board or search URL with ?selectedIssue=PROJ-123"
+            }
+            Self::Page => {
+                "https://<site>/wiki/spaces/SPACE/pages/123456/Title, a folder URL, \
+                 a ?pageId=123456 URL or a tiny link https://<site>/wiki/x/<code>"
+            }
+            Self::BlogPost => {
+                "https://<site>/wiki/spaces/SPACE/blog/2026/01/31/123456/Title, \
+                 a ?pageId=123456 URL or a tiny link https://<site>/wiki/x/<code>"
+            }
+            Self::Content => {
+                "a page URL (https://<site>/wiki/spaces/SPACE/pages/123456/Title), \
+                 a blog post URL, a ?pageId=123456 URL or a tiny link https://<site>/wiki/x/<code>"
+            }
+            Self::Space => "https://<site>/wiki/spaces/SPACE, or any page URL in the space",
+            Self::Board => "https://<site>/jira/software/projects/PROJ/boards/42, or ?rapidView=42",
+            Self::Sprint => "a board or sprint report URL with ?sprint=17",
+        }
+    }
+}
+
+/// A key or ID, and the URL it was taken from, if it was given as one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// The bare key or ID.
+    pub value: String,
+    /// The URL the value was taken from; `None` for a bare value.
+    pub url: Option<Url>,
+}
+
+/// Whether `input` is given as a web address: it starts with `http://` or
+/// `https://`, in any case. Nothing else is taken for one, so every bare key
+/// or ID behaves as it always has.
+#[must_use]
+pub fn is_url(input: &str) -> bool {
+    let input = input.trim_start();
+    ["http://", "https://"].iter().any(|scheme| {
+        input
+            .get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    })
+}
+
+/// The key or ID of `kind` that `input` gives: `input` itself unless it is a
+/// URL ([`is_url`]), else the one the URL names.
+///
+/// # Errors
+///
+/// A URL that does not parse, or that names no key or ID of `kind`; the
+/// message lists the forms `kind` takes.
+pub fn resolve(kind: RefKind, input: &str) -> Result<Resolved> {
+    if !is_url(input) {
+        return Ok(Resolved {
+            value: input.to_string(),
+            url: None,
+        });
+    }
+    let url = match Url::parse(input.trim()) {
+        Ok(url) if url.host_str().is_some_and(|host| !host.is_empty()) => url,
+        _ => bail!("`{input}` is not a valid URL"),
+    };
+    let found = match kind {
+        RefKind::Issue => issue_key(&url),
+        RefKind::Page => content_id(&url, true, false),
+        RefKind::BlogPost => content_id(&url, false, true),
+        RefKind::Content => content_id(&url, true, true),
+        RefKind::Space => space_key(&url),
+        RefKind::Board => board_id(&url),
+        RefKind::Sprint => sprint_id(&url),
+    };
+    match found {
+        Ok(value) => Ok(Resolved {
+            value,
+            url: Some(url),
+        }),
+        Err(Unfound(why)) => bail!(
+            "`{input}` names no {}{}; use the {} itself or a URL like {}",
+            kind.noun(),
+            why.map(|why| format!(" ({why})")).unwrap_or_default(),
+            kind.noun(),
+            kind.forms()
+        ),
+    }
+}
+
+/// Why a URL names no key or ID of the wanted kind, when there is more to say
+/// than that it does not.
+struct Unfound(Option<&'static str>);
+
+impl Unfound {
+    const NONE: Self = Self(None);
+}
+
+/// The URL's path segments, percent-decoded; empty segments are dropped.
+fn segments(url: &Url) -> Vec<String> {
+    url.path_segments()
+        .map(|segments| {
+            segments
+                .filter(|segment| !segment.is_empty())
+                .map(|segment| {
+                    percent_encoding::percent_decode_str(segment)
+                        .decode_utf8_lossy()
+                        .into_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The value of query parameter `name`, if the URL has one that is not blank.
+fn query(url: &Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The segment after the first segment equal to `marker`.
+fn after<'a>(segments: &'a [String], marker: &str) -> Option<&'a str> {
+    segments
+        .iter()
+        .position(|segment| segment == marker)
+        .and_then(|i| segments.get(i + 1))
+        .map(String::as_str)
+}
+
+/// Whether `s` has the shape of a Jira issue key: a project key (a letter,
+/// then letters, digits or underscores), a hyphen and a number.
+fn is_issue_key(s: &str) -> bool {
+    let Some((project, number)) = s.rsplit_once('-') else {
+        return false;
+    };
+    project.starts_with(|c: char| c.is_ascii_alphabetic())
+        && project
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && is_number(number)
+}
+
+/// Whether `s` is a non-empty run of ASCII digits.
+fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The issue key in a Jira URL: `/browse/KEY`, `?selectedIssue=KEY`, or
+/// `/issues/KEY`.
+fn issue_key(url: &Url) -> Result<String, Unfound> {
+    let segments = segments(url);
+    let candidates = [
+        after(&segments, "browse").map(str::to_owned),
+        query(url, "selectedIssue"),
+        after(&segments, "issues").map(str::to_owned),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|key| is_issue_key(key))
+        .ok_or(Unfound::NONE)
+}
+
+/// The content ID in a Confluence URL, of a page (or folder) when `page`, of
+/// a blog post when `blog`.
+fn content_id(url: &Url, page: bool, blog: bool) -> Result<String, Unfound> {
+    let segments = segments(url);
+    if let Some(code) = tiny_link_code(&segments) {
+        return decode_tiny_link(code)
+            .map(|id| id.to_string())
+            .ok_or(Unfound(Some("the tiny link does not decode")));
+    }
+    if let Some(id) = query(url, "pageId").filter(|id| is_number(id)) {
+        return Ok(id);
+    }
+    let page_id = ["pages", "folder"]
+        .iter()
+        .find_map(|marker| id_after(&segments, marker));
+    let blog_id = blog_post_id(&segments);
+    match (page_id, blog_id) {
+        (Some(id), _) if page => Ok(id),
+        (_, Some(id)) if blog => Ok(id),
+        (Some(_), _) => Err(Unfound(Some("it is a page URL, not a blog post's"))),
+        (_, Some(_)) => Err(Unfound(Some("it is a blog post URL, not a page's"))),
+        (None, None) if segments.first().is_some_and(|s| s == "display") => Err(Unfound(Some(
+            "a /display/ link names a page by its title; use its tiny link or ID",
+        ))),
+        (None, None) => Err(Unfound::NONE),
+    }
+}
+
+/// The numeric ID after `marker`, skipping an `edit-v2` or `edit` segment in
+/// between (an editor URL).
+fn id_after(segments: &[String], marker: &str) -> Option<String> {
+    let i = segments.iter().position(|segment| segment == marker)?;
+    let rest = &segments[i + 1..];
+    let rest = match rest.first().map(String::as_str) {
+        Some("edit-v2" | "edit") => &rest[1..],
+        _ => rest,
+    };
+    rest.first().filter(|id| is_number(id)).cloned()
+}
+
+/// The ID in a blog post URL: `/blog/YYYY/MM/DD/<id>`, or `/blog/<id>` and
+/// `/blog/edit-v2/<id>`.
+fn blog_post_id(segments: &[String]) -> Option<String> {
+    let i = segments.iter().position(|segment| segment == "blog")?;
+    let rest = &segments[i + 1..];
+    let dated = rest.len() >= 4
+        && rest[0].len() == 4
+        && rest[..3].iter().all(|part| is_number(part))
+        && is_number(&rest[3]);
+    if dated {
+        return Some(rest[3].clone());
+    }
+    // A date without an ID after it names no post.
+    let date_like = rest
+        .first()
+        .is_some_and(|year| year.len() == 4 && is_number(year))
+        && rest.get(1).is_some_and(|month| is_number(month));
+    if date_like {
+        return None;
+    }
+    id_after(segments, "blog")
+}
+
+/// The code of a tiny link: `/x/<code>` as the URL's last two segments,
+/// after only `/wiki` or a Server/Data Center context path (not inside a
+/// space's or page's path, where `x` would be a space key or a title).
+fn tiny_link_code(segments: &[String]) -> Option<&str> {
+    match segments {
+        [before @ .., x, code]
+            if x == "x"
+                && !before
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "spaces" | "display" | "pages" | "blog")) =>
+        {
+            Some(code)
+        }
+        _ => None,
+    }
+}
+
+/// The content ID a tiny link's code encodes, or `None` if it encodes none.
+///
+/// Confluence makes the code from the ID's eight little-endian bytes in
+/// base64, with `/` as `-`, `+` as `_`, and the padding and trailing `A`s
+/// (zero bits) removed; this pads it back and decodes it.
+#[must_use]
+pub fn decode_tiny_link(code: &str) -> Option<u64> {
+    const ENCODED_LEN: usize = 11;
+    if code.is_empty()
+        || code.len() > ENCODED_LEN
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let mut base64: String = code
+        .chars()
+        .map(|c| match c {
+            '-' => '/',
+            '_' => '+',
+            c => c,
+        })
+        .collect();
+    while base64.len() < ENCODED_LEN {
+        base64.push('A');
+    }
+    base64.push('=');
+    let engine = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+    let bytes: [u8; 8] = engine.decode(base64).ok()?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes)).filter(|id| *id != 0)
+}
+
+/// The space key in a Confluence URL: `/spaces/KEY`, `/display/KEY`, or
+/// `?spaceKey=KEY` or `?key=KEY` on an `.action` URL.
+fn space_key(url: &Url) -> Result<String, Unfound> {
+    let segments = segments(url);
+    let action = segments
+        .last()
+        .is_some_and(|last| last.ends_with(".action"));
+    let from_path = ["spaces", "display"]
+        .iter()
+        .filter_map(|marker| after(&segments, marker))
+        .find(|key| !key.ends_with(".action"))
+        .map(str::to_owned);
+    from_path
+        .or_else(|| query(url, "spaceKey"))
+        .or_else(|| action.then(|| query(url, "key")).flatten())
+        .ok_or(Unfound::NONE)
+}
+
+/// The board ID in a Jira URL: `/boards/<id>` or `?rapidView=<id>`.
+fn board_id(url: &Url) -> Result<String, Unfound> {
+    let segments = segments(url);
+    after(&segments, "boards")
+        .map(str::to_owned)
+        .or_else(|| query(url, "rapidView"))
+        .filter(|id| is_number(id))
+        .ok_or(Unfound::NONE)
+}
+
+/// The sprint ID in a Jira URL: `?sprint=<id>`, or `?sprints=<id>` naming
+/// one sprint.
+fn sprint_id(url: &Url) -> Result<String, Unfound> {
+    query(url, "sprint")
+        .or_else(|| query(url, "sprints"))
+        .filter(|id| is_number(id))
+        .ok_or(Unfound::NONE)
+}
+
+/// The site part of `url` for messages: `<scheme>://host[:port]`.
+struct Origin<'a>(&'a Url);
+
+impl fmt::Display for Origin<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.origin().ascii_serialization())
+    }
+}
+
+/// Checks that `url` is on `instance_url`, the site requests go to: the same
+/// origin (scheme, host and port, as the `url` crate normalises them) and,
+/// for a Server/Data Center instance with a context path, a path under it.
+///
+/// # Errors
+///
+/// When `url` is on another site; nothing has been sent at that point.
+pub fn check_site(url: &Url, instance_url: &str) -> Result<()> {
+    let Ok(instance) = Url::parse(instance_url) else {
+        bail!("the instance URL `{instance_url}` is not a valid URL");
+    };
+    let context = instance.path().trim_end_matches('/');
+    let under_context = context.is_empty()
+        || url.path() == context
+        || url
+            .path()
+            .strip_prefix(context)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if url.origin() == instance.origin() && under_context {
+        return Ok(());
+    }
+    let place = if url.origin() == instance.origin() {
+        "is not under".to_string()
+    } else {
+        format!("is on {}, not on", Origin(url))
+    };
+    bail!(
+        "`{url}` {place} {instance_url}, the site this request goes to; nothing was sent. \
+         Choose that site with --instance (an MCP tool call's `instance`), or give the key or \
+         ID of an item on this site"
+    )
+}
+
+tokio::task_local! {
+    /// The URLs the keys and IDs of the running command or tool call were
+    /// taken from.
+    static PASTED_URLS: Vec<Url>;
+}
+
+/// Runs `future` with `urls` as the URLs its keys and IDs were taken from,
+/// which [`check_pasted_urls`] checks once the site is known. A task the
+/// future spawns does not inherit them, as with the call's selection, so
+/// credentials must be loaded before work fans out.
+pub async fn with_pasted_urls<F: std::future::Future>(urls: Vec<Url>, future: F) -> F::Output {
+    PASTED_URLS.scope(urls, future).await
+}
+
+/// Checks every URL [`with_pasted_urls`] holds for this task with
+/// [`check_site`] against `instance_url`.
+///
+/// # Errors
+///
+/// The first URL on another site.
+pub fn check_pasted_urls(instance_url: &str) -> Result<()> {
+    PASTED_URLS
+        .try_with(|urls| {
+            urls.iter()
+                .try_for_each(|url| check_site(url, instance_url))
+        })
+        .unwrap_or(Ok(()))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    const SITE: &str = "https://example.atlassian.net";
+
+    fn value(kind: RefKind, input: &str) -> String {
+        resolve(kind, input).unwrap().value
+    }
+
+    fn error(kind: RefKind, input: &str) -> String {
+        format!("{:#}", resolve(kind, input).unwrap_err())
+    }
+
+    /// The tiny link code Confluence makes for `id`.
+    fn encode_tiny_link(id: u64) -> String {
+        base64::engine::general_purpose::STANDARD
+            .encode(id.to_le_bytes())
+            .trim_end_matches('=')
+            .trim_end_matches('A')
+            .replace('/', "-")
+            .replace('+', "_")
+    }
+
+    #[test]
+    fn bare_values_pass_through_unchanged() {
+        for kind in [
+            RefKind::Issue,
+            RefKind::Page,
+            RefKind::BlogPost,
+            RefKind::Content,
+            RefKind::Space,
+            RefKind::Board,
+            RefKind::Sprint,
+        ] {
+            for input in [
+                "PROJ-123",
+                "123456",
+                " padded ",
+                "",
+                "not a url",
+                "ftp://x/y",
+            ] {
+                let resolved = resolve(kind, input).unwrap();
+                assert_eq!(resolved.value, input);
+                assert_eq!(resolved.url, None);
+            }
+        }
+    }
+
+    #[test]
+    fn is_url_needs_an_http_scheme_in_any_case() {
+        assert!(is_url("https://example.atlassian.net/browse/PROJ-1"));
+        assert!(is_url("HTTP://host/x"));
+        assert!(is_url("  https://host/x"));
+        assert!(!is_url("example.atlassian.net/browse/PROJ-1"));
+        assert!(!is_url("PROJ-1"));
+        assert!(!is_url("htt"));
+    }
+
+    #[test]
+    fn issue_urls_resolve_to_the_key() {
+        for url in [
+            "https://example.atlassian.net/browse/PROJ-123",
+            "https://example.atlassian.net/browse/PROJ-123?focusedCommentId=10001",
+            "https://example.atlassian.net/browse/PROJ-123#comment",
+            "https://example.atlassian.net/browse/PROJ-123/",
+            "https://example.atlassian.net/jira/software/projects/PROJ/boards/1?selectedIssue=PROJ-123",
+            "https://example.atlassian.net/issues/?jql=project%3DPROJ&selectedIssue=PROJ-123",
+            "https://example.atlassian.net/jira/software/c/projects/PROJ/issues/PROJ-123",
+            "https://jira.example.com/jira/browse/PROJ-123",
+        ] {
+            let resolved = resolve(RefKind::Issue, url).unwrap();
+            assert_eq!(resolved.value, "PROJ-123", "{url}");
+            assert_eq!(resolved.url.unwrap().as_str(), Url::parse(url).unwrap().as_str());
+        }
+        assert_eq!(
+            value(
+                RefKind::Issue,
+                "https://example.atlassian.net/browse/AB_2-7"
+            ),
+            "AB_2-7"
+        );
+    }
+
+    #[test]
+    fn an_issue_url_without_a_key_is_refused() {
+        for url in [
+            "https://example.atlassian.net/browse/",
+            "https://example.atlassian.net/browse/PROJ",
+            "https://example.atlassian.net/browse/123",
+            "https://example.atlassian.net/browse/PROJ-",
+            "https://example.atlassian.net/browse/1PROJ-2",
+            "https://example.atlassian.net/browse/PR-OJ-2x",
+            "https://example.atlassian.net/jira/your-work",
+            "https://example.atlassian.net/issues/?selectedIssue=",
+        ] {
+            let message = error(RefKind::Issue, url);
+            assert!(message.contains("names no issue key"), "{url}: {message}");
+            assert!(message.contains("/browse/PROJ-123"), "{message}");
+        }
+    }
+
+    #[test]
+    fn page_urls_resolve_to_the_page_id() {
+        for url in [
+            "https://example.atlassian.net/wiki/spaces/SPACE/pages/123456/Title",
+            "https://example.atlassian.net/wiki/spaces/SPACE/pages/123456",
+            "https://example.atlassian.net/wiki/spaces/SPACE/pages/123456/Title+With+Words?focusedCommentId=1",
+            "https://example.atlassian.net/wiki/spaces/SPACE/pages/edit-v2/123456",
+            "https://example.atlassian.net/wiki/spaces/SPACE/pages/edit/123456",
+            "https://example.atlassian.net/wiki/spaces/SPACE/folder/123456",
+            "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456",
+            "https://confluence.example.com/pages/viewpage.action?pageId=123456",
+            "https://example.atlassian.net/wiki/spaces/~5f00/pages/123456/Mine",
+        ] {
+            assert_eq!(value(RefKind::Page, url), "123456", "{url}");
+            assert_eq!(value(RefKind::Content, url), "123456", "{url}");
+        }
+    }
+
+    #[test]
+    fn blog_post_urls_resolve_to_the_blog_post_id() {
+        for url in [
+            "https://example.atlassian.net/wiki/spaces/SPACE/blog/2026/01/31/123456/Title",
+            "https://example.atlassian.net/wiki/spaces/SPACE/blog/2026/01/31/123456",
+            "https://example.atlassian.net/wiki/spaces/SPACE/blog/edit-v2/123456",
+            "https://example.atlassian.net/wiki/spaces/SPACE/blog/123456",
+            "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456",
+        ] {
+            assert_eq!(value(RefKind::BlogPost, url), "123456", "{url}");
+            assert_eq!(value(RefKind::Content, url), "123456", "{url}");
+        }
+    }
+
+    #[test]
+    fn a_page_url_is_not_a_blog_post_and_the_reverse() {
+        let message = error(
+            RefKind::BlogPost,
+            "https://example.atlassian.net/wiki/spaces/SPACE/pages/123456/Title",
+        );
+        assert!(message.contains("it is a page URL"), "{message}");
+        let message = error(
+            RefKind::Page,
+            "https://example.atlassian.net/wiki/spaces/SPACE/blog/2026/01/31/123456/Title",
+        );
+        assert!(message.contains("it is a blog post URL"), "{message}");
+    }
+
+    #[test]
+    fn a_confluence_url_without_an_id_is_refused() {
+        for url in [
+            "https://example.atlassian.net/wiki/spaces/SPACE/overview",
+            "https://example.atlassian.net/wiki/spaces/SPACE/pages",
+            "https://example.atlassian.net/wiki/spaces/SPACE/pages/Title",
+            "https://example.atlassian.net/wiki/spaces/SPACE/blog/2026/01/31",
+            "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=abc",
+            "https://example.atlassian.net/wiki/home",
+            "https://example.atlassian.net/wiki/spaces/x/overview",
+        ] {
+            for kind in [RefKind::Page, RefKind::BlogPost, RefKind::Content] {
+                let message = error(kind, url);
+                assert!(message.contains("names no"), "{url}: {message}");
+                assert!(message.contains("tiny link"), "{message}");
+            }
+        }
+        let message = error(
+            RefKind::Page,
+            "https://confluence.example.com/display/SPACE/Title",
+        );
+        assert!(message.contains("by its title"), "{message}");
+    }
+
+    #[test]
+    fn tiny_links_decode_to_the_content_id() {
+        for id in [1, 65_538, 123_456, 98_765_432, 4_294_967_296, u64::MAX] {
+            let code = encode_tiny_link(id);
+            assert_eq!(decode_tiny_link(&code), Some(id), "{code}");
+            for kind in [RefKind::Page, RefKind::BlogPost, RefKind::Content] {
+                let url = format!("{SITE}/wiki/x/{code}");
+                assert_eq!(value(kind, &url), id.to_string(), "{url}");
+                // Server/Data Center tiny links have no `/wiki`.
+                let url = format!("https://confluence.example.com/x/{code}");
+                assert_eq!(value(kind, &url), id.to_string(), "{url}");
+            }
+        }
+        // The documented example: 65538 is `AgAB`.
+        assert_eq!(decode_tiny_link("AgAB"), Some(65_538));
+        // `-` and `_` stand for `/` and `+`.
+        assert_eq!(encode_tiny_link(0xff_fb), "_-8");
+        assert_eq!(decode_tiny_link("_-8"), Some(0xff_fb));
+    }
+
+    #[test]
+    fn a_tiny_link_that_does_not_decode_is_refused() {
+        for code in ["", "A", "AAAA", "abc$", "ABCDEFGHIJKL", "has.dot"] {
+            assert_eq!(decode_tiny_link(code), None, "{code}");
+        }
+        let message = error(RefKind::Page, "https://example.atlassian.net/wiki/x/AAAA");
+        assert!(message.contains("does not decode"), "{message}");
+    }
+
+    #[test]
+    fn space_urls_resolve_to_the_space_key() {
+        for url in [
+            "https://example.atlassian.net/wiki/spaces/SPACE",
+            "https://example.atlassian.net/wiki/spaces/SPACE/overview",
+            "https://example.atlassian.net/wiki/spaces/SPACE/pages/123456/Title",
+            "https://confluence.example.com/display/SPACE/Title",
+            "https://confluence.example.com/spaces/viewspace.action?key=SPACE",
+            "https://confluence.example.com/pages/listpages.action?spaceKey=SPACE",
+        ] {
+            assert_eq!(value(RefKind::Space, url), "SPACE", "{url}");
+        }
+        assert_eq!(
+            value(
+                RefKind::Space,
+                "https://example.atlassian.net/wiki/spaces/%7E5f00/overview"
+            ),
+            "~5f00"
+        );
+        let message = error(RefKind::Space, "https://example.atlassian.net/wiki/home");
+        assert!(message.contains("names no space key"), "{message}");
+        let message = error(
+            RefKind::Space,
+            "https://confluence.example.com/spaces/viewspace.action",
+        );
+        assert!(message.contains("names no space key"), "{message}");
+    }
+
+    #[test]
+    fn board_and_sprint_urls_resolve_to_their_ids() {
+        for url in [
+            "https://example.atlassian.net/jira/software/projects/PROJ/boards/42",
+            "https://example.atlassian.net/jira/software/c/projects/PROJ/boards/42/backlog",
+            "https://example.atlassian.net/jira/software/projects/PROJ/boards/42?sprint=17",
+            "https://jira.example.com/secure/RapidBoard.jspa?rapidView=42&sprint=17",
+        ] {
+            assert_eq!(value(RefKind::Board, url), "42", "{url}");
+        }
+        for url in [
+            "https://example.atlassian.net/jira/software/projects/PROJ/boards/42?sprint=17",
+            "https://example.atlassian.net/jira/software/c/projects/PROJ/boards/42/reports/sprint-retrospective?sprint=17",
+            "https://example.atlassian.net/jira/software/projects/PROJ/boards/42/backlog?sprints=17",
+        ] {
+            assert_eq!(value(RefKind::Sprint, url), "17", "{url}");
+        }
+        for (kind, url) in [
+            (
+                RefKind::Board,
+                "https://example.atlassian.net/jira/software/projects/PROJ/boards/x",
+            ),
+            (
+                RefKind::Board,
+                "https://example.atlassian.net/browse/PROJ-1",
+            ),
+            (
+                RefKind::Sprint,
+                "https://example.atlassian.net/jira/software/projects/PROJ/boards/42",
+            ),
+            (
+                RefKind::Sprint,
+                "https://example.atlassian.net/jira/x?sprints=17,18",
+            ),
+        ] {
+            let message = error(kind, url);
+            assert!(message.contains("names no"), "{url}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_url_that_does_not_parse_is_refused() {
+        for url in ["https://", "https:// /browse/PROJ-1", "http://[::1/x"] {
+            let message = error(RefKind::Issue, url);
+            assert!(message.contains("is not a valid URL"), "{url}: {message}");
+        }
+    }
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_url_on_the_instance_passes_the_site_check() {
+        for (link, instance) in [
+            ("https://example.atlassian.net/browse/PROJ-1", SITE),
+            (
+                "https://example.atlassian.net/browse/PROJ-1",
+                "https://example.atlassian.net/",
+            ),
+            ("https://EXAMPLE.atlassian.net:443/browse/PROJ-1", SITE),
+            ("https://example.atlassian.net/wiki/x/AgAB", SITE),
+            (
+                "https://host.example/jira/browse/PROJ-1",
+                "https://host.example/jira",
+            ),
+            ("https://host.example/jira", "https://host.example/jira/"),
+            (
+                "http://127.0.0.1:8080/browse/PROJ-1",
+                "http://127.0.0.1:8080",
+            ),
+        ] {
+            check_site(&url(link), instance).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_url_on_another_site_fails_the_site_check() {
+        for (link, instance) in [
+            ("https://other.atlassian.net/browse/PROJ-1", SITE),
+            (
+                "https://example.atlassian.net.evil.example/browse/PROJ-1",
+                SITE,
+            ),
+            (
+                "https://example.atlassian.net@evil.example/browse/PROJ-1",
+                SITE,
+            ),
+            ("http://example.atlassian.net/browse/PROJ-1", SITE),
+            ("https://example.atlassian.net:8443/browse/PROJ-1", SITE),
+            (
+                "https://host.example/jira2/browse/PROJ-1",
+                "https://host.example/jira",
+            ),
+            (
+                "https://host.example/browse/PROJ-1",
+                "https://host.example/jira",
+            ),
+        ] {
+            let message = format!("{:#}", check_site(&url(link), instance).unwrap_err());
+            assert!(message.contains("nothing was sent"), "{link}: {message}");
+            assert!(message.contains("--instance"), "{message}");
+        }
+        // Another host is named by its origin alone.
+        let message = format!(
+            "{:#}",
+            check_site(&url("https://other.atlassian.net/browse/PROJ-1"), SITE).unwrap_err()
+        );
+        assert!(
+            message.contains("is on https://other.atlassian.net, not on"),
+            "{message}"
+        );
+        let message = format!("{:#}", check_site(&url(SITE), "not a url").unwrap_err());
+        assert!(message.contains("is not a valid URL"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn the_pasted_urls_of_a_call_are_checked_against_its_site() {
+        // Outside a scope there is nothing to check.
+        check_pasted_urls(SITE).unwrap();
+        let urls = vec![
+            url("https://example.atlassian.net/browse/PROJ-1"),
+            url("https://other.atlassian.net/browse/PROJ-2"),
+        ];
+        let result = with_pasted_urls(urls, async { check_pasted_urls(SITE) }).await;
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("other.atlassian.net"), "{message}");
+        with_pasted_urls(
+            vec![url("https://example.atlassian.net/browse/PROJ-1")],
+            async {
+                check_pasted_urls(SITE).unwrap();
+            },
+        )
+        .await;
+    }
+}
