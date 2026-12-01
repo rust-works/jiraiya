@@ -21,13 +21,82 @@ format), the [MCP server](mcp.md), [troubleshooting](troubleshooting.md) and
 - A command that takes a `[FILE]` reads standard input when the file is omitted
   or is `-`. `jira write` is the exception described under
   [updating fields alone](#updating-fields-alone).
-- Listing commands accept `-o table|json|yaml|yamls|jsonl`. The default is
-  `table`, except `confluence compare run`, which prints YAML.
+- Listing commands accept `-o table|json|yaml|yamls|jsonl|csv|plain`. The
+  default is `table`, except `confluence compare run`, which prints YAML. See
+  [CSV and plain output](#csv-and-plain-output).
 - `--instance <URL>` on `jira`, `confluence` and `auth status` (or
   `JIRAIYA_INSTANCE`) changes the site for one command. It can go after
   `jira`/`confluence` or after the last subcommand. The credentials stay the
   same.
 - `--profile <NAME>` selects a [credential profile](configuration.md#profiles).
+
+### CSV and plain output
+
+`-o csv` and `-o plain` write a command's rows as data, for spreadsheets and
+shell pipelines:
+
+```bash
+jiraiya jira search --project PROJ -o csv > issues.csv
+jiraiya confluence search --space ENG -o plain | cut -f1,5
+jiraiya jira search --project PROJ -o plain | awk -F'\t' '$2 == "Done" {print $1}'
+```
+
+Both have the table's columns, in the table's order, with these differences in
+the values:
+
+- Values are whole. Where the table shortens one (a search excerpt, a worklog
+  comment, a create field's allowed values, a date), `csv` and `plain` carry all
+  of it, with timestamps as the site sends them. Attachment sizes are in bytes.
+- A missing value is an empty field, where the table shows `-`. A mark such as
+  `DEFAULT`, `SUBTASK` or `FAV` is `yes` or `no`.
+- Lines that are not rows (the next page's cursor, "showing N of M", vote and
+  watcher counts) go to stderr, so stdout holds only data.
+- A column the table leaves out when no row fills it is left out here too:
+  `DEFAULT` (priorities and resolutions on Server and Data Center), `PARENT`
+  (field options), `VISIBLE TO` (worklogs) and `EXCERPT` (Confluence search).
+  `--fields` adds a column for each field. Read CSV by its header, and check the
+  columns before relying on a position in `plain`.
+
+**`csv`** follows [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180): a header
+row, lines ending in CRLF, and double quotes (with quotes inside doubled) around
+a field that holds a comma, a quote or a line break. It is UTF-8 without a byte
+order mark. Control characters other than tab, CR and LF are removed.
+
+Most values are written by other users of the site, and a spreadsheet runs a
+cell that starts like a formula. Following OWASP's guidance on
+[CSV injection](https://community.owasp.org/attacks/CSV_Injection), a field
+(header names too) that starts with `=`, `+`, `-`, `@`, a tab, CR, LF or one of
+the full-width `＝` `＋` `－` `＠` is written with a leading `'` and in quotes. This
+changes the value, negative numbers included (`-5` is written `"'-5"`): use
+`-o json` where a program needs values exactly. The protection assumes the file
+is read as comma-separated. Importing it with another delimiter, such as the `;`
+some locales default to, can split a field and expose a formula.
+
+**`plain`** writes one line for each row, its values separated by tabs, with no
+header, colour or truncation; an empty listing prints nothing. A tab or line
+break inside a value becomes a space, and other control characters are removed,
+so text from the site cannot break a row or send escape sequences to your
+terminal. Formulas are not neutralised, so open `csv`, not `plain`, in a
+spreadsheet. Split lines on single tabs, as `cut` and `awk -F'\t'` do: the shell's
+`read` merges the tabs around an empty field.
+
+Where the table view is not one table, the rows are:
+
+| Command                                                               | Rows and columns                                                                                          |
+|-----------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
+| A single item: `jira project read`, `jira sprint read`, `jira version show`, `jira filter show`, `jira bulk status`, `confluence space get`, `confluence folder get`, `confluence task get`, `confluence long-task status` | `FIELD`, `VALUE`: a row for each field, and for each entry of a list in it |
+| `jira search --count`, `jira filter share default`                    | The one value, as `COUNT` or `SCOPE`                                                                      |
+| `jira rank`, `jira backlog add`, `jira board add`, `jira sprint add`  | `ISSUE`, `OK`, `ERRORS`: a row for every issue                                                            |
+| `jira comment list`, `confluence comment list` and `replies`          | A row for each comment, with its whole body                                                               |
+| `confluence comment audit`                                            | A row for each inline comment                                                                             |
+| `jira changelog`                                                      | `KEY`, `DATE`, `AUTHOR`, `FIELD`, `FROM`, `TO`: a row for each changed field                              |
+| `jira board config`                                                   | The board's columns: `COLUMN`, `MIN`, `MAX`, `STATUSES`. The other settings are in `json` and `yaml`      |
+| `jira dev`                                                            | One table of every kind, named in `TYPE`: `pullrequest`, `branch`, `repository` and `commit`              |
+| `jira bulk transitions`                                               | `ISSUES`, `ID`, `NAME`, `TO STATUS`: a row for each transition of each workflow                           |
+| `confluence children --recursive`                                     | `ID`, `STATUS`, `TITLE`, `PARENT`: a row for each page, parents first                                     |
+| `confluence compare run`                                              | `PATH`, `CHANGE`, `HEADING`, `SUMMARY`, `CURSOR`: a row for each changed section (`--detail summary` lists none) |
+
+`jiraiya log` has [formats of its own](log.md).
 
 ### Keys, IDs and URLs
 
