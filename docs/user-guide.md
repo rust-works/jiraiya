@@ -2351,7 +2351,7 @@ jiraiya confluence attachment delete att98765                  # to the trash
 - `delete` moves an attachment to the trash. One that is already there is
   refused, with nothing deleted, by `--dry-run`, the question and `--force`
   alike. `delete --purge` permanently removes an attachment that is already in
-  the trash.
+  the trash. If it is restored while the question waits, nothing is deleted.
 
 A dry run of a trashed attachment:
 
