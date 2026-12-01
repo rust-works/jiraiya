@@ -1009,6 +1009,8 @@ pub(crate) fn is_adf_document(value: &serde_json::Value) -> bool {
 /// - Issue objects (a parent or another issue-link value) collapse to their
 ///   `key`, the form a write takes.
 /// - Arrays recurse per element, dropping null/unknown entries.
+/// - A component or version in an array collapses to its name, or, when it is
+///   an archived version, to `{name, id}`; see [`NamedItem`].
 /// - Primitives (bool/number/string) pass through unchanged.
 /// - Unknown objects pass through as a structured YAML mapping.
 /// - Null returns `None`.
@@ -1022,7 +1024,10 @@ pub(crate) fn extract_custom_field_scalar(
         J::Array(items) => {
             let extracted: Vec<_> = items
                 .iter()
-                .filter_map(extract_custom_field_scalar)
+                .filter_map(|item| match NamedItem::from_json(item) {
+                    Some(named) => Some(named.to_document()),
+                    None => extract_custom_field_scalar(item),
+                })
                 .collect();
             if extracted.is_empty() {
                 None
@@ -1048,6 +1053,62 @@ pub(crate) fn extract_custom_field_scalar(
                 json_to_yaml(value)
             }
         }
+    }
+}
+
+/// A component or a version as Jira gives one in a field value: an object with
+/// an `id`, a `name` and a `self` link to a component or a version.
+///
+/// A list of them (Components, Fix versions, Affects versions or a
+/// multi-version picker) is read as their names, which a write or a create
+/// looks up among those its screen offers (issue #525).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NamedItem<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) name: &'a str,
+    /// An archived version, which a screen can leave out of those it offers.
+    archived: bool,
+}
+
+impl<'a> NamedItem<'a> {
+    /// The component or version `value` is, or `None` for anything else.
+    pub(crate) fn from_json(value: &'a serde_json::Value) -> Option<Self> {
+        let map = value.as_object()?;
+        let text = |key: &str| map.get(key).and_then(serde_json::Value::as_str);
+        // `.../rest/api/3/version/10000`: the segment before the ID.
+        let kind = text("self")?.rsplit('/').nth(1)?;
+        if !matches!(kind, "component" | "version") {
+            return None;
+        }
+        Some(Self {
+            id: text("id")?,
+            name: text("name")?,
+            archived: map.get("archived").and_then(serde_json::Value::as_bool) == Some(true),
+        })
+    }
+
+    /// The items of `value`, when it is a list of components or versions and
+    /// nothing else. `None` for any other value, including an empty list.
+    pub(crate) fn list(value: &'a serde_json::Value) -> Option<Vec<Self>> {
+        value
+            .as_array()
+            .filter(|items| !items.is_empty())?
+            .iter()
+            .map(Self::from_json)
+            .collect()
+    }
+
+    /// The item as a document lists it: its name. An archived version keeps
+    /// its ID beside the name, since a screen that leaves it out of those it
+    /// offers cannot look the name up.
+    fn to_document(self) -> serde_norway::Value {
+        if !self.archived {
+            return self.name.into();
+        }
+        let mut item = serde_norway::Mapping::new();
+        item.insert("name".into(), self.name.into());
+        item.insert("id".into(), self.id.into());
+        serde_norway::Value::Mapping(item)
     }
 }
 
@@ -2135,6 +2196,75 @@ mod tests {
             .render()
             .unwrap();
         assert_eq!(rendered.matches("TEST-40").count(), 1, "{rendered}");
+    }
+
+    #[test]
+    fn extract_scalar_gives_components_and_versions_by_name() {
+        // Issue #525: whole objects were refused by a create.
+        let value = serde_json::json!([
+            {"self": "https://example.atlassian.net/rest/api/3/component/20", "id": "20",
+             "name": "Backend", "description": "Server side"},
+            {"self": "https://example.atlassian.net/rest/api/2/version/10200", "id": "10200",
+             "name": "1.0", "archived": false, "released": true}
+        ]);
+        assert_eq!(
+            yaml_of(&extract_custom_field_scalar(&value).unwrap()),
+            "- Backend\n- '1.0'\n"
+        );
+        let held = NamedItem::list(&value).unwrap();
+        assert_eq!(held.len(), 2);
+        assert_eq!((held[0].id, held[0].name), ("20", "Backend"));
+    }
+
+    #[test]
+    fn extract_scalar_keeps_the_id_of_an_archived_version() {
+        let value = serde_json::json!([
+            {"self": "https://example.atlassian.net/rest/api/3/version/10100", "id": "10100",
+             "name": "0.9", "archived": true},
+            {"self": "https://example.atlassian.net/rest/api/3/version/10200", "id": "10200",
+             "name": "1.0", "archived": false}
+        ]);
+        assert_eq!(
+            yaml_of(&extract_custom_field_scalar(&value).unwrap()),
+            "- name: '0.9'\n  id: '10100'\n- '1.0'\n"
+        );
+    }
+
+    #[test]
+    fn extract_scalar_keeps_other_named_objects_whole() {
+        // Only components and versions are read by name: a group, a sprint,
+        // an app's own object, and a single version picker's value keep every
+        // key.
+        let version = serde_json::json!({
+            "self": "https://example.atlassian.net/rest/api/3/version/10200", "id": "10200",
+            "name": "1.0"
+        });
+        assert!(extract_custom_field_scalar(&version).unwrap().is_mapping());
+        for other in [
+            serde_json::json!({
+                "self": "https://example.atlassian.net/rest/api/3/group?groupId=a", "name": "g",
+                "groupId": "a"
+            }),
+            serde_json::json!({"id": 5, "name": "Sprint 5", "state": "active"}),
+            serde_json::json!({"id": "1", "name": "no link"}),
+            serde_json::json!({"self": "nowhere", "id": "1", "name": "n"}),
+            serde_json::json!({
+                "self": "https://example.atlassian.net/rest/api/3/component/20", "name": "no ID"
+            }),
+            serde_json::json!({
+                "self": "https://example.atlassian.net/rest/api/3/component/20", "id": "20"
+            }),
+        ] {
+            assert!(NamedItem::from_json(&other).is_none(), "{other}");
+            let list = serde_json::json!([other]);
+            let extracted = extract_custom_field_scalar(&list).unwrap();
+            assert!(extracted.as_sequence().unwrap()[0].is_mapping(), "{other}");
+        }
+        // A list is of named items only when all of it is.
+        let mixed = serde_json::json!([version, "text"]);
+        assert!(NamedItem::list(&mixed).is_none());
+        assert!(NamedItem::list(&serde_json::json!([])).is_none());
+        assert!(NamedItem::list(&version).is_none());
     }
 
     #[test]

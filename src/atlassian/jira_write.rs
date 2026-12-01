@@ -24,12 +24,12 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::custom_fields::{
-    accepts_document_value, flow_collection, on_edit_screen, resolve_custom_fields,
+    accepts_document_value, flow_collection, list_items, on_edit_screen, resolve_custom_fields,
     user_list_elements, user_without_account_id_warning, UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, user_account,
-    CustomFieldSection, JfmDocument, JfmFrontmatter, JiraFrontmatter,
+    CustomFieldSection, JfmDocument, JfmFrontmatter, JiraFrontmatter, NamedItem,
 };
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_label::check_labels;
@@ -1108,6 +1108,12 @@ async fn plan_custom_fields(
                 Err(err) => return Err(on_edit_screen(err)),
             }
         };
+        // The components or versions the issue holds, written another way (in
+        // another order, in another case, or as read before a rename), are no
+        // change.
+        if existing.iter().any(|raw| sends_held_items(&payload, raw)) {
+            continue;
+        }
         if id == "description" {
             bail!("`{name}` is the description; edit the document body, not `custom_fields`");
         }
@@ -1255,6 +1261,9 @@ fn same_value(wanted: &serde_norway::Value, raw: &serde_json::Value) -> bool {
     if let Some(same) = same_user_value(wanted, raw) {
         return same;
     }
+    if let Some(same) = same_named_list(wanted, raw) {
+        return same;
+    }
     let wanted = as_read(wanted);
     match extract_custom_field_scalar(raw) {
         Some(current) => yaml_equal(&wanted, &current),
@@ -1322,6 +1331,66 @@ fn same_user(wanted: &serde_norway::Value, account_id: &str, name: Option<&str>)
         }
         _ => false,
     }
+}
+
+/// Whether a document value lists the components or versions a field holds, or
+/// `None` when `raw` is not a list of them (issue #525).
+///
+/// The value is listed as a write takes it and matched item by item, in order.
+/// An older read wrote each one as the whole object, which still matches.
+fn same_named_list(wanted: &serde_norway::Value, raw: &serde_json::Value) -> Option<bool> {
+    let held = NamedItem::list(raw)?;
+    // A value that is no list, such as `null`, empties the field or is refused.
+    let Ok(wanted) = list_items(wanted, "") else {
+        return Some(false);
+    };
+    Some(
+        wanted.len() == held.len()
+            && wanted
+                .iter()
+                .zip(held)
+                .all(|(wanted, item)| names_item(wanted, item)),
+    )
+}
+
+/// Whether one element of a document's list names `item`: its name or ID, or a
+/// mapping with that `name`, or with no `name` and that `id`. As in a write, a
+/// mapping's name decides over its ID.
+fn names_item(wanted: &serde_norway::Value, item: NamedItem<'_>) -> bool {
+    use serde_norway::Value as Y;
+    let text = |value: &Y| match value {
+        Y::String(s) => Some(s.trim().to_string()),
+        Y::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    match wanted {
+        Y::Mapping(mapping) => {
+            let entry = |key: &str| mapping.get(key).and_then(text).filter(|s| !s.is_empty());
+            match entry("name") {
+                Some(name) => name == item.name,
+                None => entry("id").is_some_and(|id| id == item.id),
+            }
+        }
+        other => text(other).is_some_and(|written| written == item.name || written == item.id),
+    }
+}
+
+/// Whether `payload` sends by ID the components or versions `raw` holds, all
+/// of them and no others, in any order.
+fn sends_held_items(payload: &serde_json::Value, raw: &serde_json::Value) -> bool {
+    let sent = payload.as_array().and_then(|items| {
+        items
+            .iter()
+            .map(|item| item.get("id")?.as_str())
+            .collect::<Option<Vec<_>>>()
+    });
+    let (Some(mut sent), Some(held)) = (sent, NamedItem::list(raw)) else {
+        return false;
+    };
+    let mut held: Vec<&str> = held.iter().map(|item| item.id).collect();
+    sent.sort_unstable();
+    held.sort_unstable();
+    sent == held
 }
 
 /// A document value as a read renders it: an issue object becomes its key.
@@ -1877,6 +1946,276 @@ mod tests {
                 serde_json::json!({"id": "10201"})
             )])
         );
+    }
+
+    // ── lists of components and versions (issue #525) ─────────
+
+    /// A component or version as a read of `PROJ-1` gives it.
+    fn named(kind: &str, id: &str, name: &str, archived: bool) -> serde_json::Value {
+        let mut item = serde_json::json!({
+            "self": format!("{SITE}/rest/api/3/{kind}/{id}"),
+            "id": id,
+            "name": name,
+        });
+        if kind == "version" {
+            item["archived"] = archived.into();
+        }
+        item
+    }
+
+    /// The test issue with two components, and fix versions of which one is
+    /// archived.
+    fn issue_with_components() -> JiraIssue {
+        let mut issue = issue();
+        issue.custom_fields.extend([
+            custom(
+                "components",
+                "Components",
+                serde_json::json!([
+                    named("component", "20", "Backend", false),
+                    named("component", "21", "API", false),
+                ]),
+            ),
+            custom(
+                "fixVersions",
+                "Fix versions",
+                serde_json::json!([
+                    named("version", "10", "0.9", true),
+                    named("version", "11", "1.0", false),
+                ]),
+            ),
+        ]);
+        issue
+    }
+
+    /// Mounts an edit screen with the two lists of [`issue_with_components`].
+    /// As Jira may, it leaves the archived version out.
+    async fn mount_component_editmeta(server: &MockServer, reads: u64) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "components": {"name": "Components",
+                        "schema": {"type": "array", "items": "component", "system": "components"},
+                        "allowedValues": [
+                            {"id": "20", "name": "Backend"},
+                            {"id": "21", "name": "API"},
+                            {"id": "22", "name": "Web"}
+                        ]},
+                    "fixVersions": {"name": "Fix versions",
+                        "schema": {"type": "array", "items": "version", "system": "fixVersions"},
+                        "allowedValues": [
+                            {"id": "11", "name": "1.0"},
+                            {"id": "12", "name": "2.0"}
+                        ]}
+                }
+            })))
+            .expect(reads)
+            .mount(server)
+            .await;
+    }
+
+    /// Plans `custom_fields` (YAML, indented) written to
+    /// [`issue_with_components`].
+    async fn plan_components(server: &MockServer, custom_fields: &str) -> Result<FieldPlan> {
+        let doc = document(
+            &format!("{UNCHANGED}custom_fields:\n{custom_fields}"),
+            "Body\n",
+        );
+        plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, server),
+            &issue_with_components(),
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_read_document_with_components_and_versions_writes_back_unchanged() {
+        let server = MockServer::start().await;
+        let current = issue_with_components();
+        let rendered = crate::atlassian::document::issue_to_jfm_document(&current, SITE)
+            .unwrap()
+            .render()
+            .unwrap();
+        assert!(
+            rendered.contains("  Components:\n  - Backend\n  - API\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  Fix versions:\n  - name: '0.9'\n    id: '10'\n  - '1.0'\n"),
+            "{rendered}"
+        );
+        let doc = JiraDocument::parse(&rendered).unwrap();
+        let plan = plan_against(&server, &doc, &current).await;
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_older_read_of_components_writes_back_unchanged() {
+        // A read before issue #525 wrote the whole objects. Written back, they
+        // are not sent, and nothing needs to be read for them.
+        let server = MockServer::start().await;
+        let current = issue_with_components();
+        let mut custom_fields = String::new();
+        for field in current.custom_fields.iter().skip(4) {
+            let whole = serde_norway::to_string(&field.value).unwrap();
+            custom_fields.push_str(&format!("  {}:\n", field.name));
+            for line in whole.lines() {
+                custom_fields.push_str(&format!("  {line}\n"));
+            }
+        }
+        assert!(custom_fields.contains("self: "), "{custom_fields}");
+        let plan = plan_components(&server, &custom_fields).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_same_components_written_another_way_are_not_sent() {
+        for custom_fields in [
+            // Text, IDs and short mappings need no request.
+            "  Components: Backend, API\n",
+            "  Components: ['20', 21]\n",
+            "  Components: [{id: 20}, {name: API}]\n",
+        ] {
+            let server = MockServer::start().await;
+            let plan = plan_components(&server, custom_fields).await.unwrap();
+            assert!(plan.fields.is_empty(), "{custom_fields}: {:?}", plan.fields);
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+        for custom_fields in [
+            // Another order, another case, a component renamed since an older
+            // read, and the archived version by its ID: looked up, and found to
+            // be what the issue holds.
+            "  Components: [API, Backend]\n",
+            "  Components: [backend, api]\n",
+            "  Components: [{id: '20', name: Server}, API]\n",
+            "  Fix versions: ['1.0', '10']\n",
+        ] {
+            let server = MockServer::start().await;
+            mount_component_editmeta(&server, 1).await;
+            let plan = plan_components(&server, custom_fields).await.unwrap();
+            assert!(plan.fields.is_empty(), "{custom_fields}: {:?}", plan.fields);
+            assert!(plan.changes.is_empty(), "{custom_fields}");
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_components_and_versions_are_sent_by_id() {
+        let server = MockServer::start().await;
+        mount_component_editmeta(&server, 1).await;
+        // A component swapped, and a version added beside the archived one.
+        let plan = plan_components(
+            &server,
+            "  Components: [Backend, Web]\n  Fix versions:\n  - name: '0.9'\n    id: '10'\n  \
+             - '1.0'\n  - '2.0'\n",
+        )
+        .await
+        .unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(
+            plan.fields,
+            BTreeMap::from([
+                (
+                    "components".to_string(),
+                    serde_json::json!([{"id": "20"}, {"id": "22"}])
+                ),
+                (
+                    "fixVersions".to_string(),
+                    serde_json::json!([{"id": "10"}, {"id": "11"}, {"id": "12"}])
+                ),
+            ])
+        );
+        assert_eq!(plan.changes["components"].from, r#"["Backend","API"]"#);
+        assert_eq!(plan.changes["components"].to, r#"["Backend","Web"]"#);
+    }
+
+    #[tokio::test]
+    async fn a_component_list_is_shortened_or_emptied() {
+        for (custom_fields, payload) in [
+            ("  Components: [API]\n", serde_json::json!([{"id": "21"}])),
+            ("  Components: []\n", serde_json::json!([])),
+            ("  Components: ''\n", serde_json::json!([])),
+            ("  Components:\n", serde_json::json!([])),
+        ] {
+            let server = MockServer::start().await;
+            mount_component_editmeta(&server, 1).await;
+            let plan = plan_components(&server, custom_fields).await.unwrap();
+            assert_eq!(plan.fields["components"], payload, "{custom_fields}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_component_is_refused() {
+        let server = MockServer::start().await;
+        mount_component_editmeta(&server, 1).await;
+        let err = plan_components(&server, "  Components: [Backend, Frontend]\n")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"Frontend\" is not one of its options"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn only_the_same_names_or_ids_name_the_held_components() {
+        let held = serde_json::json!([
+            named("component", "20", "Backend", false),
+            named("component", "21", "API", false),
+        ]);
+        let yaml = |text: &str| serde_norway::from_str::<serde_norway::Value>(text).unwrap();
+        for wanted in [
+            "[Backend, API]",
+            "[' Backend ', '21']",
+            "[{name: Backend, id: '999'}, {id: '21'}]",
+        ] {
+            assert!(same_value(&yaml(wanted), &held), "{wanted}");
+        }
+        for wanted in [
+            "[Backend]",
+            "[API, Backend]",
+            "[Backend, Web]",
+            "[Backend, true]",
+            "[Backend, {}]",
+            // The mapping's name decides over its ID.
+            "[{name: Web, id: '20'}, API]",
+            "{name: Backend}",
+            "[]",
+            "~",
+        ] {
+            assert!(!same_value(&yaml(wanted), &held), "{wanted}");
+        }
+        // Only a list of components or versions is compared this way.
+        for other in [
+            serde_json::json!([]),
+            serde_json::json!(["a"]),
+            serde_json::json!({"id": "20"}),
+        ] {
+            assert_eq!(same_named_list(&yaml("[a]"), &other), None, "{other}");
+        }
+        // A payload that is not all IDs, or a value that holds none, is sent.
+        assert!(sends_held_items(
+            &serde_json::json!([{"id": "21"}, {"id": "20"}]),
+            &held
+        ));
+        for payload in [
+            serde_json::json!([{"id": "20"}]),
+            serde_json::json!([{"id": "20"}, {"value": "21"}]),
+            serde_json::json!({"id": "20"}),
+        ] {
+            assert!(!sends_held_items(&payload, &held), "{payload}");
+        }
+        assert!(!sends_held_items(
+            &serde_json::json!([]),
+            &serde_json::json!([])
+        ));
     }
 
     // ── setting user-valued custom fields (issue #374) ────────

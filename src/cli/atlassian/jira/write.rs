@@ -78,8 +78,9 @@ pub struct WriteCommand {
     /// (`Labels=a,b,c`) or a list (`Labels=[a, b]`), and a user-valued
     /// custom field takes an account ID (a list of them for a multi-user
     /// field), never a display name. A version picker takes a version's
-    /// name or ID (sent as `{"id": ...}`); a name its edit screen does not
-    /// list is refused, and an unlisted numeric ID is sent for JIRA to judge.
+    /// name or ID, and a components or versions list one for each value
+    /// (sent as `{"id": ...}`); a name its edit screen does not list is
+    /// refused, and an unlisted numeric ID is sent for JIRA to judge.
     /// An empty VALUE clears the field.
     /// Overrides values
     /// from the frontmatter `custom_fields:` map for the same name. Setting
@@ -1512,6 +1513,70 @@ mod tests {
             format!("{err:#}").contains("\"3.0\" is not one of its options"),
             "{err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_writes_back_a_read_document_with_components_and_versions() {
+        // Issue #525: a read written back sends none of the lists, and an
+        // edited one is sent by ID.
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_with_named_lists(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": crate::test_support::named_lists_screen()
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {
+                    "components": [{"id": "20"}, {"id": "22"}],
+                    "versions": [{"id": "10"}, {"id": "12"}]
+                }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let issue = mock_client(&server.uri())
+            .get_issue_with_fields("PROJ-1", crate::atlassian::jira_types::FieldSelection::All)
+            .await
+            .unwrap();
+        let read = crate::atlassian::document::issue_to_jfm_document(&issue, &server.uri())
+            .unwrap()
+            .render()
+            .unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        let command = || {
+            let mut c = cmd("PROJ-1");
+            c.file = Some(file_path.to_str().unwrap().to_string());
+            c
+        };
+
+        // Unchanged: nothing is sent, and the edit screen is not read.
+        fs::write(&file_path, &read).unwrap();
+        command()
+            .execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+
+        // A component swapped, and a version added beside the archived one.
+        let edited = read
+            .replace("  - API\n", "  - Web\n")
+            .replace("    id: '10'\n", "    id: '10'\n  - '2.0'\n");
+        assert_ne!(edited, read);
+        fs::write(&file_path, edited).unwrap();
+        command()
+            .execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
