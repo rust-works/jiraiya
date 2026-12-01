@@ -2112,7 +2112,7 @@ asked for the other type and found nothing, it makes one last request for what
 the ID is, and the error names it and what to use instead:
 
 ```text
-Error: 34567890 is a folder, not a page: use `confluence folder delete` for a folder
+Error: 34567890 is a folder, not a page: use `confluence folder delete` for a folder, which only moves it to the trash
   Caused by: Atlassian API request failed: HTTP 404: ...
 ```
 
