@@ -453,7 +453,7 @@ mod tests {
         let listing = spaces_listing(&page);
         assert_eq!(
             listing.csv_view(),
-            "ID,KEY,NAME,TYPE,STATUS,HOMEPAGE\r\n1,ENG,ENG space,global,current,1-home\r\n"
+            "\"ID\",KEY,NAME,TYPE,STATUS,HOMEPAGE\r\n1,ENG,ENG space,global,current,1-home\r\n"
         );
         assert!(listing
             .table_view()
@@ -711,7 +711,7 @@ mod tests {
         let listing = pages_listing(&page);
         assert_eq!(
             listing.csv_view(),
-            "ID,STATUS,PARENT,AUTHOR,CREATED,TITLE\r\n\
+            "\"ID\",STATUS,PARENT,AUTHOR,CREATED,TITLE\r\n\
              1,current,100,u-1,2024-05-06T07:08:09Z,Home\r\n\
              9,,,,,Bare\r\n"
         );

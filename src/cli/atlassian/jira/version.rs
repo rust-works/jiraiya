@@ -851,7 +851,7 @@ mod tests {
         let listing = versions_listing(&result);
         assert_eq!(
             listing.csv_view(),
-            "ID,NAME,RELEASED,ARCHIVED,RELEASE,DESCRIPTION\r\n\
+            "\"ID\",NAME,RELEASED,ARCHIVED,RELEASE,DESCRIPTION\r\n\
              10000,1.0.0,yes,no,2026-04-01T00:00:00.000Z,\"First, final\"\r\n\
              10001,1.1.0,no,no,,\r\n"
         );

@@ -1100,7 +1100,7 @@ mod tests {
         // Sizes are in bytes in the data formats.
         assert_eq!(
             listing.csv_view(),
-            "ID,SIZE,TYPE,FILENAME\r\n10001,2048,image/png,screenshot.png\r\n\
+            "\"ID\",SIZE,TYPE,FILENAME\r\n10001,2048,image/png,screenshot.png\r\n\
              7,12,text/plain,notes.txt\r\n"
         );
     }

@@ -548,7 +548,7 @@ mod tests {
         };
         let listing = search_results_listing(&result);
         assert_eq!(listing.table_view(), "No results found.\n");
-        assert_eq!(listing.csv_view(), "ID,TYPE,SPACE,MODIFIED,TITLE\r\n");
+        assert_eq!(listing.csv_view(), "\"ID\",TYPE,SPACE,MODIFIED,TITLE\r\n");
     }
 
     #[test]
@@ -564,7 +564,7 @@ mod tests {
         };
         assert_eq!(
             search_results_listing(&result).csv_view(),
-            "ID,TYPE,SPACE,MODIFIED,TITLE\r\n\
+            "\"ID\",TYPE,SPACE,MODIFIED,TITLE\r\n\
              12345,page,ENG,,Architecture Overview\r\n\
              67890,page,DOC,,Getting Started\r\n"
         );
@@ -611,7 +611,7 @@ mod tests {
         assert_eq!(
             listing.csv_view(),
             format!(
-                "ID,TYPE,SPACE,MODIFIED,TITLE,EXCERPT\r\n\
+                "\"ID\",TYPE,SPACE,MODIFIED,TITLE,EXCERPT\r\n\
                  1,page,ENG,2026-11-30T03:07:42.000Z,Plan,\"{long}\"\r\n\
                  2,page,ENG,today,Other,\r\n"
             )

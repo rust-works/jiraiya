@@ -765,7 +765,7 @@ mod tests {
         ]);
         assert_eq!(
             listing.csv_view(),
-            "ID,LEVEL,SUBTASK,NAME\r\n1,0,no,Task\r\n2,,yes,Subtask\r\n"
+            "\"ID\",LEVEL,SUBTASK,NAME\r\n1,0,no,Task\r\n2,,yes,Subtask\r\n"
         );
         assert_eq!(
             listing.table_view(),

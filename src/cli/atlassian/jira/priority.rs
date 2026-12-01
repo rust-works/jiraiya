@@ -110,7 +110,7 @@ mod tests {
         ]);
         assert_eq!(
             listing.csv_view(),
-            "ID,DEFAULT,NAME\r\n1,no,Highest\r\n3,yes,Medium\r\n"
+            "\"ID\",DEFAULT,NAME\r\n1,no,Highest\r\n3,yes,Medium\r\n"
         );
         assert_eq!(
             listing.table_view(),

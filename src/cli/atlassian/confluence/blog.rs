@@ -767,7 +767,7 @@ mod tests {
             next_cursor: None,
         });
         assert_eq!(empty.table_view(), "No blog posts found.\n");
-        assert_eq!(empty.csv_view(), "ID,STATUS,SPACE,CREATED,TITLE\r\n");
+        assert_eq!(empty.csv_view(), "\"ID\",STATUS,SPACE,CREATED,TITLE\r\n");
         assert_eq!(empty.plain_view(), "");
 
         let continued = posts_listing(&BlogPostSummaryPage {

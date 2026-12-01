@@ -118,7 +118,7 @@ mod tests {
         ];
         assert_eq!(
             resolutions_listing(&resolutions).csv_view(),
-            "ID,DEFAULT,NAME\r\n1,yes,Fixed\r\n10000,no,Won't Do\r\n"
+            "\"ID\",DEFAULT,NAME\r\n1,yes,Fixed\r\n10000,no,Won't Do\r\n"
         );
         assert_eq!(
             resolutions_listing(&resolutions).table_view(),

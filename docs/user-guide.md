@@ -51,6 +51,8 @@ the values:
   `DEFAULT`, `SUBTASK` or `FAV` is `yes` or `no`.
 - Lines that are not rows (the next page's cursor, "showing N of M", vote and
   watcher counts) go to stderr, so stdout holds only data.
+- A note the table adds to a value, such as `[folder]`, `(disabled)` or
+  `(can edit)`, is part of the value.
 - A column the table leaves out when no row fills it is left out here too:
   `DEFAULT` (priorities and resolutions on Server and Data Center), `PARENT`
   (field options), `VISIBLE TO` (worklogs) and `EXCERPT` (Confluence search).
@@ -59,8 +61,10 @@ the values:
 
 **`csv`** follows [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180): a header
 row, lines ending in CRLF, and double quotes (with quotes inside doubled) around
-a field that holds a comma, a quote or a line break. It is UTF-8 without a byte
-order mark. Control characters other than tab, CR and LF are removed.
+a field that holds a comma, a quote or a line break. A first header that starts
+with `ID` is quoted too, as Excel would otherwise take the file for a SYLK file.
+The output is UTF-8 without a byte order mark, and control characters other than
+tab, CR and LF are removed.
 
 Most values are written by other users of the site, and a spreadsheet runs a
 cell that starts like a formula. Following OWASP's guidance on

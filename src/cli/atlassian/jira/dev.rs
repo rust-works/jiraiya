@@ -199,6 +199,7 @@ fn combined_table(status: &JiraDevStatus) -> Table {
             ("SOURCE", &pr.source_branch),
             ("TARGET", &pr.destination_branch),
             ("NAME", &pr.name),
+            ("URL", &pr.url),
         ]));
     }
     for branch in &status.branches {
@@ -223,6 +224,7 @@ fn combined_table(status: &JiraDevStatus) -> Table {
                 ("AUTHOR", commit.author.as_deref().unwrap_or_default()),
                 ("REPO", &repo.name),
                 ("COMMIT", &commit.display_id),
+                ("URL", &commit.url),
                 ("MESSAGE", &commit.message),
             ]));
         }
@@ -466,11 +468,13 @@ mod tests {
         assert_eq!(
             listing.csv_view(),
             "TYPE,ID,STATUS,AUTHOR,REPO,SOURCE,TARGET,NAME,COMMIT,URL,MESSAGE\r\n\
-             pullrequest,#42,MERGED,John Doe,org/repo,fix-login,main,Fix login bug,,,\r\n\
+             pullrequest,#42,MERGED,John Doe,org/repo,fix-login,main,Fix login bug,,\
+             https://github.com/org/repo/pull/42,\r\n\
              branch,,,,org/repo,,,feature/new-ui,abc123d,\
              https://github.com/org/repo/tree/feature/new-ui,\r\n\
              repository,,,,,,,org/repo,,https://github.com/org/repo,\r\n\
-             commit,,,John Doe,org/repo,,,,abc123d,,\"Subject\n\nBody, with a comma\"\r\n"
+             commit,,,John Doe,org/repo,,,,abc123d,\
+             https://github.com/org/repo/commit/abc123d,\"Subject\n\nBody, with a comma\"\r\n"
         );
     }
 

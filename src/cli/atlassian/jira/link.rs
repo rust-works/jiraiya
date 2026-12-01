@@ -586,7 +586,7 @@ mod tests {
         ];
         assert_eq!(
             link_types_listing(&types).csv_view(),
-            "ID,NAME,INWARD,OUTWARD\r\n1,Blocks,is blocked by,blocks\r\n\
+            "\"ID\",NAME,INWARD,OUTWARD\r\n1,Blocks,is blocked by,blocks\r\n\
              2,Clones,is cloned by,clones\r\n"
         );
     }
@@ -626,7 +626,7 @@ mod tests {
         let listing = issue_links_listing("PROJ-1", &links);
         assert_eq!(
             listing.csv_view(),
-            "ID,TYPE,DIR,KEY,SUMMARY\r\n100,Blocks,outward,PROJ-2,Blocked issue\r\n\
+            "\"ID\",TYPE,DIR,KEY,SUMMARY\r\n100,Blocks,outward,PROJ-2,Blocked issue\r\n\
              101,Relates,inward,PROJ-3,Related issue\r\n"
         );
         assert!(listing
@@ -1280,7 +1280,7 @@ mod tests {
         ];
         assert_eq!(
             remote_links_listing("PROJ-1", &links).csv_view(),
-            "ID,RELATIONSHIP,TITLE,URL\r\n\
+            "\"ID\",RELATIONSHIP,TITLE,URL\r\n\
              10001,mentioned in,Design doc,https://example.atlassian.net/wiki/page/1\r\n\
              10002,,,https://bitbucket.org/acme/repo/pull-requests/42\r\n"
         );

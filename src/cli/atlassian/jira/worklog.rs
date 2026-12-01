@@ -739,7 +739,7 @@ mod tests {
         assert!(listing.table_view().contains("Debugging login"));
         assert_eq!(
             listing.csv_view(),
-            "ID,AUTHOR,SPENT,STARTED,COMMENT\r\n\
+            "\"ID\",AUTHOR,SPENT,STARTED,COMMENT\r\n\
              1,Alice,2h,2026-04-16T09:00:00.000+0000,Debugging login\r\n\
              2,Bob,1d,2026-04-15T10:00:00.000+0000,\r\n"
         );

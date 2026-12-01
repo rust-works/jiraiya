@@ -669,7 +669,7 @@ mod tests {
         );
         assert_eq!(
             listing.csv_view(),
-            "ID,NAME,OWNER,FAV,JQL\r\n10000,Bugs,Alice,yes,type = Bug\r\n10000,Bugs,,no,\r\n"
+            "\"ID\",NAME,OWNER,FAV,JQL\r\n10000,Bugs,Alice,yes,type = Bug\r\n10000,Bugs,,no,\r\n"
         );
     }
 
