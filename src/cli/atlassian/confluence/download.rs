@@ -258,20 +258,16 @@ impl std::fmt::Display for DownloadCancelled {
         if self.pages == 0 {
             return write!(f, "Download cancelled before any page was downloaded");
         }
+        let manifest = self.output_dir.join(MANIFEST_FILE).display().to_string();
+        let listed = match &self.manifest_error {
+            None => format!("{manifest} lists the pages in place"),
+            Some(error) => format!("{manifest} could not be written to list them: {error}"),
+        };
         write!(
             f,
-            "Download cancelled after {} page(s); the rest were not downloaded. ",
+            "Download cancelled after {} page(s); the rest were not downloaded. {listed}",
             self.pages
-        )?;
-        let manifest = self.output_dir.join(MANIFEST_FILE);
-        match &self.manifest_error {
-            None => write!(f, "{} lists the pages in place", manifest.display()),
-            Some(error) => write!(
-                f,
-                "{} could not be written to list them: {error}",
-                manifest.display()
-            ),
-        }
+        )
     }
 }
 
@@ -3787,22 +3783,32 @@ mod tests {
     #[tokio::test]
     async fn a_download_cancelled_while_listing_children_stops_the_walk() {
         let server = wiremock::MockServer::start().await;
-        // The root page is answered at once, and its children slowly.
+        // The root has two child pages. The first one's children are listed
+        // slowly, while the second waits in the queue.
+        mock_children(
+            &server,
+            "pages",
+            "100",
+            &[("200", "page", "Child"), ("300", "page", "Other")],
+        )
+        .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/api/v2/pages/100/direct-children",
+                "/wiki/api/v2/pages/200/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"results": [
-                        {"id": "200", "type": "page", "title": "Child"}
+                        {"id": "400", "type": "page", "title": "Grandchild"}
                     ]}))
                     .set_delay(SLOW_BODY),
             )
             .with_priority(1)
             .mount(&server)
             .await;
-        mock_leaf_page(&server, "100").await;
+        for id in ["100", "200", "300"] {
+            mock_leaf_page(&server, id).await;
+        }
         let api = build_arc_api(&server);
         let temp = tempfile::tempdir().unwrap();
         let params = DownloadParams {
@@ -3817,7 +3823,7 @@ mod tests {
                     .await
                     .unwrap()
                     .iter()
-                    .any(|r| r.url.path() == "/wiki/api/v2/pages/100/direct-children");
+                    .any(|r| r.url.path() == "/wiki/api/v2/pages/200/direct-children");
                 if listed {
                     break;
                 }
@@ -3826,13 +3832,20 @@ mod tests {
             cancel.cancel();
         });
 
-        // The child was never listed, so never asked for.
+        // The walk stopped: the second child, still queued, and the
+        // grandchild, never listed, were never asked for.
         let err = result.unwrap_err();
         assert!(err.downcast_ref::<DownloadCancelled>().is_some(), "{err}");
         let asked = server.received_requests().await.unwrap().len();
         tokio::time::sleep(SLOW_BODY + std::time::Duration::from_millis(500)).await;
-        assert_eq!(server.received_requests().await.unwrap().len(), asked);
-        assert!(!temp.path().join("100-root-page/200-child").exists());
+        let requests = requested(&server).await;
+        assert_eq!(requests.len(), asked);
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.contains("/300") || r.contains("/400")),
+            "{requests:?}"
+        );
         let log = std::fs::read_to_string(temp.path().join("download.log")).unwrap();
         assert!(log.contains("=== cancelled: "), "{log}");
     }
