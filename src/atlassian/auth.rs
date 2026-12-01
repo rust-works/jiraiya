@@ -2361,7 +2361,7 @@ mod tests {
     /// What the seams make of `settings` and the injected environments,
     /// for comparing with and without a process environment: the checks of
     /// a few selections, the status of three, the credentials loaded for
-    /// three, and the server's selection problems.
+    /// four, and the server's selection problems.
     type SeamResults = (
         Vec<Result<CheckedCallTarget, String>>,
         Vec<AuthStatus>,
@@ -2390,6 +2390,7 @@ mod tests {
             (raw, target(None, Some("https://work.atlassian.net"))),
             (raw, target(Some("oss"), None)),
             (with_profile, target(None, None)),
+            (raw, target(Some("oss"), Some("https://work.atlassian.net"))),
         ]
         .into_iter()
         .map(|(env, t)| {
@@ -2463,6 +2464,13 @@ mod tests {
         );
         assert_eq!(loads[1].as_ref().unwrap().1.mode(), AuthMode::Bearer);
         assert_eq!(loads[2].as_ref().unwrap().0, "https://work.atlassian.net");
+        assert!(
+            loads[3]
+                .as_ref()
+                .unwrap_err()
+                .contains("is not the site of profile 'oss'"),
+            "{loads:?}"
+        );
         assert!(problems.is_empty(), "{problems:?}");
     }
 
