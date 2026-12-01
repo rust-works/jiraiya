@@ -151,12 +151,13 @@ pub struct Settings {
 }
 
 /// Returns the active profile name from `raw` (the process environment), or
-/// `None` when `JIRAIYA_PROFILE` is unset or empty.
+/// `None` when `JIRAIYA_PROFILE` is unset, empty or blank (as shell and CI
+/// templating can leave it).
 ///
 /// Reads the **raw** env only, so it is pure over the injected source and never
 /// resolves through the profile fallback.
 pub fn active_profile_from<E: EnvSource>(raw: &E) -> Option<String> {
-    raw.var(PROFILE_ENV_VAR).filter(|s| !s.is_empty())
+    raw.var(PROFILE_ENV_VAR).filter(|s| !s.trim().is_empty())
 }
 
 /// Renders ` (profile '<name>')` for credential-store CLI messages, or the
@@ -1670,6 +1671,10 @@ mod tests {
         assert_eq!(active_profile_from(&MapEnv::new()), None);
         assert_eq!(
             active_profile_from(&MapEnv::new().with(PROFILE_ENV_VAR, "")),
+            None
+        );
+        assert_eq!(
+            active_profile_from(&MapEnv::new().with(PROFILE_ENV_VAR, " \t")),
             None
         );
         assert_eq!(

@@ -161,16 +161,8 @@ impl Cli {
         // A selected profile answers the credential variables itself
         // (rust-works/jiraiya#405, rust-works/jiraiya#415):
         // `auth::load_credentials` honours the selection for every command
-        // run inside it. Say once what it ignores.
-        let env = crate::utils::env::SystemEnv;
-        let target = self.call_target(&env);
-        if let Some(profile) = target.as_ref().and_then(|t| t.profile.as_deref()) {
-            if let Some(warning) =
-                crate::atlassian::auth::ignored_credentials_warning(&env, profile)
-            {
-                tracing::warn!("{warning}");
-            }
-        }
+        // run inside it.
+        let target = self.call_target(&crate::utils::env::SystemEnv);
 
         // What a conversion drops is printed as a `warning:` line (issue #162).
         let run = Box::pin(crate::atlassian::warnings::print_to_stderr(
