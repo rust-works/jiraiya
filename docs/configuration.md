@@ -56,7 +56,7 @@ stopping at the first non-empty value:
 
 A profile is selected by `--profile work` or, without the flag,
 `JIRAIYA_PROFILE=work`. The two select the same way; the flag wins when both
-are given, and an empty `JIRAIYA_PROFILE` selects nothing.
+are given, and an empty or blank `JIRAIYA_PROFILE` selects nothing.
 
 The credential variables are every `ATLASSIAN_*` variable (with the `_FILE`
 and `_COMMAND` forms of the tokens), `JIRAIYA_INSTANCE` and
@@ -68,10 +68,12 @@ exported shell or CI variables win over `settings.json`.
 A profile names the credentials and the site together, so they come from one
 place: `profiles.work.env`. An exported `ATLASSIAN_API_TOKEN`,
 `ATLASSIAN_INSTANCE_URL` or `JIRAIYA_INSTANCE` is ignored, rather than pairing
-one site's token with another site. jiraiya logs a warning naming each
-exported credential variable it ignores. A credential the profile lacks is an
-error naming the profile and any exported variable that would have supplied
-it; it is not borrowed from the environment.
+one site's token with another site. The first time credentials are loaded,
+jiraiya logs a warning naming each exported credential variable it ignores
+(including `JIRAIYA_ALLOW_INSECURE_HTTP`, which a profile must set in its own
+map). A credential the profile lacks is an error naming the profile and any
+exported variable that would have supplied it; it is not borrowed from the
+environment.
 
 `--instance <URL>` still overrides the site, but with a profile it must be a
 site those credentials belong to, or the command is refused before anything
