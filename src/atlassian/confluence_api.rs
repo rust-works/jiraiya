@@ -54,7 +54,6 @@ use crate::atlassian::confluence_types::{
     ConfluenceContainerEntry,
     ConfluenceContentSpaceResponse,
     ConfluenceContentType,
-    ConfluenceContentTypeResponse,
     ConfluenceCreateRequest,
     ConfluenceCreateResponse,
     ConfluenceCreatedComment,
@@ -1108,16 +1107,8 @@ impl ConfluenceApi {
     async fn other_content(&self, id: &str) -> Option<OtherContent> {
         self.require_cloud("Asking what kind of content an ID is", Gap::CloudOnly)
             .ok()?;
-        // The v1 content resource, as v2 has no read that takes the ID of any
-        // content. Without a status it would not find trashed content.
-        let url = format!("{}?status=any", self.content_url(id).ok()?);
-        let response = self.client.get_json(&url).await.ok()?;
-        let response = AtlassianClient::ensure_success(response).await.ok()?;
-        let content: ConfluenceContentTypeResponse =
-            AtlassianClient::parse_json(response, "Failed to parse Confluence content response")
-                .await
-                .ok()?;
-        OtherContent::from_type(&content.content_type)
+        let content = self.read_v1_content(id).await.ok()?;
+        OtherContent::from_type(content.content_type.as_deref()?)
     }
 }
 
@@ -2457,7 +2448,7 @@ impl ConfluenceApi {
 
         // It has moved, so a failure to read it back is not a failure of the
         // move. Its type says which endpoint serves it.
-        let after = self.read_move_content(page_id).await;
+        let after = self.read_v1_content(page_id).await;
         let content_type = after
             .as_ref()
             .ok()
@@ -2557,13 +2548,13 @@ impl ConfluenceApi {
             // change, and goes ahead without it. The reads still refuse what
             // Confluence would.
             CrossSpaceMove::Allow => {
-                let source = self.read_move_content(page_id).await;
+                let source = self.read_v1_content(page_id).await;
                 if let Ok(source) = &source {
                     ensure_movable(source, MoveRole::Source, page_id)?;
                 }
                 // The target is read only for this check, so a failure to
                 // read it leaves the answer to the move itself.
-                match self.read_move_content(target_id).await {
+                match self.read_v1_content(target_id).await {
                     Ok(target) => ensure_movable(&target, MoveRole::Target, target_id)?,
                     Err(error) => debug!(%error, "The target of the move was not checked"),
                 }
@@ -2589,7 +2580,7 @@ impl ConfluenceApi {
             MoveRole::Target => "target",
         };
         let unread = || format!("Failed to read the space of {name} {id}; nothing was moved");
-        let content = self.read_move_content(id).await.map_err(|error| {
+        let content = self.read_v1_content(id).await.map_err(|error| {
             match error.downcast_ref::<AtlassianError>() {
                 Some(AtlassianError::ApiRequestFailed {
                     status: status @ (403 | 404),
@@ -2608,11 +2599,12 @@ impl ConfluenceApi {
     }
 
     /// Reads the type, status and space of a page, folder or other content
-    /// item a move names.
+    /// item, whatever it is: one a move names, or one whose ID a command for
+    /// a page or blog post was given.
     ///
     /// Uses the v1 content resource because the v2 page endpoint does not
-    /// return folders, which can move and be move targets.
-    async fn read_move_content(&self, content_id: &str) -> Result<ConfluenceContentSpaceResponse> {
+    /// return folders, and v2 reads no ID without being told its type.
+    async fn read_v1_content(&self, content_id: &str) -> Result<ConfluenceContentSpaceResponse> {
         // Without a status, v1 finds only current and archived content: a
         // draft can be moved too, and trashed content is worth naming.
         let url = format!("{}?expand=space&status=any", self.content_url(content_id)?);
@@ -20801,7 +20793,7 @@ mod tests {
     }
 
     /// The request that asks what content 777 is.
-    const TYPE_LOOKUP: &str = "GET /wiki/rest/api/content/777?status=any";
+    const TYPE_LOOKUP: &str = "GET /wiki/rest/api/content/777?expand=space&status=any";
 
     #[tokio::test]
     async fn other_content_is_named_with_the_callers_advice() {
