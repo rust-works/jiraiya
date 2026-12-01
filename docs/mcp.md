@@ -800,8 +800,8 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
 A dry run does all local resolution and ADF validation (so malformed JFM or
 ADF still errors) but changes nothing, returning the request it would have sent
 as YAML: `dry_run: true`, the `method` and `path`, and the request `body`. A dry
-run of a link removal, a page or blog post delete, or a bulk change does not
-need `confirm`.
+run never needs `confirm`, so the dry run of a link removal, a page, blog post
+or folder delete, or a bulk change can leave it out.
 
 A delete can send two requests (a purge of a page not yet in the trash moves it
 there first), so the dry run of `confluence_delete`, `confluence_blog_delete`
@@ -876,9 +876,11 @@ The bulk changes `jira_move`, `jira_bulk_transition`, `jira_bulk_edit` and
 a dry run. `jira_bulk_watch` and `jira_bulk_unwatch` do not: they change only
 the caller's own watch.
 
-Without it they return an error such as ``Refusing to delete PROJ-1: pass
-`confirm: true` to authorise this irreversible operation.`` This guards
-against accidental destruction during exploratory calls. Jira refuses to delete
+`confirm` is optional and defaults to `false`, so leaving it out is the same as
+passing `confirm: false`. Without it they return an error such as ``Refusing to
+delete PROJ-1: pass `confirm: true` to authorise this irreversible
+operation.`` This guards against accidental destruction during exploratory
+calls. Jira refuses to delete
 an issue with sub-tasks unless `jira_delete` is also passed
 `delete_subtasks: true`, which deletes them with it. With that flag and
 credentials configured, the refusal reads the issue and names the sub-tasks

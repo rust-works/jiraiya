@@ -148,7 +148,9 @@ pub struct AttachmentUploadParams {
 pub struct AttachmentDeleteParams {
     /// Attachment ID to delete.
     pub attachment_id: String,
-    /// Must be set to `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
 }
 
@@ -1238,7 +1240,9 @@ pub struct WatcherRemoveParams {
     /// Jira Server/Data Center, their user name. Use `jira_user_search` to
     /// resolve a name or email to one.
     pub account_id: String,
-    /// Must be set to `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
 }
 
@@ -1355,7 +1359,9 @@ pub struct VoteParams {
 pub struct VoteRemoveParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
-    /// Must be set to `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
 }
 
@@ -1407,7 +1413,9 @@ pub struct LinkTypesParams {}
 pub struct LinkRemoveParams {
     /// Link ID to remove (returned by `jira_link_list`).
     pub link_id: String,
-    /// Must be set to `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
     /// When true, validate and return the would-be request (method, path)
     /// without removing the link (and without requiring `confirm`). Defaults
@@ -1498,7 +1506,9 @@ pub struct LinkRemoteDeleteParams {
     pub key: String,
     /// Remote link ID to delete (from `jira_link_remote_list`).
     pub link_id: String,
-    /// Must be `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
     /// When true, preview the request without deleting (and without requiring
     /// `confirm`). Defaults to `false`.
@@ -2027,7 +2037,9 @@ pub struct LabelRemoveParams {
     pub key: String,
     /// Labels to remove. JIRA labels cannot contain spaces.
     pub labels: Vec<String>,
-    /// Must be `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
 }
 
@@ -2279,7 +2291,9 @@ pub(crate) async fn changelog_yaml(
 pub struct DeleteParams {
     /// JIRA issue key to delete (e.g., `PROJ-123`).
     pub key: String,
-    /// Must be set to `true` — destructive guard.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
     /// Deletes the issue's sub-tasks with it. Jira refuses to delete an issue
     /// that has sub-tasks without this. Default `false`.

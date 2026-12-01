@@ -532,6 +532,112 @@ async fn every_tool_refuses_an_unknown_parameter() -> Result<()> {
     Ok(())
 }
 
+/// A placeholder for a required argument, from its name and schema: enough
+/// for the call to get past parameter parsing and local validation.
+fn placeholder_argument(name: &str, schema: &serde_json::Value) -> serde_json::Value {
+    match name {
+        "key" => return serde_json::json!("PROJ-1"),
+        "account_id" => return serde_json::json!("0123456789abcdef01234567"),
+        "kind" => return serde_json::json!("footer"),
+        "operation" => return serde_json::json!("read"),
+        "jql" => return serde_json::json!("project = PROJ"),
+        _ => {}
+    }
+    let kind = match &schema["type"] {
+        serde_json::Value::Array(kinds) => kinds.first().cloned().unwrap_or_default(),
+        kind => kind.clone(),
+    };
+    match kind.as_str() {
+        Some("integer" | "number") => serde_json::json!(10001),
+        Some("boolean") => serde_json::json!(false),
+        Some("array") => serde_json::json!([placeholder_argument("", &schema["items"])]),
+        Some("object") => serde_json::json!({}),
+        _ => serde_json::json!("10001"),
+    }
+}
+
+/// rust-works/jiraiya#489: the delete and remove tools required `confirm`, so
+/// a call without it, even a dry run, failed with serde's "missing field
+/// `confirm`" instead of the documented refusal. Walks every listed tool that
+/// takes `confirm`, through the real transport: without it, a real call is
+/// refused before any request is sent, and a dry run is not refused at all.
+#[tokio::test]
+async fn every_confirm_tool_runs_without_confirm() -> Result<()> {
+    // Nothing is mounted, so a request that does go out gets a 404.
+    let mock = wiremock::MockServer::start().await;
+    let _env = AtlassianEnvGuard::new(&mock.uri(), "u@t.com", "tok")?;
+    let (client, server_handle) = spawn_server().await;
+    let tools = client.list_tools(Option::default()).await?;
+
+    let (mut checked, mut dry_runs, mut problems) = (0, 0, Vec::new());
+    for tool in &tools.tools {
+        let name = tool.name.to_string();
+        let schema = serde_json::Value::Object((*tool.input_schema).clone());
+        let properties = &schema["properties"];
+        if properties.get("confirm").is_none() {
+            continue;
+        }
+        checked += 1;
+        let mut args = serde_json::Map::new();
+        for required in schema["required"].as_array().into_iter().flatten() {
+            let required = required.as_str().unwrap();
+            if required == "confirm" {
+                continue;
+            }
+            args.insert(
+                required.to_string(),
+                placeholder_argument(required, &properties[required]),
+            );
+        }
+        // Its target is one of three optional arguments, so none is required.
+        if name == "confluence_watcher_remove" {
+            args.insert("content_id".to_string(), serde_json::json!("10001"));
+        }
+
+        mock.reset().await;
+        let result = client
+            .call_tool(CallToolRequestParams::new(name.clone()).with_arguments(args.clone()))
+            .await?;
+        let text = tool_call_text(&result);
+        if result.is_error != Some(true)
+            || !text.contains("`confirm: true`")
+            || text.contains("missing field")
+        {
+            problems.push(format!("{name} without confirm: not refused: {text}"));
+        }
+        let sent = mock.received_requests().await.unwrap_or_default();
+        if !sent.is_empty() {
+            problems.push(format!(
+                "{name} without confirm sent {} requests",
+                sent.len()
+            ));
+        }
+
+        if properties.get("dry_run").is_some() {
+            dry_runs += 1;
+            args.insert("dry_run".to_string(), serde_json::json!(true));
+            let result = client
+                .call_tool(CallToolRequestParams::new(name.clone()).with_arguments(args))
+                .await?;
+            let text = tool_call_text(&result);
+            if text.contains("missing field") || text.contains("`confirm: true`") {
+                problems.push(format!("{name} dry run without confirm: refused: {text}"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // Guard against the walk silently matching nothing.
+    assert!(checked >= 26, "found {checked} tools that take `confirm`");
+    assert!(
+        dry_runs >= 8,
+        "found {dry_runs} of them that take `dry_run`"
+    );
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
 /// Issue #153: `dryRun` for `dry_run` on `confluence_create` created the page.
 /// It is now refused with a suggestion, and nothing reaches the instance.
 #[tokio::test]
@@ -2393,8 +2499,13 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
             ),
         )
         .await?;
+    // rust-works/jiraiya#489: a missing `confirm` is `false`, so it gets the
+    // same refusal, not serde's "missing field `confirm`".
     assert!(unconfirmed.is_error.unwrap_or(false));
-    assert!(confluence_tool_text(&unconfirmed).contains("missing field `confirm`"));
+    assert!(
+        confluence_tool_text(&unconfirmed).contains("confirm: true"),
+        "delete without `confirm` was not refused"
+    );
 
     // Delete — exercises the `Some` branch of `purge`.
     let attachment_delete = client

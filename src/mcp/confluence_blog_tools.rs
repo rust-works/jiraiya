@@ -194,7 +194,9 @@ pub struct ConfluenceBlogWriteParams {
 pub struct ConfluenceBlogDeleteParams {
     /// Confluence blog post ID.
     pub id: String,
-    /// Must be `true` to confirm this destructive operation.
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
+    #[serde(default)]
     pub confirm: bool,
     /// Deletes the blog post permanently instead of moving it to the trash. A
     /// blog post not yet in the trash is moved there first; one already there
