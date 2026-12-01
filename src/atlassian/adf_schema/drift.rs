@@ -2487,19 +2487,15 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_drift_report_from_url_errors_on_connection_refused() {
-        // Hold the listener for the duration of the test so a parallel
+        // Hold the listener until the fetch connects so a parallel
         // wiremock server can't reclaim the port between bind and connect
-        // (the bind-then-drop race in issue #861). The accept loop closes
-        // each connection immediately, so reqwest's `send().await` fails
+        // (the bind-then-drop race in issue #861). The accept task closes
+        // the connection immediately, so reqwest's `send().await` fails
         // before any HTTP response can arrive — exercising the
         // `fetching npm registry` context wrapper.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let accept_task = tokio::spawn(async move {
-            if let Ok((socket, _)) = listener.accept().await {
-                drop(socket);
-            }
-        });
+        let accept_task = tokio::spawn(async move { listener.accept().await.is_ok() });
         let url = format!("http://127.0.0.1:{port}/latest");
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -2508,11 +2504,17 @@ mod tests {
         .await
         .expect("the fetch timed out")
         .unwrap_err();
-        // Stop the accept task rather than await it: a client that never
+        // The connection closes only when the accept task ends, so a fetch
+        // that saw it close has let the task finish. A fetch that never
         // reached the listener (as when the machine runs out of local ports)
-        // would leave it waiting forever for an accept that never comes
-        // (rust-works/jiraiya#435).
-        accept_task.abort();
+        // fails with the same context, but would leave the task waiting
+        // forever for an accept that never comes (rust-works/jiraiya#435), so
+        // the task is awaited only once it has finished.
+        assert!(
+            accept_task.is_finished(),
+            "the fetch never reached the server: {err:#}"
+        );
+        assert!(accept_task.await.unwrap(), "the accept failed");
         assert!(
             err.to_string().contains("fetching npm registry"),
             "unexpected error: {err}"
