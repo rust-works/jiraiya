@@ -137,10 +137,10 @@ jiraiya --profile work jira read PROJ-1
 
 To target a different instance for one command without switching profile,
 pass `--instance <URL>` (or set `JIRAIYA_INSTANCE`). It is accepted by
-`jira`, `confluence` and `auth status`. With `--profile`, the credentials and
-the site come from the profile alone: exported `ATLASSIAN_*` variables and
-`JIRAIYA_INSTANCE` are ignored, and `--instance` must be a site of the
-profile's credentials.
+`jira`, `confluence` and `auth status`. With a profile selected by
+`--profile` or `JIRAIYA_PROFILE`, the credentials and the site come from the
+profile alone: exported `ATLASSIAN_*` variables and `JIRAIYA_INSTANCE` are
+ignored, and `--instance` must be a site of the profile's credentials.
 
 See [docs/configuration.md](docs/configuration.md) for the full resolution
 rules.

@@ -16,7 +16,7 @@ jiraiya log --status 4xx,5xx --since 1h -o full
 ## Missing credentials
 
 ```text
-Error: Atlassian credentials are incomplete. Missing: ATLASSIAN_API_TOKEN (or ATLASSIAN_API_TOKEN_FILE or ATLASSIAN_API_TOKEN_COMMAND). Looked in the process environment and the profile 'work' env map in $HOME/.jiraiya/settings.json (a profile does not read the base env map). Run `jiraiya --profile work auth login`
+Error: Atlassian credentials are incomplete. Missing: ATLASSIAN_API_TOKEN (or ATLASSIAN_API_TOKEN_FILE or ATLASSIAN_API_TOKEN_COMMAND). Looked in the profile 'work' env map in $HOME/.jiraiya/settings.json only (a selected profile reads its credentials from nothing else). ATLASSIAN_API_TOKEN is set in the process environment but ignored, because profile 'work' is selected: put it in that profile's env map (a token may use its _FILE or _COMMAND form there). Run `jiraiya --profile work auth login`
 ```
 
 A complete set is a site URL with either an email and an API token (Cloud) or a
@@ -28,9 +28,10 @@ personal access token (Server and Data Center). The message has three parts:
   the authentication values is set, either an email and API token or
   `ATLASSIAN_PAT`. It starts `Atlassian credentials not configured` when
   nothing at all was set.
-- **Looked in** is the process environment and the `env` map of
-  `settings.json` that was read: the base map, or the active profile's map,
-  which replaces it.
+- **Looked in** is where the values were read: the process environment and
+  the base `env` map of `settings.json`, or, with a selected profile, that
+  profile's map alone. An exported variable that would have supplied a
+  missing value is then named as ignored.
 - **Run** is the `auth login` command that writes to that map, with
   `--profile` when a profile is active.
 
@@ -45,11 +46,13 @@ export ATLASSIAN_API_TOKEN=...
 If you believe they are already set:
 
 - **A profile is active.** With `--profile` or `JIRAIYA_PROFILE`, the base `env`
-  map in `settings.json` is not read. The profile needs every value. With
-  `--profile`, exported `ATLASSIAN_*` variables and `JIRAIYA_INSTANCE` are not
-  read either: the error then says it looked in the profile's map only. A
-  profile that does not exist is reported as `unknown profile`, with the ones
-  that do.
+  map in `settings.json` is not read, and neither are exported `ATLASSIAN_*`
+  variables or `JIRAIYA_INSTANCE`. The profile needs every value, and a
+  warning names each exported credential variable it ignores. Move an
+  exported token into the profile; see
+  [Keeping a token out of the file](configuration.md#keeping-a-token-out-of-the-file).
+  A profile that does not exist is reported as `unknown profile`, with the
+  ones that do.
 - **`settings.json` does not parse.** A warning says
   `Failed to parse settings file`, and the whole file is ignored.
 - **Something else started the program.** An MCP client or a scheduled job may
@@ -57,8 +60,9 @@ If you believe they are already set:
 
 `jiraiya auth login` refuses to save while `ATLASSIAN_API_TOKEN` or
 `ATLASSIAN_PAT` (or a `_FILE` or `_COMMAND` form) is exported in the
-environment: unset it first. `jiraiya --profile <name> auth login` does not
-refuse, because `--profile` ignores those variables.
+environment: unset it first. `jiraiya --profile <name> auth login` (or with
+`JIRAIYA_PROFILE`) does not refuse, because a selected profile ignores those
+variables.
 
 ## Instance URL refused
 
@@ -109,7 +113,8 @@ Check, in this order:
 
 1. **The site.** `jiraiya auth status` prints it. `--instance` and
    `JIRAIYA_INSTANCE` override `ATLASSIAN_INSTANCE_URL`, and a profile may point
-   somewhere else (under `--profile`, only `--instance` overrides it). A document's `instance:` field does not choose the site.
+   somewhere else (with `--profile` or `JIRAIYA_PROFILE`, only `--instance`
+   overrides it). A document's `instance:` field does not choose the site.
 2. **The account.** `auth status` shows who you are signed in as. Open the same
    issue or page in the browser with that account.
 3. **Permissions.** The account needs to see the project or space, and the issue

@@ -19,9 +19,11 @@ Set **one** spelling per place. Two in the same place (both exported, or both
 in the same settings.json map) is an error naming them. Across places the
 usual precedence applies: the process environment beats settings.json, so an
 exported `ATLASSIAN_API_TOKEN_COMMAND` overrides an `ATLASSIAN_API_TOKEN` in
-settings.json. Under `--profile` (or an MCP tool call's `profile`), only the
-profile's own `env` map is read for these variables; see
-[`--profile` and `--instance`](configuration.md#--profile-and---instance). An empty value counts as unset.
+settings.json. Under a selected profile (`--profile`, `JIRAIYA_PROFILE` or an
+MCP tool call's `profile`), only the profile's own `env` map is read for these
+variables; see
+[A selected profile and `--instance`](configuration.md#a-selected-profile-and---instance).
+An empty value counts as unset.
 
 ## `_FILE`
 

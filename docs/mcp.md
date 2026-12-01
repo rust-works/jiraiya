@@ -66,6 +66,16 @@ the server, for example to select its default profile or turn on tracing. A
 single tool call can choose another profile or site with its
 [`profile` and `instance`](#profile-and-instance) parameters.
 
+With `JIRAIYA_PROFILE`, the server's credentials come from that profile's
+`env` map in `settings.json` alone, as with the CLI's `--profile`: an
+`ATLASSIAN_*` variable in the same `env` block is ignored (the server logs a
+warning naming it), so put the token in the profile, as a `_FILE` or
+`_COMMAND` form if it must stay out of the file (see
+[Keeping a token out of the file](configuration.md#keeping-a-token-out-of-the-file)).
+A `JIRAIYA_INSTANCE` next to it must be a site of that profile's credentials;
+if it is not, the server logs the refusal at startup and every call without a
+`profile` is refused with the same message, before anything is sent.
+
 ```json
 {
   "mcpServers": {
@@ -389,8 +399,11 @@ work across several Atlassian sites; you do not need one server per profile.
   `JIRAIYA_INSTANCE`. URLs are compared as whole origins after normalising (case
   of the host, default port, trailing slash). The site must also belong to the
   credentials the call uses: the selected profile's own site, or, without
-  `profile`, one of the server's own sites (`ATLASSIAN_INSTANCE_URL`,
-  `JIRAIYA_INSTANCE`). The one exception is Cloud API-token credentials
+  `profile`, the site of the server's own credentials. With `JIRAIYA_PROFILE`
+  that is the profile's site. Without it, it is the `ATLASSIAN_INSTANCE_URL`
+  those credentials are read with (the server's environment, or else the base
+  `env` map, never one the environment shadows) and `JIRAIYA_INSTANCE`. The
+  one exception is Cloud API-token credentials
   (email and token), which may go to another configured Atlassian Cloud site,
   since the token works on every site of the account and Atlassian runs them
   all. A PAT never leaves its own site.
@@ -414,7 +427,7 @@ Its record in the [request log](log.md) carries the same values in
 `context`.
 
 The CLI's `--profile` follows the same rules, with one difference (see
-[`--profile` and `--instance`](configuration.md#--profile-and---instance)):
+[A selected profile and `--instance`](configuration.md#a-selected-profile-and---instance)):
 its `--instance` is typed by the user, so it need not be configured
 elsewhere, but it must still belong to the profile's credentials. Here the
 model chooses the arguments, and content it reads can steer them.
@@ -436,7 +449,9 @@ model chooses the arguments, and content it reads can steer them.
   environment first.
 
 Without either parameter a call uses the server's own selection
-(`JIRAIYA_PROFILE`, `JIRAIYA_INSTANCE`), exactly as before. Resource reads
+(`JIRAIYA_PROFILE`, `JIRAIYA_INSTANCE`), under the same rules: a
+`JIRAIYA_PROFILE` reads only its own `env` map, and `JIRAIYA_INSTANCE` must be
+a site of its credentials. Resource reads
 (`jira://`, `confluence://`) always use it. The tools that never contact a site,
 `atlassian_convert` and `log_search`, do not take the parameters and refuse them
 as unknown.
