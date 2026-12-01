@@ -221,6 +221,10 @@ jobs:
     name: Docs
     needs: gate
     runs-on: ubuntu-latest
+    # Deny rustdoc warnings (broken or private intra-doc links, redundant link
+    # targets) so new ones fail the job instead of accumulating.
+    env:
+      RUSTDOCFLAGS: -D warnings
     steps:
     - uses: actions/checkout@v7
       if: needs.gate.outputs.code == 'true'
