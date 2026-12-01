@@ -12,12 +12,13 @@ use super::escape::{
     escape_directive_text, link_destination, split_destination, unescape_directive_text,
 };
 use super::{
-    find_link_end, fmt_numeric_attr, image_alt_end, link_mark, maybe_push_local_id,
-    parse_image_syntax, parse_numeric_attr, render_caption_content, try_parse_link,
-    unescape_destination, AttrsRead, RenderOptions,
+    excerpt, find_link_end, fmt_numeric_attr, image_alt_end, link_mark, maybe_push_local_id,
+    parse_image_syntax, parse_numeric_attr, render_caption_content, report_ignored_attrs,
+    try_parse_link, unescape_destination, unless_number, AttrsRead, RenderOptions,
 };
 use crate::atlassian::adf::{AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, parse_attrs, Attrs};
+use crate::atlassian::warnings;
 
 /// The key of a link on the `media`.
 const LINK: &str = "link";
@@ -50,6 +51,148 @@ fn is_editor_attr(key: &str) -> bool {
 
 // ── JFM → ADF ───────────────────────────────────────────────────────
 
+/// How many values of `name` an image reads: each `annotation-id` is a
+/// comment, and the `annotation-type` in the same place among the types is its
+/// type ([`media_marks`]).
+fn image_values_read(attrs: &Attrs, name: &str) -> usize {
+    match name {
+        "annotation-id" => usize::MAX,
+        "annotation-type" => attrs.get_all("annotation-id").len(),
+        _ => 1,
+    }
+}
+
+/// How an image reads `name` if it cannot use `value` for it: the dimensions
+/// and the border size are numbers ([`is_dimension`], [`super::build_border_marks`]).
+fn image_value_unusable(name: &str, value: &str) -> Option<&'static str> {
+    match name {
+        "width" | "height" | "mediaWidth" | "imageWidth" | "imageHeight" | "border-size" => {
+            unless_number(value)
+        }
+        _ => None,
+    }
+}
+
+/// What a file image, one with `type=file` or an `id`, reads
+/// ([`parse_media_single_from_line`]).
+pub(super) const FILE_IMAGE_READS: AttrsRead = AttrsRead {
+    values_read: image_values_read,
+    unusable: |_, name, value| match name {
+        "type" => (value != "file").then_some("as `type=file`"),
+        _ => image_value_unusable(name, value),
+    },
+    elsewhere: |name, flag| match (name, flag) {
+        ("imageWidth", false) => Some("write `width` on a file image"),
+        ("imageHeight", false) => Some("write `height` on a file image"),
+        _ => None,
+    },
+    ..AttrsRead::keys(
+        "file image",
+        &[
+            "type",
+            "id",
+            "collection",
+            "occurrenceKey",
+            "height",
+            "width",
+            "mediaWidth",
+            "localId",
+            "layout",
+            "widthType",
+            "mode",
+            LINK,
+            OUTER_LINK,
+            "annotation-id",
+            "annotation-type",
+            "border-color",
+            "border-size",
+        ],
+    )
+};
+
+/// What an external image reads ([`parse_media_single_from_line`]).
+pub(super) const EXTERNAL_IMAGE_READS: AttrsRead = AttrsRead {
+    values_read: image_values_read,
+    unusable: |_, name, value| match name {
+        "type" => (value != "external").then_some("as `type=external` or `type=file`"),
+        _ => image_value_unusable(name, value),
+    },
+    elsewhere: |name, flag| match (name, flag) {
+        ("height", false) => Some("write `imageHeight` on an external image"),
+        ("mediaWidth", false) => Some("write `width` on an external image"),
+        ("collection" | "occurrenceKey", false) => {
+            Some("only a file image, one with an `id`, reads it")
+        }
+        _ => None,
+    },
+    ..AttrsRead::keys(
+        "external image",
+        &[
+            "type",
+            "imageWidth",
+            "imageHeight",
+            "width",
+            "localId",
+            "layout",
+            "widthType",
+            "mode",
+            LINK,
+            OUTER_LINK,
+            "annotation-id",
+            "annotation-type",
+            "border-color",
+            "border-size",
+        ],
+    )
+};
+
+/// The warnings for what reading an image line drops: its title, which ADF
+/// has no place for, and the attributes it ignores or cannot read. The caller
+/// reports them once it keeps the image, since a check of whether a line is an
+/// image does not.
+#[derive(Debug)]
+pub(super) struct ImageWarnings {
+    /// The warning for the title, if there is one.
+    title: Option<String>,
+    /// The attributes written on the image.
+    attrs: Attrs,
+    /// Whether it is a file image.
+    file: bool,
+    /// The line, trimmed, as written.
+    line: String,
+}
+
+impl ImageWarnings {
+    /// Reports each warning.
+    pub(super) fn report(self) {
+        if let Some(title) = self.title {
+            warnings::report(title);
+        }
+        let read = if self.file {
+            &FILE_IMAGE_READS
+        } else {
+            &EXTERNAL_IMAGE_READS
+        };
+        report_ignored_attrs(&self.attrs, &image_quote(&self.line), read);
+    }
+}
+
+/// An image line as a warning quotes it: with its alt text shortened.
+fn image_quote(line: &str) -> String {
+    // A linked image's starts after the `[` of its link.
+    let start = usize::from(line.starts_with("[!["));
+    let image = &line[start..];
+    match image_alt_end(image) {
+        Some(alt_end) => format!(
+            "{}![{}]{}",
+            &line[..start],
+            excerpt(&image[2..alt_end]),
+            &image[alt_end + 1..]
+        ),
+        None => line.to_string(),
+    }
+}
+
 /// Tries to parse a line as a block-level image and return a mediaSingle ADF node.
 /// Used by both block parsing and list item parsing.
 ///
@@ -60,10 +203,9 @@ fn is_editor_attr(key: &str) -> bool {
 /// A linked image, `[![alt](url)](page)`, is the image with a link on its
 /// `media`, as `{link=page}` writes it.
 ///
-/// Returns the node with the warning for what it drops, an image title, which
-/// ADF has no place for. The caller reports it once it keeps the node: a check
-/// of whether a line is an image does not.
-pub(super) fn parse_media_single_from_line(line: &str) -> Option<(AdfNode, Option<String>)> {
+/// Returns the node with the warnings for what it drops, for the caller to
+/// report once it keeps the node.
+pub(super) fn parse_media_single_from_line(line: &str) -> Option<(AdfNode, ImageWarnings)> {
     let line = line.trim();
     if line.starts_with("[![") {
         return parse_linked_image(line);
@@ -88,7 +230,7 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<(AdfNode, Optio
         return None;
     }
 
-    let dropped = title.filter(|title| !title.is_empty()).map(|title| {
+    let title = title.filter(|title| !title.is_empty()).map(|title| {
         format!("An image has no title in ADF, so {title:?} is dropped from the image {url}")
     });
 
@@ -156,26 +298,35 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<(AdfNode, Optio
         local_id: None,
         parameters: None,
     };
-    Some((node, dropped))
+    let warnings = ImageWarnings {
+        title,
+        attrs,
+        file: is_file,
+        line: line.to_string(),
+    };
+    Some((node, warnings))
 }
 
 /// [`parse_media_single_from_line`] for `[![alt](url)](page)`.  Attributes may
 /// follow the image or the link.  `None` if the link holds more than an image,
 /// or the image has a link already.
-fn parse_linked_image(line: &str) -> Option<(AdfNode, Option<String>)> {
+fn parse_linked_image(line: &str) -> Option<(AdfNode, ImageWarnings)> {
     let (end, image, written) = try_parse_link(line, 0)?;
     let image = image.trim();
     if !image.starts_with("![") || split_destination(written).0.trim().is_empty() {
         return None;
     }
-    let (mut node, dropped) = parse_media_single_from_line(&format!("{image}{}", &line[end..]))?;
+    let (mut node, mut warnings) =
+        parse_media_single_from_line(&format!("{image}{}", &line[end..]))?;
     let media = node.content.as_mut()?.first_mut()?;
     let marks = media.marks.get_or_insert_with(Vec::new);
     if marks.iter().any(|mark| mark.mark_type == "link") {
         return None;
     }
     marks.insert(0, link_mark(written));
-    Some((node, dropped))
+    // The warnings quote the line as written, with its link.
+    warnings.line = line.to_string();
+    Some((node, warnings))
 }
 
 /// The marks of an image's `media`, in the order their keys are written.
@@ -548,11 +699,46 @@ pub(super) fn render_media_inline(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     /// What a `:media-inline` reads, for its warnings, is what
     /// [`parse_media_inline`] reads (rust-works/jiraiya#402).
+    /// Each key the table of a file or an external image lists, but `type`
+    /// and `id`, which say which it is, changes the image, so the table lists
+    /// only keys it reads (rust-works/jiraiya#411).
+    #[test]
+    fn each_key_an_image_lists_is_read() {
+        use crate::atlassian::convert::markdown_to_adf;
+        let images: [(&str, &str, &AttrsRead); 2] = [
+            ("![a]()", "type=file id=i", &FILE_IMAGE_READS),
+            (
+                "![a](https://example.com/a.png)",
+                "type=external",
+                &EXTERNAL_IMAGE_READS,
+            ),
+        ];
+        for (image, kind, read) in images {
+            for &name in read
+                .names
+                .iter()
+                .filter(|&&name| !matches!(name, "type" | "id"))
+            {
+                // A type needs the comment it is the type of.
+                let base = match name {
+                    "annotation-type" => format!("{kind} annotation-id=x"),
+                    _ => kind.to_string(),
+                };
+                let without = markdown_to_adf(&format!("{image}{{{base}}}")).unwrap();
+                let md = format!("{image}{{{base} {name}=1}}");
+                let (with, warnings) = warnings::collect_sync(|| markdown_to_adf(&md));
+                assert_ne!(with.unwrap(), without, "{md}");
+                assert!(warnings.is_empty(), "{md}: {warnings:?}");
+            }
+        }
+    }
+
     #[test]
     fn inline_media_reads_its_attributes_and_local_id() {
         let mut names = INLINE_ATTRS.to_vec();

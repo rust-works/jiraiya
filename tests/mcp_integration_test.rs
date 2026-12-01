@@ -1171,6 +1171,55 @@ async fn atlassian_convert_returns_directive_attribute_warnings() -> Result<()> 
 }
 
 #[tokio::test]
+async fn atlassian_convert_returns_block_image_and_attribute_line_warnings() -> Result<()> {
+    // Issue #411: a value a file image cannot read, and an attribute a code
+    // block's attribute line does not, are warnings the client receives with
+    // the document.
+    let (client, server_handle) = spawn_server().await;
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("atlassian_convert").with_arguments(
+                serde_json::json!({
+                    "content": "![](){type=file id=i collection=c width=wide}\n\n```\nx\n```\n{wrap=true order=2}",
+                    "direction": "to-adf",
+                    "validate": false,
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await?;
+    assert!(!result.is_error.unwrap_or(false), "tool returned error");
+    let texts = block_texts(&result);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    let doc: serde_json::Value = serde_json::from_str(&texts[0])?;
+    assert_eq!(doc["content"][1]["attrs"]["wrap"], true);
+    let warnings: serde_norway::Value = serde_norway::from_str(&texts[1])?;
+    let warnings: Vec<&str> = warnings["warnings"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "Ignored `width=wide` on the file image `![](){type=file id=i collection=c width=wide}`, \
+             which reads `width` only as a number",
+            "Ignored `order=2` on the code block's attribute line `{wrap=true order=2}`, which \
+             reads only `align`, `indent`, `breakout`, `breakoutWidth`, `fontSize`, `localId`, \
+             `wrap`, `hideLineNumbers` and `uniqueId`; for `order`, write it on the line under an \
+             ordered list",
+        ]
+    );
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn confluence_comment_add_returns_link_and_conversion_warnings() -> Result<()> {
     // Issues #162, #124 and #204: a comment body's warnings reach the client.
     use wiremock::matchers::{body_partial_json, method, path};
