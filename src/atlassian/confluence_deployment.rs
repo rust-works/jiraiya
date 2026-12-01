@@ -582,7 +582,7 @@ mod tests {
         refused!(s, |c| c.plan_removal(Page, "12345", false, true), V1Form);
         refused!(
             s,
-            |c| c.send_removal(Page, "12345", ContentRemoval::Discard),
+            |c| c.send_removal(Page, "12345", ContentRemoval::Discard, None),
             V1Form
         );
         refused!(s, |c| c.discard_draft("12345"), V1Form);
@@ -801,7 +801,7 @@ mod tests {
         v1!(
             s,
             c,
-            c.send_removal(Page, "12345", ContentRemoval::Purge),
+            c.send_removal(Page, "12345", ContentRemoval::Purge, None),
             "DELETE /rest/api/content/12345?status=trashed"
         );
         v1!(

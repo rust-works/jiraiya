@@ -116,17 +116,18 @@ impl RestoreCommand {
             let note = is_page.then_some(RESTORED_PAGE_PLACE);
             if self.confirm(&what, note, reader, writer)? {
                 api.send_page_update(&update).await?;
-                let mut done = format!("Restored {what}.");
+                writeln!(writer, "Restored {what}.")?;
                 if is_page {
+                    // The restore is done: show that before another request.
+                    writer.flush()?;
                     let move_with = format!(
                         "run `jiraiya confluence move {} --target PARENT_ID`",
                         self.id
                     );
                     let (placement, warning) = api.restored_placement(&self.id, &move_with).await;
                     print_write_warnings(warning.as_slice());
-                    done = format!("{done} {placement}");
+                    writeln!(writer, "{placement}")?;
                 }
-                writeln!(writer, "{done}")?;
             }
             return Ok(());
         };
@@ -324,7 +325,7 @@ mod tests {
         result.unwrap();
         assert_eq!(
             out,
-            "Restored page 12345 (Plan) from the trash. It is now under page 100. Confluence \
+            "Restored page 12345 (Plan) from the trash.\nIt is now under page 100. Confluence \
              puts it under the space's home page, wherever it was before. To move it, run \
              `jiraiya confluence move 12345 --target PARENT_ID`.\n"
         );
@@ -348,7 +349,7 @@ mod tests {
         result.unwrap();
         assert_eq!(
             out,
-            "Restored page 12345 (Plan) from the trash. Confluence reports no parent for it, \
+            "Restored page 12345 (Plan) from the trash.\nConfluence reports no parent for it, \
              and does not say where it was before. To move it, run `jiraiya confluence move \
              12345 --target PARENT_ID`.\n"
         );
@@ -361,7 +362,7 @@ mod tests {
         result.unwrap();
         assert!(
             out.starts_with(
-                "Restored page 12345 (Plan) from the trash. Confluence puts it under the \
+                "Restored page 12345 (Plan) from the trash.\nConfluence puts it under the \
                  space's home page, wherever it was before. To move it, "
             ),
             "{out}"

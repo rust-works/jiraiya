@@ -2862,8 +2862,9 @@ impl ConfluenceApi {
         id: &str,
         purge: bool,
     ) -> Result<()> {
-        let (removal, _) = self.plan_removal(content_type, id, purge, false).await?;
-        self.send_removal(content_type, id, removal).await
+        let (removal, parent) = self.plan_removal(content_type, id, purge, false).await?;
+        self.send_removal(content_type, id, removal, parent.as_ref())
+            .await
     }
 
     /// Reads page or blog post `id` and plans deleting it (with `draft`,
@@ -2886,12 +2887,14 @@ impl ConfluenceApi {
     /// Sends the `DELETE` requests of `removal`, planned by
     /// [`Self::plan_removal`], in order. Only a purge follows another
     /// request, the move to the trash, so its failure says the item was left
-    /// in the trash.
+    /// in the trash, and names the `parent` the plan read (see
+    /// [`former_parent_note`]).
     pub async fn send_removal(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
         removal: ContentRemoval,
+        parent: Option<&ContentParent>,
     ) -> Result<()> {
         self.ensure_removal_supported(removal == ContentRemoval::Discard)?;
         if self.client.is_confluence_server_dc() {
@@ -2905,8 +2908,11 @@ impl ConfluenceApi {
                 sent?;
             } else {
                 sent.with_context(|| {
+                    let note = former_parent_note(ContentRemoval::Trash, parent)
+                        .map(|note| format!(". {note}"))
+                        .unwrap_or_default();
                     format!(
-                        "{} {id} was moved to the trash but not purged",
+                        "{} {id} was moved to the trash but not purged{note}",
                         content_type.capitalized()
                     )
                 })?;
@@ -3017,7 +3023,7 @@ impl ConfluenceApi {
         id: &str,
     ) -> Result<()> {
         let (removal, _) = self.plan_removal(content_type, id, false, true).await?;
-        self.send_removal(content_type, id, removal).await
+        self.send_removal(content_type, id, removal, None).await
     }
 
     /// Fetches page or blog post `id` as the v2 API reports it, with `query`
@@ -8817,30 +8823,46 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_purge_after_the_trash_says_the_page_is_in_the_trash() {
-        let server = wiremock::MockServer::start().await;
-        crate::test_support::mount_page_status(&server, "12345", "current").await;
-        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
-            .and(wiremock::matchers::query_param_is_missing("purge"))
-            .respond_with(wiremock::ResponseTemplate::new(204))
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
-            .and(wiremock::matchers::query_param("purge", "true"))
-            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("no"))
-            .mount(&server)
-            .await;
-        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
-        let err = ConfluenceApi::new(client)
-            .delete_page("12345", true)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Page 12345 was moved to the trash but not purged"
-        );
-        assert!(format!("{err:#}").contains("403"), "{err:#}");
+        // The error keeps the parent, which the trash does not.
+        for (parent, expected) in [
+            (None, "Page 12345 was moved to the trash but not purged"),
+            (
+                Some("456"),
+                "Page 12345 was moved to the trash but not purged. It was under page 456; a \
+                 restore from the trash puts it under the space's home page.",
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": "12345", "status": "current",
+                        "parentId": parent, "parentType": parent.map(|_| "page"),
+                    }),
+                ))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .and(wiremock::matchers::query_param_is_missing("purge"))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .and(wiremock::matchers::query_param("purge", "true"))
+                .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("no"))
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            let err = ConfluenceApi::new(client)
+                .delete_page("12345", true)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            assert!(format!("{err:#}").contains("403"), "{err:#}");
+        }
     }
 
     #[test]
