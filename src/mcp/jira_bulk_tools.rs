@@ -579,6 +579,11 @@ pub(crate) async fn bulk_delete_yaml(
 ) -> Result<String> {
     check_delete_params(params)?;
     let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+    // A key Jira does not know would otherwise be counted as deleted
+    // (rust-works/jiraiya#490); a query only returns issues that exist.
+    if !params.keys.is_empty() {
+        client.check_bulk_delete_keys(&keys).await?;
+    }
     let subtasks = client.bulk_delete_subtasks(&keys).await?;
     let total = keys.len() + subtasks.len();
     if let Some(expected) = params.expected_issue_count {
@@ -869,7 +874,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Delete many JIRA issues at once, permanently (Jira bulk delete); they \
                        and their sub-tasks cannot be restored. Select issues with `keys` or \
-                       `jql` (1 to 1,000). Requires `confirm: true`; first call with \
+                       `jql` (1 to 1,000); a key that names no issue you can see is refused, \
+                       naming it. Requires `confirm: true`; first call with \
                        `dry_run: true`, which returns YAML {dry_run, outcome, issue_count, \
                        subtask_count, method, path, body}: `outcome` names up to ten of the \
                        selected issues and of their sub-tasks, and `issue_count` counts both. \
@@ -1015,6 +1021,7 @@ impl JiraiyaServer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::test_support::mount_bulk_delete_keys;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1731,6 +1738,51 @@ mod tests {
         );
     }
 
+    /// rust-works/jiraiya#490: a key Jira does not know is refused, named,
+    /// in a dry run and a confirmed call alike, and nothing is sent.
+    #[tokio::test]
+    async fn delete_refuses_keys_that_name_no_issue() {
+        for (confirm, dry_run) in [(false, true), (true, false)] {
+            let server = MockServer::start().await;
+            mount_bulk_delete_keys(&server, &["P-1", "P-2"], &["P-2"]).await;
+            refuse_deletes(&server).await;
+            let client = mock_client(&server.uri());
+            let err = bulk_delete_yaml(&client, &delete_params(confirm, dry_run), Wait::default())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "P-1 does not exist, or you cannot see it, so nothing was deleted"
+            );
+        }
+    }
+
+    /// Only the keys of a short answer are compared, and every missing one
+    /// is named.
+    #[tokio::test]
+    async fn the_key_check_names_every_missing_key() {
+        let server = MockServer::start().await;
+        mount_bulk_delete_keys(&server, &["P-1", "p-2", "P-3"], &["P-2"]).await;
+        let client = mock_client(&server.uri());
+        let err = client
+            .check_bulk_delete_keys(&keys(&["P-1", "p-2", "P-3"]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "P-1, P-3 do not exist, or you cannot see them, so nothing was deleted"
+        );
+        // An issue that moved comes back under another key, and is not
+        // called missing when as many issues came back as were asked for.
+        let server = MockServer::start().await;
+        mount_bulk_delete_keys(&server, &["OLD-1"], &["NEW-1"]).await;
+        let client = mock_client(&server.uri());
+        client
+            .check_bulk_delete_keys(&keys(&["OLD-1"]))
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn delete_refuses_an_empty_selection_even_when_confirmed() {
         let server = MockServer::start().await;
@@ -1864,6 +1916,7 @@ mod tests {
         // Two keys, but a sub-task goes with them: a count of the keys alone
         // deletes nothing.
         params.expected_issue_count = Some(2);
+        mount_bulk_delete_keys(&server, &["P-1", "P-2"], &["P-1", "P-2"]).await;
         mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
         let err = bulk_delete_yaml(&client, &params, Wait::default())
             .await
@@ -1882,6 +1935,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        mount_bulk_delete_keys(&server, &["P-1", "P-2"], &["P-1", "P-2"]).await;
         mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
         params.expected_issue_count = Some(3);
         let yaml = bulk_delete_yaml(&client, &params, Wait::default())
@@ -1896,6 +1950,7 @@ mod tests {
     #[tokio::test]
     async fn delete_sends_nothing_when_the_subtask_search_fails() {
         let server = MockServer::start().await;
+        mount_bulk_delete_keys(&server, &["P-1", "P-2"], &["P-1", "P-2"]).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/search/jql"))
             .respond_with(ResponseTemplate::new(400))
@@ -1928,6 +1983,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        mount_bulk_delete_keys(&server, &["P-1", "P-2"], &["P-1", "P-2"]).await;
         mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/queue/77"))
@@ -2244,6 +2300,7 @@ mod tests {
             )
             .mount(&mock)
             .await;
+        mount_bulk_delete_keys(&mock, &["P-1", "P-2"], &["P-1", "P-2"]).await;
         mount_subtasks(&mock, &["P-1", "P-2"], &[]).await;
         let _env = AtlassianEnvGuard::new(&mock.uri(), "u@t.com", "tok");
         let server = JiraiyaServer::new();

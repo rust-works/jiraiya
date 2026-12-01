@@ -1082,6 +1082,22 @@ mod tests {
             link_remove_yaml,
         };
         let s = MockServer::start().await;
+        // The removals' dry runs read the link to name it
+        // (rust-works/jiraiya#490), from the same API version.
+        for version in [3, 2] {
+            for (route, body) in [
+                (
+                    format!("/rest/api/{version}/issueLink/40"),
+                    serde_json::json!({"id": "40"}),
+                ),
+                (
+                    format!("/rest/api/{version}/issue/PROJ-1/remotelink/30"),
+                    serde_json::json!({"id": 30}),
+                ),
+            ] {
+                crate::test_support::mount_delete_target(&s, &route, body).await;
+            }
+        }
         for (client, version) in [(cloud(&s), 3), (pat(&s), 2)] {
             let api = format!("path: /rest/api/{version}/");
             let previews = [
@@ -1133,7 +1149,15 @@ mod tests {
             err.downcast_ref::<ServerDcUnsupported>().map(|e| e.gap),
             Some(ServerDcGap::CloudOnlyField)
         );
-        assert!(sent(&s).await.is_empty());
+        assert_eq!(
+            sent(&s).await,
+            [
+                "GET /rest/api/3/issueLink/40",
+                "GET /rest/api/3/issue/PROJ-1/remotelink/30",
+                "GET /rest/api/2/issueLink/40",
+                "GET /rest/api/2/issue/PROJ-1/remotelink/30",
+            ]
+        );
     }
 
     #[cfg(feature = "mcp")]

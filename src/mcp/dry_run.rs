@@ -29,6 +29,10 @@ use serde::Serialize;
 struct DryRunRequest {
     /// Always `true` — marks the output as a dry-run preview.
     dry_run: bool,
+    /// What the call would do, naming its target, where the dry run read it
+    /// (a delete's, rust-works/jiraiya#490).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<String>,
     /// HTTP method that would be used (e.g. `POST`, `PUT`, `DELETE`).
     method: &'static str,
     /// API path that would be hit, relative to the instance URL.
@@ -46,12 +50,33 @@ pub fn dry_run_request_yaml(
     path: String,
     body: Option<serde_json::Value>,
 ) -> Result<String> {
-    let req = DryRunRequest {
+    render(DryRunRequest {
         dry_run: true,
+        outcome: None,
         method,
         path,
         body,
-    };
+    })
+}
+
+/// [`dry_run_request_yaml`] with an `outcome` line saying what the request
+/// would do, for a dry run that read its target to name it.
+pub fn dry_run_outcome_yaml(
+    outcome: String,
+    method: &'static str,
+    path: String,
+    body: Option<serde_json::Value>,
+) -> Result<String> {
+    render(DryRunRequest {
+        dry_run: true,
+        outcome: Some(outcome),
+        method,
+        path,
+        body,
+    })
+}
+
+fn render(req: DryRunRequest) -> Result<String> {
     serde_norway::to_string(&req).context("Failed to serialize dry-run preview as YAML")
 }
 
@@ -72,6 +97,22 @@ mod tests {
         assert!(yaml.contains("method: POST"));
         assert!(yaml.contains("path: /rest/api/3/issue"));
         assert!(yaml.contains("summary: Hi"));
+    }
+
+    #[test]
+    fn puts_the_outcome_after_the_marker() {
+        let yaml = dry_run_outcome_yaml(
+            "Link 42 would be removed.".to_string(),
+            "DELETE",
+            "/rest/api/3/issueLink/42".to_string(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            yaml,
+            "dry_run: true\noutcome: Link 42 would be removed.\nmethod: DELETE\n\
+             path: /rest/api/3/issueLink/42\n"
+        );
     }
 
     #[test]
