@@ -1244,22 +1244,23 @@ pub(crate) struct InlineCommentProperties {
 }
 
 /// Request body for `PUT /wiki/api/v2/{footer|inline}-comments/{id}` — used by
-/// both comment edit and inline-comment resolve/reopen. `resolved` is only sent
-/// for inline comments (footer comments cannot be resolved), so it is omitted
-/// when `None`.
+/// both comment edit, which sends `body`, and inline-comment resolve/reopen,
+/// which sends `resolved` (footer comments cannot be resolved). Each is omitted
+/// when `None`: a body sent back as read would be stored again, losing media
+/// Confluence cannot find (rust-works/jiraiya#580).
 #[derive(Serialize)]
 pub(crate) struct ConfluenceUpdateCommentRequest {
     pub(crate) version: ConfluenceUpdateVersion,
-    pub(crate) body: ConfluenceUpdateBody,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) body: Option<ConfluenceUpdateBody>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) resolved: Option<bool>,
 }
 
 /// Minimal read of a single comment (`GET /wiki/api/v2/{segment}/{id}`) — just
 /// enough to learn its current `version.number` (required to build the next
-/// version on update) and its current ADF body (needed to re-send an unchanged
-/// body when only toggling the `resolved` flag). Reuses the shared
-/// [`ConfluenceCommentVersion`] / [`ConfluenceCommentBody`] shapes.
+/// version on update) and its place in a thread. Reuses the shared
+/// [`ConfluenceCommentVersion`] shape.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceCommentDetail {
     /// Set on a reply.
@@ -1270,8 +1271,6 @@ pub(crate) struct ConfluenceCommentDetail {
     pub(crate) resolution_status: Option<String>,
     #[serde(default)]
     pub(crate) version: Option<ConfluenceCommentVersion>,
-    #[serde(default)]
-    pub(crate) body: Option<ConfluenceCommentBody>,
 }
 
 /// What a Confluence watch is on: a page or blog post, a space, or a label.

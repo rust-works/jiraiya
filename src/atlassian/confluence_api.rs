@@ -69,7 +69,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceLongTask,
     ConfluenceLongTaskRaw,
     ConfluenceLongTaskRef,
-    // (ConfluenceCommentDetail reuses ConfluenceCommentVersion/ConfluenceCommentBody)
+    // (ConfluenceCommentDetail reuses ConfluenceCommentVersion)
     ConfluencePageResponse,
     ConfluencePageStatus,
     ConfluenceParentResponse,
@@ -4626,26 +4626,21 @@ impl ConfluenceApi {
         .await
     }
 
-    /// Reads a single comment's current `version.number` and ADF body value,
-    /// and the ID of the comment it replies to, if any.
+    /// Reads a single comment's current `version.number`, and the ID of the
+    /// comment it replies to, if any.
     ///
-    /// `GET /wiki/api/v2/{segment}/{id}?body-format=atlas_doc_format`. Used by
-    /// [`Self::update_page_comment`] (needs the version to bump) and
-    /// [`Self::set_inline_comment_resolved`] (also needs the current body to
-    /// re-send unchanged).
-    async fn get_comment_version_and_body(
+    /// `GET /wiki/api/v2/{segment}/{id}`. Used by
+    /// [`Self::update_page_comment`] and
+    /// [`Self::set_inline_comment_resolved`], which both need the version to
+    /// bump.
+    async fn get_comment_version_and_parent(
         &self,
         comment_id: &str,
         kind: CommentKind,
-    ) -> Result<(u32, String, Option<String>)> {
-        let url = format!(
-            "{}?body-format=atlas_doc_format",
-            self.comment_url(comment_id, kind)?
-        );
-
+    ) -> Result<(u32, Option<String>)> {
         let response = self
             .client
-            .get_json(&url)
+            .get_json(&self.comment_url(comment_id, kind)?)
             .await
             .context("Failed to fetch Confluence comment")?;
 
@@ -4659,13 +4654,7 @@ impl ConfluenceApi {
             anyhow::anyhow!("Confluence comment {comment_id} response is missing version.number")
         })?;
 
-        let body = detail
-            .body
-            .and_then(|b| b.atlas_doc_format)
-            .map(|v| v.value)
-            .unwrap_or_default();
-
-        Ok((version, body, detail.parent_comment_id))
+        Ok((version, detail.parent_comment_id))
     }
 
     /// Edits an existing footer or inline comment's body.
@@ -4685,15 +4674,14 @@ impl ConfluenceApi {
         expected_version: Option<u32>,
     ) -> Result<()> {
         self.require_cloud("Editing a Confluence comment", Gap::RichText)?;
-        let (version, _current_body, _parent) =
-            match self.get_comment_version_and_body(comment_id, kind).await {
-                Err(err) if is_not_found(&err) => {
-                    return Err(self
-                        .comment_not_of_kind(err, comment_id, kind, "changed")
-                        .await)
-                }
-                read => read?,
-            };
+        let (version, _parent) = match self.get_comment_version_and_parent(comment_id, kind).await {
+            Err(err) if is_not_found(&err) => {
+                return Err(self
+                    .comment_not_of_kind(err, comment_id, kind, "changed")
+                    .await)
+            }
+            read => read?,
+        };
         if let Some(expected) = expected_version.filter(|expected| *expected != version) {
             anyhow::bail!(
                 "Version conflict: comment {comment_id} is at version {version}, not {expected}. \
@@ -4709,10 +4697,10 @@ impl ConfluenceApi {
                 number: version + 1,
                 message: None,
             },
-            body: ConfluenceUpdateBody {
+            body: Some(ConfluenceUpdateBody {
                 representation: "atlas_doc_format".to_string(),
                 value: adf_json,
-            },
+            }),
             resolved: None,
         };
 
@@ -4763,9 +4751,11 @@ impl ConfluenceApi {
     /// Resolves (`resolved = true`) or reopens (`resolved = false`) an inline
     /// comment.
     ///
-    /// `PUT /wiki/api/v2/inline-comments/{id}` carrying the `resolved` flag. The
-    /// v2 update contract requires `version` and `body`, so the current version
-    /// and body are fetched first and re-sent unchanged with the toggled flag.
+    /// `PUT /wiki/api/v2/inline-comments/{id}` carrying the next `version`,
+    /// read first, and the `resolved` flag. No `body` is sent: Cloud then
+    /// leaves the stored one as it is, whereas a body sent back as read would
+    /// store media Confluence cannot find as `UNKNOWN_ATTACHMENT`
+    /// (rust-works/jiraiya#580).
     /// This is for inline comments, and for the comment that starts a thread:
     /// Confluence accepts the flag on a reply and then ignores it, so a reply is
     /// refused.
@@ -4780,9 +4770,9 @@ impl ConfluenceApi {
         )?;
         let done = if resolved { "resolved" } else { "reopened" };
         let read = self
-            .get_comment_version_and_body(comment_id, CommentKind::Inline)
+            .get_comment_version_and_parent(comment_id, CommentKind::Inline)
             .await;
-        let (version, current_body, parent) = match read {
+        let (version, parent) = match read {
             Err(err) if is_not_found(&err) => {
                 return Err(self
                     .comment_not_inline(err, comment_id, &format!("can be {done}"))
@@ -4802,10 +4792,7 @@ impl ConfluenceApi {
                 number: version + 1,
                 message: None,
             },
-            body: ConfluenceUpdateBody {
-                representation: "atlas_doc_format".to_string(),
-                value: current_body,
-            },
+            body: None,
             resolved: Some(resolved),
         };
 
@@ -13824,7 +13811,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_inline_comment_resolved_sends_flag_with_current_body() {
+    async fn set_inline_comment_resolved_sends_the_flag_and_no_body() {
+        // A body sent back as read would store media in the trash as
+        // `UNKNOWN_ATTACHMENT` (rust-works/jiraiya#580).
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/555"))
@@ -13841,7 +13830,6 @@ mod tests {
             .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/555"))
             .and(wiremock::matchers::body_json(serde_json::json!({
                 "version": {"number": 3, "message": null},
-                "body": {"representation": "atlas_doc_format", "value": "{\"orig\":true}"},
                 "resolved": true
             })))
             .respond_with(
