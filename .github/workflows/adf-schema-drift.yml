@@ -32,6 +32,11 @@ jobs:
             --format both \
             --output-dir .
 
+      # Every run's report, including a version-only bump (byte-identical
+      # full.json), which no longer opens or comments on an issue.
+      - name: Add report to job summary
+        run: cat drift-report.md >> "$GITHUB_STEP_SUMMARY"
+
       - name: Ensure drift label exists
         if: steps.drift.outputs.drift == 'true'
         run: |
