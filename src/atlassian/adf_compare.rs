@@ -4,14 +4,29 @@
 //! A document read from a server and the same document converted back from
 //! JFM differ in details that carry no content: attributes the server fills in
 //! (keys starting with `__` on a node, a mark or among its attributes, an
-//! empty `localId`, a hard break's `text: "\n"`), `null` attributes, empty
+//! empty, `null` or all-zero `localId`, a hard break's `text: "\n"`, a
+//! Confluence macro's `macroParams._parentId`), `null` attributes, empty
 //! `attrs`, `marks` or `content`, the order of marks and of keys, and where a
-//! run of text is split into text nodes. [`same_document`] ignores
-//! all of these, so a write can leave out a body that would not change.
+//! run of text is split into text nodes. [`same_document`] and [`same_body`]
+//! ignore all of these, so a write can leave out a body that would not change.
+//! Values held inside an attribute (an extension's parameters) are data, and
+//! are compared as they are, apart from the order of their keys.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
+
+use crate::atlassian::adf::AdfDocument;
+
+/// The `localId` an editor gives a node before it has a real one.
+const NIL_LOCAL_ID: &str = "00000000-0000-0000-0000-000000000000";
+
+/// Whether `written`, a body about to be sent, holds the same content as
+/// `stored`, the body as the server holds it. [`same_document`] for a body
+/// that is there on both sides.
+pub fn same_body(written: &AdfDocument, stored: &Value) -> bool {
+    serde_json::to_value(written).is_ok_and(|written| same_document(Some(&written), Some(stored)))
+}
 
 /// Whether `a` and `b` hold the same content.
 ///
@@ -64,7 +79,7 @@ fn normalize_node(map: &Map<String, Value>) -> Value {
     let node_type = map.get("type").and_then(Value::as_str);
     let mut out = BTreeMap::new();
     for (key, value) in map {
-        if key.starts_with("__") || (key == "localId" && is_blank(value)) {
+        if key.starts_with("__") || value.is_null() || (key == "localId" && is_blank(value)) {
             continue;
         }
         let value = match (key.as_str(), value) {
@@ -90,6 +105,7 @@ fn normalize_node(map: &Map<String, Value>) -> Value {
                 }
                 Value::Array(content)
             }
+            ("parameters", parameters) => without_macro_parent(parameters),
             _ => canonical(value),
         };
         out.insert(key.clone(), value);
@@ -97,9 +113,23 @@ fn normalize_node(map: &Map<String, Value>) -> Value {
     Value::Object(out.into_iter().collect())
 }
 
-/// Whether `value` is an identifier that was never given: `null` or `""`.
+/// Whether `value` is an identifier that was never given: `null`, `""` or
+/// the all-zero placeholder.
 fn is_blank(value: &Value) -> bool {
-    value.is_null() || value.as_str() == Some("")
+    value.is_null() || matches!(value.as_str(), Some("" | NIL_LOCAL_ID))
+}
+
+/// A macro's `parameters`, canonical, without the `_parentId` Confluence
+/// fills into its `macroParams` (the content that holds it).
+fn without_macro_parent(parameters: &Value) -> Value {
+    let mut parameters = canonical(parameters);
+    if let Some(params) = parameters
+        .get_mut("macroParams")
+        .and_then(Value::as_object_mut)
+    {
+        params.remove("_parentId");
+    }
+    parameters
 }
 
 /// The attributes of a node or mark of type `node_type`, less those that
@@ -111,9 +141,15 @@ fn normalize_attrs(node_type: Option<&str>, attrs: &Map<String, Value>) -> Map<S
             || value.is_null()
             || (key == "localId" && is_blank(value))
             || (node_type == Some("hardBreak") && key == "text" && value.as_str() == Some("\n"));
-        if !assigned {
-            out.insert(key.clone(), canonical(value));
+        if assigned {
+            continue;
         }
+        let value = if key == "parameters" {
+            without_macro_parent(value)
+        } else {
+            canonical(value)
+        };
+        out.insert(key.clone(), value);
     }
     out.into_iter().collect()
 }
@@ -387,6 +423,80 @@ mod tests {
             &extension(json!({"a": [{"x": 2, "y": 1}], "b": 2}))
         ));
         assert_eq!(normalize(&json!([1, "x"])), json!([1, "x"]));
+    }
+
+    #[test]
+    fn the_placeholder_local_id_is_ignored() {
+        let list = |attrs: Value| doc(json!([{"type": "taskList", "attrs": attrs, "content": []}]));
+        assert!(same(
+            &list(json!({"localId": NIL_LOCAL_ID})),
+            &list(json!({}))
+        ));
+        let rule = |id: &str| doc(json!([{"type": "rule", "localId": id}]));
+        assert!(same(&rule(NIL_LOCAL_ID), &doc(json!([{"type": "rule"}]))));
+        assert!(!same(
+            &rule("00000000-0000-0000-0000-000000000001"),
+            &rule(NIL_LOCAL_ID)
+        ));
+    }
+
+    #[test]
+    fn a_macros_parent_id_is_ignored_but_its_other_parameters_are_not() {
+        let in_attrs = |parent: &str, language: &str| {
+            doc(
+                json!([{"type": "extension", "attrs": {"extensionKey": "code", "parameters": {
+                    "macroParams": {"_parentId": {"value": parent}, "language": {"value": language}}
+                }}}]),
+            )
+        };
+        assert!(same(&in_attrs("1", "rust"), &in_attrs("2", "rust")));
+        assert!(!same(&in_attrs("1", "rust"), &in_attrs("1", "go")));
+
+        let on_node = |parent: &str| {
+            doc(json!([{"type": "expand", "attrs": {"title": "More"},
+                "parameters": {"macroParams": {"_parentId": {"value": parent}}},
+                "content": [para(json!([{"type": "text", "text": "x"}]))]}]))
+        };
+        assert!(same(&on_node("1"), &on_node("2")));
+
+        // Outside `macroParams` a `_parentId` is data.
+        let elsewhere = |parent: &str| {
+            doc(json!([{"type": "extension", "attrs": {"parameters": {"_parentId": parent}}}]))
+        };
+        assert!(!same(&elsewhere("1"), &elsewhere("2")));
+        // Parameters without `macroParams` are compared as they are.
+        let layout = |value: &str| {
+            doc(json!([{"type": "extension", "attrs": {"parameters": {"layout": value}}}]))
+        };
+        assert!(same(&layout("wide"), &layout("wide")));
+        assert!(!same(&layout("wide"), &layout("full")));
+    }
+
+    #[test]
+    fn a_null_node_member_is_ignored() {
+        let a = doc(json!([{"type": "paragraph", "marks": null, "content": [
+            {"type": "text", "text": "x", "attrs": null}
+        ]}]));
+        assert!(same(
+            &a,
+            &doc(json!([para(json!([{"type": "text", "text": "x"}]))]))
+        ));
+    }
+
+    #[test]
+    fn same_body_compares_a_written_body_with_a_stored_one() {
+        let stored = doc(json!([
+            {"type": "paragraph", "attrs": {"localId": ""},
+             "content": [{"type": "text", "text": "x"}]}
+        ]));
+        let written: AdfDocument =
+            serde_json::from_value(doc(json!([para(json!([{"type": "text", "text": "x"}]))])))
+                .unwrap();
+        assert!(same_body(&written, &stored));
+        let other: AdfDocument =
+            serde_json::from_value(doc(json!([para(json!([{"type": "text", "text": "y"}]))])))
+                .unwrap();
+        assert!(!same_body(&other, &stored));
     }
 
     #[test]
