@@ -734,7 +734,7 @@ fn comment_from_entry(entry: JiraCommentEntry) -> JiraComment {
 }
 
 /// A changelog entry as the CLI and MCP report it, from Jira's history entry.
-fn changelog_entry(entry: JiraChangelogEntryResponse) -> JiraChangelogEntry {
+pub(crate) fn changelog_entry(entry: JiraChangelogEntryResponse) -> JiraChangelogEntry {
     let (author, author_account_id) = author_names(entry.author);
     JiraChangelogEntry {
         id: entry.id,
@@ -14422,23 +14422,8 @@ impl AtlassianClient {
         selection: FieldSelection,
     ) -> Result<JiraIssue> {
         self.require_jira_cloud("Reading a Jira issue", ServerDcGap::RichText)?;
-        const STANDARD_FIELDS: &str =
-            "summary,description,status,issuetype,assignee,reporter,priority,labels,parent";
-
-        // The reporter is asked for to fill `reporter`; it stays among the
-        // custom fields only when the selection names it.
-        let mut keeps_reporter = true;
-        let fields_param = match &selection {
-            FieldSelection::Standard => STANDARD_FIELDS.to_string(),
-            FieldSelection::Named(names) => {
-                let ids = self.resolve_field_ids(names).await?;
-                keeps_reporter = ids.iter().any(|id| id == "reporter");
-                let mut parts: Vec<&str> = STANDARD_FIELDS.split(',').collect();
-                parts.extend(ids.iter().map(String::as_str));
-                parts.join(",")
-            }
-            FieldSelection::All => "*all".to_string(),
-        };
+        let (fields, keeps_reporter) = self.issue_read_fields(&selection).await?;
+        let fields_param = fields.join(",");
 
         let base = self.issue_url(key)?;
         let url = reqwest::Url::parse_with_params(
@@ -14466,6 +14451,38 @@ impl AtlassianClient {
             issue.custom_fields.retain(|field| field.id != "reporter");
         }
         Ok(issue)
+    }
+
+    /// The fields an issue read asks for under `selection`: the standard
+    /// fields, plus the selection's fields as IDs, or `*all`. Also whether
+    /// the reporter stays among the custom fields: it is always asked for, to
+    /// fill `reporter`, but kept as a custom field only when the selection
+    /// names it.
+    pub(crate) async fn issue_read_fields(
+        &self,
+        selection: &FieldSelection,
+    ) -> Result<(Vec<String>, bool)> {
+        const STANDARD_FIELDS: [&str; 9] = [
+            "summary",
+            "description",
+            "status",
+            "issuetype",
+            "assignee",
+            "reporter",
+            "priority",
+            "labels",
+            "parent",
+        ];
+        let standard = || STANDARD_FIELDS.iter().map(|f| (*f).to_string());
+        Ok(match selection {
+            FieldSelection::Standard => (standard().collect(), true),
+            FieldSelection::Named(names) => {
+                let ids = self.resolve_field_ids(names).await?;
+                let keeps_reporter = ids.iter().any(|id| id == "reporter");
+                (standard().chain(ids).collect(), keeps_reporter)
+            }
+            FieldSelection::All => (vec!["*all".to_string()], true),
+        })
     }
 
     /// Translates the entries of a field selection to field IDs.

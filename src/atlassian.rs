@@ -43,6 +43,7 @@ pub mod jira_api;
 pub mod jira_bulk;
 pub mod jira_bulk_edit;
 pub mod jira_bulk_move;
+pub mod jira_bulk_read;
 pub mod jira_clone;
 pub mod jira_deployment;
 pub mod jira_filter;

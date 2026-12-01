@@ -2005,6 +2005,9 @@ impl WorklogWriteOptions {
 /// retains every field value as raw JSON so custom fields can be extracted.
 #[derive(Deserialize)]
 pub(crate) struct JiraIssueEnvelope {
+    /// The issue ID, which a bulk read matches a numeric identifier against.
+    #[serde(default)]
+    pub(crate) id: String,
     pub(crate) key: String,
     #[serde(default)]
     pub(crate) fields: std::collections::BTreeMap<String, serde_json::Value>,
