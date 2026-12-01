@@ -1196,6 +1196,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_create_from_a_read_document_keeps_number_like_names() {
+        // Issue #575: the read quotes them, so a create sends the one read.
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_with_number_like_names(&server).await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            crate::test_support::number_like_names_screen(),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_partial_json(serde_json::json!({
+                "fields": crate::test_support::number_like_names_payload()
+            })))
+            .and(body_partial_json(serde_json::json!({
+                "fields": {"summary": "2.10", "labels": ["2.10", "0x10"]}
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100",
+                "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let issue = client
+            .get_issue_with_fields("PROJ-1", crate::atlassian::jira_types::FieldSelection::All)
+            .await
+            .unwrap();
+        let read = crate::atlassian::document::issue_to_jfm_document(&issue, &server.uri())
+            .unwrap()
+            .render()
+            .unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(&file_path, read).unwrap();
+        let cmd = CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            project: None,
+            r#type: None,
+            summary: None,
+            set_fields: vec![],
+            dry_run: false,
+        };
+
+        run_create(&client, &cmd.resolve_params().unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_create_refuses_an_unquoted_decimal_before_the_create() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            crate::test_support::number_like_names_screen(),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        let refused = |frontmatter: &str, set_fields: &[&str]| {
+            fs::write(
+                &file_path,
+                format!("---\ntype: jira\nproject: PROJ\nsummary: T\n{frontmatter}---\n\nBody\n"),
+            )
+            .unwrap();
+            CreateCommand {
+                file: Some(file_path.to_str().unwrap().to_string()),
+                format: ContentFormat::Jfm,
+                project: None,
+                r#type: None,
+                summary: None,
+                set_fields: set_fields.iter().map(ToString::to_string).collect(),
+                dry_run: false,
+            }
+            .resolve_params()
+            .unwrap()
+        };
+
+        for (frontmatter, set_fields, name) in [
+            (
+                "custom_fields:\n  Fix versions: [2.10]\n",
+                &[][..],
+                "Fix versions",
+            ),
+            (
+                "custom_fields:\n  Target version: 2.10\n",
+                &[],
+                "Target version",
+            ),
+            ("", &["Fix versions=[2.10]"], "Fix versions"),
+            ("", &["Target version={name: 2.10}"], "Target version"),
+            ("", &["Flags=[2.10]"], "Flags"),
+            ("", &["Tags=[2.10]"], "Tags"),
+        ] {
+            let err = run_create(&client, &refused(frontmatter, set_fields))
+                .await
+                .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains(&format!(
+                    "the number 2.1 for field '{name}' must be written in quotes"
+                )),
+                "{frontmatter}{set_fields:?}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn run_create_without_custom_fields_skips_createmeta_call() {
         // If no custom fields are requested, create must not hit
         // /rest/api/3/issue/createmeta — only the POST to /issue.

@@ -229,6 +229,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_decimal_field_value_is_refused_before_anything_is_created() {
+        // Issue #575.
+        let server = MockServer::start().await;
+        let mut screen = crate::test_support::number_like_names_screen();
+        screen["summary"] = serde_json::json!({"name": "Summary", "schema": {"type": "string"}});
+        crate::test_support::mount_create_screen(&server, "PROJ", "Task", screen).await;
+        mount_plain_clone(&server, 201, 201).await;
+
+        let err = jira_clone_yaml(
+            &client(&server),
+            &params(serde_json::json!({
+                "key": "PROJ-1", "custom_fields": {"Fix versions": [2.10]}
+            })),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            format!("{err:#}")
+                .contains("the number 2.1 for field 'Fix versions' must be written in quotes"),
+            "{err:#}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.iter().all(|r| r.method.as_str() == "GET"),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_clone_returns_the_report_with_its_failures() {
         let server = MockServer::start().await;
         mount_plain_clone(&server, 201, 404).await;

@@ -1581,6 +1581,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_set_field_refuses_an_unquoted_decimal_and_takes_it_as_text() {
+        // Issue #575: `[2.10]` was sent as the version `2.1`.
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": crate::test_support::number_like_names_screen()
+            })))
+            .mount(&server)
+            .await;
+        // Only the quoted forms reach the update.
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {"fixVersions": [{"id": "210"}]}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let write = |set_field: &str| {
+            let mut c = cmd("PROJ-1");
+            c.no_content = true;
+            c.set_fields = vec![set_field.to_string()];
+            c.execute_with_client(mock_client(&server.uri()))
+        };
+
+        for set_field in ["Fix versions=[2.10]", "Fix versions=[{name: 2.10}]"] {
+            let err = write(set_field).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("the number 2.1 for field 'Fix versions' must be written in quotes"),
+                "{set_field}: {err}"
+            );
+        }
+        for set_field in [
+            "Fix versions=2.10",
+            "Fix versions=[\"2.10\"]",
+            "Fix versions=['2.10']",
+        ] {
+            write(set_field).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn execute_set_field_comma_separated_labels_splits_into_array() {
         // Issue #1172: `--set-field Labels=a,b,c` on an array-typed field
         // must produce the same wire payload as `Labels=[a, b, c]`.

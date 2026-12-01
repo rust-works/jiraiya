@@ -218,7 +218,9 @@ pub struct JiraCreateParams {
     /// canonical id (e.g. `"Story Points"` or `"customfield_10016"`) to its
     /// value. Names are resolved against the project/issue-type create screen
     /// (`createmeta`), so pass the name back from a `400`
-    /// "`<Field> is required`" error directly. Values are natural JSON: a
+    /// "`<Field> is required`" error directly. Values are natural JSON (text
+    /// and names as strings: a decimal such as `2.10`, which JSON reads as
+    /// `2.1`, is refused where one is expected): a
     /// string or number for scalar/number/date fields, a string for
     /// select/option fields (sent as `{"value": ...}`), an array of strings
     /// for multi-selects and labels, an issue key string for issue-link
@@ -1931,7 +1933,9 @@ impl JiraiyaServer {
                        other editable fields. \
                        Names are resolved against the issue's edit screen and values coerced to \
                        the API shape, so pass natural values: `{\"Labels\": [\"a\", \"b\"], \
-                       \"Story Points\": 8, \"Acceptance Criteria\": \"- one\\n- two\"}`. String \
+                       \"Story Points\": 8, \"Acceptance Criteria\": \"- one\\n- two\"}`. \
+                       Give text and names as strings: a decimal such as 2.10, which JSON \
+                       reads as 2.1, is refused where one is expected. String \
                        values for rich-text fields are JFM markdown auto-converted to ADF; \
                        pass a raw ADF object (`{\"type\": \"doc\", ...}`) to bypass \
                        conversion. `null` or `\"\"` clears a field (a list field is sent as \
@@ -5970,6 +5974,180 @@ mod tests {
         // Written back unchanged, nothing is sent and the edit screen is not
         // read. A version added is then sent by ID, with the one held.
         let edited = read.replace("  - '1.0'\n", "  - '1.0'\n  - '2.0'\n");
+        assert_ne!(edited, read);
+        for content in [&read, &edited] {
+            run_jira_write(
+                &client,
+                &mock_cache(),
+                "PROJ-1",
+                Some(content),
+                ReadFormat::Jfm,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    // ── numbers given for names (issue #575) ──────────────────
+
+    /// Mounts the number-like names as `PROJ-1`'s read, edit screen,
+    /// transition screen, and the create screen of `PROJ` Task.
+    async fn mount_number_like_screens(server: &MockServer) {
+        let screen = crate::test_support::number_like_names_screen();
+        mount_expanded_transitions(server, screen.clone()).await;
+        crate::test_support::mount_issue_with_number_like_names(server).await;
+        crate::test_support::mount_create_screen(server, "PROJ", "Task", screen.clone()).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "fields": screen })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_write_tools_refuse_a_json_or_yaml_decimal_before_writing() {
+        let server = MockServer::start().await;
+        mount_number_like_screens(&server).await;
+        for verb in ["POST", "PUT"] {
+            Mock::given(method(verb))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        let client = mock_client(&server.uri());
+        let assert_refused = |result: Result<String>, name: &str| {
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(
+                err.contains(&format!(
+                    "the number 2.1 for field '{name}' must be written in quotes"
+                )),
+                "{err}"
+            );
+        };
+
+        for (name, value) in [
+            ("Fix versions", serde_json::json!([2.10])),
+            ("Components", serde_json::json!([{"name": 2.10}])),
+            ("Target version", serde_json::json!(2.10)),
+            ("Flags", serde_json::json!([2.10])),
+            ("Code", serde_json::json!(2.10)),
+            ("Tags", serde_json::json!([2.10])),
+        ] {
+            let fields = edit_fields(&[(name, value)]);
+            for dry_run in [true, false] {
+                assert_refused(
+                    run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, dry_run).await,
+                    name,
+                );
+            }
+            let create = JiraCreateParams {
+                document: None,
+                project: Some("PROJ".to_string()),
+                summary: Some("T".to_string()),
+                custom_fields: Some(fields.clone()),
+                ..jira_create_doc_params("", None)
+            };
+            assert_refused(run_jira_create(&client, &create).await, name);
+            assert_refused(
+                run_jira_transition(
+                    &client,
+                    "PROJ-1",
+                    Some("Resolve"),
+                    None,
+                    None,
+                    None,
+                    Some(&fields),
+                    false,
+                )
+                .await,
+                name,
+            );
+        }
+
+        let document = "---\ntype: jira\nproject: PROJ\nsummary: T\ncustom_fields:\n  \
+                        Fix versions: [2.10]\n---\n\nBody\n";
+        assert_refused(
+            run_jira_create(&client, &jira_create_doc_params(document, None)).await,
+            "Fix versions",
+        );
+        let document = format!(
+            "---\ntype: jira\ninstance: {}\nkey: PROJ-1\nsummary: '2.10'\ncustom_fields:\n  \
+             Fix versions: [2.10]\n---\n",
+            server.uri()
+        );
+        assert_refused(
+            run_jira_write(
+                &client,
+                &mock_cache(),
+                "PROJ-1",
+                Some(&document),
+                ReadFormat::Jfm,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await,
+            "Fix versions",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_with_number_like_names_creates_and_writes_back() {
+        let server = MockServer::start().await;
+        mount_number_like_screens(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": crate::test_support::number_like_names_payload()
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100",
+                "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Written back unchanged, nothing is sent; edited, the names written
+        // are looked up.
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {"fixVersions": [{"id": "210"}, {"id": "21"}]}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let read = run_jira_read(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            ReadFormat::Jfm,
+            None,
+            FieldSelection::All,
+        )
+        .await
+        .unwrap();
+
+        let created = run_jira_create(&client, &jira_create_doc_params(&read, None))
+            .await
+            .unwrap();
+        assert!(created.contains("PROJ-100"), "{created}");
+
+        let edited = read.replace(
+            "  Fix versions:\n  - '2.10'\n",
+            "  Fix versions:\n  - '2.10'\n  - '2.1'\n",
+        );
         assert_ne!(edited, read);
         for content in [&read, &edited] {
             run_jira_write(

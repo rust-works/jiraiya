@@ -24,8 +24,9 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::custom_fields::{
-    accepts_document_value, flow_collection, list_items, on_edit_screen, resolve_custom_fields,
-    user_list_elements, user_without_account_id_warning, UserWithoutAccountId,
+    accepts_document_value, flow_collection, list_items, mapping_text, name_or_id_text,
+    on_edit_screen, resolve_custom_fields, user_list_elements, user_without_account_id_warning,
+    UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, user_account,
@@ -1355,23 +1356,23 @@ fn same_named_list(wanted: &serde_norway::Value, raw: &serde_json::Value) -> Opt
 
 /// Whether one element of a document's list names `item`: its name or ID, or a
 /// mapping with that `name`, or with no `name` and that `id`. As in a write, a
-/// mapping's name decides over its ID.
+/// mapping's name decides over its ID, and a decimal names nothing (it may not
+/// be as written), so the list reads as changed and the write refuses it.
 fn names_item(wanted: &serde_norway::Value, item: NamedItem<'_>) -> bool {
-    use serde_norway::Value as Y;
-    let text = |value: &Y| match value {
-        Y::String(s) => Some(s.trim().to_string()),
-        Y::Number(n) => Some(n.to_string()),
-        _ => None,
-    };
     match wanted {
-        Y::Mapping(mapping) => {
-            let entry = |key: &str| mapping.get(key).and_then(text).filter(|s| !s.is_empty());
-            match entry("name") {
-                Some(name) => name == item.name,
-                None => entry("id").is_some_and(|id| id == item.id),
+        serde_norway::Value::Mapping(mapping) => {
+            // The refusal, which names the field, is the write's to give.
+            let entry = |key: &str| mapping_text(mapping, key, "");
+            match (entry("name"), entry("id")) {
+                (Ok(Some(name)), Ok(_)) => name == item.name,
+                (Ok(None), Ok(id)) => id.is_some_and(|id| id == item.id),
+                _ => false,
             }
         }
-        other => text(other).is_some_and(|written| written == item.name || written == item.id),
+        other => name_or_id_text(other, "")
+            .ok()
+            .flatten()
+            .is_some_and(|written| written == item.name || written == item.id),
     }
 }
 
@@ -2216,6 +2217,209 @@ mod tests {
             &serde_json::json!([]),
             &serde_json::json!([])
         ));
+    }
+
+    // ── numbers given for text or names (issue #575) ──────────
+
+    /// Mounts the screen of the number-like names as `PROJ-1`'s edit screen.
+    async fn mount_number_like_editmeta(server: &MockServer, reads: u64) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": crate::test_support::number_like_names_screen()
+            })))
+            .expect(reads)
+            .mount(server)
+            .await;
+    }
+
+    /// The read of [`mount_issue_with_number_like_names`] and its document.
+    ///
+    /// [`mount_issue_with_number_like_names`]: crate::test_support::mount_issue_with_number_like_names
+    async fn read_number_like_names(server: &MockServer) -> (JiraIssue, String) {
+        crate::test_support::mount_issue_with_number_like_names(server).await;
+        let issue = client(&server.uri())
+            .get_issue_with_fields("PROJ-1", crate::atlassian::jira_types::FieldSelection::All)
+            .await
+            .unwrap();
+        let rendered = crate::atlassian::document::issue_to_jfm_document(&issue, &server.uri())
+            .unwrap()
+            .render()
+            .unwrap();
+        (issue, rendered)
+    }
+
+    async fn plan_read(
+        server: &MockServer,
+        current: &JiraIssue,
+        document: &str,
+    ) -> Result<FieldPlan> {
+        plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &JiraDocument::parse(document).unwrap(),
+            current,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_read_quotes_number_like_names_so_it_writes_back_unchanged() {
+        let server = MockServer::start().await;
+        let (current, rendered) = read_number_like_names(&server).await;
+        for quoted in [
+            "summary: '2.10'",
+            "labels:\n- '2.10'\n- '0x10'\n",
+            "  Components:\n  - '1.0'\n  - '1e5'\n",
+            "  Fix versions:\n  - '2.10'\n",
+            "name: '2.10'",
+            "  Flags:\n  - '1.50'\n  - 'True'\n",
+            "  Code: '0o17'\n",
+            "  Tags:\n  - '.5'\n  - '+5'\n  - 'null'\n",
+        ] {
+            assert!(rendered.contains(quoted), "{quoted:?} in {rendered}");
+        }
+        // Every value reads back as the text Jira holds.
+        let document = JiraDocument::parse(&rendered).unwrap();
+        assert_eq!(document.frontmatter.labels, ["2.10", "0x10"]);
+        let fields = &document.frontmatter.custom_fields;
+        let json = |name: &str| serde_json::to_value(&fields[name]).unwrap();
+        assert_eq!(json("Components"), serde_json::json!(["1.0", "1e5"]));
+        assert_eq!(json("Fix versions"), serde_json::json!(["2.10"]));
+        assert_eq!(json("Target version")["name"], "2.10");
+        assert_eq!(json("Code"), "0o17");
+        assert_eq!(json("Tags"), serde_json::json!([".5", "+5", "null"]));
+
+        // Written back, nothing differs: only the single version picker, which
+        // reads as a whole object, needs no request either.
+        let plan = plan_read(&server, &current, &rendered).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        // The issue was read once, by this test.
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_edited_read_sends_the_number_like_names_written() {
+        let server = MockServer::start().await;
+        let (current, rendered) = read_number_like_names(&server).await;
+        mount_number_like_editmeta(&server, 1).await;
+        let edited = rendered
+            .replace(
+                "  Fix versions:\n  - '2.10'\n",
+                "  Fix versions:\n  - '2.1'\n",
+            )
+            .replace("  - '1.0'\n  - '1e5'\n", "  - '1e5'\n  - '100000.0'\n")
+            .replace("  Code: '0o17'\n", "  Code: '15'\n");
+        let plan = plan_read(&server, &current, &edited).await.unwrap();
+        assert_eq!(
+            plan.fields,
+            BTreeMap::from([
+                (
+                    "components".to_string(),
+                    serde_json::json!([{"id": "31"}, {"id": "32"}])
+                ),
+                ("customfield_32".to_string(), serde_json::json!("15")),
+                ("fixVersions".to_string(), serde_json::json!([{"id": "21"}])),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unquoted_decimal_is_refused_even_where_the_issue_holds_what_it_reads_as() {
+        // Each issue value is what YAML reads the document's spelling as, so a
+        // comparison that took the number's text would find no change, or send
+        // that value in place of the one written.
+        let held = |name: &str, id: &str| named("version", id, name, false);
+        for (current, custom_fields) in [
+            (
+                serde_json::json!([held("2.1", "21")]),
+                "  Fix versions: [2.10]\n",
+            ),
+            (
+                serde_json::json!([held("2.1", "21")]),
+                "  Fix versions: [2.1]\n",
+            ),
+            (
+                serde_json::json!([held("2.1", "21")]),
+                "  Fix versions: 2.10\n",
+            ),
+            (
+                serde_json::json!([held("2.1", "21")]),
+                "  Fix versions: [{name: 2.10, id: '21'}]\n",
+            ),
+            (
+                serde_json::json!([held("2.1", "21")]),
+                "  Fix versions: [{name: '2.1', id: 2.10}]\n",
+            ),
+            (held("2.1", "21"), "  Target version: 2.10\n"),
+            (serde_json::json!([{"value": "1.5"}]), "  Flags: [1.50]\n"),
+            (serde_json::json!("2.1"), "  Code: 2.10\n"),
+            (serde_json::json!(["2.1"]), "  Tags: [2.10]\n"),
+        ] {
+            let name = custom_fields.trim().split(':').next().unwrap();
+            let id = match name {
+                "Fix versions" => "fixVersions",
+                "Target version" => "customfield_30",
+                "Flags" => "customfield_31",
+                "Code" => "customfield_32",
+                _ => "customfield_33",
+            };
+            let server = MockServer::start().await;
+            mount_number_like_editmeta(&server, 1).await;
+            let mut issue = issue();
+            issue.custom_fields.push(custom(id, name, current));
+            let document = document(
+                &format!("{UNCHANGED}custom_fields:\n{custom_fields}"),
+                "Body\n",
+            );
+            let err = plan_document_fields(
+                &client(&server.uri()),
+                "PROJ-1",
+                &on_site(&document, &server),
+                &issue,
+                &BTreeMap::new(),
+                &mut None,
+            )
+            .await
+            .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains(&format!("for field '{name}' must be written in quotes")),
+                "{custom_fields}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_decimal_names_no_held_component_or_version() {
+        let held = serde_json::json!([named("version", "21", "2.1", false)]);
+        let yaml = |text: &str| serde_norway::from_str::<serde_norway::Value>(text).unwrap();
+        for wanted in [
+            "['2.1']",
+            "'2.1'",
+            "[21]",
+            "[{id: 21}]",
+            "[{name: '2.1', id: '999'}]",
+            "[{name: '', id: '21'}]",
+        ] {
+            assert!(same_value(&yaml(wanted), &held), "{wanted}");
+        }
+        for wanted in [
+            "[2.1]",
+            "[2.10]",
+            "2.1",
+            "[21.0]",
+            "[{name: 2.1}]",
+            "[{name: 2.10, id: '21'}]",
+            "[{name: '2.1', id: 21.0}]",
+            "[{id: 21.0}]",
+            "[{}]",
+        ] {
+            assert!(!same_value(&yaml(wanted), &held), "{wanted}");
+        }
     }
 
     // ── setting user-valued custom fields (issue #374) ────────

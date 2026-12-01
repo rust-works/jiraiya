@@ -36,7 +36,8 @@ use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
 ///   (a list of them for a multi-user field), never a display name. A
 ///   version picker takes a version's name or ID, and a list of components or
 ///   versions one for each; they are looked up among those the screen offers
-///   and sent as `{"id"}`.
+///   and sent as `{"id"}`. A decimal given where text or a name is expected
+///   is refused, since YAML and JSON read `2.10` as `2.1`.
 /// - **Sections** must reference rich-text fields; their markdown is
 ///   converted to validated ADF via [`markdown_to_validated_adf`].
 ///
@@ -345,6 +346,10 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// picker takes a version's name or ID; see [`version_value`]. A components
 /// or versions list takes one for each element; see [`named_list_value`].
 ///
+/// Where a field takes text or a name, a value may be a whole number, which
+/// reads as its digits, but not a decimal; see [`number_as_text`]. A number
+/// field takes either.
+///
 /// A value that [`clears`] the field (null, or text that is empty or only
 /// whitespace) sends `null` for an option, issue-link, number, date, version
 /// or user field, and `[]` for a list field. A text field gets the value as
@@ -366,7 +371,7 @@ fn scalar_to_api_value(
             if clears(value) {
                 return Ok(serde_json::Value::Null);
             }
-            let s = yaml_as_string(value).with_context(|| {
+            let s = yaml_as_string(value, &field.name).with_context(|| {
                 format!("expected a string for option field '{}'", field.name)
             })?;
             validate_option_value(field, id, &s)?;
@@ -431,7 +436,13 @@ fn scalar_to_api_value(
         ("date", _) => date_value(value, field),
         ("datetime", _) => datetime_value(value, field),
         ("version", _) => version_value(value, field, id),
-        ("string", _) => yaml_to_json(value),
+        ("string", _) => {
+            // Sent as a number it would not be the text that was written.
+            if let serde_norway::Value::Number(number) = value {
+                number_as_text(number, &field.name)?;
+            }
+            yaml_to_json(value)
+        }
         ("user", _) => Err(anyhow!(
             "Unsupported field type 'user' for '{}'; only user-valued custom fields can be set \
              this way. Set the assignee or reporter with `--assignee` or `--reporter` (MCP: \
@@ -522,7 +533,8 @@ fn named_list_value(
 /// `{"id": ...}` for the component or version one value names among those the
 /// screen lists ([`EditMetaField::allowed_options`]).
 ///
-/// The value is text, a number, or a mapping with an `id` or a `name`. A
+/// The value is text, a whole number, or a mapping with an `id` or a `name`
+/// (a decimal is refused, see [`number_as_text`]). A
 /// mapping with both is what a read gives (an older read: the whole object):
 /// its `name` decides when the screen lists that name, so an edited name, or a
 /// document read in another project, names the one meant; otherwise its `id`
@@ -539,15 +551,10 @@ fn named_value(
 ) -> Result<serde_json::Value> {
     use serde_norway::Value as Y;
     let noun = named.noun();
-    let text = |v: &Y| match v {
-        Y::String(s) => Some(s.trim().to_string()),
-        Y::Number(n) => Some(n.to_string()),
-        _ => None,
-    };
     let given = match value {
         Y::Mapping(mapping) => {
-            let entry = |key: &str| mapping.get(key).and_then(text).filter(|s| !s.is_empty());
-            return match (entry("id"), entry("name")) {
+            let entry = |key: &str| mapping_text(mapping, key, &field.name);
+            return match (entry("id")?, entry("name")?) {
                 (Some(by_id), Some(name)) => {
                     match pick_option_by_name(&name, &field.allowed_options) {
                         Ok(found) => Ok(serde_json::json!({ "id": found })),
@@ -563,7 +570,7 @@ fn named_value(
                 ),
             };
         }
-        other => text(other).ok_or_else(|| {
+        other => name_or_id_text(other, &field.name)?.ok_or_else(|| {
             anyhow!(
                 "expected a {noun}'s name or ID for {noun} field '{}'",
                 field.name
@@ -803,15 +810,11 @@ fn issue_reference(
     mapping: &serde_norway::Mapping,
     field: &EditMetaField,
 ) -> Result<serde_json::Value> {
-    let text = |name: &str| match mapping.get(name) {
-        Some(serde_norway::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        Some(serde_norway::Value::Number(n)) => Some(n.to_string()),
-        _ => None,
-    };
-    if let Some(key) = text("key") {
+    let text = |name: &str| mapping_text(mapping, name, &field.name);
+    if let Some(key) = text("key")? {
         return Ok(serde_json::json!({ "key": key }));
     }
-    match text("id") {
+    match text("id")? {
         Some(id) if mapping.len() == 1 => Ok(serde_json::json!({ "id": id })),
         _ => Err(anyhow!(
             "expected an issue key (e.g. 'PROJ-123'), `{{key: PROJ-123}}` or `{{id: '10001'}}` \
@@ -833,12 +836,13 @@ fn issue_reference(
 ///
 /// # Errors
 ///
-/// When an element is not a scalar, or the value is a mapping or null.
+/// When an element is not a scalar or is a decimal ([`number_as_text`]), or the
+/// value is a mapping or null.
 pub(crate) fn list_elements(value: &serde_norway::Value, field_name: &str) -> Result<Vec<String>> {
     list_items(value, field_name)?
         .iter()
         .map(|item| {
-            yaml_as_string(item).with_context(|| {
+            yaml_as_string(item, field_name).with_context(|| {
                 format!("expected a string array element for field '{field_name}'")
             })
         })
@@ -850,7 +854,8 @@ pub(crate) fn list_elements(value: &serde_norway::Value, field_name: &str) -> Re
 ///
 /// # Errors
 ///
-/// When the value is a mapping or null.
+/// When the value is a mapping, null, or a single decimal, which cannot be split
+/// as text ([`number_as_text`]).
 pub(crate) fn list_items(
     value: &serde_norway::Value,
     field_name: &str,
@@ -865,7 +870,7 @@ pub(crate) fn list_items(
         serde_norway::Value::Sequence(seq) => Ok(seq.clone()),
         serde_norway::Value::String(_)
         | serde_norway::Value::Number(_)
-        | serde_norway::Value::Bool(_) => Ok(yaml_as_string(value)?
+        | serde_norway::Value::Bool(_) => Ok(yaml_as_string(value, field_name)?
             .split(',')
             .map(str::trim)
             .filter(|part| !part.is_empty())
@@ -940,7 +945,11 @@ fn date_text<'a>(
             "expected {expected} for {} field '{}', got {}",
             field.schema.kind,
             field.name,
-            yaml_as_string(value).unwrap_or_else(|_| "a structured value".to_string())
+            match value {
+                serde_norway::Value::Number(number) => number.to_string(),
+                other => yaml_as_string(other, &field.name)
+                    .unwrap_or_else(|_| "a structured value".to_string()),
+            }
         )),
     }
 }
@@ -1046,13 +1055,69 @@ fn clears(value: &serde_norway::Value) -> bool {
     }
 }
 
-fn yaml_as_string(value: &serde_norway::Value) -> Result<String> {
+/// A scalar as text, for the field named `field`. A decimal is refused; see
+/// [`number_as_text`].
+fn yaml_as_string(value: &serde_norway::Value, field: &str) -> Result<String> {
     match value {
         serde_norway::Value::String(s) => Ok(s.clone()),
         serde_norway::Value::Bool(b) => Ok(b.to_string()),
-        serde_norway::Value::Number(n) => Ok(n.to_string()),
+        serde_norway::Value::Number(n) => number_as_text(n, field),
         _ => Err(anyhow!("expected a scalar string value")),
     }
+}
+
+/// The text a number stands for where the field named `field` takes text or a
+/// name: the digits of a whole number.
+///
+/// YAML and JSON read a decimal as its value, so an unquoted `2.10` arrives
+/// here as `2.1`, which can name another component, version or option (issue
+/// #575). [`account_id_of`] is stricter still.
+///
+/// # Errors
+///
+/// For any other number (a decimal, an exponent, `.inf` or `.nan`), asking for
+/// quotes.
+pub(crate) fn number_as_text(number: &serde_norway::Number, field: &str) -> Result<String> {
+    if number.is_f64() {
+        bail!(
+            "the number {number} for field '{field}' must be written in quotes: an unquoted \
+             decimal is read as a number, which can change how it was written (2.10 is read as \
+             2.1)"
+        );
+    }
+    Ok(number.to_string())
+}
+
+/// The name or ID that `value` writes for the field named `field`: trimmed
+/// text, or a whole number's digits. `None` for a value that is neither text
+/// nor a number.
+///
+/// # Errors
+///
+/// For a decimal; see [`number_as_text`].
+pub(crate) fn name_or_id_text(value: &serde_norway::Value, field: &str) -> Result<Option<String>> {
+    match value {
+        serde_norway::Value::String(s) => Ok(Some(s.trim().to_string())),
+        serde_norway::Value::Number(n) => number_as_text(n, field).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// The [`name_or_id_text`] of `mapping`'s entry `key`; `None` also when there
+/// is no such entry, or it is empty.
+///
+/// # Errors
+///
+/// For a decimal; see [`number_as_text`].
+pub(crate) fn mapping_text(
+    mapping: &serde_norway::Mapping,
+    key: &str,
+    field: &str,
+) -> Result<Option<String>> {
+    let Some(value) = mapping.get(key) else {
+        return Ok(None);
+    };
+    Ok(name_or_id_text(value, field)?.filter(|text| !text.is_empty()))
 }
 
 fn yaml_to_json(value: &serde_norway::Value) -> Result<serde_json::Value> {
@@ -3612,6 +3677,289 @@ content:
             format!("{err:#}").contains("takes one of its versions"),
             "{err:#}"
         );
+    }
+
+    // ── numbers given for text or names (issue #575) ──────────
+
+    fn parsed(yaml: &str) -> serde_norway::Value {
+        serde_norway::from_str(yaml).unwrap()
+    }
+
+    /// Resolves `value` for the field `name` of `meta`: its payload, or the
+    /// whole error as text.
+    fn resolve_one(
+        meta: &EditMeta,
+        name: &str,
+        value: serde_norway::Value,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let scalars = BTreeMap::from([(name.to_string(), value)]);
+        resolve_custom_fields(&scalars, &[], meta)
+            .map(|out| out.into_values().next().unwrap())
+            .map_err(|err| format!("{err:#}"))
+    }
+
+    /// A screen with the one list field `Flags` of `items`.
+    fn list_meta(items: Option<&str>) -> EditMeta {
+        meta_with_schema(
+            "customfield_1",
+            "Flags",
+            EditMetaSchema {
+                kind: "array".to_string(),
+                items: items.map(str::to_string),
+                ..EditMetaSchema::default()
+            },
+        )
+    }
+
+    /// Asserts that `outcome` refused the number `read_as` for `field`.
+    fn assert_asks_for_quotes(
+        outcome: std::result::Result<serde_json::Value, String>,
+        read_as: &str,
+        field: &str,
+    ) {
+        let err = outcome.expect_err(field);
+        let expected =
+            format!("the number {read_as} for field '{field}' must be written in quotes");
+        assert!(err.contains(&expected), "{err}");
+    }
+
+    #[test]
+    fn only_a_whole_number_stands_for_text() {
+        for (written, text) in [
+            ("0", "0"),
+            ("10200", "10200"),
+            ("-1", "-1"),
+            ("18446744073709551615", "18446744073709551615"),
+        ] {
+            let serde_norway::Value::Number(number) = parsed(written) else {
+                panic!("{written} is not a number");
+            };
+            assert_eq!(number_as_text(&number, "F").unwrap(), text);
+        }
+        for (written, read_as) in [
+            ("2.10", "2.1"),
+            ("1.0", "1.0"),
+            ("1e5", "100000.0"),
+            (".5", "0.5"),
+            (".inf", ".inf"),
+            (".nan", ".nan"),
+        ] {
+            let serde_norway::Value::Number(number) = parsed(written) else {
+                panic!("{written} is not a number");
+            };
+            let err = number_as_text(&number, "F").unwrap_err().to_string();
+            assert!(
+                err.starts_with(&format!(
+                    "the number {read_as} for field 'F' must be written in quotes"
+                )),
+                "{written}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_decimal_never_selects_a_component_or_version() {
+        let offered: &[(&str, &str)] = &[("21", "2.1"), ("210", "2.10")];
+        let components = components_meta(offered);
+        let versions = |custom: Option<&str>| {
+            let meta = meta_with_schema(
+                "customfield_31",
+                "Found in",
+                EditMetaSchema {
+                    kind: "array".to_string(),
+                    items: Some("version".to_string()),
+                    custom: custom.map(str::to_string),
+                    ..EditMetaSchema::default()
+                },
+            );
+            offering(meta, "customfield_31", offered)
+        };
+        let lists = [
+            (components, "Components"),
+            // Fix versions and Affects versions, and a multi-version picker.
+            (versions(None), "Found in"),
+            (
+                versions(Some(
+                    "com.atlassian.jira.plugin.system.customfieldtypes:multiversion",
+                )),
+                "Found in",
+            ),
+        ];
+        for (meta, name) in &lists {
+            for value in [
+                parsed("[2.10]"),
+                // As `--set-field` gives it.
+                text("[2.10]"),
+                text("['2.1', 2.10]"),
+                parsed("[{name: 2.10}]"),
+                text("[{name: 2.10}]"),
+                // A decimal name does not fall back to the ID, nor is a
+                // decimal ID passed over for the name.
+                parsed("[{name: 2.10, id: '21'}]"),
+                parsed("[{name: '2.10', id: 2.10}]"),
+                parsed("[{id: 2.10}]"),
+                // One number given as the whole list.
+                parsed("2.10"),
+                // As an MCP field map gives it.
+                serde_norway::to_value(serde_json::json!([2.10])).unwrap(),
+            ] {
+                assert_asks_for_quotes(resolve_one(meta, name, value), "2.1", name);
+            }
+            // Quoted text names the one written, and a whole number is an ID.
+            for (value, ids) in [
+                (parsed("['2.10']"), serde_json::json!([{"id": "210"}])),
+                (parsed("'2.10'"), serde_json::json!([{"id": "210"}])),
+                (text("[\"2.10\"]"), serde_json::json!([{"id": "210"}])),
+                (
+                    text("2.10, 2.1"),
+                    serde_json::json!([{"id": "210"}, {"id": "21"}]),
+                ),
+                (
+                    parsed("[{name: '2.10'}, 21]"),
+                    serde_json::json!([{"id": "210"}, {"id": "21"}]),
+                ),
+                (parsed("210"), serde_json::json!([{"id": "210"}])),
+            ] {
+                assert_eq!(resolve_one(meta, name, value.clone()), Ok(ids), "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_decimal_never_selects_a_version_in_a_single_picker() {
+        let meta = version_meta(&[("21", "2.1"), ("210", "2.10")]);
+        for value in [
+            parsed("2.10"),
+            parsed("{name: 2.10}"),
+            text("{name: 2.10}"),
+            parsed("{id: 2.10}"),
+            serde_norway::to_value(serde_json::json!(2.10)).unwrap(),
+        ] {
+            assert_asks_for_quotes(
+                resolve_one(&meta, "Target version", value),
+                "2.1",
+                "Target version",
+            );
+        }
+        // Text, as `--set-field` gives it, is not a number.
+        for value in [text("2.10"), text("{name: '2.10'}")] {
+            assert_eq!(
+                resolve_one(&meta, "Target version", value),
+                Ok(serde_json::json!({"id": "210"}))
+            );
+        }
+    }
+
+    #[test]
+    fn a_decimal_is_never_taken_as_an_option_or_a_label() {
+        const RADIO: &str = "com.atlassian.jira.plugin.system.customfieldtypes:radiobuttons";
+        let offered = &["2.1", "2.10", "2024"];
+        let radio = meta_with_schema(
+            "customfield_1",
+            "Flags",
+            EditMetaSchema {
+                kind: "string".to_string(),
+                custom: Some(RADIO.to_string()),
+                ..EditMetaSchema::default()
+            },
+        );
+        let mut singles = vec![
+            meta_with_allowed("customfield_1", "Flags", "option", offered),
+            radio,
+        ];
+        for meta in &mut singles {
+            meta.fields.get_mut("customfield_1").unwrap().allowed_values =
+                offered.map(str::to_string).to_vec();
+            assert_asks_for_quotes(resolve_one(meta, "Flags", parsed("2.10")), "2.1", "Flags");
+            for (value, sent) in [(parsed("'2.10'"), "2.10"), (parsed("2024"), "2024")] {
+                assert_eq!(
+                    resolve_one(meta, "Flags", value),
+                    Ok(serde_json::json!({ "value": sent }))
+                );
+            }
+        }
+        // Labels, a list of strings, and a multi-select.
+        let labels = |value| resolve_one(&labels_meta(), "Labels", value);
+        for value in [parsed("[a, 2.10]"), text("[a, 2.10]"), parsed("2.10")] {
+            assert_asks_for_quotes(labels(value), "2.1", "Labels");
+        }
+        assert_eq!(
+            labels(parsed("['2.10', 2024]")),
+            Ok(serde_json::json!(["2.10", "2024"]))
+        );
+        assert_eq!(labels(text("2.10")), Ok(serde_json::json!(["2.10"])));
+        for items in [Some("string"), Some("option"), None] {
+            let meta = list_meta(items);
+            assert_asks_for_quotes(
+                resolve_one(&meta, "Flags", parsed("[2.10]")),
+                "2.1",
+                "Flags",
+            );
+            assert!(resolve_one(&meta, "Flags", parsed("['2.10', 7]")).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_text_field_refuses_a_decimal_and_a_number_field_takes_one() {
+        let meta = meta(&[
+            ("customfield_1", "Code name", "string", None),
+            ("customfield_2", "Points", "number", None),
+        ]);
+        assert_asks_for_quotes(
+            resolve_one(&meta, "Code name", parsed("2.10")),
+            "2.1",
+            "Code name",
+        );
+        assert_eq!(
+            resolve_one(&meta, "Code name", parsed("'2.10'")),
+            Ok(serde_json::json!("2.10"))
+        );
+        // A whole number is sent as before, for Jira to judge.
+        assert_eq!(
+            resolve_one(&meta, "Code name", parsed("7")),
+            Ok(serde_json::json!(7))
+        );
+        for value in [parsed("2.5"), text("2.5")] {
+            assert_eq!(
+                resolve_one(&meta, "Points", value),
+                Ok(serde_json::json!(2.5))
+            );
+        }
+    }
+
+    #[test]
+    fn an_issue_reference_refuses_a_decimal_key_or_id() {
+        let meta = meta(&[("parent", "Parent", "issuelink", None)]);
+        let parent = |yaml: &str| resolve_one(&meta, "Parent", parsed(yaml));
+        for yaml in ["{key: 2.10}", "{id: 2.10}"] {
+            assert_asks_for_quotes(parent(yaml), "2.1", "Parent");
+        }
+        assert_asks_for_quotes(
+            resolve_one(&meta, "Parent", text("{id: 2.10}")),
+            "2.1",
+            "Parent",
+        );
+        assert_eq!(
+            parent("{id: 10001}"),
+            Ok(serde_json::json!({"id": "10001"}))
+        );
+        // The key decides; nothing else the mapping holds is read.
+        assert_eq!(
+            parent("{key: PROJ-1, id: 2.10}"),
+            Ok(serde_json::json!({"key": "PROJ-1"}))
+        );
+    }
+
+    #[test]
+    fn a_date_given_a_decimal_still_says_what_it_got() {
+        let meta = meta(&[("duedate", "Due date", "date", None)]);
+        let err = resolve_one(&meta, "Due date", parsed("2.10")).unwrap_err();
+        assert!(
+            err.contains("expected a date written YYYY-MM-DD (e.g. 2026-12-24) for date field 'Due date', got 2.1"),
+            "{err}"
+        );
+        let err = resolve_one(&meta, "Due date", parsed("true")).unwrap_err();
+        assert!(err.contains("got true"), "{err}");
     }
 
     // ── clearing a field (issue #414) ─────────────────────────

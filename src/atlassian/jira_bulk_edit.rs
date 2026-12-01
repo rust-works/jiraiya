@@ -21,8 +21,8 @@ use anyhow::{bail, Context, Result};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::custom_fields::{
-    account_id_of, list_elements, number_from_text, parse_set_field, rich_text_scalar_to_api_value,
-    user_list_elements,
+    account_id_of, list_elements, number_as_text, number_from_text, parse_set_field,
+    rich_text_scalar_to_api_value, user_list_elements,
 };
 use crate::atlassian::jira_bulk::{BulkEditableField, BulkFieldOption};
 use crate::atlassian::request_url::path_segment;
@@ -472,7 +472,7 @@ fn edit_slot(edit: &FieldEdit, field: &BulkEditableField) -> Result<Slot> {
     let Some(value) = text else {
         return clear_slot(kind, id);
     };
-    let as_text = || scalar_text(value);
+    let as_text = || scalar_text(value, &field.name);
     let slot = match kind {
         Kind::Priority => Slot::Single(
             "priority",
@@ -515,7 +515,11 @@ fn edit_slot(edit: &FieldEdit, field: &BulkEditableField) -> Result<Slot> {
             serde_json::json!({"fieldId": id, "dateTime": {"formattedDateTime": as_text()?}}),
         ),
         Kind::Number => {
-            let text = as_text()?;
+            // A number field takes the number itself, a decimal too.
+            let text = match value {
+                serde_norway::Value::Number(number) => number.to_string(),
+                _ => as_text()?,
+            };
             let Some(number) = number_from_text(&text) else {
                 bail!("it takes a number, not \"{text}\"");
             };
@@ -678,11 +682,12 @@ fn clear_slot(kind: Kind, id: &str) -> Result<Slot> {
     Ok(slot)
 }
 
-/// A value as one piece of text.
-fn scalar_text(value: &serde_norway::Value) -> Result<String> {
+/// A value as one piece of text, for the field named `field`. A decimal is
+/// refused; see [`number_as_text`].
+fn scalar_text(value: &serde_norway::Value, field: &str) -> Result<String> {
     match value {
         serde_norway::Value::String(s) => Ok(s.trim().to_string()),
-        serde_norway::Value::Number(n) => Ok(n.to_string()),
+        serde_norway::Value::Number(n) => number_as_text(n, field),
         serde_norway::Value::Bool(b) => Ok(b.to_string()),
         _ => bail!("it takes a single value"),
     }
@@ -948,6 +953,57 @@ mod tests {
             op: FieldEditOp::Set,
         };
         assert!(err(&[mapping]).contains("comma-separated"));
+    }
+
+    #[test]
+    fn an_unquoted_decimal_is_never_taken_for_a_version() {
+        // Issue #575.
+        let offered: &[(&str, &str)] = &[("21", "2.1"), ("210", "2.10")];
+        let fields = vec![
+            with_options(field("fixVersions", "Fix versions", "fixVersions"), offered),
+            with_options(custom("customfield_2", "Target", "version"), offered),
+            custom("customfield_8", "Code name", "textfield"),
+            custom("customfield_17", "Points", "float"),
+        ];
+        let build =
+            |edit: FieldEdit| build_field_edits(&[edit], &fields).map_err(|err| format!("{err:#}"));
+        let number = |name: &str, yaml: &str| FieldEdit {
+            name: name.to_string(),
+            value: serde_norway::from_str(yaml).unwrap(),
+            op: FieldEditOp::Set,
+        };
+        for (edit, name) in [
+            // Text written as a list holds a number; a value built in code may.
+            (set("Fix versions", "[2.10]"), "Fix versions"),
+            (number("Target", "2.10"), "Target"),
+            (number("Code name", "2.10"), "Code name"),
+        ] {
+            let err = build(edit).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "the number 2.1 for field '{name}' must be written in quotes"
+                )),
+                "{err}"
+            );
+        }
+        for value in ["2.10", "['2.10']"] {
+            let (input, _) = build(set("Fix versions", value)).unwrap();
+            assert_eq!(
+                input["multipleVersionPickerFields"][0]["versions"],
+                serde_json::json!([{"versionId": "210"}]),
+                "{value}"
+            );
+        }
+        let (input, _) = build(set("Target", "2.10")).unwrap();
+        assert_eq!(
+            input["singleVersionPickerFields"][0]["version"],
+            serde_json::json!({"versionId": "210"})
+        );
+        // A number field takes a decimal either way.
+        for edit in [number("Points", "2.5"), set("Points", "2.5")] {
+            let (input, _) = build(edit).unwrap();
+            assert_eq!(input["clearableNumberFields"][0]["value"], 2.5);
+        }
     }
 
     #[test]
