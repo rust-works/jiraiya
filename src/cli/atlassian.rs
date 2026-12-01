@@ -8,6 +8,7 @@ pub(crate) mod format;
 pub(crate) mod helpers;
 pub mod jira;
 pub(crate) mod pasted_url;
+pub(crate) mod patch;
 
 use clap::Args;
 

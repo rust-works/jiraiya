@@ -373,6 +373,71 @@ pub(crate) async fn put_bodies(server: &wiremock::MockServer) -> Vec<serde_json:
         .collect()
 }
 
+/// A body with an `Install` and a `Usage` section, for the section edits of
+/// issue #444.
+pub(crate) fn sectioned_body() -> serde_json::Value {
+    serde_json::json!({"version": 1, "type": "doc", "content": [
+        {"type": "heading", "attrs": {"level": 2}, "content": [
+            {"type": "text", "text": "Install"}]},
+        {"type": "paragraph", "content": [{"type": "text", "text": "Run it."}]},
+        {"type": "heading", "attrs": {"level": 2}, "content": [
+            {"type": "text", "text": "Usage"}]},
+        {"type": "paragraph", "content": [{"type": "text", "text": "Call it."}]}
+    ]})
+}
+
+/// Serves `content_type` content `id` at version 3 with
+/// [`sectioned_body`], in space ENG, and accepts its update.
+pub(crate) async fn mount_sectioned_content(
+    server: &wiremock::MockServer,
+    content_type: crate::atlassian::confluence_types::ConfluenceContentType,
+    id: &str,
+) {
+    let path = format!("/wiki/api/v2/{}/{id}", content_type.collection());
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(path.as_str()))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": id, "title": "Plan", "status": "current", "spaceId": "1",
+                "version": {"number": 3},
+                "body": {"atlas_doc_format": {"value": sectioned_body().to_string()}}
+            })),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/wiki/api/v2/spaces/1"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        .and(wiremock::matchers::path(path.as_str()))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(server)
+        .await;
+}
+
+/// Serves issue PROJ-1 with [`sectioned_body`] as its description, and
+/// accepts its update.
+pub(crate) async fn mount_sectioned_issue(server: &wiremock::MockServer) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"key": "PROJ-1", "fields": {
+                "summary": "S", "description": sectioned_body()}})),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(wiremock::ResponseTemplate::new(204))
+        .mount(server)
+        .await;
+}
+
 /// Mocks the read of page `id` that precedes its deletion, answering that the
 /// page's status is `status`.
 pub(crate) async fn mount_page_status(server: &wiremock::MockServer, id: &str, status: &str) {

@@ -18,6 +18,7 @@ pub(crate) mod label;
 pub(crate) mod link;
 pub(crate) mod move_issue;
 pub(crate) mod notify;
+pub(crate) mod patch;
 pub(crate) mod priority;
 pub(crate) mod project;
 pub(crate) mod rank;
@@ -64,6 +65,12 @@ pub enum JiraSubcommands {
     Read(read::ReadCommand),
     /// Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool).
     Write(write::WriteCommand),
+    /// Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool).
+    ///
+    /// Replaces the body under a heading, appends to it, or replaces text,
+    /// leaving the rest of the description identical in ADF. Only the
+    /// description is sent. `--dry-run` shows the change as a diff.
+    Patch(patch::PatchCommand),
     /// Interactive fetch-edit-push cycle for a JIRA issue.
     Edit(edit::EditCommand),
     /// Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool).
@@ -152,6 +159,7 @@ impl JiraCommand {
         match self.command {
             JiraSubcommands::Read(cmd) => cmd.execute().await,
             JiraSubcommands::Write(cmd) => cmd.execute().await,
+            JiraSubcommands::Patch(cmd) => cmd.execute().await,
             JiraSubcommands::Edit(cmd) => cmd.execute().await,
             JiraSubcommands::Search(cmd) => cmd.execute().await,
             JiraSubcommands::Create(cmd) => cmd.execute().await,
