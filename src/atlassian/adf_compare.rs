@@ -335,6 +335,28 @@ mod tests {
     }
 
     #[test]
+    fn a_null_node_local_id_is_set_aside() {
+        let mut stored = paragraph("x");
+        stored["localId"] = Value::Null;
+        assert!(same_body(
+            &adf(&doc(json!([paragraph("x")]))),
+            &doc(json!([stored]))
+        ));
+    }
+
+    #[test]
+    fn parameters_without_macro_params_are_compared_as_they_are() {
+        let node = |layout: &str| {
+            json!({"type": "extension", "attrs": {
+                "extensionKey": "chart", "parameters": {"layout": layout}
+            }})
+        };
+        let stored = doc(json!([node("wide")]));
+        assert!(same_body(&adf(&doc(json!([node("wide")]))), &stored));
+        assert!(!same_body(&adf(&doc(json!([node("full")]))), &stored));
+    }
+
+    #[test]
     fn a_parent_id_outside_macro_params_counts() {
         let node = |id: &str| json!({"type": "extension", "attrs": {"_parentId": id}});
         let stored = doc(json!([node("1")]));
