@@ -566,6 +566,16 @@ mod tests {
     }
 
     #[test]
+    fn the_test_helpers_tell_a_read_from_a_failure() {
+        let read: BulkEntry<String> = BulkEntry::read("PROJ-1".to_string(), "v".to_string());
+        let failed: BulkEntry<String> = BulkEntry::failed("PROJ-2".to_string(), "e".to_string());
+        assert!(read_of(&failed).is_none());
+        assert!(failure_of(&read).is_none());
+        assert_eq!(read_value(&read), "v");
+        assert_eq!(failure(&failed), "e");
+    }
+
+    #[test]
     fn matches_in_the_order_asked_by_key_in_any_case_or_by_id() {
         let entries = match_requested(
             &keys(&["PROJ-3", "proj-1", "10002"]),
