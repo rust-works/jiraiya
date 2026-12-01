@@ -155,7 +155,7 @@ fn document(content: Vec<AdfNode>) -> AdfDocument {
 
 /// Renders and re-parses `doc`, returning a description of any difference, or
 /// of any warning: what the writer writes loses nothing, and none of it is a
-/// delimiter left as text that looks meant as bold (rust-works/jiraiya#564).
+/// delimiter left as text that looks meant as formatting (rust-works/jiraiya#564).
 fn round_trip_difference(doc: &AdfDocument) -> Option<String> {
     let ((jfm, parsed), warned) = warnings::collect_sync(|| {
         let jfm = adf_to_markdown(doc).unwrap();

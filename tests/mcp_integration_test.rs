@@ -1205,7 +1205,7 @@ async fn atlassian_convert_returns_conversion_warnings_after_the_document() -> R
 
 #[tokio::test]
 async fn atlassian_convert_warns_of_delimiters_left_as_text() -> Result<()> {
-    // Issue #564: asterisks which look meant as bold, and are left as text,
+    // Issue #564: asterisks which look meant as formatting, and are left as text,
     // are a warning the client receives with the document.
     let (client, server_handle) = spawn_server().await;
     let result = client
