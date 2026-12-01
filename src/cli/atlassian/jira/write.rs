@@ -555,6 +555,37 @@ mod tests {
         let (result, requests) = fields_only_dry_run("Flagged=").await;
         result.unwrap();
         assert_eq!(requests.len(), 1);
+
+        // And the preview shows the list emptied.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "fields": {
+                    "customfield_10001": {
+                        "name": "Flagged",
+                        "schema": {"type": "array", "items": "option"},
+                        "allowedValues": [{"value": "Impediment"}]
+                    }
+                }}),
+            ))
+            .mount(&server)
+            .await;
+        let mut c = cmd("PROJ-1");
+        c.set_fields = vec!["Flagged=".to_string()];
+        c.dry_run = true;
+        let scalars = merge_set_field_overrides(
+            std::collections::BTreeMap::new(),
+            vec![parse_set_field(&c.set_fields[0]).unwrap()],
+        );
+        let fields = c
+            .dry_run_fields(&scalars, || Ok(mock_client(&server.uri())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fields["customfield_10001"], serde_json::json!([]));
     }
 
     #[tokio::test]
