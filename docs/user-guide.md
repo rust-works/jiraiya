@@ -745,7 +745,8 @@ the like) are not copied and not reported.
   it with `--set-field "Fix versions="` to leave it out (of the sub-tasks'
   clones too). Components and versions are matched by name. An archived version
   the create screen leaves out is sent by its ID, for Jira to judge, when the
-  clone stays in the original's project.
+  clone stays in the original's project; into another project it is matched by
+  name like the rest.
 - **Links.** The clone *clones* the original (a `Cloners` link).
   `--with-links` makes each of the original's issue links again with the clone
   in its place, of the same type and in the same direction, except its own
