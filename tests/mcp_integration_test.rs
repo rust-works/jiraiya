@@ -3400,7 +3400,7 @@ async fn mcp_binary_refuses_a_broken_selection_without_quoting_it() -> Result<()
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Error: settings.json configures the MCP tool selection")
+        stderr.contains("Error: settings.json may configure the MCP tool selection")
             && stderr.contains("invalid type at line 1 column"),
         "{stderr}"
     );

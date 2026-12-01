@@ -164,6 +164,48 @@ pub struct McpSettings {
 pub const MCP_TOOL_SELECTION_KEYS: [&str; 4] =
     ["read_only", "toolsets", "enabled_tools", "disabled_tools"];
 
+/// The names, folded by [`fold_selection_name`], that are taken to mean a
+/// tool-selection key, with that key. The bare `tool` is also taken to mean
+/// `enabled_tools`, but only where it is written as a key.
+const SELECTION_SPELLINGS: [(&str, &str); 14] = [
+    ("readonly", "read_only"),
+    ("readonlymode", "read_only"),
+    ("toolset", "toolsets"),
+    ("enabledtool", "enabled_tools"),
+    ("enabletool", "enabled_tools"),
+    ("allowedtool", "enabled_tools"),
+    ("allowtool", "enabled_tools"),
+    ("disabledtool", "disabled_tools"),
+    ("disabletool", "disabled_tools"),
+    ("deniedtool", "disabled_tools"),
+    ("denytool", "disabled_tools"),
+    ("blockedtool", "disabled_tools"),
+    ("blocktool", "disabled_tools"),
+    ("tool", "enabled_tools"),
+];
+
+/// `name` without case, `-`, `_` or spaces, as selection names are compared.
+fn fold_selection_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// The selection key that `name`, which need not be one, most likely means:
+/// `readOnly`, `read-only` and `toolset` are caught, as are the usual other
+/// names for an allow or deny list, with or without a plural `s`. `None` for
+/// anything else.
+#[cfg(feature = "mcp")]
+pub(crate) fn selection_key_meant_by(name: &str) -> Option<&'static str> {
+    let folded = fold_selection_name(name);
+    let folded = folded.strip_suffix('s').unwrap_or(&folded);
+    SELECTION_SPELLINGS
+        .iter()
+        .find(|(spelling, _)| *spelling == folded)
+        .map(|(_, key)| *key)
+}
+
 /// Settings loaded from $HOME/.jiraiya/settings.json.
 #[derive(Debug, Default, Deserialize)]
 pub struct Settings {
@@ -461,28 +503,31 @@ fn dangling_link(path: &Path) -> Option<&Path> {
 
 /// Whether the text of a settings file that does not parse may configure the
 /// MCP tool selection: it mentions a selection key
-/// ([`MCP_TOOL_SELECTION_KEYS`]) or a likely misspelling of one, in any case
-/// and however it is quoted. The text is not JSON, so it cannot be searched by
-/// key.
+/// ([`MCP_TOOL_SELECTION_KEYS`]), a likely misspelling of one
+/// ([`SELECTION_SPELLINGS`]) or a `JIRAIYA_MCP_*` variable, in any case and
+/// however it is quoted. The text is not JSON, so it cannot be searched by key.
 fn may_select_tools(content: &str) -> bool {
-    let folded: String = content
-        .chars()
-        .filter(|c| !matches!(c, '-' | '_' | ' '))
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    [
-        "readonly",
-        "toolset",
-        "enabledtool",
-        "disabledtool",
-        "allowedtool",
-        "allowtool",
-        "deniedtool",
-        "denytool",
-        "blockedtool",
-    ]
-    .iter()
-    .any(|name| folded.contains(name))
+    let folded = fold_selection_name(content);
+    folded.contains("jiraiyamcp")
+        || SELECTION_SPELLINGS.iter().any(|(spelling, _)| {
+            folded.match_indices(spelling).any(|(at, _)| {
+                // The bare word is too common to count anywhere but as a key.
+                *spelling != "tool" || is_key_at(&folded, at, spelling.len())
+            })
+        })
+}
+
+/// Whether the `len` bytes of `text` at `at`, with any plural `s`, are written
+/// as a key: a word of their own, before any closing quote and a colon.
+fn is_key_at(text: &str, at: usize, len: usize) -> bool {
+    let after = &text[at + len..];
+    !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+        && after
+            .strip_prefix('s')
+            .unwrap_or(after)
+            .trim_start_matches(['"', '\''])
+            .trim_start()
+            .starts_with(':')
 }
 
 /// Why the MCP server does not start over a `settings.json` it cannot read.
@@ -630,8 +675,8 @@ impl Settings {
                 Ok((settings.mcp, None))
             }
             Err(e) if may_select_tools(&content) => Err(e.context(
-                "settings.json configures the MCP tool selection but cannot be loaded, so the \
-                 server does not start",
+                "settings.json may configure the MCP tool selection, as it names a selection key, \
+                 but cannot be loaded, so the server does not start",
             )),
             Err(e) => Ok((McpSettings::default(), Some(format!("{e:#}")))),
         }
@@ -2324,7 +2369,7 @@ mod tests {
         let err = Settings::load_mcp_checked_from(&path).unwrap_err();
         assert!(
             err.to_string()
-                .starts_with("settings.json configures the MCP tool selection"),
+                .starts_with("settings.json may configure the MCP tool selection"),
             "{err:#}"
         );
 
@@ -2574,12 +2619,20 @@ mod tests {
             r#"{"mcp":{"deny_tools":[],}}"#,
             r#"{"mcp":{"blocked_tools":[],}}"#,
             r#"{"env":{"JIRAIYA_MCP_READ_ONLY":"1",}}"#,
+            r#"{"env":{"JIRAIYA_MCP_TOOLS":"jira_read",}}"#,
+            r#"{"mcp":{"disable_tools":[],}}"#,
+            r#"{"mcp":{"enable_tools":[],}}"#,
+            r#"{"mcp":{"block_tools":[],}}"#,
+            r#"{"mcp":{"tools":["jira_read"],}}"#,
+            r#"{"mcp":{"Tool" : [],}}"#,
+            "{mcp: {tools\n: []}}",
+            "{'mcp':{'tools':[]}}",
         ] {
             fs::write(&path, content).unwrap();
             let err = Settings::load_mcp_checked_from(&path).unwrap_err();
             assert!(
                 err.to_string()
-                    .starts_with("settings.json configures the MCP tool selection"),
+                    .starts_with("settings.json may configure the MCP tool selection"),
                 "{content}: {err:#}"
             );
         }
@@ -2588,6 +2641,9 @@ mod tests {
             r#"{"mcp":{"read_on"#,
             r#"{"mcp":{"log_level":"info",}}"#,
             r#"{"env":{"ATLASSIAN_API_TOKEN":"sekrit",}}"#,
+            // `tool` that is no key of its own.
+            r#"{"env":{"JIRAIYA_EDITOR":"/opt/tools/edit","mytools":"x",}}"#,
+            r#"{"profiles":{"tooling":{},}}"#,
         ] {
             fs::write(&path, content).unwrap();
             let (settings, failure) = Settings::load_mcp_checked_from(&path).unwrap();
