@@ -1353,9 +1353,8 @@ mod tests {
             fs::write(&path, contents).unwrap();
             let message = format!("{:#}", Settings::load_from_path(&path).unwrap_err());
             let prefix = format!("Failed to parse settings file: {}: ", path.display());
-            let detail = message
-                .strip_prefix(&prefix)
-                .unwrap_or_else(|| panic!("no path in {message}"));
+            assert!(message.starts_with(&prefix), "no path in {message}");
+            let detail = &message[prefix.len()..];
             assert!(detail.starts_with(expected), "{contents}: {detail}");
             assert!(
                 !detail.contains("sekrit") && !detail.contains("8675309"),
