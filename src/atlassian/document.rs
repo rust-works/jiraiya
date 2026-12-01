@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
+use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::error::AtlassianError;
@@ -1196,22 +1197,30 @@ pub(crate) fn opens_frontmatter(input: &str) -> bool {
 /// Anything else that starts with `---` is markdown that starts with a
 /// horizontal rule.
 pub(crate) fn declares_jfm_frontmatter(input: &str) -> bool {
-    let Some(rest) = after_opening_delimiter(input) else {
-        return false;
-    };
-    rest.lines()
+    frontmatter_lines(input).any(|(key, value)| match key {
+        "type" => matches!(value, "jira" | "confluence"),
+        "instance" => value.starts_with("https://") || value.starts_with("http://"),
+        _ => false,
+    })
+}
+
+/// Whether `input` opens with frontmatter that has a `type: {wanted}` line.
+pub(crate) fn frontmatter_declares_type(input: &str, wanted: &str) -> bool {
+    frontmatter_lines(input).any(|(key, value)| key == "type" && value == wanted)
+}
+
+/// The `key: value` lines of the frontmatter `input` opens with, as they are
+/// written, each value without its quotes and any comment. Empty when `input`
+/// opens with no frontmatter.
+fn frontmatter_lines(input: &str) -> impl Iterator<Item = (&str, &str)> {
+    after_opening_delimiter(input)
+        .unwrap_or_default()
+        .lines()
         .take_while(|line| line.trim_end() != "---")
-        .any(|line| {
-            let Some((key, value)) = line.split_once(':') else {
-                return false;
-            };
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
             let value = value.split(" #").next().unwrap_or_default();
-            let value = value.trim().trim_matches(['"', '\'']);
-            match key {
-                "type" => matches!(value, "jira" | "confluence"),
-                "instance" => value.starts_with("https://") || value.starts_with("http://"),
-                _ => false,
-            }
+            Some((key, value.trim().trim_matches(['"', '\''])))
         })
 }
 
@@ -1235,7 +1244,8 @@ pub(crate) fn markdown_body(input: &str) -> Result<String> {
 }
 
 /// Splits a JFM document into its raw frontmatter YAML (if present) and its
-/// markdown body.
+/// markdown body. A rendered view is refused (see
+/// [`crate::atlassian::confluence_rendered`]).
 ///
 /// The frontmatter opens with a `---` line, which may follow a byte-order mark
 /// and blank lines, and closes with the next `---` line. Lines may end in LF or
@@ -1251,6 +1261,8 @@ pub(crate) fn markdown_body(input: &str) -> Result<String> {
 /// frontmatter: the strict round-trip via [`JfmDocument::parse`], or the
 /// lenient flag-fallback on the `jira create` path.
 pub(crate) fn split_frontmatter(input: &str) -> Result<(Option<&str>, String)> {
+    // A rendered view is for reading only, whatever it is given to.
+    refuse_rendered(input)?;
     let Some(rest) = after_opening_delimiter(input) else {
         return Ok((None, strip_bom(input).to_string()));
     };

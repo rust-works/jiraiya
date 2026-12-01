@@ -1436,4 +1436,54 @@ mod tests {
             }
         }
     }
+
+    /// Neither write command takes a rendered read of a page, and none gets as
+    /// far as building a client.
+    #[tokio::test]
+    async fn a_rendered_read_is_never_written() {
+        use crate::atlassian::confluence_rendered::RenderedContent;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("rendered.md");
+        let file = path.to_str().unwrap();
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let document = RenderedContent {
+                content_type,
+                id: "12345".to_string(),
+                title: "Title".to_string(),
+                space_key: "SPACE".to_string(),
+                status: "current".to_string(),
+                version: Some(1),
+                parent_id: None,
+                html: "<p>Included text</p>".to_string(),
+            }
+            .to_document("https://example.atlassian.net")
+            .unwrap();
+            // Whole, and without its frontmatter.
+            let body = document.split_once("\n---\n").unwrap().1.to_string();
+            for input in [document, body] {
+                std::fs::write(&path, &input).unwrap();
+                for format in [ContentFormat::Jfm, ContentFormat::Adf] {
+                    for flags in [&["--force"][..], &["--dry-run"], &["--allow-mismatch"]] {
+                        let mut command = WriteCommand::try_parse_from(
+                            ["write", "12345", file].iter().chain(flags),
+                        )
+                        .unwrap();
+                        command.format = format.clone();
+
+                        let error = command
+                            .dispatch(content_type, || anyhow::bail!("a client was built"))
+                            .await
+                            .unwrap_err();
+
+                        let message = format!("{error:#}");
+                        assert!(
+                            message.contains("rendered, read-only view"),
+                            "{message}\n{input}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

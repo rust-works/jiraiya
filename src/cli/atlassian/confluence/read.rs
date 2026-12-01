@@ -7,11 +7,12 @@ use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::confluence_api::{ConfluenceApi, READ_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::format::ContentFormat;
-use crate::cli::atlassian::helpers::{create_client, render_content_item};
+use crate::cli::atlassian::helpers::{create_client, output_text, render_content_item};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::web::{self, WebArgs};
 
-/// Fetches a Confluence page and outputs it as JFM markdown or ADF JSON.
+/// Fetches a Confluence page and outputs it as JFM markdown, ADF JSON or, with
+/// `--rendered`, as it shows.
 ///
 /// Any author/version metadata is returned as Atlassian account IDs — resolve
 /// them to display names with `jiraiya confluence user get`.
@@ -42,6 +43,12 @@ pub struct ReadCommand {
     /// `--web` and `--print`: opens the page instead.
     #[command(flatten)]
     pub web: WebArgs,
+
+    /// Output the page as it shows, with its macros (includes, excerpts, the
+    /// table of contents, Jira issues and so on) expanded by Confluence, as
+    /// readable markdown. The output is read-only: no command writes it back.
+    #[arg(long, conflicts_with_all = ["format", "web", "print"])]
+    pub rendered: bool,
 }
 
 impl ReadCommand {
@@ -57,8 +64,20 @@ impl ReadCommand {
             let url = web::content_url(&instance_url, client.auth_mode(), &self.id)?;
             return web::open_url(&url, self.web.print);
         }
+        let api = ConfluenceApi::new(client);
+        if self.rendered {
+            return run_read_rendered_content(
+                &api,
+                ConfluenceContentType::Page,
+                &self.id,
+                self.version,
+                self.out_file.as_deref(),
+                &instance_url,
+            )
+            .await;
+        }
         run_read_content(
-            &ConfluenceApi::new(client),
+            &api,
             ConfluenceContentType::Page,
             &self.id,
             self.version,
@@ -68,6 +87,29 @@ impl ReadCommand {
         )
         .await
     }
+}
+
+/// Fetches `content_type` content `id` as Confluence renders it, at historical
+/// `version` if one is given, and outputs it to `out_file` (or stdout) as a
+/// read-only document. When the ID is the other type's, the error names the
+/// command that reads it.
+pub(super) async fn run_read_rendered_content(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    version: Option<u32>,
+    out_file: Option<&str>,
+    instance_url: &str,
+) -> Result<()> {
+    let content = api.get_rendered_content(content_type, id, version).await;
+    let content = api
+        .hint_content_type(content, content_type, id, READ_CLI)
+        .await?;
+    output_text(&content.to_document(instance_url)?, out_file)?;
+    if let Some(path) = out_file {
+        eprintln!("Saved to: {path}");
+    }
+    Ok(())
 }
 
 /// Fetches `content_type` content `id`, at historical `version` if one is
@@ -96,6 +138,7 @@ pub(super) async fn run_read_content(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::await_holding_lock)]
 mod tests {
     use super::*;
+    use crate::test_support::{assert_rendered_macros, mount_rendered, RENDERED_MACRO_HTML};
 
     #[test]
     fn read_command_struct_fields() {
@@ -106,6 +149,7 @@ mod tests {
             format: ContentFormat::Jfm,
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            rendered: false,
         };
         assert_eq!(cmd.id, "12345");
         assert_eq!(cmd.out_file.as_deref(), Some("page.md"));
@@ -122,6 +166,7 @@ mod tests {
             format: ContentFormat::Adf,
             version: Some(3),
             web: crate::cli::atlassian::web::WebArgs::default(),
+            rendered: false,
         };
         assert_eq!(cmd.id, "99999");
         assert!(cmd.out_file.is_none());
@@ -189,6 +234,7 @@ mod tests {
             format: ContentFormat::Jfm,
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            rendered: false,
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -207,6 +253,7 @@ mod tests {
             format: ContentFormat::Jfm,
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            rendered: false,
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -231,6 +278,7 @@ mod tests {
             format: ContentFormat::Jfm,
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            rendered: false,
         };
         let result = cmd.execute().await;
         clear_atlassian_env();
@@ -260,6 +308,7 @@ mod tests {
             format: ContentFormat::Jfm,
             version: Some(3),
             web: crate::cli::atlassian::web::WebArgs::default(),
+            rendered: false,
         };
         let result = cmd.execute().await;
         clear_atlassian_env();
@@ -297,6 +346,103 @@ mod tests {
                 assert_eq!(err.to_string(), other_type_hint("777", asked, READ_CLI));
                 assert_other_type_probed(&server, "777", asked).await;
             }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_command_execute_rendered_writes_the_macro_output() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        for version in [None, Some(3)] {
+            let server = wiremock::MockServer::start().await;
+            mount_rendered(
+                &server,
+                ConfluenceContentType::Page,
+                version,
+                RENDERED_MACRO_HTML,
+            )
+            .await;
+            let temp_dir = tempfile::tempdir().unwrap();
+            let out_path = temp_dir.path().join("rendered.md");
+
+            set_atlassian_env(&server.uri());
+            let cmd = ReadCommand {
+                id: "12345".to_string(),
+                out_file: Some(out_path.to_str().unwrap().to_string()),
+                output: None,
+                format: ContentFormat::Jfm,
+                version,
+                web: crate::cli::atlassian::web::WebArgs::default(),
+                rendered: true,
+            };
+            let result = cmd.execute().await;
+            clear_atlassian_env();
+            assert!(result.is_ok(), "{result:?}");
+
+            assert_rendered_macros(&std::fs::read_to_string(&out_path).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rendered_read_goes_to_stdout_or_fails_with_its_destination() {
+        use crate::atlassian::client::AtlassianClient;
+
+        let server = wiremock::MockServer::start().await;
+        mount_rendered(&server, ConfluenceContentType::Page, None, "<p>x</p>").await;
+        let api = ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
+        let read = |out_file| {
+            run_read_rendered_content(
+                &api,
+                ConfluenceContentType::Page,
+                "12345",
+                None,
+                out_file,
+                "https://example.atlassian.net",
+            )
+        };
+
+        read(None).await.unwrap();
+        let error = read(Some("/nonexistent_zxq/out.md")).await.unwrap_err();
+        assert!(error.to_string().contains("/nonexistent_zxq"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_rendered_read_of_the_other_types_id_names_the_command_that_reads_it() {
+        use crate::atlassian::client::AtlassianClient;
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let server = wiremock::MockServer::start().await;
+            mount_read_as_the_other_type(&server, "777", asked).await;
+            let api =
+                ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
+            let err = run_read_rendered_content(&api, asked, "777", None, None, &server.uri())
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), other_type_hint("777", asked, READ_CLI));
+            assert_other_type_probed(&server, "777", asked).await;
+        }
+    }
+
+    #[test]
+    fn rendered_is_a_flag_that_excludes_a_format_and_the_browser() {
+        let command = ReadCommand::try_parse_from(["read", "1", "--rendered"]).unwrap();
+        assert!(command.rendered);
+        assert!(!ReadCommand::try_parse_from(["read", "1"]).unwrap().rendered);
+        for other in [
+            &["--format", "jfm"][..],
+            &["--format", "adf"],
+            &["--web"],
+            &["--web", "--print"],
+        ] {
+            let error =
+                ReadCommand::try_parse_from(["read", "1", "--rendered"].iter().chain(other))
+                    .err()
+                    .unwrap();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
     }
 }

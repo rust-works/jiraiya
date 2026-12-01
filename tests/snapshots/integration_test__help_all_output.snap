@@ -106,7 +106,7 @@ Usage: confluence [OPTIONS] <COMMAND>
 
 Commands:
   comment      Manages comments on a Confluence page or blog post
-  read         Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
+  read         Fetches a Confluence page and outputs it as JFM markdown, ADF JSON or, with `--rendered`, as it shows (mirrors the `confluence_read` MCP tool)
   open         Opens a Confluence page or blog post in the web browser, or prints its URL
   write        Pushes content to a Confluence page (mirrors the `confluence_write` MCP tool)
   patch        Edits one section of a Confluence page in place (mirrors the `confluence_patch` MCP tool)
@@ -263,7 +263,7 @@ Usage: blog <COMMAND>
 
 Commands:
   list     Lists blog posts in a space or across the site (mirrors the `confluence_blog_list` MCP tool)
-  read     Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool)
+  read     Fetches a blog post and outputs it as JFM markdown, ADF JSON or, with `--rendered`, as it shows (mirrors the `confluence_blog_read` MCP tool)
   edit     Interactive fetch-edit-push cycle for a blog post
   write    Pushes content to a blog post (mirrors the `confluence_blog_write` MCP tool)
   patch    Edits one section of a blog post in place (mirrors the `confluence_blog_patch` MCP tool)
@@ -398,9 +398,9 @@ Options:
 
 ================================================================================
 
-jiraiya confluence blog read - Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool)
+jiraiya confluence blog read - Fetches a blog post and outputs it as JFM markdown, ADF JSON or, with `--rendered`, as it shows (mirrors the `confluence_blog_read` MCP tool)
 
-Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool)
+Fetches a blog post and outputs it as JFM markdown, ADF JSON or, with `--rendered`, as it shows (mirrors the `confluence_blog_read` MCP tool)
 
 Usage: read [OPTIONS] <ID>
 
@@ -413,6 +413,7 @@ Options:
       --version <VERSION>  Read a specific historical version instead of the current head (e.g. `--version 3`). Confluence stores each version as an immutable snapshot; omit for the latest. `confluence history --blog` lists them
       --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
       --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
+      --rendered           Output the blog post as it shows, with its macros (includes, excerpts, the table of contents, Jira issues and so on) expanded by Confluence, as readable markdown. The output is read-only: no command writes it back
   -h, --help               Print help (see more with '--help')
 
 
@@ -1201,9 +1202,9 @@ Options:
 
 ================================================================================
 
-jiraiya confluence read - Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
+jiraiya confluence read - Fetches a Confluence page and outputs it as JFM markdown, ADF JSON or, with `--rendered`, as it shows (mirrors the `confluence_read` MCP tool)
 
-Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
+Fetches a Confluence page and outputs it as JFM markdown, ADF JSON or, with `--rendered`, as it shows (mirrors the `confluence_read` MCP tool)
 
 Usage: read [OPTIONS] <ID>
 
@@ -1216,6 +1217,7 @@ Options:
       --version <VERSION>  Read a specific historical version instead of the current head (e.g. `--version 3`). Confluence stores each version as an immutable snapshot; omit for the latest
       --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
       --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
+      --rendered           Output the page as it shows, with its macros (includes, excerpts, the table of contents, Jira issues and so on) expanded by Confluence, as readable markdown. The output is read-only: no command writes it back
   -h, --help               Print help (see more with '--help')
 
 

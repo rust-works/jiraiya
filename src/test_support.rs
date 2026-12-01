@@ -373,6 +373,103 @@ pub(crate) async fn put_bodies(server: &wiremock::MockServer) -> Vec<serde_json:
         .collect()
 }
 
+/// The `export_view` HTML of a page with an include and a Jira issues macro,
+/// shaped as Confluence renders them (issue #448).
+pub(crate) const RENDERED_MACRO_HTML: &str = r#"<style type='text/css'>/*<![CDATA[*/
+div.toc ul {list-style: disc;}
+/*]]>*/</style><div class='toc-macro'><ul class='toc-indentation'>
+<li><a href='#Page-Included'>Included</a></li></ul></div>
+<h1 id="Page-Included">Included</h1>
+<p>Text from the included page.</p>
+<div id="refresh-module-1" class="confluence-jim-macro refresh-module-id jira-table " >
+  <p>
+    <div id="jira-issues-1" class="jira-issues">
+      <table class="aui"><tbody>
+        <tr></tr>
+        <tr><th><span>Key</span></th><th><span>Summary</span></th><th><span>Status</span></th></tr>
+        <tr class="rowNormal">
+          <td nowrap="true">
+              <a href="https://example.atlassian.net/browse/PROJ-123">PROJ-123</a>
+          </td>
+          <td>
+              <a href="https://example.atlassian.net/browse/PROJ-123">
+                  An issue the macro lists
+              </a>
+          </td>
+          <td><span class="aui-lozenge">
+              To Do
+          </span></td>
+        </tr>
+      </tbody></table>
+    </div>
+  </p>
+</div>
+<script>window.tracked = true;</script>"#;
+
+/// Mounts `content_type` content 12345 and its space, answering the rendered
+/// read (`body-format=export_view`, at `version` if one is given) with `html`.
+pub(crate) async fn mount_rendered(
+    server: &wiremock::MockServer,
+    content_type: crate::atlassian::confluence_types::ConfluenceContentType,
+    version: Option<u32>,
+    html: &str,
+) {
+    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+    let content = wiremock::Mock::given(method("GET"))
+        .and(path(format!(
+            "/wiki/api/v2/{}/12345",
+            content_type.collection()
+        )))
+        .and(query_param("body-format", "export_view"));
+    let content = match version {
+        Some(version) => content.and(query_param("version", version.to_string())),
+        None => content.and(query_param_is_missing("version")),
+    };
+    content
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345",
+                "title": "Rendered Page",
+                "status": "current",
+                "spaceId": "98",
+                "parentId": "100",
+                "version": {"number": version.unwrap_or(4)},
+                "body": {"export_view": {"representation": "export_view", "value": html}}
+            })),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/spaces/98"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "SPACE"})),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Asserts that `document`, the rendered view of [`RENDERED_MACRO_HTML`],
+/// holds the output of its macros and nothing of its scripts and styles.
+#[track_caller]
+pub(crate) fn assert_rendered_macros(document: &str) {
+    for wanted in [
+        "type: confluence-rendered",
+        "read_only: true",
+        "<!-- jiraiya:rendered-read-only",
+        "- Included\n",
+        "Text from the included page.",
+        "| Key | Summary | Status |",
+        "[PROJ-123](https://example.atlassian.net/browse/PROJ-123)",
+        "An issue the macro lists",
+        "To Do",
+    ] {
+        assert!(document.contains(wanted), "{wanted:?} not in:\n{document}");
+    }
+    for unwanted in ["list-style", "tracked", "<div", "<table"] {
+        assert!(!document.contains(unwanted), "{unwanted:?} in:\n{document}");
+    }
+}
+
 /// A body with an `Install` and a `Usage` section, for the section edits of
 /// issue #444.
 pub(crate) fn sectioned_body() -> serde_json::Value {

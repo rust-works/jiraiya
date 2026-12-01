@@ -28,6 +28,7 @@ use crate::atlassian::confluence_api::{
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
+use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
@@ -90,6 +91,13 @@ pub struct ConfluenceReadParams {
     /// posted a comment.
     #[serde(default)]
     pub version: Option<u32>,
+    /// Return the page as it shows instead of its source: macros (includes,
+    /// excerpts, the table of contents, Jira issues and so on) are expanded by
+    /// Confluence and the result is readable markdown. Read-only: no tool
+    /// writes it back, so read without it to edit. Cannot be combined with
+    /// `format`. Defaults to false.
+    #[serde(default)]
+    pub rendered: Option<bool>,
 }
 
 /// Parameters for the `confluence_read_to_file` tool: those of
@@ -1330,6 +1338,43 @@ pub(super) fn parse_format(raw: Option<&str>) -> Result<ContentFormat> {
     }
 }
 
+/// What a read tool returns of a page or blog post.
+#[derive(Debug, Clone)]
+pub(super) enum ReadAs {
+    /// Its source, which a write takes back.
+    Source(ContentFormat),
+    /// It as it shows, with its macros expanded: read-only.
+    Rendered,
+}
+
+impl From<ContentFormat> for ReadAs {
+    fn from(format: ContentFormat) -> Self {
+        Self::Source(format)
+    }
+}
+
+/// Parses a read tool's `format` and `rendered` params, which exclude each
+/// other.
+pub(super) fn parse_read_as(format: Option<&str>, rendered: Option<bool>) -> Result<ReadAs> {
+    if rendered != Some(true) {
+        return parse_format(format).map(ReadAs::Source);
+    }
+    if format.is_some() {
+        anyhow::bail!("`rendered` cannot be combined with `format`: it is always markdown");
+    }
+    Ok(ReadAs::Rendered)
+}
+
+/// The answer of an inline read. A source document goes back whole, since a
+/// write of part of it would delete the rest. A rendered view is never written
+/// back, so it takes the usual response cap.
+pub(super) fn read_result(read_as: &ReadAs, text: String) -> CallToolResult {
+    match read_as {
+        ReadAs::Source(_) => whole_document_result(text),
+        ReadAs::Rendered => build_truncated_result(text),
+    }
+}
+
 /// Renders a [`ContentItem`] as either JFM markdown or pretty ADF JSON.
 fn render_content_item(
     item: &ContentItem,
@@ -2475,6 +2520,12 @@ impl JiraiyaServer {
                        stateful nodes — preserve them verbatim when editing so a later `confluence_write` \
                        does not detach those comments. Pass format=\"adf\" for the raw ADF JSON \
                        (the on-the-wire document model) only when you need exact node structure. \
+                       Pass `rendered: true` to see what the page shows, with macros (include, \
+                       excerpt-include, table of contents, Jira issues and others) expanded by \
+                       Confluence into readable markdown: a read-only document that no write \
+                       accepts, cut off at the response size limit. A few macros Confluence fills \
+                       in only in a browser (a single Jira issue's details, the page tree) are \
+                       named as not rendered. \
                        Pass `version` to read a specific historical version (an immutable snapshot) instead \
                        of the current head — useful for seeing what a reviewer was reading when they \
                        commented. The whole document is returned inline; for a page too large for \
@@ -2498,18 +2549,19 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceReadParams>,
     ) -> Result<CallToolResult, McpError> {
-        let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
-        let rendered = run_confluence_read(&params.id, format, None, params.version)
+        let read_as =
+            parse_read_as(params.format.as_deref(), params.rendered).map_err(tool_error)?;
+        let text = run_confluence_read(&params.id, read_as.clone(), None, params.version)
             .await
             .map_err(tool_error)?;
-        Ok(whole_document_result(rendered))
+        Ok(read_result(&read_as, text))
     }
 
     /// Tool: fetch a Confluence page into a local file.
     #[tool(
-        description = "Fetch a Confluence page as `confluence_read` does (same `id`, `format` \
-                       and `version`) and write it to the local file `output_file` instead of \
-                       returning it, for a page too large to return inline. Returns a short \
+        description = "Fetch a Confluence page as `confluence_read` does (same `id`, `format`, \
+                       `version` and `rendered`) and write it to the local file `output_file` \
+                       instead of returning it, for a page too large to return inline. Returns a short \
                        YAML summary (path/bytes/format, with the absolute path written); the \
                        assistant can then read the file with offset/limit, and send it back \
                        with `confluence_write`'s `content_path`. A leading `~` in \
@@ -2529,12 +2581,13 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceReadToFileParams>,
     ) -> Result<CallToolResult, McpError> {
-        let format = parse_format(params.read.format.as_deref()).map_err(tool_error)?;
+        let read_as = parse_read_as(params.read.format.as_deref(), params.read.rendered)
+            .map_err(tool_error)?;
         let output_file =
             prepare_output_file(&params.output_file, params.overwrite).map_err(tool_error)?;
         let summary = run_confluence_read(
             &params.read.id,
-            format,
+            read_as,
             Some(&output_file),
             params.read.version,
         )
@@ -4561,45 +4614,57 @@ async fn folder_restore_text(
 
 async fn run_confluence_read(
     id: &str,
-    format: ContentFormat,
+    read_as: impl Into<ReadAs>,
     output_file: Option<&OutputFile>,
     version: Option<u32>,
 ) -> Result<String> {
     read_content(
         ConfluenceContentType::Page,
         id,
-        format,
+        read_as,
         output_file,
         version,
     )
     .await
 }
 
-/// Reads a page or blog post, at historical `version` if one is given.
+/// Reads a page or blog post, at historical `version` if one is given, as its
+/// source in a format or as Confluence renders it.
 pub(super) async fn read_content(
     content_type: ConfluenceContentType,
     id: &str,
-    format: ContentFormat,
+    read_as: impl Into<ReadAs>,
     output_file: Option<&OutputFile>,
     version: Option<u32>,
 ) -> Result<String> {
     let (client, instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
-    let item = match version {
-        Some(v) => api.get_content_at_version(content_type, id, v).await,
-        None => api.content(content_type).get_content(id).await,
-    };
     let hint = if output_file.is_some() {
         READ_TO_FILE_MCP
     } else {
         READ_MCP
     };
-    let item = api.hint_content_type(item, content_type, id, hint).await?;
-    let label = format_label(&format);
-    let rendered = render_content_item(&item, format, &instance_url)?;
+    let (text, label) = match read_as.into() {
+        ReadAs::Source(format) => {
+            let item = match version {
+                Some(v) => api.get_content_at_version(content_type, id, v).await,
+                None => api.content(content_type).get_content(id).await,
+            };
+            let item = api.hint_content_type(item, content_type, id, hint).await?;
+            let label = format_label(&format);
+            (render_content_item(&item, format, &instance_url)?, label)
+        }
+        ReadAs::Rendered => {
+            let content = api.get_rendered_content(content_type, id, version).await;
+            let content = api
+                .hint_content_type(content, content_type, id, hint)
+                .await?;
+            (content.to_document(&instance_url)?, "rendered")
+        }
+    };
     match output_file {
-        Some(output) => output.write_yaml(&rendered, label),
-        None => Ok(rendered),
+        Some(output) => output.write_yaml(&text, label),
+        None => Ok(text),
     }
 }
 
@@ -4763,6 +4828,8 @@ pub(super) async fn create_content(
 /// does not read: its `parent_id`, `space_key` and `title` would be dropped
 /// without a word (issue #277). A `document` is resolved from its frontmatter.
 fn refuse_frontmatter_in_content(content: &str) -> Result<()> {
+    // Not to be sent as `document` either.
+    refuse_rendered(content)?;
     if declares_jfm_frontmatter(content) {
         anyhow::bail!(
             "`content` opens with a JFM frontmatter block, which `content` does not read: pass \
@@ -7604,6 +7671,7 @@ mod tests {
             id: "12345".to_string(),
             format: Some("xml".to_string()),
             version: None,
+            rendered: None,
         };
         let result = server.confluence_read(Parameters(params)).await;
         let err = result.unwrap_err();
@@ -7627,6 +7695,7 @@ mod tests {
                 id: "12345".to_string(),
                 format: Some("jfm".to_string()),
                 version: None,
+                rendered: None,
             }))
             .await
             .unwrap();
@@ -7647,6 +7716,7 @@ mod tests {
             id: "12345".to_string(),
             format: None,
             version: None,
+            rendered: None,
         };
 
         let result = make_server()
@@ -7678,6 +7748,7 @@ mod tests {
                     id: "12345".to_string(),
                     format: Some("xml".to_string()),
                     version: None,
+                    rendered: None,
                 },
                 output_file: tmp.path().join("page.md").to_str().unwrap().to_string(),
                 overwrite: None,
@@ -7707,6 +7778,7 @@ mod tests {
                     id: "12345".to_string(),
                     format: None,
                     version: None,
+                    rendered: None,
                 },
                 output_file: out_path.to_str().unwrap().to_string(),
                 overwrite: None,
@@ -15868,5 +15940,257 @@ mod tests {
                 assert_other_type_probed(&server, "777", asked).await;
             }
         }
+    }
+
+    // ── rendered reads (issue #448) ─────────────────────────────────
+
+    #[test]
+    fn rendered_and_format_exclude_each_other() {
+        assert!(matches!(
+            parse_read_as(None, Some(true)).unwrap(),
+            ReadAs::Rendered
+        ));
+        for rendered in [None, Some(false)] {
+            assert!(matches!(
+                parse_read_as(Some("adf"), rendered).unwrap(),
+                ReadAs::Source(ContentFormat::Adf)
+            ));
+        }
+        assert!(parse_read_as(Some("xml"), None).is_err());
+        for format in ["jfm", "adf"] {
+            let error = parse_read_as(Some(format), Some(true)).unwrap_err();
+            assert!(error.to_string().contains("cannot be combined"), "{error}");
+        }
+    }
+
+    /// A rendered read answers inline, up to the response cap, and
+    /// `confluence_read_to_file` writes all of it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_read_rendered_returns_the_macro_output_and_is_capped() {
+        use crate::test_support::{
+            assert_rendered_macros, mount_rendered, HomeGuard, RENDERED_MACRO_HTML,
+        };
+        // Holds the environment lock, as `env_lock` does.
+        let home = HomeGuard::new();
+        let srv = wiremock::MockServer::start().await;
+        mount_rendered(
+            &srv,
+            ConfluenceContentType::Page,
+            Some(2),
+            RENDERED_MACRO_HTML,
+        )
+        .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let params = || -> ConfluenceReadParams {
+            serde_json::from_value(
+                serde_json::json!({"id": "12345", "rendered": true, "version": 2}),
+            )
+            .unwrap()
+        };
+        let out_path = home.path().join("rendered.md");
+
+        let inline = make_server()
+            .confluence_read(Parameters(params()))
+            .await
+            .unwrap();
+        let summary = make_server()
+            .confluence_read_to_file(Parameters(ConfluenceReadToFileParams {
+                read: params(),
+                output_file: out_path.to_str().unwrap().to_string(),
+                overwrite: None,
+            }))
+            .await
+            .unwrap();
+
+        assert_eq!(inline.content.len(), 1);
+        let text = &inline.content[0].as_text().unwrap().text;
+        assert_rendered_macros(text);
+        let summary = &summary.content[0].as_text().unwrap().text;
+        assert!(summary.contains("format: rendered"), "{summary}");
+        assert_eq!(&std::fs::read_to_string(&out_path).unwrap(), text);
+
+        // Under a cap, the inline answer is cut and says so; the file is whole.
+        std::fs::create_dir_all(home.path().join(".jiraiya")).unwrap();
+        std::fs::write(
+            home.path().join(".jiraiya/settings.json"),
+            r#"{"mcp": {"max_response_bytes": 100}}"#,
+        )
+        .unwrap();
+        let capped = make_server()
+            .confluence_read(Parameters(params()))
+            .await
+            .unwrap();
+        make_server()
+            .confluence_read_to_file(Parameters(ConfluenceReadToFileParams {
+                read: params(),
+                output_file: out_path.to_str().unwrap().to_string(),
+                overwrite: Some(true),
+            }))
+            .await
+            .unwrap();
+
+        assert_eq!(capped.content.len(), 2);
+        let body = &capped.content[0].as_text().unwrap().text;
+        assert!(body.ends_with("[output truncated]"), "{body}");
+        assert!(
+            body.starts_with("---\ntype: confluence-rendered\n"),
+            "{body}"
+        );
+        assert!(capped.content[1]
+            .as_text()
+            .unwrap()
+            .text
+            .contains(r#""truncated":true"#));
+        assert_eq!(&std::fs::read_to_string(&out_path).unwrap(), text);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_rendered_read_refuses_a_format_and_names_the_other_types_tool() {
+        let _lock = env_lock();
+        for tool_params in [
+            serde_json::json!({"id": "12345", "rendered": true, "format": "jfm"}),
+            serde_json::json!({"id": "12345", "format": "xml"}),
+        ] {
+            let params: ConfluenceReadParams = serde_json::from_value(tool_params.clone()).unwrap();
+            let inline = make_server().confluence_read(Parameters(params)).await;
+            assert!(inline.is_err(), "{tool_params}");
+            let to_file = make_server()
+                .confluence_read_to_file(Parameters(ConfluenceReadToFileParams {
+                    read: serde_json::from_value(tool_params.clone()).unwrap(),
+                    output_file: "/nonexistent_zxq/never.md".to_string(),
+                    overwrite: None,
+                }))
+                .await;
+            assert!(
+                !to_file.unwrap_err().message.contains("nonexistent_zxq"),
+                "{tool_params}"
+            );
+        }
+
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            for to_file in [false, true] {
+                let server = wiremock::MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let _env = EnvGuard::set(&server.uri());
+                let output =
+                    OutputFile::prepare(dir.path().join("out.md").to_str().unwrap(), false)
+                        .unwrap();
+
+                let error = read_content(
+                    asked,
+                    "777",
+                    ReadAs::Rendered,
+                    to_file.then_some(&output),
+                    None,
+                )
+                .await
+                .unwrap_err();
+
+                let hint = if to_file { READ_TO_FILE_MCP } else { READ_MCP };
+                assert_eq!(error.to_string(), other_type_hint("777", asked, hint));
+                assert_other_type_probed(&server, "777", asked).await;
+            }
+        }
+    }
+
+    /// Every tool that takes a body refuses a rendered read of one, whole or
+    /// without its frontmatter, before sending anything.
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_confluence_tool_writes_a_rendered_read() {
+        use crate::atlassian::confluence_rendered::RenderedContent;
+        use crate::mcp::patch_tools::ConfluencePatchParams;
+
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&srv.uri());
+        let document = RenderedContent {
+            content_type: ConfluenceContentType::Page,
+            id: "12345".to_string(),
+            title: "Title".to_string(),
+            space_key: "SPACE".to_string(),
+            status: "current".to_string(),
+            version: Some(1),
+            parent_id: None,
+            html: "<p>Included text</p>".to_string(),
+        }
+        .to_document(&srv.uri())
+        .unwrap();
+        let body = document.split_once("\n---\n").unwrap().1.to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rendered.md");
+        std::fs::write(&path, &document).unwrap();
+        let server = make_server();
+
+        fn params<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Parameters<T> {
+            Parameters(serde_json::from_value(value).unwrap())
+        }
+        #[track_caller]
+        fn refused(result: Result<CallToolResult, McpError>) {
+            let error = result.unwrap_err();
+            assert!(
+                error.message.contains("rendered, read-only view"),
+                "{}",
+                error.message
+            );
+        }
+        use serde_json::json;
+
+        for text in [&document, &body] {
+            for dry_run in [false, true] {
+                refused(
+                    server
+                        .confluence_write(params(
+                            json!({"id": "12345", "content": text, "dry_run": dry_run}),
+                        ))
+                        .await,
+                );
+                refused(
+                    server
+                        .confluence_create(params(json!({
+                            "space_key": "SPACE", "title": "New", "content": text,
+                            "dry_run": dry_run
+                        })))
+                        .await,
+                );
+                refused(
+                    server
+                        .confluence_create(params(json!({"document": text, "dry_run": dry_run})))
+                        .await,
+                );
+            }
+            refused(
+                server
+                    .confluence_write(params(
+                        json!({"id": "12345", "content": text, "format": "adf"}),
+                    ))
+                    .await,
+            );
+            refused(
+                server
+                    .confluence_comment_add(params(json!({"id": "12345", "content": text})))
+                    .await,
+            );
+            refused(
+                server
+                    .confluence_patch(params::<ConfluencePatchParams>(json!({
+                        "id": "12345", "section": "Included", "content": text
+                    })))
+                    .await,
+            );
+        }
+        refused(
+            server
+                .confluence_write(params(
+                    json!({"id": "12345", "content_path": path.to_str().unwrap()}),
+                ))
+                .await,
+        );
+
+        let sent = srv.received_requests().await.unwrap();
+        assert!(sent.is_empty(), "{sent:?}");
     }
 }
