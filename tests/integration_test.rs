@@ -150,6 +150,57 @@ fn binary_warns_of_attributes_a_block_image_and_attribute_line_ignore() {
     assert!(stdout.contains("\"align\":\"center\""), "{stdout}");
 }
 
+/// The warning for `**Note: **text`.
+const LITERAL_NOTE_WARNING: &str =
+    "warning: Left `**` as text in `**Note: **text`, where it does not make bold: spaces and \
+     punctuation just inside it can stop it pairing, so move them outside; if it is meant as \
+     text, write `\\*\\*` or use a code span\n";
+
+#[test]
+fn binary_warns_of_delimiters_left_as_text() {
+    // Issue #564: asterisks which look meant as bold, and are left as text,
+    // are a `warning:` line; ordinary ones are not.
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.md");
+    std::fs::write(&input, "**Note: **text\n\na * b * c and `**x **`\n").unwrap();
+    let output = jiraiya_unlogged()
+        .env_remove("RUST_LOG")
+        .args(["convert", "to-adf", "--compact"])
+        .arg(&input)
+        .output()
+        .expect("failed to run binary");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr, LITERAL_NOTE_WARNING);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("**Note: **text"), "{stdout}");
+}
+
+#[test]
+fn binary_dry_run_warns_of_delimiters_left_as_text() {
+    // Issue #564: a dry run of a write says so too, here without credentials.
+    let home = tempfile::tempdir().unwrap();
+    let input = home.path().join("page.md");
+    std::fs::write(
+        &input,
+        "---\ntype: confluence\ninstance: https://example.atlassian.net\npage_id: \"123456\"\n\
+         title: T\nspace_key: SPACE\n---\n\n**Note: **text\n",
+    )
+    .unwrap();
+    let output = jiraiya_unlogged()
+        .env_clear()
+        .env("JIRAIYA_LOG_DISABLE", "1")
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .args(["confluence", "write", "123456", "--dry-run"])
+        .arg(&input)
+        .output()
+        .expect("failed to run binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.starts_with(LITERAL_NOTE_WARNING), "{stderr}");
+}
+
 #[test]
 fn binary_version_flag_succeeds() {
     let output = jiraiya_unlogged()

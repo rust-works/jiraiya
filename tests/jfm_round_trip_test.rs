@@ -11,6 +11,7 @@ use jiraiya::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use jiraiya::atlassian::adf_schema::{validate_document, AdfSchemaViolation};
 use jiraiya::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use jiraiya::atlassian::convert::{adf_to_markdown, markdown_to_adf};
+use jiraiya::atlassian::warnings;
 use serde_json::json;
 
 /// A way of placing a block inside a document.
@@ -152,13 +153,22 @@ fn document(content: Vec<AdfNode>) -> AdfDocument {
     doc
 }
 
-/// Renders and re-parses `doc`, returning a description of any difference.
+/// Renders and re-parses `doc`, returning a description of any difference, or
+/// of any warning: what the writer writes loses nothing, and none of it is a
+/// delimiter left as text that looks meant as bold (rust-works/jiraiya#564).
 fn round_trip_difference(doc: &AdfDocument) -> Option<String> {
-    let jfm = adf_to_markdown(doc).unwrap();
-    let parsed = match markdown_to_adf(&jfm) {
+    let ((jfm, parsed), warned) = warnings::collect_sync(|| {
+        let jfm = adf_to_markdown(doc).unwrap();
+        let parsed = markdown_to_adf(&jfm);
+        (jfm, parsed)
+    });
+    let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(err) => return Some(format!("JFM:\n{jfm}\nfailed to parse: {err}")),
     };
+    if !warned.is_empty() {
+        return Some(format!("JFM:\n{jfm}\nwarned: {warned:?}"));
+    }
     (parsed != *doc).then(|| {
         format!(
             "JFM:\n{jfm}\nexpected: {}\n     got: {}",
