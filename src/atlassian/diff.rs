@@ -2396,24 +2396,20 @@ mod tests {
             );
             assert_eq!(diff.stats.blocks_reformatted, 1, "{expected}");
             assert_eq!(diff.stats.sections_modified, 1, "{expected}");
-            let changes: Vec<&String> = diff
-                .sections
-                .iter()
-                .flat_map(|s| &s.deltas)
-                .flat_map(|d| match d {
-                    NodeDelta::Formatting(f) => f.changes.iter(),
-                    other => panic!("expected only formatting, got {other:?}"),
-                })
-                .collect();
+            let deltas: Vec<&NodeDelta> = diff.sections.iter().flat_map(|s| &s.deltas).collect();
             assert!(
-                changes.iter().any(|c| c.contains(expected)),
-                "{expected}: {changes:?}"
+                matches!(deltas.as_slice(), [NodeDelta::Formatting(_)]),
+                "{expected}: {deltas:?}"
+            );
+            let delta = serde_json::to_string(&deltas).unwrap();
+            let named = serde_json::to_string(expected).unwrap();
+            assert!(
+                delta.contains(named.trim_matches('"')),
+                "{expected}: {delta}"
             );
             assert!(
-                changes
-                    .iter()
-                    .all(|c| !c.contains("__") && !c.contains("_parentId")),
-                "{changes:?}"
+                !delta.contains("__") && !delta.contains("_parentId"),
+                "{delta}"
             );
         }
     }
@@ -2436,12 +2432,11 @@ mod tests {
         );
         assert_eq!(diff.sections[0].change, ChangeKind::Modified);
         assert_eq!(diff.stats.blocks_reformatted, 1);
-        let NodeDelta::Formatting(f) = &diff.sections[0].deltas[0] else {
-            panic!("{:?}", diff.sections[0].deltas);
-        };
         assert_eq!(
-            f.changes,
-            ["extension parameters.macroParams.__bodyContent.value: \"<b>old</b>\" → \"<b>new</b>\""]
+            serde_json::to_value(&diff.sections[0].deltas).unwrap(),
+            json!([{"kind": "formatting", "node_type": "extension", "text": "", "changes": [
+                "extension parameters.macroParams.__bodyContent.value: \"<b>old</b>\" → \"<b>new</b>\""
+            ]}])
         );
     }
 
