@@ -616,12 +616,23 @@ async fn every_confirm_tool_runs_without_confirm() -> Result<()> {
         if properties.get("dry_run").is_some() {
             dry_runs += 1;
             args.insert("dry_run".to_string(), serde_json::json!(true));
+            mock.reset().await;
             let result = client
                 .call_tool(CallToolRequestParams::new(name.clone()).with_arguments(args))
                 .await?;
             let text = tool_call_text(&result);
             if text.contains("missing field") || text.contains("`confirm: true`") {
                 problems.push(format!("{name} dry run without confirm: refused: {text}"));
+            }
+            // A dry run may read (the delete dry runs read the item's status,
+            // which gets the 404 here), but it never writes.
+            let sent = mock.received_requests().await.unwrap_or_default();
+            if let Some(write) = sent.iter().find(|request| request.method.as_str() != "GET") {
+                problems.push(format!(
+                    "{name} dry run sent {} {}",
+                    write.method,
+                    write.url.path()
+                ));
             }
         }
     }
