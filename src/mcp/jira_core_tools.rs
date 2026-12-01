@@ -29,7 +29,7 @@ use crate::atlassian::custom_fields::{
 use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
 use crate::atlassian::jira_bulk::run_bulk_create;
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
-use crate::atlassian::jira_bulk_read::BulkOutcome;
+use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
 use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
 use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
@@ -40,7 +40,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
 use crate::cli::atlassian::jira::comment::{check_comment_edited, comment_added_message};
-use crate::cli::atlassian::jira::read::{dedupe_keys, issue_adf_value};
+use crate::cli::atlassian::jira::read::{dedupe_keys, issue_adf_value, render_jfm};
 use crate::cli::atlassian::jira::transition::TransitionComment;
 use crate::cli::atlassian::jira::visibility::Caller;
 
@@ -694,27 +694,38 @@ async fn run_jira_read_many(
     }
     let selected = !matches!(selection, FieldSelection::Standard);
     let entries = client.bulk_fetch_issues(&keys, selection).await?;
-    let mut items = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let (content, error) = match entry.outcome {
-            BulkOutcome::Read(issue) => {
-                let content = match format {
-                    ReadFormat::Jfm => issue_to_jfm_document(&issue, instance_url)?.render()?,
-                    ReadFormat::Adf => {
-                        serde_json::to_string_pretty(&issue_adf_value(&issue, selected))
-                            .context("Failed to serialize ADF JSON")?
-                    }
-                };
-                (Some(content), None)
+    let rendered: Vec<BulkEntry<String>> = match format {
+        ReadFormat::Jfm => render_jfm(entries, instance_url),
+        ReadFormat::Adf => entries
+            .into_iter()
+            .map(|entry| {
+                Ok(BulkEntry {
+                    outcome: match entry.outcome {
+                        BulkOutcome::Read(issue) => BulkOutcome::Read(
+                            serde_json::to_string_pretty(&issue_adf_value(&issue, selected))
+                                .context("Failed to serialize ADF JSON")?,
+                        ),
+                        BulkOutcome::Failed(error) => BulkOutcome::Failed(error),
+                    },
+                    key: entry.key,
+                })
+            })
+            .collect::<Result<_>>()?,
+    };
+    let items: Vec<ReadManyItem> = rendered
+        .into_iter()
+        .map(|entry| {
+            let (content, error) = match entry.outcome {
+                BulkOutcome::Read(content) => (Some(content), None),
+                BulkOutcome::Failed(error) => (None, Some(error)),
+            };
+            ReadManyItem {
+                key: entry.key,
+                content,
+                error,
             }
-            BulkOutcome::Failed(error) => (None, Some(error)),
-        };
-        items.push(ReadManyItem {
-            key: entry.key,
-            content,
-            error,
-        });
-    }
+        })
+        .collect();
     yaml_result(&items)
 }
 
@@ -2761,6 +2772,39 @@ mod tests {
             serde_json::from_str(items[0]["content"].as_str().unwrap()).unwrap();
         assert_eq!(fields["customfield_10001"], 5);
         assert_eq!(fields["description"]["type"], "doc");
+    }
+
+    #[tokio::test]
+    async fn run_jira_read_many_fails_an_issue_it_cannot_render_alone() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{
+                    "id": "10001",
+                    "key": "PROJ-1",
+                    "fields": {"summary": "Broken", "description": {"type": "doc", "content": "x"}}
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        let yaml = run_jira_read_many(
+            &client,
+            "https://example.atlassian.net",
+            &["PROJ-1".to_string()],
+            &ReadFormat::Jfm,
+            FieldSelection::Standard,
+        )
+        .await
+        .unwrap();
+        let items: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        let error = items[0]["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("the issue was read but could not be rendered as JFM"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
