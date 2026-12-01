@@ -27,9 +27,18 @@ Source artefacts for the code-generated ADF schema table (issue #732).
    This rewrites `src/atlassian/adf_schema/generated.rs`.
 5. Update `SCHEMA_VERSION` (`<npm-version>-<refresh-date>`) and
    `UPSTREAM_TARBALL_SHA256` in `src/atlassian/adf_schema.rs` to match the
-   new provenance. Review the full JSON diff, not just parent/child atoms;
-   attribute and mark constraints can change without content-model drift.
-   Update `CONTENT_ENTRIES` only if the content rules have changed.
+   new provenance. The `adf-schema-drift` report lists the attribute and
+   allowed-mark differences between the vendored and the new `full.json`
+   (attribute and mark constraints can change without content-model drift);
+   carry them into `src/atlassian/adf_attr_schema.rs` and
+   `src/atlassian/adf_mark_schema.rs`, and review the JSON of any definition
+   it lists under "Other changes". Update `CONTENT_ENTRIES` only if the
+   content rules have changed.
+
+   When the report says the schema content is unchanged (a version-only
+   bump), only the provenance is stale: `full.json` and `generated.rs`'s
+   allowed-children table stay as they are. The drift job does not open an
+   issue for that case; the next schema change refreshes the provenance.
 6. Run the consistency test:
    ```
    cargo test --lib atlassian::adf_schema
