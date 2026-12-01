@@ -1237,7 +1237,7 @@ mod tests {
                 missing: Vec::new(),
                 profile: None,
                 nothing_set: true,
-                process_env: true,
+                ignored: Vec::new(),
             }
             .into(),
         ] {

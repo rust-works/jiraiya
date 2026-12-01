@@ -37,8 +37,9 @@ pub struct Cli {
     /// the process environment and the base `env` map are ignored for them, so
     /// one site's token is never paired with another site. `--instance` may
     /// still pick the site, but only the profile's own (or, for a Cloud API
-    /// token, another Cloud site). Overrides `JIRAIYA_PROFILE`. An unknown name
-    /// is a hard error listing the known profiles.
+    /// token, another Cloud site). Overrides `JIRAIYA_PROFILE`, which selects a
+    /// profile the same way when the flag is absent. An unknown name is a hard
+    /// error listing the known profiles.
     #[arg(long, global = true, value_name = "NAME")]
     pub profile: Option<String>,
 
@@ -114,27 +115,34 @@ impl Cli {
         crate::utils::settings::Settings::load_or_warn_default()
     }
 
-    /// The selection `--profile` makes for this invocation, with the command's
-    /// `--instance`; `None` without `--profile`.
+    /// The selection `--profile` (or, without it, `JIRAIYA_PROFILE` in `env`)
+    /// makes for this invocation, with the command's `--instance`; `None`
+    /// when neither names a profile (an empty `JIRAIYA_PROFILE` names none).
     ///
     /// It is run as the MCP server runs a tool call's `profile` and `instance`
     /// (rust-works/jiraiya#405, following rust-works/jiraiya#176): the profile
     /// reads its credential variables from its own `env` map alone, and an
-    /// instance must be the site of those credentials. Without `--profile`,
-    /// credentials resolve as before, the process environment first.
-    fn call_target(&self) -> Option<crate::atlassian::auth::CallTarget> {
-        self.profile
-            .as_ref()
-            .map(|profile| crate::atlassian::auth::CallTarget {
-                profile: Some(profile.clone()),
-                // A blank `--instance` is ignored, as without `--profile`.
-                instance: self
-                    .command
-                    .instance_flag()
-                    .map(str::trim)
-                    .filter(|url| !url.is_empty())
-                    .map(str::to_owned),
-            })
+    /// instance must be the site of those credentials. `JIRAIYA_PROFILE`
+    /// selects exactly as `--profile` does (rust-works/jiraiya#415). Without a
+    /// profile, credentials resolve as before, the process environment first.
+    fn call_target(
+        &self,
+        env: &impl crate::utils::env::EnvSource,
+    ) -> Option<crate::atlassian::auth::CallTarget> {
+        let profile = self
+            .profile
+            .clone()
+            .or_else(|| crate::utils::settings::active_profile_from(env))?;
+        Some(crate::atlassian::auth::CallTarget {
+            profile: Some(profile),
+            // A blank `--instance` is ignored, as without a profile.
+            instance: self
+                .command
+                .instance_flag()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_owned),
+        })
     }
 
     /// Executes the CLI command.
@@ -150,10 +158,19 @@ impl Cli {
             Self::load_settings_or_default,
         )?;
 
-        // An explicit `--profile` answers the credential variables itself
-        // (rust-works/jiraiya#405): `auth::load_credentials` honours the
-        // selection for every command run inside it.
-        let target = self.call_target();
+        // A selected profile answers the credential variables itself
+        // (rust-works/jiraiya#405, rust-works/jiraiya#415):
+        // `auth::load_credentials` honours the selection for every command
+        // run inside it. Say once what it ignores.
+        let env = crate::utils::env::SystemEnv;
+        let target = self.call_target(&env);
+        if let Some(profile) = target.as_ref().and_then(|t| t.profile.as_deref()) {
+            if let Some(warning) =
+                crate::atlassian::auth::ignored_credentials_warning(&env, profile)
+            {
+                tracing::warn!("{warning}");
+            }
+        }
 
         // What a conversion drops is printed as a `warning:` line (issue #162).
         let run = Box::pin(crate::atlassian::warnings::print_to_stderr(
@@ -516,7 +533,9 @@ mod tests {
     // ── `--profile` reads only its own credentials (rust-works/jiraiya#405) ──
 
     fn call_target_of(argv: &[&str]) -> Option<crate::atlassian::auth::CallTarget> {
-        Cli::try_parse_from(argv).unwrap().call_target()
+        Cli::try_parse_from(argv)
+            .unwrap()
+            .call_target(&crate::test_support::env::MapEnv::new())
     }
 
     #[test]
@@ -595,6 +614,33 @@ mod tests {
         ] {
             assert_eq!(call_target_of(argv), selected(instance), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn jiraiya_profile_selects_as_the_flag_does_and_the_flag_wins() {
+        use crate::atlassian::auth::CallTarget;
+        use crate::test_support::env::MapEnv;
+        let target_in =
+            |argv: &[&str], env: &MapEnv| Cli::try_parse_from(argv).unwrap().call_target(env);
+        let url = "https://x.atlassian.net";
+        let env = MapEnv::new().with(crate::utils::settings::PROFILE_ENV_VAR, "work");
+        assert_eq!(
+            target_in(&["jiraiya", "jira", "--instance", url, "read", "K-1"], &env),
+            Some(CallTarget {
+                profile: Some("work".to_string()),
+                instance: Some(url.to_string()),
+            })
+        );
+        assert_eq!(
+            target_in(&["jiraiya", "--profile", "oss", "help-all"], &env),
+            Some(CallTarget {
+                profile: Some("oss".to_string()),
+                instance: None,
+            })
+        );
+        // An empty `JIRAIYA_PROFILE` selects nothing.
+        let empty = MapEnv::new().with(crate::utils::settings::PROFILE_ENV_VAR, "");
+        assert_eq!(target_in(&["jiraiya", "help-all"], &empty), None);
     }
 
     /// A `myself` response naming a user, as `auth status` expects.
@@ -692,7 +738,11 @@ mod tests {
             "{msg}"
         );
         assert!(msg.contains("the profile 'bare' env map in"), "{msg}");
-        assert!(!msg.contains("process environment"), "{msg}");
+        assert!(!msg.contains("Looked in the process environment"), "{msg}");
+        assert!(
+            msg.contains("are set in the process environment but ignored"),
+            "{msg}"
+        );
         // Nor is the profile's token sent to another (self-hosted) site.
         let other = run(&[
             "jiraiya",
@@ -718,6 +768,65 @@ mod tests {
             authorizations(&site_a).await,
             [basic("test@example.com", "test-token")]
         );
+        drop(guard);
+    }
+
+    /// `JIRAIYA_PROFILE` selects a profile exactly as `--profile` does
+    /// (rust-works/jiraiya#415): site A is the process environment's, site B
+    /// profile `work`'s.
+    #[tokio::test]
+    async fn jiraiya_profile_ignores_the_process_credentials_and_instance() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let site_a = MockServer::start().await;
+        let site_b = MockServer::start().await;
+        for site in [&site_a, &site_b] {
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/myself"))
+                .respond_with(myself())
+                .mount(site)
+                .await;
+        }
+
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let home = guard.set_credentials(&site_a.uri());
+        std::env::set_var(
+            crate::atlassian::auth::ATLASSIAN_INSTANCE_OVERRIDE_ENV,
+            site_a.uri(),
+        );
+        let settings = serde_json::json!({"profiles": {
+            "work": {"env": {
+                "ATLASSIAN_INSTANCE_URL": site_b.uri(),
+                "ATLASSIAN_EMAIL": "work@example.com",
+                "ATLASSIAN_API_TOKEN": "work-token"}},
+            "bare": {"env": {"ATLASSIAN_INSTANCE_URL": site_b.uri()}}
+        }});
+        let dir = home.path().join(".jiraiya");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        std::env::set_var(crate::utils::settings::PROFILE_ENV_VAR, "work");
+
+        // The profile's own site and credentials, despite the process ones.
+        run(&["jiraiya", "auth", "status"]).await.unwrap();
+        // `--instance` must be a site of the profile's credentials.
+        let other = run(&["jiraiya", "auth", "status", "--instance", &site_a.uri()]).await;
+        let msg = format!("{:#}", other.unwrap_err());
+        assert!(msg.contains("is not the site of profile 'work'"), "{msg}");
+        // `--profile` still wins over `JIRAIYA_PROFILE`, and the exported
+        // token is not lent to a profile that has none: the error names it.
+        let bare = run(&["jiraiya", "--profile", "bare", "auth", "status"]).await;
+        let msg = format!("{:#}", bare.unwrap_err());
+        assert!(msg.contains("profile 'bare'"), "{msg}");
+        assert!(
+            msg.contains("ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN are set in the process environment but ignored"),
+            "{msg}"
+        );
+        assert!(!msg.contains("test-token"), "{msg}");
+
+        let work = basic("work@example.com", "work-token");
+        assert_eq!(authorizations(&site_b).await, [work]);
+        assert!(authorizations(&site_a).await.is_empty());
         drop(guard);
     }
 

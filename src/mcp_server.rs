@@ -26,6 +26,9 @@ async fn main() {
     let mcp_settings = Settings::load_mcp();
     let _ = mcp::try_init_tracing(mcp_settings.log_level.as_deref());
     mcp::log_startup_event();
+    // A refused `JIRAIYA_PROFILE` or `JIRAIYA_INSTANCE` is named now, not
+    // only by each call it refuses (rust-works/jiraiya#415).
+    mcp::log_server_selection();
     if let Err(e) = mcp::serve_with(stdio()).await {
         let mut stderr = std::io::stderr().lock();
         let _ = mcp::write_error_chain(&mut stderr, &e);

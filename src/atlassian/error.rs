@@ -17,23 +17,27 @@ pub enum AtlassianError {
     /// The message names the missing variables (never a value), where they
     /// were looked for, and the `auth login` command for the active profile.
     #[error(
-        "Atlassian credentials {}. Missing: {}. Looked in {}. Run `{}`",
+        "Atlassian credentials {}. Missing: {}. Looked in {}.{} Run `{}`",
         if *nothing_set { "not configured" } else { "are incomplete" },
         missing.join("; "),
-        looked_in(profile.as_deref(), *process_env),
+        looked_in(profile.as_deref()),
+        ignored_note(ignored, profile.as_deref()),
         login_command(profile.as_deref())
     )]
     CredentialsNotFound {
         /// Each missing value, named by the variables that would supply it.
         missing: Vec<String>,
-        /// The active profile, whose `env` map was read instead of the base one.
+        /// The selected profile, whose `env` map alone was read: a profile
+        /// reads its credentials from nothing else (rust-works/jiraiya#405,
+        /// rust-works/jiraiya#415). `None` for the process environment and
+        /// the base `env` map.
         profile: Option<String>,
         /// Whether no credential value was set at all.
         nothing_set: bool,
-        /// Whether the process environment was read as well: not for a
-        /// profile selected by `--profile` or an MCP tool call, which reads
-        /// its own `env` map alone (rust-works/jiraiya#405).
-        process_env: bool,
+        /// Variables that would supply a missing value but are set in the
+        /// process environment, which the selected profile ignores; named so
+        /// a configuration that relied on them says how to move them.
+        ignored: Vec<String>,
     },
 
     /// An Atlassian API request failed.
@@ -199,21 +203,35 @@ const MAX_TITLE_CHARS: usize = 200;
 
 /// The settings `env` map credentials are read from: the active profile's,
 /// which replaces the base map, or the base map.
-fn looked_in(profile: Option<&str>, process_env: bool) -> String {
-    match (profile, process_env) {
-        (Some(name), true) => format!(
-            "the process environment and {} (a profile does not read the base env map)",
-            EnvValueSource::SettingsProfile(name.to_string())
-        ),
-        (Some(name), false) => format!(
+fn looked_in(profile: Option<&str>) -> String {
+    match profile {
+        Some(name) => format!(
             "{} only (a selected profile reads its credentials from nothing else)",
             EnvValueSource::SettingsProfile(name.to_string())
         ),
-        (None, _) => format!(
+        None => format!(
             "the process environment and {}",
             EnvValueSource::SettingsEnv
         ),
     }
+}
+
+/// Names the process-environment variables a selected profile ignored, and
+/// where to put them instead; empty when there are none.
+fn ignored_note(ignored: &[String], profile: Option<&str>) -> String {
+    let (Some(name), Some((last, rest))) = (profile, ignored.split_last()) else {
+        return String::new();
+    };
+    let (list, verb, pronoun) = if rest.is_empty() {
+        (last.clone(), "is", "it")
+    } else {
+        (format!("{} and {last}", rest.join(", ")), "are", "them")
+    };
+    format!(
+        " {list} {verb} set in the process environment but ignored, because profile \
+         '{name}' is selected: put {pronoun} in that profile's env map (a token may use its \
+         _FILE or _COMMAND form there)."
+    )
 }
 
 /// The `auth login` command that writes to the `env` map credentials are
@@ -691,7 +709,7 @@ mod tests {
             missing: vec!["ATLASSIAN_INSTANCE_URL".into(), "ATLASSIAN_EMAIL".into()],
             profile: None,
             nothing_set: true,
-            process_env: true,
+            ignored: Vec::new(),
         };
         assert_eq!(
             err.to_string(),
@@ -704,21 +722,7 @@ mod tests {
             missing: vec!["ATLASSIAN_EMAIL".into()],
             profile: Some("work".into()),
             nothing_set: false,
-            process_env: true,
-        };
-        assert_eq!(
-            err.to_string(),
-            "Atlassian credentials are incomplete. Missing: ATLASSIAN_EMAIL. Looked in the \
-             process environment and the profile 'work' env map in \
-             $HOME/.jiraiya/settings.json (a profile does not read the base env map). Run \
-             `jiraiya --profile work auth login`"
-        );
-
-        let err = AtlassianError::CredentialsNotFound {
-            missing: vec!["ATLASSIAN_EMAIL".into()],
-            profile: Some("work".into()),
-            nothing_set: false,
-            process_env: false,
+            ignored: Vec::new(),
         };
         assert_eq!(
             err.to_string(),
@@ -727,6 +731,33 @@ mod tests {
              profile reads its credentials from nothing else). Run \
              `jiraiya --profile work auth login`"
         );
+
+        // A variable the profile ignores is named, with where it belongs.
+        let ignored = |names: &[&str]| AtlassianError::CredentialsNotFound {
+            missing: vec!["ATLASSIAN_API_TOKEN".into()],
+            profile: Some("work".into()),
+            nothing_set: false,
+            ignored: names.iter().map(|n| (*n).to_string()).collect(),
+        };
+        assert_eq!(
+            ignored(&["ATLASSIAN_API_TOKEN"]).to_string(),
+            "Atlassian credentials are incomplete. Missing: ATLASSIAN_API_TOKEN. Looked in \
+             the profile 'work' env map in $HOME/.jiraiya/settings.json only (a selected \
+             profile reads its credentials from nothing else). ATLASSIAN_API_TOKEN is set \
+             in the process environment but ignored, because profile 'work' is selected: \
+             put it in that profile's env map (a token may use its _FILE or _COMMAND form \
+             there). Run `jiraiya --profile work auth login`"
+        );
+        let msg = ignored(&["ATLASSIAN_EMAIL", "ATLASSIAN_API_TOKEN", "ATLASSIAN_PAT"]).to_string();
+        assert!(
+            msg.contains(
+                " ATLASSIAN_EMAIL, ATLASSIAN_API_TOKEN and ATLASSIAN_PAT are set in the process \
+                 environment but ignored, because profile 'work' is selected: put them in"
+            ),
+            "{msg}"
+        );
+        // Without a profile nothing is ignored, so nothing is named.
+        assert_eq!(ignored_note(&["X".to_string()], None), "");
     }
 
     #[test]

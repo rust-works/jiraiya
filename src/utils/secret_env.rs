@@ -408,6 +408,27 @@ pub fn secret_var_is_set(env: &impl EnvSource, name: &str) -> bool {
     set(value) || set(file) || set(command)
 }
 
+/// The names of `name`, `name_FILE` and `name_COMMAND` that `env` sets
+/// (non-empty), in that order. Reads no file and runs no command.
+///
+/// For naming a variable that is set but ignored, such as an exported token
+/// while a profile is selected (rust-works/jiraiya#415).
+#[must_use]
+pub fn secret_vars_set(env: &impl EnvSource, name: &str) -> Vec<String> {
+    debug_assert!(
+        SECRET_ENV_VARS.contains(&name),
+        "{name} must be registered in SECRET_ENV_VARS"
+    );
+    [
+        name.to_string(),
+        file_var_name(name),
+        command_var_name(name),
+    ]
+    .into_iter()
+    .filter(|key| env.var(key).is_some_and(|v| !v.is_empty()))
+    .collect()
+}
+
 /// Reads a secret from `path`, which the variable `file_var` named.
 ///
 /// Checks the path is absolute, follows symlinks, requires a regular file
@@ -887,6 +908,20 @@ pub(crate) mod tests {
             &MapEnv::new().with(COMMAND_VAR, ""),
             NAME
         ));
+    }
+
+    #[test]
+    fn vars_set_names_each_set_form_without_reading_or_running_it() {
+        let env = MapEnv::new()
+            .with(NAME, "")
+            .with(FILE_VAR, "/definitely/not/there")
+            .with(COMMAND_VAR, "/definitely/not/there");
+        assert_eq!(secret_vars_set(&env, NAME), [FILE_VAR, COMMAND_VAR]);
+        assert_eq!(
+            secret_vars_set(&MapEnv::new().with(NAME, "v"), NAME),
+            [NAME]
+        );
+        assert!(secret_vars_set(&MapEnv::new(), NAME).is_empty());
     }
 
     #[cfg(unix)]
