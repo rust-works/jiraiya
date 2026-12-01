@@ -2526,7 +2526,7 @@ mod tests {
             let target = path.ancestors().nth(depth).unwrap();
             if let Some(_locked) = Locked::new(target) {
                 assert_unreadable(&format!("locked {depth}"), &path, "Permission denied");
-            }
+            } // patchcov: coverage ignore-line reason="llvm-cov counts this brace as the untaken else, taken only when the tests run as root, which can read anything"
         }
 
         let (_tmp, _home, path) = home();
@@ -2575,6 +2575,33 @@ mod tests {
         symlink(tmp.path().join("gone"), &middle).unwrap();
         symlink(&middle, &path).unwrap();
         assert_unreadable("a chain", &path, "does not exist");
+    }
+
+    /// A file that can be read and is not JSON is left as it was by every
+    /// writer, with an error that quotes none of it.
+    #[test]
+    fn writers_leave_a_file_that_is_not_json_alone() {
+        let (_tmp, path) = temp_settings_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let content = r#"{ "env": { "ATLASSIAN_API_TOKEN": "sekrit" "#;
+        fs::write(&path, content).unwrap();
+        let token = "ATLASSIAN_API_TOKEN";
+        for error in [
+            Settings::upsert_env_vars(&path, &[(token, "new")]).unwrap_err(),
+            Settings::remove_env_vars(&path, &[token])
+                .map(drop)
+                .unwrap_err(),
+            Settings::ensure_secrets_replaceable(&path, None, &[token], &MapEnv::new())
+                .unwrap_err(),
+        ] {
+            let message = format!("{error:#}");
+            assert!(
+                message.starts_with(&format!("Failed to parse {}: ", path.display())),
+                "{message}"
+            );
+            assert!(!message.contains("sekrit"), "{message}");
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
     }
 
     /// rust-works/jiraiya#588: UTF-16 without a byte order mark is valid UTF-8
