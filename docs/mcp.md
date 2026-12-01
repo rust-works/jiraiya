@@ -843,8 +843,9 @@ These behave as the CLI does:
 ### `dry_run: true`
 
 These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
-`jira_create`, `jira_clone`, `jira_write`, `jira_edit`, `jira_link_create`,
-`jira_link_parent`, `jira_link_remove`, `jira_link_remote_create`,
+`jira_create`, `jira_clone`, `jira_write`, `jira_edit`, `jira_assign`,
+`jira_link_create`, `jira_link_parent`, `jira_link_remove`,
+`jira_link_remote_create`,
 `jira_link_remote_delete`, `jira_move`, `jira_bulk_transition`,
 `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`,
 `jira_patch`, `confluence_create`, `confluence_write`, `confluence_patch`,
@@ -903,6 +904,7 @@ where that call would fail before writing. These read from the site:
 | `jira_clone`                  | the original (and each sub-task) with every field, and its edit screen; the create screens; the user and site fields                                |
 | `jira_edit`                   | the edit screen, to resolve field names and values                                                                                                  |
 | `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                                                                              |
+| `jira_assign`                 | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                      |
 | `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen |
 | `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                   |
 | `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names     |

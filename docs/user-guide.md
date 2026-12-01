@@ -663,8 +663,9 @@ the project's default assignee (the project lead, or nobody).
 `--dry-run` prints the request (`PUT` path and JSON body) without sending it.
 It still looks up a name, email or `me`, but with an account ID, `none` or
 `default` it makes no request, so it does not check that the issue exists. Every
-form is sent as an account ID, so the command is Jira Cloud only. The MCP `jira_assign` tool takes `key`, `user` and
-`dry_run`.
+form is sent as an account ID, so the command is Jira Cloud only. Like a
+transition, it does not ask first. The MCP `jira_assign` tool takes `key`,
+`user` and `dry_run`.
 
 ### Transitions
 
