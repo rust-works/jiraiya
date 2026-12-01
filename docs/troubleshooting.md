@@ -45,8 +45,11 @@ export ATLASSIAN_API_TOKEN=...
 If you believe they are already set:
 
 - **A profile is active.** With `--profile` or `JIRAIYA_PROFILE`, the base `env`
-  map in `settings.json` is not read. The profile needs every value. A profile
-  that does not exist is reported as `unknown profile`, with the ones that do.
+  map in `settings.json` is not read. The profile needs every value. With
+  `--profile`, exported `ATLASSIAN_*` variables and `JIRAIYA_INSTANCE` are not
+  read either: the error then says it looked in the profile's map only. A
+  profile that does not exist is reported as `unknown profile`, with the ones
+  that do.
 - **`settings.json` does not parse.** A warning says
   `Failed to parse settings file`, and the whole file is ignored.
 - **Something else started the program.** An MCP client or a scheduled job may
@@ -105,7 +108,7 @@ Check, in this order:
 
 1. **The site.** `jiraiya auth status` prints it. `--instance` and
    `JIRAIYA_INSTANCE` override `ATLASSIAN_INSTANCE_URL`, and a profile may point
-   somewhere else. A document's `instance:` field does not choose the site.
+   somewhere else (under `--profile`, only `--instance` overrides it). A document's `instance:` field does not choose the site.
 2. **The account.** `auth status` shows who you are signed in as. Open the same
    issue or page in the browser with that account.
 3. **Permissions.** The account needs to see the project or space, and the issue
