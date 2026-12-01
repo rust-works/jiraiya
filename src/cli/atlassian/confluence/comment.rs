@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
-use crate::atlassian::confluence_api::{ConfluenceApi, BLOG_FLAG_CLI};
+use crate::atlassian::confluence_api::{ConfluenceApi, OnReplies, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_links::{check_links, LinkWrite};
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::{
@@ -613,12 +613,20 @@ pub struct DeleteCommand {
     #[arg(long, value_enum)]
     pub kind: CommentKindArg,
 
-    /// Skips the confirmation prompt.
+    /// Deletes a comment that has replies, which is otherwise refused (dry run
+    /// included, and with `--force`). Confluence does not delete the replies of
+    /// a footer comment with it: they become top-level comments with a new
+    /// creation time.
+    #[arg(long)]
+    pub orphan_replies: bool,
+
+    /// Skips the confirmation prompt. The comment is still read, to check its
+    /// kind and its replies.
     #[arg(long)]
     pub force: bool,
 
     /// Prints what would be deleted without deleting it. Reads the comment
-    /// to name it and check its kind.
+    /// to name it and check its kind and its replies.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -642,17 +650,35 @@ impl DeleteCommand {
     ) -> Result<()> {
         path_segment("comment ID", &self.comment_id)?;
         let kind: CommentKind = self.kind.into();
-        // Read the comment first, so the prompt and the dry run name it, and
-        // a missing ID or a comment of the other kind fails here
-        // (rust-works/jiraiya#490). `--force` alone skips it, as it skips the
-        // prompt.
-        let target = if !self.force || self.dry_run {
-            api.comment_delete_target(&self.comment_id, kind).await?
+        let on_replies = if self.orphan_replies {
+            OnReplies::Orphan
         } else {
-            format!("{kind} comment {}", self.comment_id)
+            OnReplies::Refuse(Some("pass --orphan-replies"))
         };
-        let prompt = format!("Delete {target}? [y/N] ");
-        let dry_run_message = format!("Would delete {target}.");
+        // Read the comment first, so the prompt and the dry run name it and say
+        // what happens to its replies (rust-works/jiraiya#490, #496). `--force`
+        // alone leaves the read to the delete, which makes the same check.
+        let asked = if !self.force || self.dry_run {
+            Some(
+                api.comment_delete_target(&self.comment_id, kind, on_replies)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let (prompt, dry_run_message) = asked.as_ref().map_or_else(Default::default, |target| {
+            let name = &target.name;
+            match target.replies_notice() {
+                Some(notice) => (
+                    format!("Delete {name}? {notice} [y/N] "),
+                    format!("Would delete {name}. {notice}"),
+                ),
+                None => (
+                    format!("Delete {name}? [y/N] "),
+                    format!("Would delete {name}."),
+                ),
+            }
+        });
         let outcome = guard_destructive_with_io(
             &GuardOptions {
                 prompt: &prompt,
@@ -668,8 +694,16 @@ impl DeleteCommand {
             GuardOutcome::Proceed => {}
         }
 
-        api.delete_page_comment(&self.comment_id, kind).await?;
+        let deleted = api
+            .delete_page_comment(&self.comment_id, kind, on_replies)
+            .await?;
         writeln!(writer, "Deleted comment {}.", self.comment_id)?;
+        // Replies the question did not name: under `--force`, or posted while
+        // it waited.
+        if asked.as_ref() != Some(&deleted) {
+            let warnings: Vec<String> = deleted.replies_warning().into_iter().collect();
+            print_write_warnings(&warnings);
+        }
         Ok(())
     }
 }
@@ -1609,6 +1643,7 @@ mod tests {
             command: CommentSubcommands::Delete(DeleteCommand {
                 comment_id: "555".to_string(),
                 kind: CommentKindArg::Inline,
+                orphan_replies: false,
                 force: false,
                 dry_run: false,
             }),
@@ -1639,6 +1674,7 @@ mod tests {
     #[tokio::test]
     async fn delete_comment_force_calls_delete() {
         let server = wiremock::MockServer::start().await;
+        mount_comment(&server, "footer").await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/555"))
             .respond_with(wiremock::ResponseTemplate::new(204))
@@ -1650,6 +1686,7 @@ mod tests {
         let cmd = DeleteCommand {
             comment_id: "555".to_string(),
             kind: CommentKindArg::Footer,
+            orphan_replies: false,
             force: true,
             dry_run: false,
         };
@@ -1663,15 +1700,147 @@ mod tests {
             .contains("Deleted comment 555."));
     }
 
-    /// Answers the read of `kind` comment 555 on page 12345 that a delete's
-    /// prompt and dry run make (rust-works/jiraiya#490).
+    /// Answers the reads of `kind` comment 555 on page 12345, which has no
+    /// replies, that a delete makes (rust-works/jiraiya#490, #496).
     async fn mount_comment(server: &wiremock::MockServer, kind: &str) {
+        mount_thread(server, kind, &[]).await;
+    }
+
+    /// [`mount_comment`] for a comment with the replies `replies`.
+    async fn mount_thread(server: &wiremock::MockServer, kind: &str, replies: &[&str]) {
+        let route = format!("/wiki/api/v2/{kind}-comments/555");
         crate::test_support::mount_delete_target(
             server,
-            &format!("/wiki/api/v2/{kind}-comments/555"),
+            &route,
             serde_json::json!({"id": "555", "pageId": "12345"}),
         )
         .await;
+        let results: Vec<_> = replies
+            .iter()
+            .map(|id| serde_json::json!({"id": id}))
+            .collect();
+        crate::test_support::mount_delete_target(
+            server,
+            &format!("{route}/children"),
+            serde_json::json!({"results": results}),
+        )
+        .await;
+    }
+
+    /// Runs `comment delete 555` with `answer` on standard input, returning
+    /// its result and output.
+    async fn delete_555(
+        server: &wiremock::MockServer,
+        kind: CommentKindArg,
+        orphan_replies: bool,
+        force: bool,
+        dry_run: bool,
+        answer: &str,
+    ) -> (Result<()>, String) {
+        let api = mock_api(server);
+        let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+        let mut output = Vec::<u8>::new();
+        let result = DeleteCommand {
+            comment_id: "555".to_string(),
+            kind,
+            orphan_replies,
+            force,
+            dry_run,
+        }
+        .execute_with_io(&api, &mut input, &mut output)
+        .await;
+        (result, String::from_utf8(output).unwrap())
+    }
+
+    /// rust-works/jiraiya#496: `--force` skips the question, not the check of
+    /// the kind.
+    #[tokio::test]
+    async fn delete_comment_force_refuses_the_wrong_kind() {
+        let server = wiremock::MockServer::start().await;
+        mount_comment(&server, "footer").await;
+        let (result, out) =
+            delete_555(&server, CommentKindArg::Inline, false, true, false, "").await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Comment 555 is a footer comment, not an inline comment, so nothing was deleted; \
+             give its kind as footer"
+        );
+        assert!(out.is_empty(), "{out}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// rust-works/jiraiya#496: a comment with replies is refused on every
+    /// path without `--orphan-replies`.
+    #[tokio::test]
+    async fn delete_comment_with_replies_needs_orphan_replies() {
+        let server = wiremock::MockServer::start().await;
+        mount_thread(&server, "footer", &["556"]).await;
+        for (force, dry_run) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (result, out) = delete_555(
+                &server,
+                CommentKindArg::Footer,
+                false,
+                force,
+                dry_run,
+                "y\n",
+            )
+            .await;
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.starts_with(
+                    "Not deleting footer comment 555 on page 12345: it has 1 direct reply (556)."
+                ),
+                "{err}"
+            );
+            assert!(
+                err.ends_with("To delete it anyway, pass --orphan-replies"),
+                "{err}"
+            );
+            assert!(out.is_empty(), "{out}");
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_comment_orphan_replies_says_what_happens_to_them_before_deleting() {
+        let server = wiremock::MockServer::start().await;
+        mount_thread(&server, "footer", &["556", "557"]).await;
+        let notice = "It has 2 direct replies (556, 557). Confluence does not delete the replies \
+                      with it, but makes them top-level comments with a new creation time.";
+
+        let (result, out) =
+            delete_555(&server, CommentKindArg::Footer, true, false, true, "").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            format!("Would delete footer comment 555 on page 12345. {notice}\n")
+        );
+        let (result, out) =
+            delete_555(&server, CommentKindArg::Footer, true, false, false, "n\n").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            format!("Delete footer comment 555 on page 12345? {notice} [y/N] Cancelled.\n")
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_comment_orphan_replies_deletes_once_allowed() {
+        for (force, answer) in [(false, "y\n"), (true, "")] {
+            let server = wiremock::MockServer::start().await;
+            mount_thread(&server, "inline", &["556"]).await;
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/555"))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (result, out) =
+                delete_555(&server, CommentKindArg::Inline, true, force, false, answer).await;
+            result.unwrap();
+            assert!(out.ends_with("Deleted comment 555.\n"), "{out}");
+        }
     }
 
     /// rust-works/jiraiya#490: the dry run refuses a comment of the other
@@ -1697,6 +1866,7 @@ mod tests {
             let err = DeleteCommand {
                 comment_id: comment_id.to_string(),
                 kind: CommentKindArg::Footer,
+                orphan_replies: false,
                 force: false,
                 dry_run: true,
             }
@@ -1717,6 +1887,7 @@ mod tests {
         let cmd = DeleteCommand {
             comment_id: "555".to_string(),
             kind: CommentKindArg::Inline,
+            orphan_replies: false,
             force: false,
             dry_run: true,
         };
@@ -1738,6 +1909,7 @@ mod tests {
             let cmd = DeleteCommand {
                 comment_id: "1/2".to_string(),
                 kind: CommentKindArg::Footer,
+                orphan_replies: false,
                 force,
                 dry_run,
             };
@@ -1812,9 +1984,11 @@ mod tests {
     async fn comment_command_execute_delete_drives_create_client() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = wiremock::MockServer::start().await;
+        mount_comment(&server, "inline").await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/555"))
             .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
             .mount(&server)
             .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
@@ -1823,6 +1997,7 @@ mod tests {
             command: CommentSubcommands::Delete(DeleteCommand {
                 comment_id: "555".to_string(),
                 kind: CommentKindArg::Inline,
+                orphan_replies: false,
                 force: true,
                 dry_run: false,
             }),
@@ -1874,6 +2049,7 @@ mod tests {
         let cmd = DeleteCommand {
             comment_id: "555".to_string(),
             kind: CommentKindArg::Footer,
+            orphan_replies: false,
             force: false,
             dry_run: false,
         };
@@ -2063,6 +2239,13 @@ mod tests {
             )
             .mount(&server)
             .await;
+        // An empty listing is followed by a read of the comment.
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/inline-comments/abc",
+            serde_json::json!({"id": "abc"}),
+        )
+        .await;
 
         let api = mock_api(&server);
         let mut output = Vec::new();
@@ -2533,6 +2716,12 @@ mod tests {
             )
             .mount(&server)
             .await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/inline-comments/abc",
+            serde_json::json!({"id": "abc"}),
+        )
+        .await;
 
         set_atlassian_env(&server.uri());
         let cmd = CommentCommand {
@@ -3128,6 +3317,7 @@ mod tests {
         let cmd = DeleteCommand {
             comment_id: "555".to_string(),
             kind: CommentKindArg::Inline,
+            orphan_replies: false,
             force: false,
             dry_run: true,
         };
@@ -3567,6 +3757,12 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/footer-comments/555",
+            serde_json::json!({"id": "555"}),
+        )
+        .await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .respond_with(wiremock::ResponseTemplate::new(201))
             .expect(0)
@@ -3579,11 +3775,10 @@ mod tests {
         let err = run_reply_comment(&api, "555", CommentKind::Inline, &adf, &mut output)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("No inline comment 555"), "{err}");
-        assert!(
-            err.to_string()
-                .contains("whether it is a footer comment instead"),
-            "{err}"
+        assert_eq!(
+            err.to_string(),
+            "Comment 555 is a footer comment, not an inline comment, so nothing was posted; \
+             give its kind as footer"
         );
         assert!(output.is_empty());
     }

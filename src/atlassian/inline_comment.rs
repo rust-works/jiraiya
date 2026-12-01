@@ -217,12 +217,11 @@ pub async fn reanchor_inline_comment(
     let comments = api
         .get_comments_of(content_type, page_id, CommentKind::Inline)
         .await?;
-    let comment = comments
-        .iter()
-        .find(|c| c.id == comment_id)
-        .with_context(|| {
-            format!("inline comment {comment_id} not found on {content_type} {page_id}")
-        })?;
+    let Some(comment) = comments.iter().find(|c| c.id == comment_id) else {
+        return Err(api
+            .unlisted_inline_comment(content_type, page_id, comment_id)
+            .await);
+    };
     let marker = comment.inline_marker_ref.clone().with_context(|| {
         format!("comment {comment_id} has no inline marker reference (is it an inline comment?)")
     })?;

@@ -118,25 +118,22 @@ impl ConfluenceApi {
         }
     }
 
-    /// [`Self::delete_page_comment`] on Server and Data Center: the comment
-    /// is read (`GET /rest/api/content/{id}`), and must be a comment, of
-    /// `kind` when Confluence gives its location, before
-    /// `DELETE /rest/api/content/{id}` deletes it. Comments do not go to the
-    /// trash, there as on Cloud.
+    /// The `DELETE /rest/api/content/{id}` of
+    /// [`Self::delete_page_comment`] on Server and Data Center, sent once
+    /// [`Self::v1_check_comment`] has passed. Comments do not go to the trash,
+    /// there as on Cloud.
     pub(in crate::atlassian::confluence_api) async fn v1_delete_comment(
         &self,
         id: &str,
-        kind: CommentKind,
     ) -> Result<()> {
-        self.v1_check_comment(id, kind).await?;
         let url = self.content_url(id)?;
         self.v1_delete(&url, "Comment", id).await
     }
 
     /// Reads comment `id` on Server and Data Center and checks that it is a
     /// comment, of `kind` when Confluence gives its location: the check
-    /// [`Self::v1_delete_comment`] makes before deleting, which a dry run
-    /// makes alone (rust-works/jiraiya#490).
+    /// [`Self::comment_delete_target`] makes before a delete or its dry run
+    /// (rust-works/jiraiya#490).
     pub(in crate::atlassian::confluence_api) async fn v1_check_comment(
         &self,
         id: &str,
@@ -179,6 +176,7 @@ mod tests {
     use super::super::tests::{pat, sent, CONTEXT};
     use super::*;
     use crate::atlassian::confluence_api::ContentRemoval::{Discard, Purge, Trash, TrashThenPurge};
+    use crate::atlassian::confluence_api::OnReplies;
     use crate::atlassian::confluence_types::ConfluenceContentType::{BlogPost, Page};
 
     /// Answers `GET {CONTEXT}/rest/api/content/{id}` with `body`.
@@ -194,6 +192,20 @@ mod tests {
     async fn deletes(server: &MockServer, status: u16) {
         Mock::given(method("DELETE"))
             .respond_with(ResponseTemplate::new(status))
+            .mount(server)
+            .await;
+    }
+
+    /// A delete's default: a comment with replies is refused.
+    const REFUSE: OnReplies = OnReplies::Refuse(None);
+
+    /// Answers the listing of the replies of comment `id` with `results`.
+    async fn replies(server: &MockServer, id: &str, results: Value) {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "{CONTEXT}/rest/api/content/{id}/child/comment"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": results})))
             .mount(server)
             .await;
     }
@@ -372,25 +384,31 @@ mod tests {
         .await;
         content(&server, "c3", json!({"id": "c3", "type": "comment"})).await;
         content(&server, "12345", item("page", "current")).await;
+        for id in ["c1", "c2", "c3"] {
+            replies(&server, id, json!([])).await;
+        }
         deletes(&server, 204).await;
         let api = pat(&server);
-        api.delete_page_comment("c1", CommentKind::Footer)
+        api.delete_page_comment("c1", CommentKind::Footer, REFUSE)
             .await
             .unwrap();
-        api.delete_page_comment("c2", CommentKind::Inline)
+        api.delete_page_comment("c2", CommentKind::Inline, REFUSE)
             .await
             .unwrap();
-        api.delete_page_comment("c3", CommentKind::Inline)
+        api.delete_page_comment("c3", CommentKind::Inline, REFUSE)
             .await
             .unwrap();
         assert_eq!(
             sent(&server).await,
             [
                 "GET /confluence/rest/api/content/c1",
+                "GET /confluence/rest/api/content/c1/child/comment?limit=250",
                 "DELETE /confluence/rest/api/content/c1",
                 "GET /confluence/rest/api/content/c2",
+                "GET /confluence/rest/api/content/c2/child/comment?limit=250",
                 "DELETE /confluence/rest/api/content/c2",
                 "GET /confluence/rest/api/content/c3",
+                "GET /confluence/rest/api/content/c3/child/comment?limit=250",
                 "DELETE /confluence/rest/api/content/c3",
             ]
         );
@@ -439,12 +457,40 @@ mod tests {
             ),
         ] {
             let error = api
-                .delete_page_comment(id, kind)
+                .delete_page_comment(id, kind, REFUSE)
                 .await
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(expected), "{error}");
         }
         assert!(sent(&server).await.iter().all(|r| r.starts_with("GET ")));
+    }
+
+    /// rust-works/jiraiya#496: a comment with replies is deleted only when
+    /// they may be left behind.
+    #[tokio::test]
+    async fn a_comment_with_replies_is_deleted_only_when_allowed() {
+        let server = MockServer::start().await;
+        content(&server, "c1", json!({"id": "c1", "type": "comment"})).await;
+        replies(&server, "c1", json!([{"id": "c2"}])).await;
+        deletes(&server, 204).await;
+        let api = pat(&server);
+        let error = api
+            .delete_page_comment("c1", CommentKind::Footer, REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("it has 1 direct reply (c2)"), "{error}");
+        assert!(sent(&server).await.iter().all(|r| r.starts_with("GET ")));
+
+        let deleted = api
+            .delete_page_comment("c1", CommentKind::Footer, OnReplies::Orphan)
+            .await
+            .unwrap();
+        assert!(deleted.replies_warning().is_some());
+        assert_eq!(
+            sent(&server).await.last().unwrap(),
+            "DELETE /confluence/rest/api/content/c1"
+        );
     }
 }

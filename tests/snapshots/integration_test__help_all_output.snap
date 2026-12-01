@@ -576,10 +576,11 @@ Arguments:
   <COMMENT_ID>  Comment ID to delete (from `comment list`)
 
 Options:
-      --kind <KIND>  Whether the target is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
-      --force        Skips the confirmation prompt
-      --dry-run      Prints what would be deleted without deleting it. Reads the comment to name it and check its kind
-  -h, --help         Print help (see more with '--help')
+      --kind <KIND>     Whether the target is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
+      --orphan-replies  Deletes a comment that has replies, which is otherwise refused (dry run included, and with `--force`). Confluence does not delete the replies of a footer comment with it: they become top-level comments with a new creation time
+      --force           Skips the confirmation prompt. The comment is still read, to check its kind and its replies
+      --dry-run         Prints what would be deleted without deleting it. Reads the comment to name it and check its kind and its replies
+  -h, --help            Print help (see more with '--help')
 
 
 ================================================================================

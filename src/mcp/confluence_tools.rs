@@ -22,9 +22,9 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{
-    former_parent_note, version_restore_path, ConfluenceApi, ContentRemoval, RestrictionSubject,
-    BLOG_FLAG_MCP, DELETE_MCP, LONG_TASK_WAIT_INTERVAL, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP,
-    RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
+    former_parent_note, version_restore_path, ConfluenceApi, ContentRemoval, OnReplies,
+    RestrictionSubject, BLOG_FLAG_MCP, DELETE_MCP, LONG_TASK_WAIT_INTERVAL, PUBLISH_MCP, READ_MCP,
+    READ_TO_FILE_MCP, RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
@@ -796,6 +796,12 @@ pub struct ConfluenceCommentDeleteParams {
     pub comment_id: String,
     /// `"footer"` or `"inline"` — the v2 API uses separate endpoints.
     pub kind: String,
+    /// Delete a comment that has replies, which is otherwise refused.
+    /// Confluence does not delete the replies of a footer comment with it:
+    /// they become top-level comments with a new creation time. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub orphan_replies: bool,
     /// Must be `true` to confirm this destructive operation; without it the
     /// tool refuses. Defaults to `false`.
     #[serde(default)]
@@ -1884,11 +1890,13 @@ pub async fn edit_comment_result(
 }
 
 /// Deletes a comment and returns the outcome as YAML. Refuses without an
-/// explicit `confirm`.
+/// explicit `confirm`, and refuses a comment with replies without
+/// `orphan_replies`, which reports them under `warnings`.
 pub async fn delete_comment_result(
     api: &ConfluenceApi,
     comment_id: &str,
     kind: CommentKind,
+    orphan_replies: bool,
     confirm: bool,
 ) -> Result<String> {
     if !confirm {
@@ -1896,14 +1904,22 @@ pub async fn delete_comment_result(
             "Refusing to delete comment {comment_id}: pass `confirm: true` to authorise this irreversible operation."
         );
     }
-    api.delete_page_comment(comment_id, kind).await?;
+    let on_replies = if orphan_replies {
+        OnReplies::Orphan
+    } else {
+        OnReplies::Refuse(Some("set `orphan_replies: true`"))
+    };
+    let deleted = api
+        .delete_page_comment(comment_id, kind, on_replies)
+        .await?;
     let result = MutationResult {
         ok: true,
         message: format!("Comment {comment_id} deleted."),
         id: comment_id,
         labels: &[],
     };
-    to_yaml(&result)
+    let warnings: Vec<String> = deleted.replies_warning().into_iter().collect();
+    to_yaml(&result).map(|yaml| prepend_warnings_key(&warnings, yaml))
 }
 
 /// Resolves (`resolved = true`) or reopens (`resolved = false`) an inline
@@ -3475,7 +3491,8 @@ impl JiraiyaServer {
     /// Edits an existing Confluence comment's body.
     #[tool(
         description = "Edit an existing Confluence comment's body (by `comment_id` from \
-                       `confluence_comment_list`). `kind` must be \"footer\" or \"inline\". The \
+                       `confluence_comment_list`). `kind` must be \"footer\" or \"inline\"; a \
+                       comment of the other kind is refused. The \
                        new body replaces the current text; supply it as `content` (inline) OR \
                        `content_path` (a filesystem path the server reads) — not both. Pass \
                        the comment's `version` as `expected_version` to fail instead of \
@@ -3517,10 +3534,14 @@ impl JiraiyaServer {
     /// Deletes a Confluence comment.
     #[tool(
         description = "Delete a Confluence comment (by `comment_id` from \
-                       `confluence_comment_list`). `kind` must be \"footer\" or \"inline\". \
-                       Irreversible: pass `confirm: true` to authorise — without it the tool \
-                       refuses and makes no API call. Returns YAML. Mirrors `jiraiya \
-                       confluence comment delete`.",
+                       `confluence_comment_list`). `kind` must be \"footer\" or \"inline\"; a \
+                       comment of the other kind is refused. A comment with replies is refused \
+                       too, naming them, unless `orphan_replies: true`: Confluence does not \
+                       delete the replies of a footer comment with it, but makes them top-level \
+                       comments with a new creation time. Irreversible: pass `confirm: true` to \
+                       authorise — without it the tool refuses and makes no API call. Returns \
+                       YAML, with a `warnings` key naming any replies left behind. Mirrors \
+                       `jiraiya confluence comment delete`.",
         annotations(
             title = "Delete Confluence comment",
             read_only_hint = false,
@@ -3536,9 +3557,15 @@ impl JiraiyaServer {
         let kind = parse_comment_kind(&params.kind).map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let yaml = delete_comment_result(&api, &params.comment_id, kind, params.confirm)
-            .await
-            .map_err(tool_error)?;
+        let yaml = delete_comment_result(
+            &api,
+            &params.comment_id,
+            kind,
+            params.orphan_replies,
+            params.confirm,
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -3546,8 +3573,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Resolve an inline Confluence comment (by `comment_id` from \
                        `confluence_comment_list`). Inline comments only, and only the comment \
-                       that starts a thread, not a reply. Returns YAML. Mirrors \
-                       `jiraiya confluence comment resolve`.",
+                       that starts a thread, not a reply: a footer comment or a reply is \
+                       refused. Returns YAML. Mirrors `jiraiya confluence comment resolve`.",
         annotations(
             title = "Resolve Confluence inline comment",
             read_only_hint = false,
@@ -3572,8 +3599,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Reopen a resolved inline Confluence comment (by `comment_id` from \
                        `confluence_comment_list`). Inline comments only, and only the comment \
-                       that starts a thread, not a reply. Returns YAML. Mirrors \
-                       `jiraiya confluence comment reopen`.",
+                       that starts a thread, not a reply: a footer comment or a reply is \
+                       refused. Returns YAML. Mirrors `jiraiya confluence comment reopen`.",
         annotations(
             title = "Reopen Confluence inline comment",
             read_only_hint = false,
@@ -3639,7 +3666,8 @@ impl JiraiyaServer {
         description = "List the replies (child comments) of a Confluence comment. \
                        `kind` must be \"footer\" or \"inline\" — Confluence stores \
                        reply chains on kind-specific endpoints, so the caller must \
-                       commit to one. A footer reply to a reply nests under it, so footer \
+                       commit to one, and a comment of the other kind, or none, is refused \
+                       rather than listed as having no replies. A footer reply to a reply nests under it, so footer \
                        replies are listed at every depth, each followed by its own replies; \
                        `max_depth` (0 = every level, the default; 1 = direct replies only) \
                        limits the walk, which costs a request per reply and stops at \
@@ -3718,7 +3746,9 @@ impl JiraiyaServer {
                        current ADF (a blog post's with `blog: true`), then write it back in one \
                        update — the fix for a comment \
                        flagged as `drifted`/`mark_lost` by `confluence_comment_audit`. Pass the \
-                       inline `comment_id` and the exact `anchor_text` to move it to; \
+                       inline `comment_id` (that of the comment that starts the thread: a \
+                       footer comment or a reply is refused) and the exact `anchor_text` to \
+                       move it to; \
                        `match_index` (1-based) disambiguates when the text occurs more than once. \
                        The anchor may span multiple runs (e.g. a phrase split by bold) but not a \
                        block boundary. Operates entirely on ADF — it never round-trips through JFM, \
@@ -11201,18 +11231,158 @@ mod tests {
     async fn delete_comment_result_without_confirm_refuses() {
         // No mocks: any HTTP call would be a test failure.
         let server = wiremock::MockServer::start().await;
-        let err =
-            delete_comment_result(&phase2d_mock_api(&server), "c9", CommentKind::Inline, false)
-                .await
-                .unwrap_err();
+        let err = delete_comment_result(
+            &phase2d_mock_api(&server),
+            "c9",
+            CommentKind::Inline,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("Refusing to delete comment c9"));
         assert!(msg.contains("confirm: true"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Answers the reads of `kind` comment `id`, whose replies are `replies`.
+    async fn mount_thread(server: &wiremock::MockServer, kind: &str, id: &str, replies: &[&str]) {
+        let route = format!("/wiki/api/v2/{kind}-comments/{id}");
+        crate::test_support::mount_delete_target(server, &route, serde_json::json!({"id": id}))
+            .await;
+        let results: Vec<_> = replies
+            .iter()
+            .map(|reply| serde_json::json!({"id": reply}))
+            .collect();
+        crate::test_support::mount_delete_target(
+            server,
+            &format!("{route}/children"),
+            serde_json::json!({"results": results}),
+        )
+        .await;
+    }
+
+    /// rust-works/jiraiya#496: `confirm` authorises the delete, not one of a
+    /// comment of the other kind, nor of one with replies.
+    #[tokio::test]
+    async fn delete_comment_result_refuses_the_wrong_kind_and_unallowed_replies() {
+        let server = wiremock::MockServer::start().await;
+        mount_thread(&server, "footer", "c9", &["c10"]).await;
+        let api = phase2d_mock_api(&server);
+        for (kind, orphan_replies, expected) in [
+            (
+                CommentKind::Inline,
+                true,
+                "Comment c9 is a footer comment, not an inline comment, so nothing was deleted",
+            ),
+            (
+                CommentKind::Footer,
+                false,
+                "To delete it anyway, set `orphan_replies: true`",
+            ),
+        ] {
+            let err = delete_comment_result(&api, "c9", kind, orphan_replies, true)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_comment_result_warns_of_the_replies_it_left() {
+        let server = wiremock::MockServer::start().await;
+        mount_thread(&server, "footer", "c9", &["c10"]).await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/c9"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let yaml = delete_comment_result(
+            &phase2d_mock_api(&server),
+            "c9",
+            CommentKind::Footer,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            yaml.starts_with(
+                "warnings:\n- \"Footer comment c9 had 1 direct reply (c10) when it was deleted."
+            ),
+            "{yaml}"
+        );
+        assert!(yaml.contains("ok: true"), "{yaml}");
+    }
+
+    /// rust-works/jiraiya#496: every comment tool given a footer comment as an
+    /// inline one, or the reverse, says so and changes nothing.
+    #[tokio::test]
+    async fn comment_tools_refuse_a_comment_of_the_other_kind() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/footer-comments/c9",
+            serde_json::json!({"id": "c9"}),
+        )
+        .await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/inline-comments/c9/children",
+            serde_json::json!({"results": []}),
+        )
+        .await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/pages/12345/inline-comments",
+            serde_json::json!({"results": []}),
+        )
+        .await;
+        let api = phase2d_mock_api(&server);
+        let inline = CommentKind::Inline;
+        let page = ConfluenceContentType::Page;
+        for (result, expected) in [
+            (
+                edit_comment_result(&api, "c9", inline, "hi", None).await,
+                "not an inline comment, so nothing was changed",
+            ),
+            (
+                reply_comment_result(&api, "c9", inline, "hi").await,
+                "not an inline comment, so nothing was posted",
+            ),
+            (
+                list_comment_replies_yaml(&api, "c9", inline, 0, 0).await,
+                "not an inline comment, so nothing was listed",
+            ),
+            (
+                set_comment_resolved_result(&api, "c9", true).await,
+                "only inline comments can be resolved",
+            ),
+            (
+                set_comment_resolved_result(&api, "c9", false).await,
+                "only inline comments can be reopened",
+            ),
+            (
+                reanchor_comment_result(&api, page, "12345", "c9", "text", None, false, false)
+                    .await,
+                "only inline comments have an anchor to move",
+            ),
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("Comment c9 is a footer comment"), "{err}");
+            assert!(err.contains(expected), "{err}");
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
     async fn delete_comment_result_with_confirm_deletes() {
         let server = wiremock::MockServer::start().await;
+        mount_thread(&server, "inline", "c9", &[]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/c9"))
             .respond_with(wiremock::ResponseTemplate::new(204))
@@ -11220,12 +11390,19 @@ mod tests {
             .mount(&server)
             .await;
 
-        let yaml =
-            delete_comment_result(&phase2d_mock_api(&server), "c9", CommentKind::Inline, true)
-                .await
-                .unwrap();
-        assert!(yaml.contains("ok: true"));
+        let yaml = delete_comment_result(
+            &phase2d_mock_api(&server),
+            "c9",
+            CommentKind::Inline,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("ok: true"), "{yaml}");
         assert!(yaml.contains("deleted"));
+        // No replies, so nothing to warn of.
+        assert!(!yaml.contains("warnings"), "{yaml}");
     }
 
     #[tokio::test]
@@ -13324,6 +13501,7 @@ mod tests {
     async fn confluence_comment_delete_handler_success() {
         let _lock = env_lock();
         let srv = wiremock::MockServer::start().await;
+        mount_thread(&srv, "inline", "555", &[]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/555"))
             .respond_with(wiremock::ResponseTemplate::new(204))
@@ -13334,6 +13512,7 @@ mod tests {
             .confluence_comment_delete(Parameters(ConfluenceCommentDeleteParams {
                 comment_id: "555".to_string(),
                 kind: "inline".to_string(),
+                orphan_replies: false,
                 confirm: true,
             }))
             .await
