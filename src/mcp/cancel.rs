@@ -347,6 +347,12 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_reads_as_its_detail() {
+        let cancelled = Cancelled("nothing was submitted".to_string());
+        assert_eq!(cancelled.to_string(), "nothing was submitted");
+    }
+
+    #[test]
     fn cancelled_error_has_expected_message() {
         let err = cancelled_error();
         assert_eq!(err.message, CANCELLED_MESSAGE);
@@ -411,13 +417,13 @@ mod server_tests {
     /// Polls until `ready` holds, for at most 30 seconds (a loaded machine
     /// can be slow).
     async fn until(what: &str, mut ready: impl FnMut() -> bool) {
-        for _ in 0..3000 {
-            if ready() {
-                return;
+        let waited = tokio::time::timeout(Duration::from_secs(30), async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("timed out waiting for {what}");
+        })
+        .await;
+        assert!(waited.is_ok(), "timed out waiting for {what}");
     }
 
     /// The invocation record of the `tool` call that sent a request to
