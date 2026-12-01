@@ -1239,6 +1239,9 @@ async fn run_jira_write(
     };
 
     if let (Some(plan), None, true) = (&plan, &adf, merged.is_empty()) {
+        // As the write itself would, so that "nothing to send" never hides
+        // that the site cannot be written this way.
+        client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
         let would = if dry_run { "would be" } else { "was" };
         let mut report = format!("No writable changes for {key}; nothing {would} sent.\n");
         report.push_str(&yaml_result(&JiraWritePreview::from(plan))?);

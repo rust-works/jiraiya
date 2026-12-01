@@ -3,49 +3,68 @@
 //!
 //! A document read from a server and the same document converted back from
 //! JFM differ in details that carry no content: attributes the server fills in
-//! (keys starting with `__`, an empty `localId`, a hard break's `text: "\n"`),
-//! `null` attributes, empty `attrs`, `marks` or `content`, the order of marks,
-//! and where a run of text is split into text nodes. [`same_document`] ignores
+//! (keys starting with `__` on a node, a mark or among its attributes, an
+//! empty `localId`, a hard break's `text: "\n"`), `null` attributes, empty
+//! `attrs`, `marks` or `content`, the order of marks and of keys, and where a
+//! run of text is split into text nodes. [`same_document`] ignores
 //! all of these, so a write can leave out a body that would not change.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-/// Whether `a` and `b` hold the same content. `None`, like a JSON `null`,
-/// stands for a field with no document and counts as an empty one.
+/// Whether `a` and `b` hold the same content.
+///
+/// `None`, like a JSON `null`, stands for a field with no document and counts
+/// as an empty one, as does a doc holding only empty paragraphs, which is how
+/// an editor leaves a cleared field.
 pub fn same_document(a: Option<&Value>, b: Option<&Value>) -> bool {
     normalize_document(a) == normalize_document(b)
 }
 
 /// `doc` with everything that carries no content taken out.
 fn normalize_document(doc: Option<&Value>) -> Value {
-    match doc {
-        None | Some(Value::Null) => normalize(&serde_json::json!({
-            "type": "doc",
-            "version": 1,
-            "content": [],
-        })),
+    let doc = match doc {
+        None | Some(Value::Null) => serde_json::json!({"type": "doc", "version": 1}),
         Some(doc) => normalize(doc),
+    };
+    let Value::Object(mut doc) = doc else {
+        return doc;
+    };
+    let blank = doc
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|nodes| nodes.iter().all(is_empty_paragraph));
+    if blank {
+        doc.remove("content");
     }
+    Value::Object(doc)
 }
 
-/// `value` normalized as [`same_document`] describes. Object keys come out
-/// sorted, so that marks can be ordered by their serialization.
+/// Whether a normalized node is a paragraph with nothing in it.
+fn is_empty_paragraph(node: &Value) -> bool {
+    node.as_object()
+        .is_some_and(|map| map.len() == 1 && map.get("type") == Some(&Value::from("paragraph")))
+}
+
+/// `value`, a node or a list of nodes, normalized as [`same_document`]
+/// describes. Object keys come out sorted, so that marks can be ordered by
+/// their serialization.
 fn normalize(value: &Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(items.iter().map(normalize).collect()),
-        Value::Object(map) => normalize_object(map),
+        Value::Object(map) => normalize_node(map),
         other => other.clone(),
     }
 }
 
-/// Normalizes one object: a node, a mark, or a value held in an attribute.
-fn normalize_object(map: &Map<String, Value>) -> Value {
+/// Normalizes a node or a mark. Values held in its attributes are compared as
+/// they are, so data an extension keeps under a `__` key is still compared.
+fn normalize_node(map: &Map<String, Value>) -> Value {
     let node_type = map.get("type").and_then(Value::as_str);
     let mut out = BTreeMap::new();
     for (key, value) in map {
-        if key.starts_with("__") {
+        if key.starts_with("__") || (key == "localId" && is_blank(value)) {
             continue;
         }
         let value = match (key.as_str(), value) {
@@ -71,11 +90,16 @@ fn normalize_object(map: &Map<String, Value>) -> Value {
                 }
                 Value::Array(content)
             }
-            _ => normalize(value),
+            _ => canonical(value),
         };
         out.insert(key.clone(), value);
     }
     Value::Object(out.into_iter().collect())
+}
+
+/// Whether `value` is an identifier that was never given: `null` or `""`.
+fn is_blank(value: &Value) -> bool {
+    value.is_null() || value.as_str() == Some("")
 }
 
 /// The attributes of a node or mark of type `node_type`, less those that
@@ -85,13 +109,26 @@ fn normalize_attrs(node_type: Option<&str>, attrs: &Map<String, Value>) -> Map<S
     for (key, value) in attrs {
         let assigned = key.starts_with("__")
             || value.is_null()
-            || (key == "localId" && value.as_str() == Some(""))
+            || (key == "localId" && is_blank(value))
             || (node_type == Some("hardBreak") && key == "text" && value.as_str() == Some("\n"));
         if !assigned {
-            out.insert(key.clone(), normalize(value));
+            out.insert(key.clone(), canonical(value));
         }
     }
     out.into_iter().collect()
+}
+
+/// `value` with the keys of every object sorted and nothing else changed.
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        Value::Object(map) => {
+            let sorted: BTreeMap<_, _> =
+                map.iter().map(|(k, v)| (k.clone(), canonical(v))).collect();
+            Value::Object(sorted.into_iter().collect())
+        }
+        other => other.clone(),
+    }
 }
 
 /// `nodes` with each run of adjacent text nodes that differ only in their
@@ -330,16 +367,64 @@ mod tests {
     }
 
     #[test]
-    fn values_held_in_attributes_are_normalized_too() {
-        let a = doc(json!([{"type": "extension", "attrs": {
-            "extensionKey": "k",
-            "parameters": {"__server": 1, "b": 2, "a": null}
-        }}]));
-        let b = doc(json!([{"type": "extension", "attrs": {
-            "extensionKey": "k",
-            "parameters": {"b": 2, "a": null}
-        }}]));
-        assert!(same(&a, &b));
+    fn values_held_in_attributes_are_compared_as_they_are() {
+        let extension = |parameters: Value| {
+            doc(json!([{"type": "extension", "attrs": {
+                "extensionKey": "k",
+                "parameters": parameters
+            }}]))
+        };
+        // Data under a `__` key inside an attribute value is content.
+        assert!(!same(
+            &extension(json!({"macroParams": {"__bodyContent": {"value": "old"}}})),
+            &extension(json!({"macroParams": {"__bodyContent": {"value": "new"}}}))
+        ));
+        assert!(!same(
+            &extension(json!({"b": 2, "a": null})),
+            &extension(json!({"b": 2}))
+        ));
+        // Only the order of keys is not.
+        assert!(same(
+            &extension(json!({"b": 2, "a": [{"y": 1, "x": 2}]})),
+            &extension(json!({"a": [{"x": 2, "y": 1}], "b": 2}))
+        ));
         assert_eq!(normalize(&json!([1, "x"])), json!([1, "x"]));
+    }
+
+    #[test]
+    fn an_empty_node_level_local_id_is_ignored() {
+        let a = doc(json!([{"type": "rule", "localId": ""}, {"type": "rule", "localId": null}]));
+        let b = doc(json!([{"type": "rule"}, {"type": "rule"}]));
+        assert!(same(&a, &b));
+        let c = doc(json!([{"type": "rule", "localId": "r1"}, {"type": "rule"}]));
+        assert!(!same(&c, &b));
+    }
+
+    #[test]
+    fn a_doc_of_empty_paragraphs_is_empty() {
+        let blank = doc(json!([{"type": "paragraph"}, {"type": "paragraph", "content": []}]));
+        assert!(same_document(None, Some(&blank)));
+        assert!(same(&doc(json!([])), &blank));
+        // A paragraph with something in it is not blank.
+        let filled = doc(json!([
+            {"type": "paragraph"},
+            para(json!([{"type": "text", "text": "x"}]))
+        ]));
+        assert!(!same_document(None, Some(&filled)));
+        // Empty paragraphs among other content are compared.
+        let spaced = doc(json!([
+            para(json!([{"type": "text", "text": "x"}])),
+            {"type": "paragraph"}
+        ]));
+        assert!(!same(
+            &spaced,
+            &doc(json!([para(json!([{"type": "text", "text": "x"}]))]))
+        ));
+    }
+
+    #[test]
+    fn something_other_than_a_document_is_compared_as_it_is() {
+        assert!(same(&json!("text"), &json!("text")));
+        assert!(!same(&json!("text"), &json!("other")));
     }
 }
