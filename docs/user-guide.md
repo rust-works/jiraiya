@@ -472,7 +472,10 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   containing a space are rejected before the request.
 - **Lists.** Array fields (labels, components, versions, multi-selects) take a
   YAML flow list or a comma-separated string: `Labels=a,b,c` and `Labels=[a, b, c]`
-  are the same. `Labels=["a,b"]` keeps a comma inside one value. The value
+  are the same. `Labels=["a,b"]` keeps a comma inside one value. A decimal in a
+  flow list must be quoted (`Fix versions=["2.10"]`): unquoted, it is read as a
+  number (`2.1`) and refused; see
+  [quoting numbers](specs/jfm.md#quoting-numbers-in-field-values). The value
   **replaces** the field; `Labels=[]` empties it. To add or remove single
   labels, use [`jira label`](#labels-components-and-versions).
 - **Rich text.** Rich-text fields, including `Description`, take JFM Markdown.
