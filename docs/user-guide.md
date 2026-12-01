@@ -274,6 +274,11 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
 - **Issue links.** A parent or issue-link field takes an issue key, or a YAML
   mapping: `{key: PROJ-1}`, or `{id: '10001'}` alone. A mapping that has a
   `key` is sent as that key, whatever else it holds.
+- **Version pickers.** A single version picker takes a version's name or ID
+  (`'Target version=2.0'`). The name is looked up among the versions the screen
+  offers, exactly and then in any case, and the version is sent as
+  `{"id": …}`. A name the screen does not list is refused before the request.
+  See [setting version pickers](specs/jfm.md#setting-version-pickers).
 - **Users.** A user-valued custom field takes an account ID:
   `Reviewer=123456:00000000-0000-0000-0000-00000000000a`. A multi-user field
   takes several, comma-separated or as a list, and replaces the field's users.
