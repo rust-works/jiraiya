@@ -1357,6 +1357,11 @@ the page first:
   refused, naming the comments, since Confluence would keep them open but
   attached to no text. `--detach-comments` writes it anyway. A span kept around
   reworded text only warns.
+- A body holding media whose attachment Confluence cannot find, read as
+  `id=UNKNOWN_MEDIA_ID` (an attachment in the trash, say), is refused: Confluence
+  would store each as `UNKNOWN_ATTACHMENT`, and restoring the attachment would
+  no longer bring it back. Restore the attachment and read the page again, or
+  remove the media. `--unlink-media` writes it anyway.
 - Confluence does not keep the page's draft in the Confluence editor in step
   with a write: the draft can lose someone's unpublished edits, or hold a
   written change twice when it was already pending there. Check the page in the
