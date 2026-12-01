@@ -968,4 +968,33 @@ mod tests {
 
         clear_credentials_env();
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::unwrap_used)]
+    async fn patch_runs_through_the_command() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        use crate::test_support::{mount_sectioned_content, put_bodies};
+        use clap::Parser;
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_content(
+            &server,
+            crate::atlassian::confluence_types::ConfluenceContentType::Page,
+            "12345",
+        )
+        .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let cmd = ConfluenceCommand::try_parse_from([
+            "confluence",
+            "patch",
+            "12345",
+            "--find",
+            "Run",
+            "--replace",
+            "Start",
+            "--force",
+        ])
+        .unwrap();
+        cmd.execute().await.unwrap();
+        assert_eq!(put_bodies(&server).await.len(), 1);
+    }
 }

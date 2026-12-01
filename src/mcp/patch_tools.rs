@@ -556,6 +556,8 @@ mod tests {
             ..ConfluencePatchParams::default()
         };
         let result = tool.confluence_patch(Parameters(dry_run)).await.unwrap();
+        // The diff reads as a block, not as one escaped line.
+        assert!(text(&result).contains("diff: |"), "{}", text(&result));
         let (yaml, warnings) = parse_with_warnings(&text(&result));
         assert!(warnings.is_empty());
         assert_eq!(yaml["dry_run"], true);
