@@ -87,8 +87,9 @@ pub struct ExecuteCommand {
     /// Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can
     /// be used multiple times. VALUE is text, read by the field's type (a
     /// number field takes a number, a user-valued custom field an account
-    /// ID, a version picker a version's name or ID). Array fields accept comma-separated values (`Labels=a,b,c`) or a
-    /// list (`Labels=[a, b]`).
+    /// ID, a version picker a version's name or ID). Array fields accept
+    /// comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`);
+    /// components and versions are named or given by ID.
     /// Names resolve against the transition's screen fields.
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,

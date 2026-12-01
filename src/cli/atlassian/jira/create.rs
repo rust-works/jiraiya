@@ -94,15 +94,16 @@ pub struct CreateCommand {
     /// components, versions) accept comma-separated values (`Labels=a,b,c`)
     /// or a list (`Labels=[a, b]`). A user-valued custom field takes an
     /// account ID (a list of them for a multi-user field), never a display
-    /// name. A version picker takes a version's name or ID, sent as
-    /// `{"id": ...}`.
+    /// name. A version picker takes a version's name or ID, and a components
+    /// or versions list one for each value, sent as `{"id": ...}`.
     ///
     /// NAME resolves against the project + issue-type create screen: a
     /// `customfield_<digits>` id matches first, otherwise the display name.
     /// The field must be on the create screen or the command errors listing
     /// the accepted fields; for option fields a value outside the allowed set
-    /// is rejected up front, and for a version picker a name the screen does
-    /// not list (an unlisted numeric ID is sent for JIRA to judge). Run `jiraiya jira project create-meta`
+    /// is rejected up front, and for a component or version a name the screen
+    /// does not list, or lists twice (an unlisted numeric ID is sent for JIRA
+    /// to judge). Run `jiraiya jira project create-meta`
     /// to list accepted fields, their types, and allowed values. Overrides the
     /// frontmatter `custom_fields:` entry of the same name. Setting the
     /// description this way needs an empty body, since the body is the
@@ -1131,6 +1132,66 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("takes one of its versions"), "{msg}");
         assert!(msg.contains("\"3.0\" is not one of its options"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn run_create_from_a_read_document_sends_components_and_versions_by_id() {
+        // Issue #525: the lists a read gives were refused with `expected a
+        // string array element`.
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_with_named_lists(&server).await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            crate::test_support::named_lists_screen(),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_partial_json(serde_json::json!({
+                "fields": {
+                    "components": [{"id": "20"}, {"id": "21"}],
+                    "fixVersions": [{"id": "11"}],
+                    "versions": [{"id": "10"}]
+                }
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100",
+                "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let issue = client
+            .get_issue_with_fields("PROJ-1", crate::atlassian::jira_types::FieldSelection::All)
+            .await
+            .unwrap();
+        let read = crate::atlassian::document::issue_to_jfm_document(&issue, &server.uri())
+            .unwrap()
+            .render()
+            .unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(&file_path, read).unwrap();
+        let cmd = CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            project: None,
+            r#type: None,
+            summary: None,
+            set_fields: vec![],
+            dry_run: false,
+        };
+
+        run_create(&client, &cmd.resolve_params().unwrap())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

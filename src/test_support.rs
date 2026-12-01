@@ -790,6 +790,69 @@ pub(crate) async fn assert_other_type_probed(
 /// The issue type ID that [`mount_create_screen`] gives its issue type.
 pub(crate) const CREATE_SCREEN_ISSUE_TYPE_ID: &str = "10001";
 
+/// Mocks the read of issue `PROJ-1`, which has two components, a fix version
+/// and an archived affected version, each as Jira gives one (issue #525).
+pub(crate) async fn mount_issue_with_named_lists(server: &wiremock::MockServer) {
+    let item = |kind: &str, id: &str, name: &str| {
+        serde_json::json!({
+            "self": format!("{}/rest/api/3/{kind}/{id}", server.uri()),
+            "id": id,
+            "name": name
+        })
+    };
+    let mut archived = item("version", "10", "0.9");
+    archived["archived"] = true.into();
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "1",
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "Original",
+                    "issuetype": {"name": "Task"},
+                    "labels": [],
+                    "components": [
+                        item("component", "20", "Backend"),
+                        item("component", "21", "API")
+                    ],
+                    "fixVersions": [item("version", "11", "1.0")],
+                    "versions": [archived]
+                },
+                "names": {
+                    "components": "Components",
+                    "fixVersions": "Fix versions",
+                    "versions": "Affects versions"
+                }
+            })),
+        )
+        .mount(server)
+        .await;
+}
+
+/// The Components, Fix versions and Affects versions fields of a screen, with
+/// the values of [`mount_issue_with_named_lists`] and one more of each. The
+/// archived version is left out, as Jira may.
+pub(crate) fn named_lists_screen() -> serde_json::Value {
+    let field = |name: &str, items: &str, allowed: serde_json::Value| {
+        serde_json::json!({
+            "name": name,
+            "schema": {"type": "array", "items": items},
+            "allowedValues": allowed
+        })
+    };
+    let versions = serde_json::json!([{"id": "11", "name": "1.0"}, {"id": "12", "name": "2.0"}]);
+    serde_json::json!({
+        "components": field("Components", "component", serde_json::json!([
+            {"id": "20", "name": "Backend"},
+            {"id": "21", "name": "API"},
+            {"id": "22", "name": "Web"}
+        ])),
+        "fixVersions": field("Fix versions", "version", versions.clone()),
+        "versions": field("Affects versions", "version", versions)
+    })
+}
+
 /// Mocks the two reads a Jira create screen comes from: project `project`
 /// can create one issue type, `issue_type`, with ID
 /// [`CREATE_SCREEN_ISSUE_TYPE_ID`], and its create screen has `fields`.

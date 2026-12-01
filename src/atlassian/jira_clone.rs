@@ -25,7 +25,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::create::{
     create_planned_jira_issue, plan_create_fields, resolve_jira_create, ResolvedJiraCreate,
 };
-use crate::atlassian::document::{issue_to_jfm_document, JfmFrontmatter};
+use crate::atlassian::document::{issue_to_jfm_document, JfmFrontmatter, NamedItem};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
 use crate::utils::path::{attachment_filename, id_component};
@@ -299,6 +299,9 @@ async fn plan_issue(
     };
 
     keep_copyable_fields(&mut issue, &editable);
+    if !project.eq_ignore_ascii_case(&own_project) {
+        give_by_name_alone(&mut issue);
+    }
     if !is_top {
         // A field cleared on the clone is left out of its sub-tasks' clones,
         // whose create screens the explicit values are not checked against.
@@ -370,9 +373,6 @@ fn project_of(key: &str) -> &str {
 /// another way. When the edit screen lists nothing, as when the caller may
 /// not edit the original, Jira's own read-only fields are left out instead.
 /// The rank, and a "Restrict to" that restricts nothing, are left out too.
-///
-/// Lists of components or versions are given by name, which the create
-/// resolves against the clone's create screen.
 fn keep_copyable_fields(issue: &mut JiraIssue, editable: &EditMeta) {
     issue.custom_fields.retain(|field| {
         let id = field.id.as_str();
@@ -387,11 +387,6 @@ fn keep_copyable_fields(issue: &mut JiraIssue, editable: &EditMeta) {
             .get(id)
             .is_some_and(|meta| meta.schema.custom.as_deref() != Some(RANK_CUSTOM_TYPE))
     });
-    for field in &mut issue.custom_fields {
-        if let Some(names) = named_items(&field.value) {
-            field.value = names;
-        }
-    }
 }
 
 /// Whether `id` is the issue's "Restrict to" field and it restricts nothing,
@@ -405,22 +400,17 @@ fn is_unrestricted(id: &str, value: &serde_json::Value) -> bool {
             .is_some_and(serde_json::Map::is_empty)
 }
 
-/// A list of named objects, such as components or versions, as a list of
-/// their names; `None` for any other value.
-fn named_items(value: &serde_json::Value) -> Option<serde_json::Value> {
-    let items = value.as_array().filter(|items| !items.is_empty())?;
-    let names = items
-        .iter()
-        .map(|item| {
-            let item = item.as_object()?;
-            let plain = !item.contains_key("value") && !item.contains_key("accountId");
-            item.get("name")
-                .and_then(serde_json::Value::as_str)
-                .filter(|_| plain)
-                .map(|name| serde_json::Value::String(name.to_string()))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(serde_json::Value::Array(names))
+/// Gives lists of components or versions by name alone, for a clone in another
+/// project. A document keeps an archived version's ID beside its name, but that
+/// ID is the original project's: the clone's create screen must have a version
+/// of that name, or the plan refuses it before anything is created.
+fn give_by_name_alone(issue: &mut JiraIssue) {
+    for field in &mut issue.custom_fields {
+        if let Some(items) = NamedItem::list(&field.value) {
+            let names: Vec<_> = items.iter().map(|item| item.name).collect();
+            field.value = serde_json::json!(names);
+        }
+    }
 }
 
 /// A field of the issue as read, by ID.
@@ -1098,8 +1088,14 @@ mod tests {
             "customfield_104": "0|i0001:",
             "issuerestriction": {"issuerestrictions": {}, "shouldDisplay": true},
             "created": "2026-01-01T00:00:00.000+0000",
-            "fixVersions": [{"id": "10", "name": "1.0", "self": "x", "released": false}],
-            "components": [{"id": "20", "name": "Backend", "self": "y"}],
+            "fixVersions": [{
+                "id": "10", "name": "1.0", "released": false,
+                "self": format!("{}/rest/api/3/version/10", server.uri())
+            }],
+            "components": [{
+                "id": "20", "name": "Backend",
+                "self": format!("{}/rest/api/3/component/20", server.uri())
+            }],
             "issuelinks": [
                 {"id": "1", "type": {"name": "Blocks"}, "outwardIssue": {"key": "PROJ-5"}},
                 {"id": "2", "type": {"name": "Relates"}, "inwardIssue": {"key": "PROJ-6"}},
@@ -1244,8 +1240,8 @@ mod tests {
                 "assignee": {"accountId": ACCOUNT},
                 "customfield_100": 5,
                 "customfield_101": {"accountId": REVIEWER},
-                "fixVersions": [{"name": "1.0"}],
-                "components": [{"name": "Backend"}]
+                "fixVersions": [{"id": "10"}],
+                "components": [{"id": "20"}]
             }})
         );
         assert_eq!(
@@ -1580,6 +1576,57 @@ mod tests {
         assert!(requests(&server, "POST", "/rest/api/3/issue")
             .await
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_archived_version_goes_by_id_in_its_project_and_by_name_elsewhere() {
+        // Issue #525. The create screen of the original's project leaves the
+        // archived version out, so it is sent by ID, for Jira to judge. Another
+        // project's version of that name is the one meant there, and a project
+        // with none refuses the clone before anything is created.
+        for (project, listed, expected) in [
+            (None, json!([{"id": "11", "name": "2.0"}]), Some("10")),
+            (
+                Some("OTHER"),
+                json!([{"id": "12", "name": "1.0"}]),
+                Some("12"),
+            ),
+            (Some("OTHER"), json!([{"id": "11", "name": "2.0"}]), None),
+        ] {
+            let server = MockServer::start().await;
+            let mut fields = original_fields(&server);
+            fields["fixVersions"][0]["archived"] = json!(true);
+            mount_issue(&server, "PROJ-1", fields, original_edit_screen()).await;
+            let key = project.unwrap_or("PROJ");
+            let mut screen = task_screen();
+            screen["fixVersions"]["allowedValues"] = listed;
+            mount_screens(&server, key, &[("Task", "10001", screen)]).await;
+            crate::test_support::mount_project_priorities(&server, key, &["Medium"]).await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/field"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                    {"id": "customfield_102", "name": "Team notes", "custom": true}
+                ])))
+                .mount(&server)
+                .await;
+            let options = CloneOptions {
+                project: project.map(str::to_string),
+                ..CloneOptions::default()
+            };
+
+            let plan = plan_clone(&client(&server), "PROJ-1", &options).await;
+
+            let sent = plan.map(|plan| plan.issues[0].fields["fixVersions"].clone());
+            if let Some(id) = expected {
+                assert_eq!(sent.unwrap(), json!([{ "id": id }]), "{project:?}");
+            } else {
+                let err = format!("{:#}", sent.unwrap_err());
+                assert!(err.contains("\"1.0\" is not one of its options"), "{err}");
+            }
+            assert!(requests(&server, "POST", "/rest/api/3/issue")
+                .await
+                .is_empty());
+        }
     }
 
     #[tokio::test]
@@ -2070,21 +2117,6 @@ mod tests {
         assert_eq!(project_of("PROJ-12"), "PROJ");
         assert_eq!(project_of("MY-PROJ-3"), "MY-PROJ");
         assert_eq!(project_of("PROJ"), "PROJ");
-    }
-
-    #[test]
-    fn named_items_lists_components_and_versions_by_name_only() {
-        assert_eq!(
-            named_items(&json!([{"id": "1", "name": "A"}, {"id": "2", "name": "B"}])),
-            Some(json!(["A", "B"]))
-        );
-        // Options, users and other values are left as they are.
-        assert_eq!(named_items(&json!([{"value": "x", "name": "n"}])), None);
-        assert_eq!(named_items(&json!([{"accountId": "a", "name": "n"}])), None);
-        assert_eq!(named_items(&json!([{"id": "1"}])), None);
-        assert_eq!(named_items(&json!(["a"])), None);
-        assert_eq!(named_items(&json!([])), None);
-        assert_eq!(named_items(&json!({"name": "n"})), None);
     }
 
     #[test]

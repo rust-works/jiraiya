@@ -226,7 +226,8 @@ pub struct JiraCreateParams {
     /// (or `{name, account_id}` as `jira_read` gives it; a list of them for a
     /// multi-user field) for user-valued custom fields (sent as
     /// `{"accountId": ...}`; a display name is refused, never looked up), and a
-    /// version's name or ID for a version picker (sent as `{"id": ...}`; a
+    /// version's name or ID for a version picker, and a list of them for a
+    /// components or versions field (sent as `{"id": ...}`, one per value; a
     /// name the screen does not list is refused). `null` or `""` gives a field
     /// no value, as in `jira_edit`. Use this for fields
     /// a project requires at create time — without them JIRA rejects the
@@ -332,7 +333,8 @@ pub struct JiraEditParams {
     /// ID or `{name, account_id}` as `jira_read` gives it (becomes
     /// `{"accountId": ...}`; a list of them for a multi-user field; a display
     /// name is refused, never looked up), version pickers a version's name or
-    /// ID (becomes `{"id": ...}`; a name the screen does not list is refused).
+    /// ID, and components and versions fields a list of names or IDs (each
+    /// becomes `{"id": ...}`; a name the screen does not list is refused).
     /// Rich-text fields (e.g. Acceptance Criteria) take JFM
     /// markdown (auto-converted to ADF) or a raw ADF document object
     /// (`{"type": "doc", ...}`) which is validated and forwarded as-is.
@@ -372,8 +374,9 @@ pub struct JiraTransitionParams {
     /// id) → value. Values are coerced to the API shape the same way
     /// `jira_edit`'s `fields` are (select/option → option string, arrays a
     /// string array, number/date the bare scalar, a user-valued custom field
-    /// an account ID, a version picker a version's name or ID). Names resolve
-    /// against the transition's screen fields. `null` or `""` clears a field,
+    /// an account ID, a version picker a version's name or ID, a components
+    /// or versions field a list of them). Names resolve against the
+    /// transition's screen fields. `null` or `""` clears a field,
     /// as in `jira_edit`.
     #[serde(default)]
     pub custom_fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
@@ -5877,6 +5880,131 @@ mod tests {
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("\"3.0\" is not one of its options"),
+            "{err:#}"
+        );
+    }
+
+    // ── lists of components and versions (issue #525) ─────────
+
+    #[tokio::test]
+    async fn a_read_with_components_and_versions_creates_and_writes_back() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_with_named_lists(&server).await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            crate::test_support::named_lists_screen(),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": crate::test_support::named_lists_screen()
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {
+                    "components": [{"id": "20"}, {"id": "21"}],
+                    "fixVersions": [{"id": "11"}],
+                    "versions": [{"id": "10"}]
+                }
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100",
+                "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {"fixVersions": [{"id": "11"}, {"id": "12"}]}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let read = run_jira_read(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            ReadFormat::Jfm,
+            None,
+            FieldSelection::All,
+        )
+        .await
+        .unwrap();
+        assert!(read.contains("  - Backend\n"), "{read}");
+
+        let created = run_jira_create(&client, &jira_create_doc_params(&read, None))
+            .await
+            .unwrap();
+        assert!(created.contains("PROJ-100"), "{created}");
+
+        // Written back unchanged, nothing is sent and the edit screen is not
+        // read. A version added is then sent by ID, with the one held.
+        let edited = read.replace("  - '1.0'\n", "  - '1.0'\n  - '2.0'\n");
+        assert_ne!(edited, read);
+        for content in [&read, &edited] {
+            run_jira_write(
+                &client,
+                &mock_cache(),
+                "PROJ-1",
+                Some(content),
+                ReadFormat::Jfm,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_sets_components_by_name_and_refuses_an_unknown_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": crate::test_support::named_lists_screen()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {"components": [{"id": "22"}, {"id": "20"}]}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        // The whole object, as an older read wrote it, beside a name.
+        let fields = edit_fields(&[(
+            "Components",
+            serde_json::json!(["web", {"id": "20", "name": "Backend", "self": "u"}]),
+        )]);
+        run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, false)
+            .await
+            .unwrap();
+
+        let fields = edit_fields(&[("Components", serde_json::json!(["Frontend"]))]);
+        let err = run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"Frontend\" is not one of its options"),
             "{err:#}"
         );
     }

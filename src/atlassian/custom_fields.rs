@@ -33,7 +33,9 @@ use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
 ///   comma-separated string (elements trimmed, empties dropped); a label
 ///   cannot contain spaces. A user-valued custom field takes an account ID
 ///   (a list of them for a multi-user field), never a display name. A
-///   version picker takes a version's name or ID and is sent as `{"id"}`.
+///   version picker takes a version's name or ID, and a list of components or
+///   versions one for each; they are looked up among those the screen offers
+///   and sent as `{"id"}`.
 /// - **Sections** must reference rich-text fields; their markdown is
 ///   converted to validated ADF via [`markdown_to_validated_adf`].
 ///
@@ -339,7 +341,8 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// (sent in JIRA's own form), and text and option fields take it as written.
 /// A labels field rejects a label containing whitespace, as JIRA would. A
 /// user-valued custom field takes account IDs; see [`user_value`]. A version
-/// picker takes a version's name or ID; see [`version_value`].
+/// picker takes a version's name or ID; see [`version_value`]. A components
+/// or versions list takes one for each element; see [`named_list_value`].
 ///
 /// A value that [`clears`] the field (null, or text that is empty or only
 /// whitespace) sends `null` for an option, issue-link, number, date, version
@@ -371,13 +374,17 @@ fn scalar_to_api_value(
         ("array", _) => {
             // Element shape depends on the array's item type: labels and
             // labels-like custom fields take bare strings, components and
-            // versions take `{"name"}`, options (the historical default for
-            // an unstated item type) take `{"value"}`. Other item types
-            // (attachments, sprints, users, links, ...) have no shape a value
-            // here can be sent in, and are refused before the request.
+            // versions are looked up and take `{"id"}`, options (the
+            // historical default for an unstated item type) take `{"value"}`.
+            // Other item types (attachments, sprints, users, links, ...) have
+            // no shape a value here can be sent in, and are refused before the
+            // request.
             let wrap: fn(String) -> serde_json::Value = match field.schema.items.as_deref() {
                 Some("string") => serde_json::Value::String,
-                Some("component" | "version") => |s| serde_json::json!({ "name": s }),
+                Some("component") => {
+                    return named_list_value(value, field, id, Named::Component)
+                }
+                Some("version") => return named_list_value(value, field, id, Named::Version),
                 None | Some("option") => |s| serde_json::json!({ "value": s }),
                 Some(other) => return Err(unsupported_array(field, other)),
             };
@@ -438,72 +445,140 @@ fn scalar_to_api_value(
     }
 }
 
-/// A version picker's value, `{"id": ...}`: the version a name (exact, then
-/// in any case) or an ID names among those the screen lists
-/// ([`EditMetaField::allowed_options`]).
-///
-/// The value is text, a number, or a mapping with an `id` or a `name`. A
-/// read of the issue gives the whole version, which has both: its `name`
-/// decides when the screen lists that name, so an edited name, or a document
-/// read in another project, names the version meant; otherwise its `id` does,
-/// as for a version renamed since the read. Null or empty text clears the
-/// field. A name the screen does not list is refused, naming the versions it
-/// does. An all-digit ID it does not list is sent as written, for Jira to
-/// judge: the meta can leave out archived versions.
+/// What a field offers by name and takes by ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// A project's component.
+    Component,
+    /// A project's version.
+    Version,
+}
+
+impl Named {
+    /// The word for one in an error.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Component => "component",
+            Self::Version => "version",
+        }
+    }
+}
+
+/// A version picker's value, `{"id": ...}`: the version [`named_value`]
+/// finds. Null or empty text clears the field.
 fn version_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
     id: &str,
 ) -> Result<serde_json::Value> {
+    if clears(value) {
+        return Ok(serde_json::Value::Null);
+    }
+    // A mapping written as text, as `--set-field` gives it.
+    let written = match value {
+        serde_norway::Value::String(s) => {
+            flow_collection(s).filter(serde_norway::Value::is_mapping)
+        }
+        _ => None,
+    };
+    let value = written.as_ref().unwrap_or(value);
+    named_value(value, field, id, Named::Version)
+}
+
+/// The value of a list of components or versions (Components, Fix versions,
+/// Affects versions, a multi-version picker): `[{"id": ...}, ...]`, one for
+/// each element, found by [`named_value`]. The list is written as
+/// [`list_items`] reads it. Null or empty text empties the field; an empty
+/// element is refused.
+fn named_list_value(
+    value: &serde_norway::Value,
+    field: &EditMetaField,
+    id: &str,
+    named: Named,
+) -> Result<serde_json::Value> {
+    // Null lists nothing, as empty text does.
+    let items = if value.is_null() {
+        Vec::new()
+    } else {
+        list_items(value, &field.name)?
+    };
+    items
+        .iter()
+        .map(|item| {
+            if clears(item) {
+                bail!(
+                    "an empty element in the list for {} field '{}'",
+                    named.noun(),
+                    field.name
+                );
+            }
+            named_value(item, field, id, named)
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(serde_json::Value::Array)
+}
+
+/// `{"id": ...}` for the component or version one value names among those the
+/// screen lists ([`EditMetaField::allowed_options`]).
+///
+/// The value is text, a number, or a mapping with an `id` or a `name`. A
+/// mapping with both is what a read gives (an older read: the whole object):
+/// its `name` decides when the screen lists that name, so an edited name, or a
+/// document read in another project, names the one meant; otherwise its `id`
+/// does, as for one renamed since the read. A name the screen does not list is
+/// refused, naming those it does, as is a name two of them share. An all-digit
+/// ID it does not list is sent as written, for Jira to judge: the meta can
+/// leave out archived versions.
+fn named_value(
+    value: &serde_norway::Value,
+    field: &EditMetaField,
+    id: &str,
+    named: Named,
+) -> Result<serde_json::Value> {
     use serde_norway::Value as Y;
+    let noun = named.noun();
     let text = |v: &Y| match v {
         Y::String(s) => Some(s.trim().to_string()),
         Y::Number(n) => Some(n.to_string()),
         _ => None,
     };
-    let mapping = match value {
-        Y::Mapping(mapping) => Some(mapping.clone()),
-        Y::String(s) => match flow_collection(s) {
-            Some(Y::Mapping(mapping)) => Some(mapping),
-            _ => None,
-        },
-        _ => None,
-    };
-    let given = match (&mapping, value) {
-        (Some(mapping), _) => {
+    let given = match value {
+        Y::Mapping(mapping) => {
             let entry = |key: &str| mapping.get(key).and_then(text).filter(|s| !s.is_empty());
             match (entry("id"), entry("name")) {
-                (Some(version), Some(name)) => {
+                (Some(by_id), Some(name)) => {
                     return match pick_option(&name, &field.allowed_options) {
-                        Ok(named) => Ok(serde_json::json!({ "id": named })),
-                        Err(_) => version_id(&version, field, id),
+                        Ok(found) => Ok(serde_json::json!({ "id": found })),
+                        Err(_) => listed_id(&by_id, field, id, named),
                     };
                 }
                 (Some(given), None) | (None, Some(given)) => given,
                 (None, None) => bail!(
-                    "expected a version's name or ID, or a mapping with an `id` or a `name`, \
-                     for version field '{}'",
+                    "expected a {noun}'s name or ID, or a mapping with an `id` or a `name`, \
+                     for {noun} field '{}'",
                     field.name
                 ),
             }
         }
-        (None, Y::Null) => return Ok(serde_json::Value::Null),
-        (None, other) => text(other).ok_or_else(|| {
+        other => text(other).ok_or_else(|| {
             anyhow!(
-                "expected a version's name or ID for version field '{}'",
+                "expected a {noun}'s name or ID for {noun} field '{}'",
                 field.name
             )
         })?,
     };
-    if given.is_empty() {
-        return Ok(serde_json::Value::Null);
-    }
-    version_id(&given, field, id)
+    listed_id(&given, field, id, named)
 }
 
-/// `{"id": ...}` for the version `given` (a name or an ID) names among those
-/// the screen lists; see [`version_value`].
-fn version_id(given: &str, field: &EditMetaField, id: &str) -> Result<serde_json::Value> {
+/// `{"id": ...}` for the component or version `given` (a name or an ID) names
+/// among those the screen lists; see [`named_value`].
+fn listed_id(
+    given: &str,
+    field: &EditMetaField,
+    id: &str,
+    named: Named,
+) -> Result<serde_json::Value> {
+    let noun = named.noun();
     let options = &field.allowed_options;
     let digits = given.bytes().all(|b| b.is_ascii_digit());
     let listed = options.iter().any(|o| o.id == given || o.name == given);
@@ -512,14 +587,14 @@ fn version_id(given: &str, field: &EditMetaField, id: &str) -> Result<serde_json
     }
     if options.is_empty() {
         bail!(
-            "Field '{}' ({id}): the screen lists no versions for it, so give the version's \
+            "Field '{}' ({id}): the screen lists no {noun}s for it, so give the {noun}'s \
              numeric ID in place of \"{given}\"",
             field.name
         );
     }
-    let version = pick_option(given, options)
-        .with_context(|| format!("Field '{}' ({id}) takes one of its versions", field.name))?;
-    Ok(serde_json::json!({ "id": version }))
+    let found = pick_option(given, options)
+        .with_context(|| format!("Field '{}' ({id}) takes one of its {noun}s", field.name))?;
+    Ok(serde_json::json!({ "id": found }))
 }
 
 /// Which user-valued custom field `field` is, if it is one.
@@ -742,6 +817,26 @@ fn issue_reference(
 ///
 /// When an element is not a scalar, or the value is a mapping or null.
 pub(crate) fn list_elements(value: &serde_norway::Value, field_name: &str) -> Result<Vec<String>> {
+    list_items(value, field_name)?
+        .iter()
+        .map(|item| {
+            yaml_as_string(item).with_context(|| {
+                format!("expected a string array element for field '{field_name}'")
+            })
+        })
+        .collect()
+}
+
+/// The elements of a list field's value, split as [`list_elements`] describes
+/// but kept as written, for a field whose elements may be mappings.
+///
+/// # Errors
+///
+/// When the value is a mapping or null.
+pub(crate) fn list_items(
+    value: &serde_norway::Value,
+    field_name: &str,
+) -> Result<Vec<serde_norway::Value>> {
     let listed = match value {
         serde_norway::Value::String(s) => {
             flow_collection(s).filter(serde_norway::Value::is_sequence)
@@ -749,21 +844,14 @@ pub(crate) fn list_elements(value: &serde_norway::Value, field_name: &str) -> Re
         _ => None,
     };
     match listed.as_ref().unwrap_or(value) {
-        serde_norway::Value::Sequence(seq) => seq
-            .iter()
-            .map(|v| {
-                yaml_as_string(v).with_context(|| {
-                    format!("expected a string array element for field '{field_name}'")
-                })
-            })
-            .collect(),
+        serde_norway::Value::Sequence(seq) => Ok(seq.clone()),
         serde_norway::Value::String(_)
         | serde_norway::Value::Number(_)
         | serde_norway::Value::Bool(_) => Ok(yaml_as_string(value)?
             .split(',')
             .map(str::trim)
             .filter(|part| !part.is_empty())
-            .map(String::from)
+            .map(|part| serde_norway::Value::String(part.to_string()))
             .collect()),
         _ => bail!(
             "expected a sequence (e.g. [a, b]) or comma-separated string (e.g. a,b) for array field '{field_name}'"
@@ -1188,6 +1276,10 @@ mod tests {
                     "date" => serde_norway::Value::String("2026-12-24".to_string()),
                     "datetime" => serde_norway::Value::String("2026-12-24T10:00Z".to_string()),
                     "version" => serde_norway::Value::String("10000".to_string()),
+                    // This screen lists no components, so only an ID names one.
+                    _ if items == Some("component") => {
+                        serde_norway::Value::String("10000".to_string())
+                    }
                     _ => serde_norway::Value::String("PROJ-1".to_string()),
                 };
                 scalar_to_api_value(&value, field, "f").unwrap();
@@ -1440,17 +1532,8 @@ mod tests {
     }
 
     #[test]
-    fn scalar_component_array_field_wraps_in_name_objects() {
-        let editmeta = meta_with_schema(
-            "components",
-            "Components",
-            EditMetaSchema {
-                kind: "array".to_string(),
-                items: Some("component".to_string()),
-                system: Some("components".to_string()),
-                ..EditMetaSchema::default()
-            },
-        );
+    fn scalar_component_array_field_sends_the_ids_of_the_named_components() {
+        let editmeta = components_meta(&[("20", "backend"), ("21", "auth")]);
         let mut scalars = BTreeMap::new();
         scalars.insert(
             "Components".to_string(),
@@ -1462,8 +1545,41 @@ mod tests {
         let out = resolve_custom_fields(&scalars, &[], &editmeta).unwrap();
         assert_eq!(
             out.get("components").unwrap(),
-            &serde_json::json!([{"name": "backend"}, {"name": "auth"}])
+            &serde_json::json!([{"id": "20"}, {"id": "21"}])
         );
+    }
+
+    /// A screen with the `Components` field offering `components` as
+    /// `(id, name)`.
+    fn components_meta(components: &[(&str, &str)]) -> EditMeta {
+        let meta = meta_with_schema(
+            "components",
+            "Components",
+            EditMetaSchema {
+                kind: "array".to_string(),
+                items: Some("component".to_string()),
+                system: Some("components".to_string()),
+                ..EditMetaSchema::default()
+            },
+        );
+        offering(meta, "components", components)
+    }
+
+    /// `meta` with field `id` offering `options` as `(id, name)`.
+    fn offering(mut meta: EditMeta, id: &str, options: &[(&str, &str)]) -> EditMeta {
+        let field = meta.fields.get_mut(id).unwrap();
+        field.allowed_values = options
+            .iter()
+            .map(|(_, name)| (*name).to_string())
+            .collect();
+        field.allowed_options = options
+            .iter()
+            .map(|(id, name)| BulkFieldOption {
+                id: (*id).to_string(),
+                name: (*name).to_string(),
+            })
+            .collect();
+        meta
     }
 
     fn labels_meta() -> EditMeta {
@@ -1511,17 +1627,8 @@ mod tests {
     }
 
     #[test]
-    fn comma_separated_component_array_field_wraps_in_name_objects() {
-        let editmeta = meta_with_schema(
-            "components",
-            "Components",
-            EditMetaSchema {
-                kind: "array".to_string(),
-                items: Some("component".to_string()),
-                system: Some("components".to_string()),
-                ..EditMetaSchema::default()
-            },
-        );
+    fn comma_separated_component_array_field_sends_ids() {
+        let editmeta = components_meta(&[("20", "backend"), ("21", "auth")]);
         let mut scalars = BTreeMap::new();
         scalars.insert(
             "Components".to_string(),
@@ -1530,7 +1637,7 @@ mod tests {
         let out = resolve_custom_fields(&scalars, &[], &editmeta).unwrap();
         assert_eq!(
             out.get("components").unwrap(),
-            &serde_json::json!([{"name": "backend"}, {"name": "auth"}])
+            &serde_json::json!([{"id": "20"}, {"id": "21"}])
         );
     }
 
@@ -3310,6 +3417,153 @@ content:
         let err = resolve_version(&meta, serde_norway::from_str("[a, b]").unwrap()).unwrap_err();
         assert!(
             format!("{err:#}").contains("expected a version's name or ID for version field"),
+            "{err:#}"
+        );
+    }
+
+    // ── lists of components and versions (issue #525) ─────────
+
+    fn resolve_components(meta: &EditMeta, yaml: &str) -> Result<serde_json::Value> {
+        let value = serde_norway::from_str(yaml).unwrap();
+        let scalars = BTreeMap::from([("Components".to_string(), value)]);
+        resolve_custom_fields(&scalars, &[], meta).map(|mut out| out.remove("components").unwrap())
+    }
+
+    #[test]
+    fn a_component_list_takes_names_ids_and_mappings() {
+        let meta = components_meta(&[("20", "Backend"), ("21", "Web, mobile")]);
+        let ids = |yaml: &str| resolve_components(&meta, yaml).unwrap();
+        let both = serde_json::json!([{"id": "20"}, {"id": "21"}]);
+        // Names (exact, or in any case) and IDs.
+        assert_eq!(ids("[Backend, 'Web, mobile']"), both);
+        assert_eq!(ids("[' backend ', '21']"), both);
+        assert_eq!(ids("[20, 21]"), both);
+        // An older read wrote the whole objects.
+        assert_eq!(
+            ids(
+                "- {self: 'https://example.atlassian.net/rest/api/3/component/20', id: '20', \
+                 name: Backend, description: Server side}\n\
+                 - {self: 'https://example.atlassian.net/rest/api/3/component/21', id: '21', \
+                 name: 'Web, mobile'}\n"
+            ),
+            both
+        );
+        // Mappings with one key, and mixed with names.
+        assert_eq!(ids("[{name: Backend}, {id: 21}]"), both);
+        assert_eq!(ids("[Backend, {id: '21'}]"), both);
+        // A read in another project: the name decides over the ID.
+        assert_eq!(
+            ids("[{id: '9000', name: Backend}]"),
+            serde_json::json!([{"id": "20"}])
+        );
+        // Text, as `--set-field` gives it: comma-separated or a flow list.
+        assert_eq!(ids("'Backend, 21'"), both);
+        assert_eq!(ids("'[Backend, \"Web, mobile\"]'"), both);
+        assert_eq!(ids("'[{name: Backend}, {id: 21}]'"), both);
+        // Null and an empty list empty the field.
+        assert_eq!(ids("null"), serde_json::json!([]));
+        assert_eq!(ids("[]"), serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_component_list_refuses_what_it_cannot_name_for_certain() {
+        let meta = components_meta(&[("20", "Backend"), ("21", "API"), ("22", "api")]);
+        let error = |yaml: &str| format!("{:#}", resolve_components(&meta, yaml).unwrap_err());
+        // A name the screen does not list, with those it does.
+        let unknown = error("[Backend, Frontend]");
+        assert!(
+            unknown.contains("Field 'Components' (components) takes one of its components"),
+            "{unknown}"
+        );
+        assert!(
+            unknown.contains("\"Frontend\" is not one of its options: \"Backend\" (id: 20)"),
+            "{unknown}"
+        );
+        // Two share the name in this case; each is still named exactly.
+        let shared = error("[Api]");
+        assert!(
+            shared.contains("more than one of its options is called \"Api\" (21, 22)"),
+            "{shared}"
+        );
+        assert_eq!(
+            resolve_components(&meta, "[API, api]").unwrap(),
+            serde_json::json!([{"id": "21"}, {"id": "22"}])
+        );
+        for yaml in ["[Backend, '']", "[null]", "[' ']"] {
+            let empty = error(yaml);
+            assert!(
+                empty.contains("an empty element in the list for component field 'Components'"),
+                "{yaml}: {empty}"
+            );
+        }
+        for yaml in ["[true]", "[[Backend]]"] {
+            let odd = error(yaml);
+            assert!(
+                odd.contains("expected a component's name or ID for component field"),
+                "{yaml}: {odd}"
+            );
+        }
+        let keyless = error("[{description: x}]");
+        assert!(
+            keyless.contains("a mapping with an `id` or a `name`, for component field"),
+            "{keyless}"
+        );
+        // A single mapping is not a list.
+        let single = error("{name: Backend}");
+        assert!(single.contains("expected a sequence"), "{single}");
+    }
+
+    #[test]
+    fn a_component_list_without_listed_components_takes_only_ids() {
+        let meta = components_meta(&[]);
+        assert_eq!(
+            resolve_components(&meta, "[20]").unwrap(),
+            serde_json::json!([{"id": "20"}])
+        );
+        let err = resolve_components(&meta, "[Backend]").unwrap_err();
+        assert!(
+            format!("{err:#}").contains(
+                "the screen lists no components for it, so give the component's numeric ID in \
+                 place of \"Backend\""
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_version_list_sends_an_unlisted_archived_version_by_its_id() {
+        // A multi-version picker; Fix versions and Affects versions are lists
+        // of the same items.
+        let meta = meta_with_schema(
+            "customfield_31",
+            "Found in",
+            EditMetaSchema {
+                kind: "array".to_string(),
+                items: Some("version".to_string()),
+                custom: Some(
+                    "com.atlassian.jira.plugin.system.customfieldtypes:multiversion".to_string(),
+                ),
+                ..EditMetaSchema::default()
+            },
+        );
+        let meta = offering(meta, "customfield_31", &[("10200", "1.0")]);
+        // A read gives an archived version, which the meta can leave out, as
+        // `{name, id}`.
+        let value = serde_norway::from_str("['1.0', {name: '0.9', id: '10100'}]").unwrap();
+        let scalars = BTreeMap::from([("Found in".to_string(), value)]);
+        let out = resolve_custom_fields(&scalars, &[], &meta).unwrap();
+        assert_eq!(
+            out["customfield_31"],
+            serde_json::json!([{"id": "10200"}, {"id": "10100"}])
+        );
+        // Its name alone is not looked up anywhere else.
+        let scalars = BTreeMap::from([(
+            "Found in".to_string(),
+            serde_norway::from_str("['0.9']").unwrap(),
+        )]);
+        let err = resolve_custom_fields(&scalars, &[], &meta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("takes one of its versions"),
             "{err:#}"
         );
     }
