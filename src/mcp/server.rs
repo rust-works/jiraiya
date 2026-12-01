@@ -158,6 +158,11 @@ impl ServerHandler for JiraiyaServer {
     ///
     /// A tool the server's tool selection hides (rust-works/jiraiya#441) is
     /// refused the same way, with the reason, before anything else.
+    ///
+    /// A call that changes nothing on the site is dropped as soon as the
+    /// client cancels it (rust-works/jiraiya#506; see
+    /// [`cancel::changes_nothing_on_site`]). Any other call runs on, and
+    /// stops only where its tool chooses to.
     async fn call_tool(
         &self,
         mut request: rmcp::model::CallToolRequestParams,
@@ -188,6 +193,10 @@ impl ServerHandler for JiraiyaServer {
             },
             (rejection, _) => (rejection, Vec::new()),
         };
+        // Settled before the arguments move into the dispatch
+        // (rust-works/jiraiya#506).
+        let droppable = registered
+            .is_some_and(|attr| cancel::changes_nothing_on_site(attr, request.arguments.as_ref()));
         let registered = registered.is_some();
         let target = if registered && call_target::takes_target(&tool) {
             call_target::take_target(request.arguments.as_mut())
@@ -218,6 +227,18 @@ impl ServerHandler for JiraiyaServer {
                         let tcc = rmcp::handler::server::tool::ToolCallContext::new(
                             self, request, context,
                         );
+                        let stop = task_call.clone();
+                        let dispatch = self.tool_router.call(tcc);
+                        let dispatch = async move {
+                            if !droppable {
+                                return dispatch.await;
+                            }
+                            // Dropped once cancelled, so no further page is
+                            // asked for.
+                            stop.unless_cancelled(dispatch).await.unwrap_or_else(|| {
+                                Err(cancel::cancelled_error_with(cancel::READ_STOPPED))
+                            })
+                        };
                         let call = auth::with_call_target(
                             target,
                             cancel::with_task_call(
@@ -225,8 +246,7 @@ impl ServerHandler for JiraiyaServer {
                                 // Boxed: the scope would make this
                                 // future too large to keep inline.
                                 Box::pin(crate::atlassian::pasted_url::with_pasted_urls(
-                                    pasted,
-                                    self.tool_router.call(tcc),
+                                    pasted, dispatch,
                                 )),
                             ),
                         );
@@ -331,11 +351,12 @@ impl ServerHandler for JiraiyaServer {
     /// Reads a `jira://`, `confluence://` or `jiraiya://` resource. A
     /// `jira://` or `confluence://` resource is refused when the server's tool
     /// selection hides `jira_read` or `confluence_read`, the tool it stands in
-    /// for (rust-works/jiraiya#441).
+    /// for (rust-works/jiraiya#441). A cancelled read sends no further
+    /// request (rust-works/jiraiya#506).
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri;
         if let Some(refusal) = self.tool_access.resource_refusal(&uri) {
@@ -343,10 +364,13 @@ impl ServerHandler for JiraiyaServer {
         }
         let parsed =
             resources::ResourceUri::parse(&uri).map_err(|err| resources::not_found(&uri, err))?;
-        resources::read_resource(&parsed, &uri)
-            .await
-            .map(Into::into)
-            .map_err(|err| resources::read_error(&uri, err))
+        cancel::cancellable(&context.ct, async {
+            resources::read_resource(&parsed, &uri)
+                .await
+                .map(Into::into)
+                .map_err(|err| resources::read_error(&uri, err))
+        })
+        .await
     }
 }
 
