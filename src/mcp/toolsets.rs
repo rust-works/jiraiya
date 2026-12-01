@@ -423,13 +423,15 @@ pub struct Hidden {
 impl ToolSelection {
     /// Reads the selection from the `JIRAIYA_MCP_*` variables in `env` and
     /// the `mcp` section of `settings.json`. A variable that is set and not
-    /// blank overrides the setting; a list is comma-separated, and an empty
-    /// list is the same as none.
+    /// blank overrides the setting. A list is comma-separated; one that is
+    /// given but empty selects nothing.
     ///
     /// # Errors
     ///
-    /// When `JIRAIYA_MCP_READ_ONLY` is not a boolean. Names are checked
-    /// against the tools by [`Self::hidden_tools`].
+    /// When `JIRAIYA_MCP_READ_ONLY` is not a boolean, or the `mcp` section
+    /// has a key that looks like a misspelt selection key (such as
+    /// `readonly`), which would otherwise leave every tool exposed. Names are
+    /// checked against the tools by [`Self::hidden_tools`].
     pub fn resolve(env: &impl EnvSource, settings: &McpSettings) -> Result<Self> {
         let read_only = match non_blank(env, READ_ONLY_ENV) {
             Some(value) => parse_bool(READ_ONLY_ENV, &value)?,
@@ -438,16 +440,25 @@ impl ToolSelection {
         let list = |key: &str, setting: Option<&Vec<String>>| {
             let values: Vec<String> = match non_blank(env, key) {
                 Some(value) => value.split(',').map(str::to_string).collect(),
-                None => setting.cloned().unwrap_or_default(),
+                None => setting?.clone(),
             };
-            let values: Vec<String> = values
-                .iter()
-                .map(|value| value.trim())
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .collect();
-            (!values.is_empty()).then_some(values)
+            Some(
+                values
+                    .iter()
+                    .map(|value| value.trim())
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            )
         };
+        for key in settings.other.keys() {
+            if let Some(meant) = misspelled_selection_key(key) {
+                bail!(
+                    "settings.json mcp.{key} is not a setting; did you mean mcp.{meant}? \
+                     (rust-works/jiraiya#441)"
+                );
+            }
+        }
         Ok(Self {
             read_only,
             toolsets: list(TOOLSETS_ENV, settings.toolsets.as_ref()),
@@ -534,6 +545,28 @@ impl ToolSelection {
     }
 }
 
+/// The selection key an unknown `mcp` key in `settings.json` most likely
+/// means, compared without case, `-`, `_` or a plural `s`: `readOnly`,
+/// `read-only` and `toolset` are caught, as are the usual other names for an
+/// allow or deny list. `None` for anything else, which the server ignores.
+fn misspelled_selection_key(key: &str) -> Option<&'static str> {
+    let mut folded: String = key
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if folded.ends_with('s') {
+        folded.pop();
+    }
+    match folded.as_str() {
+        "readonly" | "readonlymode" => Some("read_only"),
+        "toolset" => Some("toolsets"),
+        "enabledtool" | "allowedtool" | "allowtool" | "tool" => Some("enabled_tools"),
+        "disabledtool" | "deniedtool" | "denytool" | "blockedtool" => Some("disabled_tools"),
+        _ => None,
+    }
+}
+
 /// `key`'s value in `env`, unless it is unset or blank.
 fn non_blank(env: &impl EnvSource, key: &str) -> Option<String> {
     env.var(key).filter(|value| !value.trim().is_empty())
@@ -612,6 +645,25 @@ impl ToolAccess {
         ))
     }
 
+    /// Why a read of the resource `uri` is refused: `None` unless it is a
+    /// `jira://` or `confluence://` resource and the selection hides the tool
+    /// it stands in for, `jira_read` or `confluence_read`. Without that, a
+    /// server that hides every Jira tool could still read an issue.
+    #[must_use]
+    pub fn resource_refusal(&self, uri: &str) -> Option<String> {
+        let tool = if uri.starts_with("jira://") {
+            "jira_read"
+        } else if uri.starts_with("confluence://") {
+            "confluence_read"
+        } else {
+            return None;
+        };
+        let refusal = self.refusal(tool)?;
+        Some(format!(
+            "resource \"{uri}\" is not available on this server, as {tool} is not. {refusal}"
+        ))
+    }
+
     /// The selection and the tool counts, for `atlassian_auth_status`;
     /// `None` when nothing is configured, so its output is as before.
     #[must_use]
@@ -633,15 +685,21 @@ impl ToolAccess {
             parts.push("read-only mode".to_string());
         }
         if let Some(toolsets) = &status.selection.toolsets {
-            parts.push(format!("toolsets {}", toolsets.join(", ")));
+            parts.push(if toolsets.is_empty() {
+                "no toolsets".to_string()
+            } else {
+                format!("toolsets {}", toolsets.join(", "))
+            });
         }
+        // Counts, not names: the instructions reach every session, and the
+        // lists can be long. `atlassian_auth_status` gives the names.
         if let Some(enabled) = &status.selection.enabled_tools {
-            parts.push(format!("enabled tools {}", enabled.join(", ")));
+            parts.push(format!("enabled tools: {}", enabled.len()));
         }
         if !status.selection.disabled_tools.is_empty() {
             parts.push(format!(
-                "disabled tools {}",
-                status.selection.disabled_tools.join(", ")
+                "disabled tools: {}",
+                status.selection.disabled_tools.len()
             ));
         }
         Some(format!(
@@ -750,15 +808,66 @@ mod tests {
     }
 
     #[test]
-    fn empty_lists_are_not_configured() {
+    fn a_given_empty_list_selects_nothing() {
         let settings = McpSettings {
             toolsets: Some(Vec::new()),
-            enabled_tools: Some(strings(&[" "])),
             ..McpSettings::default()
         };
-        let env = MapEnv::new().with(DISABLED_TOOLS_ENV, ",");
+        let env = MapEnv::new()
+            .with(ENABLED_TOOLS_ENV, ", ")
+            .with(DISABLED_TOOLS_ENV, ",");
         let selection = ToolSelection::resolve(&env, &settings).unwrap();
-        assert!(selection.is_default(), "{selection:?}");
+        assert_eq!(
+            selection,
+            ToolSelection {
+                read_only: false,
+                toolsets: Some(Vec::new()),
+                enabled_tools: Some(Vec::new()),
+                disabled_tools: Vec::new(),
+            }
+        );
+        assert_eq!(hidden_names(&selection).len(), tools().len());
+        let access = ToolAccess {
+            hidden: selection.hidden_tools(&tools()).unwrap(),
+            selection,
+            total: tools().len(),
+        };
+        assert_eq!(
+            access.instructions().unwrap(),
+            "This server exposes 0 of its 7 tools (no toolsets; enabled tools: 0); a call \
+             to any other is refused."
+        );
+    }
+
+    #[test]
+    fn a_misspelt_selection_key_is_refused() {
+        for (key, meant) in [
+            ("readonly", "read_only"),
+            ("readOnly", "read_only"),
+            ("read-only", "read_only"),
+            ("toolset", "toolsets"),
+            ("enabledTools", "enabled_tools"),
+            ("allowed_tools", "enabled_tools"),
+            ("deny_tools", "disabled_tools"),
+        ] {
+            let settings: McpSettings =
+                serde_json::from_value(serde_json::json!({ key: true })).unwrap();
+            let err = ToolSelection::resolve(&MapEnv::new(), &settings).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "settings.json mcp.{key} is not a setting; did you mean mcp.{meant}? \
+                     (rust-works/jiraiya#441)"
+                )
+            );
+        }
+        // Other unknown keys, such as omni-dev's legacy `default_model`, are
+        // still ignored.
+        let settings: McpSettings =
+            serde_json::from_value(serde_json::json!({"default_model": "x", "reads": 1})).unwrap();
+        assert!(ToolSelection::resolve(&MapEnv::new(), &settings)
+            .unwrap()
+            .is_default());
     }
 
     #[test]
@@ -945,8 +1054,36 @@ mod tests {
         assert_eq!(
             access.instructions().unwrap(),
             "This server exposes 2 of its 7 tools (read-only mode; toolsets jira-users; \
-             enabled tools log_search; disabled tools jira_delete); a call to any other is \
-             refused."
+             enabled tools: 1; disabled tools: 1); a call to any other is refused."
+        );
+    }
+
+    /// A `jira://` or `confluence://` resource follows the read tool it
+    /// stands in for; `jiraiya://` resources are always served.
+    #[test]
+    fn a_resource_follows_its_read_tool() {
+        let selection = ToolSelection {
+            toolsets: Some(strings(&["confluence"])),
+            ..ToolSelection::default()
+        };
+        let access = ToolAccess {
+            hidden: selection.hidden_tools(&tools()).unwrap(),
+            selection,
+            total: tools().len(),
+        };
+        let refusal = access.resource_refusal("jira://issue/PROJ-1").unwrap();
+        assert!(
+            refusal.starts_with(
+                "resource \"jira://issue/PROJ-1\" is not available on this server, as \
+                 jira_read is not. tool \"jira_read\" is not available"
+            ),
+            "{refusal}"
+        );
+        assert_eq!(access.resource_refusal("confluence://page/123456"), None);
+        assert_eq!(access.resource_refusal("jiraiya://specs/jfm"), None);
+        assert_eq!(
+            ToolAccess::default().resource_refusal("jira://issue/PROJ-1"),
+            None
         );
     }
 

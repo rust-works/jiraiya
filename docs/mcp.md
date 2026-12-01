@@ -149,7 +149,8 @@ The server applies them in this order:
 
 1. With `toolsets` or `enabled_tools`, it starts from the tools in those
    toolsets together with the enabled tools. Without either, it starts from
-   every tool. An empty list counts as not set.
+   every tool. A list that is given but empty selects nothing, so
+   `"toolsets": []` alone exposes no tools.
 2. It removes `disabled_tools`.
 3. With `read_only`, it removes every tool whose `readOnlyHint` is not `true`
    (see [Annotations](#annotations)). This step comes last and always wins, so
@@ -168,17 +169,24 @@ A name that is not a tool at all is still the protocol's `tool not found`
 error.
 
 When anything is selected, the server's `instructions` end with a sentence
-saying how many tools it exposes and why. `atlassian_auth_status`, when
+saying how many tools it exposes and why (the toolsets by name, the enabled and
+disabled tools by count). `atlassian_auth_status`, when
 exposed, reports the selection under `mcp_tools` (`read_only`, `toolsets`,
 `enabled_tools`, `disabled_tools`, `exposed` and `total`). With nothing
 configured, both are unchanged.
 
-An unknown toolset or tool name, or a `JIRAIYA_MCP_READ_ONLY` that is not a
-boolean, stops the server at start-up with an error, so a typo cannot leave a
-tool exposed that was meant to be hidden. A `settings.json` that cannot be
-parsed is still ignored with a warning, as before, and that drops its `mcp`
-settings too. When a restriction must hold, set it with the variables in the
-client's `env` block:
+These stop the server at start-up with an error, so a typo cannot leave a
+tool exposed that was meant to be hidden:
+
+- an unknown toolset or tool name;
+- a `JIRAIYA_MCP_READ_ONLY` that is not a boolean;
+- an `mcp` key that looks like a misspelt selection key, such as `readonly`,
+  `readOnly`, `toolset` or `allowed_tools`;
+- a `settings.json` that cannot be parsed (a `"read_only": "true"` string, for
+  example) and names one of the four keys.
+
+Any other unreadable `settings.json` is still ignored with a warning, as
+before. The variables in the client's `env` block do not depend on the file:
 
 ```json
 {
@@ -194,8 +202,11 @@ client's `env` block:
 }
 ```
 
-Resources (`jira://`, `confluence://`, `jiraiya://`) only read, and are not
-affected.
+Resources follow the read tool they stand in for. `jira://` resources are
+listed and served only while `jira_read` is exposed, and `confluence://`
+resources only while `confluence_read` is. Otherwise a read is refused with
+the tool's reason. `jiraiya://` resources are always served. Read-only mode
+keeps both read tools, so it keeps every resource.
 
 ### Toolsets
 
