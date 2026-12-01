@@ -1,8 +1,8 @@
-//! CLI command for moving/reparenting Confluence pages.
+//! CLI command for moving/reparenting Confluence pages and folders.
 //!
-//! The page goes to the target's space. A target in another space is refused
-//! unless `--allow-cross-space` is passed, and the output names the space the
-//! page left.
+//! What moves goes to the target's space. A target in another space is refused
+//! unless `--allow-cross-space` is passed, and the output names the space it
+//! left.
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -14,15 +14,15 @@ use crate::atlassian::confluence_types::{
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 
-/// Position for a Confluence page move.
+/// Position for a Confluence page or folder move.
 #[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
 pub enum MovePosition {
-    /// Place the page as the last child of the target (target becomes the new parent).
+    /// Place it as the last child of the target (target becomes the new parent).
     #[default]
     Append,
-    /// Place the page as a sibling immediately before the target.
+    /// Place it as a sibling immediately before the target.
     Before,
-    /// Place the page as a sibling immediately after the target.
+    /// Place it as a sibling immediately after the target.
     After,
 }
 
@@ -36,15 +36,12 @@ impl From<MovePosition> for ApiMovePosition {
     }
 }
 
-/// Moves or reparents a Confluence page.
-///
-/// The page goes to the target's space. A target in another space is refused
-/// unless `--allow-cross-space` is passed: moving a page to another space
-/// changes its permissions, URL and search scope. The output reports the
-/// page's `space_key`, and `previous_space_key` when the space changed.
+/// Moves or reparents a Confluence page or folder.
+// Its `--help` is the doc comment of `ConfluenceSubcommands::Move`, which
+// would hide a longer one here (rust-works/jiraiya#553).
 #[derive(Parser)]
 pub struct MoveCommand {
-    /// Confluence page ID to move. Also takes its URL.
+    /// ID of the page or folder to move. Also takes its URL.
     #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
@@ -57,8 +54,9 @@ pub struct MoveCommand {
     #[arg(long, value_enum, default_value_t = MovePosition::Append)]
     pub position: MovePosition,
 
-    /// Allow a target in another space, which moves the page to that space
-    /// and changes its permissions, URL and search scope.
+    /// Allow a target in another space, which moves the page or folder, with
+    /// everything under it, to that space and changes their permissions, URLs
+    /// and search scope.
     #[arg(long)]
     pub allow_cross_space: bool,
 }
@@ -348,6 +346,72 @@ mod tests {
             err.to_string().contains("pass --allow-cross-space"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn run_move_reads_a_folder_back_through_the_folder_endpoints() {
+        let server = wiremock::MockServer::start().await;
+        for (id, content_type) in [("12345", "folder"), ("456", "page")] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/rest/api/content/{id}"
+                )))
+                .and(wiremock::matchers::query_param("expand", "space"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": id, "type": content_type, "status": "current",
+                        "space": {"key": "ENG"}
+                    }),
+                ))
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/move/append/456",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/folders/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Plans", "parentId": "456"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/folders/12345/ancestors",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "456"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        run_move(
+            &api,
+            "12345",
+            "456",
+            ApiMovePosition::Append,
+            CrossSpaceMove::Refuse(None),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|request| !request.url.path().starts_with("/wiki/api/v2/pages/")));
     }
 
     #[tokio::test]

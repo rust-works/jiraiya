@@ -367,7 +367,7 @@ pub struct ConfluenceRestoreParams {
 /// Parameters for the `confluence_move` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceMoveParams {
-    /// ID of the Confluence page to move.
+    /// ID of the Confluence page or folder to move.
     pub page_id: String,
     /// Target page or folder ID — new parent for `position: "append"`, or
     /// sibling reference for `"before"`/`"after"`.
@@ -377,10 +377,10 @@ pub struct ConfluenceMoveParams {
     /// `"after"`.
     #[serde(default)]
     pub position: Option<String>,
-    /// Allows a move into another space: the page goes to the target's
-    /// space, which changes its permissions, URL and search scope. Without it
-    /// a target in another space is refused and nothing is moved. Defaults to
-    /// `false`.
+    /// Allows a move into another space: the page or folder, with everything
+    /// under it, goes to the target's space, which changes their permissions,
+    /// URLs and search scope. Without it a target in another space is refused
+    /// and nothing is moved. Defaults to `false`.
     #[serde(default)]
     pub allow_cross_space: bool,
 }
@@ -2920,18 +2920,20 @@ impl JiraiyaServer {
         Ok(build_truncated_result(text))
     }
 
-    /// Tool: move/reparent a Confluence page.
+    /// Tool: move/reparent a Confluence page or folder.
     #[tool(
-        description = "Move or reparent a Confluence page. \
+        description = "Move or reparent a Confluence page or folder, with everything under \
+                       it. `page_id` is what moves and `target_id` a page or folder. \
                        `position` is `\"append\"` (default — target becomes new parent), \
                        `\"before\"`, or `\"after\"` (sibling reorder relative to target). \
-                       The page goes to the target's space: a target in another space is \
+                       It goes to the target's space: a target in another space is \
                        refused, and nothing moved, unless `allow_cross_space` is true. \
-                       Returns the moved page's metadata as YAML (id, title, space_key, \
+                       Blog posts, and content in the trash, cannot be moved or be targets. \
+                       Returns the new position as YAML (id, title, space_key, \
                        previous_space_key when the space changed, parent_id, ancestors). \
                        Mirrors `jiraiya confluence move`.",
         annotations(
-            title = "Move Confluence page",
+            title = "Move Confluence page or folder",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
@@ -9857,6 +9859,73 @@ mod tests {
             text.contains("space_key: OPS\nprevious_space_key: ENG\n"),
             "{text}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_move_handler_reads_a_folder_back_as_a_folder() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        for (id, content_type) in [("12345", "folder"), ("456", "page")] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/rest/api/content/{id}"
+                )))
+                .and(wiremock::matchers::query_param("expand", "space"))
+                .and(wiremock::matchers::query_param("status", "any"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": id, "type": content_type, "status": "current",
+                        "space": {"key": "ENG"}
+                    }),
+                ))
+                .mount(&srv)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/move/append/456",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/folders/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Plans", "parentId": "456", "parentType": "page"
+                })),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/folders/12345/ancestors",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "456", "type": "page"}]})),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let result = make_server()
+            .confluence_move(Parameters(move_params(false)))
+            .await
+            .unwrap();
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert_eq!(
+            text,
+            "---\nid: \"12345\"\ntitle: Plans\nspace_key: ENG\nparent_id: \"456\"\n\
+             ancestors:\n  - \"456\""
+        );
+        let requests = srv.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|request| !request.url.path().starts_with("/wiki/api/v2/pages/")));
     }
 
     #[tokio::test(flavor = "current_thread")]

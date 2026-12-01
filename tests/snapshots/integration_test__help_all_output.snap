@@ -116,7 +116,7 @@ Commands:
   delete       Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool)
   publish      Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool)
   restore      Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool)
-  move         Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool)
+  move         Moves or reparents a Confluence page or folder (mirrors the `confluence_move` MCP tool)
   copy         Copies a Confluence page, alone or with its descendants, under a parent or to the top of a space (mirrors the `confluence_copy` MCP tool)
   long-task    Shows Confluence long-running tasks, such as a page hierarchy copy
   label        Manages labels on Confluence pages and blog posts
@@ -1120,19 +1120,19 @@ Options:
 
 ================================================================================
 
-jiraiya confluence move - Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool)
+jiraiya confluence move - Moves or reparents a Confluence page or folder (mirrors the `confluence_move` MCP tool)
 
-Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool)
+Moves or reparents a Confluence page or folder (mirrors the `confluence_move` MCP tool)
 
 Usage: move [OPTIONS] --target <TARGET> <ID>
 
 Arguments:
-  <ID>  Confluence page ID to move. Also takes its URL
+  <ID>  ID of the page or folder to move. Also takes its URL
 
 Options:
       --target <TARGET>      Target page or folder ID — new parent for `append`, or sibling reference for `before`/`after`. Also takes its URL
       --position <POSITION>  Position relative to the target [default: append] [possible values: append, before, after]
-      --allow-cross-space    Allow a target in another space, which moves the page to that space and changes its permissions, URL and search scope
+      --allow-cross-space    Allow a target in another space, which moves the page or folder, with everything under it, to that space and changes their permissions, URLs and search scope
   -h, --help                 Print help (see more with '--help')
 
 
