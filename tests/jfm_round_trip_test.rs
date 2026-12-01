@@ -2602,7 +2602,7 @@ fn code_blocks_in_random_nested_lists_survive_everywhere() {
 /// A panel inserted in the Confluence editor carries a `breakout` mark, which
 /// `full.json` does not allow on a panel. Confluence stores it, so a page
 /// holding one reads and writes back unchanged, in JFM and in ADF
-/// (issue #484).
+/// (issue rust-works/jiraiya#484).
 #[test]
 fn an_editor_made_panel_writes_back() {
     // The panel as Confluence returns it.
