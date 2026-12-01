@@ -420,16 +420,21 @@ mod server_tests {
         panic!("timed out waiting for {what}");
     }
 
-    /// The invocation record of the call that sent a request to `url`, which
-    /// names this test's mock site, as other tests log requests too.
-    fn invocation_of(url: &str) -> Option<LogRecord> {
-        let http = test_sink::records_matching(|r| {
+    /// The invocation record of the `tool` call that sent a request to
+    /// `url`. Every invocation that did is looked at: a mock site's port can
+    /// be one an earlier test's site had, and other tests log requests too.
+    fn invocation_of(tool: &str, url: &str) -> Option<LogRecord> {
+        let invocations: std::collections::BTreeSet<String> = test_sink::records_matching(|r| {
             r.kind == RecordKind::Http && r.url.as_deref().is_some_and(|u| u.starts_with(url))
-        });
-        let invocation_id = &http.first()?.invocation_id;
-        test_sink::records_for(invocation_id)
-            .into_iter()
-            .find(|r| r.kind == RecordKind::Invocation)
+        })
+        .into_iter()
+        .map(|r| r.invocation_id)
+        .collect();
+        invocations.iter().find_map(|id| {
+            test_sink::records_for(id)
+                .into_iter()
+                .find(|r| r.kind == RecordKind::Invocation && r.mcp_tool.as_deref() == Some(tool))
+        })
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -480,8 +485,11 @@ mod server_tests {
 
         // rmcp drops the cancelled call's response; the log keeps it.
         let submit = format!("{}/rest/api/3/bulk/issues/watch", site.uri());
-        until("the invocation record", || invocation_of(&submit).is_some()).await;
-        let record = invocation_of(&submit).unwrap();
+        until("the invocation record", || {
+            invocation_of("jira_bulk_watch", &submit).is_some()
+        })
+        .await;
+        let record = invocation_of("jira_bulk_watch", &submit).unwrap();
         assert_eq!(record.exit_code, Some(130));
         let error = record.error.unwrap();
         assert_eq!(
@@ -556,8 +564,11 @@ mod server_tests {
         }
 
         let root = format!("{}/wiki/api/v2/pages/4171", site.uri());
-        until("the invocation record", || invocation_of(&root).is_some()).await;
-        let record = invocation_of(&root).unwrap();
+        until("the invocation record", || {
+            invocation_of("confluence_download", &root).is_some()
+        })
+        .await;
+        let record = invocation_of("confluence_download", &root).unwrap();
         assert_eq!(record.exit_code, Some(130));
         let error = record.error.unwrap();
         assert!(error.contains("request cancelled"), "{error}");
