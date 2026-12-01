@@ -394,10 +394,10 @@ failed call with exit code 1 and the error.
 A client cancels a call with `notifications/cancelled`. The long-running tools
 stop at the next safe point:
 
-- `confluence_download` sends no more requests and writes no more pages. The
-  pages it finished stay in place, `manifest.json` lists them and
-  `download.log` ends with `cancelled`, so a later download can pick up from
-  there. No file is left half-written.
+- `confluence_download` sends no more requests and writes no more pages. Once
+  it has found its root, the pages it finished stay in place, `manifest.json`
+  lists them and `download.log` ends with `cancelled`, so a later download can
+  pick up from there. No page or attachment file is left half-written.
 - `jira_move` and the `jira_bulk_*` changes with `wait: true`, and
   `confluence_copy` with `recursive`, stop waiting. The task keeps running on
   Jira or Confluence: `jira_bulk_status` or `confluence_long_task_status`
@@ -407,8 +407,8 @@ The MCP server library drops the response to a cancelled call, so the client
 never sees what it returned. When the client sends a `progressToken`, a call
 that waits for a task first sends a progress notification naming the task's
 ID, so the client still has it after cancelling. The
-[request log](log.md) records a cancelled call with exit code 130 and its
-result: for a wait, the task's ID; for a download, how many pages finished.
+[request log](log.md) records a cancelled call with exit code 130 and what it
+left: for a wait, the task's ID; for a download, how many pages finished.
 
 ### `profile` and `instance`
 

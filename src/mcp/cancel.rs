@@ -18,6 +18,7 @@
 //! call (rust-works/jiraiya#417).
 
 use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Result;
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
@@ -129,6 +130,9 @@ pub fn tool_error_or_cancelled(err: anyhow::Error) -> McpError {
 pub struct TaskCall {
     ct: CancellationToken,
     progress: Option<(Peer<RoleServer>, ProgressToken)>,
+    /// What a cancellation left running, for the request log: rmcp drops a
+    /// cancelled call's response, and the log records only this of it.
+    note: Arc<Mutex<Option<String>>>,
 }
 
 tokio::task_local! {
@@ -157,13 +161,17 @@ impl TaskCall {
                 .meta
                 .get_progress_token()
                 .map(|token| (context.peer.clone(), token)),
+            note: Arc::default(),
         }
     }
 
     /// A call cancelled by `ct`, with no progress token.
     #[cfg(test)]
     pub(crate) fn with_token(ct: CancellationToken) -> Self {
-        Self { ct, progress: None }
+        Self {
+            ct,
+            ..Self::default()
+        }
     }
 
     /// The token that fires when the client cancels the call.
@@ -198,6 +206,27 @@ impl TaskCall {
         }
     }
 
+    /// Records that cancellation stopped the wait for task `task_id`, which
+    /// `site` (Jira or Confluence) carries on with and `status_tool` reads,
+    /// and returns the result's `failure` saying so.
+    pub fn stopped_waiting(&self, site: &str, status_tool: &str, task_id: &str) -> String {
+        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!(
+            "stopped waiting for task {task_id}, which continues on {site}"
+        ));
+        format!(
+            "The request was cancelled, so jiraiya stopped waiting for the task. The task \
+             continues on {site}: check it with `{status_tool}` and the `task_id`."
+        )
+    }
+
+    /// What [`Self::stopped_waiting`] recorded, if it was called.
+    pub fn note(&self) -> Option<String> {
+        self.note
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Awaits `fut`, or `None` once the call is cancelled.
     pub async fn unless_cancelled<F: Future>(&self, fut: F) -> Option<F::Output> {
         tokio::select! {
@@ -206,15 +235,6 @@ impl TaskCall {
             output = fut => Some(output),
         }
     }
-}
-
-/// The `failure` of a task whose wait was cancelled: `site` (Jira or
-/// Confluence) carries on with it, and `status_tool` reads it.
-pub fn stopped_waiting(site: &str, status_tool: &str) -> String {
-    format!(
-        "The request was cancelled, so jiraiya stopped waiting for the task. The task \
-         continues on {site}: check it with `{status_tool}` and the `task_id`."
-    )
 }
 
 #[cfg(test)]
@@ -464,9 +484,10 @@ mod server_tests {
         let record = invocation_of(&submit).unwrap();
         assert_eq!(record.exit_code, Some(130));
         let error = record.error.unwrap();
-        assert!(error.starts_with("request cancelled: "), "{error}");
-        assert!(error.contains("task_id: '4170'"), "{error}");
-        assert!(error.contains("The task continues on Jira"), "{error}");
+        assert_eq!(
+            error,
+            "request cancelled: stopped waiting for task 4170, which continues on Jira"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
