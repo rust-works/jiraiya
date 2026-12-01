@@ -44,6 +44,7 @@ pub(crate) mod fence;
 pub mod inline_comment;
 pub mod instance_url;
 pub mod jira_api;
+pub mod jira_assign;
 pub mod jira_bulk;
 pub mod jira_bulk_edit;
 pub mod jira_bulk_move;

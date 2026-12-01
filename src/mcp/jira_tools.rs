@@ -30,6 +30,7 @@ use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::{board_types, AtlassianClient};
 use crate::atlassian::delete_target::capitalised;
 use crate::atlassian::error::with_subtask_delete_hint;
+use crate::atlassian::jira_assign::JiraAssignment;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_label::{
     add_issue_labels, plan_label_removal, remove_planned_labels, requested_labels,
@@ -1340,6 +1341,52 @@ pub(crate) async fn notify_yaml(client: &AtlassianClient, params: &NotifyParams)
     client.notify_issue(&params.key, &notification).await?;
     serde_norway::to_string(&NotifySent::new(&params.key, &notification))
         .context("Failed to serialize the notification report as YAML")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Assign tool
+// ─────────────────────────────────────────────────────────────────────────
+
+/// Parameters for the `jira_assign` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AssignParams {
+    /// JIRA issue key (e.g., `PROJ-123`).
+    pub key: String,
+    /// The assignee: a display name or email (looked up among the users who
+    /// can be assigned the issue), an Atlassian account ID, `me`, `none`
+    /// (unassign) or `default` (the project's default assignee).
+    pub user: String,
+    /// When true, look the user up and return the request (method, path,
+    /// body) without sending it. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// The `jira_assign` tool's answer: `status: ok` and the assignment made.
+#[derive(Serialize)]
+struct AssignReport<'a> {
+    /// Always `"ok"`, a stable marker for callers.
+    status: &'static str,
+    /// The assignment.
+    #[serde(flatten)]
+    assignment: &'a JiraAssignment,
+}
+
+pub(crate) async fn assign_yaml(client: &AtlassianClient, params: &AssignParams) -> Result<String> {
+    let assignment = client.resolve_assignment(&params.key, &params.user).await?;
+    if params.dry_run {
+        return dry_run_request_yaml(
+            "PUT",
+            client.assign_issue_path(&params.key)?,
+            Some(assignment.body()),
+        );
+    }
+    client.assign_issue(&assignment).await?;
+    serde_norway::to_string(&AssignReport {
+        status: "ok",
+        assignment: &assignment,
+    })
+    .context("Failed to serialize the assignment as YAML")
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -3581,6 +3628,40 @@ impl JiraiyaServer {
         let yaml = (async {
             let (client, _) = create_client()?;
             vote_remove_yaml(&client, &params.key, params.confirm).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    // ── assignee ───────────────────────────────────────────────────
+
+    /// Tool: assign an issue.
+    #[tool(
+        description = "Assign a JIRA issue, unassign it, or give it the project's default \
+                       assignee. `user` is a display name or email (looked up among the users \
+                       who can be assigned the issue, app accounts included), an account ID \
+                       (sent as written), `me`, `none` (unassign) or `default`. A name or \
+                       email several users match is refused with each of them listed; \
+                       `jira_user_assignable` lists who can be assigned. Returns YAML \
+                       `{status: ok, key, assignee: user|none|default, account_id, \
+                       display_name}`; `dry_run: true` returns the request instead. Jira \
+                       Cloud only. Mirrors `jiraiya jira assign`.",
+        annotations(
+            title = "Assign Jira issue",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_assign(
+        &self,
+        Parameters(params): Parameters<AssignParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            assign_yaml(&client, &params).await
         })
         .await
         .map_err(tool_error)?;
@@ -7004,6 +7085,98 @@ mod tests {
         params.subject = " ".into();
         let err = srv.jira_notify(Parameters(params)).await.unwrap_err();
         assert!(err.message.contains("needs a subject"), "{}", err.message);
+    }
+
+    // ── assign ─────────────────────────────────────────────────────
+
+    const ASSIGN_ACCOUNT: &str = "123456:00000000-0000-0000-0000-00000000000a";
+
+    fn assign_params(user: &str, dry_run: bool) -> AssignParams {
+        AssignParams {
+            key: "PROJ-1".into(),
+            user: user.into(),
+            dry_run,
+        }
+    }
+
+    #[tokio::test]
+    async fn assign_yaml_sends_the_assignee_and_reports_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"accountId": ASSIGN_ACCOUNT, "displayName": "Me"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/assignee"))
+            .and(body_json(serde_json::json!({"accountId": ASSIGN_ACCOUNT})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let yaml = assign_yaml(&mock_client(&server.uri()), &assign_params("me", false))
+            .await
+            .unwrap();
+        assert_eq!(
+            yaml,
+            format!(
+                "status: ok\nkey: PROJ-1\nassignee: user\naccount_id: {ASSIGN_ACCOUNT}\n\
+                 display_name: Me\n"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn assign_yaml_dry_run_returns_the_request_without_sending() {
+        let server = MockServer::start().await;
+        let yaml = assign_yaml(&mock_client(&server.uri()), &assign_params("none", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            yaml,
+            "dry_run: true\nmethod: PUT\npath: /rest/api/3/issue/PROJ-1/assignee\nbody:\n  \
+             accountId: null\n"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn assign_params_default_to_no_dry_run() {
+        let params: AssignParams =
+            serde_json::from_value(serde_json::json!({"key": "PROJ-1", "user": "me"})).unwrap();
+        assert!(!params.dry_run);
+        assert!(
+            serde_json::from_value::<AssignParams>(serde_json::json!({"key": "PROJ-1"})).is_err()
+        );
+    }
+
+    /// `jira_assign`, driven through `create_client()`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_assign_handler_assigns_and_reports_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/assignee"))
+            .and(body_json(serde_json::json!({"accountId": "-1"})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (_g, _home) = handler_env(&server);
+        let srv = JiraiyaServer::new();
+        let result = srv
+            .jira_assign(Parameters(assign_params("default", false)))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+
+        let err = srv
+            .jira_assign(Parameters(assign_params(" ", false)))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Name the assignee"), "{}", err.message);
     }
 
     // ── links ──────────────────────────────────────────────────────
