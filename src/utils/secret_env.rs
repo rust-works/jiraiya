@@ -1270,6 +1270,11 @@ pub(crate) mod tests {
                 None
             }
         }
+        // The settings layer does hold the target; it is just not read.
+        assert_eq!(
+            SettingsOnlyTarget.var("WORK_PAT").as_deref(),
+            Some("from-settings")
+        );
         let err = secret_var(&SettingsOnlyTarget, NAME).unwrap_err();
         assert!(matches!(err, SecretEnvError::EnvNameUnset { .. }), "{err}");
         assert_eq!(
@@ -1369,6 +1374,8 @@ pub(crate) mod tests {
                     Some("chained".to_string())
                 }
             }
+            // The named variable would be found, were it not refused.
+            assert!(Chain(target).process_var(target).is_some());
             let err = secret_var(&Chain(target), NAME).unwrap_err();
             assert!(
                 matches!(err, SecretEnvError::EnvNameRefused { .. }),
