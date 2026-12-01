@@ -12,6 +12,7 @@ use crate::cli::atlassian::format::{
     write_listing, write_scalar_jsonl, JsonlSerialize, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::create_client;
+use crate::utils::terminal;
 
 /// Reads Confluence long-running tasks.
 #[derive(Parser)]
@@ -78,7 +79,7 @@ fn task_text(task: &ConfluenceLongTask) -> String {
     let status = task
         .status
         .as_ref()
-        .map(|status| format!(" ({status})"))
+        .map(|status| format!(" ({})", terminal::line(status)))
         .unwrap_or_default();
     let mut text = format!(
         "Confluence task {}: {state}, {}%{status}.\n",
@@ -91,7 +92,7 @@ fn task_text(task: &ConfluenceLongTask) -> String {
         text.push_str(&format!("  Pages to copy: {pages}\n"));
     }
     for error in &task.errors {
-        text.push_str(&format!("  Error: {error}\n"));
+        text.push_str(&format!("  Error: {}\n", terminal::line(error)));
     }
     text
 }

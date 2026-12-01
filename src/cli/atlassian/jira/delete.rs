@@ -10,6 +10,7 @@ use crate::atlassian::error::with_subtask_delete_hint;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_writeln};
 
 /// Deletes a JIRA issue.
 #[derive(Parser)]
@@ -55,14 +56,15 @@ impl DeleteCommand {
         // read (ADR-0027) and they were asked for.
         let deleted_with = if !self.force || self.dry_run {
             let issue = client.get_issue_subtasks(&self.key).await?;
-            let target = format!("{} ({})", self.key, issue.summary);
+            let summary = terminal::line(&issue.summary);
+            let target = format!("{} ({summary})", self.key);
             if !issue.subtasks.is_empty() && !self.delete_subtasks {
                 bail!(
                     "Not deleting {target}: it has {}: {}. Jira refuses to delete an issue \
                      with sub-tasks unless they are deleted with it; pass --delete-subtasks to \
                      do that",
                     issue.subtask_count(),
-                    issue.subtask_list()
+                    terminal::line(&issue.subtask_list())
                 );
             }
             let (prompt, dry_run_message) = if issue.subtasks.is_empty() {
@@ -75,12 +77,12 @@ impl DeleteCommand {
                     format!(
                         "Delete {target} and its {}: {}? [y/N] ",
                         issue.subtask_count(),
-                        issue.subtask_list()
+                        terminal::line(&issue.subtask_list())
                     ),
                     format!(
                         "Would delete {target} and its {}: {}.",
                         issue.subtask_count(),
-                        issue.subtask_list()
+                        terminal::line(&issue.subtask_list())
                     ),
                 )
             };
@@ -116,8 +118,8 @@ impl DeleteCommand {
                 }
             })?;
         match deleted_with {
-            Some(with) => writeln!(writer, "Deleted {} and {with}.", self.key)?,
-            None => writeln!(writer, "Deleted {}.", self.key)?,
+            Some(with) => safe_writeln!(writer, "Deleted {} and {with}.", self.key)?,
+            None => safe_writeln!(writer, "Deleted {}.", self.key)?,
         }
 
         Ok(())

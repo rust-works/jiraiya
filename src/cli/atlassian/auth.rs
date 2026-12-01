@@ -9,6 +9,7 @@ use crate::atlassian::auth::{self, AtlassianAuth, AtlassianCredentials, AuthMode
 use crate::atlassian::client::{AtlassianClient, AuthService};
 use crate::utils::env::SystemEnv;
 use crate::utils::settings::{active_profile_from, profile_suffix, Settings};
+use crate::utils::terminal::{self, safe_print, safe_println};
 
 #[cfg(any(unix, windows))]
 mod hidden_input;
@@ -133,14 +134,14 @@ fn save_login_to(
         auth,
     };
     auth::save_credentials_to(settings_path, profile, &credentials)?;
-    println!(
+    safe_println!(
         "\nCredentials saved to ~/.jiraiya/settings.json{}",
         profile_suffix(profile)
     );
-    println!("  Instance: {}", credentials.instance_url);
-    println!("  Authentication: {:?}", credentials.auth.mode());
+    safe_println!("  Instance: {}", credentials.instance_url);
+    safe_println!("  Authentication: {:?}", credentials.auth.mode());
     if let AtlassianAuth::Basic { email, .. } = &credentials.auth {
-        println!("  Email: {email}");
+        safe_println!("  Email: {email}");
     }
     println!("\nRun `jiraiya auth status` to verify.");
     Ok(())
@@ -167,7 +168,7 @@ impl LogoutCommand {
 fn run_logout(settings_path: &std::path::Path, profile: Option<&str>) -> Result<()> {
     let removed = auth::remove_credentials_at(settings_path, profile)?;
     if removed {
-        println!(
+        safe_println!(
             "Atlassian credentials removed from ~/.jiraiya/settings.json{}",
             profile_suffix(profile)
         );
@@ -194,7 +195,7 @@ impl StatusCommand {
         self.instance.apply();
         let credentials = auth::load_credentials()?;
         let client = AtlassianClient::from_credentials(&credentials)?;
-        println!("Authentication: {:?}", credentials.auth.mode());
+        safe_println!("Authentication: {:?}", credentials.auth.mode());
         run_auth_status(&client, &credentials.instance_url, self.service).await
     }
 }
@@ -205,24 +206,22 @@ async fn run_auth_status(
     instance_url: &str,
     service: AuthService,
 ) -> Result<()> {
-    println!("Checking authentication to {instance_url}...");
+    safe_println!("Checking authentication to {instance_url}...");
 
     let user = client.auth_identity(service).await?;
 
-    println!("Authenticated as: {}", user.display_name);
-    if let Some(ref email) = user.email_address {
-        println!("Email: {email}");
+    safe_println!("Authenticated as: {}", terminal::line(&user.display_name));
+    for (label, value) in [
+        ("Email", user.email_address),
+        ("Account ID", user.account_id),
+        ("Username", user.username),
+        ("User key", user.key),
+    ] {
+        if let Some(value) = value {
+            safe_println!("{label}: {}", terminal::line(&value));
+        }
     }
-    if let Some(id) = user.account_id {
-        println!("Account ID: {id}");
-    }
-    if let Some(name) = user.username {
-        println!("Username: {name}");
-    }
-    if let Some(key) = user.key {
-        println!("User key: {key}");
-    }
-    println!("Instance: {instance_url}");
+    safe_println!("Instance: {instance_url}");
 
     Ok(())
 }
@@ -234,7 +233,7 @@ fn prompt(message: &str) -> Result<String> {
 
 /// Prompts for a line, preserving credential bytes except its line terminator.
 fn prompt_line(message: &str) -> Result<String> {
-    print!("{message}");
+    safe_print!("{message}");
     io::stdout().flush().context("Failed to flush stdout")?;
 
     read_prompt_input(&mut io::stdin().lock())
@@ -243,7 +242,7 @@ fn prompt_line(message: &str) -> Result<String> {
 /// Prompts for a secret, preserving its bytes except its line terminator, and
 /// does not show it as it is typed when standard input is a terminal.
 fn prompt_secret(message: &str) -> Result<String> {
-    print!("{message}");
+    safe_print!("{message}");
     io::stdout().flush().context("Failed to flush stdout")?;
 
     #[cfg(any(unix, windows))]

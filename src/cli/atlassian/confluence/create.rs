@@ -19,6 +19,7 @@ use crate::atlassian::warnings;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal::{self, safe_eprintln, safe_println};
 
 /// Creates a new Confluence page.
 ///
@@ -222,7 +223,7 @@ impl CreateCommand {
             self.parent.as_deref(),
         )?;
         for shadowed in &resolved.shadowed {
-            eprintln!("{}", shadowed.warning_line());
+            safe_eprintln!("{}", shadowed.warning_line());
         }
 
         Ok(CreateParams {
@@ -302,7 +303,7 @@ async fn run_create(api: &ConfluenceApi, params: &CreateParams) -> Result<()> {
         )
         .await?;
 
-    println!("{page_id}");
+    safe_println!("{page_id}");
     Ok(())
 }
 
@@ -341,7 +342,7 @@ async fn run_template_create(
         let id = api
             .create_from_template(&page, create.space, create.title, create.parent_id)
             .await?;
-        println!("{id}");
+        safe_println!("{id}");
         Ok(())
     }
 }
@@ -352,20 +353,21 @@ fn print_template_dry_run(
     page: &TemplatePage,
     space_id: &str,
 ) -> Result<()> {
-    println!(
+    safe_println!(
         "Dry run — would create page from template {} ({}):",
-        page.template.id, page.template.name
+        page.template.id,
+        terminal::line(&page.template.name)
     );
-    println!("  Space:      {} (ID {space_id})", create.space);
-    println!("  Title:      {}", create.title);
+    safe_println!("  Space:      {} (ID {space_id})", create.space);
+    safe_println!("  Title:      {}", terminal::line(create.title));
     if let Some(parent) = create.parent_id {
-        println!("  Parent ID:  {parent}");
+        safe_println!("  Parent ID:  {parent}");
     }
-    println!("  Status:     {}", PageStatus::Current.as_str());
+    safe_println!("  Status:     {}", PageStatus::Current.as_str());
     if !page.labels.is_empty() {
-        println!("  Labels:     {}", page.labels.join(", "));
+        safe_println!("  Labels:     {}", terminal::line(&page.labels.join(", ")));
     }
-    println!(
+    safe_println!(
         "\nADF body:\n{}",
         serde_json::to_string_pretty(&page.adf).context("Failed to serialize ADF")?
     );
@@ -391,13 +393,13 @@ where
                 )
                 .await?;
             if let Some(unchecked) = check.unchecked {
-                eprintln!("warning: {unchecked}");
+                safe_eprintln!("warning: {unchecked}");
             }
             Some(check.space_id)
         }
         // The input can still be checked offline.
         Err(err) => {
-            eprintln!("warning: the site was not read ({err:#}); checking the input alone");
+            safe_eprintln!("warning: the site was not read ({err:#}); checking the input alone");
             None
         }
     };
@@ -407,17 +409,17 @@ where
 /// Prints a dry-run summary for page or blog post creation. `space_id` is
 /// `None` when the space was not read.
 fn print_create_dry_run(params: &CreateParams, space_id: Option<&str>) -> Result<()> {
-    println!("Dry run — would create {}:", params.content_type);
+    safe_println!("Dry run — would create {}:", params.content_type);
     match space_id {
-        Some(id) => println!("  Space:      {} (ID {id})", params.space),
-        None => println!("  Space:      {}", params.space),
+        Some(id) => safe_println!("  Space:      {} (ID {id})", params.space),
+        None => safe_println!("  Space:      {}", params.space),
     }
-    println!("  Title:      {}", params.title);
+    safe_println!("  Title:      {}", terminal::line(&params.title));
     if let Some(ref parent) = params.parent_id {
-        println!("  Parent ID:  {parent}");
+        safe_println!("  Parent ID:  {parent}");
     }
-    println!("  Status:     {}", params.status.as_str());
-    println!(
+    safe_println!("  Status:     {}", params.status.as_str());
+    safe_println!(
         "\nADF body:\n{}",
         serde_json::to_string_pretty(&params.adf).context("Failed to serialize ADF")?
     );

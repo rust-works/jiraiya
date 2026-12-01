@@ -13,6 +13,7 @@ use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_writeln};
 
 /// Deletes a Confluence page.
 #[derive(Parser)]
@@ -82,6 +83,7 @@ impl DeleteCommand {
                     DELETE_CLI,
                 )
                 .await?;
+            let title = terminal::line(&title);
             let removal =
                 ContentRemoval::plan(content_type, &self.id, &status, self.purge, self.draft)
                     .map_err(|e| {
@@ -141,7 +143,7 @@ impl DeleteCommand {
         api.send_removal(content_type, &self.id, removal, parent.as_ref())
             .await?;
         if self.draft {
-            writeln!(
+            safe_writeln!(
                 writer,
                 "Discarded {} {} from {}.",
                 content_type.draft_noun(),
@@ -152,10 +154,11 @@ impl DeleteCommand {
             let note = former_parent_note(removal, parent.as_ref())
                 .map(|note| format!(" {note}"))
                 .unwrap_or_default();
-            writeln!(
+            safe_writeln!(
                 writer,
                 "Deleted {content_type} {} from {}.{note}",
-                self.id, instance_url
+                self.id,
+                instance_url
             )?;
         }
 

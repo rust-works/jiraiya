@@ -5,6 +5,7 @@ use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 
 use crate::resources;
+use crate::utils::terminal::safe_println;
 
 /// Embedded resource operations.
 #[derive(Parser)]
@@ -70,7 +71,7 @@ impl ListCommand {
     /// Executes `resources list`.
     pub fn execute(self) -> Result<()> {
         for id in resources::ids() {
-            println!("{id}");
+            safe_println!("{id}");
         }
         Ok(())
     }

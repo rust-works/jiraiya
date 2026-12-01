@@ -25,6 +25,7 @@ use crate::cli::atlassian::format::{
 use crate::cli::atlassian::helpers::{create_client, print_write_warnings, read_input};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_eprintln, safe_println, safe_writeln};
 
 /// Manages comments on a Confluence page.
 #[derive(Parser)]
@@ -531,10 +532,11 @@ impl ReanchorCommand {
         if !preview_first {
             print_write_warnings(&outcome.warnings);
         }
-        writeln!(
+        safe_writeln!(
             writer,
             "Re-anchored inline comment {} to {:?}.",
-            outcome.comment_id, outcome.new_anchor_text
+            outcome.comment_id,
+            outcome.new_anchor_text
         )?;
         Ok(())
     }
@@ -597,7 +599,7 @@ impl EditCommand {
             self.expected_version,
         )
         .await?;
-        println!("Comment {} updated.", self.comment_id);
+        safe_println!("Comment {} updated.", self.comment_id);
         Ok(())
     }
 }
@@ -697,7 +699,7 @@ impl DeleteCommand {
         let deleted = api
             .delete_page_comment(&self.comment_id, kind, on_replies)
             .await?;
-        writeln!(writer, "Deleted comment {}.", self.comment_id)?;
+        safe_writeln!(writer, "Deleted comment {}.", self.comment_id)?;
         // Replies the question did not name: under `--force`, or posted while
         // it waited.
         if asked.as_ref() != Some(&deleted) {
@@ -722,7 +724,7 @@ impl ResolveCommand {
         let api = ConfluenceApi::new(client);
         api.set_inline_comment_resolved(&self.comment_id, true)
             .await?;
-        println!("Resolved inline comment {}.", self.comment_id);
+        safe_println!("Resolved inline comment {}.", self.comment_id);
         Ok(())
     }
 }
@@ -741,7 +743,7 @@ impl ReopenCommand {
         let api = ConfluenceApi::new(client);
         api.set_inline_comment_resolved(&self.comment_id, false)
             .await?;
-        println!("Reopened inline comment {}.", self.comment_id);
+        safe_println!("Reopened inline comment {}.", self.comment_id);
         Ok(())
     }
 }
@@ -907,7 +909,7 @@ fn print_limited_comments(
     let omitted = limit_comments(&mut comments, limit);
     print_listing(&comments, output, || comments_listing(&comments))?;
     if let Some(omitted) = omitted {
-        eprintln!("{omitted}; pass --limit 0 for all of them.");
+        safe_eprintln!("{omitted}; pass --limit 0 for all of them.");
     }
     Ok(())
 }
@@ -928,7 +930,7 @@ async fn run_list_replies(
         .await?;
     write_listing(&replies, output, writer, || comments_listing(&replies))?;
     if more {
-        eprintln!(
+        safe_eprintln!(
             "{}; pass --limit 0 for all of them.",
             replies_left_out(limit)
         );
@@ -955,7 +957,7 @@ async fn run_add_comment(
     let comment_id = api
         .hint_content_type(added, content_type, id, BLOG_FLAG_CLI)
         .await?;
-    writeln!(
+    safe_writeln!(
         writer,
         "{}",
         describe_added_comment(comment_id.as_deref(), content_type, id)
@@ -999,7 +1001,7 @@ async fn run_add_inline_comment(
     let comment_id = api
         .add_inline_comment_to(content_type, id, adf, anchor)
         .await?;
-    writeln!(
+    safe_writeln!(
         writer,
         "{}",
         describe_added_inline_comment(comment_id.as_deref(), content_type, id, anchor)
@@ -1063,7 +1065,7 @@ async fn run_reply_comment(
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
     let reply = api.add_comment_reply(comment_id, kind, adf).await?;
-    writeln!(writer, "{}", describe_reply(&reply))?;
+    safe_writeln!(writer, "{}", describe_reply(&reply))?;
     Ok(())
 }
 
@@ -1183,7 +1185,8 @@ fn render_comments(comments: &[ConfluenceComment]) -> String {
                 header = format!("{header} | reply to {parent}");
             }
             format!(
-                "--- {header} ---\n{}\n",
+                "--- {} ---\n{}\n",
+                terminal::line(&header),
                 format_comment_body(&comment.body_adf)
             )
         })

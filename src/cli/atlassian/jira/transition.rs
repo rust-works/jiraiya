@@ -21,6 +21,7 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::comment::comment_added_message;
 use crate::cli::atlassian::jira::visibility::{self, Caller, VisibilityArgs};
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal::{self, safe_print};
 
 /// Lists or executes workflow transitions on a JIRA issue.
 #[derive(Parser)]
@@ -131,7 +132,7 @@ impl ExecuteCommand {
             comment.as_ref(),
         )
         .await?;
-        print!("{report}");
+        safe_print!("{report}");
         Ok(())
     }
 }
@@ -204,7 +205,8 @@ async fn run_execute_transition(
             format!("Transitioned {key} to \"{matched_name}\", but its comment needs attention")
         })?;
 
-    let mut text = format!("Transitioned {key} to \"{matched_name}\".\n");
+    let to = terminal::line(&matched_name);
+    let mut text = format!("Transitioned {key} to \"{to}\".\n");
     if let Some(report) = report {
         text.push_str(&report);
         text.push('\n');

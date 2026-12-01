@@ -16,6 +16,7 @@ use crate::atlassian::delete_target::capitalised;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{safe_println, safe_writeln};
 
 /// Manages watchers on a Confluence page, space or label.
 #[derive(Parser)]
@@ -88,7 +89,7 @@ impl WatchArgs {
         let target = self.target()?;
         let status = api.watch_status(target, self.account_id.as_deref()).await?;
         let who = self.account_id.as_deref().unwrap_or("you");
-        println!(
+        safe_println!(
             "{who} {} watching {target}.",
             if status.watching {
                 "are/is"
@@ -105,7 +106,7 @@ impl WatchArgs {
         let target = self.target()?;
         api.add_watcher(target, self.account_id.as_deref()).await?;
         let who = self.account_id.as_deref().unwrap_or("you");
-        println!("Added watcher {who} to {target}.");
+        safe_println!("Added watcher {who} to {target}.");
         Ok(())
     }
 }
@@ -168,7 +169,7 @@ impl RemoveWatcherCommand {
                     )
                 })?;
             if !status.watching {
-                writeln!(
+                safe_writeln!(
                     writer,
                     "{} {verb} not watching {target}; nothing {}.",
                     capitalised(who),
@@ -193,7 +194,7 @@ impl RemoveWatcherCommand {
         )?;
         if outcome == GuardOutcome::Proceed {
             api.remove_watcher(target, account_id).await?;
-            writeln!(writer, "Removed watcher {who} from {target}.")?;
+            safe_writeln!(writer, "Removed watcher {who} from {target}.")?;
         }
         Ok(())
     }

@@ -23,6 +23,7 @@ use crate::atlassian::auth::AuthMode;
 use crate::atlassian::query_literal::jql_literal;
 use crate::atlassian::request_url::{path_segment, query_value};
 use crate::utils::env::{EnvSource, SystemEnv};
+use crate::utils::terminal::safe_writeln;
 
 /// `--web` and `--print`, for a command that reads or searches.
 #[derive(Args, Debug, Clone, Default)]
@@ -291,17 +292,17 @@ pub(crate) fn deliver(
         );
     }
     if print || !display {
-        writeln!(out, "{url}")?;
+        safe_writeln!(out, "{url}")?;
         return Ok(());
     }
     match opener.open(url) {
-        Ok(()) => writeln!(err, "Opening {url} in your browser.")?,
+        Ok(()) => safe_writeln!(err, "Opening {url} in your browser.")?,
         Err(error) => {
-            writeln!(
+            safe_writeln!(
                 err,
                 "warning: could not open a browser ({error:#}); open this URL instead:"
             )?;
-            writeln!(out, "{url}")?;
+            safe_writeln!(out, "{url}")?;
         }
     }
     Ok(())

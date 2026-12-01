@@ -16,6 +16,7 @@ use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::download::{ensure_nothing_overwritten, save_download, unwritten_destination};
 use crate::utils::path::attachment_destinations;
+use crate::utils::terminal::{self, safe_eprintln, safe_println, safe_writeln};
 
 /// Image MIME types for filtering.
 const IMAGE_MIME_TYPES: &[&str] = &[
@@ -126,11 +127,11 @@ impl UploadCommand {
 /// Uploads the given files to an issue and prints the created attachments.
 async fn run_upload(client: &AtlassianClient, key: &str, files: &[PathBuf]) -> Result<()> {
     let attachments = client.upload_attachments(key, files).await?;
-    println!("Uploaded {} file(s) to {key}:", attachments.len());
+    safe_println!("Uploaded {} file(s) to {key}:", attachments.len());
     for attachment in &attachments {
-        println!(
+        safe_println!(
             "  {} (id={}, {})",
-            attachment.filename,
+            terminal::line(&attachment.filename),
             attachment.id,
             format_size(attachment.size)
         );
@@ -198,10 +199,11 @@ impl DeleteCommand {
         }
 
         client.delete_attachment(&self.attachment_id).await?;
-        writeln!(
+        safe_writeln!(
             writer,
             "Deleted attachment {} from {}.",
-            self.attachment_id, instance_url
+            self.attachment_id,
+            instance_url
         )?;
 
         Ok(())
@@ -263,7 +265,7 @@ async fn run_download(
 
     download_files(client, &filtered, output_dir, overwrite).await?;
 
-    println!("Downloaded {} file(s) to {output_dir}.", filtered.len());
+    safe_println!("Downloaded {} file(s) to {output_dir}.", filtered.len());
     Ok(())
 }
 
@@ -310,7 +312,7 @@ async fn run_images(
 
     download_files(client, &images, output_dir, overwrite).await?;
 
-    println!("Downloaded {} image(s) to {output_dir}.", images.len());
+    safe_println!("Downloaded {} image(s) to {output_dir}.", images.len());
     Ok(())
 }
 
@@ -388,13 +390,13 @@ async fn download_file(
     // Say where it goes when that is not under its own name.
     let saved_as = match path.file_name() {
         Some(name) if name.to_string_lossy() != attachment.filename => {
-            format!(" to {}", path.display())
+            format!(" to {}", terminal::line(&path.display().to_string()))
         }
         _ => String::new(),
     };
-    eprintln!(
+    safe_eprintln!(
         "Downloading {} ({}){saved_as}...",
-        attachment.filename,
+        terminal::line(&attachment.filename),
         format_size(attachment.size)
     );
     let data = client.get_bytes(&attachment.content_url).await?;

@@ -23,6 +23,7 @@ use crate::cli::atlassian::format::{
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::data::yaml::to_yaml;
+use crate::utils::terminal::safe_println;
 
 /// Compares two versions of a Confluence page or blog post.
 #[derive(Parser)]
@@ -445,7 +446,7 @@ impl CompareSectionCommand {
         let api = ConfluenceApi::new(client);
         let cur = Cursor::decode(&self.cursor).context("Invalid --cursor")?;
         let text = run_compare_section(&api, &cur, self.format.into()).await?;
-        println!("{text}");
+        safe_println!("{text}");
         Ok(())
     }
 }

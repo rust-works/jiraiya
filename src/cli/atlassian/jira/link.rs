@@ -12,6 +12,7 @@ use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, Output
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{safe_println, safe_writeln};
 
 /// Manages JIRA issue links.
 #[derive(Parser)]
@@ -174,7 +175,7 @@ impl RemoveLinkCommand {
         match outcome {
             GuardOutcome::Proceed => {
                 client.remove_issue_link(&self.link_id).await?;
-                writeln!(writer, "Removed link {}.", self.link_id)?;
+                safe_writeln!(writer, "Removed link {}.", self.link_id)?;
                 Ok(())
             }
             GuardOutcome::Cancelled | GuardOutcome::DryRun => Ok(()),
@@ -321,14 +322,15 @@ async fn run_create_remote_link(
         )
         .await?;
     if link.updated {
-        writeln!(
+        safe_writeln!(
             writer,
             "Updated remote link {} on {}: a link with this global ID already existed, and the \
              update replaced all of its fields.",
-            link.id, cmd.key
+            link.id,
+            cmd.key
         )?;
     } else {
-        writeln!(writer, "Added remote link {} to {}.", link.id, cmd.key)?;
+        safe_writeln!(writer, "Added remote link {} to {}.", link.id, cmd.key)?;
     }
     Ok(())
 }
@@ -402,10 +404,11 @@ impl DeleteRemoteLinkCommand {
                 client
                     .delete_remote_issue_link(&self.key, &self.link_id)
                     .await?;
-                writeln!(
+                safe_writeln!(
                     writer,
                     "Deleted remote link {} on {}.",
-                    self.link_id, self.key
+                    self.link_id,
+                    self.key
                 )?;
                 Ok(())
             }
@@ -434,7 +437,7 @@ async fn run_create_link(
     outward: &str,
 ) -> Result<()> {
     client.create_issue_link(link_type, inward, outward).await?;
-    println!(
+    safe_println!(
         "Linked {} {} {} (type: {}).",
         inward,
         format_link_direction(link_type),
@@ -455,10 +458,10 @@ async fn run_parent_link(
             bail!("`--parent` is empty; pass `--remove` to remove the parent of {child}");
         }
         client.set_issue_parent(child, parent).await?;
-        println!("Set parent of {child} to {parent}.");
+        safe_println!("Set parent of {child} to {parent}.");
     } else {
         client.remove_issue_parent(child).await?;
-        println!("Removed the parent of {child}.");
+        safe_println!("Removed the parent of {child}.");
     }
     Ok(())
 }

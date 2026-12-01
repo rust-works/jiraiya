@@ -15,6 +15,7 @@ use crate::cli::atlassian::format::{
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_println, safe_writeln};
 
 mod share;
 
@@ -217,7 +218,8 @@ impl CreateCommand {
             )
             .await?;
         let mut out = std::io::stdout();
-        writeln!(out, "Created filter {} (id: {}).", filter.name, filter.id)?;
+        let name = terminal::line(&filter.name);
+        safe_writeln!(out, "Created filter {name} (id: {}).", filter.id)?;
         if !self.share.is_empty() || !self.editor.is_empty() {
             print_filter_permissions(&filter, &mut out)?;
         }
@@ -291,7 +293,8 @@ impl UpdateCommand {
         let (client, _instance_url) = client?;
         let filter = client.update_filter(&self.filter_id, &update).await?;
         let mut out = std::io::stdout();
-        writeln!(out, "Updated filter {} ({}).", filter.id, filter.name)?;
+        let name = terminal::line(&filter.name);
+        safe_writeln!(out, "Updated filter {} ({name}).", filter.id)?;
         if update.share_permissions.is_some() || update.edit_permissions.is_some() {
             print_filter_permissions(&filter, &mut out)?;
         }
@@ -362,7 +365,7 @@ impl DeleteCommand {
         }
 
         client.delete_filter(&self.filter_id).await?;
-        writeln!(writer, "Deleted filter {}.", self.filter_id)?;
+        safe_writeln!(writer, "Deleted filter {}.", self.filter_id)?;
         Ok(())
     }
 }
@@ -384,9 +387,10 @@ impl FavouriteCommand {
     async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
         let (client, _instance_url) = client?;
         let filter = client.set_filter_favourite(&self.filter_id, true).await?;
-        println!(
+        safe_println!(
             "Added filter {} ({}) to your favourites.",
-            filter.id, filter.name
+            filter.id,
+            terminal::line(&filter.name)
         );
         Ok(())
     }
@@ -409,9 +413,10 @@ impl UnfavouriteCommand {
     async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
         let (client, _instance_url) = client?;
         let filter = client.set_filter_favourite(&self.filter_id, false).await?;
-        println!(
+        safe_println!(
             "Removed filter {} ({}) from your favourites.",
-            filter.id, filter.name
+            filter.id,
+            terminal::line(&filter.name)
         );
         Ok(())
     }
@@ -501,24 +506,24 @@ fn filter_text(filter: &JiraFilter) -> Result<String> {
 
 /// Prints one filter as labelled lines.
 fn print_filter(filter: &JiraFilter, out: &mut dyn std::io::Write) -> Result<()> {
-    writeln!(out, "ID:          {}", filter.id)?;
-    writeln!(out, "Name:        {}", filter.name)?;
+    safe_writeln!(out, "ID:          {}", filter.id)?;
+    safe_writeln!(out, "Name:        {}", terminal::line(&filter.name))?;
     if let Some(owner) = &filter.owner {
-        writeln!(out, "Owner:       {owner}")?;
+        safe_writeln!(out, "Owner:       {}", terminal::line(owner))?;
     }
-    writeln!(
+    safe_writeln!(
         out,
         "Favourite:   {}",
         if filter.favourite { "yes" } else { "no" }
     )?;
     if let Some(description) = filter.description.as_deref().filter(|d| !d.is_empty()) {
-        writeln!(out, "Description: {description}")?;
+        safe_writeln!(out, "Description: {description}")?;
     }
     if let Some(jql) = &filter.jql {
-        writeln!(out, "JQL:         {jql}")?;
+        safe_writeln!(out, "JQL:         {jql}")?;
     }
     if let Some(url) = &filter.view_url {
-        writeln!(out, "URL:         {url}")?;
+        safe_writeln!(out, "URL:         {url}")?;
     }
     print_filter_permissions(filter, out)
 }
@@ -541,16 +546,18 @@ fn nobody_shared_with(filter: &JiraFilter) -> &'static str {
 fn print_filter_permissions(filter: &JiraFilter, out: &mut dyn std::io::Write) -> Result<()> {
     if let Some(shares) = &filter.share_permissions {
         if shares.is_empty() {
-            writeln!(out, "Shared with: {}", nobody_shared_with(filter))?;
+            safe_writeln!(out, "Shared with: {}", nobody_shared_with(filter))?;
         }
         for (i, share) in shares.iter().enumerate() {
             let label = if i == 0 { "Shared with:" } else { "" };
-            writeln!(out, "{label:<12} {} (share {})", share.describe(), share.id)?;
+            let who = terminal::line(&share.describe());
+            safe_writeln!(out, "{label:<12} {who} (share {})", share.id)?;
         }
     }
     for (i, edit) in filter.edit_permissions.iter().flatten().enumerate() {
         let label = if i == 0 { "Editable by:" } else { "" };
-        writeln!(out, "{label:<12} {} (edit {})", edit.describe(), edit.id)?;
+        let who = terminal::line(&edit.describe());
+        safe_writeln!(out, "{label:<12} {who} (edit {})", edit.id)?;
     }
     Ok(())
 }

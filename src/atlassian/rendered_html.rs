@@ -23,6 +23,7 @@ use html5gum::{DefaultEmitter, Token, Tokenizer};
 use url::Url;
 
 use crate::atlassian::fence::CodeFence;
+use crate::utils::terminal;
 
 /// How much of a page is converted.
 #[derive(Debug, Clone, Copy)]
@@ -225,29 +226,16 @@ impl Element {
     }
 }
 
-/// Whether `c` is removed from the page's text: a control character other than
-/// a tab or a line break, or a character that reorders the text around it.
+/// Whether `c` is removed from the page's text: what is removed from any text
+/// shown ([`terminal::block`]), and the byte order mark.
 fn is_removed(c: char) -> bool {
-    (c.is_control() && !matches!(c, '\t' | '\n'))
-        || matches!(
-            c,
-            '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}'
-        )
+    terminal::is_removed_from_block(c) || c == '\u{feff}'
 }
 
 /// `text` without control and bidirectional-override characters, its line
 /// breaks written as `\n`.
 pub(crate) fn sanitize(text: &str) -> String {
-    text.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .chars()
-        .filter(|c| !is_removed(*c))
-        .collect()
+    terminal::block(text).replace('\u{feff}', "")
 }
 
 /// The tree being built from the tokens.

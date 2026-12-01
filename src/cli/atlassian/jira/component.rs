@@ -9,6 +9,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_println, safe_writeln};
 
 /// Manages JIRA project components.
 #[derive(Parser)]
@@ -89,9 +90,10 @@ impl CreateCommand {
         let component = client
             .create_component(&self.project, &self.name, self.description.as_deref())
             .await?;
-        println!(
+        safe_println!(
             "Created component {} (id: {}).",
-            component.name, component.id
+            terminal::line(&component.name),
+            component.id
         );
         Ok(())
     }
@@ -126,7 +128,7 @@ impl UpdateCommand {
                 self.description.as_deref(),
             )
             .await?;
-        println!("Updated component {}.", self.component_id);
+        safe_println!("Updated component {}.", self.component_id);
         Ok(())
     }
 }
@@ -195,7 +197,7 @@ impl DeleteCommand {
         client
             .delete_component(&self.component_id, self.move_issues_to.as_deref())
             .await?;
-        writeln!(writer, "Deleted component {}.", self.component_id)?;
+        safe_writeln!(writer, "Deleted component {}.", self.component_id)?;
         Ok(())
     }
 }

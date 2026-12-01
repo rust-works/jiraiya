@@ -13,6 +13,7 @@ use crate::cli::atlassian::format::{
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_println, safe_writeln};
 
 /// Manages JIRA project versions (release versions).
 #[derive(Parser)]
@@ -276,7 +277,7 @@ impl EditCommand {
                 self.start_date.as_deref(),
             )
             .await?;
-        println!("Updated version {}.", self.version_id);
+        safe_println!("Updated version {}.", self.version_id);
         Ok(())
     }
 }
@@ -339,7 +340,7 @@ impl UnreleaseCommand {
         client
             .update_project_version(&self.version_id, None, None, Some(false), None, None, None)
             .await?;
-        println!("Unreleased version {}.", self.version_id);
+        safe_println!("Unreleased version {}.", self.version_id);
         Ok(())
     }
 }
@@ -363,7 +364,7 @@ impl ArchiveCommand {
         client
             .update_project_version(&self.version_id, None, None, None, None, Some(true), None)
             .await?;
-        println!("Archived version {}.", self.version_id);
+        safe_println!("Archived version {}.", self.version_id);
         Ok(())
     }
 }
@@ -387,7 +388,7 @@ impl UnarchiveCommand {
         client
             .update_project_version(&self.version_id, None, None, None, None, Some(false), None)
             .await?;
-        println!("Unarchived version {}.", self.version_id);
+        safe_println!("Unarchived version {}.", self.version_id);
         Ok(())
     }
 }
@@ -426,7 +427,7 @@ impl RenameCommand {
                 None,
             )
             .await?;
-        println!("Renamed version {} to {}.", self.version_id, self.name);
+        safe_println!("Renamed version {} to {}.", self.version_id, self.name);
         Ok(())
     }
 }
@@ -525,7 +526,7 @@ impl DeleteCommand {
                 &self.move_custom_fields,
             )
             .await?;
-        writeln!(writer, "Deleted version {}.", self.version_id)?;
+        safe_writeln!(writer, "Deleted version {}.", self.version_id)?;
 
         Ok(())
     }
@@ -592,9 +593,9 @@ async fn run_release_version(
     let outcome = client
         .release_project_version(version_id, release_date, require_resolved)
         .await?;
-    writeln!(out, "Released version {version_id}.")?;
+    safe_writeln!(out, "Released version {version_id}.")?;
     if let Some(warning) = outcome.warning {
-        writeln!(err, "Warning: {warning}")?;
+        safe_writeln!(err, "Warning: {warning}")?;
     }
     Ok(())
 }
@@ -621,7 +622,8 @@ async fn run_create_version(
             archived,
         )
         .await?;
-    println!("Created version {} (id: {}).", version.name, version.id);
+    let name = terminal::line(&version.name);
+    safe_println!("Created version {name} (id: {}).", version.id);
     Ok(())
 }
 
@@ -633,7 +635,8 @@ fn version_listing(details: &JiraVersionDetails) -> Listing {
     let start = details.start_date.as_deref();
     let release = details.release_date.as_deref();
 
-    let mut lines = vec![format!("Version {}: {}", details.id, details.name)];
+    let name = terminal::line(&details.name);
+    let mut lines = vec![format!("Version {}: {name}", details.id)];
     if let Some(description) = description {
         lines.push(format!("Description: {description}"));
     }
@@ -654,7 +657,9 @@ fn version_listing(details: &JiraVersionDetails) -> Listing {
     lines.extend(counts.custom_fields.iter().map(|field| {
         format!(
             "  {} ({}): {}",
-            field.field_name, field.field_id, field.issues
+            terminal::line(&field.field_name),
+            field.field_id,
+            field.issues
         )
     }));
 

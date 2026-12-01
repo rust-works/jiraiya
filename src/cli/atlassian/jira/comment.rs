@@ -19,6 +19,7 @@ use crate::cli::atlassian::jira::visibility::{
 };
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_println, safe_writeln};
 
 /// Manages comments on a JIRA issue.
 #[derive(Parser)]
@@ -222,10 +223,11 @@ impl DeleteCommand {
         }
 
         client.delete_comment(&self.key, &self.comment_id).await?;
-        writeln!(
+        safe_writeln!(
             writer,
             "Deleted comment {} on {}.",
-            self.comment_id, self.key
+            self.comment_id,
+            self.key
         )?;
 
         Ok(())
@@ -267,10 +269,8 @@ async fn run_add_comment(
     visibility: Option<&JiraVisibility>,
 ) -> Result<()> {
     let created = client.add_comment(key, adf, visibility).await?;
-    println!(
-        "{}",
-        comment_added_message(key, &created, visibility, Caller::Cli)?
-    );
+    let message = comment_added_message(key, &created, visibility, Caller::Cli)?;
+    safe_println!("{}", terminal::line(&message));
     Ok(())
 }
 
@@ -338,7 +338,7 @@ async fn run_edit_comment(
         .update_comment(key, comment_id, adf, visibility)
         .await?;
     check_comment_edited(key, &updated, visibility, Caller::Cli)?;
-    println!("Comment {comment_id} updated on {key}.");
+    safe_println!("Comment {comment_id} updated on {key}.");
     let yaml =
         serde_norway::to_string(&updated).context("Failed to serialize updated comment as YAML")?;
     print!("{yaml}");
@@ -377,11 +377,15 @@ fn render_comments(comments: &[JiraComment]) -> String {
                 .as_ref()
                 .map(|v| format!(" | restricted to {v}"))
                 .unwrap_or_default();
-            format!(
-                "--- ID {} | {} | {}{restriction} ---\n{}\n",
+            let header = format!(
+                "ID {} | {} | {}{restriction}",
                 comment.id,
                 comment.author,
                 format_timestamp(&comment.created),
+            );
+            format!(
+                "--- {} ---\n{}\n",
+                terminal::line(&header),
                 format_comment_body(&comment.body_adf)
             )
         })

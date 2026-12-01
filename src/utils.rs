@@ -8,6 +8,7 @@ pub(crate) mod path;
 pub mod secret;
 pub mod secret_env;
 pub mod settings;
+pub mod terminal;
 pub mod time;
 
 pub use env::{EnvSource, SystemEnv};

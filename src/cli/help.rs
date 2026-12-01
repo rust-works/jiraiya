@@ -1,5 +1,6 @@
 //! Help command implementation for comprehensive CLI documentation.
 
+use crate::utils::terminal::safe_println;
 use anyhow::Result;
 use clap::{builder::StyledStr, Command, CommandFactory, Parser};
 
@@ -120,7 +121,7 @@ impl HelpCommand {
     pub fn execute(self) -> Result<()> {
         let generator = HelpGenerator::new();
         let help_output = generator.generate_all_help()?;
-        println!("{help_output}");
+        safe_println!("{help_output}");
         Ok(())
     }
 }

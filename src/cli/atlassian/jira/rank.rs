@@ -12,6 +12,7 @@ use crate::atlassian::jira_types::{AgileIssueResults, RankPosition};
 use crate::cli::atlassian::format::{write_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal;
 
 /// Ranks issues before or after another issue, keeping their given order
 /// (mirrors the `jira_issue_rank` MCP tool).
@@ -162,11 +163,8 @@ pub(crate) fn report_issue_results(
 fn issue_results_listing(results: &AgileIssueResults, done: &str) -> Listing {
     let mut text = format!("{} issue(s) {done}.\n", results.succeeded);
     for failure in results.issues.iter().filter(|r| !r.ok) {
-        text.push_str(&format!(
-            "{}: {}\n",
-            failure.issue,
-            failure.errors.join("; ")
-        ));
+        let errors = terminal::line(&failure.errors.join("; "));
+        text.push_str(&format!("{}: {errors}\n", failure.issue));
     }
     let rows = results.issues.iter().map(|r| {
         vec![

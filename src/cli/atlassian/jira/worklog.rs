@@ -17,6 +17,7 @@ use crate::cli::atlassian::jira::visibility::{
 };
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_println, safe_writeln};
 
 /// Manages worklogs (time tracking) on a JIRA issue.
 #[derive(Parser)]
@@ -247,7 +248,8 @@ async fn run_add_worklog(
         .add_worklog(key, time_spent, started, comment, options)
         .await?;
     check_worklog_added(key, &created, options.visibility.as_ref(), Caller::Cli)?;
-    println!("{}", worklog_added_message(key, time_spent, &created));
+    let message = worklog_added_message(key, time_spent, &created);
+    safe_println!("{}", terminal::line(&message));
     Ok(())
 }
 
@@ -408,7 +410,7 @@ async fn run_edit_worklog(
         .update_worklog(key, worklog_id, time_spent, started, comment, options)
         .await?;
     check_worklog_edited(key, &updated, options.visibility.as_ref(), Caller::Cli)?;
-    println!("Worklog {worklog_id} updated on {key}.");
+    safe_println!("Worklog {worklog_id} updated on {key}.");
     Ok(())
 }
 
@@ -510,10 +512,11 @@ impl DeleteCommand {
         client
             .delete_worklog(&self.key, &self.worklog_id, &options)
             .await?;
-        writeln!(
+        safe_writeln!(
             writer,
             "Deleted worklog {} on {}.",
-            self.worklog_id, self.key
+            self.worklog_id,
+            self.key
         )?;
 
         Ok(())

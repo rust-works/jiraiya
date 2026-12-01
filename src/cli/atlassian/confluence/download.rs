@@ -27,6 +27,7 @@ use crate::cli::atlassian::pasted_url;
 use crate::request_log;
 use crate::utils::download::{holds_a_file, replace_file, unwritten_destination};
 use crate::utils::path::{attachment_destinations, id_component};
+use crate::utils::terminal::{self, safe_eprintln};
 
 /// Behavior when a file already exists at the download target.
 #[derive(Clone, Debug, Default, ValueEnum)]
@@ -395,9 +396,11 @@ pub async fn run_download_until(
         }
         // Folders and the like have no page body, but pages can sit below them.
         let Some(body_type) = body_type(&task.content_type) else {
-            eprintln!(
+            safe_eprintln!(
                 "  Entering {}: {} - {}",
-                task.content_type, task.id, task.title
+                task.content_type,
+                task.id,
+                terminal::line(&task.title)
             );
             log_entries.lock().await.push(LogEntry {
                 action: "entered".to_string(),
@@ -417,7 +420,11 @@ pub async fn run_download_until(
         // (not downloaded) but their children are still enumerated.
         if !title_matches(&title_filter, &task.title) {
             stats.skipped.fetch_add(1, Ordering::Relaxed);
-            eprintln!("  Skipped (filter): {} - {}", task.id, task.title);
+            safe_eprintln!(
+                "  Skipped (filter): {} - {}",
+                task.id,
+                terminal::line(&task.title)
+            );
             log_entries.lock().await.push(LogEntry {
                 action: "skipped".to_string(),
                 id: task.id.clone(),
@@ -448,7 +455,11 @@ pub async fn run_download_until(
             && task.dir.join(META_FILE).is_file();
         if in_place {
             stats.skipped.fetch_add(1, Ordering::Relaxed);
-            eprintln!("  Skipped (resume): {} - {}", task.id, task.title);
+            safe_eprintln!(
+                "  Skipped (resume): {} - {}",
+                task.id,
+                terminal::line(&task.title)
+            );
             log_entries.lock().await.push(LogEntry {
                 action: "skipped".to_string(),
                 id: task.id.clone(),
@@ -480,9 +491,11 @@ pub async fn run_download_until(
             if let Some(entry) = previous {
                 if entry.path != relative_path {
                     // Page moved — download to new path (old path becomes orphan)
-                    eprintln!(
+                    safe_eprintln!(
                         "  Moved: {} - {} (was: {})",
-                        task.id, task.title, entry.path
+                        task.id,
+                        terminal::line(&task.title),
+                        terminal::line(&entry.path)
                     );
                     log_entries.lock().await.push(LogEntry {
                         action: "moved".to_string(),
@@ -491,7 +504,7 @@ pub async fn run_download_until(
                         detail: format!("was: {}", entry.path),
                     });
                 } else {
-                    eprintln!("  Restoring: {} - {}", task.id, task.title);
+                    safe_eprintln!("  Restoring: {} - {}", task.id, terminal::line(&task.title));
                     log_entries.lock().await.push(LogEntry {
                         action: "missing".to_string(),
                         id: task.id.clone(),
@@ -541,7 +554,7 @@ pub async fn run_download_until(
             None => break,
             Some(Err(e)) if !e.is_cancelled() => {
                 stats.failed.fetch_add(1, Ordering::Relaxed);
-                eprintln!("  FAILED: a download task stopped: {e}");
+                safe_eprintln!("  FAILED: a download task stopped: {e}");
             }
             Some(_) => {}
         }
@@ -564,7 +577,7 @@ pub async fn run_download_until(
     let failed = stats.failed.load(Ordering::Relaxed);
 
     let outcome = if cancelled { "Cancelled" } else { "Done" };
-    eprintln!(
+    safe_eprintln!(
             "\n{outcome}. Downloaded: {downloaded}, Clobbered: {clobbered}, Skipped: {skipped}, Failed: {failed}"
         );
 
@@ -632,9 +645,10 @@ async fn record_unlisted(
     unlisted: &mut Vec<String>,
 ) {
     stats.unlisted.fetch_add(1, Ordering::Relaxed);
-    eprintln!(
+    safe_eprintln!(
         "  FAILED to list children of {} ({}): {problem:#}",
-        task.id, task.title
+        task.id,
+        terminal::line(&task.title)
     );
     log_entries.lock().await.push(LogEntry {
         action: "children-failed".to_string(),
@@ -677,7 +691,7 @@ async fn seed_roots(
     if blog {
         check_blog_source(blog, space)?;
         let id = id.context("a blog post ID must be provided")?;
-        eprintln!("Fetching blog post {id}...");
+        safe_eprintln!("Fetching blog post {id}...");
         let post = api
             .content(ConfluenceContentType::BlogPost)
             .get_content(id)
@@ -690,9 +704,9 @@ async fn seed_roots(
         }]);
     }
     if let Some(space_key) = space {
-        eprintln!("Listing the top level of space {space_key}...");
+        safe_eprintln!("Listing the top level of space {space_key}...");
         let roots = api.get_space_roots(space_key).await?;
-        eprintln!("Found {} root item(s) in space {space_key}.", roots.len());
+        safe_eprintln!("Found {} root item(s) in space {space_key}.", roots.len());
         return Ok(roots
             .into_iter()
             .map(|p| RootPage {
@@ -705,7 +719,7 @@ async fn seed_roots(
     }
 
     let id = id.context("either a page ID or --space must be provided")?;
-    eprintln!("Fetching root page {id}...");
+    safe_eprintln!("Fetching root page {id}...");
     let root = match api.get_content(id).await {
         Ok(root) => root,
         // The ID may be a folder's, or another container's.
@@ -947,6 +961,8 @@ async fn download_page(
     log_entries: &Mutex<Vec<LogEntry>>,
     relative_path: &str,
 ) -> bool {
+    // The title as the progress lines show it.
+    let shown = terminal::line(title);
     let output_path = dir.join(format!("index.{}", config.ext));
     let meta_path = dir.join(META_FILE);
     let meta = PageMeta {
@@ -960,7 +976,7 @@ async fn download_page(
         match config.on_conflict {
             OnConflict::Skip => {
                 stats.skipped.fetch_add(1, Ordering::Relaxed);
-                eprintln!("  Skipped (exists): {id} - {title}");
+                safe_eprintln!("  Skipped (exists): {id} - {shown}");
                 log_entries.lock().await.push(LogEntry {
                     action: "skipped".to_string(),
                     id: id.to_string(),
@@ -972,7 +988,7 @@ async fn download_page(
                 if !meta_path.exists() {
                     if let Err(e) = write_meta(&meta_path, &meta) {
                         stats.failed.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("  FAILED meta.json: {id} - {title}: {e:#}");
+                        safe_eprintln!("  FAILED meta.json: {id} - {shown}: {e:#}");
                         return false;
                     }
                 }
@@ -981,7 +997,7 @@ async fn download_page(
             OnConflict::Backup => {
                 if let Err(e) = backup_file(&output_path, &config.backup_dir, relative_path).await {
                     stats.failed.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("  FAILED backup: {id} - {title}: {e}");
+                    safe_eprintln!("  FAILED backup: {id} - {shown}: {e}");
                     log_entries.lock().await.push(LogEntry {
                         action: "failed".to_string(),
                         id: id.to_string(),
@@ -1010,7 +1026,7 @@ async fn download_page(
         Ok(item) => item,
         Err(e) => {
             stats.failed.fetch_add(1, Ordering::Relaxed);
-            eprintln!("  FAILED: {id} - {title}: {e}");
+            safe_eprintln!("  FAILED: {id} - {shown}: {e}");
             log_entries.lock().await.push(LogEntry {
                 action: "failed".to_string(),
                 id: id.to_string(),
@@ -1028,7 +1044,7 @@ async fn download_page(
                 Ok(json) => json,
                 Err(e) => {
                     stats.failed.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("  FAILED: {id} - {title}: {e}");
+                    safe_eprintln!("  FAILED: {id} - {shown}: {e}");
                     return false;
                 }
             }
@@ -1038,7 +1054,7 @@ async fn download_page(
                 Ok(doc) => doc,
                 Err(e) => {
                     stats.failed.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("  FAILED: {id} - {title}: {e}");
+                    safe_eprintln!("  FAILED: {id} - {shown}: {e}");
                     return false;
                 }
             };
@@ -1046,7 +1062,7 @@ async fn download_page(
                 Ok(rendered) => rendered,
                 Err(e) => {
                     stats.failed.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("  FAILED: {id} - {title}: {e}");
+                    safe_eprintln!("  FAILED: {id} - {shown}: {e}");
                     return false;
                 }
             }
@@ -1056,14 +1072,14 @@ async fn download_page(
     // Create directory
     if let Err(e) = tokio::fs::create_dir_all(dir).await {
         stats.failed.fetch_add(1, Ordering::Relaxed);
-        eprintln!("  FAILED: {id} - {title}: {e}");
+        safe_eprintln!("  FAILED: {id} - {shown}: {e}");
         return false;
     }
 
     // Write content file
     if let Err(e) = replace_file(&output_path, content.as_bytes()) {
         stats.failed.fetch_add(1, Ordering::Relaxed);
-        eprintln!("  FAILED: {id} - {title}: {e}");
+        safe_eprintln!("  FAILED: {id} - {shown}: {e}");
         return false;
     }
 
@@ -1071,12 +1087,12 @@ async fn download_page(
     if let Err(e) = write_meta(&meta_path, &meta) {
         // meta.json failure = page failure (don't record in manifest)
         stats.failed.fetch_add(1, Ordering::Relaxed);
-        eprintln!("  FAILED meta.json: {id} - {title}: {e:#}");
+        safe_eprintln!("  FAILED meta.json: {id} - {shown}: {e:#}");
         return false;
     }
 
     stats.downloaded.fetch_add(1, Ordering::Relaxed);
-    eprintln!("  Downloaded: {id} - {title}");
+    safe_eprintln!("  Downloaded: {id} - {shown}");
     log_entries.lock().await.push(LogEntry {
         action: "downloaded".to_string(),
         id: id.to_string(),
@@ -1109,10 +1125,12 @@ async fn download_page_attachments(
     on_conflict: &OnConflict,
     log_entries: &Mutex<Vec<LogEntry>>,
 ) -> usize {
+    // The title as the progress lines show it.
+    let shown = terminal::line(title);
     let attachments = match drain_attachments(api, content_type, id).await {
         Ok(list) => list,
         Err(e) => {
-            eprintln!("  WARNING: failed to list attachments of {id} - {title}: {e}");
+            safe_eprintln!("  WARNING: failed to list attachments of {id} - {shown}: {e}");
             log_entries.lock().await.push(LogEntry {
                 action: "attachment-failed".to_string(),
                 id: id.to_string(),
@@ -1128,7 +1146,7 @@ async fn download_page_attachments(
 
     let att_dir = dir.join("attachments");
     if let Err(e) = tokio::fs::create_dir_all(&att_dir).await {
-        eprintln!("  WARNING: failed to create attachments dir for {id}: {e}");
+        safe_eprintln!("  WARNING: failed to create attachments dir for {id}: {e}");
         return attachments.len();
     }
 
@@ -1158,9 +1176,9 @@ async fn download_page_attachments(
         let bytes = match api.download_attachment_bytes(att).await {
             Ok(bytes) => bytes,
             Err(e) => {
-                eprintln!(
+                safe_eprintln!(
                     "  WARNING: failed to download attachment {}: {e}",
-                    att.title
+                    terminal::line(&att.title)
                 );
                 failures += 1;
                 let entry = log("attachment-failed", format!("{e}"));
@@ -1181,9 +1199,9 @@ async fn download_page_attachments(
                     log_entries.lock().await.push(entry);
                 }
                 Err(e) => {
-                    eprintln!(
+                    safe_eprintln!(
                         "  WARNING: failed to back up attachment {}: {e:#}",
-                        att.title
+                        terminal::line(&att.title)
                     );
                     failures += 1;
                     let entry = log("attachment-failed", format!("backup failed: {e:#}"));
@@ -1194,12 +1212,19 @@ async fn download_page_attachments(
         }
         let entry = match replace_file(&dest, &bytes) {
             Ok(()) => {
-                eprintln!("    Attachment: {} - {}", att.id, att.title);
+                safe_eprintln!(
+                    "    Attachment: {} - {}",
+                    att.id,
+                    terminal::line(&att.title)
+                );
                 written.push(dest.clone());
                 log("attachment", String::new())
             }
             Err(e) => {
-                eprintln!("  WARNING: failed to write attachment {}: {e}", att.title);
+                safe_eprintln!(
+                    "  WARNING: failed to write attachment {}: {e}",
+                    terminal::line(&att.title)
+                );
                 failures += 1;
                 log("attachment-failed", format!("{e}"))
             }
@@ -1321,7 +1346,7 @@ async fn save_manifest(
     let path = output_dir.join(MANIFEST_FILE);
     if holds_a_file(&path) && read_manifest(output_dir).is_none() {
         backup_file(&path, &config.backup_dir, MANIFEST_FILE).await?;
-        eprintln!(
+        safe_eprintln!(
             "  WARNING: {} was not a download manifest; it is backed up under {}",
             path.display(),
             config.backup_dir.display()

@@ -21,6 +21,7 @@ use crate::cli::atlassian::helpers::{
     run_write_jira_with_resolved_fields, FieldPreview,
 };
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal::safe_eprintln;
 
 /// `--set-field` values keyed by the field name or ID they were given for.
 type Scalars = std::collections::BTreeMap<String, serde_norway::Value>;
@@ -243,7 +244,7 @@ impl WriteCommand {
                 Ok(client) => self.explicit_fields(&client, scalars, &mut None).await?,
                 // The rest of the input can still be checked offline.
                 Err(err) => {
-                    eprintln!(
+                    safe_eprintln!(
                         "warning: the issue was not read ({err:#}); --set-field values were not \
                          validated"
                     );
@@ -286,7 +287,7 @@ impl WriteCommand {
                     {
                         anyhow::bail!(DESCRIPTION_TWICE);
                     }
-                    eprintln!(
+                    safe_eprintln!(
                         "warning: the current issue was not read ({err:#}); showing the \
                          document's values rather than the changes"
                     );

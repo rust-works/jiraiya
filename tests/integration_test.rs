@@ -1105,3 +1105,118 @@ fn log_filters_by_service_and_bounded_window() {
         "before --since excluded"
     );
 }
+
+/// Text another user of the site could write: an escape sequence that retitles
+/// the terminal and one that clears it, a second line, DEL, a C1 control and a
+/// bidirectional override.
+const HOSTILE: &str = "a\u{1b}]0;t\u{7}\u{1b}[2J\r\nb\u{7f}\u{9b}\u{202e}c";
+
+/// No escape or control character from the site reaches the terminal in text a
+/// person reads, while data output keeps it (rust-works/jiraiya#561).
+#[tokio::test(flavor = "multi_thread")]
+async fn text_from_the_site_is_sanitised_for_the_terminal_and_kept_as_data() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let issue = serde_json::json!({
+        "id": "10001", "key": "PROJ-1",
+        "fields": {"summary": HOSTILE, "status": {"name": HOSTILE}, "subtasks": []}
+    });
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/jql/parse"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"queries": [{"errors": []}]})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/search/jql"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"issues": [issue], "isLast": true})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&issue))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-2"))
+        // A body of the characters themselves, not JSON's escapes of them.
+        .respond_with(ResponseTemplate::new(400).set_body_string(format!("refused: {HOSTILE}")))
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = jiraiya_unlogged();
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy();
+            if name.starts_with("ATLASSIAN_") || name == "JIRAIYA_PROFILE" {
+                command.env_remove(name.as_ref());
+            }
+        }
+        let output = command
+            .args(args)
+            .env_remove("JIRAIYA_INSTANCE")
+            .env_remove("RUST_LOG")
+            .env("HOME", dir.path())
+            .env("ATLASSIAN_EMAIL", "user@test.com")
+            .env("ATLASSIAN_API_TOKEN", "token")
+            .env("ATLASSIAN_INSTANCE_URL", server.uri())
+            .output()
+            .expect("failed to run binary");
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    // Nothing a terminal acts on, besides tabs and newlines.
+    let assert_safe = |text: &str| {
+        let found: Vec<char> = text
+            .chars()
+            .filter(|c| (c.is_control() && !matches!(c, '\t' | '\n')) || *c == '\u{202e}')
+            .collect();
+        assert!(found.is_empty(), "{found:?} in {text:?}");
+    };
+
+    // A table keeps each cell on its row.
+    let (ok, stdout, stderr) = run(&["jira", "search", "--jql", "project = PROJ"]);
+    assert!(ok, "{stderr}");
+    assert_safe(&stdout);
+    assert_safe(&stderr);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("PROJ-1") && line.matches("a]0;t[2J bc").count() == 2),
+        "{stdout}"
+    );
+
+    // A dry run names the issue on one line.
+    let (ok, stdout, stderr) = run(&["jira", "delete", "PROJ-1", "--dry-run"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout, "Would delete PROJ-1 (a]0;t[2J bc).\n");
+
+    // An error quotes the site's answer.
+    let (ok, stdout, stderr) = run(&["jira", "read", "PROJ-2"]);
+    assert!(!ok, "{stdout}");
+    assert!(stderr.contains("refused: a]0;t[2J\nbc"), "{stderr}");
+    assert_safe(&stderr);
+
+    // Data is as the site holds it.
+    let (ok, stdout, stderr) = run(&["jira", "search", "--jql", "project = PROJ", "-o", "json"]);
+    assert!(ok, "{stderr}");
+    let found: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(found["issues"][0]["summary"], HOSTILE, "{stdout}");
+    let (ok, stdout, stderr) = run(&["jira", "read", "PROJ-1"]);
+    assert!(ok, "{stderr}");
+    let (_, frontmatter) = stdout.split_once("---\n").unwrap();
+    let (frontmatter, _) = frontmatter.split_once("---\n").unwrap();
+    let frontmatter: serde_norway::Value = serde_norway::from_str(frontmatter).unwrap();
+    assert_eq!(frontmatter["summary"], HOSTILE, "{stdout}");
+}

@@ -9,6 +9,7 @@ use crate::atlassian::confluence_api::{ConfluenceApi, ResolvedRestriction};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_writeln};
 
 /// Manages read/update restrictions on a Confluence page.
 #[derive(Parser)]
@@ -140,21 +141,17 @@ impl RevokeCommand {
         // Rejects an ID or subject the revocation would, and looks a group up,
         // before asking.
         let restriction = subject.resolve(api).await?;
-        let what = format!(
-            "{op} restriction on page {} from {}",
-            subject.id,
-            restriction.subject.label()
-        );
+        let who = terminal::line(&restriction.subject.label());
+        let what = format!("{op} restriction on page {} from {who}", subject.id);
         if (!self.force || self.dry_run)
             && !api.restriction_in_place(&subject.id, &restriction).await?
         {
             // Not there to revoke: say so rather than ask
             // (rust-works/jiraiya#490).
-            writeln!(
+            safe_writeln!(
                 writer,
-                "Page {} has no {op} restriction for {}; nothing {}.",
+                "Page {} has no {op} restriction for {who}; nothing {}.",
                 subject.id,
-                restriction.subject.label(),
                 if self.dry_run {
                     "would be revoked"
                 } else {
@@ -175,7 +172,7 @@ impl RevokeCommand {
         )?;
         if outcome == GuardOutcome::Proceed {
             api.revoke_restriction(&restriction).await?;
-            writeln!(writer, "Revoked {what}.")?;
+            safe_writeln!(writer, "Revoked {what}.")?;
         }
         Ok(())
     }
@@ -198,12 +195,12 @@ impl SubjectCommand {
     ) -> Result<()> {
         let restriction = self.resolve(api).await?;
         api.grant_restriction(&restriction).await?;
-        writeln!(
+        safe_writeln!(
             writer,
             "Granted {} restriction on page {} to {}.",
             self.operation.as_str(),
             self.id,
-            restriction.subject.label()
+            terminal::line(&restriction.subject.label())
         )?;
         Ok(())
     }

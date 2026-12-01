@@ -16,6 +16,7 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results, RankArgs};
 use crate::cli::atlassian::jira::search::{issue_listing, resolve_selected_fields, selected_ids};
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal;
 
 /// Manages JIRA agile boards.
 #[derive(Parser)]
@@ -357,7 +358,7 @@ fn board_config_listing(config: &AgileBoardConfig) -> Listing {
     let mut text = format!(
         "Board {}: {}{}\n",
         config.id,
-        config.name,
+        terminal::line(&config.name),
         config
             .board_type
             .as_deref()
@@ -372,6 +373,7 @@ fn board_config_listing(config: &AgileBoardConfig) -> Listing {
             .or(location.name.as_deref())
             .or(location.id.as_deref())
             .unwrap_or("-");
+        let name = terminal::line(name);
         text.push_str(&format!("Location:   {kind} {name}\n"));
     }
     if let Some(filter) = &config.filter_id {

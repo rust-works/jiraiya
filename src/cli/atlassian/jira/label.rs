@@ -17,6 +17,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::safe_writeln;
 
 /// Adds or removes labels on a JIRA issue incrementally.
 #[derive(Parser)]
@@ -91,7 +92,7 @@ impl AddCommand {
     ) -> Result<()> {
         let added = add_issue_labels(client, &self.key, &self.labels).await?;
         for line in added.lines() {
-            writeln!(writer, "{line}")?;
+            safe_writeln!(writer, "{line}")?;
         }
         Ok(())
     }
@@ -142,13 +143,13 @@ impl RemoveCommand {
         path_segment("issue key", &self.key)?;
         let plan = plan_label_removal(client, &self.key, &self.labels).await?;
         if let Some(line) = plan.not_present_line() {
-            writeln!(writer, "{line}")?;
+            safe_writeln!(writer, "{line}")?;
         }
         if plan.removed.is_empty() {
             if self.dry_run {
-                writeln!(writer, "Would remove no labels from {}.", plan.key)?;
+                safe_writeln!(writer, "Would remove no labels from {}.", plan.key)?;
             } else {
-                writeln!(writer, "{}", plan.removed_line())?;
+                safe_writeln!(writer, "{}", plan.removed_line())?;
             }
             return Ok(());
         }
@@ -165,7 +166,7 @@ impl RemoveCommand {
         )?;
         if outcome == GuardOutcome::Proceed {
             remove_planned_labels(client, &plan).await?;
-            writeln!(writer, "{}", plan.removed_line())?;
+            safe_writeln!(writer, "{}", plan.removed_line())?;
         }
         Ok(())
     }
