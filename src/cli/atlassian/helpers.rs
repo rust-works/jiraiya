@@ -32,6 +32,7 @@ use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
     plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
+use crate::atlassian::warnings;
 use crate::cli::confirm::ask;
 
 use super::edit_session::{edit_and_apply, OpenEditor, ReadLine};
@@ -676,9 +677,10 @@ async fn run_edit_with(
 /// respelt.
 ///
 /// The comparison is with the shown markdown, not the stored body, which
-/// converting to JFM and back may not give again.
+/// converting to JFM and back may not give again. What converting `shown`
+/// warns about is dropped, as that markdown is not what is being written.
 fn only_respelt(edited: &AdfDocument, shown: &str) -> bool {
-    markdown_to_adf(shown)
+    warnings::discard(|| markdown_to_adf(shown))
         .ok()
         .and_then(|shown| serde_json::to_value(shown).ok())
         .is_some_and(|shown| same_body(edited, &shown))
@@ -2286,6 +2288,18 @@ mod tests {
             api.update_body.lock().unwrap().as_ref().unwrap()["content"][0]["content"][0]["text"],
             "changed"
         );
+    }
+
+    #[test]
+    fn comparing_with_the_shown_markdown_reports_none_of_its_warnings() {
+        // An image title is dropped, with a warning.
+        let shown = "![a](https://example.com/a.png \"title\")\n";
+        let (adf, reported) = warnings::collect_sync(|| markdown_to_adf(shown).unwrap());
+        assert!(!reported.is_empty());
+
+        let (respelt, reported) = warnings::collect_sync(|| only_respelt(&adf, shown));
+        assert!(respelt);
+        assert!(reported.is_empty(), "{reported:?}");
     }
 
     /// A body with markdown that can be spelt more than one way, anchoring
