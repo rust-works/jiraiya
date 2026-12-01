@@ -194,10 +194,24 @@ jiraiya jira read PROJ-123 --out-file issue.md
 jiraiya jira read PROJ-123 --format adf             # the description as ADF JSON
 jiraiya jira read PROJ-123 --fields "Due date,customfield_10016"
 jiraiya jira read PROJ-123 --all-fields             # every field with a value
+jiraiya jira read PROJ-1 PROJ-2 PROJ-3              # several issues (or PROJ-1,PROJ-2)
 ```
 
 `--fields` takes field IDs or names. See
 [reading custom fields](specs/jfm.md#reading-custom-fields).
+
+Given several keys, `jira read` fetches them together with Jira Cloud's bulk
+read, up to 100 issues per request. The JFM output is each issue's document in
+turn, separated by a blank line; each frontmatter gives the issue's `key`.
+`--format adf` gives a JSON array of `{key, adf}`, where `adf` is what reading
+that one issue prints. `--fields`, `--all-fields` and `--out-file` apply to the
+whole batch. A key that does not exist, or that you cannot see, does not stop
+the others. The issues that were read are output, and the command then exits
+non-zero with an error naming each such key; in ADF output the key also has a
+`{key, error}` entry. A key in another case, an issue ID or a moved issue's old
+key comes back under the issue's current key. Repeated keys are read once.
+Several keys need Jira Cloud; with a personal access token, read one issue at a
+time. The `jira_read_many` MCP tool reads several issues in one call.
 
 The frontmatter names the assignee and the reporter and gives each one's account
 ID (`assignee_account_id`, `reporter_account_id`), the form `jira write
@@ -1257,10 +1271,20 @@ jiraiya jira dev PROJ-123 --summary                     # counts only
 `jira changelog` reads every key it is given, once each. If some cannot be read,
 the others are still output, each failed key is named with its reason in the
 error, and in JSON or YAML output it has an `error` entry in place of `entries`.
-The command then exits non-zero. An error that would fail every key alike
-(rejected credentials, an unreachable site, a server error) stops at the key
-where it happened, after the issues read before it are output. The
-`jira_changelog` MCP tool reads one issue per call. JSON and YAML output give each
+The command then exits non-zero.
+
+On Jira Cloud, two or more keys are read together with Jira's bulk changelog
+endpoint: one request maps up to 100 keys to issue IDs, then the changelogs of up
+to 1000 issues are read page by page. `--limit` still keeps each issue's oldest
+changes. Times from the bulk endpoint are in UTC (`2026-04-01T10:00:00.000Z`),
+whereas a single issue's changelog uses the time zone of your Jira profile. An
+error from a bulk request (rejected credentials, an unreachable site, a server
+error) fails the whole run. A single key, or several keys with a personal access
+token, are read one at a time, and there such an error stops at the key where it
+happened, after the issues read before it are output.
+
+The `jira_changelog` MCP tool reads one issue, and `jira_changelog_many` reads
+several, as the command does. JSON and YAML output give each
 change's author by name (`author`) and account ID (`author_account_id`), which is
 null for a change Jira made itself, and on Jira Server and Data Center, which
 have no account IDs. Those read an issue's whole history in one request and
@@ -1303,7 +1327,8 @@ These are refused until each gets its Server/Data Center form:
 - **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `edit`,
   `create`, `clone`, `comment list/add/edit`, `worklog list`, and a comment on
   `transition execute`, `worklog add` or `worklog edit`.
-- **Cloud-only endpoints**: `field options`, `filter list` and
+- **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
+  `field options`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `move` and every `bulk` command (the bulk endpoints are
   Cloud-only, even when the issues are picked with `--jql`).
