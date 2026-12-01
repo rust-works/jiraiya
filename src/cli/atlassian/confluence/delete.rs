@@ -138,7 +138,8 @@ impl DeleteCommand {
                 asked.outcome()
             );
         }
-        api.send_removal(content_type, &self.id, removal).await?;
+        api.send_removal(content_type, &self.id, removal, parent.as_ref())
+            .await?;
         if self.draft {
             writeln!(
                 writer,

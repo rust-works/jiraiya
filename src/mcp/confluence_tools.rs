@@ -65,7 +65,7 @@ use crate::utils::path::attachment_filename;
 use super::cancel::{tool_error_or_cancelled, Cancelled, TaskCall};
 use super::confluence_template_tools::{run_create_tool, ConfluenceCreateToolParams};
 use super::content_input::{require_content_input, resolve_content_input};
-use super::dry_run::dry_run_request_yaml;
+use super::dry_run::{dry_run_outcome_yaml, dry_run_request_yaml};
 use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::output_file::{prepare_output_file, OutputFile};
@@ -5137,7 +5137,8 @@ async fn delete_or_discard_with(
             DELETE_MCP,
         )
         .await?;
-    api.send_removal(content_type, id, removal).await?;
+    api.send_removal(content_type, id, removal, parent.as_ref())
+        .await?;
     if draft {
         return Ok(format!("Discarded {} {id}", content_type.draft_noun()));
     }
@@ -5223,23 +5224,19 @@ pub(super) async fn restore_text(
         let is_page = content_type == ConfluenceContentType::Page;
         let mut warnings: Vec<String> = update.unchecked.iter().cloned().collect();
         if params.dry_run {
-            // The request says nothing of where the page goes. A JSON string
-            // is a YAML double-quoted scalar.
-            let note = if is_page {
+            let path = content_path(content_type, id)?;
+            let body = Some(update.request_json());
+            // The request says nothing of where the page goes.
+            let preview = if is_page {
                 let outcome = format!(
                     "Page {id} ({}) would be restored from the trash. {RESTORED_PAGE_PLACE}",
                     update.title
                 );
-                format!("outcome: {}\n", serde_json::Value::from(outcome))
+                dry_run_outcome_yaml(outcome, "PUT", path, body)
             } else {
-                String::new()
+                dry_run_request_yaml("PUT", path, body)
             };
-            return dry_run_request_yaml(
-                "PUT",
-                content_path(content_type, id)?,
-                Some(update.request_json()),
-            )
-            .map(|preview| prepend_warnings_key(&warnings, preview + &note));
+            return preview.map(|preview| prepend_warnings_key(&warnings, preview));
         }
         api.send_page_update(&update).await?;
         let mut done = format!(
@@ -14033,6 +14030,34 @@ mod tests {
             .iter()
             .filter(|r| r.url.path() == "/wiki/api/v2/pages/12345")
             .count()
+    }
+
+    #[tokio::test]
+    async fn a_restore_dry_run_is_yaml_whatever_the_title_holds() {
+        // Characters a YAML parser does not accept unescaped.
+        let title = "Plan \"A\"\u{7f}\u{96}\u{2028}\u{ffff}";
+        let server = lifecycle_server("trashed").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": title, "status": "trashed", "spaceId": "1",
+                    "version": {"number": 3}
+                })),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let preview = restore_text(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            &restore_params(None, true),
+        )
+        .await
+        .unwrap();
+        let preview: serde_json::Value = serde_norway::from_str(&preview).unwrap();
+        let outcome = preview["outcome"].as_str().unwrap();
+        assert!(outcome.contains(title), "{outcome:?}");
     }
 
     #[tokio::test]

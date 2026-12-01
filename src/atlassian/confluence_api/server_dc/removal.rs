@@ -273,7 +273,7 @@ mod tests {
         let server = MockServer::start().await;
         deletes(&server, 404).await;
         let error = pat(&server)
-            .send_removal(BlogPost, "12345", Trash)
+            .send_removal(BlogPost, "12345", Trash, None)
             .await
             .unwrap_err()
             .to_string();
@@ -290,7 +290,7 @@ mod tests {
             .await;
         deletes(&server, 204).await;
         let error = pat(&server)
-            .send_removal(Page, "12345", TrashThenPurge)
+            .send_removal(Page, "12345", TrashThenPurge, None)
             .await
             .unwrap_err();
         assert_eq!(
