@@ -169,14 +169,21 @@ pub fn apply_patch(doc: &AdfDocument, edit: &PatchEdit) -> Result<Patched> {
 
 /// Renders the change from `before` to `after` as a unified diff of their
 /// JFM, with three lines of context.
+///
+/// A context line for a blank line is left empty, without the usual space, so
+/// that the diff carries no trailing whitespace and reads as a block in YAML.
 pub fn jfm_diff(before: &AdfDocument, after: &AdfDocument) -> Result<String> {
     let before = adf_to_markdown(before)?;
     let after = adf_to_markdown(after)?;
-    Ok(TextDiff::from_lines(&before, &after)
+    let diff = TextDiff::from_lines(&before, &after)
         .unified_diff()
         .context_radius(3)
         .header("current", "edited")
-        .to_string())
+        .to_string();
+    Ok(diff
+        .split_inclusive('\n')
+        .map(|line| if line == " \n" { "\n" } else { line })
+        .collect())
 }
 
 // ── Sections ────────────────────────────────────────────────────────
@@ -268,14 +275,14 @@ fn splice_section(
 /// its body there, numbered from 1 with the heading.
 fn describe_range(heading: &HeadingAt, start: usize, end: usize) -> String {
     let body = if start == end {
-        "an empty body".to_string()
+        "no body".to_string()
     } else if end - start == 1 {
-        format!("block {}", start + 1)
+        format!("body block {}", start + 1)
     } else {
-        format!("blocks {}-{}", start + 1, end)
+        format!("body blocks {}-{}", start + 1, end)
     };
     format!(
-        "section {} in {}: heading at block {}, body {body}",
+        "section {} in {}: heading at block {}, {body}",
         heading.describe(),
         heading.location(),
         heading.index + 1
@@ -574,9 +581,7 @@ fn check_ids(
         );
     }
     let mut outside = doc.clone();
-    if let Ok(blocks) = container_mut(&mut outside.content, path) {
-        blocks.drain(range);
-    }
+    container_mut(&mut outside.content, path)?.drain(range);
     let mut kept_ids = Vec::new();
     collect_ids(&outside.content, &mut kept_ids);
     let kept_ids: BTreeSet<String> = kept_ids.into_iter().collect();
@@ -607,18 +612,13 @@ fn collect_ids(nodes: &[AdfNode], out: &mut Vec<String>) {
                 out.push(format!("localId {id}"));
             }
         }
-        for mark in node.marks.iter().flatten() {
-            if mark.mark_type == "annotation" {
-                if let Some(id) = mark
-                    .attrs
-                    .as_ref()
-                    .and_then(|attrs| attrs.get("id"))
-                    .and_then(serde_json::Value::as_str)
-                {
-                    out.push(format!("annotation-id {id}"));
-                }
-            }
-        }
+        let annotations = node
+            .marks
+            .iter()
+            .flatten()
+            .filter(|mark| mark.mark_type == "annotation")
+            .filter_map(|mark| mark.attrs.as_ref()?.get("id")?.as_str());
+        out.extend(annotations.map(|id| format!("annotation-id {id}")));
         if let Some(children) = &node.content {
             collect_ids(children, out);
         }
@@ -1581,6 +1581,52 @@ mod tests {
         );
         let patched = apply_patch(&page(), &find("package", "crate", Matches::Only)).unwrap();
         assert!(patched.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_heading_renamed_twice_is_named_once() {
+        let doc = markdown_to_adf("## Go go\n\nText.\n").unwrap();
+        let patched = apply_patch(&doc, &find("go", "run", Matches::All)).unwrap();
+        assert_eq!(patched.matches, Some(1));
+        let patched = apply_patch(&doc, &find("o", "0", Matches::All)).unwrap();
+        assert_eq!(patched.matches, Some(2));
+        assert_eq!(patched.warnings.len(), 1, "{:?}", patched.warnings);
+    }
+
+    #[test]
+    fn a_find_in_a_missing_section_is_refused() {
+        let edit = PatchEdit::FindReplace {
+            section: Some(section("Nowhere")),
+            find: "a".to_string(),
+            replace: "b".to_string(),
+            matches: Matches::All,
+        };
+        let err = apply_patch(&page(), &edit).unwrap_err().to_string();
+        assert!(err.starts_with("There is no heading \"Nowhere\""), "{err}");
+    }
+
+    #[test]
+    fn appending_to_a_section_with_no_body_says_so() {
+        let doc = markdown_to_adf("## Empty\n\n## Next\n\nText.\n").unwrap();
+        let edit = PatchEdit::AppendToSection {
+            section: section("Empty"),
+            content: blocks("Filled."),
+        };
+        let patched = apply_patch(&doc, &edit).unwrap();
+        assert_only_changed(&doc, &patched.doc, &[], 1..1, 1);
+        assert_eq!(
+            patched.target,
+            "section \"Empty\" (h2) in the document: heading at block 1, no body"
+        );
+    }
+
+    #[test]
+    fn the_diff_has_no_trailing_whitespace() {
+        let before = page();
+        let patched = apply_patch(&before, &find("Left.", "Left!", Matches::Only)).unwrap();
+        let diff = jfm_diff(&before, &patched.doc).unwrap();
+        assert!(diff.contains("\n\n"), "{diff}");
+        assert!(diff.lines().all(|line| line == line.trim_end()), "{diff:?}");
     }
 
     #[test]

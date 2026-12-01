@@ -725,4 +725,28 @@ mod tests {
         };
         assert!(cmd.execute().await.is_ok());
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::unwrap_used)]
+    async fn patch_runs_through_the_command() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        use crate::test_support::{mount_sectioned_issue, put_bodies};
+        use clap::Parser;
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_issue(&server).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let cmd = JiraCommand::try_parse_from([
+            "jira",
+            "patch",
+            "PROJ-1",
+            "--find",
+            "Run",
+            "--replace",
+            "Start",
+            "--force",
+        ])
+        .unwrap();
+        cmd.execute().await.unwrap();
+        assert_eq!(put_bodies(&server).await.len(), 1);
+    }
 }
