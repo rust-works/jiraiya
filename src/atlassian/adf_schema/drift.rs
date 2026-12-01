@@ -7,7 +7,7 @@
 //! consumed by `bin/adf-schema-drift` and the `.github/workflows/
 //! adf-schema-drift.yml` workflow.
 //!
-//! Issue #427 (jiraiya): the report also hashes the upstream `full.json` and
+//! jiraiya #427: the report also hashes the upstream `full.json` and
 //! compares it with the vendored `assets/adf-schema/full.json` (whose SHA-256
 //! `provenance.json` records), so a version-only bump is told apart from a
 //! schema-content change. When the content changed, the two JSON schemas are
@@ -83,7 +83,7 @@ pub struct MarkDrift {
 /// Every definition whose JSON differs shows up at least once: under
 /// `attrs` or `marks` for those constraints, and under
 /// `other_changed_definitions` for anything else (content, `required`,
-/// `additionalProperties`, …).
+/// `additionalProperties`, …) or for a change neither view captures.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct ConstraintDrift {
     /// Definitions upstream has that the vendored schema does not.
@@ -180,8 +180,16 @@ impl DriftReport {
     }
 
     /// Render a markdown body suitable for `gh issue create --body-file`.
+    ///
+    /// Capped at [`MAX_MARKDOWN_CHARS`], under GitHub's limit for an issue or
+    /// comment body; [`Self::render_json`] is never truncated.
     #[must_use]
     pub fn render_markdown(&self) -> String {
+        cap_markdown(self.render_full_markdown(), MAX_MARKDOWN_CHARS)
+    }
+
+    /// The markdown report before [`cap_markdown`].
+    fn render_full_markdown(&self) -> String {
         let mut out = String::new();
         out.push_str("# ADF schema drift report\n\n");
 
@@ -315,6 +323,36 @@ impl DriftReport {
     pub fn render_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
+}
+
+/// Longest markdown report [`DriftReport::render_markdown`] returns, in
+/// characters. GitHub rejects issue and comment bodies over 65,536.
+pub const MAX_MARKDOWN_CHARS: usize = 60_000;
+
+/// Appended to a report [`cap_markdown`] shortened.
+const TRUNCATION_NOTE: &str = "\n---\n_Report truncated to fit a GitHub issue body. Run \
+     `cargo run --bin adf-schema-drift -- --format both` for the full report; \
+     `drift-report.json` is never truncated._\n";
+
+/// Cut `md` at a line boundary so that, with [`TRUNCATION_NOTE`] appended,
+/// it is at most `max_chars` characters. Shorter input is returned as is.
+fn cap_markdown(md: String, max_chars: usize) -> String {
+    if md.chars().count() <= max_chars {
+        return md;
+    }
+    let budget = max_chars.saturating_sub(TRUNCATION_NOTE.chars().count());
+    let mut out = String::new();
+    let mut used = 0;
+    for line in md.split_inclusive('\n') {
+        let len = line.chars().count();
+        if used + len > budget {
+            break;
+        }
+        out.push_str(line);
+        used += len;
+    }
+    out.push_str(TRUNCATION_NOTE);
+    out
 }
 
 /// Fetch the latest upstream tarball and compute its drift report.
@@ -552,7 +590,11 @@ pub fn diff_constraints(vendored: &Value, upstream: &Value) -> Result<Constraint
             drift.marks.insert(name.clone(), marks);
         }
 
-        if residual(old_def) != residual(new_def) {
+        // A definition whose JSON differs but whose attribute and mark
+        // views do not (a duplicated mark ref, an attribute dropped from one
+        // of two identical variants, ...) is still reported.
+        let explained = drift.attrs.contains_key(name) || drift.marks.contains_key(name);
+        if !explained || residual(old_def) != residual(new_def) {
             drift.other_changed_definitions.insert(name.clone());
         }
     }
@@ -581,6 +623,9 @@ fn attr_constraints(def: &Value) -> BTreeMap<String, Value> {
             let constraint = if constraints.len() == 1 {
                 constraints.remove(0)
             } else {
+                // Variant order carries no meaning; sort so a reordered
+                // `anyOf` is not reported as a change.
+                constraints.sort_by_cached_key(Value::to_string);
                 Value::Array(constraints)
             };
             (name, constraint)
@@ -621,15 +666,29 @@ fn collect_attr_variants(attrs: &Value, out: &mut BTreeMap<String, Vec<Value>>) 
     }
 }
 
-/// The mark definitions a definition's `marks` property references.
+/// The mark definitions a definition's `marks` property references: every
+/// string `$ref` under it, named without the `#/definitions/` prefix. These
+/// are exactly the refs [`residual`] strips.
 fn allowed_marks(def: &Value) -> BTreeSet<String> {
+    fn collect(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Object(obj) => {
+                if let Some(Value::String(r)) = obj.get("$ref") {
+                    out.insert(r.strip_prefix("#/definitions/").unwrap_or(r).to_string());
+                }
+                obj.values().for_each(|x| collect(x, out));
+            }
+            Value::Array(arr) => arr.iter().for_each(|x| collect(x, out)),
+            _ => {}
+        }
+    }
     let mut subtrees = Vec::new();
     find_property_subtrees(def, "marks", &mut subtrees);
-    let mut refs = Vec::new();
+    let mut marks = BTreeSet::new();
     for subtree in subtrees {
-        collect_refs(subtree, &mut refs);
+        collect(subtree, &mut marks);
     }
-    refs.into_iter().collect()
+    marks
 }
 
 /// A definition with what [`attr_constraints`] and [`allowed_marks`] compare
@@ -663,14 +722,21 @@ fn residual(def: &Value) -> Value {
             }
         }
     }
+    fn is_string_ref(v: Option<&Value>) -> bool {
+        matches!(v, Some(Value::String(_)))
+    }
     fn strip_refs(v: &mut Value) {
         match v {
             Value::Object(obj) => {
-                obj.remove("$ref");
+                if is_string_ref(obj.get("$ref")) {
+                    obj.remove("$ref");
+                }
                 obj.values_mut().for_each(strip_refs);
             }
             Value::Array(arr) => {
-                arr.retain(|item| !matches!(item, Value::Object(o) if o.len() == 1 && o.contains_key("$ref")));
+                arr.retain(
+                    |item| !matches!(item, Value::Object(o) if o.len() == 1 && is_string_ref(o.get("$ref"))),
+                );
                 arr.iter_mut().for_each(strip_refs);
             }
             _ => {}
@@ -1379,7 +1445,7 @@ mod tests {
         assert!(v.get("upstream_full_json_sha256").is_some());
     }
 
-    // ---- schema content and constraint drift (issue #427) -----------------
+    // ---- schema content and constraint drift (jiraiya #427) ---------------
 
     /// The vendored side of a constraint-drift fixture pair.
     fn constraint_fixture_vendored() -> Value {
@@ -1557,8 +1623,8 @@ mod tests {
         assert_eq!(
             media["id"].after,
             Some(json!([
-                {"required": true, "schema": {"type": "string"}},
-                {"required": false, "schema": {"type": "number"}}
+                {"required": false, "schema": {"type": "number"}},
+                {"required": true, "schema": {"type": "string"}}
             ]))
         );
 
@@ -1587,6 +1653,106 @@ mod tests {
         );
         assert!(!drift.attrs.contains_key("text_node"));
         assert!(!drift.is_empty());
+    }
+
+    #[test]
+    fn diff_constraints_reports_changes_neither_view_captures_as_other() {
+        // Two identical variants both carry `id`; upstream drops it from the
+        // second, and duplicates a mark ref. The per-attribute and mark views
+        // are unchanged, but the definition is still listed.
+        let variant = json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"]
+        });
+        let vendored = json!({"definitions": {"media_node": {"properties": {
+            "attrs": {"anyOf": [variant.clone(), variant]},
+            "marks": {"items": {"anyOf": [{"$ref": "#/definitions/link_mark"}]}}
+        }}}});
+        let mut upstream = vendored.clone();
+        upstream["definitions"]["media_node"]["properties"]["attrs"]["anyOf"][1] =
+            json!({"type": "object", "properties": {}, "required": []});
+        upstream["definitions"]["media_node"]["properties"]["marks"]["items"]["anyOf"] = json!([
+            {"$ref": "#/definitions/link_mark"},
+            {"$ref": "#/definitions/link_mark"}
+        ]);
+        let drift = diff_constraints(&vendored, &upstream).unwrap();
+        assert!(drift.attrs.is_empty(), "{drift:#?}");
+        assert!(drift.marks.is_empty(), "{drift:#?}");
+        assert_eq!(
+            drift.other_changed_definitions,
+            std::iter::once("media_node".to_string()).collect()
+        );
+    }
+
+    #[test]
+    fn diff_constraints_ignores_attribute_variant_order() {
+        let mut upstream = constraint_fixture_vendored();
+        upstream["definitions"]["media_node"]["properties"]["attrs"]["anyOf"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        let drift = diff_constraints(&constraint_fixture_vendored(), &upstream).unwrap();
+        // `type` has a different constraint per variant; reordering them is
+        // not an attribute change. The JSON did change, so it is "other".
+        assert!(drift.attrs.is_empty(), "{drift:#?}");
+        assert_eq!(
+            drift.other_changed_definitions,
+            std::iter::once("media_node".to_string()).collect()
+        );
+    }
+
+    #[test]
+    fn allowed_marks_and_residual_agree_on_which_refs_are_marks() {
+        // An external ref counts as a mark (and is stripped from the
+        // residual); a non-string `$ref` is neither, so it stays in the
+        // residual and a change to it is "other".
+        let def = json!({"properties": {"marks": {"items": [
+            {"$ref": "https://example.com/mark.json"},
+            {"$ref": 7}
+        ]}}});
+        assert_eq!(
+            allowed_marks(&def).into_iter().collect::<Vec<_>>(),
+            ["https://example.com/mark.json"]
+        );
+        assert_eq!(
+            residual(&def),
+            json!({"properties": {"marks": {"items": [{"$ref": 7}]}}})
+        );
+    }
+
+    #[test]
+    fn cap_markdown_cuts_at_a_line_boundary_and_says_so() {
+        let short = "a\nb\n".to_string();
+        assert_eq!(cap_markdown(short.clone(), 100), short);
+
+        let note = TRUNCATION_NOTE.chars().count();
+        let long = "0123456789\n".repeat(50);
+        let capped = cap_markdown(long, note + 25);
+        // Two whole 11-character lines fit in the 25-character budget.
+        assert_eq!(capped, format!("0123456789\n0123456789\n{TRUNCATION_NOTE}"));
+        assert!(capped.chars().count() <= note + 25);
+    }
+
+    #[test]
+    fn render_markdown_stays_under_the_issue_body_limit() {
+        let mut report = report_with(BTreeSet::new(), BTreeSet::new(), BTreeMap::new(), true);
+        report.schema_content_changed = true;
+        report.constraints.added_definitions = (0..10_000)
+            .map(|i| format!("generated_definition_{i}_node"))
+            .collect();
+        let md = report.render_markdown();
+        assert!(md.chars().count() <= MAX_MARKDOWN_CHARS);
+        assert!(md.ends_with(TRUNCATION_NOTE));
+        assert!(md.starts_with("# ADF schema drift report"));
+        // The JSON report keeps everything.
+        assert_eq!(
+            report.render_json()["constraints"]["added_definitions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            10_000
+        );
     }
 
     #[test]
@@ -2145,7 +2311,7 @@ mod tests {
 
     #[test]
     fn has_any_drift_false_when_only_version_changed() {
-        // A version-only bump changes no schema rule (issue #427).
+        // A version-only bump changes no schema rule (jiraiya #427).
         let report = report_with(BTreeSet::new(), BTreeSet::new(), BTreeMap::new(), true);
         assert!(!report.has_content_drift());
         assert!(!report.has_any_drift());

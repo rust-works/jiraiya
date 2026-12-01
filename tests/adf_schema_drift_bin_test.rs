@@ -124,7 +124,7 @@ async fn binary_fetches_via_env_url_and_writes_outputs() {
     assert!(go.contains("schema_changed=true"));
 }
 
-/// Issue #427: a new version whose `full.json` is byte-identical to the
+/// jiraiya #427: a new version whose `full.json` is byte-identical to the
 /// vendored copy is a version-only bump, which is not drift.
 #[tokio::test]
 async fn binary_reports_version_only_bump_as_no_drift() {
