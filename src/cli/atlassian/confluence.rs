@@ -997,4 +997,22 @@ mod tests {
         cmd.execute().await.unwrap();
         assert_eq!(put_bodies(&server).await.len(), 1);
     }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn patch_takes_a_pages_url() {
+        use clap::Parser;
+        let cmd = ConfluenceCommand::try_parse_from([
+            "confluence",
+            "patch",
+            "https://example.atlassian.net/wiki/spaces/S/pages/12/T",
+            "--find",
+            "a",
+            "--replace",
+            "b",
+        ])
+        .unwrap();
+        crate::cli::atlassian::pasted_url::take_parsed_urls();
+        assert!(matches!(cmd.command, ConfluenceSubcommands::Patch(patch) if patch.id == "12"));
+    }
 }

@@ -749,4 +749,22 @@ mod tests {
         cmd.execute().await.unwrap();
         assert_eq!(put_bodies(&server).await.len(), 1);
     }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn patch_takes_an_issues_url() {
+        use clap::Parser;
+        let cmd = JiraCommand::try_parse_from([
+            "jira",
+            "patch",
+            "https://example.atlassian.net/browse/PROJ-1",
+            "--find",
+            "a",
+            "--replace",
+            "b",
+        ])
+        .unwrap();
+        crate::cli::atlassian::pasted_url::take_parsed_urls();
+        assert!(matches!(cmd.command, JiraSubcommands::Patch(patch) if patch.key == "PROJ-1"));
+    }
 }
