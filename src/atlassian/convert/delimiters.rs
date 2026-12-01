@@ -567,14 +567,15 @@ fn flank_before(text: &str, literal: &[bool], at: usize) -> Flank {
     }
 }
 
-/// What the parser takes for the character at byte `at` of rendered text.
+/// What the parser takes for the character at byte `at` of rendered text,
+/// which is not the end of it.
 fn flank_after(text: &str, literal: &[bool], at: usize) -> Flank {
-    match text[at..].chars().next() {
-        None | Some('\n') => Flank::Space,
+    let rest = &text[at..];
+    match rest.chars().next() {
         // A line break.
-        Some('\\') if text[at + 1..].starts_with('\n') => Flank::Punctuation,
-        Some(c) if !literal[at] || matches!(c, '\\' | '*' | '_') => Flank::Syntax,
-        Some(c) => char_flank(c),
+        Some('\\') if rest[1..].starts_with('\n') => Flank::Punctuation,
+        Some(c) if literal[at] && !matches!(c, '\\' | '*' | '_') => char_flank(c),
+        _ => Flank::Syntax,
     }
 }
 
