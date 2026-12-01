@@ -376,7 +376,7 @@ mod server_tests {
         RequestParamsMeta,
     };
     use rmcp::service::{NotificationContext, RunningService, ServiceExt};
-    use rmcp::{ClientHandler, RoleClient};
+    use rmcp::{ClientHandler, RoleClient, RoleServer};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -399,14 +399,19 @@ mod server_tests {
         }
     }
 
-    async fn connect(client: ProgressClient) -> RunningService<RoleClient, ProgressClient> {
+    /// A connected client, and the server, which runs while it is held.
+    async fn connect(
+        client: ProgressClient,
+    ) -> (
+        RunningService<RoleClient, ProgressClient>,
+        RunningService<RoleServer, JiraiyaServer>,
+    ) {
         let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(async move {
-            let service = JiraiyaServer::new().serve(server_transport).await?;
-            service.waiting().await?;
-            anyhow::Ok(())
-        });
-        client.serve(client_transport).await.unwrap()
+        let (server, client) = tokio::join!(
+            JiraiyaServer::new().serve(server_transport),
+            client.serve(client_transport)
+        );
+        (client.unwrap(), server.unwrap())
     }
 
     fn call(tool: &str, arguments: serde_json::Value) -> CallToolRequestParams {
@@ -466,7 +471,7 @@ mod server_tests {
             .mount(&site)
             .await;
         let heard = ProgressClient::default();
-        let client = connect(heard.clone()).await;
+        let (client, _server) = connect(heard.clone()).await;
 
         let mut params = call(
             "jira_bulk_watch",
@@ -546,7 +551,7 @@ mod server_tests {
             )
             .mount(&site)
             .await;
-        let client = connect(ProgressClient::default()).await;
+        let (client, _server) = connect(ProgressClient::default()).await;
         let out = tempfile::tempdir().unwrap();
 
         let params = call(
