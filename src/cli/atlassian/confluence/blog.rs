@@ -21,6 +21,7 @@ use super::publish::PublishCommand;
 use super::read::run_read_content;
 use super::restore::RestoreCommand;
 use super::write::WriteCommand;
+use crate::cli::atlassian::pasted_url;
 
 /// Confluence blog post operations.
 #[derive(Parser)]
@@ -123,8 +124,8 @@ impl BlogCommand {
 #[derive(Parser)]
 pub struct ListCommand {
     /// Space key whose blog posts to list (e.g. `ENG`). Lists every space's
-    /// when omitted.
-    #[arg(long)]
+    /// when omitted. Also takes a URL in the space.
+    #[arg(long, value_parser = pasted_url::space_key)]
     pub space: Option<String>,
 
     /// Filter by status: `current`, `trashed` or `deleted` (on Server/Data
@@ -240,7 +241,8 @@ fn column_width<'a>(header: &str, values: impl Iterator<Item = &'a str>) -> usiz
 /// them to display names with `jiraiya confluence user get`.
 #[derive(Parser)]
 pub struct ReadCommand {
-    /// Confluence blog post ID (e.g., 12345678).
+    /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
+    #[arg(value_parser = pasted_url::blog_post_id)]
     pub id: String,
 
     /// Output file (writes to stdout if omitted).
@@ -288,7 +290,8 @@ async fn run_read_blog_post(
 /// Interactive fetch-edit-push cycle for a Confluence blog post.
 #[derive(Parser)]
 pub struct EditBlogCommand {
-    /// Confluence blog post ID (e.g., 12345678).
+    /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
+    #[arg(value_parser = pasted_url::blog_post_id)]
     pub id: String,
 }
 
@@ -320,7 +323,8 @@ impl EditBlogCommand {
 /// unless `--detach-comments` is given; `--force` does not skip this check.
 #[derive(Parser)]
 pub struct WriteBlogCommand {
-    /// Confluence blog post ID (e.g., 12345678).
+    /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
+    #[arg(value_parser = pasted_url::blog_post_id)]
     pub id: String,
 
     /// Input file (reads from stdin if omitted or "-").
@@ -387,8 +391,8 @@ pub struct CreateBlogCommand {
     pub format: ContentFormat,
 
     /// Space key (e.g., "ENG"). Overrides frontmatter; required when the input
-    /// has no `space_key`, as with `--format adf`.
-    #[arg(long)]
+    /// has no `space_key`, as with `--format adf`. Also takes a URL in the space.
+    #[arg(long, value_parser = pasted_url::space_key)]
     pub space: Option<String>,
 
     /// Blog post title. Overrides frontmatter; required when the input has no
@@ -421,7 +425,8 @@ impl From<CreateBlogCommand> for CreateCommand {
 /// Deletes a blog post.
 #[derive(Parser)]
 pub struct DeleteBlogCommand {
-    /// Confluence blog post ID (e.g., 12345678).
+    /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
+    #[arg(value_parser = pasted_url::blog_post_id)]
     pub id: String,
 
     /// Skips the confirmation prompt.
@@ -462,7 +467,8 @@ impl From<DeleteBlogCommand> for DeleteCommand {
 /// version 1. Its help is on [`BlogSubcommands::Publish`].
 #[derive(Parser)]
 pub struct PublishBlogCommand {
-    /// Confluence blog post ID (e.g., 12345678).
+    /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
+    #[arg(value_parser = pasted_url::blog_post_id)]
     pub id: String,
 
     /// Skips the confirmation prompt.
@@ -490,7 +496,8 @@ impl From<PublishBlogCommand> for PublishCommand {
 /// version. Its help is on [`BlogSubcommands::Restore`].
 #[derive(Parser)]
 pub struct RestoreBlogCommand {
-    /// Confluence blog post ID (e.g., 12345678).
+    /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
+    #[arg(value_parser = pasted_url::blog_post_id)]
     pub id: String,
 
     /// Restores this earlier version of a published blog post, as a new

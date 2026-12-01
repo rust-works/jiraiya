@@ -10,6 +10,7 @@ use crate::atlassian::jira_types::{named_by_user_name, JiraWatcherList};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Manages watchers on a JIRA issue.
@@ -45,7 +46,8 @@ impl WatcherCommand {
 /// Lists current watchers on an issue.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// Issue key (e.g., "PROJ-123").
+    /// Issue key (e.g., "PROJ-123"). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Output format.
@@ -74,7 +76,8 @@ async fn run_list(client: &AtlassianClient, key: &str, output: &OutputFormat) ->
 /// Adds a user as a watcher on an issue.
 #[derive(Parser)]
 pub struct AddCommand {
-    /// Issue key (e.g., "PROJ-123").
+    /// Issue key (e.g., "PROJ-123"). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Account ID of the user to add, or on Server/Data Center their user
@@ -112,7 +115,8 @@ async fn run_add(
 /// Removes a user from watchers on an issue.
 #[derive(Parser)]
 pub struct RemoveCommand {
-    /// Issue key (e.g., "PROJ-123").
+    /// Issue key (e.g., "PROJ-123"). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Account ID of the user to remove, or on Server/Data Center their user

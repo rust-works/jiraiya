@@ -20,6 +20,7 @@ use crate::cli::atlassian::helpers::{
     print_jira_offline_dry_run, read_input, run_write, run_write_jira_document,
     run_write_jira_with_resolved_fields, FieldPreview,
 };
+use crate::cli::atlassian::pasted_url;
 
 /// `--set-field` values keyed by the field name or ID they were given for.
 type Scalars = std::collections::BTreeMap<String, serde_norway::Value>;
@@ -37,7 +38,8 @@ const DESCRIPTION_TWICE: &str = "--set-field sets the description, which the doc
 /// as status are reported, and unknown frontmatter keys are rejected.
 #[derive(Parser)]
 pub struct WriteCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Input file (reads from stdin if omitted or "-"). Pass `--no-content`,

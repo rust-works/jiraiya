@@ -15,6 +15,7 @@ use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results, 
 use crate::cli::atlassian::jira::search::{
     print_issue_table, resolve_selected_fields, selected_ids,
 };
+use crate::cli::atlassian::pasted_url;
 use crate::cli::format::write_output;
 
 /// Manages JIRA agile boards.
@@ -95,8 +96,8 @@ impl ListCommand {
 /// Lists issues on a board.
 #[derive(Parser)]
 pub struct IssuesCommand {
-    /// Board ID.
-    #[arg(long)]
+    /// Board ID. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
     pub board_id: u64,
 
     /// JQL filter for issues.
@@ -138,8 +139,8 @@ impl IssuesCommand {
 /// Lists a board's backlog.
 #[derive(Parser)]
 pub struct BacklogCommand {
-    /// Board ID.
-    #[arg(long)]
+    /// Board ID. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
     pub board_id: u64,
 
     /// JQL filter for issues. An ORDER BY replaces the rank order.
@@ -173,8 +174,8 @@ impl BacklogCommand {
 /// Shows a board's configuration.
 #[derive(Parser)]
 pub struct ConfigCommand {
-    /// Board ID.
-    #[arg(long)]
+    /// Board ID. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
     pub board_id: u64,
 
     /// Output format.
@@ -193,8 +194,8 @@ impl ConfigCommand {
 /// Lists the epics on a board.
 #[derive(Parser)]
 pub struct EpicsCommand {
-    /// Board ID.
-    #[arg(long)]
+    /// Board ID. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
     pub board_id: u64,
 
     /// List only the epics that are done (`true`) or not done (`false`);
@@ -231,12 +232,12 @@ impl EpicsCommand {
 /// list, or for a kanban board with a backlog, into its first column.
 #[derive(Parser)]
 pub struct AddCommand {
-    /// Board ID.
-    #[arg(long)]
+    /// Board ID. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
     pub board_id: u64,
 
-    /// Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2").
-    #[arg(long)]
+    /// Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2"). Each may be an issue URL.
+    #[arg(long, value_parser = pasted_url::issue_keys)]
     pub issues: String,
 
     /// Where to rank the moved issues.

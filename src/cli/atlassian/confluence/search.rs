@@ -8,6 +8,7 @@ use crate::atlassian::confluence_types::{ConfluenceSearchResults, SearchExcerpt}
 use crate::atlassian::query_literal::cql_literal;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// Searches Confluence using CQL.
 #[derive(Parser)]
@@ -17,8 +18,8 @@ pub struct SearchCommand {
     #[arg(long, conflicts_with_all = ["space", "title", "text", "types"])]
     pub cql: Option<String>,
 
-    /// Filter by space key.
-    #[arg(long)]
+    /// Filter by space key. Also takes a URL in the space.
+    #[arg(long, value_parser = pasted_url::space_key)]
     pub space: Option<String>,
 
     /// Filter by words in the title. Confluence's `title ~` text search

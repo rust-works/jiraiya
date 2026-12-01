@@ -13,6 +13,7 @@ use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{ConfluenceFolder, NewFolder};
 use crate::cli::atlassian::format::{format_columns, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::cli::format::write_output;
 
@@ -74,8 +75,8 @@ impl FolderCommand {
 /// Creates a Confluence folder.
 #[derive(Parser)]
 pub struct CreateFolderCommand {
-    /// Space key (e.g., "ENG").
-    #[arg(long)]
+    /// Space key (e.g., "ENG"). Also takes a URL in the space.
+    #[arg(long, value_parser = pasted_url::space_key)]
     pub space: String,
 
     /// Folder title. Must not be blank, nor held by another folder of the
@@ -83,8 +84,8 @@ pub struct CreateFolderCommand {
     #[arg(long)]
     pub title: String,
 
-    /// ID of the page or folder to create the folder under (e.g., 12345678).
-    #[arg(long)]
+    /// ID of the page or folder to create the folder under (e.g., 12345678). Also takes its URL.
+    #[arg(long, value_parser = pasted_url::page_id)]
     pub parent: Option<String>,
 
     /// Shows what would be sent without creating. Makes the create's checks:
@@ -131,7 +132,8 @@ fn write_create_dry_run(new: &NewFolder, writer: &mut (dyn Write + Send)) -> Res
 /// Shows a Confluence folder.
 #[derive(Parser)]
 pub struct GetFolderCommand {
-    /// Folder ID (e.g., 12345678).
+    /// Folder ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
     /// Output format.
@@ -186,7 +188,8 @@ fn folder_table(folder: &ConfluenceFolder) -> String {
 /// Moves a Confluence folder to the trash.
 #[derive(Parser)]
 pub struct DeleteFolderCommand {
-    /// Folder ID (e.g., 12345678).
+    /// Folder ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
     /// Skips the confirmation prompt.
@@ -257,7 +260,8 @@ impl DeleteFolderCommand {
 /// Restores a Confluence folder from the trash.
 #[derive(Parser)]
 pub struct RestoreFolderCommand {
-    /// Folder ID (e.g., 12345678).
+    /// Folder ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
     /// Skips the confirmation prompt.

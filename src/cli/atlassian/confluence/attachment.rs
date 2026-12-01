@@ -11,6 +11,7 @@ use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceAttachm
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::download::{ensure_nothing_overwritten, save_download};
 use crate::utils::path::attachment_filename;
@@ -54,7 +55,8 @@ impl AttachmentCommand {
 /// Uploads a new binary version of an existing attachment.
 #[derive(Parser)]
 pub struct UpdateCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub page_id: String,
 
     /// Attachment ID to update (from `attachment list`).
@@ -107,7 +109,8 @@ impl UpdateCommand {
 /// Uploads a file as an attachment to a Confluence page.
 #[derive(Parser)]
 pub struct UploadCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub page_id: String,
 
     /// Path to the local file to upload.
@@ -172,7 +175,8 @@ fn print_upload_confirmation(attachment: &ConfluenceAttachment, page_id: &str) {
 /// Lists attachments on a Confluence page.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub page_id: String,
 
     /// Pagination cursor (returned as `next_cursor` from a previous call).

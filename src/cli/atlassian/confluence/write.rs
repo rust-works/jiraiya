@@ -17,6 +17,7 @@ use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     confirm_apply, create_client, print_dry_run, print_write_warnings, read_input,
 };
+use crate::cli::atlassian::pasted_url;
 
 /// Pushes content to a Confluence page.
 ///
@@ -31,7 +32,8 @@ use crate::cli::atlassian::helpers::{
 /// unless `--detach-comments` is given; `--force` does not skip this check.
 #[derive(Parser)]
 pub struct WriteCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
     /// Input file (reads from stdin if omitted or "-").

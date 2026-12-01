@@ -10,6 +10,7 @@ use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_types::{JiraChangelogEntry, JiraChangelogItem};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// Shows change history for one or more JIRA issues.
 ///
@@ -18,7 +19,8 @@ use crate::cli::atlassian::helpers::create_client;
 /// shown for the command is the `Changelog` variant's, in `jira.rs`.
 #[derive(Parser)]
 pub struct ChangelogCommand {
-    /// Issue keys, comma-separated (e.g., PROJ-1 or PROJ-1,PROJ-2).
+    /// Issue keys, comma-separated (e.g., PROJ-1 or PROJ-1,PROJ-2). Each may be an issue URL.
+    #[arg(value_parser = pasted_url::issue_keys)]
     pub keys: String,
 
     /// Maximum number of changelog entries per issue, 0 for unlimited

@@ -8,12 +8,14 @@ use clap::Parser;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole, NOTIFY_NOTE};
 use crate::cli::atlassian::helpers::{create_client, read_input};
+use crate::cli::atlassian::pasted_url;
 
 /// Emails people about an issue without adding a comment. The help text is
 /// on `JiraSubcommands::Notify`.
 #[derive(Parser)]
 pub struct NotifyCommand {
-    /// Issue key (e.g., "PROJ-123").
+    /// Issue key (e.g., "PROJ-123"). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// JFM file holding the body. Omitted, the body is read from piped

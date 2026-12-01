@@ -9,6 +9,7 @@ use crate::atlassian::jira_types::{
 };
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// JIRA user operations.
 #[derive(Parser)]
@@ -151,8 +152,8 @@ fn id_heading<'a>(users: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -
         .args(["issue", "project"]),
 ))]
 pub struct UserAssignableCommand {
-    /// The issue to assign (e.g. `PROJ-123`).
-    #[arg(long, value_name = "KEY")]
+    /// The issue to assign (e.g. `PROJ-123`). Also takes the issue's URL.
+    #[arg(long, value_name = "KEY", value_parser = pasted_url::issue_key)]
     pub issue: Option<String>,
 
     /// The project of a new issue, by key (case-sensitive). Several

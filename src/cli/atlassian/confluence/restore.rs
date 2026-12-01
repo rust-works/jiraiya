@@ -10,6 +10,7 @@ use crate::atlassian::confluence_api::{ConfluenceApi, RESTORE_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::inline_comment::{check_restore_anchors, OnDetach};
 use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Restores a Confluence page from the trash, or restores an earlier version.
@@ -22,7 +23,8 @@ use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome}
 /// unless `--detach-comments` is given; `--force` does not skip this check.
 #[derive(Parser)]
 pub struct RestoreCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
     /// Restores this earlier version of a published page, as a new version,

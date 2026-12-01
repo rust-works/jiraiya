@@ -19,12 +19,14 @@ use crate::atlassian::diff_format::{
 use crate::atlassian::request_url::query_value;
 use crate::cli::atlassian::format::{output_as, JsonlSerialize, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::data::yaml::to_yaml;
 
 /// Compares two versions of a Confluence page or blog post.
 #[derive(Parser)]
 pub struct CompareCommand {
-    /// Confluence page ID, or blog post ID with `--blog`.
+    /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
     /// The ID is a blog post's.

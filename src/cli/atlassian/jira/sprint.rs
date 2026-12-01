@@ -13,6 +13,7 @@ use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results};
 use crate::cli::atlassian::jira::search::{
     print_issue_table, resolve_selected_fields, selected_ids,
 };
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::cli::format::write_output;
 
@@ -61,8 +62,8 @@ impl SprintCommand {
 /// Lists sprints for a board.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// Board ID.
-    #[arg(long)]
+    /// Board ID. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
     pub board_id: u64,
 
     /// Filter by sprint state: `active`, `future` or `closed`, or a
@@ -97,8 +98,8 @@ impl ListCommand {
 /// Shows one sprint.
 #[derive(Parser)]
 pub struct ReadCommand {
-    /// Sprint ID.
-    #[arg(long)]
+    /// Sprint ID. Also takes a URL with `?sprint=`.
+    #[arg(long, value_parser = pasted_url::sprint_id)]
     pub sprint_id: u64,
 
     /// Output format.
@@ -123,8 +124,8 @@ impl ReadCommand {
 /// Lists issues in a sprint.
 #[derive(Parser)]
 pub struct IssuesCommand {
-    /// Sprint ID.
-    #[arg(long)]
+    /// Sprint ID. Also takes a URL with `?sprint=`.
+    #[arg(long, value_parser = pasted_url::sprint_id)]
     pub sprint_id: u64,
 
     /// JQL filter for issues.
@@ -166,12 +167,13 @@ impl IssuesCommand {
 /// Adds issues to a sprint.
 #[derive(Parser)]
 pub struct AddCommand {
-    /// Sprint ID.
-    #[arg(long)]
+    /// Sprint ID. Also takes a URL with `?sprint=`.
+    #[arg(long, value_parser = pasted_url::sprint_id)]
     pub sprint_id: u64,
 
     /// Comma-separated issue keys (e.g., "PROJ-1,PROJ-2"), sent 50 per request.
-    #[arg(long)]
+    /// Each may be an issue URL.
+    #[arg(long, value_parser = pasted_url::issue_keys)]
     pub issues: String,
 
     /// Output format for the per-issue results.
@@ -198,8 +200,8 @@ impl AddCommand {
 /// Creates a new sprint on a board.
 #[derive(Parser)]
 pub struct CreateCommand {
-    /// Board ID to create the sprint on.
-    #[arg(long)]
+    /// Board ID to create the sprint on. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
     pub board_id: u64,
 
     /// Sprint name.
@@ -238,8 +240,8 @@ impl CreateCommand {
 /// Updates an existing sprint.
 #[derive(Parser)]
 pub struct UpdateCommand {
-    /// Sprint ID.
-    #[arg(long)]
+    /// Sprint ID. Also takes a URL with `?sprint=`.
+    #[arg(long, value_parser = pasted_url::sprint_id)]
     pub sprint_id: u64,
 
     /// New sprint name.
@@ -283,8 +285,8 @@ impl UpdateCommand {
 /// Deletes a sprint.
 #[derive(Parser)]
 pub struct DeleteCommand {
-    /// Sprint ID.
-    #[arg(long)]
+    /// Sprint ID. Also takes a URL with `?sprint=`.
+    #[arg(long, value_parser = pasted_url::sprint_id)]
     pub sprint_id: u64,
 
     /// Skips the confirmation prompt.

@@ -17,6 +17,7 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::visibility::{
     self, check_visibility_applied, Caller, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
 };
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::cli::format::write_output;
 
@@ -59,7 +60,8 @@ impl WorklogCommand {
 /// display name (`author`) and the account ID (`author_account_id`).
 #[derive(Parser)]
 pub struct ListCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Maximum number of results, 0 for unlimited (default: 50).
@@ -154,7 +156,8 @@ impl From<CliEditAdjustEstimate> for WorklogEstimateMode {
 #[derive(Parser)]
 #[command(mut_arg("visibility_type", visibility::type_help("worklog")))]
 pub struct AddCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Time spent in JIRA duration format (e.g., "2h 30m", "1d", "45m").
@@ -316,7 +319,8 @@ pub(crate) fn check_worklog_edited(
     mut_arg("clear_visibility", visibility::clear_help("worklog"))
 )]
 pub struct EditCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Worklog ID to edit (from `worklog list`).
@@ -417,7 +421,8 @@ async fn run_edit_worklog(
 /// Deletes a worklog entry from a JIRA issue.
 #[derive(Parser)]
 pub struct DeleteCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Worklog ID to delete (from `worklog list`).

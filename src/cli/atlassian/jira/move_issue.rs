@@ -14,6 +14,7 @@ use crate::atlassian::jira_bulk::{
 };
 use crate::atlassian::jira_bulk_move::{parse_status_map_args, resolve_move_mappings};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// Moves issues to another project, issue type or parent (mirrors the
 /// `jira_move` MCP tool).
@@ -39,8 +40,8 @@ pub struct MoveCommand {
     pub issue_type: String,
 
     /// Destination parent issue (key or ID). Required when the type is a
-    /// subtask type; makes the issues children of an epic otherwise.
-    #[arg(long, value_name = "KEY")]
+    /// subtask type; makes the issues children of an epic otherwise. Also takes the issue's URL.
+    #[arg(long, value_name = "KEY", value_parser = pasted_url::issue_key)]
     pub parent: Option<String>,
 
     /// Moves the issues in status FROM to the destination's status TO, each a

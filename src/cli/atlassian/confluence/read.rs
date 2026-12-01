@@ -8,6 +8,7 @@ use crate::atlassian::confluence_api::{ConfluenceApi, READ_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, render_content_item};
+use crate::cli::atlassian::pasted_url;
 
 /// Fetches a Confluence page and outputs it as JFM markdown or ADF JSON.
 ///
@@ -15,7 +16,8 @@ use crate::cli::atlassian::helpers::{create_client, render_content_item};
 /// them to display names with `jiraiya confluence user get`.
 #[derive(Parser)]
 pub struct ReadCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
     /// Output file (writes to stdout if omitted).

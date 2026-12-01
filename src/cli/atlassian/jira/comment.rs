@@ -14,6 +14,7 @@ use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::atlassian::jira::visibility::{
     self, check_visibility_applied, Caller, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
 };
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Manages comments on a JIRA issue.
@@ -55,7 +56,8 @@ impl CommentCommand {
 /// display name (`author`) and the account ID (`author_account_id`).
 #[derive(Parser)]
 pub struct ListCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Output format.
@@ -79,7 +81,8 @@ impl ListCommand {
 #[derive(Parser)]
 #[command(mut_arg("visibility_type", visibility::type_help("comment")))]
 pub struct AddCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Input file (reads from stdin if omitted or "-").
@@ -112,7 +115,8 @@ impl AddCommand {
     mut_arg("clear_visibility", visibility::clear_help("comment"))
 )]
 pub struct EditCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Comment ID to edit.
@@ -152,7 +156,8 @@ impl EditCommand {
 /// Deletes a comment from a JIRA issue.
 #[derive(Parser)]
 pub struct DeleteCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Comment ID to delete.

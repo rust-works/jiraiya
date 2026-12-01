@@ -8,12 +8,14 @@ use clap::Parser;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::with_subtask_delete_hint;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Deletes a JIRA issue.
 #[derive(Parser)]
 pub struct DeleteCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Skips the confirmation prompt.

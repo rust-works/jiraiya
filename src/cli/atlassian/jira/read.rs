@@ -7,6 +7,7 @@ use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_types::FieldSelection;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, run_read, run_read_jira_with_fields};
+use crate::cli::atlassian::pasted_url;
 
 /// Fetches a JIRA issue and outputs it as JFM markdown or ADF JSON.
 ///
@@ -18,7 +19,8 @@ use crate::cli::atlassian::helpers::{create_client, run_read, run_read_jira_with
 /// multi-user field); with `--format adf` it is Jira's raw user object.
 #[derive(Parser)]
 pub struct ReadCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Output file (writes to stdout if omitted).

@@ -6,11 +6,13 @@ use clap::Parser;
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::{create_client, run_edit};
+use crate::cli::atlassian::pasted_url;
 
 /// Interactive fetch-edit-push cycle for a Confluence page.
 #[derive(Parser)]
 pub struct EditCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 }
 

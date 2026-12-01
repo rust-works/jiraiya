@@ -8,6 +8,7 @@ use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{ChildPage, PAGE_CONTENT_TYPE};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// Lists child pages of a Confluence page, or top-level pages in a space.
 ///
@@ -16,10 +17,13 @@ use crate::cli::atlassian::helpers::create_client;
 #[derive(Parser)]
 pub struct ChildrenCommand {
     /// Page or folder ID whose children should be listed. Omit when using `--space`.
+    /// Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: Option<String>,
 
     /// List top-level pages in this space (mutually exclusive with `id`).
-    #[arg(long, conflicts_with = "id")]
+    /// Also takes a URL in the space.
+    #[arg(long, conflicts_with = "id", value_parser = pasted_url::space_key)]
     pub space: Option<String>,
 
     /// Recursively fetch descendants.

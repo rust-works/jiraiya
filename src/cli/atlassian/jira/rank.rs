@@ -11,6 +11,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{AgileIssueResults, RankPosition};
 use crate::cli::atlassian::format::OutputFormat;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::format::write_output;
 
 /// Ranks issues before or after another issue, keeping their given order
@@ -18,25 +19,25 @@ use crate::cli::format::write_output;
 #[derive(Parser)]
 pub struct RankCommand {
     /// Comma-separated issue keys or IDs, in the order they should end up
-    /// (e.g., "PROJ-1,PROJ-2").
-    #[arg(long)]
+    /// (e.g., "PROJ-1,PROJ-2"). Each may be an issue URL.
+    #[arg(long, value_parser = pasted_url::issue_keys)]
     pub issues: String,
 
-    /// Ranks the issues immediately before this issue.
+    /// Ranks the issues immediately before this issue. Also takes the issue's URL.
     #[arg(
         long,
         value_name = "KEY",
-        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        value_parser = pasted_url::nonempty_issue_key,
         conflicts_with = "after",
         required_unless_present = "after"
     )]
     pub before: Option<String>,
 
-    /// Ranks the issues immediately after this issue.
+    /// Ranks the issues immediately after this issue. Also takes the issue's URL.
     #[arg(
         long,
         value_name = "KEY",
-        value_parser = clap::builder::NonEmptyStringValueParser::new()
+        value_parser = pasted_url::nonempty_issue_key,
     )]
     pub after: Option<String>,
 
@@ -68,20 +69,22 @@ impl RankCommand {
 #[derive(Parser, Default)]
 pub struct RankArgs {
     /// Ranks the moved issues immediately before this issue (needs `--board-id`).
+    /// Also takes the issue's URL.
     #[arg(
         long,
         value_name = "KEY",
-        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        value_parser = pasted_url::nonempty_issue_key,
         conflicts_with = "after",
         requires = "board_id"
     )]
     pub before: Option<String>,
 
     /// Ranks the moved issues immediately after this issue (needs `--board-id`).
+    /// Also takes the issue's URL.
     #[arg(
         long,
         value_name = "KEY",
-        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        value_parser = pasted_url::nonempty_issue_key,
         requires = "board_id"
     )]
     pub after: Option<String>,

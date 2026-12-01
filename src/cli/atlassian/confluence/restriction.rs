@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::confluence_api::{ConfluenceApi, ResolvedRestriction};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Manages read/update restrictions on a Confluence page.
@@ -60,7 +61,8 @@ impl RestrictionOperation {
 /// Shows current restrictions on a page.
 #[derive(Parser)]
 pub struct GetCommand {
-    /// Confluence page (content) ID.
+    /// Confluence page (content) ID. Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 }
 
@@ -79,7 +81,8 @@ impl GetCommand {
 /// The page, operation and user or group of a grant or revocation.
 #[derive(Parser)]
 pub struct SubjectCommand {
-    /// Confluence page (content) ID.
+    /// Confluence page (content) ID. Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
     /// Operation the restriction applies to.

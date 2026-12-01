@@ -13,6 +13,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceLongTask, CopiedPage, CopyDestination, CopyItem, CopyOptions, TitleOptions,
 };
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// Copies a Confluence page under a parent page or folder, or to the top of a
 /// space, or with `--recursive` together with all its descendants.
@@ -25,16 +26,18 @@ use crate::cli::atlassian::helpers::create_client;
 /// `--title-replace`.
 #[derive(Parser)]
 pub struct CopyCommand {
-    /// Source Confluence page ID to copy.
+    /// Source Confluence page ID to copy. Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
-    /// Destination parent page or folder ID the copy is placed under.
-    #[arg(long, required_unless_present = "space", conflicts_with = "space")]
+    /// Destination parent page or folder ID the copy is placed under. Also takes its URL.
+    #[arg(long, required_unless_present = "space", conflicts_with = "space", value_parser = pasted_url::page_id)]
     pub parent: Option<String>,
 
     /// Copies the page to the top level of this space (a key) instead of under
     /// a parent. Not with `--recursive`, which needs a parent page or folder.
-    #[arg(long, value_name = "KEY", conflicts_with = "recursive")]
+    /// Also takes a URL in the space.
+    #[arg(long, value_name = "KEY", conflicts_with = "recursive", value_parser = pasted_url::space_key)]
     pub space: Option<String>,
 
     /// Title for the new copied page. Required without `--recursive`; a

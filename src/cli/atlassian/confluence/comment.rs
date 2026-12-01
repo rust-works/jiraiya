@@ -19,6 +19,7 @@ use crate::atlassian::inline_comment::{
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::cli::format::write_output;
 
@@ -116,7 +117,8 @@ impl From<CommentKindArg> for CommentKind {
 /// display names with `jiraiya confluence user get`.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// Confluence page ID, or blog post ID with `--blog`.
+    /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
     /// The ID is a blog post's.
@@ -159,7 +161,8 @@ impl ListCommand {
 /// `comment delete` take.
 #[derive(Parser)]
 pub struct AddCommand {
-    /// Confluence page ID, or blog post ID with `--blog`.
+    /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
     /// The ID is a blog post's.
@@ -198,7 +201,8 @@ impl AddCommand {
 /// `comment delete`, `comment resolve` and `comment reopen` take.
 #[derive(Parser)]
 pub struct AddInlineCommand {
-    /// Confluence page ID, or blog post ID with `--blog`.
+    /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
     /// The ID is a blog post's.
@@ -341,7 +345,8 @@ impl ReplyCommand {
 /// original highlight and reports the drift. Read-only.
 #[derive(Parser)]
 pub struct AuditCommand {
-    /// Confluence page ID, or blog post ID with `--blog`.
+    /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
     /// The ID is a blog post's.
@@ -399,7 +404,8 @@ async fn run_audit(
 /// or blog post is updated — so it prompts for confirmation unless `--force`.
 #[derive(Parser)]
 pub struct ReanchorCommand {
-    /// Confluence page ID, or blog post ID with `--blog`.
+    /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
     /// The ID is a blog post's.
