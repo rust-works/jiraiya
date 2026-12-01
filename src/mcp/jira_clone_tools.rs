@@ -148,7 +148,8 @@ impl JiraiyaServer {
 mod tests {
     use super::*;
     use crate::atlassian::jira_clone::test_mocks::mount_plain_clone;
-    use wiremock::MockServer;
+    use wiremock::matchers::{path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn client(server: &MockServer) -> AtlassianClient {
         AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap()
@@ -213,6 +214,20 @@ mod tests {
     #[tokio::test]
     async fn the_warnings_are_in_the_result() {
         let server = MockServer::start().await;
+        // A parent, which the create screen has no field for.
+        Mock::given(path("/rest/api/3/issue/PROJ-1"))
+            .and(query_param("fields", "*all"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "Original",
+                    "issuetype": {"name": "Task"},
+                    "parent": {"key": "PROJ-9"}
+                }
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
         mount_plain_clone(&server, 500, 500).await;
 
         let yaml = jira_clone_yaml(
@@ -224,7 +239,15 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(yaml.contains("warnings:"), "{yaml}");
+        // The summary `custom_fields` replaces is not among them (issue #507).
+        let preview: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(
+            preview["warnings"],
+            serde_json::json!([
+                "PROJ-1: `parent` is not set, as the create screen of PROJ Task does not have it"
+            ]),
+            "{yaml}"
+        );
         assert!(yaml.contains("summary: Another"), "{yaml}");
     }
 
