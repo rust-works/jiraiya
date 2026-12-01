@@ -107,6 +107,7 @@ Usage: confluence [OPTIONS] <COMMAND>
 Commands:
   comment      Manages comments on a Confluence page or blog post
   read         Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
+  open         Opens a Confluence page or blog post in the web browser, or prints its URL
   write        Pushes content to a Confluence page (mirrors the `confluence_write` MCP tool)
   patch        Edits one section of a Confluence page in place (mirrors the `confluence_patch` MCP tool)
   edit         Interactive fetch-edit-push cycle for a Confluence page
@@ -409,6 +410,8 @@ Options:
       --out-file <PATH>    Output file (writes to stdout if omitted)
       --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
       --version <VERSION>  Read a specific historical version instead of the current head (e.g. `--version 3`). Confluence stores each version as an immutable snapshot; omit for the latest. `confluence history --blog` lists them
+      --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
+      --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
   -h, --help               Print help (see more with '--help')
 
 
@@ -1130,6 +1133,22 @@ Options:
 
 ================================================================================
 
+jiraiya confluence open - Opens a Confluence page or blog post in the web browser, or prints its URL
+
+Opens a Confluence page or blog post in the web browser, or prints its URL
+
+Usage: open [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Confluence page or blog post ID (e.g., 12345678), or its URL
+
+Options:
+      --print  Prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
+  -h, --help   Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya confluence patch - Edits one section of a Confluence page in place (mirrors the `confluence_patch` MCP tool)
 
 Edits one section of a Confluence page in place (mirrors the `confluence_patch` MCP tool)
@@ -1190,6 +1209,8 @@ Options:
       --out-file <PATH>    Output file (writes to stdout if omitted)
       --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
       --version <VERSION>  Read a specific historical version instead of the current head (e.g. `--version 3`). Confluence stores each version as an immutable snapshot; omit for the latest
+      --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
+      --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
   -h, --help               Print help (see more with '--help')
 
 
@@ -1302,6 +1323,8 @@ Options:
       --excerpt <EXCERPT>  Excerpt shown with each hit: the text around the match, the start of the indexed text, or none [default: highlight] [possible values: highlight, indexed, none]
       --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+      --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
+      --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
   -h, --help               Print help (see more with '--help')
 
 
@@ -1753,6 +1776,7 @@ Usage: jira [OPTIONS] <COMMAND>
 
 Commands:
   read        Fetches JIRA issues and outputs them as JFM markdown or ADF JSON (mirrors the `jira_read` and `jira_read_many` MCP tools)
+  open        Opens a JIRA issue in the web browser, or prints its URL
   write       Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
   patch       Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool)
   edit        Interactive fetch-edit-push cycle for a JIRA issue
@@ -3145,6 +3169,22 @@ Options:
 
 ================================================================================
 
+jiraiya jira open - Opens a JIRA issue in the web browser, or prints its URL
+
+Opens a JIRA issue in the web browser, or prints its URL
+
+Usage: open [OPTIONS] <KEY>
+
+Arguments:
+  <KEY>  JIRA issue key (e.g., PROJ-123), or the issue's URL
+
+Options:
+      --print  Prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
+  -h, --help   Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya jira patch - Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool)
 
 Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool)
@@ -3329,6 +3369,8 @@ Options:
       --format <FORMAT>  Output format [default: jfm] [possible values: jfm, adf]
       --fields <FIELDS>  Custom fields to include (comma-separated). Each entry may be a field ID (e.g. `customfield_10088`) or a human name (e.g. `"Acceptance Criteria"`)
       --all-fields       Include every custom field populated on the issue
+      --web              Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
+      --print            With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3379,6 +3421,8 @@ Options:
       --fields <FIELDS>      Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
       --count                Prints how many issues match instead of listing them: an estimate on Jira Cloud, which refuses a query with no restriction here, and the exact count on Server and Data Center
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+      --web                  Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
+      --print                With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
   -h, --help                 Print help (see more with '--help')
 
 

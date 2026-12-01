@@ -10,6 +10,7 @@ use crate::atlassian::jira_types::{JiraIssue, JiraSearchResult};
 use crate::atlassian::query_literal::jql_literal;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::web::{self, WebArgs};
 
 /// Searches JIRA issues using JQL.
 #[derive(Parser)]
@@ -36,25 +37,29 @@ pub struct SearchCommand {
     pub filter: Option<String>,
 
     /// Maximum number of results, 0 for unlimited (default: 50).
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = 50, conflicts_with = "web")]
     pub limit: u32,
 
     /// Fields to show for each issue (comma-separated), each a field ID
     /// (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`).
     /// The table adds a column per field; JSON and YAML list them under
     /// `custom_fields`.
-    #[arg(long, value_delimiter = ',', conflicts_with = "count")]
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["count", "web"])]
     pub fields: Vec<String>,
 
     /// Prints how many issues match instead of listing them: an estimate on
     /// Jira Cloud, which refuses a query with no restriction here, and the
     /// exact count on Server and Data Center.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "web")]
     pub count: bool,
 
     /// Output format.
-    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table, conflicts_with = "web")]
     pub output: OutputFormat,
+
+    /// `--web` and `--print`: opens the search in Jira's issue navigator.
+    #[command(flatten)]
+    pub web: WebArgs,
 }
 
 impl SearchCommand {
@@ -69,6 +74,9 @@ impl SearchCommand {
         self,
         client: impl FnOnce() -> Result<(AtlassianClient, String)>,
     ) -> Result<()> {
+        if self.web.web {
+            return self.open_in_browser(client);
+        }
         let (client, jql) = if let Some(filter_id) = self.filter.as_deref() {
             let (client, _instance_url) = client()?;
             let jql = saved_filter_jql(&client, filter_id).await?;
@@ -82,6 +90,24 @@ impl SearchCommand {
             return run_count(&client, &jql, &self.output).await;
         }
         run_search(&client, &jql, self.limit, &self.fields, &self.output).await
+    }
+
+    /// Opens the search in the browser, or prints its URL: the saved
+    /// filter's own search for `--filter`, and otherwise the JQL the flags
+    /// give. No request is sent.
+    fn open_in_browser(
+        &self,
+        client: impl FnOnce() -> Result<(AtlassianClient, String)>,
+    ) -> Result<()> {
+        let url = if let Some(filter_id) = self.filter.as_deref() {
+            let (_client, instance_url) = client()?;
+            web::filter_search_url(&instance_url, filter_id)
+        } else {
+            let jql = self.build_jql()?;
+            let (_client, instance_url) = client()?;
+            web::jql_search_url(&instance_url, &jql)
+        };
+        web::open_urls(&[url], self.web.print)
     }
 
     /// Builds a JQL query from the provided flags, or returns the raw `--jql` value.
@@ -435,6 +461,7 @@ mod tests {
             fields: vec![],
             count: false,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert_eq!(cmd.build_jql().unwrap(), "project = PROJ ORDER BY created");
     }
@@ -451,6 +478,7 @@ mod tests {
             fields: vec![],
             count: false,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert_eq!(cmd.build_jql().unwrap(), "project = \"PROJ\"");
     }
@@ -467,6 +495,7 @@ mod tests {
             fields: vec![],
             count: false,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         let jql = cmd.build_jql().unwrap();
         assert!(jql.contains("project = \"PROJ\""));
@@ -515,6 +544,7 @@ mod tests {
             fields: vec![],
             count: false,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert!(cmd.build_jql().is_err());
     }
@@ -531,6 +561,7 @@ mod tests {
             fields: vec![],
             count: false,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert!(cmd.build_jql().is_err());
     }
@@ -1041,6 +1072,7 @@ mod tests {
             fields: vec![],
             count: false,
             output: OutputFormat::Json,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         }
         .execute_with(|| Ok((mock_client(&uri), uri.clone())))
         .await
@@ -1073,6 +1105,7 @@ mod tests {
             fields: vec![],
             count: false,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         }
         .execute_with(|| Ok((mock_client(&uri), uri.clone())))
         .await

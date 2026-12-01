@@ -603,6 +603,131 @@ fn binary_refuses_an_invalid_instance_url_before_any_request() {
     assert_eq!(http_records, 0, "no request may be sent");
 }
 
+/// `jiraiya` signed in to `instance` with a made-up credential, for the
+/// commands that open a browser (rust-works/jiraiya#446). `PATH` is `dir`,
+/// which holds no program, and `SSH_CONNECTION` is set with no `DISPLAY`, so
+/// there is no display on any system: nothing can open a browser.
+fn jiraiya_headless(
+    dir: &std::path::Path,
+    instance: &str,
+    credential: &str,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"));
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("ATLASSIAN_") || name.starts_with("JIRAIYA_") {
+            command.env_remove(name.as_ref());
+        }
+    }
+    command
+        .env("HOME", dir)
+        .env("USERPROFILE", dir)
+        .env("PATH", dir)
+        .env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("RUST_LOG")
+        .env("JIRAIYA_LOG_FILE", dir.join("log.jsonl"))
+        .env("ATLASSIAN_INSTANCE_URL", instance);
+    if credential == "ATLASSIAN_API_TOKEN" {
+        command.env("ATLASSIAN_EMAIL", "user@example.com");
+    }
+    command.env(credential, "token");
+    command
+}
+
+/// Each command that opens a browser prints the URL it would open, with
+/// `--print`, `--no-browser`, or no display to open it on, and sends no
+/// request.
+#[test]
+fn binary_prints_the_url_of_each_browser_command() {
+    const CLOUD: (&str, &str) = ("https://example.atlassian.net", "ATLASSIAN_API_TOKEN");
+    const SERVER: (&str, &str) = ("https://wiki.example.com/confluence", "ATLASSIAN_PAT");
+    let dir = TempDir::new().unwrap();
+    for ((instance, credential), args, path) in [
+        (CLOUD, "jira open PROJ-1 --print", "/browse/PROJ-1"),
+        (CLOUD, "jira open PROJ-1", "/browse/PROJ-1"),
+        (
+            CLOUD,
+            "jira open https://example.atlassian.net/browse/PROJ-2 --no-browser",
+            "/browse/PROJ-2",
+        ),
+        (CLOUD, "jira read PROJ-1 --web", "/browse/PROJ-1"),
+        (
+            CLOUD,
+            "jira read PROJ-1,PROJ-2 PROJ-1 --web --print",
+            "/issues/?jql=key%20in%20%28%22PROJ-1%22%2C%20%22PROJ-2%22%29",
+        ),
+        (
+            CLOUD,
+            "jira search --jql project=PROJ&x#y --web",
+            "/issues/?jql=project%3DPROJ%26x%23y",
+        ),
+        (
+            CLOUD,
+            "jira search --project PROJ --web",
+            "/issues/?jql=project%20%3D%20%22PROJ%22",
+        ),
+        (
+            CLOUD,
+            "jira search --filter 10000 --web --print",
+            "/issues/?filter=10000",
+        ),
+        (
+            CLOUD,
+            "confluence open 123456",
+            "/wiki/pages/viewpage.action?pageId=123456",
+        ),
+        (
+            CLOUD,
+            "confluence open https://example.atlassian.net/wiki/spaces/S/blog/2026/01/31/13/T",
+            "/wiki/pages/viewpage.action?pageId=13",
+        ),
+        (
+            CLOUD,
+            "confluence read 123456 --web",
+            "/wiki/pages/viewpage.action?pageId=123456",
+        ),
+        (
+            CLOUD,
+            "confluence blog read 123456 --web --print",
+            "/wiki/pages/viewpage.action?pageId=123456",
+        ),
+        (
+            CLOUD,
+            "confluence search --cql type=page&x#y --web",
+            "/wiki/search?cql=type%3Dpage%26x%23y",
+        ),
+        (
+            SERVER,
+            "confluence open 123456",
+            "/pages/viewpage.action?pageId=123456",
+        ),
+        (
+            SERVER,
+            "confluence search --cql type=page --web",
+            "/dosearchsite.action?cql=type%3Dpage",
+        ),
+        (SERVER, "jira read PROJ-1 --web", "/browse/PROJ-1"),
+    ] {
+        let output = jiraiya_headless(dir.path(), instance, credential)
+            .args(args.split(' '))
+            .output()
+            .expect("failed to run binary");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args}: {stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{instance}{path}\n"),
+            "{args}"
+        );
+        // No opener was tried (it would fail with a warning).
+        assert_eq!(stderr, "", "{args}");
+    }
+    let log = fs::read_to_string(dir.path().join("log.jsonl")).unwrap();
+    assert!(!log.contains(r#""kind":"http""#), "no request may be sent");
+}
+
 #[test]
 fn binary_completions_unknown_shell_fails() {
     let output = jiraiya_unlogged()

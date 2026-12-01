@@ -9,6 +9,7 @@ use crate::atlassian::query_literal::cql_literal;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::cli::atlassian::web::{self, WebArgs};
 
 /// Searches Confluence using CQL.
 #[derive(Parser)]
@@ -40,23 +41,31 @@ pub struct SearchCommand {
 
     /// Excerpt shown with each hit: the text around the match, the start of
     /// the indexed text, or none.
-    #[arg(long, value_enum, default_value_t = SearchExcerpt::Highlight)]
+    #[arg(long, value_enum, default_value_t = SearchExcerpt::Highlight, conflicts_with = "web")]
     pub excerpt: SearchExcerpt,
 
     /// Maximum number of results, 0 for unlimited (default: 25).
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = 25, conflicts_with = "web")]
     pub limit: u32,
 
     /// Output format.
-    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table, conflicts_with = "web")]
     pub output: OutputFormat,
+
+    /// `--web` and `--print`: opens the search in Confluence instead.
+    #[command(flatten)]
+    pub web: WebArgs,
 }
 
 impl SearchCommand {
     /// Executes the search and prints results as a table.
     pub async fn execute(self) -> Result<()> {
         let cql = self.build_cql()?;
-        let (client, _instance_url) = create_client()?;
+        let (client, instance_url) = create_client()?;
+        if self.web.web {
+            let url = web::cql_search_url(&instance_url, client.auth_mode(), &cql);
+            return web::open_urls(&[url], self.web.print);
+        }
         run_confluence_search(&client, &cql, self.limit, self.excerpt, &self.output).await
     }
 
@@ -299,6 +308,7 @@ mod tests {
             excerpt: SearchExcerpt::Highlight,
             limit: 25,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert_eq!(cmd.build_cql().unwrap(), "space = ENG ORDER BY title");
     }
@@ -314,6 +324,7 @@ mod tests {
             excerpt: SearchExcerpt::Highlight,
             limit: 25,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         let cql = cmd.build_cql().unwrap();
         assert!(cql.contains("type = \"page\""));
@@ -331,6 +342,7 @@ mod tests {
             excerpt: SearchExcerpt::Highlight,
             limit: 25,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         let cql = cmd.build_cql().unwrap();
         assert!(cql.contains("title ~ \"architecture\""));
@@ -347,6 +359,7 @@ mod tests {
             excerpt: SearchExcerpt::Highlight,
             limit: 10,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert_eq!(
             cmd.build_cql().unwrap(),
@@ -365,6 +378,7 @@ mod tests {
             excerpt: SearchExcerpt::Highlight,
             limit: 10,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         let cql = cmd.build_cql().unwrap();
         assert!(cql.contains("type = \"page\""));
@@ -384,6 +398,7 @@ mod tests {
             excerpt: SearchExcerpt::Highlight,
             limit: 25,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert!(cmd.build_cql().is_err());
     }
@@ -619,6 +634,7 @@ mod tests {
             excerpt: SearchExcerpt::Highlight,
             limit: 25,
             output: OutputFormat::Table,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert!(cmd.cql.is_none());
         assert_eq!(cmd.limit, 25);

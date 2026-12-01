@@ -18,6 +18,7 @@ pub(crate) mod label;
 pub(crate) mod link;
 pub(crate) mod move_issue;
 pub(crate) mod notify;
+pub(crate) mod open;
 pub(crate) mod patch;
 pub(crate) mod priority;
 pub(crate) mod project;
@@ -63,6 +64,13 @@ pub enum JiraSubcommands {
     /// (and has an `{key, error}` entry in ADF output), and the command exits
     /// non-zero. Repeated keys are read once.
     Read(read::ReadCommand),
+    /// Opens a JIRA issue in the web browser, or prints its URL.
+    ///
+    /// The URL is built from the instance URL and no request is sent. With
+    /// `--print` (or `--no-browser`), or when there is no display to open it
+    /// on (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux),
+    /// the URL is printed instead.
+    Open(open::OpenCommand),
     /// Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool).
     Write(write::WriteCommand),
     /// Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool).
@@ -158,6 +166,7 @@ impl JiraCommand {
         self.instance.apply();
         match self.command {
             JiraSubcommands::Read(cmd) => cmd.execute().await,
+            JiraSubcommands::Open(cmd) => cmd.execute(),
             JiraSubcommands::Write(cmd) => cmd.execute().await,
             JiraSubcommands::Patch(cmd) => cmd.execute().await,
             JiraSubcommands::Edit(cmd) => cmd.execute().await,
@@ -209,6 +218,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 fields: vec![],
                 all_fields: false,
+                web: crate::cli::atlassian::web::WebArgs::default(),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
@@ -275,6 +285,7 @@ mod tests {
                 fields: vec![],
                 count: false,
                 output: OutputFormat::Table,
+                web: crate::cli::atlassian::web::WebArgs::default(),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };

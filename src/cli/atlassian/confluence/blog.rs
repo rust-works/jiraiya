@@ -23,6 +23,7 @@ use super::read::run_read_content;
 use super::restore::RestoreCommand;
 use super::write::WriteCommand;
 use crate::cli::atlassian::pasted_url;
+use crate::cli::atlassian::web::{self, WebArgs};
 
 /// Confluence blog post operations.
 #[derive(Parser)]
@@ -258,24 +259,32 @@ pub struct ReadCommand {
     pub id: String,
 
     /// Output file (writes to stdout if omitted).
-    #[arg(long = "out-file", value_name = "PATH")]
+    #[arg(long = "out-file", value_name = "PATH", conflicts_with = "web")]
     pub out_file: Option<String>,
 
     /// Output format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with = "web")]
     pub format: ContentFormat,
 
     /// Read a specific historical version instead of the current head
     /// (e.g. `--version 3`). Confluence stores each version as an immutable
     /// snapshot; omit for the latest. `confluence history --blog` lists them.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "web")]
     pub version: Option<u32>,
+
+    /// `--web` and `--print`: opens the blog post instead.
+    #[command(flatten)]
+    pub web: WebArgs,
 }
 
 impl ReadCommand {
     /// Fetches the blog post and outputs it.
     pub async fn execute(self) -> Result<()> {
         let (client, instance_url) = create_client()?;
+        if self.web.web {
+            let url = web::content_url(&instance_url, client.auth_mode(), &self.id);
+            return web::open_urls(&[url], self.web.print);
+        }
         run_read_blog_post(&ConfluenceApi::new(client), &self, &instance_url).await
     }
 }
@@ -856,6 +865,7 @@ mod tests {
             out_file: Some(out.to_str().unwrap().to_string()),
             format: ContentFormat::Jfm,
             version: Some(1),
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         run_read_blog_post(&api, &cmd, &server.uri()).await.unwrap();
         let written = std::fs::read_to_string(&out).unwrap();
@@ -933,6 +943,7 @@ mod tests {
                 out_file: Some(out.to_str().unwrap().to_string()),
                 format: ContentFormat::Jfm,
                 version: None,
+                web: crate::cli::atlassian::web::WebArgs::default(),
             }),
         }
         .execute()
@@ -1081,6 +1092,7 @@ mod tests {
                 out_file: None,
                 format: ContentFormat::Jfm,
                 version: Some(1),
+                web: crate::cli::atlassian::web::WebArgs::default(),
             }),
             BlogSubcommands::Edit(EditBlogCommand {
                 id: "777".to_string(),
