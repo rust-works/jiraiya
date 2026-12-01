@@ -22,7 +22,9 @@ WHAT IS COPIED:
   --with-links makes each issue link again with the clone in the original's
   place (but for the original's own Cloners links), and --with-attachments
   copies each attachment. They apply to the
-  sub-tasks' clones too. --set-field applies to the clone only.
+  sub-tasks' clones too. --set-field applies to the clone only, but a field it
+  clears is left out of the sub-tasks' clones too. A link between two issues
+  being cloned joins their clones.
 
   Comments, worklogs, history, watchers, votes and remote links are never
   copied.
@@ -61,7 +63,8 @@ pub struct CloneCommand {
 
     /// Set a field on the clone, over the copied value, as `jira create
     /// --set-field` does. Repeatable. An empty VALUE clears the field, which
-    /// leaves a copied value the target rejects out of the clone.
+    /// leaves a copied value the target rejects out of the clone (and out of
+    /// the sub-tasks' clones).
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
 

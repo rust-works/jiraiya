@@ -2206,7 +2206,7 @@ Options:
       --summary-prefix <TEXT>   What the original's summary is prefixed with (default: "CLONE - "); "" keeps it as it is
       --project <PROJECT>       The project to clone into (default: the original's). The original's parent is not copied into another project
       --type <TYPE>             The clone's issue type (default: the original's)
-      --set-field <NAME=VALUE>  Set a field on the clone, over the copied value, as `jira create --set-field` does. Repeatable. An empty VALUE clears the field, which leaves a copied value the target rejects out of the clone
+      --set-field <NAME=VALUE>  Set a field on the clone, over the copied value, as `jira create --set-field` does. Repeatable. An empty VALUE clears the field, which leaves a copied value the target rejects out of the clone (and out of the sub-tasks' clones)
       --with-subtasks           Clone each sub-task under the clone
       --with-links              Copy each issue link to the clone
       --with-attachments        Copy each attachment to the clone
@@ -2225,7 +2225,9 @@ WHAT IS COPIED:
   --with-links makes each issue link again with the clone in the original's
   place (but for the original's own Cloners links), and --with-attachments
   copies each attachment. They apply to the
-  sub-tasks' clones too. --set-field applies to the clone only.
+  sub-tasks' clones too. --set-field applies to the clone only, but a field it
+  clears is left out of the sub-tasks' clones too. A link between two issues
+  being cloned joins their clones.
 
   Comments, worklogs, history, watchers, votes and remote links are never
   copied.

@@ -43,7 +43,7 @@ pub struct JiraCloneParams {
     /// Fields set on the clone (not its sub-tasks) over the copied values, by
     /// display name or ID, as `jira_create`'s `custom_fields` takes them. A
     /// `null` or `""` value clears the field, which leaves a copied value the
-    /// target rejects out of the clone.
+    /// target rejects out of the clone (and out of its sub-tasks' clones).
     #[serde(default)]
     pub custom_fields: Option<BTreeMap<String, serde_json::Value>>,
     /// Clone each sub-task under the clone.
@@ -108,14 +108,17 @@ impl JiraiyaServer {
                        original's prefixed with `summary_prefix` (default `CLONE - `, `\"\"` for \
                        none), or `summary`. `project` and `issue_type` change where it goes and \
                        what it is; `custom_fields` sets fields over the copied values (`null` \
-                       clears one). The clone is linked to the original with a `Cloners` link. \
-                       `with_subtasks` clones each sub-task under the clone, `with_links` makes \
-                       each issue link but `Cloners` ones again with the clone in the original's place, \
-                       `with_attachments` copies each attachment. Comments, worklogs, history, \
-                       watchers, votes and remote links are never copied. Everything is checked \
-                       first; a failure after the clone is created (a link, an attachment, a \
-                       sub-task) is listed under `failed` and the rest goes on. Returns YAML: \
-                       each clone's `original`, `key`, `self_url`, `links` and `attachments`. \
+                       clears one, on the sub-tasks' clones too). The clone is linked to the \
+                       original with a `Cloners` link. `with_subtasks` clones each sub-task \
+                       under the clone, `with_links` makes each issue link but `Cloners` ones \
+                       again with the clone in the original's place (a link between two issues \
+                       being cloned joins their clones), `with_attachments` copies each \
+                       attachment. Comments, worklogs, history, watchers, votes and remote links \
+                       are never copied. Everything is checked first; a failure after the clone \
+                       is created (a sub-task, a link, an attachment) does not stop the rest and \
+                       is listed under `failed`, which comes first: check it, as the result is \
+                       not an error. Returns YAML: each clone's `original`, `key`, `self_url`, \
+                       `links` and `attachments`. \
                        `dry_run: true` returns the create requests, links and attachments \
                        instead, creating nothing. Mirrors `jiraiya jira clone`.",
         annotations(
