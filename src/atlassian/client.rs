@@ -16626,7 +16626,7 @@ impl AtlassianClient {
     /// Lists agile boards with auto-pagination.
     ///
     /// `board_type` is one type or a comma-separated list (`scrum, kanban`),
-    /// read by [`board_types`]: a list that names no type filters nothing,
+    /// read by `board_types`: a list that names no type filters nothing,
     /// and an unknown type is an error before any request.
     pub async fn get_boards(
         &self,

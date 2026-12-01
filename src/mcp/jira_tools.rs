@@ -2,11 +2,11 @@
 //! worklogs, fields, boards, attachments, projects, changelogs, delete).
 //!
 //! Each tool is a thin handler that constructs an [`AtlassianClient`] via
-//! [`create_client`] and delegates to a `*_yaml` helper. The helpers do the
+//! `create_client` and delegates to a `*_yaml` helper. The helpers do the
 //! actual work — call the client method, serialise the result as YAML — and
 //! are the unit-tested surface (via `wiremock`).
 //!
-//! The split exists because [`create_client`] reads credentials from the
+//! The split exists because `create_client` reads credentials from the
 //! filesystem; the `*_yaml` helpers accept an [`AtlassianClient`] directly so
 //! tests can wire one to a `wiremock::MockServer`.
 

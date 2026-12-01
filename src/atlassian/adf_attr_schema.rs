@@ -864,7 +864,7 @@ pub fn is_hex_color(s: &str) -> bool {
 /// is acceptable. Public so that mark-attribute validation
 /// ([`crate::atlassian::adf_mark_schema`]) can reuse the same shape rules.
 ///
-/// [`AttrType::CondNumRange`] should be resolved via [`resolve_attr_type`]
+/// [`AttrType::CondNumRange`] should be resolved via `resolve_attr_type`
 /// before reaching here (it needs sibling context this function lacks); if one
 /// arrives unresolved, the stricter `when_false` range is applied so the check
 /// is never silently permissive.

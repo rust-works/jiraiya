@@ -212,7 +212,7 @@ impl LogRecord {
 
 /// The per-invocation context every record is stamped with.
 ///
-/// Held once per process in [`GLOBAL`] (CLI) and overridden per task in
+/// Held once per process in `GLOBAL` (CLI) and overridden per task in
 /// [`CTX`] (the multiplexed MCP server), so HTTP records can find their parent
 /// invocation without threading state through every call site.
 #[derive(Debug, Clone)]
@@ -1143,8 +1143,8 @@ const SENSITIVE_HEADER_MARKERS: &[&str] = &[
 /// Replaces sensitive header values with `REDACTED`, and gives the others the
 /// URL redaction.
 ///
-/// A header is sensitive when its lowercased name is in [`SENSITIVE_HEADERS`]
-/// or contains any [`SENSITIVE_HEADER_MARKERS`] substring. Any other value
+/// A header is sensitive when its lowercased name is in `SENSITIVE_HEADERS`
+/// or contains any `SENSITIVE_HEADER_MARKERS` substring. Any other value
 /// goes through `redact_urls_in_text`, so a secret-bearing parameter in a
 /// URL it names (a `Location`, `Referer` or `Link`, or an off-list header) is
 /// replaced with `REDACTED` (rust-works/jiraiya#298). Every header is scanned,

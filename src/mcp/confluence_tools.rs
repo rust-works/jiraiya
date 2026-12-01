@@ -1,6 +1,6 @@
 //! MCP tool handlers for Confluence operations.
 //!
-//! Each handler builds an [`AtlassianClient`] via [`create_client`] and then
+//! Each handler builds an [`AtlassianClient`] via `create_client` and then
 //! delegates to the same API methods that the CLI uses under
 //! `src/cli/atlassian/confluence/`, so the MCP surface and the CLI share a
 //! single implementation.

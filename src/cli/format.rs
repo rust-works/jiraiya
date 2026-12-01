@@ -8,7 +8,7 @@
 //! `output_as` returns `Ok(false)`.
 //!
 //! Atlassian-specific `JsonlSerialize` impls for its collection wrapper types
-//! live in [`crate::cli::atlassian::format`] (they need the wrapper types); this
+//! live in `crate::cli::atlassian::format` (they need the wrapper types); this
 //! module carries only the trait, the blanket `Vec<T>` impl, and the generic
 //! helpers.
 

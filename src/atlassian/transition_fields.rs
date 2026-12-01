@@ -4,7 +4,7 @@
 //!
 //! Transition-screen fields come back in the same [`EditMeta`] shape as the
 //! editmeta used by `jira write`, so scalar resolution reuses
-//! [`resolve_custom_fields`](crate::atlassian::custom_fields::resolve_custom_fields)
+//! [`resolve_custom_fields`]
 //! verbatim.
 
 use std::collections::BTreeMap;
