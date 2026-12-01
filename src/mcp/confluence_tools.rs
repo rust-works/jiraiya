@@ -16295,7 +16295,8 @@ mod tests {
         let page = ConfluenceContentType::Page;
         let read = "777 is a folder, not a page: use `confluence_folder_get` for a folder, or \
                     `confluence_children` to list what it holds";
-        let delete = "777 is a folder, not a page: use `confluence_folder_delete` for a folder";
+        let delete = "777 is a folder, not a page: use `confluence_folder_delete` for a folder, \
+                      which only moves it to the trash";
         let either = "777 is a folder, not a page: use `confluence_folder_get` or \
                       `confluence_children` for a folder";
         let attachments = "777 is a folder, not a page or blog post: a folder holds no \

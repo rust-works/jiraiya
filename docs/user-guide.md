@@ -2135,8 +2135,9 @@ Error: 34567890 is a folder, not a page: use `confluence folder delete` for a fo
 
 `confluence attachment list` and `upload`, which take a page or a blog post, do
 the same, without asking for either type again. `confluence download` takes a
-folder or other content as its root; only with `--blog` does it fail, saying to
-drop the flag for a folder. `children` and `move` take a folder as it is.
+current folder, whiteboard or the like as its root; given one with `--blog`, or
+one that is trashed or archived, it says that only a current one is downloaded,
+and without the flag. `children` and `move` take a folder as it is.
 
 As above, these requests follow only a failure (a 404 or 400). An ID that is no
 content's, content of another kind, or a lookup that Confluence refuses or fails

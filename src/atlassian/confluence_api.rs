@@ -583,15 +583,25 @@ pub const BLOG_FLAG_MCP: ContentTypeHint = ContentTypeHint {
     other: OTHER_MCP,
 };
 
-/// The hint of `confluence download` and `confluence download --blog`.
+/// The hint of `confluence download`, with or without `--blog`. Without it a
+/// download takes a folder or other container as its root, so one named then
+/// is trashed or archived.
 pub const DOWNLOAD_CLI: ContentTypeHint = ContentTypeHint {
-    folder: "drop `--blog` to download what a folder holds",
+    folder: "only a current folder is downloaded, and without `--blog`",
+    other: OtherContentAdvice {
+        unreadable: "only a current one is downloaded, and without `--blog`",
+        ..OTHER_CLI
+    },
     ..BLOG_FLAG_CLI
 };
 
-/// The hint of the `confluence_download` tool.
+/// The hint of the `confluence_download` tool: see [`DOWNLOAD_CLI`].
 pub const DOWNLOAD_MCP: ContentTypeHint = ContentTypeHint {
-    folder: "drop `blog: true` to download what a folder holds",
+    folder: "only a current folder is downloaded, and without `blog: true`",
+    other: OtherContentAdvice {
+        unreadable: "only a current one is downloaded, and without `blog: true`",
+        ..OTHER_MCP
+    },
     ..BLOG_FLAG_MCP
 };
 
@@ -678,7 +688,7 @@ pub const EDIT_CLI: ContentTypeHint = ContentTypeHint {
 pub const DELETE_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence blog delete` for a blog post",
     page: "use `confluence delete` for a page",
-    folder: "use `confluence folder delete` for a folder",
+    folder: "use `confluence folder delete` for a folder, which only moves it to the trash",
     other: OTHER_CLI,
 };
 
@@ -694,7 +704,8 @@ pub const PUBLISH_CLI: ContentTypeHint = ContentTypeHint {
 pub const RESTORE_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence blog restore` for a blog post",
     page: "use `confluence restore` for a page",
-    folder: "use `confluence folder restore` to restore a folder from the trash",
+    folder: "`confluence folder restore` brings a folder back from the trash, and a folder has \
+             no earlier version to restore",
     other: OTHER_CLI,
 };
 
@@ -702,7 +713,7 @@ pub const RESTORE_CLI: ContentTypeHint = ContentTypeHint {
 pub const DELETE_MCP: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence_blog_delete` for a blog post",
     page: "use `confluence_delete` for a page",
-    folder: "use `confluence_folder_delete` for a folder",
+    folder: "use `confluence_folder_delete` for a folder, which only moves it to the trash",
     other: OTHER_MCP,
 };
 
@@ -718,7 +729,8 @@ pub const PUBLISH_MCP: ContentTypeHint = ContentTypeHint {
 pub const RESTORE_MCP: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence_blog_restore` for a blog post",
     page: "use `confluence_restore` for a page",
-    folder: "use `confluence_folder_restore` to restore a folder from the trash",
+    folder: "`confluence_folder_restore` brings a folder back from the trash, and a folder has \
+             no earlier version to restore",
     other: OTHER_MCP,
 };
 
@@ -20747,16 +20759,20 @@ mod tests {
                  what it holds",
                 "a folder has no body (`confluence_folder_get` shows it)",
                 "a folder has no body (`confluence folder get` shows it)",
-                "use `confluence folder delete` for a folder",
+                "use `confluence folder delete` for a folder, which only moves it to the \
+                 trash",
                 "a folder has no draft to publish (`confluence folder get` shows it)",
-                "use `confluence folder restore` to restore a folder from the trash",
-                "use `confluence_folder_delete` for a folder",
+                "`confluence folder restore` brings a folder back from the trash, and a \
+                 folder has no earlier version to restore",
+                "use `confluence_folder_delete` for a folder, which only moves it to the \
+                 trash",
                 "a folder has no draft to publish (`confluence_folder_get` shows it)",
-                "use `confluence_folder_restore` to restore a folder from the trash",
+                "`confluence_folder_restore` brings a folder back from the trash, and a \
+                 folder has no earlier version to restore",
                 "a folder has no body (`confluence folder get` shows it)",
                 "a folder has no body (`confluence_folder_get` shows it)",
-                "drop `--blog` to download what a folder holds",
-                "drop `blog: true` to download what a folder holds",
+                "only a current folder is downloaded, and without `--blog`",
+                "only a current folder is downloaded, and without `blog: true`",
                 "a folder holds no attachments (`confluence folder get` shows it)",
                 "a folder holds no attachments (`confluence_folder_get` shows it)",
             ]
@@ -20766,14 +20782,22 @@ mod tests {
     #[test]
     fn each_hint_spells_the_rest_of_its_advice_as_its_caller_does() {
         for hint in HINTS {
-            // Only the CLI's spellings have a space after `confluence`.
-            let cli = !hint.folder.contains("confluence_") && !hint.folder.contains("blog: true");
-            assert_eq!(
-                hint.other,
-                if cli { OTHER_CLI } else { OTHER_MCP },
-                "{hint:?}"
-            );
+            // MCP spells a tool with underscores, and its flag with a colon.
+            let mcp = hint.folder.contains("confluence_") || hint.folder.contains("blog: true");
+            let callers = if mcp { OTHER_MCP } else { OTHER_CLI };
+            assert_eq!(hint.other.attachment, callers.attachment, "{hint:?}");
+            assert_eq!(hint.other.comment, callers.comment, "{hint:?}");
+            if hint != DOWNLOAD_CLI && hint != DOWNLOAD_MCP {
+                assert_eq!(hint.other.unreadable, callers.unreadable, "{hint:?}");
+            }
         }
+        assert_eq!(
+            [DOWNLOAD_CLI.other.unreadable, DOWNLOAD_MCP.other.unreadable],
+            [
+                "only a current one is downloaded, and without `--blog`",
+                "only a current one is downloaded, and without `blog: true`",
+            ]
+        );
     }
 
     /// The request that asks what content 777 is.
