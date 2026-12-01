@@ -53,19 +53,26 @@ fn is_editor_attr(key: &str) -> bool {
 
 /// How many values of `name` an image reads: each `annotation-id` is a
 /// comment, and the `annotation-type` in the same place among the types is its
-/// type ([`media_marks`]).
+/// type ([`media_marks`]). One `annotation-type` with no comment is read only
+/// to say that it needs one ([`image_value_unusable`]).
 fn image_values_read(attrs: &Attrs, name: &str) -> usize {
     match name {
         "annotation-id" => usize::MAX,
-        "annotation-type" => attrs.get_all("annotation-id").len(),
+        "annotation-type" => attrs.get_all("annotation-id").len().max(1),
         _ => 1,
     }
 }
 
-/// How an image reads `name` if it cannot use `value` for it: the dimensions
-/// and the border size are numbers ([`is_dimension`], [`super::build_border_marks`]).
-fn image_value_unusable(name: &str, value: &str) -> Option<&'static str> {
+/// How an image, with the attributes `attrs`, reads `name` if it cannot use
+/// `value` for it: the dimensions and the border size are numbers
+/// ([`is_dimension`], [`super::build_border_marks`]), and a comment's type
+/// needs the comment.
+fn image_value_unusable(attrs: &Attrs, name: &str, value: &str) -> Option<&'static str> {
     match name {
+        "annotation-type" => attrs
+            .get("annotation-id")
+            .is_none()
+            .then_some("with an `annotation-id`"),
         "width" | "height" | "mediaWidth" | "imageWidth" | "imageHeight" | "border-size" => {
             unless_number(value)
         }
@@ -77,9 +84,9 @@ fn image_value_unusable(name: &str, value: &str) -> Option<&'static str> {
 /// ([`parse_media_single_from_line`]).
 pub(super) const FILE_IMAGE_READS: AttrsRead = AttrsRead {
     values_read: image_values_read,
-    unusable: |_, name, value| match name {
+    unusable: |attrs, name, value| match name {
         "type" => (value != "file").then_some("as `type=file`"),
-        _ => image_value_unusable(name, value),
+        _ => image_value_unusable(attrs, name, value),
     },
     elsewhere: |name, flag| match (name, flag) {
         ("imageWidth", false) => Some("write `width` on a file image"),
@@ -113,9 +120,9 @@ pub(super) const FILE_IMAGE_READS: AttrsRead = AttrsRead {
 /// What an external image reads ([`parse_media_single_from_line`]).
 pub(super) const EXTERNAL_IMAGE_READS: AttrsRead = AttrsRead {
     values_read: image_values_read,
-    unusable: |_, name, value| match name {
+    unusable: |attrs, name, value| match name {
         "type" => (value != "external").then_some("as `type=external` or `type=file`"),
-        _ => image_value_unusable(name, value),
+        _ => image_value_unusable(attrs, name, value),
     },
     elsewhere: |name, flag| match (name, flag) {
         ("height", false) => Some("write `imageHeight` on an external image"),
@@ -154,6 +161,8 @@ pub(super) const EXTERNAL_IMAGE_READS: AttrsRead = AttrsRead {
 pub(super) struct ImageWarnings {
     /// The warning for the title, if there is one.
     title: Option<String>,
+    /// The warning for the address of a file image, if it has one.
+    address: Option<String>,
     /// The attributes written on the image.
     attrs: Attrs,
     /// Whether it is a file image.
@@ -165,8 +174,8 @@ pub(super) struct ImageWarnings {
 impl ImageWarnings {
     /// Reports each warning.
     pub(super) fn report(self) {
-        if let Some(title) = self.title {
-            warnings::report(title);
+        for dropped in [self.title, self.address].into_iter().flatten() {
+            warnings::report(dropped);
         }
         let read = if self.file {
             &FILE_IMAGE_READS
@@ -298,8 +307,12 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<(AdfNode, Image
         local_id: None,
         parameters: None,
     };
+    // A file is found by its `id`, not an address.
+    let address = (is_file && !url.is_empty())
+        .then(|| format!("A file image has no address in ADF, so {url} is dropped from the image"));
     let warnings = ImageWarnings {
         title,
+        address,
         attrs,
         file: is_file,
         line: line.to_string(),
@@ -699,12 +712,10 @@ pub(super) fn render_media_inline(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used)] // Tests unwrap the documents they convert.
 mod tests {
     use super::*;
 
-    /// What a `:media-inline` reads, for its warnings, is what
-    /// [`parse_media_inline`] reads (rust-works/jiraiya#402).
     /// Each key the table of a file or an external image lists, but `type`
     /// and `id`, which say which it is, changes the image, so the table lists
     /// only keys it reads (rust-works/jiraiya#411).
@@ -739,6 +750,8 @@ mod tests {
         }
     }
 
+    /// What a `:media-inline` reads, for its warnings, is what
+    /// [`parse_media_inline`] reads (rust-works/jiraiya#402).
     #[test]
     fn inline_media_reads_its_attributes_and_local_id() {
         let mut names = INLINE_ATTRS.to_vec();
