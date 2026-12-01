@@ -2411,38 +2411,43 @@ mod tests {
         assert!(settings.read_only.is_none() && failure.is_none());
     }
 
+    /// Asserts that every reader and writer takes the settings file at `path`
+    /// as a missing one.
+    fn assert_missing(path: &Path) {
+        assert!(read_settings_file(path).unwrap().is_none(), "{path:?}");
+        assert!(Settings::load_from_path(path).unwrap().env.is_empty());
+        let (mcp, failure) = Settings::load_mcp_checked_from(path).unwrap();
+        assert!(mcp.read_only.is_none() && failure.is_none(), "{path:?}");
+        assert!(!Settings::remove_env_vars(path, &["ATLASSIAN_API_TOKEN"]).unwrap());
+        Settings::ensure_secrets_replaceable(path, None, &["ATLASSIAN_API_TOKEN"], &MapEnv::new())
+            .unwrap();
+    }
+
     /// rust-works/jiraiya#588: only a path that leads to nothing is a missing
     /// file, which every reader and writer takes as empty settings.
     #[test]
     fn a_settings_file_is_missing_only_when_nothing_is_there() {
         let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("empty/.jiraiya")).unwrap();
         // No home directory on disk, no `.jiraiya`, and an empty one.
-        let nowhere = tmp.path().join("no-home/.jiraiya/settings.json");
-        let no_dir = tmp.path().join(".jiraiya/settings.json");
-        let empty = tmp.path().join("empty/.jiraiya/settings.json");
-        fs::create_dir_all(empty.parent().unwrap()).unwrap();
-        let mut paths = vec![nowhere, no_dir, empty];
-        // A link that leads to a directory with no settings file in it.
-        #[cfg(unix)]
-        {
-            let linked = tmp.path().join("linked");
-            std::os::unix::fs::symlink(tmp.path().join("empty/.jiraiya"), &linked).unwrap();
-            paths.push(linked.join("settings.json"));
+        for path in [
+            "no-home/.jiraiya/settings.json",
+            ".jiraiya/settings.json",
+            "empty/.jiraiya/settings.json",
+        ] {
+            assert_missing(&tmp.path().join(path));
         }
-        for path in paths {
-            assert!(read_settings_file(&path).unwrap().is_none(), "{path:?}");
-            assert!(Settings::load_from_path(&path).unwrap().env.is_empty());
-            let (mcp, failure) = Settings::load_mcp_checked_from(&path).unwrap();
-            assert!(mcp.read_only.is_none() && failure.is_none(), "{path:?}");
-            assert!(!Settings::remove_env_vars(&path, &["ATLASSIAN_API_TOKEN"]).unwrap());
-            Settings::ensure_secrets_replaceable(
-                &path,
-                None,
-                &["ATLASSIAN_API_TOKEN"],
-                &MapEnv::new(),
-            )
-            .unwrap();
-        }
+    }
+
+    /// A link that leads to a directory with no settings file in it is no
+    /// dangling one.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_directory_without_a_settings_file_is_a_missing_file() {
+        let tmp = TempDir::new().unwrap();
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(tmp.path(), &linked).unwrap();
+        assert_missing(&linked.join("settings.json"));
     }
 
     /// Takes every permission from a path until dropped, so that the temporary
