@@ -100,6 +100,7 @@ These commands ask for confirmation:
 | Jira                       | Confluence                      |
 |----------------------------|---------------------------------|
 | `jira write`               | `confluence write`              |
+| `jira patch`               | `confluence patch`              |
 | `jira delete`              | `confluence delete`             |
 | `jira comment delete`      | `confluence comment delete`     |
 | `jira worklog delete`      | `confluence comment reanchor`   |
@@ -109,7 +110,7 @@ These commands ask for confirmation:
 | `jira link remove`         | `confluence restriction revoke` |
 | `jira link remote delete`  |                                 |
 | `jira label remove`        |                                 |
-| `jira watcher remove`      |                                 |
+| `jira watcher remove`      | `confluence blog patch`         |
 | `jira vote remove`         |                                 |
 | `jira attachment delete`   |                                 |
 | `jira move`                |                                 |
@@ -244,6 +245,18 @@ epic or parent, as [`jira link parent`](#links) does, and emptying it
 [writing a Jira document back](specs/jfm.md#writing-a-jira-document-back).
 
 `--format adf` writes a raw ADF document as the description.
+
+To change one section of the description without rewriting it, use
+`jira patch`, as [`confluence patch`](#editing-one-section) edits a page. Only
+the description is sent. Jira cannot make an update conditional, so the
+description is read again just before the update, and the edit is refused if it
+has changed since. A change made between that read and the update is still
+overwritten.
+
+```bash
+jiraiya jira patch PROJ-123 steps.md --section Steps --dry-run
+jiraiya jira patch PROJ-123 --find "v1.2" --replace "v1.3" --all --force
+```
 
 #### Updating fields alone
 
@@ -1397,6 +1410,50 @@ To go back to an old version, restore it with `confluence restore --version`
 (see [drafts, the trash and old versions](#drafts-the-trash-and-old-versions)).
 The full rules are in
 [writing a Confluence document back](specs/jfm.md#writing-a-confluence-document-back).
+
+### Editing one section
+
+`confluence patch` (and `confluence blog patch`) changes one part of a page
+without rewriting the rest. It reads the page's ADF, makes the edit there, and
+writes it back. Everything outside the edited part is sent exactly as it was:
+inline-comment highlights, macros, task ids, and nodes JFM cannot spell.
+
+```bash
+jiraiya confluence patch 12345678 install.md --section Install --dry-run   # show the diff
+jiraiya confluence patch 12345678 install.md --section "## Install"        # asks first
+jiraiya confluence patch 12345678 note.md --section Install --append --force
+jiraiya confluence patch 12345678 --find "v1.2" --replace "v1.3" --all
+jiraiya confluence patch 12345678 --find TODO --replace DONE --section Usage --nth 2
+jiraiya confluence patch 12345678 install.md --section Install --version 7
+```
+
+- `--section` names a heading by its text as `read` shows it (a leading `##`
+  gives its level) or as plain text. The section runs to the next heading of
+  its level or higher in the same container: the page, a layout column, an
+  expand, a panel or a table cell. Subsections are part of it.
+- The file replaces the section's body; the heading itself is kept, so links to
+  it keep working. A copy of the heading at the top of the file is dropped.
+  `--append` adds the file at the end of the section instead. The file is
+  markdown without frontmatter, or an ADF document with `--format adf`.
+- A heading that is missing, or that matches more than one heading, is refused,
+  listing the candidates. `--level` or `--occurrence` picks one.
+- `--find` and `--replace` replace literal, case-sensitive text, in the text of
+  the body (code included; not link targets or macro parameters). More than one
+  match is refused, listing them, unless `--all` or `--nth N` is given. A match
+  that crosses a change of formatting (bold, a link, an inline-comment
+  highlight) is refused. The new text keeps the formatting of the old.
+- New content that reuses a `localId` or `annotation-id` held elsewhere on the
+  page is refused.
+- The edit is written only if nobody changed the page since it was read.
+  `--version N` also refuses a page that has moved on from the version you read.
+- Dropping the highlight of an open inline comment is refused, as `write`
+  refuses it, unless `--detach-comments` is given. Rewording highlighted text
+  only warns.
+- `--dry-run` shows the section or matches the edit applies to, the version it
+  would write, and the change as a diff of the JFM.
+
+The MCP tools are `confluence_patch`, `confluence_blog_patch` and `jira_patch`
+(see [Section edits](mcp.md#section-edits-_patch-tools)).
 
 ### Creating, moving and copying pages
 
