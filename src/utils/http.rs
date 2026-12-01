@@ -1297,12 +1297,12 @@ mod tests {
     /// and logged with the status that came before it when bodies are
     /// captured.
     ///
-    /// The server is one-shot: it accepts a single connection. The client's
-    /// side is checked before the server is awaited, because a client that
-    /// never reached the listener (as when the machine runs out of local
-    /// ports) would leave the server waiting forever for an accept that never
-    /// comes (rust-works/jiraiya#435). The whole test is bounded too, so any
-    /// other stall fails it rather than hanging it.
+    /// The server is one-shot: it accepts a single connection. It is awaited
+    /// only once it has finished, because a client that never reached the
+    /// listener (as when the machine runs out of local ports) would leave it
+    /// waiting forever for an accept that never comes
+    /// (rust-works/jiraiya#435). The whole test is bounded too, so any other
+    /// stall fails it rather than hanging it.
     #[tokio::test]
     async fn a_body_that_fails_to_read_is_logged_with_its_status() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1326,16 +1326,23 @@ mod tests {
                     |attempt| seen.lock().unwrap().push(Seen::of(attempt)),
                 )
                 .await;
+                // The body ends only when the server closes the connection,
+                // which is the end of its task, so a client that read it has
+                // let the server finish. A server that panicked has finished
+                // too, and is awaited here to report its panic.
+                assert!(
+                    server.is_finished(),
+                    "the client never reached the server: {result:?}"
+                );
+                server.await.unwrap();
                 assert!(matches!(result, Err(RetryError::Send(_))), "{result:?}");
                 let seen = seen.into_inner().unwrap();
                 assert_eq!(seen.len(), 1, "{seen:?}");
-                assert_eq!(seen[0].status, Some(status), "{result:?}");
+                assert_eq!(seen[0].status, Some(status));
                 // Without capture the attempt was logged before the body was
                 // read, so only a captured read shows the error.
                 assert_eq!(seen[0].error, capture);
                 assert_eq!(seen[0].response_body, None);
-                // The client got a status, so the server has answered.
-                server.await.unwrap();
             }
         };
         tokio::time::timeout(Duration::from_secs(30), test)
