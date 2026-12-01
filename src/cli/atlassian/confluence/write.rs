@@ -8,7 +8,7 @@ use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, WRITE_CLI};
 use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
-use crate::atlassian::confluence_media::{check_unknown_media, OnUnknownMedia};
+use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
@@ -128,13 +128,18 @@ impl WriteCommand {
         } else {
             OnUnknownMedia::Refuse(Some("pass --unlink-media"))
         };
-        let media_warnings =
-            check_unknown_media(&content.adf, content_type, &self.id, on_unknown_media)?;
-        print_write_warnings(&media_warnings);
+        // Shown with the write's other warnings, once the write is planned.
+        let media_warnings = check_unknown_media(
+            &content.adf,
+            BodyWrite::Document,
+            content_type,
+            &self.id,
+            on_unknown_media,
+        )?;
 
         if self.dry_run {
             return self
-                .dry_run(&content, content_type, checks, make_client)
+                .dry_run(&content, content_type, checks, media_warnings, make_client)
                 .await;
         }
 
@@ -162,6 +167,7 @@ impl WriteCommand {
             on_mismatch,
             on_stale,
         )?;
+        plan.warnings.extend(media_warnings);
         // The update checks the title again, but a taken one is better found
         // before the question is asked.
         api.check_title_change(&self.id, &current, plan.title.as_deref())
@@ -179,6 +185,7 @@ impl WriteCommand {
         content: &PageContent,
         content_type: ConfluenceContentType,
         checks: WriteChecks,
+        media_warnings: Vec<String>,
         make_client: F,
     ) -> Result<()>
     where
@@ -196,7 +203,7 @@ impl WriteCommand {
                         WRITE_CLI,
                     )
                     .await?;
-                let plan = plan_page_write(
+                let mut plan = plan_page_write(
                     content,
                     &self.id,
                     &current,
@@ -204,6 +211,7 @@ impl WriteCommand {
                     checks.on_mismatch,
                     checks.on_stale,
                 )?;
+                plan.warnings.extend(media_warnings);
                 print_write_warnings(&plan.warnings);
                 // The write checks the new title against the space as it sends it.
                 api.check_title_change(&self.id, &current, plan.title.as_deref())
@@ -221,6 +229,7 @@ impl WriteCommand {
                     "warning: the {content_type} was not read ({err:#}); checking the input alone"
                 );
                 print_write_warnings(&link_warnings(&content.adf, LinkWrite::Update));
+                print_write_warnings(&media_warnings);
                 let title = content
                     .title()
                     .map_or_else(|| "<current title kept>".to_string(), ToString::to_string);
@@ -1039,6 +1048,21 @@ mod tests {
         .await;
         result.unwrap();
         assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unlink_media_dry_run_works_without_credentials() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        fs::write(&file_path, DOCUMENT.replace("Page body\n", UNKNOWN_IMAGE)).unwrap();
+        let mut cmd = command(&file_path);
+        cmd.dry_run = true;
+        cmd.unlink_media = true;
+        cmd.dispatch(ConfluenceContentType::Page, || {
+            anyhow::bail!("no credentials")
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
