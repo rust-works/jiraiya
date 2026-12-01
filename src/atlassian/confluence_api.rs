@@ -5157,8 +5157,8 @@ impl ConfluenceApi {
         }
         let mut url = self.attachment_url(attachment_id)?;
         if purge {
-            // A purge is meant for a trashed attachment, so its status
-            // changes nothing and is not read.
+            // A purge is sent with nothing read: Confluence documents it for a
+            // trashed attachment, and answers for itself about any other.
             url.push_str("?purge=true");
         } else {
             let entry = self
