@@ -53,6 +53,7 @@ impl JiraiyaServer {
         let mut tool_router = Self::jira_tool_router()
             + Self::jira_core_tool_router()
             + Self::jira_bulk_tool_router()
+            + Self::jira_clone_tool_router()
             + Self::jira_filter_tool_router()
             + Self::jira_filter_share_tool_router()
             + Self::confluence_tool_router()
@@ -1195,6 +1196,7 @@ mod tests {
             "jira_read_to_file",
             "jira_search",
             "jira_create",
+            "jira_clone",
             "jira_write",
             "jira_edit",
             "jira_transition",
