@@ -546,13 +546,14 @@ never appears in `custom_fields:`.
 
 Components, Fix versions, Affects versions and multi-version pickers read as
 lists of names. An archived version keeps its ID beside its name, since the
-screen that is written to may leave it out:
+screen that is written to may leave it out. A name of digits only reads as
+`{name: ...}`, so that it is not taken for an ID:
 
 ```yaml
 custom_fields:
   Components:
   - Backend
-  - API
+  - name: '2024'
   Fix versions:
   - name: '0.9'              # archived
     id: '10100'
@@ -648,7 +649,8 @@ sent as `{"id": ...}`. The value can be:
   `id`, `name`, `released`, ...). Its `name` decides when the screen lists that
   name, so editing the name changes the version, and a document read in another
   project names the version of the same name. Otherwise its `id` decides, as
-  for a version renamed since the read.
+  for a version renamed since the read. A mapping with a `name` alone is looked
+  up by name only.
 
 ```yaml
 custom_fields:
@@ -659,9 +661,9 @@ custom_fields:
 
 A name the screen does not list is refused before anything is sent, with the
 versions it does list. Two versions of the same name need the ID. An all-digit
-ID the screen does not list is sent as written, for Jira to judge, since the
-screen can leave out archived versions. `null` or an empty value clears the
-field. A multi-version picker takes a list of versions, as the Fix versions
+ID the screen does not list (as text, a number or an `id`) is sent as written,
+for Jira to judge, since the screen can leave out archived versions. `null` or
+an empty value clears the field. A multi-version picker takes a list of versions, as the Fix versions
 field does ([below](#setting-components-and-versions)).
 
 ### Setting Components and Versions
@@ -686,8 +688,14 @@ jiraiya jira write PROJ-123 --no-content --set-field "Fix versions=1.0,2.0"
 The list replaces the field's values; `[]`, `null` or an empty value empties it.
 A name the screen does not list is refused before anything is sent, as is a name
 two of them share and an empty element. When the screen lists none at all, only
-IDs are taken. A document created in another project therefore needs
-components and versions of the same names there; remove the ones it lacks.
+IDs are taken.
+
+A document created in another project names that project's components and
+versions of the same names; remove the ones it lacks. An element with an `id`
+beside a name the screen does not list (an archived version, or an older read)
+goes by that ID, which Jira refuses if it is another project's.
+`jira clone --project` gives names alone, so it refuses such a clone before
+creating anything.
 
 ### Writing a JIRA Document Back
 
