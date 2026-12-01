@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{
+    ensure_attachment_deletable, AttachmentDeleteTarget, ConfluenceApi,
+};
 use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceAttachmentPage};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
@@ -378,12 +380,14 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without deleting it. Reads the
-    /// attachment to name it.
+    /// Prints what would be deleted without deleting it, or why the delete
+    /// would be refused. Reads the attachment to name it and check its status.
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Permanently purges the attachment instead of moving to trash (requires space admin).
+    /// Permanently purges the attachment instead of moving to trash (requires
+    /// space admin). An attachment already in the trash is refused without
+    /// this flag.
     #[arg(long)]
     pub purge: bool,
 }
@@ -410,8 +414,24 @@ impl DeleteCommand {
         path_segment("attachment ID", &self.attachment_id)?;
         if !self.force || self.dry_run {
             // Read the attachment first, so the prompt and the dry run name it
-            // and a missing ID fails here (rust-works/jiraiya#490).
-            let target = api.attachment_delete_target(&self.attachment_id).await?;
+            // and a missing ID fails here (rust-works/jiraiya#490). One the
+            // delete would refuse is refused before the question
+            // (rust-works/jiraiya#494).
+            let AttachmentDeleteTarget { name, status } =
+                api.attachment_delete_target(&self.attachment_id).await?;
+            ensure_attachment_deletable(&self.attachment_id, status.as_deref(), self.purge)
+                .map_err(|refusal| {
+                    if self.dry_run {
+                        refusal.context(format!("Deleting {name} would be refused"))
+                    } else {
+                        refusal
+                    }
+                })?;
+            let target = if status.as_deref() == Some("trashed") {
+                format!("trashed {name}")
+            } else {
+                name
+            };
             let prompt = format_delete_prompt(&target, self.purge);
             let dry_run_message = if self.purge {
                 format!("Would permanently purge {target}.")
@@ -992,6 +1012,188 @@ mod tests {
         .await;
     }
 
+    /// [`mount_attachment`] in `status`, answering `times` reads.
+    async fn mount_attachment_in(server: &wiremock::MockServer, status: &str, times: u64) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "att-1", "title": "a.png", "pageId": "12345", "status": status
+                })),
+            )
+            .up_to_n_times(times)
+            .mount(server)
+            .await;
+    }
+
+    /// A delete of att-1 with the given flags.
+    fn delete_att(force: bool, dry_run: bool, purge: bool) -> DeleteCommand {
+        DeleteCommand {
+            attachment_id: "att-1".to_string(),
+            force,
+            dry_run,
+            purge,
+        }
+    }
+
+    const TRASHED_REFUSAL: &str = "Attachment att-1 is already in the trash; pass --purge (MCP: \
+                                   `purge`) to delete it permanently";
+
+    /// rust-works/jiraiya#494: the dry run of a trashed attachment says the
+    /// delete would be refused, with `--force` or without.
+    #[tokio::test]
+    async fn delete_dry_run_of_a_trashed_attachment_says_it_would_be_refused() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_in(&server, "trashed", u64::MAX).await;
+
+        for force in [false, true] {
+            let cmd = delete_att(force, true, false);
+            let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"").await;
+            let err = result.unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "Deleting attachment att-1 (a.png on page 12345) would be refused: \
+                     {TRASHED_REFUSAL}"
+                )
+            );
+            assert!(out.is_empty(), "{out}");
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// Nothing is asked about a trashed attachment, and `--force` refuses it
+    /// too: neither reports a delete.
+    #[tokio::test]
+    async fn delete_of_a_trashed_attachment_is_refused_asked_or_forced() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_in(&server, "trashed", u64::MAX).await;
+
+        for force in [false, true] {
+            let cmd = delete_att(force, false, false);
+            let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"y\n").await;
+            assert_eq!(result.unwrap_err().to_string(), TRASHED_REFUSAL);
+            assert!(out.is_empty(), "{out}");
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// The status is read again after the answer.
+    #[tokio::test]
+    async fn delete_of_an_attachment_trashed_while_asked_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_in(&server, "current", 1).await;
+        mount_attachment_in(&server, "trashed", u64::MAX).await;
+
+        let cmd = delete_att(false, false, false);
+        let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"y\n").await;
+        assert_eq!(result.unwrap_err().to_string(), TRASHED_REFUSAL);
+        assert_eq!(out, "Delete attachment att-1 (a.png on page 12345)? [y/N] ");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// A trashed attachment is still purged, and the dry run and question say
+    /// it is in the trash.
+    #[tokio::test]
+    async fn delete_with_purge_of_a_trashed_attachment_purges_it() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_in(&server, "trashed", u64::MAX).await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .and(wiremock::matchers::query_param("purge", "true"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = delete_test_api(&server);
+
+        let (result, out) = run_delete_with_io(delete_att(false, true, true), &api, b"").await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            out,
+            "Would permanently purge trashed attachment att-1 (a.png on page 12345).\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+
+        let (result, out) = run_delete_with_io(delete_att(false, false, true), &api, b"y\n").await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            out.starts_with(
+                "Permanently purge trashed attachment att-1 (a.png on page 12345)? [y/N] "
+            ),
+            "{out}"
+        );
+        assert!(out.contains("Deleted attachment att-1"), "{out}");
+
+        // `--force` sends the purge and reads nothing.
+        let reads = server.received_requests().await.unwrap().len();
+        let (result, out) = run_delete_with_io(delete_att(true, false, true), &api, b"").await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(out.contains("Deleted attachment att-1"), "{out}");
+        assert_eq!(server.received_requests().await.unwrap().len(), reads + 1);
+    }
+
+    /// Server and Data Center read a trashed attachment (`status=any`): its
+    /// delete is refused in the dry run and the question, and it is purged
+    /// from the trash with `--purge`.
+    #[tokio::test]
+    async fn delete_of_a_trashed_attachment_on_server_dc() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/content/att-1"))
+            .and(wiremock::matchers::query_param("status", "any"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "att-1", "type": "attachment", "status": "trashed", "title": "a.png",
+                    "container": {"id": "12345", "type": "page"}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/rest/api/content/att-1"))
+            .and(wiremock::matchers::query_param("status", "trashed"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+
+        for (force, dry_run) in [(false, true), (false, false), (true, false)] {
+            let cmd = delete_att(force, dry_run, false);
+            let (result, out) = run_delete_with_io(cmd, &api, b"y\n").await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains(TRASHED_REFUSAL), "{err}");
+            assert_eq!(err.contains("would be refused"), dry_run, "{err}");
+            assert!(out.is_empty(), "{out}");
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+
+        let (result, out) = run_delete_with_io(delete_att(false, false, true), &api, b"y\n").await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            out.contains("Permanently purge trashed attachment att-1 (a.png on page 12345)?"),
+            "{out}"
+        );
+        assert!(out.contains("Deleted attachment att-1"), "{out}");
+    }
+
+    /// `--force` reads the attachment too, so a missing one is named.
+    #[tokio::test]
+    async fn delete_execute_force_of_a_missing_attachment_fails() {
+        let server = wiremock::MockServer::start().await;
+        let cmd = delete_att(true, false, false);
+        let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"").await;
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Attachment att-1 does not exist"),
+            "{err}"
+        );
+        assert!(out.is_empty(), "{out}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
     /// rust-works/jiraiya#490: a dry run of an attachment that does not exist
     /// fails, rather than saying it would delete it.
     #[tokio::test]
@@ -1160,18 +1362,14 @@ mod tests {
     #[tokio::test]
     async fn delete_execute_propagates_api_error() {
         let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/wiki/api/v2/attachments/missing"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
             .mount(&server)
             .await;
 
-        let cmd = DeleteCommand {
-            attachment_id: "missing".to_string(),
-            force: true,
-            dry_run: false,
-            purge: false,
-        };
+        let cmd = delete_att(true, false, false);
         let (result, _out) = run_delete_with_io(cmd, &delete_test_api(&server), b"").await;
         let err = result.unwrap_err();
         assert!(err.to_string().contains("404"));
@@ -1208,6 +1406,7 @@ mod tests {
     async fn delete_execute_force_propagates_writeln_error() {
         use crate::test_support::failing_io::FailingWriter;
         let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
         mount_delete_mock(&server, "att-1").await;
         let cmd = DeleteCommand {
             attachment_id: "att-1".to_string(),
@@ -1235,6 +1434,7 @@ mod tests {
     async fn delete_execute_with_force_drives_create_client_and_calls_delete() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
         mount_delete_mock(&server, "att-1").await;
 
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");

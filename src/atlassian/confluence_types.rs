@@ -1498,6 +1498,9 @@ pub(crate) struct ConfluenceAttachmentLinks {
 pub(crate) struct ConfluenceAttachmentEntry {
     pub(crate) id: String,
     pub(crate) title: String,
+    /// `current`, or `trashed` once it is in the trash, which a delete reads.
+    #[serde(default)]
+    pub(crate) status: Option<String>,
     /// The current version's comment, which Confluence shows as the
     /// attachment's description.
     #[serde(default)]

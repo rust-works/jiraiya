@@ -174,8 +174,8 @@ Arguments:
 
 Options:
       --force    Skips the confirmation prompt
-      --dry-run  Prints what would be deleted without deleting it. Reads the attachment to name it
-      --purge    Permanently purges the attachment instead of moving to trash (requires space admin)
+      --dry-run  Prints what would be deleted without deleting it, or why the delete would be refused. Reads the attachment to name it and check its status
+      --purge    Permanently purges the attachment instead of moving to trash (requires space admin). An attachment already in the trash is refused without this flag
   -h, --help     Print help
 
 
