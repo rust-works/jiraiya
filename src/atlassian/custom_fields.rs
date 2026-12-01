@@ -341,9 +341,10 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// user-valued custom field takes account IDs; see [`user_value`]. A version
 /// picker takes a version's name or ID; see [`version_value`].
 ///
-/// A value that [`clears`] the field (null, or empty text) sends `null` for
-/// an option, issue-link, number, date, version or user field, and `[]` for a
-/// list field; a text field gets the value as written, which clears it too.
+/// A value that [`clears`] the field (null, or text that is empty or only
+/// whitespace) sends `null` for an option, issue-link, number, date, version
+/// or user field, and `[]` for a list field. A text field gets the value as
+/// written: null or `""` clears it, and whitespace is sent as text.
 fn scalar_to_api_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
