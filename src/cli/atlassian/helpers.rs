@@ -733,7 +733,7 @@ async fn apply_page_edit(
     // version would only repeat the last one.
     if plan.unchanged || (untouched && plan.title.is_none()) {
         print_write_warnings(&plan.warnings);
-        println!("{}", unchanged_edit_message(content_type, id));
+        safe_println!("{}", unchanged_edit_message(content_type, id));
         return Ok(());
     }
     let validated = match &original.body_adf {
