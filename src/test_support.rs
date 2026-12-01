@@ -1186,6 +1186,82 @@ pub(crate) fn worklog_reply(
     wiremock::ResponseTemplate::new(status).set_body_json(worklog)
 }
 
+/// The body of a page with a link to another page, an image attachment and a
+/// table of contents macro, as Confluence returns a stored version of it:
+/// unlike the current version ([`current_version_adf`]), the link carries
+/// `__confluenceMetadata`, the image `__fileName`, `__fileMimeType` and
+/// `__fileSize`, and the macro's parameters `_parentId`. Taken from a live
+/// page, with its identifiers replaced; `details` is the text of its second
+/// section.
+pub(crate) fn stored_version_adf(details: &str) -> serde_json::Value {
+    let mut body = current_version_adf(details);
+    let content = &mut body["content"];
+    content[2]["content"][0]["attrs"]
+        .as_object_mut()
+        .unwrap()
+        .extend([
+            ("__fileMimeType".to_string(), serde_json::json!("image/png")),
+            ("__fileName".to_string(), serde_json::json!("diagram.png")),
+            ("__fileSize".to_string(), serde_json::json!(75)),
+        ]);
+    content[3]["attrs"]["parameters"]["macroParams"]["_parentId"] =
+        serde_json::json!({"value": "654321"});
+    content[6]["content"][1]["marks"][0]["attrs"]["__confluenceMetadata"] =
+        serde_json::json!({"isRenamedTitle": true, "linkType": "self"});
+    body
+}
+
+/// The body of the page [`stored_version_adf`] describes, as Confluence
+/// returns its current version.
+pub(crate) fn current_version_adf(details: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "doc",
+        "version": 1,
+        "content": [
+            {"type": "heading", "attrs": {"level": 1},
+             "content": [{"type": "text", "text": "Overview"}]},
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "See the "},
+                {"type": "text", "text": "example site",
+                 "marks": [{"type": "link", "attrs": {"href": "https://example.com/docs"}}]},
+                {"type": "text", "text": " for details."}
+            ]},
+            {"type": "mediaSingle",
+             "attrs": {"layout": "center", "width": 8, "widthType": "pixel"},
+             "content": [{"type": "media", "attrs": {
+                 "collection": "contentId-123456",
+                 "height": 8,
+                 "id": "11111111-2222-3333-4444-555555555555",
+                 "type": "file",
+                 "width": 8
+             }}]},
+            {"type": "extension", "attrs": {
+                "extensionKey": "toc",
+                "extensionType": "com.atlassian.confluence.macro.core",
+                "layout": "default",
+                "parameters": {
+                    "macroMetadata": {
+                        "macroId": {"value": "66666666-7777-8888-9999-000000000000"},
+                        "schemaVersion": {"value": "1"},
+                        "title": "Table of Contents"
+                    },
+                    "macroParams": {"maxLevel": {"value": "2"}, "minLevel": {"value": "1"}}
+                }
+            }},
+            {"type": "heading", "attrs": {"level": 1},
+             "content": [{"type": "text", "text": "Details"}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": details}]},
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "Return to "},
+                {"type": "text", "text": "this page", "marks": [{"type": "link", "attrs": {
+                    "href": "https://example.atlassian.net/wiki/spaces/SPACE/pages/123456"
+                }}]},
+                {"type": "text", "text": "."}
+            ]}
+        ]
+    })
+}
+
 #[cfg(test)]
 mod capture_writer_tests {
     use super::*;
