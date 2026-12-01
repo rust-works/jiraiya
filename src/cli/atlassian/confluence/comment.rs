@@ -3956,4 +3956,13 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_limited_listing_prints_its_comments_and_the_note() {
+        let comments = vec![
+            sample_comment("1", "A", None),
+            sample_comment("2", "B", None),
+        ];
+        print_limited_comments(comments, 1, &OutputFormat::Table).unwrap();
+    }
 }

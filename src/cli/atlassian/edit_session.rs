@@ -438,4 +438,20 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700);
         session.discard();
     }
+
+    #[test]
+    fn a_version_conflict_rejects_the_change_for_good() {
+        let mut session = EditSession::create("12345", ORIGINAL.to_string()).unwrap();
+        let conflict = AtlassianError::VersionConflict {
+            content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
+            page_id: "12345".to_string(),
+            based_on: 1,
+            current: Some(2),
+        };
+
+        session.reject(&conflict.into());
+
+        assert!(session.rejected);
+        session.discard();
+    }
 }

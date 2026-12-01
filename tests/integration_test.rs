@@ -1220,3 +1220,167 @@ async fn text_from_the_site_is_sanitised_for_the_terminal_and_kept_as_data() {
     let frontmatter: serde_norway::Value = serde_norway::from_str(frontmatter).unwrap();
     assert_eq!(frontmatter["summary"], HOSTILE, "{stdout}");
 }
+
+/// The questions a write and an edit ask show the site's text without its
+/// control characters, and a "no" sends nothing (rust-works/jiraiya#561).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_write_shows_the_change_without_control_characters() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let get = |route: &str, body: serde_json::Value| {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+    };
+    get(
+        "/rest/api/3/issue/PROJ-1",
+        serde_json::json!({"id": "10001", "key": "PROJ-1", "fields": {"summary": HOSTILE}}),
+    )
+    .mount(&server)
+    .await;
+    get(
+        "/wiki/api/v2/pages/12345",
+        serde_json::json!({
+            "id": "12345",
+            "title": HOSTILE,
+            "status": "current",
+            "spaceId": "98765",
+            "version": {"number": 1},
+            "body": {"atlas_doc_format": {
+                "value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"
+            }}
+        }),
+    )
+    .mount(&server)
+    .await;
+    get(
+        "/wiki/api/v2/spaces/98765",
+        serde_json::json!({"key": "ENG"}),
+    )
+    .mount(&server)
+    .await;
+    get(
+        "/wiki/api/v2/spaces",
+        serde_json::json!({"results": [{"id": "98765", "key": "ENG"}]}),
+    )
+    .mount(&server)
+    .await;
+    get(
+        "/wiki/api/v2/spaces/98765/pages",
+        serde_json::json!({"results": []}),
+    )
+    .mount(&server)
+    .await;
+
+    let dir = TempDir::new().unwrap();
+    let issue = dir.path().join("issue.md");
+    fs::write(
+        &issue,
+        "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: New\n---\n\nBody\n",
+    )
+    .unwrap();
+    let adf = dir.path().join("body.json");
+    fs::write(&adf, r#"{"version":1,"type":"doc","content":[]}"#).unwrap();
+    let page = dir.path().join("page.md");
+    fs::write(
+        &page,
+        format!(
+            "---\ntype: confluence\ninstance: {}\npage_id: '12345'\ntitle: New\n\
+             space_key: ENG\n---\n\nBody\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str], answers: &str| {
+        let mut command = jiraiya_unlogged();
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy();
+            if name.starts_with("ATLASSIAN_") || name == "JIRAIYA_PROFILE" {
+                command.env_remove(name.as_ref());
+            }
+        }
+        let mut child = command
+            .args(args)
+            .env_remove("JIRAIYA_INSTANCE")
+            .env_remove("RUST_LOG")
+            // A program that fails, for the editor's menu.
+            .env("JIRAIYA_EDITOR", "false")
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path())
+            .env("ATLASSIAN_EMAIL", "user@test.com")
+            .env("ATLASSIAN_API_TOKEN", "token")
+            .env("ATLASSIAN_INSTANCE_URL", server.uri())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to run binary");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(answers.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{args:?}: {stdout}{stderr}");
+        assert!(
+            !stdout.contains(['\u{1b}', '\u{7}', '\u{9b}', '\u{202e}']),
+            "{stdout:?}"
+        );
+        stdout
+    };
+    let file = |path: &std::path::Path| path.to_str().unwrap().to_string();
+
+    // A document's field changes.
+    let stdout = run(&["jira", "write", "PROJ-1", &file(&issue)], "n\n");
+    assert!(stdout.contains("About to update PROJ-1:\n"), "{stdout}");
+    // A field's value is quoted as JSON, which leaves DEL, C1 and the
+    // bidirectional controls to be removed.
+    let change = r#"  summary: "a\u001b]0;t\u0007\u001b[2J\r\nbc" -> "New""#;
+    assert!(stdout.lines().any(|line| line == change), "{stdout}");
+
+    // A description alone, as ADF.
+    let args = ["jira", "write", "PROJ-1", "--format", "adf", &file(&adf)];
+    let stdout = run(&args, "n\n");
+    assert!(stdout.starts_with("About to update PROJ-1:\n"), "{stdout}");
+
+    // Fields alone.
+    let args = [
+        "jira",
+        "write",
+        "PROJ-1",
+        "--assignee",
+        "123456789012345678901234",
+    ];
+    let stdout = run(&args, "n\n");
+    assert!(stdout.starts_with("About to update PROJ-1:\n"), "{stdout}");
+
+    // A page's title.
+    let stdout = run(&["confluence", "write", "12345", &file(&page)], "n\n");
+    assert!(
+        stdout.contains("  Title: New (was: a]0;t[2J bc)\n"),
+        "{stdout}"
+    );
+
+    // The editor's menu, left after an editor that fails.
+    let stdout = run(&["jira", "edit", "PROJ-1"], "e\nq\n");
+    assert!(stdout.starts_with("Fetching PROJ-1...\n"), "{stdout}");
+    if cfg!(unix) {
+        assert!(
+            stdout.contains("Editor exited with non-zero status"),
+            "{stdout}"
+        );
+    }
+
+    let sent = server.received_requests().await.unwrap();
+    assert!(
+        sent.iter().all(|r| r.method == wiremock::http::Method::GET),
+        "{sent:?}"
+    );
+}

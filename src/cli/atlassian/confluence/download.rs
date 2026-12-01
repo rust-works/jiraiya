@@ -3990,4 +3990,194 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
         assert!(files_below(temp.path()).is_empty());
     }
+
+    // ── Failed files (rust-works/jiraiya#561) ──────────────────────
+
+    /// Runs [`download_page`] of page `id` into `dir`, keeping its backups in
+    /// `backup_dir`, and says whether it succeeded and how many failed.
+    async fn fetch_page(
+        server: &wiremock::MockServer,
+        id: &str,
+        dir: &Path,
+        on_conflict: OnConflict,
+        backup_dir: &Path,
+    ) -> (bool, usize) {
+        let config = DownloadConfig {
+            format: ContentFormat::Jfm,
+            ext: "md".to_string(),
+            instance_url: server.uri(),
+            on_conflict,
+            output_dir: dir.to_path_buf(),
+            backup_dir: backup_dir.to_path_buf(),
+            include_attachments: false,
+        };
+        let stats = DownloadStats::new();
+        let log: Mutex<Vec<LogEntry>> = Mutex::new(Vec::new());
+        let downloaded = download_page(
+            &build_api(server),
+            ConfluenceContentType::Page,
+            id,
+            "A\u{1b}[2J title",
+            dir,
+            &None,
+            &config,
+            &stats,
+            &log,
+            "index.md",
+        )
+        .await;
+        (downloaded, stats.failed.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn download_page_counts_a_file_it_cannot_write() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        let temp = tempfile::tempdir().unwrap();
+        let backups = temp.path().join(".backups");
+
+        // A directory is where the page's file, and then its meta.json, go.
+        for taken in ["index.md", META_FILE] {
+            let dir = temp.path().join(format!("taken-{taken}"));
+            std::fs::create_dir_all(dir.join(taken)).unwrap();
+            let outcome = fetch_page(&server, "12345", &dir, OnConflict::Overwrite, &backups).await;
+            assert_eq!(outcome, (false, 1), "{taken}");
+        }
+
+        // A file is where the page's directory goes.
+        let file = temp.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let outcome = fetch_page(
+            &server,
+            "12345",
+            &file.join("page"),
+            OnConflict::Overwrite,
+            &backups,
+        )
+        .await;
+        assert_eq!(outcome, (false, 1));
+
+        // A file is where the backups go.
+        let dir = temp.path().join("kept");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.md"), "old").unwrap();
+        let outcome = fetch_page(&server, "12345", &dir, OnConflict::Backup, &file).await;
+        assert_eq!(outcome, (false, 1));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("index.md")).unwrap(),
+            "old"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_page_counts_a_missing_meta_file_it_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let server = wiremock::MockServer::start().await;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("index.md"), "old").unwrap();
+        let allow = |mode: u32| {
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        allow(0o500);
+        let backups = temp.path().join(".backups");
+        let outcome = fetch_page(&server, "12345", temp.path(), OnConflict::Skip, &backups).await;
+        allow(0o700);
+
+        // Root writes in spite of the permissions.
+        if !temp.path().join(META_FILE).exists() {
+            assert_eq!(outcome, (false, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn download_page_counts_a_body_it_cannot_convert() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "Odd",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "version": {"number": 1},
+                    "body": {"atlas_doc_format": {"value": "{\"not\":\"a document\"}"}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("page");
+
+        let backups = temp.path().join(".backups");
+        let outcome = fetch_page(&server, "12345", &dir, OnConflict::Overwrite, &backups).await;
+
+        assert_eq!(outcome, (false, 1));
+        assert!(!dir.join("index.md").exists());
+    }
+
+    #[tokio::test]
+    async fn download_page_attachments_counts_a_backup_it_cannot_make() {
+        let server = wiremock::MockServer::start().await;
+        mock_attachment_list(
+            &server,
+            "PG",
+            serde_json::json!({"results": [{
+                "id": "att-1",
+                "title": "kept",
+                "downloadLink": "/download/attachments/PG/kept"
+            }]}),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/download/attachments/PG/kept",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(b"NEW".to_vec()))
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let kept = temp.path().join("attachments").join("kept");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "OLD").unwrap();
+        // A file is where the backups go.
+        let backup_dir = temp.path().join("file");
+        std::fs::write(&backup_dir, "x").unwrap();
+        let config = DownloadConfig {
+            format: ContentFormat::Jfm,
+            ext: "md".to_string(),
+            instance_url: String::new(),
+            on_conflict: OnConflict::Backup,
+            output_dir: temp.path().to_path_buf(),
+            backup_dir,
+            include_attachments: true,
+        };
+        let log: Mutex<Vec<LogEntry>> = Mutex::new(Vec::new());
+
+        let failures = download_page_attachments(
+            &build_api(&server),
+            ConfluenceContentType::Page,
+            "PG",
+            "Page",
+            temp.path(),
+            &config,
+            &config.on_conflict,
+            &log,
+        )
+        .await;
+
+        assert_eq!(failures, 1);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "OLD");
+    }
 }

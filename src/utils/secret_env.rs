@@ -1839,6 +1839,7 @@ pub(crate) mod tests {
         let stripped = strip_test_modules("t.rs", text);
         assert!(!stripped.contains("fn t()"), "{stripped}");
         assert!(stripped.contains("fn b()"), "{stripped}");
+        assert_eq!(after_attribute("#[doc = a[0]] rest"), " rest");
         assert_eq!(after_attribute("#[never closed"), "");
     }
 

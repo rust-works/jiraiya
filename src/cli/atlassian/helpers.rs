@@ -2632,4 +2632,25 @@ mod tests {
             assert!(!sent, "{to}");
         }
     }
+
+    #[test]
+    fn jira_offline_dry_run_shows_the_sections_and_flags() {
+        let document = JiraDocument::parse(
+            "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\n---\n\nBody\n\n---\n\
+             <!-- field: Notes (customfield_1) -->\n\nText\n",
+        )
+        .unwrap();
+        assert_eq!(document.sections.len(), 1);
+        let adf = markdown_to_adf(&document.body).unwrap();
+
+        print_jira_offline_dry_run(
+            "PROJ-1",
+            &adf,
+            &document,
+            Some("abc123"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    }
 }
