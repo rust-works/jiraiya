@@ -130,11 +130,12 @@ use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value, rest_next_url,
 };
 
+mod comment_kind;
 mod delete_target;
 mod server_dc;
 mod templates;
 
-pub use delete_target::AttachmentDeleteTarget;
+pub use delete_target::{AttachmentDeleteTarget, CommentDeleteTarget, OnReplies};
 pub use templates::TemplatePage;
 
 /// Page size for the ancestors endpoint.
@@ -3873,6 +3874,9 @@ impl ConfluenceApi {
     /// replies. An inline reply is always attached to the thread's first
     /// comment, so an inline thread is one listing.
     ///
+    /// A comment of the other kind, or none, is an error rather than a thread
+    /// with no replies.
+    ///
     /// Returns the replies and whether there are more than `limit`.
     pub async fn get_comment_reply_tree(
         &self,
@@ -3883,7 +3887,10 @@ impl ConfluenceApi {
     ) -> Result<(Vec<ConfluenceComment>, bool)> {
         let walk =
             |depth: u32| kind == CommentKind::Footer && (max_depth == 0 || depth < max_depth);
-        let replies = self.get_comment_replies(comment_id, kind).await?;
+        let replies = match self.get_comment_replies(comment_id, kind).await {
+            Ok(replies) if !replies.is_empty() => replies,
+            listed => self.check_no_replies(comment_id, kind, listed).await?,
+        };
         // A malformed listing that repeats a comment must not list it twice,
         // nor loop.
         let mut visited = HashSet::from([comment_id.to_string()]);
@@ -4119,19 +4126,14 @@ impl ConfluenceApi {
         body_adf: &ValidatedAdfDocument,
     ) -> Result<CommentReply> {
         self.require_cloud("Replying to a Confluence comment", Gap::RichText)?;
-        let parent = self
-            .get_comment_detail(parent_id, kind)
-            .await?
-            .ok_or_else(|| {
-                let other = match kind {
-                    CommentKind::Footer => "an inline",
-                    CommentKind::Inline => "a footer",
-                };
-                anyhow::anyhow!(
-                    "No {kind} comment {parent_id} was found, or you are not allowed to see it. \
-                     Check the comment ID, and whether it is {other} comment instead"
-                )
-            })?;
+        let parent = match self.get_comment_detail(parent_id, kind).await {
+            Err(err) if is_not_found(&err) => {
+                return Err(self
+                    .comment_not_of_kind(err, parent_id, kind, "posted")
+                    .await)
+            }
+            read => read?,
+        };
         // Only the comment that starts an inline thread carries its
         // resolution status, and an inline reply to a reply joins that thread.
         // A footer comment cannot be resolved, so any status it carries is
@@ -4144,8 +4146,7 @@ impl ConfluenceApi {
                 (CommentKind::Inline, None) => (parent.resolution_status.clone(), false),
                 (CommentKind::Inline, Some(root)) => {
                     match self.get_comment_detail(root, kind).await {
-                        Ok(Some(thread)) => (thread.resolution_status, false),
-                        Ok(None) => (None, true),
+                        Ok(thread) => (thread.resolution_status, false),
                         Err(err) => {
                             debug!(
                                 error = %err,
@@ -4198,28 +4199,23 @@ impl ConfluenceApi {
         })
     }
 
-    /// Reads a comment on `kind`'s endpoint, or `None` when there is no such
-    /// comment of that kind.
+    /// Reads a comment on `kind`'s endpoint.
     ///
     /// `GET /wiki/api/v2/{segment}/{id}`.
     async fn get_comment_detail(
         &self,
         comment_id: &str,
         kind: CommentKind,
-    ) -> Result<Option<ConfluenceCommentDetail>> {
+    ) -> Result<ConfluenceCommentDetail> {
         let response = self
             .client
             .get_json(&self.comment_url(comment_id, kind)?)
             .await?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
         AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
             "Failed to parse Confluence comment detail",
         )
         .await
-        .map(Some)
     }
 
     /// Reads a single comment's current `version.number` and ADF body value,
@@ -4282,7 +4278,14 @@ impl ConfluenceApi {
     ) -> Result<()> {
         self.require_cloud("Editing a Confluence comment", Gap::RichText)?;
         let (version, _current_body, _parent) =
-            self.get_comment_version_and_body(comment_id, kind).await?;
+            match self.get_comment_version_and_body(comment_id, kind).await {
+                Err(err) if is_not_found(&err) => {
+                    return Err(self
+                        .comment_not_of_kind(err, comment_id, kind, "changed")
+                        .await)
+                }
+                read => read?,
+            };
         if let Some(expected) = expected_version.filter(|expected| *expected != version) {
             anyhow::bail!(
                 "Version conflict: comment {comment_id} is at version {version}, not {expected}. \
@@ -4325,18 +4328,28 @@ impl ConfluenceApi {
 
     /// Deletes a footer or inline comment from a Confluence page.
     ///
-    /// `DELETE /wiki/api/v2/{segment}/{id}`.
-    pub async fn delete_page_comment(&self, comment_id: &str, kind: CommentKind) -> Result<()> {
+    /// `DELETE /wiki/api/v2/{segment}/{id}`, once
+    /// [`Self::comment_delete_target`] has read the comment: Cloud is reported
+    /// to delete it from either kind's endpoint, and a comment does not go to
+    /// the trash, so a wrong `kind` is refused here, and a comment with
+    /// replies is deleted only as `on_replies` allows. Returns what was read.
+    pub async fn delete_page_comment(
+        &self,
+        comment_id: &str,
+        kind: CommentKind,
+        on_replies: OnReplies,
+    ) -> Result<CommentDeleteTarget> {
+        let target = self
+            .comment_delete_target(comment_id, kind, on_replies)
+            .await?;
         if self.client.is_confluence_server_dc() {
-            return self.v1_delete_comment(comment_id, kind).await;
+            self.v1_delete_comment(comment_id).await?;
+        } else {
+            let url = self.comment_url(comment_id, kind)?;
+            let response = self.client.delete(&url).await?;
+            AtlassianClient::ensure_success(response).await?;
         }
-        let url = self.comment_url(comment_id, kind)?;
-
-        let response = self.client.delete(&url).await?;
-
-        AtlassianClient::ensure_success(response).await?;
-
-        Ok(())
+        Ok(target)
     }
 
     /// Resolves (`resolved = true`) or reopens (`resolved = false`) an inline
@@ -4357,11 +4370,19 @@ impl ConfluenceApi {
             "Resolving or reopening a Confluence inline comment",
             Gap::CloudOnly,
         )?;
-        let (version, current_body, parent) = self
+        let done = if resolved { "resolved" } else { "reopened" };
+        let read = self
             .get_comment_version_and_body(comment_id, CommentKind::Inline)
-            .await?;
+            .await;
+        let (version, current_body, parent) = match read {
+            Err(err) if is_not_found(&err) => {
+                return Err(self
+                    .comment_not_inline(err, comment_id, &format!("can be {done}"))
+                    .await)
+            }
+            read => read?,
+        };
         if let Some(parent) = parent {
-            let done = if resolved { "resolved" } else { "reopened" };
             anyhow::bail!(
                 "Comment {comment_id} is a reply, and only the comment that starts a thread can \
                  be {done}. Use comment {parent}"
@@ -7067,14 +7088,9 @@ mod tests {
             .add_comment_reply("555", CommentKind::Footer, &ValidatedAdfDocument::empty())
             .await
             .unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("No footer comment 555 was found, or you are not allowed to see it"),
-            "{msg}"
-        );
-        assert!(
-            msg.contains("whether it is an inline comment instead"),
-            "{msg}"
+        assert_eq!(
+            err.to_string(),
+            "Footer comment 555 does not exist, or you cannot see it, so nothing was posted"
         );
     }
 
@@ -12853,9 +12869,24 @@ mod tests {
         assert!(err.to_string().contains("403"));
     }
 
+    /// Answers the reads a delete of `segment` comment `id` makes: the
+    /// comment, and its replies, of which it has none.
+    async fn mount_deletable_comment(server: &wiremock::MockServer, segment: &str, id: &str) {
+        let route = format!("/wiki/api/v2/{segment}/{id}");
+        crate::test_support::mount_delete_target(server, &route, serde_json::json!({"id": id}))
+            .await;
+        crate::test_support::mount_delete_target(
+            server,
+            &format!("{route}/children"),
+            serde_json::json!({"results": []}),
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn delete_page_comment_success() {
         let server = wiremock::MockServer::start().await;
+        mount_deletable_comment(&server, "inline-comments", "555").await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/555"))
             .respond_with(wiremock::ResponseTemplate::new(204))
@@ -12866,7 +12897,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         assert!(api
-            .delete_page_comment("555", CommentKind::Inline)
+            .delete_page_comment("555", CommentKind::Inline, OnReplies::Refuse(None))
             .await
             .is_ok());
     }
@@ -12874,6 +12905,7 @@ mod tests {
     #[tokio::test]
     async fn delete_page_comment_api_error() {
         let server = wiremock::MockServer::start().await;
+        mount_deletable_comment(&server, "footer-comments", "999").await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/999"))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
@@ -12883,7 +12915,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let err = api
-            .delete_page_comment("999", CommentKind::Footer)
+            .delete_page_comment("999", CommentKind::Footer, OnReplies::Refuse(None))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
@@ -12938,7 +12970,11 @@ mod tests {
             .set_inline_comment_resolved("555", false)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("404"));
+        assert_eq!(
+            err.to_string(),
+            "Inline comment 555 does not exist, or you cannot see it, so nothing was changed"
+        );
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
     }
 
     // ── get_labels ────────────────────────────────────────────────

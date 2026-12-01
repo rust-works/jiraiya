@@ -5,46 +5,115 @@
 //! Each method names its target from what it read, or fails when it is not
 //! there, before anything is changed.
 
-use anyhow::Result;
-use serde_json::Value;
+use anyhow::{Context, Result};
+use serde::Deserialize;
 
+use super::comment_kind::holder;
 use super::{is_not_found, ConfluenceApi, ResolvedRestriction};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
-use crate::atlassian::delete_target::{missing_target, missing_target_of};
+use crate::atlassian::delete_target::{capitalised, missing_target, missing_target_of};
+use crate::atlassian::request_url::path_segment;
 
-/// The other kind of comment.
-fn other_kind(kind: CommentKind) -> CommentKind {
-    match kind {
-        CommentKind::Footer => CommentKind::Inline,
-        CommentKind::Inline => CommentKind::Footer,
+/// How many reply IDs a refusal or a notice names before it counts the rest.
+const NAMED_REPLIES: usize = 10;
+
+/// What a delete does with a comment that has replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnReplies {
+    /// Fail. The string, if any, tells the user how to delete it regardless.
+    Refuse(Option<&'static str>),
+    /// Delete the comment, saying what that does to its replies.
+    Orphan,
+}
+
+/// The comment a delete is about to act on, as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentDeleteTarget {
+    /// `footer comment 123 on page 456`.
+    pub name: String,
+    /// What becomes of its replies, when it has any.
+    replies: Option<OrphanedReplies>,
+}
+
+/// The replies of a comment, and what deleting it does to them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OrphanedReplies {
+    /// `2 direct replies (124, 125)`.
+    listed: String,
+    /// A sentence without its full stop.
+    consequence: String,
+}
+
+impl OrphanedReplies {
+    /// The replies `ids` of a `kind` comment. `promoted` says whether it is
+    /// one whose replies Confluence is known to make top-level comments: a
+    /// top-level footer comment on Cloud.
+    fn new(ids: &[String], kind: CommentKind, promoted: bool) -> Self {
+        let count = ids.len();
+        // Footer replies nest, so only the first level is counted.
+        let direct = match kind {
+            CommentKind::Footer => "direct ",
+            CommentKind::Inline => "",
+        };
+        let (noun, the, them) = if count == 1 {
+            ("reply", "the reply", "it")
+        } else {
+            ("replies", "the replies", "them")
+        };
+        let mut named = ids[..count.min(NAMED_REPLIES)].join(", ");
+        if count > NAMED_REPLIES {
+            named.push_str(&format!(" and {} more", count - NAMED_REPLIES));
+        }
+        let consequence = if promoted {
+            let become_top_level = if count == 1 {
+                "makes it a top-level comment"
+            } else {
+                "makes them top-level comments"
+            };
+            format!(
+                "Confluence does not delete {the} with it, but {become_top_level} with a new \
+                 creation time"
+            )
+        } else {
+            format!(
+                "Confluence may delete {the} with the comment, or leave {them} outside the \
+                 thread; neither can be undone"
+            )
+        };
+        Self {
+            listed: format!("{count} {direct}{noun} ({named})"),
+            consequence,
+        }
     }
 }
 
-/// `a footer` or `an inline`.
-fn article(kind: CommentKind) -> &'static str {
-    match kind {
-        CommentKind::Footer => "a footer",
-        CommentKind::Inline => "an inline",
+impl CommentDeleteTarget {
+    /// What the delete will do to the comment's replies, for the question and
+    /// the dry run, or `None` when it has none.
+    pub fn replies_notice(&self) -> Option<String> {
+        self.replies
+            .as_ref()
+            .map(|replies| format!("It has {}. {}.", replies.listed, replies.consequence))
+    }
+
+    /// The same as a warning to give once the comment is deleted.
+    pub fn replies_warning(&self) -> Option<String> {
+        self.replies.as_ref().map(|replies| {
+            format!(
+                "{} had {} when it was deleted. {}",
+                capitalised(&self.name),
+                replies.listed,
+                replies.consequence
+            )
+        })
     }
 }
 
-/// ` on page 123`, ` on blog post 456`, or nothing, from the IDs a v2
-/// comment or attachment gives for what holds it.
-fn holder(value: &Value) -> String {
-    [
-        ("pageId", "page"),
-        ("blogPostId", "blog post"),
-        ("customContentId", "custom content"),
-    ]
-    .into_iter()
-    .find_map(|(field, noun)| {
-        value[field]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .map(|id| format!(" on {noun} {id}"))
-    })
-    .unwrap_or_default()
+/// A reply, as far as counting the replies of a comment reads it.
+#[derive(Deserialize)]
+struct ReplyEntry {
+    id: String,
 }
 
 /// An attachment as read before its delete.
@@ -58,51 +127,77 @@ pub struct AttachmentDeleteTarget {
 }
 
 impl ConfluenceApi {
-    /// `GET url` as JSON, or the error a failed read gives.
-    async fn read_json(&self, url: &str) -> Result<Value> {
-        let response = self.client.get_json(url).await?;
-        AtlassianClient::parse_json(
-            AtlassianClient::ensure_success(response).await?,
-            "Failed to parse the item to delete",
-        )
-        .await
-    }
-
-    /// Names comment `comment_id`, which the caller says is a `kind` comment:
-    /// `footer comment 123 on page 456`.
+    /// Names comment `comment_id`, which the caller says is a `kind` comment,
+    /// and checks that it can be deleted: the check
+    /// [`Self::delete_page_comment`] makes before it sends anything, which a
+    /// question or a dry run makes alone.
     ///
     /// Cloud's v2 API serves each kind at its own endpoint and answers 404
     /// for the other kind's IDs, so a 404 is followed by a read as the other
     /// kind, and a comment of the other kind is refused as such rather than
     /// as missing. On Server and Data Center the comment's type and location
-    /// are checked as the delete itself checks them.
+    /// are checked instead.
+    ///
+    /// A comment with replies is refused, naming them, unless `on_replies`
+    /// is [`OnReplies::Orphan`] (rust-works/jiraiya#496).
     pub async fn comment_delete_target(
         &self,
         comment_id: &str,
         kind: CommentKind,
-    ) -> Result<String> {
-        let target = format!("{kind} comment {comment_id}");
+        on_replies: OnReplies,
+    ) -> Result<CommentDeleteTarget> {
+        let mut name = format!("{kind} comment {comment_id}");
+        let mut promoted = false;
         if self.client.is_confluence_server_dc() {
             self.v1_check_comment(comment_id, kind).await?;
-            return Ok(target);
+        } else {
+            let comment = match self.read_comment(comment_id, kind).await {
+                Err(err) if is_not_found(&err) => {
+                    return Err(self
+                        .comment_not_of_kind(err, comment_id, kind, "deleted")
+                        .await)
+                }
+                read => read?,
+            };
+            name.push_str(&holder(&comment));
+            promoted = kind == CommentKind::Footer && comment["parentCommentId"].is_null();
         }
-        let err = match self.read_json(&self.comment_url(comment_id, kind)?).await {
-            Ok(comment) => return Ok(format!("{target}{}", holder(&comment))),
-            Err(err) if is_not_found(&err) => err,
-            Err(err) => return Err(err),
+        let ids = self
+            .direct_reply_ids(comment_id, kind)
+            .await
+            .with_context(|| {
+                format!("Could not check {name} for replies, so nothing was deleted")
+            })?;
+        let replies = (!ids.is_empty()).then(|| OrphanedReplies::new(&ids, kind, promoted));
+        if let (Some(replies), OnReplies::Refuse(how)) = (&replies, on_replies) {
+            let how = how
+                .map(|how| format!(". To delete it anyway, {how}"))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "Not deleting {name}: it has {}. {}{how}",
+                replies.listed,
+                replies.consequence
+            );
+        }
+        Ok(CommentDeleteTarget { name, replies })
+    }
+
+    /// The IDs of the direct replies of comment `comment_id`: the `children`
+    /// of a `kind` comment, or its `child/comment` listing on Server and Data
+    /// Center.
+    async fn direct_reply_ids(&self, comment_id: &str, kind: CommentKind) -> Result<Vec<String>> {
+        let url = if self.client.is_confluence_server_dc() {
+            self.client.confluence_rest_url(&format!(
+                "content/{}/child/comment?limit=250",
+                path_segment("comment ID", comment_id)?
+            ))
+        } else {
+            format!("{}/children?limit=250", self.comment_url(comment_id, kind)?)
         };
-        let other = other_kind(kind);
-        match self.read_json(&self.comment_url(comment_id, other)?).await {
-            Ok(_) => {}
-            Err(other) if is_not_found(&other) => return Err(missing_target(err, &target)),
-            Err(other) => return Err(other),
-        }
-        anyhow::bail!(
-            "Comment {comment_id} is {} comment, not {} comment, so nothing was deleted; \
-                 give its kind as {other}",
-            article(other),
-            article(kind)
-        )
+        let replies: Vec<ReplyEntry> = self
+            .drain_listing(url, "Confluence comment replies")
+            .await?;
+        Ok(replies.into_iter().map(|reply| reply.id).collect())
     }
 
     /// Names attachment `attachment_id`:
@@ -197,8 +292,12 @@ impl ConfluenceApi {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A delete's default: a comment with replies is refused.
+    const REFUSE: OnReplies = OnReplies::Refuse(Some("pass --orphan-replies"));
 
     fn api(base_url: &str) -> ConfluenceApi {
         ConfluenceApi::new(AtlassianClient::new(base_url, "u@t.com", "tok").unwrap())
@@ -210,6 +309,12 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .mount(server)
             .await;
+    }
+
+    /// Answers a read of the replies at `route` with the comments `ids`.
+    async fn serve_replies(server: &MockServer, route: &str, ids: &[&str]) {
+        let results: Vec<Value> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+        serve(server, route, serde_json::json!({"results": results})).await;
     }
 
     #[tokio::test]
@@ -233,25 +338,28 @@ mod tests {
             serde_json::json!({"id": "7"}),
         )
         .await;
+        for route in [
+            "/wiki/api/v2/footer-comments/5/children",
+            "/wiki/api/v2/inline-comments/6/children",
+            "/wiki/api/v2/footer-comments/7/children",
+        ] {
+            serve_replies(&server, route, &[]).await;
+        }
         let api = api(&server.uri());
-        assert_eq!(
-            api.comment_delete_target("5", CommentKind::Footer)
-                .await
-                .unwrap(),
-            "footer comment 5 on page 456"
-        );
-        assert_eq!(
-            api.comment_delete_target("6", CommentKind::Inline)
-                .await
-                .unwrap(),
-            "inline comment 6 on blog post 789"
-        );
-        assert_eq!(
-            api.comment_delete_target("7", CommentKind::Footer)
-                .await
-                .unwrap(),
-            "footer comment 7"
-        );
+        for (id, kind, name) in [
+            ("5", CommentKind::Footer, "footer comment 5 on page 456"),
+            (
+                "6",
+                CommentKind::Inline,
+                "inline comment 6 on blog post 789",
+            ),
+            ("7", CommentKind::Footer, "footer comment 7"),
+        ] {
+            let target = api.comment_delete_target(id, kind, REFUSE).await.unwrap();
+            assert_eq!(target.name, name);
+            assert_eq!(target.replies_notice(), None);
+            assert_eq!(target.replies_warning(), None);
+        }
     }
 
     /// rust-works/jiraiya#490 (and #496's delete): a comment of the other
@@ -273,7 +381,7 @@ mod tests {
         .await;
         let api = api(&server.uri());
         let err = api
-            .comment_delete_target("5", CommentKind::Footer)
+            .comment_delete_target("5", CommentKind::Footer, REFUSE)
             .await
             .unwrap_err();
         assert_eq!(
@@ -282,7 +390,7 @@ mod tests {
              its kind as inline"
         );
         let err = api
-            .comment_delete_target("6", CommentKind::Inline)
+            .comment_delete_target("6", CommentKind::Inline, REFUSE)
             .await
             .unwrap_err();
         assert_eq!(
@@ -291,7 +399,7 @@ mod tests {
              its kind as footer"
         );
         let err = api
-            .comment_delete_target("9", CommentKind::Footer)
+            .comment_delete_target("9", CommentKind::Footer, REFUSE)
             .await
             .unwrap_err();
         assert_eq!(
@@ -310,7 +418,7 @@ mod tests {
             .mount(&server)
             .await;
         let err = api(&server.uri())
-            .comment_delete_target("5", CommentKind::Footer)
+            .comment_delete_target("5", CommentKind::Footer, REFUSE)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("400"), "{err}");
@@ -327,7 +435,7 @@ mod tests {
             .mount(&server)
             .await;
         let err = api(&server.uri())
-            .comment_delete_target("5", CommentKind::Footer)
+            .comment_delete_target("5", CommentKind::Footer, REFUSE)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("400"), "{err}");
@@ -344,18 +452,270 @@ mod tests {
             })))
             .mount(&server)
             .await;
+        serve_replies(&server, "/rest/api/content/5/child/comment", &[]).await;
         let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
         assert_eq!(
-            api.comment_delete_target("5", CommentKind::Inline)
+            api.comment_delete_target("5", CommentKind::Inline, REFUSE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .name,
             "inline comment 5"
         );
         let err = api
-            .comment_delete_target("5", CommentKind::Footer)
+            .comment_delete_target("5", CommentKind::Footer, REFUSE)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("is not a footer comment"), "{err}");
+    }
+
+    /// What Server and Data Center do with the replies is not known, so the
+    /// refusal does not say they move to the top level.
+    #[tokio::test]
+    async fn a_comment_with_replies_on_server_dc_is_refused() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/rest/api/content/5",
+            serde_json::json!({
+                "id": "5", "type": "comment", "extensions": {"location": "footer"}
+            }),
+        )
+        .await;
+        serve_replies(&server, "/rest/api/content/5/child/comment", &["8"]).await;
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+        let err = api
+            .comment_delete_target("5", CommentKind::Footer, REFUSE)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Not deleting footer comment 5: it has 1 direct reply (8). Confluence may delete the \
+             reply with the comment, or leave it outside the thread; neither can be undone. To \
+             delete it anyway, pass --orphan-replies"
+        );
+    }
+
+    /// Answers the read of footer comment 5 on page 456, whose replies are
+    /// `ids`.
+    async fn footer_thread(server: &MockServer, ids: &[&str]) {
+        serve(
+            server,
+            "/wiki/api/v2/footer-comments/5",
+            serde_json::json!({"id": "5", "pageId": "456"}),
+        )
+        .await;
+        serve_replies(server, "/wiki/api/v2/footer-comments/5/children", ids).await;
+    }
+
+    /// rust-works/jiraiya#496: deleting a footer comment promotes its replies,
+    /// so it is refused unless asked for.
+    #[tokio::test]
+    async fn a_footer_comment_with_replies_is_refused_naming_them() {
+        let server = MockServer::start().await;
+        footer_thread(&server, &["8", "9"]).await;
+        let api = api(&server.uri());
+        let err = api
+            .comment_delete_target("5", CommentKind::Footer, REFUSE)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Not deleting footer comment 5 on page 456: it has 2 direct replies (8, 9). \
+             Confluence does not delete the replies with it, but makes them top-level comments \
+             with a new creation time. To delete it anyway, pass --orphan-replies"
+        );
+        // With no way to allow it, the refusal ends at what would happen.
+        let err = api
+            .comment_delete_target("5", CommentKind::Footer, OnReplies::Refuse(None))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().ends_with("with a new creation time"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn allowed_replies_are_described_before_and_after_the_delete() {
+        let server = MockServer::start().await;
+        footer_thread(&server, &["8"]).await;
+        let target = api(&server.uri())
+            .comment_delete_target("5", CommentKind::Footer, OnReplies::Orphan)
+            .await
+            .unwrap();
+        assert_eq!(
+            target.replies_notice().unwrap(),
+            "It has 1 direct reply (8). Confluence does not delete the reply with it, but makes \
+             it a top-level comment with a new creation time."
+        );
+        assert_eq!(
+            target.replies_warning().unwrap(),
+            "Footer comment 5 on page 456 had 1 direct reply (8) when it was deleted. Confluence \
+             does not delete the reply with it, but makes it a top-level comment with a new \
+             creation time"
+        );
+    }
+
+    /// What happens to the replies of an inline comment, or of a footer reply,
+    /// is not known, so neither is said to move to the top level.
+    #[tokio::test]
+    async fn only_a_top_level_footer_comment_says_its_replies_are_promoted() {
+        let server = MockServer::start().await;
+        for (segment, id, parent) in [
+            ("inline-comments", "6", None),
+            ("footer-comments", "7", Some("5")),
+        ] {
+            let mut body = serde_json::json!({"id": id});
+            if let Some(parent) = parent {
+                body["parentCommentId"] = Value::from(parent);
+            }
+            serve(&server, &format!("/wiki/api/v2/{segment}/{id}"), body).await;
+            serve_replies(
+                &server,
+                &format!("/wiki/api/v2/{segment}/{id}/children"),
+                &["8", "9"],
+            )
+            .await;
+        }
+        let api = api(&server.uri());
+        for (id, kind, replies) in [
+            ("6", CommentKind::Inline, "2 replies (8, 9)"),
+            ("7", CommentKind::Footer, "2 direct replies (8, 9)"),
+        ] {
+            let err = api
+                .comment_delete_target(id, kind, REFUSE)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    "it has {replies}. Confluence may delete the replies with the comment, or \
+                     leave them outside the thread; neither can be undone"
+                )),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_list_of_replies_is_counted_past_the_first_ten() {
+        let server = MockServer::start().await;
+        let ids: Vec<String> = (10..22).map(|id| id.to_string()).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        footer_thread(&server, &ids).await;
+        let err = api(&server.uri())
+            .comment_delete_target("5", CommentKind::Footer, REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("12 direct replies (10, 11, 12, 13, 14, 15, 16, 17, 18, 19 and 2 more)"),
+            "{err}"
+        );
+    }
+
+    /// The replies past the first response count too.
+    #[tokio::test]
+    async fn every_page_of_replies_is_counted() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/wiki/api/v2/footer-comments/5",
+            serde_json::json!({"id": "5"}),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/footer-comments/5/children"))
+            .and(wiremock::matchers::query_param("cursor", "2"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "9"}]})),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        serve(
+            &server,
+            "/wiki/api/v2/footer-comments/5/children",
+            serde_json::json!({
+                "results": [],
+                "_links": {"next": "/wiki/api/v2/footer-comments/5/children?cursor=2"}
+            }),
+        )
+        .await;
+        let err = api(&server.uri())
+            .comment_delete_target("5", CommentKind::Footer, REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1 direct reply (9)"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_comment_whose_replies_cannot_be_read_is_not_deleted() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/wiki/api/v2/footer-comments/5",
+            serde_json::json!({"id": "5", "pageId": "456"}),
+        )
+        .await;
+        let api = api(&server.uri());
+        for on_replies in [REFUSE, OnReplies::Orphan] {
+            let err = api
+                .delete_page_comment("5", CommentKind::Footer, on_replies)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Could not check footer comment 5 on page 456 for replies, so nothing was \
+                 deleted"
+            );
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// rust-works/jiraiya#496: the delete itself checks, whatever came before
+    /// it, since Cloud deletes a comment from either kind's endpoint.
+    #[tokio::test]
+    async fn a_refused_delete_sends_nothing() {
+        let server = MockServer::start().await;
+        footer_thread(&server, &["8"]).await;
+        let api = api(&server.uri());
+        for (id, kind, expected) in [
+            ("5", CommentKind::Footer, "Not deleting footer comment 5"),
+            ("5", CommentKind::Inline, "Comment 5 is a footer comment"),
+            ("9", CommentKind::Inline, "Inline comment 9 does not exist"),
+        ] {
+            let err = api
+                .delete_page_comment(id, kind, REFUSE)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with(expected), "{err}");
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_allowed_delete_returns_the_replies_it_left() {
+        let server = MockServer::start().await;
+        footer_thread(&server, &["8"]).await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/footer-comments/5"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let deleted = api(&server.uri())
+            .delete_page_comment("5", CommentKind::Footer, OnReplies::Orphan)
+            .await
+            .unwrap();
+        assert!(deleted.replies_warning().is_some());
+        assert_eq!(
+            crate::test_support::writes_sent(&server).await,
+            ["DELETE /wiki/api/v2/footer-comments/5"]
+        );
     }
 
     #[tokio::test]
@@ -546,10 +906,5 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("400"), "{err}");
-    }
-
-    #[test]
-    fn a_value_without_a_holder_names_none() {
-        assert_eq!(holder(&serde_json::json!({"pageId": ""})), "");
     }
 }

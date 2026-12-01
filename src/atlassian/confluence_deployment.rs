@@ -136,7 +136,7 @@ mod tests {
     use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
     use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
     use crate::atlassian::auth::AtlassianAuth;
-    use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval};
+    use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval, OnReplies};
     use crate::atlassian::confluence_task::{TaskFilter, TaskQuery, TaskStatus};
     use crate::atlassian::confluence_types::{
         CommentKind, ConfluenceAttachment, ConfluenceContentType, ConfluenceUpdateBody,
@@ -813,7 +813,7 @@ mod tests {
         v1!(
             s,
             c,
-            c.delete_page_comment("c1", CommentKind::Footer),
+            c.delete_page_comment("c1", CommentKind::Footer, OnReplies::Orphan),
             "GET /rest/api/content/c1"
         );
         v1!(

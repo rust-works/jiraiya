@@ -301,6 +301,7 @@ mod builder_tests {
     use crate::atlassian::api::AtlassianApi;
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_api::ConfluenceApi;
+    use crate::atlassian::confluence_api::OnReplies;
     use crate::atlassian::confluence_types::{
         CommentKind, CopyDestination, CopyOptions, CrossSpaceMove, MovePosition, TitleOptions,
         WatchTarget,
@@ -1169,8 +1170,8 @@ mod builder_tests {
             );
             sends!(
                 s,
-                api.delete_page_comment(RAW, kind),
-                format!("DELETE {comment}")
+                api.delete_page_comment(RAW, kind, OnReplies::Orphan),
+                format!("GET {comment}")
             );
         }
         sends!(
@@ -1191,7 +1192,11 @@ mod builder_tests {
                 bad,
                 api.update_page_comment(bad, CommentKind::Footer, &adf, None)
             );
-            rejects!(s, bad, api.delete_page_comment(bad, CommentKind::Inline));
+            rejects!(
+                s,
+                bad,
+                api.delete_page_comment(bad, CommentKind::Inline, OnReplies::Orphan)
+            );
             rejects!(s, bad, api.set_inline_comment_resolved(bad, true));
         }
     }
@@ -1237,6 +1242,45 @@ mod builder_tests {
                 format!("GET /wiki/api/v2/attachments/{ENC}"),
                 format!("GET /wiki/api/v2/pages/{ENC}/attachments"),
                 format!("POST /wiki/rest/api/content/{ENC}/child/attachment/{ENC}/data"),
+            ]
+        );
+    }
+
+    /// The reads and the request of a comment delete use the same URL.
+    #[tokio::test]
+    async fn confluence_comment_delete_encodes_every_request() {
+        let s = MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": [] })),
+            )
+            .mount(&s)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&s)
+            .await;
+
+        ConfluenceApi::new(client(&s))
+            .delete_page_comment(RAW, CommentKind::Footer, OnReplies::Orphan)
+            .await
+            .unwrap();
+
+        let sent: Vec<String> = s
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect();
+        let comment = format!("/wiki/api/v2/footer-comments/{ENC}");
+        assert_eq!(
+            sent,
+            [
+                format!("GET {comment}"),
+                format!("GET {comment}/children"),
+                format!("DELETE {comment}"),
             ]
         );
     }
