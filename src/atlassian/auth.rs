@@ -141,6 +141,30 @@ pub struct CallTarget {
     pub profile: Option<String>,
     /// The instance URL to send requests to.
     pub instance: Option<String>,
+    /// What set `instance`, to name it as the source in a status. It plays
+    /// no part in which credentials go where.
+    pub instance_origin: InstanceOrigin,
+}
+
+/// What set a [`CallTarget`]'s instance (rust-works/jiraiya#421).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InstanceOrigin {
+    /// An MCP tool call's `instance` parameter.
+    #[default]
+    ToolCall,
+    /// The CLI's `--instance` flag.
+    CliFlag,
+}
+
+impl InstanceOrigin {
+    /// The name of what set the instance, as a status reports its source.
+    #[must_use]
+    pub fn source(self) -> &'static str {
+        match self {
+            Self::ToolCall => "the tool call's `instance` parameter",
+            Self::CliFlag => "`--instance`",
+        }
+    }
 }
 
 impl CallTarget {
@@ -170,6 +194,7 @@ impl CallTarget {
                     raw.var(ATLASSIAN_INSTANCE_OVERRIDE_ENV)
                         .filter(|url| !url.trim().is_empty())
                 }),
+                instance_origin: self.instance_origin,
             },
             None => self.clone(),
         }
@@ -538,6 +563,7 @@ pub fn load_credentials_with_instance(
         let target = CallTarget {
             profile: None,
             instance: instance_override.map(str::to_owned),
+            ..CallTarget::default()
         };
         return load_credentials_for_target(&settings, &SystemEnv, &target);
     }
@@ -702,10 +728,6 @@ pub fn status() -> AuthStatus {
     )
 }
 
-/// What the `instance` parameter of a tool call is called where a status
-/// reports the source of the instance URL.
-const CALL_INSTANCE_SOURCE: &str = "the tool call's `instance` parameter";
-
 /// [`status`] over injected settings and process environment `raw`, for the
 /// selection `target` makes (an empty one for the server's own).
 ///
@@ -722,7 +744,7 @@ pub(crate) fn status_with(
     let target = &call.effective(raw);
     let call_instance = target.instance.as_deref().map(|url| {
         let source = if call.instance.is_some() {
-            CALL_INSTANCE_SOURCE
+            call.instance_origin.source()
         } else {
             ATLASSIAN_INSTANCE_OVERRIDE_ENV
         };
@@ -2207,6 +2229,7 @@ mod tests {
         CallTarget {
             profile: profile.map(str::to_owned),
             instance: instance.map(str::to_owned),
+            ..CallTarget::default()
         }
     }
 
@@ -2976,6 +2999,42 @@ mod tests {
     }
 
     #[test]
+    fn the_instance_is_named_by_what_set_it() {
+        // A CLI `--instance` under a profile is `--instance`, not a tool
+        // call's parameter (rust-works/jiraiya#421); a tool call's is as before.
+        let settings = settings(TWO_PROFILES);
+        let raw = MapEnv::new();
+        let cli = |instance: &str| CallTarget {
+            profile: Some("work".to_string()),
+            instance: Some(instance.to_string()),
+            instance_origin: InstanceOrigin::CliFlag,
+        };
+        let other_cloud = "https://other.atlassian.net";
+        let status = status_with(&settings, &raw, &cli(other_cloud));
+        assert_eq!(
+            status.scopes[0].instance_source.as_deref(),
+            Some("`--instance`")
+        );
+        let status = status_with(&settings, &raw, &target(Some("work"), Some(other_cloud)));
+        assert_eq!(
+            status.scopes[0].instance_source.as_deref(),
+            Some("the tool call's `instance` parameter")
+        );
+
+        // The server's own `JIRAIYA_PROFILE` keeps the origin of the call.
+        let raw = MapEnv::new().with(crate::utils::settings::PROFILE_ENV_VAR, "work");
+        let call = CallTarget {
+            instance: Some(other_cloud.to_string()),
+            instance_origin: InstanceOrigin::CliFlag,
+            ..CallTarget::default()
+        };
+        assert_eq!(
+            call.effective(&raw).instance_origin,
+            InstanceOrigin::CliFlag
+        );
+    }
+
+    #[test]
     fn status_reports_the_selection_a_call_makes() {
         let settings = settings(TWO_PROFILES);
         let raw = MapEnv::new();
@@ -3005,7 +3064,10 @@ mod tests {
             scope.instance_url.as_deref(),
             Some("https://jira.oss.example/jira")
         );
-        assert_eq!(scope.instance_source.as_deref(), Some(CALL_INSTANCE_SOURCE));
+        assert_eq!(
+            scope.instance_source.as_deref(),
+            Some(InstanceOrigin::ToolCall.source())
+        );
 
         // Without a profile: the server's own, with the call's instance in
         // front of the server-level override.
@@ -3030,7 +3092,7 @@ mod tests {
         );
         assert_eq!(
             status.scopes[0].instance_source.as_deref(),
-            Some(CALL_INSTANCE_SOURCE)
+            Some(InstanceOrigin::ToolCall.source())
         );
         let raw = MapEnv::new().with(crate::utils::settings::PROFILE_ENV_VAR, "oss");
         let status = status_with(&settings, &raw, &CallTarget::default());

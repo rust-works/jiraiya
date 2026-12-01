@@ -421,7 +421,7 @@ mod tests {
         let client = mock_client(&server.uri());
         let as_profile = |name: &str| CallTarget {
             profile: Some(name.to_string()),
-            instance: None,
+            ..CallTarget::default()
         };
 
         // Fetched for "a", then served from the cache for "a" again.

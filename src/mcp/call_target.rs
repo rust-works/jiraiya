@@ -22,7 +22,7 @@ use rmcp::model::JsonObject;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::atlassian::auth::{self, CallTarget, CheckedCallTarget};
+use crate::atlassian::auth::{self, CallTarget, CheckedCallTarget, InstanceOrigin};
 
 /// The parameter that selects a `settings.json` profile.
 pub const PROFILE_PARAM: &str = "profile";
@@ -89,6 +89,7 @@ pub fn take_target(arguments: Option<&mut JsonObject>) -> Result<CallTarget, Str
     Ok(CallTarget {
         profile: profile?,
         instance: instance?,
+        instance_origin: InstanceOrigin::ToolCall,
     })
 }
 
