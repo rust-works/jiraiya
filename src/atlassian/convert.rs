@@ -8089,6 +8089,22 @@ g
             let expected = format!("{ignored}, which reads only {EXTERNAL_IMAGE_LISTED}{hint}");
             assert_eq!(conversion_warnings(md), [expected], "{md}");
         }
+
+        // A file image's hint, and an attribute no image reads.
+        let line = "![a](){type=file id=i collection=c imageHeight=2 foo}";
+        assert_eq!(
+            conversion_warnings(line),
+            [
+                format!(
+                    "Ignored `imageHeight=2` on the file image `{line}`, which reads only \
+                     {FILE_IMAGE_LISTED}; for `imageHeight`, write `height` on a file image"
+                ),
+                format!(
+                    "Ignored `foo` on the file image `{line}`, which reads only \
+                     {FILE_IMAGE_LISTED}"
+                ),
+            ]
+        );
     }
 
     /// A file image drops the address written for it, which ADF has no place
@@ -8369,6 +8385,25 @@ g
         let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf("para\n{foo=1}"));
         assert_eq!(doc.unwrap().content.len(), 1);
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// A form made with `block_line` reads what `AttrsRead::keys` gives it,
+    /// with the values and hints of a block's attribute line
+    /// (rust-works/jiraiya#411).
+    #[test]
+    fn a_block_line_form_reads_its_keys() {
+        // Made at run time, not in a constant, so that its body is run.
+        let block_line = std::hint::black_box(block_line);
+        let read = block_line("form", &["indent"]);
+        let (_, attrs) = parse_attrs("{indent=x}", 0).unwrap();
+        assert_eq!(read.form, "form");
+        assert!(read.reads("indent", false));
+        assert_eq!((read.values_read)(&attrs, "indent"), 1);
+        assert_eq!(
+            (read.unusable)(&attrs, "indent", "x"),
+            Some("as a whole number")
+        );
+        assert_eq!((read.elsewhere)("indent", false), None);
     }
 
     /// A value of each key a block's attribute line reads that it can use,
