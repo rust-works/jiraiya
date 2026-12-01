@@ -24,8 +24,9 @@ async fn main() {
     let McpArgs {} = McpArgs::parse();
     // MCP defaults from `settings.json` (issue #620): the log level seeds the
     // tracing filter's fallback, but `RUST_LOG` still wins when set.
-    // A settings.json that cannot be loaded but configures the tool
-    // selection (rust-works/jiraiya#441) is an error, reported below.
+    // A settings.json whose tool selection cannot be known, because it cannot
+    // be read (rust-works/jiraiya#588) or is broken and configures it
+    // (rust-works/jiraiya#441), is an error, reported below.
     let mcp_settings = Settings::load_mcp_checked();
     let log_level = mcp_settings
         .as_ref()
@@ -46,12 +47,16 @@ async fn main() {
         mcp::log_server_selection();
     }
     // The tools the `JIRAIYA_MCP_*` variables and settings select
-    // (rust-works/jiraiya#441); an invalid selection stops the server here.
-    let served =
-        match mcp_settings.and_then(|(settings, _)| mcp::build_server(&SystemEnv, &settings)) {
-            Ok(server) => mcp::serve_server(server, stdio()).await,
-            Err(e) => Err(e),
-        };
+    // (rust-works/jiraiya#441). An invalid selection, or one the server cannot
+    // be sure of (rust-works/jiraiya#588), stops it here.
+    let server = mcp_settings.and_then(|(settings, _)| {
+        mcp::check_selection_variables(std::env::vars_os())?;
+        mcp::build_server(&SystemEnv, &settings)
+    });
+    let served = match server {
+        Ok(server) => mcp::serve_server(server, stdio()).await,
+        Err(e) => Err(e),
+    };
     if let Err(e) = served {
         let mut stderr = std::io::stderr().lock();
         let _ = mcp::write_error_chain(&mut stderr, &e);

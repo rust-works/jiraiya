@@ -44,4 +44,5 @@ pub use runtime::{
     try_init_tracing, write_error_chain,
 };
 pub use server::JiraiyaServer;
+pub use toolsets::check_selection_variables;
 pub use truncate::{truncate_response, DEFAULT_MAX_RESPONSE_BYTES};
