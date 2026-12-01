@@ -1058,11 +1058,14 @@ mod tests {
         let mut cmd = command(&file_path);
         cmd.dry_run = true;
         cmd.unlink_media = true;
-        cmd.dispatch(ConfluenceContentType::Page, || {
-            anyhow::bail!("no credentials")
-        })
-        .await
-        .unwrap();
+        cmd.dispatch(ConfluenceContentType::Page, no_credentials)
+            .await
+            .unwrap();
+    }
+
+    /// A client factory for a machine with no credentials.
+    fn no_credentials() -> Result<(AtlassianClient, String)> {
+        anyhow::bail!("no credentials")
     }
 
     #[tokio::test]
@@ -1075,9 +1078,7 @@ mod tests {
         cmd.format = ContentFormat::Adf;
         cmd.dry_run = true;
         let err = cmd
-            .dispatch(ConfluenceContentType::Page, || {
-                anyhow::bail!("no credentials")
-            })
+            .dispatch(ConfluenceContentType::Page, no_credentials)
             .await
             .unwrap_err()
             .to_string();
