@@ -249,6 +249,8 @@ pub struct DownloadCancelled {
     pub pages: usize,
     /// The output directory, whose `manifest.json` lists them.
     pub output_dir: PathBuf,
+    /// Why `manifest.json` could not be written, if it could not.
+    pub manifest_error: Option<String>,
 }
 
 impl std::fmt::Display for DownloadCancelled {
@@ -258,11 +260,18 @@ impl std::fmt::Display for DownloadCancelled {
         }
         write!(
             f,
-            "Download cancelled after {} page(s); the rest were not downloaded. {} lists \
-             the pages in place",
-            self.pages,
-            self.output_dir.join(MANIFEST_FILE).display()
-        )
+            "Download cancelled after {} page(s); the rest were not downloaded. ",
+            self.pages
+        )?;
+        let manifest = self.output_dir.join(MANIFEST_FILE);
+        match &self.manifest_error {
+            None => write!(f, "{} lists the pages in place", manifest.display()),
+            Some(error) => write!(
+                f,
+                "{} could not be written to list them: {error}",
+                manifest.display()
+            ),
+        }
     }
 }
 
@@ -282,8 +291,10 @@ pub async fn run_download(
 ///
 /// The tree walk stops before its next item, a listing in flight is
 /// abandoned, and the download tasks are aborted. A task stops at its next
-/// `.await`, and every file is written whole with no `.await` in the middle
-/// ([`replace_file`]; a backup is a copy), so no file is left half-written.
+/// `.await`, and every page and attachment file is written whole with no
+/// `.await` in the middle ([`replace_file`]), so none is left half-written.
+/// (A backup copy or directory creation already handed to `tokio::fs` runs on
+/// a blocking thread, and completes even so.) Once the walk has started,
 /// `manifest.json` and `download.log` are then written for the pages that
 /// finished, and the run fails with [`DownloadCancelled`]. Dropping the
 /// future also aborts the tasks, as they belong to its [`JoinSet`].
@@ -350,6 +361,7 @@ pub async fn run_download_until(
             return Err(DownloadCancelled {
                 pages: 0,
                 output_dir: params.output_dir.clone(),
+                manifest_error: None,
             }
             .into());
         }
@@ -562,6 +574,7 @@ pub async fn run_download_until(
         return Err(DownloadCancelled {
             pages: manifest.len(),
             output_dir: params.output_dir.clone(),
+            manifest_error: manifest_error.map(|e| format!("{e:#}")),
         }
         .into());
     }
@@ -840,15 +853,36 @@ fn spawn_download(
         )
         .await;
 
-        if result {
-            manifest_clone.lock().await.insert(
-                task_id.clone(),
-                ManifestEntry {
-                    title: task_title,
-                    path: rel_path,
-                    parent_id: task_parent,
-                },
-            );
+        if !result {
+            return;
+        }
+        manifest_clone.lock().await.insert(
+            task_id.clone(),
+            ManifestEntry {
+                title: task_title.clone(),
+                path: rel_path,
+                parent_id: task_parent,
+            },
+        );
+        // Fetch attachment binaries beside the page content. They come after
+        // the manifest entry, so a run cancelled while they download still
+        // lists the page. A failure leaves the page in place and is counted
+        // against the run.
+        if config_clone.include_attachments {
+            let failures = download_page_attachments(
+                &api_clone,
+                content_type,
+                &task_id,
+                &task_title,
+                &task_dir,
+                &config_clone,
+                &config_clone.on_conflict,
+                &log_clone,
+            )
+            .await;
+            stats_clone
+                .attachments_failed
+                .fetch_add(failures, Ordering::Relaxed);
         }
     };
     // Its HTTP stays linked to the invocation (rust-works/jiraiya#406).
@@ -898,8 +932,9 @@ fn spawn_attachment_restore(
     handles.spawn(request_log::with_current_context(work));
 }
 
-/// Downloads a single page or blog post. Returns true if successfully recorded
-/// (downloaded or clobbered).
+/// Downloads a single page or blog post, without its attachments. Returns
+/// true if successfully recorded (downloaded or clobbered), or left in place
+/// by `skip`; the caller then downloads the attachments, if asked.
 #[allow(clippy::too_many_arguments)]
 async fn download_page(
     api: &ConfluenceApi,
@@ -933,29 +968,14 @@ async fn download_page(
                     path: relative_path.to_string(),
                     detail: "file exists".to_string(),
                 });
-                // What is missing beside the page is still downloaded.
+                // What is missing beside the page is still downloaded: its
+                // meta.json here, and its attachments by the caller.
                 if !meta_path.exists() {
                     if let Err(e) = write_meta(&meta_path, &meta) {
                         stats.failed.fetch_add(1, Ordering::Relaxed);
                         eprintln!("  FAILED meta.json: {id} - {title}: {e:#}");
                         return false;
                     }
-                }
-                if config.include_attachments {
-                    let failures = download_page_attachments(
-                        api,
-                        content_type,
-                        id,
-                        title,
-                        dir,
-                        config,
-                        &config.on_conflict,
-                        log_entries,
-                    )
-                    .await;
-                    stats
-                        .attachments_failed
-                        .fetch_add(failures, Ordering::Relaxed);
                 }
                 return true; // still counts as "present"
             }
@@ -1064,25 +1084,6 @@ async fn download_page(
         path: relative_path.to_string(),
         detail: String::new(),
     });
-
-    // Fetch attachment binaries beside the page content. A failure leaves the
-    // page in place and is counted against the run.
-    if config.include_attachments {
-        let failures = download_page_attachments(
-            api,
-            content_type,
-            id,
-            title,
-            dir,
-            config,
-            &config.on_conflict,
-            log_entries,
-        )
-        .await;
-        stats
-            .attachments_failed
-            .fetch_add(failures, Ordering::Relaxed);
-    }
 
     true
 }
@@ -3837,6 +3838,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_download_cancelled_during_attachments_lists_the_page() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        mock_attachment_list(
+            &server,
+            "12345",
+            serde_json::json!({"results": [{
+                "id": "att-1", "title": "a.txt", "downloadLink": "/download/attachments/a.txt"
+            }]}),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/download/attachments/a.txt"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string("text")
+                    .set_delay(SLOW_BODY),
+            )
+            .mount(&server)
+            .await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let params = DownloadParams {
+            include_attachments: true,
+            ..base_params(temp.path(), server.uri())
+        };
+        let cancel = CancellationToken::new();
+        let (result, ()) = tokio::join!(run_download_until(&api, &params, &cancel), async {
+            while times(
+                &requested(&server).await,
+                "/wiki/download/attachments/a.txt",
+            ) == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+        });
+
+        // The page is on disk, so the manifest lists it; the attachment is
+        // not.
+        let err = result.unwrap_err();
+        assert_eq!(err.downcast_ref::<DownloadCancelled>().unwrap().pages, 1);
+        assert_eq!(
+            load_manifest(temp.path()).keys().collect::<Vec<_>>(),
+            ["12345"]
+        );
+        tokio::time::sleep(SLOW_BODY + std::time::Duration::from_millis(500)).await;
+        assert!(temp.path().join(PAGE_FILE).is_file());
+        assert!(!temp.path().join(ATTACHMENT).exists());
+    }
+
+    #[test]
+    fn a_cancelled_download_says_when_its_manifest_could_not_be_written() {
+        let cancelled = DownloadCancelled {
+            pages: 2,
+            output_dir: PathBuf::from("out"),
+            manifest_error: Some("disk full".to_string()),
+        };
+        let manifest = PathBuf::from("out").join(MANIFEST_FILE);
+        assert_eq!(
+            cancelled.to_string(),
+            format!(
+                "Download cancelled after 2 page(s); the rest were not downloaded. {} could \
+                 not be written to list them: disk full",
+                manifest.display()
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn dropping_a_download_aborts_its_tasks() {
         let server = wiremock::MockServer::start().await;
         mock_root_and_slow_child(&server).await;
@@ -3852,7 +3923,7 @@ mod tests {
         }
 
         // The child's task went with the dropped call: it neither asks for
-        // anything more nor writes the child's files (#412).
+        // anything more nor writes the child's files (rust-works/jiraiya#412).
         let asked = server.received_requests().await.unwrap().len();
         tokio::time::sleep(SLOW_BODY + std::time::Duration::from_millis(500)).await;
         assert_eq!(server.received_requests().await.unwrap().len(), asked);
