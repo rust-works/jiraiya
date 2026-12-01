@@ -332,6 +332,32 @@ mod tests {
         assert_eq!(requests.len(), 1);
     }
 
+    /// A write failure on the "not watching" line is reported.
+    #[tokio::test]
+    async fn remove_propagates_a_failed_not_watching_line() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"watching": false})),
+            )
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap(),
+        );
+        let err = remove_command(false, true)
+            .execute_with_io(
+                &api,
+                &mut io::Cursor::new(Vec::new()),
+                &mut crate::test_support::failing_io::FailingWriter,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"));
+    }
+
     #[tokio::test]
     async fn remove_from_a_missing_page_fails_before_asking() {
         let server = wiremock::MockServer::start().await;
