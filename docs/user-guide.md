@@ -1550,7 +1550,9 @@ time then the next, the body edits (see
 [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)). So
 `write`, `edit`, `patch`, `comment reanchor` and `restore --version`, and their
 `blog` forms, first compare the draft of a published page or blog post with it,
-and refuse the change, dry run included, when the title or body differs:
+and refuse the change, dry run included, when the title or body differs (a
+restore without `--restore-title` keeps the draft's title, so only the body
+counts then):
 
 ```text
 Error: Refusing to write page 12345678: its draft in the Confluence editor differs from the published page in its body, so it may hold unpublished changes, which the write can discard. Nothing was written: publish or discard them in the Confluence editor first. To write it anyway, pass --overwrite-editor-draft

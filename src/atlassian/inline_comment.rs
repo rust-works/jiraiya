@@ -202,6 +202,7 @@ pub async fn audit_inline_comments(
 ///
 /// Operates entirely on ADF (`atlas_doc_format`); it never round-trips through
 /// JFM, which would discard the annotation marks the anchor depends on.
+// Each argument is one thing the CLI and the MCP tool ask of the re-anchor.
 #[allow(clippy::too_many_arguments)]
 pub async fn reanchor_inline_comment(
     api: &ConfluenceApi,

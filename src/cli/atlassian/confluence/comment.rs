@@ -476,7 +476,10 @@ impl ReanchorCommand {
             "Re-anchor inline comment {} on {content_type} {} to {:?}? [y/N] ",
             self.comment, self.id, self.anchor_text
         );
-        let dry_run_message = if self.dry_run {
+        // An overridden draft check is warned of before the question, so the
+        // preview is made then too.
+        let preview_first = self.dry_run || (self.overwrite_editor_draft && !self.force);
+        let dry_run_message = if preview_first {
             // Everything the re-anchor does short of writing the content, so
             // the preview fails when the re-anchor would.
             let preview = reanchor_inline_comment(
@@ -527,7 +530,9 @@ impl ReanchorCommand {
         let outcome = api
             .hint_content_type(outcome, content_type, &self.id, BLOG_FLAG_CLI)
             .await?;
-        print_write_warnings(&outcome.warnings);
+        if !preview_first {
+            print_write_warnings(&outcome.warnings);
+        }
         writeln!(
             writer,
             "Re-anchored inline comment {} to {:?}.",
@@ -2786,6 +2791,22 @@ mod tests {
             assert!(out.is_empty(), "{out}");
             assert_eq!(puts, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn reanchor_reads_the_draft_before_asking_to_overwrite_it() {
+        // Nothing is answered, so the page is not written, but the draft was
+        // read to warn of it.
+        let command = ReanchorCommand {
+            overwrite_editor_draft: true,
+            ..reanchor_command(false, false)
+        };
+        let (result, out, puts) = reanchor_over_editor_draft(command).await;
+        assert!(
+            out.starts_with("Re-anchor inline comment ic1"),
+            "{out} {result:?}"
+        );
+        assert_eq!(puts, 0);
     }
 
     #[tokio::test]

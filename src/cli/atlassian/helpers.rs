@@ -25,6 +25,7 @@ use crate::atlassian::document::{
     JfmFrontmatter,
 };
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
+use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
@@ -740,8 +741,24 @@ async fn apply_page_edit(
     plan.warnings.extend(
         check_write_anchors(api, id, original, &validated, OnDetach::Refuse(Some(hint))).await?,
     );
-    // The editor's draft is read now, as it may have changed during the edit.
-    check_write_draft(api, id, original, OnEditorDraft::Refuse(Some(draft_hint))).await?;
+    // The editor's draft is read now, as it may have changed during the edit,
+    // and compared with the content as it is now: content published since the
+    // edit began is a version conflict, not an unpublished change.
+    let current = api.get_content(id).await?;
+    if let (Some(based_on), ContentMetadata::Confluence { version, .. }) =
+        (plan.base_version, &current.metadata)
+    {
+        if let Some(version) = version.filter(|version| *version != based_on) {
+            return Err(AtlassianError::VersionConflict {
+                content_type,
+                page_id: id.to_string(),
+                based_on,
+                current: Some(version),
+            }
+            .into());
+        }
+    }
+    check_write_draft(api, id, &current, OnEditorDraft::Refuse(Some(draft_hint))).await?;
 
     print_write_warnings(&plan.warnings);
     api.update_content(id, &validated, plan.title.as_deref(), plan.base_version)
@@ -2457,6 +2474,45 @@ mod tests {
             );
             assert!(!api.was_update_called());
         }
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_of_content_published_since_it_began_is_a_version_conflict() {
+        const SITE: &str = "https://example.atlassian.net";
+        let mut api = commented(ConfluenceContentType::Page);
+        let original = api.content.clone();
+        // Someone published version 2, and so the draft, during the edit.
+        api.content.metadata = ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::Page,
+            space_key: "ENG".to_string(),
+            status: Some("current".to_string()),
+            version: Some(2),
+            parent_id: None,
+        };
+        api.editor_draft = Some(EditorDraft {
+            title: "Published since".to_string(),
+            body: None,
+        });
+        let edited = content_item_to_document(&original, SITE)
+            .unwrap()
+            .render()
+            .unwrap()
+            .replace("The [", "Then [");
+        let err = apply_page_edit("12345", &api, SITE, &original, &edited)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<AtlassianError>(),
+                Some(AtlassianError::VersionConflict {
+                    based_on: 1,
+                    current: Some(2),
+                    ..
+                })
+            ),
+            "{err}"
+        );
+        assert!(!api.was_update_called());
     }
 
     #[tokio::test]
