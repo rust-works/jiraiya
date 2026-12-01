@@ -1977,12 +1977,14 @@ node:
 External media:
 
 ```markdown
-![alt](https://example.com/image.png){layout=center width=600}
+![alt](https://example.com/image.png){layout=center width=600 widthType=pixel}
 ```
 
 In both forms `layout`, `widthType` and `mode` belong to the `mediaSingle`. Its
 `width` is `mediaWidth` for a file and `width` for an external image; the size
-of an external image itself is `imageWidth` and `imageHeight`.
+of an external image itself is `imageWidth` and `imageHeight`. That `mediaSingle`
+width is a percentage of the space the image can take, from 0 to 100, unless
+`widthType=pixel` makes it a number of pixels.
 
 The sizes (`width`, `height`, `mediaWidth`, `imageWidth`, `imageHeight`) and
 `border-size` are numbers, and an `annotation-type` needs an `annotation-id`.
