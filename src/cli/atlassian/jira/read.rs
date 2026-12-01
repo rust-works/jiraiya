@@ -613,6 +613,55 @@ mod tests {
         assert!(text.contains("Story Points: 8"), "{text}");
     }
 
+    #[tokio::test]
+    async fn run_read_many_writes_to_standard_output_without_an_out_file() {
+        let server = wiremock::MockServer::start().await;
+        mount_bulk(&server).await;
+        run_read_many(
+            &client(&server),
+            "https://example.atlassian.net",
+            &strings(&["PROJ-1", "PROJ-2"]),
+            &ContentFormat::Adf,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_command_execute_reads_one_key_with_fields_as_before() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(bulk_issue(
+                    "10001",
+                    "PROJ-1",
+                    "Only body",
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _home = guard.set_credentials(&server.uri());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("issue.md");
+
+        let cmd = ReadCommand {
+            keys: strings(&["PROJ-1"]),
+            out_file: Some(out.to_str().unwrap().to_string()),
+            output: None,
+            format: ContentFormat::Jfm,
+            fields: strings(&["customfield_10001"]),
+            all_fields: false,
+        };
+        cmd.execute().await.unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("Only body"), "{text}");
+    }
+
     #[test]
     fn several_keys_parse_from_spaces_and_commas() {
         use clap::Parser as _;

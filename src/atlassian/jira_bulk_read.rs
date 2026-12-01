@@ -520,18 +520,28 @@ mod tests {
             .collect()
     }
 
-    fn summary(entry: &BulkEntry<JiraIssue>) -> &str {
+    /// What was read for `entry`, if it was.
+    fn read_of<T>(entry: &BulkEntry<T>) -> Option<&T> {
         match &entry.outcome {
-            BulkOutcome::Read(issue) => &issue.summary,
-            BulkOutcome::Failed(error) => panic!("{} failed: {error}", entry.key),
+            BulkOutcome::Read(value) => Some(value),
+            BulkOutcome::Failed(_) => None,
         }
     }
 
-    fn failure<T>(entry: &BulkEntry<T>) -> &str {
+    /// Why `entry` failed, if it did.
+    fn failure_of<T>(entry: &BulkEntry<T>) -> Option<&str> {
         match &entry.outcome {
-            BulkOutcome::Read(_) => panic!("{} was read", entry.key),
-            BulkOutcome::Failed(error) => error,
+            BulkOutcome::Read(_) => None,
+            BulkOutcome::Failed(error) => Some(error),
         }
+    }
+
+    fn summary(entry: &BulkEntry<JiraIssue>) -> &str {
+        &read_of(entry).expect("read").summary
+    }
+
+    fn failure<T>(entry: &BulkEntry<T>) -> &str {
+        failure_of(entry).expect("failed")
     }
 
     // ── match_requested ────────────────────────────────────────────────
@@ -552,10 +562,7 @@ mod tests {
     }
 
     fn read_value(entry: &BulkEntry<String>) -> &str {
-        match &entry.outcome {
-            BulkOutcome::Read(value) => value,
-            BulkOutcome::Failed(error) => panic!("{} failed: {error}", entry.key),
-        }
+        read_of(entry).expect("read")
     }
 
     #[test]
@@ -712,9 +719,7 @@ mod tests {
         assert_eq!(entries[2].key, "PROJ-404");
         assert_eq!(failure(&entries[2]), NOT_RETURNED);
         // The standard selection carries no custom fields.
-        let BulkOutcome::Read(first) = &entries[0].outcome else {
-            panic!("not read")
-        };
+        let first = read_of(&entries[0]).expect("read");
         assert!(first.custom_fields.is_empty());
         assert_eq!(first.reporter.as_deref(), Some("Alice"));
         assert_eq!(first.status.as_deref(), Some("To Do"));
@@ -747,9 +752,7 @@ mod tests {
         assert_eq!(entries.len(), 101);
         // The all-fields selection keeps the custom fields and the reporter,
         // named from the response's `names` where it gives one.
-        let BulkOutcome::Read(first) = &entries[0].outcome else {
-            panic!("not read")
-        };
+        let first = read_of(&entries[0]).expect("read");
         let ids: Vec<&str> = first.custom_fields.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids, ["customfield_10001", "reporter"]);
         // The second request's issue is matched by its own key: PROJ-101 is
@@ -789,9 +792,7 @@ mod tests {
         let sent = bodies(&server, "/rest/api/3/issue/bulkfetch").await;
         assert_eq!(sent[0]["fields"].as_array().unwrap().len(), 10);
         assert_eq!(sent[0]["fields"][9], "customfield_10001");
-        let BulkOutcome::Read(read) = &entries[0].outcome else {
-            panic!("not read")
-        };
+        let read = read_of(&entries[0]).expect("read");
         let fields: Vec<(&str, &str)> = read
             .custom_fields
             .iter()
@@ -955,10 +956,7 @@ mod tests {
 
         let names: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(names, ["PROJ-2", "PROJ-1", "PROJ-3", "PROJ-404"]);
-        let read = |i: usize| match &entries[i].outcome {
-            BulkOutcome::Read(changes) => changes.clone(),
-            BulkOutcome::Failed(error) => panic!("{error}"),
-        };
+        let read = |i: usize| read_of(&entries[i]).expect("read").clone();
         // A string time is kept as it is.
         let two = read(0);
         assert_eq!(two.len(), 1);
@@ -986,6 +984,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bulk_fetch_changelogs_reads_an_issue_named_twice_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [{"id": "10001", "key": "PROJ-1", "fields": {"summary": "One"}}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/changelog/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issueChangeLogs": [{"issueId": "10001", "changeHistories": [
+                    change("1", json!(1_700_000_100_000_i64), "Review")
+                ]}]
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        // By key and by ID: the same issue.
+        let entries = client
+            .bulk_fetch_changelogs(&keys(&["PROJ-1", "10001"]), 50)
+            .await
+            .unwrap();
+        assert_eq!(
+            bodies(&server, "/rest/api/3/changelog/bulkfetch").await[0]["issueIdsOrKeys"],
+            json!(["10001"])
+        );
+        for entry in &entries {
+            assert_eq!(entry.key, "PROJ-1");
+            assert_eq!(read_of(entry).expect("read").len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn bulk_fetch_changelogs_with_no_limit_keeps_every_change() {
         let server = MockServer::start().await;
         mount_ids(&server).await;
@@ -1004,9 +1037,7 @@ mod tests {
             .bulk_fetch_changelogs(&keys(&["PROJ-1"]), 0)
             .await
             .unwrap();
-        let BulkOutcome::Read(changes) = &entries[0].outcome else {
-            panic!("not read")
-        };
+        let changes = read_of(&entries[0]).expect("read");
         let ids: Vec<&str> = changes.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["1", "2"]);
     }

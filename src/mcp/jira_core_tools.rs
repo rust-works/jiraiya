@@ -698,19 +698,16 @@ async fn run_jira_read_many(
         ReadFormat::Jfm => render_jfm(entries, instance_url),
         ReadFormat::Adf => entries
             .into_iter()
-            .map(|entry| {
-                Ok(BulkEntry {
-                    outcome: match entry.outcome {
-                        BulkOutcome::Read(issue) => BulkOutcome::Read(
-                            serde_json::to_string_pretty(&issue_adf_value(&issue, selected))
-                                .context("Failed to serialize ADF JSON")?,
-                        ),
-                        BulkOutcome::Failed(error) => BulkOutcome::Failed(error),
-                    },
-                    key: entry.key,
-                })
+            .map(|entry| BulkEntry {
+                outcome: match entry.outcome {
+                    BulkOutcome::Read(issue) => {
+                        BulkOutcome::Read(pretty_json(&issue_adf_value(&issue, selected)))
+                    }
+                    BulkOutcome::Failed(error) => BulkOutcome::Failed(error),
+                },
+                key: entry.key,
             })
-            .collect::<Result<_>>()?,
+            .collect(),
     };
     let items: Vec<ReadManyItem> = rendered
         .into_iter()
@@ -727,6 +724,12 @@ async fn run_jira_read_many(
         })
         .collect();
     yaml_result(&items)
+}
+
+/// `value` as indented JSON. Serializing a JSON value cannot fail, so the
+/// compact form is only a formality.
+fn pretty_json(value: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
 /// Renders a fetched [`crate::atlassian::jira_types::JiraIssue`] in the requested
@@ -2757,6 +2760,23 @@ mod tests {
         let adf: serde_json::Value =
             serde_json::from_str(items[0]["content"].as_str().unwrap()).unwrap();
         assert_eq!(adf["type"], "doc");
+
+        // A key not found has its error in ADF output too.
+        let yaml = run_jira_read_many(
+            &client,
+            "https://example.atlassian.net",
+            &["PROJ-404".to_string(), "PROJ-1".to_string()],
+            &ReadFormat::Adf,
+            FieldSelection::Standard,
+        )
+        .await
+        .unwrap();
+        let items: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(
+            items[0]["error"],
+            crate::atlassian::jira_bulk_read::NOT_RETURNED
+        );
+        assert!(items[1]["content"].is_string(), "{yaml}");
 
         let yaml = run_jira_read_many(
             &client,
