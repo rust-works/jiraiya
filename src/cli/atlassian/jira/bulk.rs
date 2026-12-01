@@ -1274,6 +1274,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn progress_listing_shows_a_row_per_field_and_failed_issue() {
+        let mut progress = BulkTaskProgress {
+            task_id: "77".to_string(),
+            status: "COMPLETE".to_string(),
+            progress_percent: 100,
+            total_issue_count: 3,
+            processed_issue_ids: vec![1],
+            failed_issues: [("2".to_string(), vec!["Not allowed".to_string()])].into(),
+            invalid_or_inaccessible_issue_count: 1,
+            created: None,
+            started: None,
+            updated: None,
+        };
+        assert_eq!(
+            progress_listing(&progress).csv_view(),
+            "FIELD,VALUE\r\nTask,77\r\nStatus,COMPLETE\r\nProgress percent,100\r\n\
+             Total issues,3\r\nProcessed issues,1\r\nInvalid or inaccessible issues,1\r\n\
+             Failed issue,2: Not allowed\r\n"
+        );
+        // A finished watch lists no processed issues: unknown, not none.
+        progress.processed_issue_ids.clear();
+        progress.failed_issues.clear();
+        progress.invalid_or_inaccessible_issue_count = 0;
+        let plain = progress_listing(&progress).plain_view();
+        assert!(plain.contains("\nProcessed issues\t\n"), "{plain}");
+        progress.status = "RUNNING".to_string();
+        let plain = progress_listing(&progress).plain_view();
+        assert!(plain.contains("\nProcessed issues\t0\n"), "{plain}");
+    }
+
+    #[test]
     fn write_progress_does_not_count_a_clean_task_that_lists_no_issues() {
         let mut progress = BulkTaskProgress {
             task_id: "88".to_string(),

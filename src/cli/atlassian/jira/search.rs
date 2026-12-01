@@ -747,7 +747,7 @@ mod tests {
                 {"type": "paragraph", "content": [{"type": "text", "text": "Second"}]}
             ]
         });
-        let result = JiraSearchResult {
+        let mut result = JiraSearchResult {
             issues: vec![issue_with_fields(
                 "P-1",
                 &[
@@ -763,19 +763,31 @@ mod tests {
             total: 1,
             has_more: false,
         };
-        let fields = ["customfield_1", "customfield_2", "customfield_3"].map(|id| SelectedField {
+        // The description comes from its own slot.
+        result.issues[0].description_adf = Some(serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Why"}]}]
+        }));
+        let fields = [
+            "customfield_1",
+            "customfield_2",
+            "customfield_3",
+            "description",
+        ]
+        .map(|id| SelectedField {
             id: id.to_string(),
             entry: id.to_string(),
         });
         let listing = issue_listing(&result, &fields);
         let csv = listing.csv_view();
         assert!(
-            csv.contains(",\"two  spaces\nand lines\",First Second,,Summary\r\n"),
+            csv.contains(",\"two  spaces\nand lines\",First Second,,Why,Summary\r\n"),
             "{csv:?}"
         );
         let table = listing.table_view();
         assert!(
-            table.contains("two spaces and lines  First Second  -"),
+            table.contains("two spaces and lines  First Second  -      Why"),
             "{table}"
         );
     }

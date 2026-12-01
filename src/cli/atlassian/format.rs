@@ -1102,11 +1102,9 @@ mod tests {
             write_listing(&data, &format, &mut out, listing).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), expected, "{format:?}");
         }
+        // A serialized format writes the data alone.
         let mut out = Vec::new();
-        write_listing(&data, &OutputFormat::Jsonl, &mut out, || {
-            panic!("jsonl serializes the data")
-        })
-        .unwrap();
+        write_listing(&data, &OutputFormat::Jsonl, &mut out, Listing::default).unwrap();
         assert_eq!(out, b"1\n2\n");
     }
 

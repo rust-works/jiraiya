@@ -328,14 +328,15 @@ mod tests {
 
     // ── write_output ───────────────────────────────────────────────
 
-    /// What `write_output` writes for `data`, failing the test if it asks
-    /// for columns.
+    /// A renderer of columns that writes which ones it was asked for.
+    fn name_columns(columns: Columnar, out: &mut dyn Write) -> Result<()> {
+        Ok(writeln!(out, "{columns:?}")?)
+    }
+
+    /// What `write_output` writes for `data`.
     fn serialized<T: Serialize + JsonlSerialize>(data: &T, format: &OutputFormat) -> String {
         let mut buf = Vec::new();
-        write_output(data, format, &mut buf, |columns, _| {
-            panic!("asked for {columns:?} columns")
-        })
-        .unwrap();
+        write_output(data, format, &mut buf, name_columns).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -343,17 +344,11 @@ mod tests {
     fn write_output_hands_the_column_formats_to_the_caller() {
         let data = vec![1_i32, 2];
         for (format, expected) in [
-            (OutputFormat::Table, Columnar::Table),
-            (OutputFormat::Csv, Columnar::Csv),
-            (OutputFormat::Plain, Columnar::Plain),
+            (OutputFormat::Table, "Table\n"),
+            (OutputFormat::Csv, "Csv\n"),
+            (OutputFormat::Plain, "Plain\n"),
         ] {
-            let mut buf = Vec::new();
-            write_output(&data, &format, &mut buf, |columns, out| {
-                assert_eq!(columns, expected);
-                Ok(writeln!(out, "rows")?)
-            })
-            .unwrap();
-            assert_eq!(buf, b"rows\n", "{format:?}");
+            assert_eq!(serialized(&data, &format), expected, "{format:?}");
         }
     }
 
@@ -405,7 +400,7 @@ mod tests {
             OutputFormat::Yamls,
             OutputFormat::Jsonl,
         ] {
-            let result = write_output(&data, &format, &mut writer, |_, _| Ok(()));
+            let result = write_output(&data, &format, &mut writer, name_columns);
             assert!(result.is_err(), "{format:?}");
         }
         assert!(writer.write(b"x").is_err());
@@ -432,9 +427,12 @@ mod tests {
     #[test]
     fn write_output_propagates_json_serialize_errors() {
         let mut buf = Vec::new();
-        let err = write_output(&FailingSerialize, &OutputFormat::Json, &mut buf, |_, _| {
-            Ok(())
-        })
+        let err = write_output(
+            &FailingSerialize,
+            &OutputFormat::Json,
+            &mut buf,
+            name_columns,
+        )
         .unwrap_err();
         assert!(err.to_string().contains("Failed to serialize as JSON"));
     }
@@ -442,9 +440,12 @@ mod tests {
     #[test]
     fn write_output_propagates_yaml_serialize_errors() {
         let mut buf = Vec::new();
-        let err = write_output(&FailingSerialize, &OutputFormat::Yaml, &mut buf, |_, _| {
-            Ok(())
-        })
+        let err = write_output(
+            &FailingSerialize,
+            &OutputFormat::Yaml,
+            &mut buf,
+            name_columns,
+        )
         .unwrap_err();
         assert!(err.to_string().contains("Failed to serialize as YAML"));
     }
