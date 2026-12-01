@@ -114,9 +114,9 @@ impl InlineBuf {
 
     /// Ends the content started by the last [`Self::open_scope`].
     pub(super) fn close_scope(&mut self) {
-        if let Some(scope) = self.open_scopes.pop() {
-            self.scopes[scope].end = self.text.len();
-        }
+        let end = self.text.len();
+        let innermost = self.open_scopes.pop().into_iter();
+        innermost.for_each(|scope| self.scopes[scope].end = end);
     }
 
     /// Appends document text that has been escaped as far as it can be on its
@@ -373,11 +373,6 @@ fn escape_list_start(line: &str) -> String {
         if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
             return insert_escape(line, indent + number.len());
         }
-    }
-    // `* ` can only be the delimiter of emphasis whose text starts with a
-    // space: text asterisks are escaped already.
-    if body.starts_with("* ") {
-        return insert_escape(line, indent + 1);
     }
     format!("{}{}", &line[..indent], escape_list_marker(body))
 }

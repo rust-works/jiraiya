@@ -5794,15 +5794,16 @@ fn without_repeated_emphasis(node: &AdfNode) -> Cow<'_, AdfNode> {
         return Cow::Borrowed(node);
     }
     let mut seen = [false; 2];
-    let mut once = node.clone();
-    if let Some(marks) = once.marks.as_mut() {
-        marks.retain(|mark| match mark.mark_type.as_str() {
-            "strong" => !std::mem::replace(&mut seen[0], true),
-            "em" => !std::mem::replace(&mut seen[1], true),
-            _ => true,
-        });
-    }
-    Cow::Owned(once)
+    let mut kept = marks.to_vec();
+    kept.retain(|mark| match mark.mark_type.as_str() {
+        "strong" => !std::mem::replace(&mut seen[0], true),
+        "em" => !std::mem::replace(&mut seen[1], true),
+        _ => true,
+    });
+    Cow::Owned(AdfNode {
+        marks: Some(kept),
+        ..node.clone()
+    })
 }
 
 /// Renders `nodes`, whose marks before `depth` are written around them
@@ -5842,9 +5843,10 @@ fn render_emphasis_level(
                     .get(i)
                     .filter(|next| is_inline_code(next) && next.marks == node.marks)
                 {
-                    if let (Some(text), Some(more)) = (joined.text.as_mut(), next.text.as_deref()) {
-                        text.push_str(more);
-                    }
+                    joined
+                        .text
+                        .get_or_insert_with(String::new)
+                        .push_str(next.text.as_deref().unwrap_or_default());
                     i += 1;
                 }
             }

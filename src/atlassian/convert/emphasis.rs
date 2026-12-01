@@ -58,14 +58,11 @@ impl SyntaxBounds {
         }
     }
 
-    /// Notes syntax from byte `start` up to `end`.
+    /// Notes syntax from byte `start` up to `end`, neither past the end of
+    /// the text.
     pub(super) fn mark(&mut self, start: usize, end: usize) {
-        if let Some(at) = self.starts.get_mut(start) {
-            *at = true;
-        }
-        if let Some(at) = self.ends.get_mut(end) {
-            *at = true;
-        }
+        self.starts[start] = true;
+        self.ends[end] = true;
     }
 }
 
@@ -480,15 +477,9 @@ pub(super) fn resolve_emphasis(
         let cover = (node_strong[k], node_em[k]);
         let mut emphasis = emphasis_marks(&pairs, cover.0, cover.1);
         if !emphasis.is_empty() && bare_urls.binary_search(&k).is_ok() {
-            if let Some(url) = node
-                .attrs
-                .as_ref()
-                .and_then(|a| a.get("url"))
-                .and_then(serde_json::Value::as_str)
-            {
-                node = AdfNode::text(url);
-                plain = true;
-            }
+            let url = node.attrs.as_ref().and_then(|a| a["url"].as_str());
+            node = AdfNode::text(url.unwrap_or_default());
+            plain = true;
         }
         emphasis.retain(|mark| takes_mark(&node, mark));
         add_marks(&mut node.marks, emphasis);
@@ -517,18 +508,18 @@ impl Joined {
 
     /// Appends `node`, giving what covers it when it was read as text.
     fn push(&mut self, node: AdfNode, cover: Option<Cover>) {
-        if cover.is_some() && cover == self.last {
-            if let Some(last) = self.nodes.last_mut() {
-                if last.marks == node.marks {
-                    if let (Some(text), Some(more)) = (last.text.as_mut(), node.text.as_deref()) {
-                        text.push_str(more);
-                        return;
-                    }
-                }
+        let covered_alike = cover.is_some() && cover == self.last;
+        match self.nodes.last_mut() {
+            Some(last) if covered_alike && last.marks == node.marks => {
+                last.text
+                    .get_or_insert_with(String::new)
+                    .push_str(node.text.as_deref().unwrap_or_default());
+            }
+            _ => {
+                self.nodes.push(node);
+                self.last = cover;
             }
         }
-        self.nodes.push(node);
-        self.last = cover;
     }
 }
 
@@ -761,6 +752,8 @@ mod tests {
             ("**a** https://example.com/b**", "https://example.com/b**"),
             // Open, but neither at the URL's end nor `**`.
             ("*a https://example.com/*/b", "https://example.com/*/b"),
+            // Nor can `**` between punctuation and a letter.
+            ("**a https://example.com/-**b", "https://example.com/-**b"),
             // `_` cannot close after punctuation and before a letter.
             (
                 "__a https://example.com/__init__.py",
@@ -768,14 +761,22 @@ mod tests {
             ),
         ] {
             let doc = markdown_to_adf(md).unwrap();
-            let card = doc.content[0]
+            let cards: Vec<&str> = doc.content[0]
                 .content
                 .iter()
                 .flatten()
-                .find(|node| node.node_type == "inlineCard")
-                .unwrap_or_else(|| panic!("no card in {md}: {}", spans(md)));
-            assert_eq!(card.attrs.as_ref().unwrap()["url"], url, "{md}");
+                .filter_map(|node| node.attrs.as_ref()?["url"].as_str())
+                .collect();
+            assert_eq!(cards, [url], "{md}");
         }
+    }
+
+    /// Strikethrough around text which is struck already adds nothing.
+    #[test]
+    fn strikethrough_is_carried_once() {
+        let json = r#"{\"type\":\"text\",\"text\":\"a\",\"marks\":[{\"type\":\"strike\"}]}"#;
+        let md = format!(r#"~~:adf-unsupported[]{{json="{json}"}}~~"#);
+        assert_eq!(spans(&md), r#""a"[strike]"#);
     }
 
     /// The `!` of an inline image, which is dropped, is syntax beside a run.

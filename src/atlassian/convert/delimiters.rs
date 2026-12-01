@@ -421,8 +421,8 @@ fn written_pairs(delimiters: &[Delimiter]) -> Vec<(usize, usize)> {
     for (k, delimiter) in delimiters.iter().enumerate() {
         if delimiter.opens {
             open.push(k);
-        } else if let Some(o) = open.pop() {
-            pairs.push((o, k));
+        } else {
+            pairs.extend(open.pop().map(|o| (o, k)));
         }
     }
     pairs
@@ -558,31 +558,23 @@ fn choose_delimiters(written: Rendered) -> (Rendered, bool) {
 
 /// What the parser takes for the character before byte `at` of rendered text.
 fn flank_before(text: &str, literal: &[bool], at: usize) -> Flank {
-    let Some((i, c)) = text[..at].char_indices().next_back() else {
-        return Flank::Space;
-    };
-    if c == '\n' {
-        Flank::Space
-    } else if !literal[i] || is_escaped(text, i) || matches!(c, '*' | '_') {
-        Flank::Syntax
-    } else {
-        char_flank(c)
+    match text[..at].char_indices().next_back() {
+        None | Some((_, '\n')) => Flank::Space,
+        Some((i, c)) if !literal[i] || is_escaped(text, i) || matches!(c, '*' | '_') => {
+            Flank::Syntax
+        }
+        Some((_, c)) => char_flank(c),
     }
 }
 
 /// What the parser takes for the character at byte `at` of rendered text.
 fn flank_after(text: &str, literal: &[bool], at: usize) -> Flank {
-    let Some(c) = text[at..].chars().next() else {
-        return Flank::Space;
-    };
-    if c == '\n' {
-        Flank::Space
-    } else if c == '\\' && text[at + 1..].starts_with('\n') {
-        Flank::Punctuation
-    } else if !literal[at] || c == '\\' || matches!(c, '*' | '_') {
-        Flank::Syntax
-    } else {
-        char_flank(c)
+    match text[at..].chars().next() {
+        None | Some('\n') => Flank::Space,
+        // A line break.
+        Some('\\') if text[at + 1..].starts_with('\n') => Flank::Punctuation,
+        Some(c) if !literal[at] || matches!(c, '\\' | '*' | '_') => Flank::Syntax,
+        Some(c) => char_flank(c),
     }
 }
 
@@ -715,6 +707,27 @@ mod tests {
         let written = adf_to_markdown(&doc).unwrap();
         assert!(written.contains(r"x \:mention[]{underline}_"), "{written}");
         assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
+    }
+
+    /// Two spaces at the end of a line are a hard break, however they are
+    /// split between texts.
+    #[test]
+    fn spaces_ending_a_line_across_two_texts_are_escaped() {
+        let doc = paragraph(&[("a ", ""), (" ", "")]);
+        assert_eq!(adf_to_markdown(&doc).unwrap(), "a \\ \n");
+    }
+
+    /// A mark repeated beside others is dropped alone.
+    #[test]
+    fn the_other_marks_of_a_repeated_one_are_kept() {
+        check(&[(&[("a", "xl")], "~~[a](https://example.com)~~")]);
+        let doc = paragraph(&[("a", "eexl")]);
+        let written = adf_to_markdown(&doc).unwrap();
+        assert_eq!(
+            markdown_to_adf(&written).unwrap(),
+            paragraph(&[("a", "exl")]),
+            "{written}"
+        );
     }
 
     /// An `_` stays bare only inside a word as the parser sees it, and `Ⓐ`,
