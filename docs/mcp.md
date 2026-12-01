@@ -132,12 +132,42 @@ call, so changes take effect without restarting.
 
 ### A settings file that cannot be loaded
 
-A `settings.json` that exists but cannot be read or parsed is ignored: its
-profiles, credentials and `mcp` settings have no effect. Unless it configures
-the [tool selection](#tool-selection), the server still starts, and says so:
+A missing `settings.json` means the defaults. Only a file that is not found is
+missing: the server does not start when it cannot tell what the file says about
+the [tool selection](#tool-selection), so that a restriction is never silently
+dropped. That is so when:
 
-- at start-up it logs a warning on stderr (with a broken file, the filter is
-  `RUST_LOG`, otherwise `warn`);
+- the file exists, or may exist, and cannot be read: no permission on it or on
+  a directory above it, a directory in its place, a loop of symbolic links, on
+  Unix a `~/.jiraiya` that is a file, or contents that are not UTF-8 text
+  (UTF-16 included);
+- it, `~/.jiraiya` or the home directory is a symbolic link to something that
+  does not exist, such as a dotfiles checkout or a volume that is not there;
+- no home directory can be determined (`HOME` is unset or empty and the system
+  has no entry for the user), so there is nowhere to look;
+- the file does not parse and may configure the tool selection: it mentions
+  `read_only`, `toolsets`, `enabled_tools`, `disabled_tools` or a likely
+  misspelling of one, however it is quoted;
+- the file sets a `JIRAIYA_MCP_*` variable in an `env` map, where the server
+  does not read it.
+
+The server then exits with status 1 and says why on stderr, even if the
+`JIRAIYA_MCP_*` variables are set, since the file may restrict more than they
+do:
+
+```text
+Error: settings.json cannot be read, so the MCP tool selection it may configure is unknown and the server does not start
+  Caused by: Failed to read settings file: /home/me/.jiraiya/settings.json
+  Caused by: Permission denied (os error 13)
+```
+
+Any other file that does not parse is ignored: its profiles, credentials and
+`mcp` settings have no effect. That includes an empty file and one cut off
+before it names a selection key, so check the warning if tools you meant to
+hide are listed. The server starts, and says so:
+
+- at start-up it logs a warning on stderr (the filter is `RUST_LOG`, otherwise
+  `warn`);
 - `atlassian_auth_status` reports it as `settings_error`, which is absent when
   the file loads or there is none;
 - a call that then fails for want of a profile, instance or credentials, the
@@ -150,6 +180,10 @@ quotes the file, which holds credentials:
 ```text
 Failed to parse settings file: /home/me/.jiraiya/settings.json: invalid type at line 3 column 24
 ```
+
+The tool selection is read once, at start-up. A file that stops loading while
+the server runs leaves the selection as it was, and is ignored and reported in
+the same ways until it loads again.
 
 ## Tool selection
 
@@ -196,19 +230,27 @@ exposed, reports the selection under `mcp_tools` (`read_only`, `toolsets`,
 `enabled_tools`, `disabled_tools`, `exposed` and `total`). With nothing
 configured, both are unchanged.
 
-These stop the server at start-up with an error, so a typo cannot leave a
+These stop the server at start-up with an error, so a mistake cannot leave a
 tool exposed that was meant to be hidden:
 
 - an unknown toolset or tool name;
 - a `JIRAIYA_MCP_READ_ONLY` that is not a boolean;
 - an `mcp` key that looks like a misspelt selection key, such as `readonly`,
   `readOnly`, `toolset` or `allowed_tools`;
-- a `settings.json` that cannot be parsed (a `"read_only": "true"` string, for
-  example) and names one of the four keys.
+- a variable that looks like a misspelt selection variable, such as
+  `JIRAIYA_MCP_READONLY`, or a `_FILE`, `_COMMAND` or `_ENV` form of one, such
+  as `JIRAIYA_MCP_READ_ONLY_FILE` (only the
+  [secrets](secret-commands.md) have those);
+- a selection variable whose value is not UTF-8;
+- a `JIRAIYA_MCP_*` variable in an `env` map of `settings.json`, the base one
+  or a profile's: the selection is never read from those maps;
+- a `settings.json` that cannot be read, or one that does not parse (a
+  `"read_only": "true"` string, for example) and may configure the selection;
+  see [A settings file that cannot be
+  loaded](#a-settings-file-that-cannot-be-loaded).
 
-Any other unreadable `settings.json` is still ignored with a warning (see
-[A settings file that cannot be loaded](#a-settings-file-that-cannot-be-loaded)).
-The variables in the client's `env` block do not depend on the file:
+A variable that is set but blank counts as unset. The variables go in the
+client's `env` block:
 
 ```json
 {
@@ -1304,6 +1346,12 @@ assistant's context, use `jira_read_to_file` or `confluence_read_to_file` (with
   error (exit status 2). Remove the `args` list from the client
   configuration, and set options such as the profile through its `env` block
   (`JIRAIYA_PROFILE`, not `--profile`).
+- **The server exits at once with `settings.json cannot be read`.** The lines
+  under it name the file and what is wrong. Make the file and the directories
+  above it readable, repair the symbolic link, save it as UTF-8, or remove the
+  file. With `cannot be looked for`, set `HOME` in the client's `env` block.
+  See [A settings file that cannot be
+  loaded](#a-settings-file-that-cannot-be-loaded).
 - **Profiles or settings have no effect.** `settings.json` may not load.
   Look for the warning on stderr, or for `settings_error` in
   `atlassian_auth_status`; see

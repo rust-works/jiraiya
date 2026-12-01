@@ -6,10 +6,16 @@ jiraiya is configured through environment variables, with a per-user
 ## `settings.json`
 
 The file lives at `~/.jiraiya/settings.json`. It is optional; a missing file
-means environment variables only. A file that exists but fails to parse
-produces a warning and is then ignored. The warning names the file, the kind of
-mistake and its line and column, never the file's contents. For the MCP server,
-see [A settings file that cannot be
+means environment variables only. A file that exists but cannot be read or
+parsed produces a warning and is then ignored. So does one whose existence
+cannot be told, because a directory above it cannot be searched, and a symbolic
+link that leads nowhere; only a file that is not found is missing. The warning
+names the file and what is wrong (for a parse error, the kind of mistake and
+its line and column), never the file's contents. `auth login` and `auth logout`
+fail instead of changing a file they cannot read.
+
+The MCP server is stricter: it does not start over a file that may restrict its
+tools and cannot be loaded. See [A settings file that cannot be
 loaded](mcp.md#a-settings-file-that-cannot-be-loaded).
 
 ```json
@@ -421,6 +427,9 @@ field is optional.
 | `toolsets`           | Toolsets to expose, e.g. `["jira-core", "confluence-pages"]`        | every tool; `JIRAIYA_MCP_TOOLSETS` overrides it |
 | `enabled_tools`      | Tools to expose by name, in addition to `toolsets`                  | none; `JIRAIYA_MCP_ENABLED_TOOLS` overrides it  |
 | `disabled_tools`     | Tools to hide by name                                               | none; `JIRAIYA_MCP_DISABLED_TOOLS` overrides it |
+
+The tool selection is not read from the `env` maps: a `JIRAIYA_MCP_*` variable
+set in one stops the server.
 
 `log_level` and the tool selection are read once at start-up, so a change needs
 a server restart. `max_response_bytes` is read per tool call. See
