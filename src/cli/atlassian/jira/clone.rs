@@ -88,13 +88,14 @@ pub struct CloneCommand {
 
 impl CloneCommand {
     /// Executes the clone command.
+    // patchcov: coverage ignore reason="process-bound: reads real credentials and opens a real network connection; options and run_clone_command are the tested seams"
     pub async fn execute(self) -> Result<()> {
         let options = self.options()?;
         let (client, _instance_url) = create_client()?;
         let out = run_clone_command(&client, &self.key, &options, self.dry_run).await?;
         print!("{out}");
         Ok(())
-    }
+    } // patchcov: coverage end
 
     /// The clone options the flags give.
     fn options(&self) -> Result<CloneOptions> {
@@ -264,6 +265,23 @@ mod tests {
                 .starts_with("the clone was made, but 1 step(s) failed: link PROJ-10"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn warnings_are_left_out_of_the_output() {
+        let server = MockServer::start().await;
+        mount_plain_clone(&server, 500, 500).await;
+        let options = CloneOptions {
+            set_fields: vec![("Summary".to_string(), "Another".into())],
+            ..CloneOptions::default()
+        };
+
+        let out = run_clone_command(&client(&server), "PROJ-1", &options, true)
+            .await
+            .unwrap();
+
+        assert!(out.contains("summary: Another"), "{out}");
+        assert!(!out.contains("warnings"), "{out}");
     }
 
     #[tokio::test]

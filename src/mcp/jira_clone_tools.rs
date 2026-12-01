@@ -68,7 +68,7 @@ impl JiraCloneParams {
             .iter()
             .flatten()
             .map(|(name, value)| Ok((name.clone(), serde_norway::to_value(value)?)))
-            .collect::<Result<_>>()?;
+            .collect::<Result<_>>()?; // patchcov: coverage ignore-line reason="a JSON value always converts to YAML"
         Ok(CloneOptions {
             summary: self.summary.clone(),
             summary_prefix: self.summary_prefix.clone(),
@@ -208,6 +208,24 @@ mod tests {
 
         assert!(yaml.contains("dry_run: true"), "{yaml}");
         assert!(yaml.contains("inward: <clone of PROJ-1>"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn the_warnings_are_in_the_result() {
+        let server = MockServer::start().await;
+        mount_plain_clone(&server, 500, 500).await;
+
+        let yaml = jira_clone_yaml(
+            &client(&server),
+            &params(serde_json::json!({
+                "key": "PROJ-1", "dry_run": true, "custom_fields": {"Summary": "Another"}
+            })),
+        )
+        .await
+        .unwrap();
+
+        assert!(yaml.contains("warnings:"), "{yaml}");
+        assert!(yaml.contains("summary: Another"), "{yaml}");
     }
 
     #[tokio::test]
