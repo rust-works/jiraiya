@@ -29,6 +29,6 @@ cargo test --all-features
 echo "✅ Tests passed!"
 
 echo "📚 Building documentation..."
-cargo doc --no-deps --document-private-items --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --all-features
 
 echo "✅ All checks passed! 🎉"
