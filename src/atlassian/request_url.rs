@@ -1170,7 +1170,7 @@ mod builder_tests {
             sends!(
                 s,
                 api.update_page_comment(RAW, kind, &adf, None),
-                format!("GET {comment}?body-format=atlas_doc_format")
+                format!("GET {comment}")
             );
             sends!(
                 s,
@@ -1181,7 +1181,7 @@ mod builder_tests {
         sends!(
             s,
             api.set_inline_comment_resolved(RAW, true),
-            format!("GET /wiki/api/v2/inline-comments/{ENC}?body-format=atlas_doc_format")
+            format!("GET /wiki/api/v2/inline-comments/{ENC}")
         );
 
         for bad in BAD {
