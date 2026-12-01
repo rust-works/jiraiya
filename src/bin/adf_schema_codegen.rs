@@ -25,6 +25,10 @@
 //! cargo run --bin adf-schema-codegen -- --check
 //! ```
 //!
+//! `cargo test` runs the same check on the committed files
+//! (`committed_generated_rs_matches_committed_schema_and_provenance`), so a
+//! stale `generated.rs` fails the test suite everywhere it runs.
+//!
 //! [#732]: https://github.com/rust-works/omni-dev/issues/732
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -51,6 +55,10 @@ struct Provenance {
     tarball_sha256: String,
     full_json_sha256: String,
 }
+
+/// The command that regenerates `generated.rs`, named in every message that
+/// reports it stale.
+const REGENERATE_COMMAND: &str = "cargo run --bin adf-schema-codegen";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -111,8 +119,11 @@ fn run(cli: &Cli, stderr: &mut dyn std::io::Write) -> Result<bool> {
     let computed_sha = hex_encode(&Sha256::digest(&full_json_bytes));
     if computed_sha != provenance.full_json_sha256 {
         return Err(anyhow!(
-            "{} SHA-256 mismatch: computed {computed_sha}, provenance says {}",
+            "{} SHA-256 mismatch: computed {computed_sha}, {} says {}; \
+             set its `full_json_sha256` to the computed value, then run \
+             `{REGENERATE_COMMAND}` and commit",
             cli.full_json.display(),
+            cli.provenance.display(),
             provenance.full_json_sha256,
         ));
     }
@@ -132,14 +143,15 @@ fn run(cli: &Cli, stderr: &mut dyn std::io::Write) -> Result<bool> {
         } else {
             writeln!(
                 stderr,
-                "adf-schema-codegen: {} is out of date with respect to {}",
+                "adf-schema-codegen: {} is out of date with respect to {} and {}",
                 cli.output.display(),
                 cli.full_json.display(),
+                cli.provenance.display(),
             )
             .context("writing --check failure hint")?;
             writeln!(
                 stderr,
-                "hint: run `cargo run --bin adf-schema-codegen` to regenerate, then commit."
+                "hint: run `{REGENERATE_COMMAND}` to regenerate, then commit."
             )
             .context("writing --check failure hint")?;
             Ok(false)
@@ -563,5 +575,121 @@ mod tests {
         let _ = classify(Ok(true));
         let _ = classify(Ok(false));
         let _ = classify(Err(anyhow!("boom")));
+    }
+
+    // -------------------------------------------------------------------------
+    // The committed generated.rs against the committed schema and provenance
+    // (jiraiya #434). Without this, a refresh that updates `full.json` or
+    // `provenance.json` but forgets to regenerate passes CI.
+    // -------------------------------------------------------------------------
+
+    const FULL_JSON: &str = "assets/adf-schema/full.json";
+    const PROVENANCE: &str = "assets/adf-schema/provenance.json";
+    const GENERATED: &str = "src/atlassian/adf_schema/generated.rs";
+
+    /// Run `--check` on the schema, provenance and generated file under
+    /// `root`, laid out as in this repository. On failure, returns `--check`'s
+    /// hint or the error, each of which names what to run.
+    fn check_snapshot(root: &Path) -> std::result::Result<(), String> {
+        let cli = Cli {
+            full_json: root.join(FULL_JSON),
+            provenance: root.join(PROVENANCE),
+            output: root.join(GENERATED),
+            check: true,
+        };
+        let mut stderr: Vec<u8> = Vec::new();
+        match run(&cli, &mut stderr) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(String::from_utf8_lossy(&stderr).into_owned()),
+            Err(e) => Err(format!("adf-schema-codegen: {e:#}")),
+        }
+    }
+
+    /// Copy the committed schema, provenance and generated file into a fresh
+    /// directory with the same layout.
+    fn copy_committed_snapshot() -> tempfile::TempDir {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        for rel in [FULL_JSON, PROVENANCE, GENERATED] {
+            let to = dir.path().join(rel);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(root.join(rel), &to).unwrap();
+        }
+        dir
+    }
+
+    /// Set the string field `key` of the copied `provenance.json`.
+    fn set_provenance(root: &Path, key: &str, value: &str) {
+        let path = root.join(PROVENANCE);
+        let mut provenance: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        provenance[key] = Value::String(value.to_string());
+        fs::write(&path, serde_json::to_vec_pretty(&provenance).unwrap()).unwrap();
+    }
+
+    /// Append a newline to the copied `full.json`, changing its bytes but not
+    /// its schema, and return its new SHA-256.
+    fn touch_full_json(root: &Path) -> String {
+        let path = root.join(FULL_JSON);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+        hex_encode(&Sha256::digest(&bytes))
+    }
+
+    /// The check on `root` fails, and its message names the regenerate
+    /// command. Returns the message.
+    fn assert_stale(root: &Path) -> String {
+        let msg = check_snapshot(root).expect_err("a stale generated.rs must fail the check");
+        let command = format!("`{REGENERATE_COMMAND}`");
+        assert!(msg.contains(&command), "no {command} in: {msg}");
+        msg
+    }
+
+    #[test]
+    fn committed_generated_rs_matches_committed_schema_and_provenance() {
+        let result = check_snapshot(Path::new(env!("CARGO_MANIFEST_DIR")));
+        assert!(result.is_ok(), "{}", result.unwrap_err());
+    }
+
+    #[test]
+    fn copied_snapshot_passes_the_check() {
+        // The stale cases below start from this copy, so each failure is the
+        // edit's doing, not the copy's.
+        let dir = copy_committed_snapshot();
+        assert_eq!(check_snapshot(dir.path()), Ok(()));
+    }
+
+    #[test]
+    fn check_fails_when_the_provenance_version_changes() {
+        let dir = copy_committed_snapshot();
+        set_provenance(dir.path(), "version", "0.0.0");
+        let msg = assert_stale(dir.path());
+        assert!(msg.contains("out of date"), "{msg}");
+        assert!(msg.contains("provenance.json"), "{msg}");
+    }
+
+    #[test]
+    fn check_fails_when_the_provenance_tarball_sha_changes() {
+        let dir = copy_committed_snapshot();
+        set_provenance(dir.path(), "tarball_sha256", &"0".repeat(64));
+        assert!(assert_stale(dir.path()).contains("out of date"));
+    }
+
+    #[test]
+    fn check_fails_when_full_json_and_its_provenance_hash_change() {
+        let dir = copy_committed_snapshot();
+        let sha = touch_full_json(dir.path());
+        set_provenance(dir.path(), "full_json_sha256", &sha);
+        assert!(assert_stale(dir.path()).contains("out of date"));
+    }
+
+    #[test]
+    fn check_fails_when_full_json_changes_without_its_provenance_hash() {
+        let dir = copy_committed_snapshot();
+        let sha = touch_full_json(dir.path());
+        let msg = assert_stale(dir.path());
+        assert!(msg.contains("SHA-256 mismatch"), "{msg}");
+        assert!(msg.contains(&sha), "{msg}");
+        assert!(msg.contains("full_json_sha256"), "{msg}");
     }
 }

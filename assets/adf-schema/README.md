@@ -50,6 +50,13 @@ Source artefacts for the code-generated ADF schema table (issue #732).
 7. Commit `full.json`, `provenance.json`, `generated.rs`, and the runtime
    provenance constants together.
 
-The generator is also CI-checkable: `cargo run --bin adf-schema-codegen --
---check` exits non-zero if the committed `generated.rs` is out of date with
-respect to the vendored `full.json`.
+`cargo test` checks the result: the test
+`committed_generated_rs_matches_committed_schema_and_provenance` in
+`src/bin/adf_schema_codegen.rs` renders `generated.rs` from the committed
+`full.json` and `provenance.json` and fails, naming
+`cargo run --bin adf-schema-codegen`, if the committed file differs. The same
+check runs standalone with `cargo run --bin adf-schema-codegen -- --check`,
+which exits non-zero when `generated.rs` is out of date. The comparison is
+byte for byte, so `full.json` (`assets/adf-schema/.gitattributes`) and
+`generated.rs` (`src/atlassian/adf_schema/.gitattributes`) never have their
+line endings converted.
