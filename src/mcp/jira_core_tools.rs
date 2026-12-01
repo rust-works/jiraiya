@@ -200,7 +200,9 @@ pub struct JiraCreateParams {
     /// fields such as `Parent` (sent as `{"key": ...}`), and an account ID
     /// (or `{name, account_id}` as `jira_read` gives it; a list of them for a
     /// multi-user field) for user-valued custom fields (sent as
-    /// `{"accountId": ...}`; a display name is refused, never looked up). Use this for fields
+    /// `{"accountId": ...}`; a display name is refused, never looked up), and a
+    /// version's name or ID for a version picker (sent as `{"id": ...}`; a
+    /// name the screen does not list is refused). Use this for fields
     /// a project requires at create time — without them JIRA rejects the
     /// create with HTTP 400. To change fields after creation use `jira_edit`.
     /// The description belongs in `description`: a `Description` entry here
@@ -303,7 +305,9 @@ pub struct JiraEditParams {
     /// `{"key": ...}`), user-valued custom fields (user pickers) an account
     /// ID or `{name, account_id}` as `jira_read` gives it (becomes
     /// `{"accountId": ...}`; a list of them for a multi-user field; a display
-    /// name is refused, never looked up). Rich-text fields (e.g. Acceptance Criteria) take JFM
+    /// name is refused, never looked up), version pickers a version's name or
+    /// ID (becomes `{"id": ...}`; a name the screen does not list is refused).
+    /// Rich-text fields (e.g. Acceptance Criteria) take JFM
     /// markdown (auto-converted to ADF; the empty string `""` clears the
     /// field) or a raw ADF document object (`{"type": "doc", ...}`) which is
     /// validated and forwarded as-is.
@@ -341,7 +345,8 @@ pub struct JiraTransitionParams {
     /// id) → value. Values are coerced to the API shape the same way
     /// `jira_edit`'s `fields` are (select/option → option string, arrays a
     /// string array, number/date the bare scalar, a user-valued custom field
-    /// an account ID). Names resolve against the transition's screen fields.
+    /// an account ID, a version picker a version's name or ID). Names resolve
+    /// against the transition's screen fields.
     #[serde(default)]
     pub custom_fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     /// If true, returns the available transitions without applying one.
@@ -1741,7 +1746,8 @@ impl JiraiyaServer {
         description = "Set arbitrary fields on an existing JIRA issue by field display name or \
                        canonical id — labels, selects, story points, dates, rich-text custom \
                        fields (e.g. Acceptance Criteria), parent, user-valued custom fields (by \
-                       account ID, never a display name), and other editable fields. \
+                       account ID, never a display name), version pickers (by name or ID), and \
+                       other editable fields. \
                        Names are resolved against the issue's edit screen and values coerced to \
                        the API shape, so pass natural values: `{\"Labels\": [\"a\", \"b\"], \
                        \"Story Points\": 8, \"Acceptance Criteria\": \"- one\\n- two\"}`. String \
@@ -3557,6 +3563,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_jira_create_sets_a_version_picker_by_name() {
+        // Issue #404: the name is resolved on the create screen and the
+        // version sent by ID.
+        let server = MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({"customfield_30": version_picker_meta()}),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_json(serde_json::json!({
+                "fields": {
+                    "project": {"key": "PROJ"},
+                    "issuetype": {"name": "Task"},
+                    "summary": "A task",
+                    "customfield_30": {"id": "10200"}
+                }
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100",
+                "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let params = JiraCreateParams {
+            description_path: None,
+            document_path: None,
+            document: None,
+            project: Some("PROJ".to_string()),
+            summary: Some("A task".to_string()),
+            description: None,
+            issue_type: Some("Task".to_string()),
+            custom_fields: Some(std::collections::BTreeMap::from([(
+                "Target version".to_string(),
+                serde_json::json!("1.0"),
+            )])),
+            dry_run: false,
+        };
+        let yaml = run_jira_create(&client, &params).await.unwrap();
+        assert!(yaml.contains("PROJ-100"));
+    }
+
+    #[tokio::test]
     async fn run_jira_create_from_a_sub_task_document_sends_its_parent() {
         // Issue #182: a document read from a sub-task names its parent. It
         // is read from the site it is created on (issue #291: from another,
@@ -5322,6 +5378,64 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("- customfield_10016"), "got: {out}");
+    }
+
+    /// A version picker as an edit or create screen gives it (issue #404).
+    fn version_picker_meta() -> serde_json::Value {
+        serde_json::json!({
+            "name": "Target version",
+            "schema": {
+                "type": "version",
+                "custom": "com.atlassian.jira.plugin.system.customfieldtypes:version"
+            },
+            "allowedValues": [
+                {"id": "10200", "name": "1.0"},
+                {"id": "10201", "name": "2.0"}
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_sets_a_version_picker_by_name_or_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {"customfield_30": version_picker_meta()}
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        for (value, id) in [
+            (serde_json::json!("2.0"), "10201"),
+            (serde_json::json!(10200), "10200"),
+            (serde_json::json!({"id": "10201", "name": "2.0"}), "10201"),
+        ] {
+            let put = Mock::given(method("PUT"))
+                .and(path("/rest/api/3/issue/PROJ-1"))
+                .and(body_json(serde_json::json!({
+                    "fields": {"customfield_30": {"id": id}}
+                })))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let fields = edit_fields(&[("Target version", value)]);
+            run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, false)
+                .await
+                .unwrap();
+            drop(put);
+        }
+
+        // A name the screen does not list is refused before the update.
+        let fields = edit_fields(&[("Target version", serde_json::json!("3.0"))]);
+        let err = run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"3.0\" is not one of its options"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

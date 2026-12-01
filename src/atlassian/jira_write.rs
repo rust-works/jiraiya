@@ -1677,6 +1677,72 @@ mod tests {
         );
     }
 
+    // ── version pickers (issue #404) ──────────────────────────
+
+    /// The test issue with the version picker `Target version` at `1.0`.
+    fn issue_with_version() -> JiraIssue {
+        let mut issue = issue();
+        issue.custom_fields.push(custom(
+            "customfield_30",
+            "Target version",
+            serde_json::json!({
+                "self": "https://example.atlassian.net/rest/api/3/version/10200",
+                "id": "10200",
+                "name": "1.0",
+                "archived": false,
+                "released": false
+            }),
+        ));
+        issue
+    }
+
+    #[tokio::test]
+    async fn a_read_document_with_a_version_picker_writes_back_unchanged() {
+        let server = MockServer::start().await;
+        let current = issue_with_version();
+        let rendered = crate::atlassian::document::issue_to_jfm_document(&current, SITE)
+            .unwrap()
+            .render()
+            .unwrap();
+        let doc = JiraDocument::parse(&rendered).unwrap();
+        let plan = plan_against(&server, &doc, &current).await;
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_changed_version_picker_is_sent_by_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "customfield_30": {"name": "Target version", "schema": {"type": "version",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:version"},
+                        "allowedValues": [
+                            {"id": "10200", "name": "1.0"},
+                            {"id": "10201", "name": "2.0"}
+                        ]}
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let doc = document(
+            &format!("{UNCHANGED}custom_fields:\n  Target version: '2.0'\n"),
+            "Body\n",
+        );
+        let plan = plan_against(&server, &doc, &issue_with_version()).await;
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(
+            plan.fields,
+            BTreeMap::from([(
+                "customfield_30".to_string(),
+                serde_json::json!({"id": "10201"})
+            )])
+        );
+    }
+
     // ── setting user-valued custom fields (issue #374) ────────
 
     /// Mounts an edit screen with the user picker `Reviewer` and the
@@ -2304,6 +2370,7 @@ mod tests {
                 ..EditMetaSchema::default()
             },
             allowed_values: Vec::new(),
+            allowed_options: Vec::new(),
             required: false,
         };
         let mut editmeta = Some(EditMeta {

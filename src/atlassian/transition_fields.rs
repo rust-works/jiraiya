@@ -159,6 +159,7 @@ mod tests {
                         ..EditMetaSchema::default()
                     },
                     allowed_values: Vec::new(),
+                    allowed_options: Vec::new(),
                     required: false,
                 },
             );

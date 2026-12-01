@@ -16,6 +16,7 @@ use crate::atlassian::account_id::{is_account_id, not_an_account_id, ACCOUNT_ID_
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::document::CustomFieldSection;
+use crate::atlassian::jira_bulk_edit::pick_option;
 use crate::atlassian::jira_label::check_label;
 use crate::atlassian::jira_types::{EditMeta, EditMetaField};
 
@@ -31,7 +32,8 @@ use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
 ///   rich-text fields take JFM. Array fields take a YAML sequence or a
 ///   comma-separated string (elements trimmed, empties dropped); a label
 ///   cannot contain spaces. A user-valued custom field takes an account ID
-///   (a list of them for a multi-user field), never a display name.
+///   (a list of them for a multi-user field), never a display name. A
+///   version picker takes a version's name or ID and is sent as `{"id"}`.
 /// - **Sections** must reference rich-text fields; their markdown is
 ///   converted to validated ADF via [`markdown_to_validated_adf`].
 ///
@@ -317,7 +319,7 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
         return true;
     }
     match field.schema.kind.as_str() {
-        "option" | "issuelink" | "string" | "number" | "date" | "datetime" => true,
+        "option" | "issuelink" | "string" | "number" | "date" | "datetime" | "version" => true,
         "array" => matches!(
             field.schema.items.as_deref(),
             None | Some("string" | "option" | "component" | "version")
@@ -336,7 +338,8 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// field takes `YYYY-MM-DD`, a datetime field a date and time with an offset
 /// (sent in JIRA's own form), and text and option fields take it as written.
 /// A labels field rejects a label containing whitespace, as JIRA would. A
-/// user-valued custom field takes account IDs; see [`user_value`].
+/// user-valued custom field takes account IDs; see [`user_value`]. A version
+/// picker takes a version's name or ID; see [`version_value`].
 fn scalar_to_api_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
@@ -404,6 +407,7 @@ fn scalar_to_api_value(
         },
         ("date", _) => date_value(value, field),
         ("datetime", _) => datetime_value(value, field),
+        ("version", _) => version_value(value, field, id),
         ("string", _) => yaml_to_json(value),
         ("user", _) => Err(anyhow!(
             "Unsupported field type 'user' for '{}'; only user-valued custom fields can be set \
@@ -413,10 +417,78 @@ fn scalar_to_api_value(
             field.name
         )),
         (other, _) => Err(anyhow!(
-            "Unsupported field type '{other}' for '{}'; custom field writes currently support option, textfield, number, date, issue-link, user (by account ID), and arrays of options, strings/labels, components, versions, or users",
+            "Unsupported field type '{other}' for '{}'; custom field writes currently support option, textfield, number, date, issue-link, user (by account ID), version (by name or ID), and arrays of options, strings/labels, components, versions, or users",
             field.name
         )),
     }
+}
+
+/// A version picker's value, `{"id": ...}`: the version a name (exact, then
+/// in any case) or an ID names among those the screen lists
+/// ([`EditMetaField::allowed_options`]).
+///
+/// The value is text, a number, or a mapping with an `id` or a `name` (a read
+/// of the issue gives the whole version, which has both; the `id` decides).
+/// Null or empty text clears the field. A name the screen does not list is
+/// refused, naming the versions it does. An all-digit ID it does not list is
+/// sent as written, for Jira to judge: the meta can leave out archived
+/// versions.
+fn version_value(
+    value: &serde_norway::Value,
+    field: &EditMetaField,
+    id: &str,
+) -> Result<serde_json::Value> {
+    use serde_norway::Value as Y;
+    let text = |v: &Y| match v {
+        Y::String(s) => Some(s.trim().to_string()),
+        Y::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    let mapping = match value {
+        Y::Mapping(mapping) => Some(mapping.clone()),
+        Y::String(s) => match flow_collection(s) {
+            Some(Y::Mapping(mapping)) => Some(mapping),
+            _ => None,
+        },
+        _ => None,
+    };
+    let given = match (&mapping, value) {
+        (Some(mapping), _) => {
+            let entry = |key: &str| mapping.get(key).and_then(text).filter(|s| !s.is_empty());
+            entry("id").or_else(|| entry("name")).ok_or_else(|| {
+                anyhow!(
+                    "expected a version's name or ID, or a mapping with an `id` or a `name`,                      for version field '{}'",
+                    field.name
+                )
+            })?
+        }
+        (None, Y::Null) => return Ok(serde_json::Value::Null),
+        (None, other) => text(other).ok_or_else(|| {
+            anyhow!(
+                "expected a version's name or ID for version field '{}'",
+                field.name
+            )
+        })?,
+    };
+    if given.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    let options = &field.allowed_options;
+    let digits = given.bytes().all(|b| b.is_ascii_digit());
+    let listed = options.iter().any(|o| o.id == given || o.name == given);
+    if digits && !listed {
+        return Ok(serde_json::json!({ "id": given }));
+    }
+    if options.is_empty() {
+        bail!(
+            "Field '{}' ({id}): the screen lists no versions for it, so give the version's \
+             numeric ID in place of \"{given}\"",
+            field.name
+        );
+    }
+    let version = pick_option(&given, options)
+        .with_context(|| format!("Field '{}' ({id}) takes one of its versions", field.name))?;
+    Ok(serde_json::json!({ "id": version }))
 }
 
 /// Which user-valued custom field `field` is, if it is one.
@@ -978,6 +1050,7 @@ pub fn merge_set_field_overrides(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::jira_bulk::BulkFieldOption;
     use crate::atlassian::jira_types::{EditMetaField, EditMetaSchema};
 
     fn meta(entries: &[(&str, &str, &str, Option<&str>)]) -> EditMeta {
@@ -993,6 +1066,7 @@ mod tests {
                         ..EditMetaSchema::default()
                     },
                     allowed_values: Vec::new(),
+                    allowed_options: Vec::new(),
                     required: false,
                 },
             );
@@ -1010,6 +1084,7 @@ mod tests {
                 name: name.to_string(),
                 schema,
                 allowed_values: Vec::new(),
+                allowed_options: Vec::new(),
                 required: false,
             },
         );
@@ -1029,6 +1104,7 @@ mod tests {
                     ..EditMetaSchema::default()
                 },
                 allowed_values: allowed.iter().map(|v| (*v).to_string()).collect(),
+                allowed_options: Vec::new(),
                 required: false,
             },
         );
@@ -1047,6 +1123,7 @@ mod tests {
             ("date", None, true),
             ("datetime", None, true),
             ("issuelink", None, true),
+            ("version", None, true),
             ("array", None, true),
             ("array", Some("string"), true),
             ("array", Some("component"), true),
@@ -1070,6 +1147,7 @@ mod tests {
                     "number" => serde_norway::Value::Number(1.into()),
                     "date" => serde_norway::Value::String("2026-12-24".to_string()),
                     "datetime" => serde_norway::Value::String("2026-12-24T10:00Z".to_string()),
+                    "version" => serde_norway::Value::String("10000".to_string()),
                     _ => serde_norway::Value::String("PROJ-1".to_string()),
                 };
                 scalar_to_api_value(&value, field, "f").unwrap();
@@ -2772,6 +2850,7 @@ content:
                     ..EditMetaSchema::default()
                 },
                 allowed_values: Vec::new(),
+                allowed_options: Vec::new(),
                 required: false,
             },
         );
@@ -3008,6 +3087,163 @@ content:
             user_without_account_id_warning("Reviewer"),
             "`Reviewer` names a user without an account ID, and a user is not looked up by \
              display name; give the account ID in `account_id`. The document's value was skipped"
+        );
+    }
+
+    // ── version pickers (issue #404) ──────────────────────────
+
+    const VERSION_PICKER: &str = "com.atlassian.jira.plugin.system.customfieldtypes:version";
+
+    /// A screen with the single version picker `Target version` offering
+    /// `versions` as `(id, name)`.
+    fn version_meta(versions: &[(&str, &str)]) -> EditMeta {
+        let mut meta = meta_with_schema(
+            "customfield_30",
+            "Target version",
+            EditMetaSchema {
+                kind: "version".to_string(),
+                custom: Some(VERSION_PICKER.to_string()),
+                ..EditMetaSchema::default()
+            },
+        );
+        let field = meta.fields.get_mut("customfield_30").unwrap();
+        field.allowed_values = versions
+            .iter()
+            .map(|(_, name)| (*name).to_string())
+            .collect();
+        field.allowed_options = versions
+            .iter()
+            .map(|(id, name)| BulkFieldOption {
+                id: (*id).to_string(),
+                name: (*name).to_string(),
+            })
+            .collect();
+        meta
+    }
+
+    fn resolve_version(meta: &EditMeta, value: serde_norway::Value) -> Result<serde_json::Value> {
+        let scalars = BTreeMap::from([("Target version".to_string(), value)]);
+        resolve_custom_fields(&scalars, &[], meta)
+            .map(|mut out| out.remove("customfield_30").unwrap())
+    }
+
+    fn text(s: &str) -> serde_norway::Value {
+        serde_norway::Value::String(s.to_string())
+    }
+
+    #[test]
+    fn version_picker_takes_a_name_or_an_id_and_sends_the_id() {
+        let meta = version_meta(&[("10200", "1.0"), ("10201", "2.0 beta")]);
+        let id = |v| resolve_version(&meta, v).unwrap();
+        assert_eq!(id(text("1.0")), serde_json::json!({"id": "10200"}));
+        assert_eq!(id(text(" 2.0 Beta ")), serde_json::json!({"id": "10201"}));
+        assert_eq!(id(text("10201")), serde_json::json!({"id": "10201"}));
+        assert_eq!(
+            id(serde_norway::Value::Number(10200.into())),
+            serde_json::json!({"id": "10200"})
+        );
+    }
+
+    #[test]
+    fn version_picker_takes_a_mapping_as_a_read_gives_it() {
+        let meta = version_meta(&[("10200", "1.0"), ("10201", "2.0")]);
+        let id =
+            |yaml: &str| resolve_version(&meta, serde_norway::from_str(yaml).unwrap()).unwrap();
+        // A read gives the whole version; its ID decides.
+        assert_eq!(
+            id(
+                "{self: 'https://example.atlassian.net/rest/api/3/version/10201', id: '10201', \
+                name: '1.0', archived: false, released: false}"
+            ),
+            serde_json::json!({"id": "10201"})
+        );
+        assert_eq!(id("{id: 10200}"), serde_json::json!({"id": "10200"}));
+        assert_eq!(id("{name: '2.0'}"), serde_json::json!({"id": "10201"}));
+        // The same written as --set-field text.
+        assert_eq!(
+            resolve_version(&meta, text("{name: '2.0'}")).unwrap(),
+            serde_json::json!({"id": "10201"})
+        );
+        let err = resolve_version(&meta, serde_norway::from_str("{key: x}").unwrap()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("a mapping with an `id` or a `name`"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn version_picker_clears_on_null_or_empty_text() {
+        let meta = version_meta(&[("10200", "1.0")]);
+        for value in [serde_norway::Value::Null, text(""), text("  ")] {
+            assert_eq!(
+                resolve_version(&meta, value).unwrap(),
+                serde_json::Value::Null
+            );
+        }
+    }
+
+    #[test]
+    fn version_picker_refuses_a_name_the_screen_does_not_list() {
+        let meta = version_meta(&[("10200", "1.0"), ("10201", "2.0")]);
+        let err = resolve_version(&meta, text("3.0")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Field 'Target version' (customfield_30) takes one of its versions"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(
+                r#""3.0" is not one of its options: "1.0" (id: 10200), "2.0" (id: 10201)"#
+            ),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn version_picker_asks_for_the_id_when_two_versions_share_a_name() {
+        let meta = version_meta(&[("10200", "1.0"), ("10201", "1.0")]);
+        let err = resolve_version(&meta, text("1.0")).unwrap_err();
+        assert!(
+            format!("{err:#}")
+                .contains("more than one of its options is called \"1.0\" (10200, 10201)"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn version_picker_sends_an_unlisted_id_for_jira_to_judge() {
+        // The meta can leave out archived versions.
+        let meta = version_meta(&[("10200", "1.0")]);
+        assert_eq!(
+            resolve_version(&meta, text("10209")).unwrap(),
+            serde_json::json!({"id": "10209"})
+        );
+    }
+
+    #[test]
+    fn version_picker_without_listed_versions_takes_only_an_id() {
+        let meta = version_meta(&[]);
+        assert_eq!(
+            resolve_version(&meta, text("10200")).unwrap(),
+            serde_json::json!({"id": "10200"})
+        );
+        let err = resolve_version(&meta, text("1.0")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(
+                "the screen lists no versions for it, so give the version's numeric ID in place \
+                 of \"1.0\""
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn version_picker_refuses_a_list() {
+        let meta = version_meta(&[("10200", "1.0")]);
+        let err = resolve_version(&meta, serde_norway::from_str("[a, b]").unwrap()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expected a version's name or ID for version field"),
+            "{err:#}"
         );
     }
 }

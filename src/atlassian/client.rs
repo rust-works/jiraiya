@@ -588,12 +588,14 @@ fn edit_meta_from_raw_fields(
         .into_iter()
         .map(|(id, field)| {
             let allowed_values = field.allowed_value_strings();
+            let allowed_options = field.allowed_options();
             (
                 id,
                 EditMetaField {
                     name: field.name.unwrap_or_default(),
                     schema: field.schema.into(),
                     allowed_values,
+                    allowed_options,
                     required: field.required,
                 },
             )
@@ -2127,6 +2129,49 @@ mod tests {
         // `required` is read where the meta gives it, and is `false` otherwise.
         assert!(meta.fields["parent"].required);
         assert!(!description.required);
+    }
+
+    #[tokio::test]
+    async fn get_editmeta_keeps_the_ids_of_the_allowed_values() {
+        // Issue #404: a version picker's versions, by ID and name.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "fields": {
+                        "customfield_30": {
+                            "name": "Target version",
+                            "schema": {
+                                "type": "version",
+                                "custom": "com.atlassian.jira.plugin.system.customfieldtypes:version"
+                            },
+                            "allowedValues": [
+                                {"id": "10200", "name": "1.0", "archived": false},
+                                {"id": "10201", "value": "2.0"},
+                                {"id": "10202"},
+                                {"name": "no ID"}
+                            ]
+                        }
+                    }
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let meta = client.get_editmeta("PROJ-1").await.unwrap();
+        let field = &meta.fields["customfield_30"];
+        assert_eq!(field.allowed_values, vec!["1.0", "2.0", "no ID"]);
+        let options: Vec<_> = field
+            .allowed_options
+            .iter()
+            .map(|o| (o.id.as_str(), o.name.as_str()))
+            .collect();
+        assert_eq!(
+            options,
+            [("10200", "1.0"), ("10201", "2.0"), ("10202", "10202")]
+        );
     }
 
     #[tokio::test]
