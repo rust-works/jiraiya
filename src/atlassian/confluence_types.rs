@@ -863,14 +863,6 @@ pub(crate) struct ConfluenceSystemInfo {
     pub(crate) default_time_zone: Option<String>,
 }
 
-/// `GET /wiki/rest/api/content/{id}?status=any`, read for what the content is.
-#[derive(Deserialize)]
-pub(crate) struct ConfluenceContentTypeResponse {
-    /// `page`, `folder`, `blogpost`, `whiteboard`, ...
-    #[serde(rename = "type")]
-    pub(crate) content_type: String,
-}
-
 /// An entry of a v2 blog post listing.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceBlogPostEntry {
@@ -2090,8 +2082,9 @@ pub enum CrossSpaceMove {
     Allow,
 }
 
-/// `GET /wiki/rest/api/content/{id}?expand=space&status=any`: what a move
-/// reads about a page, folder or other content item it names.
+/// `GET /wiki/rest/api/content/{id}?expand=space&status=any`: what is read
+/// about a page, folder or other content item whatever it is, as for the two a
+/// move names.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceContentSpaceResponse {
     /// `page`, `folder`, `blogpost`, `whiteboard`, ...
