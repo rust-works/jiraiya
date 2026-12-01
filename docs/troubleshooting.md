@@ -57,7 +57,8 @@ If you believe they are already set:
 
 `jiraiya auth login` refuses to save while `ATLASSIAN_API_TOKEN` or
 `ATLASSIAN_PAT` (or a `_FILE` or `_COMMAND` form) is exported in the
-environment: unset it first.
+environment: unset it first. `jiraiya --profile <name> auth login` does not
+refuse, because `--profile` ignores those variables.
 
 ## Instance URL refused
 

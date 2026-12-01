@@ -112,7 +112,8 @@ JIRAIYA_PROFILE=work jiraiya confluence search --space ENG
 - **Unknown profile is an error.** A typo fails before any request:
   `unknown profile 'wrok'; known profiles: personal, work`.
 - **Populating.** `jiraiya --profile work auth login` writes to
-  `profiles.work.env`, exactly where a later `--profile work` looks.
+  `profiles.work.env`, exactly where a later `--profile work` looks. An
+  exported token does not block it, as `--profile` does not read one.
   `auth logout` removes credentials from the active profile only.
 
 The MCP server's Jira and Confluence tools take a `profile` parameter that
