@@ -849,11 +849,13 @@ These behave as the CLI does:
   even when the task or the wait failed, so a retry does not copy the tree
   twice; `wait: false` returns only `task_id`, and
   `confluence_long_task_status` reads the task later.
-- `confluence_move` refuses a target in another space, and moves nothing,
-  unless `allow_cross_space` is true. The result names the page's `space_key`,
-  and `previous_space_key` when the move changed it. It succeeds once the page
-  has moved: if the new position cannot be read back, the result carries a
-  `warning` instead of those fields.
+- `confluence_move` moves a page or a folder, with everything under it, under
+  or beside a page or folder (`page_id` takes either). It refuses a target in
+  another space, and moves nothing, unless `allow_cross_space` is true; it also
+  refuses a blog post, or content in the trash, as either of the two. It has no
+  `dry_run`. The result names the `space_key`, and `previous_space_key` when the
+  move changed it. It succeeds once the move has happened: if the new position
+  cannot be read back, the result carries a `warning` instead of those fields.
 - `confluence_attachment_update` keeps the attachment's comment (shown as its
   description) unless `comment` is given; an empty one clears it.
 - `confluence_attachment_delete` moves the attachment to the trash. One that is

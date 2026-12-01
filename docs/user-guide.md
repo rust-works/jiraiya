@@ -1743,14 +1743,28 @@ and so is a parent that does not exist, is trashed or archived, or is in another
 space. A write that changes a page's title checks it the same way. See
 [page titles](specs/jfm.md#page-titles).
 
-`move` puts the page in the target's space, whatever the position: the target
-is its new parent with `append`, and its sibling with `before` and `after`. The
-target can be a page or a folder. Moving a page to another space changes its
-permissions, URL and search scope, so a target in another space is refused,
-and nothing is moved, unless `--allow-cross-space` is passed. To move a page to
-the top of another space, give that space's home page as the target. The output
-names the page's `space_key`, and `previous_space_key` when the move changed
-it.
+`move` moves a page or a [folder](#folders), with everything under it. The
+target is a page or a folder too: the new parent with `append`, and a sibling
+with `before` and `after`. What moves goes to the target's space, whatever the
+position. Moving to another space changes permissions, URLs and search scope,
+so a target in another space is refused, and nothing is moved, unless
+`--allow-cross-space` is passed. To move a page or folder to the top of another
+space, give that space's home page as the target. With `before` or `after` and
+a target that has no parent, such as the home page, what moves ends up at the
+top level of the space, beside the target rather than under it.
+
+The output gives the `id`, `title`, `space_key`, `parent_id` and `ancestors` of
+what moved, and `previous_space_key` when the move changed its space. At the top
+level it has no `parent_id`, and `ancestors` is empty. Once the move has
+happened the command succeeds: if the new position cannot be read back, the
+output carries a `warning` instead of those fields.
+
+A blog post cannot be moved or be a target, nor can content in the trash
+(restore it first): jiraiya refuses both without sending the move. Confluence
+itself refuses a move of something into itself or under what it holds, and one
+into a space where its title is already taken (rename it first); the error gives
+Confluence's reason, and nothing is moved. `move` has no `--dry-run` and asks no
+question.
 
 `copy` copies one page under a parent page or folder (`--parent`), or to the top
 level of a space (`--space`), and prints the title of the new page, which
@@ -2094,6 +2108,7 @@ jiraiya confluence folder create --space ENG --title "Release notes"         # p
 jiraiya confluence folder create --space ENG --title "2026" --parent 12345678 # in a page or folder
 jiraiya confluence folder create --space ENG --title "2026" --dry-run
 jiraiya confluence folder get 12345678                                        # -o json|yaml|...
+jiraiya confluence move 12345678 --target 87654321                            # move the folder
 jiraiya confluence folder delete 12345678 --dry-run
 jiraiya confluence folder delete 12345678                                     # to the trash; asks first
 jiraiya confluence folder restore 12345678 --dry-run
@@ -2102,13 +2117,17 @@ jiraiya confluence folder restore 12345678                                    # 
 
 A folder holds pages and other folders. Put a page in one with
 `confluence create --parent` or `confluence move --target`, and list what it
-holds with `confluence children`. Without `--parent`, Confluence puts a new
-folder under the space's home page. A blank title is refused, and so is a
-title another current folder of the space has. Confluence compares folder
-titles ignoring case and surrounding space, and so does jiraiya. A page's title
-does not count, nor does a trashed folder's. `create` checks the space and the
-parent as a page create does, and `--dry-run` makes the same checks and shows
-the request. The title check searches with CQL, whose index misses a folder
+holds with `confluence children`.
+[`confluence move`](#creating-moving-and-copying-pages) moves a folder itself
+too, with everything it holds, under or beside a page or another folder, and
+takes a folder's URL as well as its ID.
+
+Without `--parent`, Confluence puts a new folder under the space's home page. A
+blank title is refused, and so is a title another current folder of the space
+has. Confluence compares folder titles ignoring case and surrounding space, and
+so does jiraiya. A page's title does not count, nor does a trashed folder's.
+`create` checks the space and the parent as a page create does, and `--dry-run`
+makes the same checks and shows the request. The title check searches with CQL, whose index misses a folder
 created or restored in the last half-minute or so; Confluence then refuses the
 create itself.
 
