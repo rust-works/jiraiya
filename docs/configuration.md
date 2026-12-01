@@ -406,16 +406,21 @@ environment only. See [log.md](log.md) for details.
 
 ## MCP settings
 
-The `mcp` section of `settings.json` holds defaults for `jiraiya-mcp`. Both
-fields are optional.
+The `mcp` section of `settings.json` holds defaults for `jiraiya-mcp`. Every
+field is optional.
 
-| Field                | Effect                                                                      | Fallback                        |
-|----------------------|-----------------------------------------------------------------------------|---------------------------------|
-| `log_level`          | Tracing filter for the server, e.g. `info` or `jiraiya::mcp=debug`          | `warn`; `RUST_LOG` overrides it |
-| `max_response_bytes` | Cap on a tool response, documents excepted; `0` disables truncation         | 100 KB                          |
+| Field                | Effect                                                              | Fallback                                        |
+|----------------------|---------------------------------------------------------------------|-------------------------------------------------|
+| `log_level`          | Tracing filter for the server, e.g. `info` or `jiraiya::mcp=debug`  | `warn`; `RUST_LOG` overrides it                 |
+| `max_response_bytes` | Cap on a tool response, documents excepted; `0` disables truncation | 100 KB                                          |
+| `read_only`          | `true` exposes only the read-only tools                             | `false`; `JIRAIYA_MCP_READ_ONLY` overrides it   |
+| `toolsets`           | Toolsets to expose, e.g. `["jira-core", "confluence-pages"]`        | every tool; `JIRAIYA_MCP_TOOLSETS` overrides it |
+| `enabled_tools`      | Tools to expose by name, in addition to `toolsets`                  | none; `JIRAIYA_MCP_ENABLED_TOOLS` overrides it  |
+| `disabled_tools`     | Tools to hide by name                                               | none; `JIRAIYA_MCP_DISABLED_TOOLS` overrides it |
 
-`log_level` is read once at start-up, so a change needs a server restart.
-`max_response_bytes` is read per tool call. See [mcp.md](mcp.md#response-size-cap).
+`log_level` and the tool selection are read once at start-up, so a change needs
+a server restart. `max_response_bytes` is read per tool call. See
+[mcp.md](mcp.md#response-size-cap) and [Tool selection](mcp.md#tool-selection).
 
 ## Tracing
 
