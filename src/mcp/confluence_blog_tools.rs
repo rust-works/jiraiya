@@ -189,6 +189,11 @@ pub struct ConfluenceBlogWriteParams {
     /// `false`.
     #[serde(default)]
     pub unlink_media: bool,
+    /// Writes a new version even when the content has the blog post's own
+    /// title and body. Without it such a write is skipped, since it would only
+    /// add an identical version, and the result says so. Defaults to `false`.
+    #[serde(default)]
+    pub allow_unchanged: bool,
     /// When true, validate, read the blog post to check the content against
     /// it, and return the would-be request without updating it. Defaults to
     /// `false`.
@@ -476,7 +481,9 @@ impl JiraiyaServer {
                        one for another blog post or site, is refused unless `allow_mismatch: true`; \
                        a changed `space_key` or `status` is an error; and the frontmatter \
                        `version` is an optimistic lock (`ignore_version: true` overwrites a newer \
-                       version). A draft is updated as a draft. Set `dry_run: true` to validate, \
+                       version). A draft is updated as a draft. Content with the blog post's own \
+                       title and body is not written, as it would only add an identical version \
+                       (`allow_unchanged: true` writes one anyway). Set `dry_run: true` to validate, \
                        read the blog post and return the request that would be sent. Mirrors \
                        `jiraiya confluence blog write --force`.",
         annotations(
@@ -508,6 +515,7 @@ impl JiraiyaServer {
                 ignore_version: params.ignore_version,
                 detach_comments: params.detach_comments,
                 unlink_media: params.unlink_media,
+                allow_unchanged: params.allow_unchanged,
                 dry_run: params.dry_run,
             },
         )
@@ -794,6 +802,7 @@ mod tests {
             ignore_version: false,
             detach_comments: false,
             unlink_media: false,
+            allow_unchanged: false,
             dry_run: false,
         }
     }
@@ -1151,6 +1160,34 @@ mod tests {
             adf["content"][0]["content"][0]["attrs"]["id"],
             "UNKNOWN_MEDIA_ID"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn writing_the_blog_posts_own_body_sends_nothing_unless_asked() {
+        // Issue #487: the blog post already holds "Hello" under its title.
+        let (server, _guard, _home) = mock_site().await;
+        let result = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(write("Hello")))
+            .await
+            .unwrap();
+        assert_eq!(
+            text(&result),
+            "No changes detected: blog post 777 already has this title and body, so no new \
+             version was written. To write one anyway, set `allow_unchanged: true`"
+        );
+        let puts = |sent: &[(String, Option<serde_json::Value>)]| {
+            sent.iter().filter(|(r, _)| r.starts_with("PUT")).count()
+        };
+        assert_eq!(puts(&received(&server).await), 0);
+
+        let mut params = write("Hello");
+        params.allow_unchanged = true;
+        let result = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(params))
+            .await
+            .unwrap();
+        assert!(text(&result).contains("Updated 777"));
+        assert_eq!(puts(&received(&server).await), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

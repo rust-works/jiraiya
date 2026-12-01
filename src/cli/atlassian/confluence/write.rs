@@ -11,7 +11,8 @@ use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
-    check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
+    check_target, plan_page_write, unchanged_message, OnMismatch, OnStaleVersion, PageContent,
+    PageWritePlan,
 };
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::cli::atlassian::format::ContentFormat;
@@ -36,6 +37,8 @@ use crate::cli::atlassian::pasted_url;
 /// `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash) would make
 /// Confluence store each as `UNKNOWN_ATTACHMENT`, losing the reference, so it
 /// is refused (dry run included) unless `--unlink-media` is given.
+/// A document with the page's own title and body is not written, since it
+/// would only add an identical version, unless `--allow-unchanged` is given.
 #[derive(Parser)]
 pub struct WriteCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.
@@ -70,6 +73,10 @@ pub struct WriteCommand {
     /// refused.
     #[arg(long)]
     pub unlink_media: bool,
+    /// Writes a new version even when the document has the page's own title
+    /// and body. Without it such a write is skipped.
+    #[arg(long)]
+    pub allow_unchanged: bool,
 
     /// Skips the confirmation prompt.
     #[arg(long)]
@@ -168,6 +175,9 @@ impl WriteCommand {
             on_stale,
         )?;
         plan.warnings.extend(media_warnings);
+        if self.skips_unchanged(&plan, content_type) {
+            return Ok(());
+        }
         // The update checks the title again, but a taken one is better found
         // before the question is asked.
         api.check_title_change(&self.id, &current, plan.title.as_deref())
@@ -212,6 +222,9 @@ impl WriteCommand {
                     checks.on_stale,
                 )?;
                 plan.warnings.extend(media_warnings);
+                if self.skips_unchanged(&plan, content_type) {
+                    return Ok(());
+                }
                 print_write_warnings(&plan.warnings);
                 // The write checks the new title against the space as it sends it.
                 api.check_title_change(&self.id, &current, plan.title.as_deref())
@@ -243,6 +256,22 @@ impl WriteCommand {
             status.map(PageStatus::as_str),
             content.source.as_deref(),
         )
+    }
+}
+
+impl WriteCommand {
+    /// Reports, and returns `true`, when `plan` changes nothing and
+    /// `--allow-unchanged` was not given, so the write is to be skipped.
+    fn skips_unchanged(&self, plan: &PageWritePlan, content_type: ConfluenceContentType) -> bool {
+        if !plan.unchanged || self.allow_unchanged {
+            return false;
+        }
+        print_write_warnings(&plan.warnings);
+        println!(
+            "{}",
+            unchanged_message(content_type, &self.id, "pass --allow-unchanged")
+        );
+        true
     }
 }
 
@@ -296,6 +325,7 @@ mod tests {
             ignore_version: false,
             detach_comments: false,
             unlink_media: false,
+            allow_unchanged: false,
             force: true,
             dry_run: false,
         }
@@ -314,20 +344,33 @@ mod tests {
         version: u32,
         holders: serde_json::Value,
     ) -> wiremock::MockServer {
+        let empty = serde_json::json!({"version": 1, "type": "doc", "content": []});
+        mock_page_holding("Old", &empty, status, version, holders).await
+    }
+
+    /// [`mock_page_among`], with the page titled `title` and holding the ADF
+    /// `body`.
+    async fn mock_page_holding(
+        title: &str,
+        body: &serde_json::Value,
+        status: &str,
+        version: u32,
+        holders: serde_json::Value,
+    ) -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
         crate::test_support::mount_title_lookup(&server, "98765", holders).await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id": "12345",
-                    "title": "Old",
+                    "title": title,
                     "status": status,
                     "spaceId": "98765",
                     "version": {"number": version},
-                    "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}}
-                }),
-            ))
+                    "body": {"atlas_doc_format": {"value": body.to_string()}}
+                })),
+            )
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -381,6 +424,88 @@ mod tests {
             .map(|r| r.body_json().unwrap())
             .collect();
         (result, sent)
+    }
+
+    /// [`mock_page`] already titled "My Page" and holding [`DOCUMENT`]'s body,
+    /// with Confluence's `null` for a paragraph's `localId`.
+    async fn mock_unchanged_page() -> wiremock::MockServer {
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "attrs": {"localId": null},
+             "content": [{"type": "text", "text": "Page body"}]}
+        ]});
+        mock_page_holding("My Page", &body, "current", 3, serde_json::json!([])).await
+    }
+
+    /// The paths of the requests `server` received.
+    async fn requested_paths(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_document_with_the_pages_own_title_and_body_is_not_written() {
+        for dry_run in [false, true] {
+            let server = mock_unchanged_page().await;
+            // Without --force the write would ask; there is nothing to ask.
+            let (result, sent) = write_to(server, DOCUMENT, |cmd| {
+                cmd.force = false;
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            result.unwrap();
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_write_reads_the_page_and_nothing_else() {
+        let server = mock_unchanged_page().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        fs::write(&file_path, DOCUMENT.replace("INSTANCE", &server.uri())).unwrap();
+        command(&file_path)
+            .dispatch(ConfluenceContentType::Page, || {
+                let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                Ok((client, server.uri()))
+            })
+            .await
+            .unwrap();
+        // No title lookup, no inline comments, no update.
+        assert_eq!(
+            requested_paths(&server).await,
+            [
+                "GET /wiki/api/v2/pages/12345",
+                "GET /wiki/api/v2/spaces/98765"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_unchanged_writes_a_new_version_of_an_unchanged_document() {
+        let server = mock_unchanged_page().await;
+        let (result, sent) = write_to(server, DOCUMENT, |cmd| cmd.allow_unchanged = true).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["version"]["number"], 4);
+        assert_eq!(sent[0]["title"], "My Page");
+    }
+
+    #[tokio::test]
+    async fn a_changed_body_of_an_otherwise_unchanged_document_is_written() {
+        let server = mock_unchanged_page().await;
+        let document = DOCUMENT.replace("Page body", "Page body, edited");
+        let (result, sent) = write_to(server, &document, |_| {}).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0]["body"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Page body, edited"));
     }
 
     #[tokio::test]

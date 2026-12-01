@@ -321,6 +321,10 @@ impl EditBlogCommand {
 /// A body that drops the `annotation-id` span of an open inline comment would
 /// detach the comment from the text, so it is refused (dry run included)
 /// unless `--detach-comments` is given; `--force` does not skip this check.
+///
+/// A document with the blog post's own title and body is not written, since
+/// it would only add an identical version, unless `--allow-unchanged` is
+/// given.
 #[derive(Parser)]
 pub struct WriteBlogCommand {
     /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
@@ -355,6 +359,10 @@ pub struct WriteBlogCommand {
     /// refused.
     #[arg(long)]
     pub unlink_media: bool,
+    /// Writes a new version even when the document has the blog post's own
+    /// title and body. Without it such a write is skipped.
+    #[arg(long)]
+    pub allow_unchanged: bool,
 
     /// Skips the confirmation prompt.
     #[arg(long)]
@@ -376,6 +384,7 @@ impl From<WriteBlogCommand> for WriteCommand {
             ignore_version: cmd.ignore_version,
             detach_comments: cmd.detach_comments,
             unlink_media: cmd.unlink_media,
+            allow_unchanged: cmd.allow_unchanged,
             force: cmd.force,
             dry_run: cmd.dry_run,
         }
@@ -885,12 +894,13 @@ mod tests {
             ignore_version: true,
             detach_comments: true,
             unlink_media: true,
+            allow_unchanged: true,
             force: true,
             dry_run: true,
         });
         assert_eq!(write.id, "777");
         assert!(write.allow_mismatch && write.ignore_version && write.force && write.dry_run);
-        assert!(write.detach_comments && write.unlink_media);
+        assert!(write.detach_comments && write.unlink_media && write.allow_unchanged);
 
         let create = CreateCommand::from(CreateBlogCommand {
             file: None,
@@ -991,6 +1001,7 @@ mod tests {
                 ignore_version: false,
                 detach_comments: false,
                 unlink_media: false,
+                allow_unchanged: false,
                 force: true,
                 dry_run: false,
             }),

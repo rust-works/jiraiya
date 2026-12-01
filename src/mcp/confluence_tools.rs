@@ -36,7 +36,7 @@ use crate::atlassian::confluence_types::{
     SearchExcerpt, TitleOptions, WatchTarget, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
-    check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
+    check_target, plan_page_write, unchanged_message, OnMismatch, OnStaleVersion, PageContent,
 };
 use crate::atlassian::create::{
     prepend_warnings, resolve_confluence_create, DocumentSite, ShadowedField,
@@ -263,6 +263,11 @@ pub struct ConfluenceWriteParams {
     /// `false`.
     #[serde(default)]
     pub unlink_media: bool,
+    /// Writes a new version even when the content has the page's own title
+    /// and body. Without it such a write is skipped, since it would only add
+    /// an identical version, and the result says so. Defaults to `false`.
+    #[serde(default)]
+    pub allow_unchanged: bool,
     /// When true, validate, read the page to check the content against it, and
     /// return the would-be request (method, path, body) without updating the
     /// page. Defaults to `false`.
@@ -2657,6 +2662,9 @@ impl JiraiyaServer {
                        since, the write fails with a version conflict — read the page again and \
                        reapply the change (`ignore_version: true` overwrites the newer version). \
                        A draft is updated as a draft; a trashed or archived page is not written. \
+                       Content with the page's own title and body is not written, as it would \
+                       only add an identical version: the result says no changes were detected \
+                       (`allow_unchanged: true` writes a new version anyway). \
                        Set `dry_run: true` first when uncertain about required fields or \
                        formatting — validates the input, reads the page, and returns the \
                        request that would be sent (method, path, body) without updating it. \
@@ -2690,6 +2698,7 @@ impl JiraiyaServer {
                 ignore_version: params.ignore_version,
                 detach_comments: params.detach_comments,
                 unlink_media: params.unlink_media,
+                allow_unchanged: params.allow_unchanged,
                 dry_run: params.dry_run,
             },
         )
@@ -4811,6 +4820,7 @@ pub(super) struct WriteOptions {
     pub(super) ignore_version: bool,
     pub(super) detach_comments: bool,
     pub(super) unlink_media: bool,
+    pub(super) allow_unchanged: bool,
     pub(super) dry_run: bool,
 }
 
@@ -4827,6 +4837,7 @@ pub(super) async fn write_content(
         ignore_version,
         detach_comments,
         unlink_media,
+        allow_unchanged,
         dry_run,
     } = options;
     let content = parse_page_content(content, format)?;
@@ -4891,6 +4902,15 @@ pub(super) async fn write_content(
         .await?;
     let mut plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
     plan.warnings.extend(media_warnings);
+    if plan.unchanged && !allow_unchanged {
+        let mut report = warning_lines(&plan.warnings);
+        report.push_str(&unchanged_message(
+            content_type,
+            id,
+            "set `allow_unchanged: true`",
+        ));
+        return Ok(report);
+    }
     if dry_run {
         // The write checks the new title against the space as it sends it.
         api.check_title_change(id, &current, plan.title.as_deref())
@@ -5364,6 +5384,7 @@ mod tests {
                 ignore_version,
                 detach_comments: false,
                 unlink_media: false,
+                allow_unchanged: false,
                 dry_run,
             },
         )
@@ -8801,6 +8822,7 @@ mod tests {
                 ignore_version: false,
                 detach_comments: false,
                 unlink_media: false,
+                allow_unchanged: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("New body".to_string()),
@@ -8856,6 +8878,7 @@ mod tests {
                 ignore_version: false,
                 detach_comments: false,
                 unlink_media: false,
+                allow_unchanged: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -8913,6 +8936,7 @@ mod tests {
             ignore_version: false,
             detach_comments: false,
             unlink_media,
+            allow_unchanged: false,
             dry_run,
             id: "12345".to_string(),
             content: Some(content.to_string()),
@@ -9012,6 +9036,126 @@ mod tests {
         );
     }
 
+    /// Page `12345` titled "Old" at version 3, holding "Same body" with
+    /// Confluence's `null` for the paragraph's `localId`, and accepting
+    /// updates. Credentials point at it while the guard lives.
+    async fn mock_unchanged_page() -> (wiremock::MockServer, EnvGuard) {
+        let srv = wiremock::MockServer::start().await;
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "attrs": {"localId": null},
+             "content": [{"type": "text", "text": "Same body"}]}]});
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "Old",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "version": {"number": 3},
+                    "body": {"atlas_doc_format": {"value": body.to_string()}}
+                })),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&srv)
+            .await;
+        let env = EnvGuard::set(&srv.uri());
+        (srv, env)
+    }
+
+    fn unchanged_write(allow_unchanged: bool, dry_run: bool) -> ConfluenceWriteParams {
+        ConfluenceWriteParams {
+            allow_mismatch: false,
+            ignore_version: false,
+            detach_comments: false,
+            unlink_media: false,
+            allow_unchanged,
+            dry_run,
+            id: "12345".to_string(),
+            content: Some(
+                "---\ntype: confluence\npage_id: '12345'\ntitle: Old\nversion: 3\n---\n\n\
+                 Same body\n"
+                    .to_string(),
+            ),
+            content_path: None,
+            format: None,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_of_the_pages_own_title_and_body_sends_nothing() {
+        // Issue #487.
+        let _lock = env_lock();
+        for dry_run in [false, true] {
+            let (srv, _env) = mock_unchanged_page().await;
+            let result = make_server()
+                .confluence_write(Parameters(unchanged_write(false, dry_run)))
+                .await
+                .unwrap();
+            assert_eq!(
+                result_text(&result),
+                "No changes detected: page 12345 already has this title and body, so no new \
+                 version was written. To write one anyway, set `allow_unchanged: true`"
+            );
+            assert!(sent_beyond_reads(&srv).await.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_with_allow_unchanged_writes_a_new_version() {
+        let _lock = env_lock();
+        let (srv, _env) = mock_unchanged_page().await;
+        let result = make_server()
+            .confluence_write(Parameters(unchanged_write(true, false)))
+            .await
+            .unwrap();
+        assert_eq!(result_text(&result), "Updated 12345");
+        let sent = srv.received_requests().await.unwrap();
+        let put = sent
+            .iter()
+            .find(|r| r.method == wiremock::http::Method::PUT)
+            .unwrap();
+        let body: serde_json::Value = put.body_json().unwrap();
+        assert_eq!(body["version"]["number"], 4);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_warns_about_an_unchanged_document_it_does_not_write() {
+        let _lock = env_lock();
+        let (srv, _env) = mock_unchanged_page().await;
+        let mut params = unchanged_write(false, false);
+        params.content = params.content.map(|content| {
+            // Without a `page_id`, another site is only worth a warning.
+            content.replace(
+                "page_id: '12345'\n",
+                "instance: https://other.example.net\n",
+            )
+        });
+        let result = make_server()
+            .confluence_write(Parameters(params))
+            .await
+            .unwrap();
+        let text = result_text(&result);
+        assert!(
+            text.contains("the document's `instance` is https://other.example.net"),
+            "{text}"
+        );
+        assert!(text.ends_with("set `allow_unchanged: true`"), "{text}");
+        assert!(sent_beyond_reads(&srv).await.is_empty());
+    }
+
     /// Page `12345` at version 3, whose body anchors open inline comment 101
     /// to "rollout plan", accepting updates. Credentials point at it while
     /// the guard lives.
@@ -9071,6 +9215,7 @@ mod tests {
             ignore_version: false,
             detach_comments,
             unlink_media: false,
+            allow_unchanged: false,
             dry_run,
             id: "12345".to_string(),
             content: Some("The rollout plan, rewritten".to_string()),
@@ -9193,6 +9338,7 @@ mod tests {
                 ignore_version: false,
                 detach_comments: false,
                 unlink_media: false,
+                allow_unchanged: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("inline".to_string()),
@@ -9216,6 +9362,7 @@ mod tests {
                 ignore_version: false,
                 detach_comments: false,
                 unlink_media: false,
+                allow_unchanged: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -9238,6 +9385,7 @@ mod tests {
                 ignore_version: false,
                 detach_comments: false,
                 unlink_media: false,
+                allow_unchanged: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
@@ -9260,6 +9408,7 @@ mod tests {
                 ignore_version: false,
                 detach_comments: false,
                 unlink_media: false,
+                allow_unchanged: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
@@ -15146,6 +15295,7 @@ mod tests {
                                 ignore_version: false,
                                 detach_comments: false,
                                 unlink_media: false,
+                                allow_unchanged: false,
                                 dry_run: tool == "write_dry_run",
                             },
                         )

@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use anyhow::{bail, Result};
 
 use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::adf_compare::same_body;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
 use crate::atlassian::confluence_links::{check_attributes, link_warnings, LinkWrite};
 use crate::atlassian::confluence_types::{
@@ -267,6 +268,11 @@ pub struct PageWritePlan {
 
     /// What the document asked for that will not be applied.
     pub warnings: Vec<String>,
+
+    /// Whether the write would leave the title and body as they are, so that
+    /// sending it would only add an identical version. The body is compared
+    /// as ADF, setting aside what Confluence keeps for itself.
+    pub unchanged: bool,
 }
 
 impl PageWritePlan {
@@ -363,10 +369,12 @@ pub fn plan_page_write(
         base_version,
         current_title: current.title.clone(),
         warnings: Vec::new(),
+        unchanged: false,
     };
     plan.warnings
         .extend(link_warnings(&content.adf, LinkWrite::Update));
     let Some(frontmatter) = &content.frontmatter else {
+        plan.unchanged = unchanged(&plan, content, current);
         return Ok(plan);
     };
 
@@ -403,8 +411,32 @@ pub fn plan_page_write(
             .warnings
             .push("the document's title is empty; the current title is kept".to_string()),
     }
+    plan.unchanged = unchanged(&plan, content, current);
 
     Ok(plan)
+}
+
+/// Says that a write to the `content_type` `id` was skipped because it would
+/// change nothing, and how to write it anyway with `force_hint` (such as `pass
+/// --allow-unchanged`).
+pub fn unchanged_message(
+    content_type: ConfluenceContentType,
+    id: &str,
+    force_hint: &str,
+) -> String {
+    format!(
+        "No changes detected: {content_type} {id} already has this title and body, so no new \
+         version was written. To write one anyway, {force_hint}"
+    )
+}
+
+/// Whether `plan`, writing `content` to `current`, keeps its title and body.
+fn unchanged(plan: &PageWritePlan, content: &PageContent, current: &ContentItem) -> bool {
+    plan.title.is_none()
+        && current
+            .body_adf
+            .as_ref()
+            .is_some_and(|stored| same_body(&content.adf, stored))
 }
 
 /// Ways in which `frontmatter` describes something other than the target.
@@ -1338,6 +1370,67 @@ mod tests {
         assert!(
             err.contains("Page 12345 was not read as a Confluence page"),
             "{err}"
+        );
+    }
+
+    /// [`page`] holding the body `markdown`.
+    fn page_with_body(markdown: &str) -> ContentItem {
+        let mut target = page();
+        target.body_adf = Some(serde_json::to_value(markdown_to_adf(markdown).unwrap()).unwrap());
+        target
+    }
+
+    fn plan_on(content: &PageContent, target: &ContentItem) -> PageWritePlan {
+        plan_page_write(
+            content,
+            "12345",
+            target,
+            SITE,
+            OnMismatch::Allow,
+            OnStaleVersion::Overwrite,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_document_with_the_pages_title_and_body_is_unchanged() {
+        let content = PageContent::from_document(DOCUMENT).unwrap();
+        let plan = plan_on(&content, &page_with_body("Body"));
+        assert!(plan.unchanged);
+        assert_eq!(plan.title, None);
+    }
+
+    #[test]
+    fn bare_markdown_with_the_pages_body_is_unchanged() {
+        let content = PageContent::from_markdown("Body\n").unwrap();
+        assert!(plan_on(&content, &page_with_body("Body")).unchanged);
+    }
+
+    #[test]
+    fn a_new_title_or_body_is_a_change() {
+        let retitled = content("title: Old Title", "title: New Title");
+        assert!(!plan_on(&retitled, &page_with_body("Body")).unchanged);
+
+        let rewritten = content("\nBody\n", "\nNew body\n");
+        assert!(!plan_on(&rewritten, &page_with_body("Body")).unchanged);
+    }
+
+    #[test]
+    fn a_page_read_without_its_body_is_never_unchanged() {
+        let content = PageContent::from_document(DOCUMENT).unwrap();
+        assert!(!plan_on(&content, &page()).unchanged);
+    }
+
+    #[test]
+    fn the_unchanged_message_names_the_content_and_the_way_round_it() {
+        assert_eq!(
+            unchanged_message(
+                ConfluenceContentType::BlogPost,
+                "7",
+                "pass --allow-unchanged"
+            ),
+            "No changes detected: blog post 7 already has this title and body, so no new \
+             version was written. To write one anyway, pass --allow-unchanged"
         );
     }
 }
