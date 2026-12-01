@@ -107,7 +107,7 @@ call them interactively.
 ## Configuration (`settings.json`)
 
 Server defaults can be set in the `mcp` section of `~/.jiraiya/settings.json`.
-Both fields are optional:
+Every field is optional:
 
 ```json
 {
@@ -123,9 +123,115 @@ Both fields are optional:
 | `log_level`          | Tracing filter for the server (e.g. `info`, `jiraiya::mcp=debug`).                                          | `RUST_LOG` wins when set; otherwise this; otherwise `warn`. |
 | `max_response_bytes` | Byte cap on a tool response (see [Response size cap](#response-size-cap)). `0` disables truncation.         | This value; otherwise 100 KB.                               |
 
-`log_level` is read once at start-up, so changing it needs a restart.
-`max_response_bytes` and credentials are read on each tool call, so changes
-take effect without restarting.
+`read_only`, `toolsets`, `enabled_tools` and `disabled_tools` choose which
+tools the server exposes; see [Tool selection](#tool-selection).
+
+`log_level` and the tool selection are read once at start-up, so changing them
+needs a restart. `max_response_bytes` and credentials are read on each tool
+call, so changes take effect without restarting.
+
+## Tool selection
+
+By default the server exposes all of its tools. Every session pays for their
+schemas in context, and any of them can write. Three settings narrow that. Each
+can be set in the `mcp` section of `settings.json` or with a variable in the
+client's `env` block. A variable that is set and not blank overrides the
+setting.
+
+| `settings.json` `mcp` key | Variable                     | Value                                                              |
+|---------------------------|------------------------------|--------------------------------------------------------------------|
+| `read_only`               | `JIRAIYA_MCP_READ_ONLY`      | `true` or `false` (variable: `1`/`true`/`yes` or `0`/`false`/`no`) |
+| `toolsets`                | `JIRAIYA_MCP_TOOLSETS`       | Toolset names (variable: comma-separated)                          |
+| `enabled_tools`           | `JIRAIYA_MCP_ENABLED_TOOLS`  | Tool names (variable: comma-separated)                             |
+| `disabled_tools`          | `JIRAIYA_MCP_DISABLED_TOOLS` | Tool names (variable: comma-separated)                             |
+
+The server applies them in this order:
+
+1. With `toolsets` or `enabled_tools`, it starts from the tools in those
+   toolsets together with the enabled tools. Without either, it starts from
+   every tool. An empty list counts as not set.
+2. It removes `disabled_tools`.
+3. With `read_only`, it removes every tool whose `readOnlyHint` is not `true`
+   (see [Annotations](#annotations)). This step comes last and always wins, so
+   an enabled write tool stays hidden. The `*_to_file` tools and the downloads
+   write local files, so they are not read-only and are hidden too.
+
+A hidden tool is not in `tools/list`, and a call to it is refused before
+anything is checked or sent. The refusal is a tool error (`isError: true`)
+that names the tool and the setting that hides it:
+
+```text
+tool "jira_create" is not available on this server: the server is in read-only mode (JIRAIYA_MCP_READ_ONLY / mcp.read_only), which exposes only read-only tools
+```
+
+A name that is not a tool at all is still the protocol's `tool not found`
+error.
+
+When anything is selected, the server's `instructions` end with a sentence
+saying how many tools it exposes and why. `atlassian_auth_status`, when
+exposed, reports the selection under `mcp_tools` (`read_only`, `toolsets`,
+`enabled_tools`, `disabled_tools`, `exposed` and `total`). With nothing
+configured, both are unchanged.
+
+An unknown toolset or tool name, or a `JIRAIYA_MCP_READ_ONLY` that is not a
+boolean, stops the server at start-up with an error, so a typo cannot leave a
+tool exposed that was meant to be hidden. A `settings.json` that cannot be
+parsed is still ignored with a warning, as before, and that drops its `mcp`
+settings too. When a restriction must hold, set it with the variables in the
+client's `env` block:
+
+```json
+{
+  "mcpServers": {
+    "jiraiya": {
+      "command": "jiraiya-mcp",
+      "env": {
+        "JIRAIYA_MCP_READ_ONLY": "1",
+        "JIRAIYA_MCP_TOOLSETS": "jira-core,confluence-pages"
+      }
+    }
+  }
+}
+```
+
+Resources (`jira://`, `confluence://`, `jiraiya://`) only read, and are not
+affected.
+
+### Toolsets
+
+`jira` and `confluence` are umbrellas: each is every toolset of its family.
+Every tool is in at least one toolset.
+
+| Toolset                   | Tools | What they do                                                                                   |
+|---------------------------|-------|------------------------------------------------------------------------------------------------|
+| `jira-core`               | 17    | Read, search, create, write, edit, transition, comment on, label and delete issues             |
+| `jira-users`              | 3     | Find Jira users and who can be assigned                                                        |
+| `jira-agile`              | 15    | Boards, sprints, the backlog and ranking                                                       |
+| `jira-links`              | 8     | Issue links, remote links and parents                                                          |
+| `jira-attachments`        | 5     | Issue attachments                                                                              |
+| `jira-worklogs`           | 4     | Work logged on issues                                                                          |
+| `jira-watchers`           | 6     | Issue watchers and votes                                                                       |
+| `jira-projects`           | 9     | Projects, issue types, statuses, fields, priorities and resolutions                            |
+| `jira-admin`              | 14    | Project versions and components                                                                |
+| `jira-filters`            | 10    | Saved filters and their sharing                                                                |
+| `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                           |
+| `confluence-pages`        | 16    | Read, search, create, write, move, copy, publish, restore and delete pages, and their versions |
+| `confluence-blogs`        | 8     | Blog posts                                                                                     |
+| `confluence-comments`     | 11    | Footer and inline comments                                                                     |
+| `confluence-labels`       | 3     | Page and blog post labels                                                                      |
+| `confluence-attachments`  | 5     | Page and blog post attachments                                                                 |
+| `confluence-folders`      | 4     | Folders                                                                                        |
+| `confluence-spaces`       | 3     | Spaces and their pages                                                                         |
+| `confluence-users`        | 3     | Find Confluence users and groups                                                               |
+| `confluence-tasks`        | 3     | Inline tasks                                                                                   |
+| `confluence-watchers`     | 3     | Page and space watching                                                                        |
+| `confluence-restrictions` | 3     | Page view and edit restrictions                                                                |
+| `confluence-templates`    | 2     | Page templates                                                                                 |
+| `atlassian`               | 2     | Offline JFM and ADF conversion, and the credential status                                      |
+| `log`                     | 1     | Search the local request log                                                                   |
+
+The member tools of each toolset are listed in
+[`src/mcp/toolsets.rs`](../src/mcp/toolsets.rs).
 
 ## Tools
 
