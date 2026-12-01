@@ -27,7 +27,8 @@
 //!
 //! `cargo test` runs the same check on the committed files
 //! (`committed_generated_rs_matches_committed_schema_and_provenance`), so a
-//! stale `generated.rs` fails the test suite everywhere it runs.
+//! stale `generated.rs` fails every `cargo test` run (which, like the
+//! generator, needs `rustfmt` on `PATH`).
 //!
 //! [#732]: https://github.com/rust-works/omni-dev/issues/732
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -120,8 +121,10 @@ fn run(cli: &Cli, stderr: &mut dyn std::io::Write) -> Result<bool> {
     if computed_sha != provenance.full_json_sha256 {
         return Err(anyhow!(
             "{} SHA-256 mismatch: computed {computed_sha}, {} says {}; \
-             set its `full_json_sha256` to the computed value, then run \
-             `{REGENERATE_COMMAND}` and commit",
+             if the file was changed by accident, re-extract it from the \
+             tarball that provenance names; if this is a deliberate refresh \
+             (assets/adf-schema/README.md), update `full_json_sha256`, then \
+             run `{REGENERATE_COMMAND}` and commit",
             cli.full_json.display(),
             cli.provenance.display(),
             provenance.full_json_sha256,

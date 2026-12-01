@@ -59,4 +59,7 @@ check runs standalone with `cargo run --bin adf-schema-codegen -- --check`,
 which exits non-zero when `generated.rs` is out of date. The comparison is
 byte for byte, so `full.json` (`assets/adf-schema/.gitattributes`) and
 `generated.rs` (`src/atlassian/adf_schema/.gitattributes`) never have their
-line endings converted.
+line endings converted. Git applies those attributes when it next writes a
+file, so a Windows working copy that already holds a CRLF `generated.rs` keeps
+it: delete the file and `git checkout -- src/atlassian/adf_schema/generated.rs`
+to get the LF copy.
