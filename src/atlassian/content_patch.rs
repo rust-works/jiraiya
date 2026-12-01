@@ -1,5 +1,5 @@
 //! Plans and sends an edit of one part of a Confluence page or blog post, or
-//! of a Jira issue's description (issue #444).
+//! of a Jira issue's description (issue rust-works/jiraiya#444).
 //!
 //! The edit itself is made on the ADF the item has now, by [`apply_patch`],
 //! so the rest of the body goes back as it came. `confluence patch`, `confluence blog patch`,
@@ -143,7 +143,7 @@ pub async fn plan_patch(
     let diff = jfm_diff(&before, &patched.doc)?;
     let body = ValidatedAdfDocument::try_new(patched.doc)?;
 
-    let mut warnings = Vec::new();
+    let mut warnings = patched.warnings;
     if let ContentMetadata::Confluence { .. } = current.metadata {
         if let PatchEdit::ReplaceSection { content, .. }
         | PatchEdit::AppendToSection { content, .. } = edit

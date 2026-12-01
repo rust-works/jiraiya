@@ -1,5 +1,6 @@
 //! The arguments and the run shared by `confluence patch`, `confluence blog
-//! patch` and `jira patch`, which edit one part of a body in place (#444).
+//! patch` and `jira patch`, which edit one part of a body in place
+//! (rust-works/jiraiya#444).
 
 use anyhow::{bail, Result};
 use clap::Args;
@@ -70,7 +71,7 @@ pub struct PatchArgs {
 
     /// Format of the new content: JFM markdown, or an ADF document whose
     /// blocks are the content.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with = "find")]
     pub format: ContentFormat,
 
     /// Skips the confirmation prompt.
@@ -223,6 +224,7 @@ mod tests {
             &["--find", "a", "--replace", "b", "file.md"],
             &["--level", "2", "--find", "a", "--replace", "b"],
             &["--section", "S", "--level", "7"],
+            &["--find", "a", "--replace", "b", "--format", "adf"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }

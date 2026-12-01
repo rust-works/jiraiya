@@ -1,5 +1,5 @@
 //! MCP tools that edit one section of a Confluence page or blog post, or of a
-//! JIRA issue's description, in place (#444): `confluence_patch`,
+//! JIRA issue's description, in place (rust-works/jiraiya#444): `confluence_patch`,
 //! `confluence_blog_patch` and `jira_patch`.
 
 use anyhow::{Context, Result};
@@ -87,8 +87,9 @@ pub struct PatchEditParams {
     /// The section's new body (or the blocks to append), supplied inline:
     /// JFM markdown without frontmatter, or with `format: "adf"` an ADF
     /// document whose blocks are the content. A copy of the section's heading
-    /// at its top is dropped. Mutually exclusive with `content_path`; one of
-    /// the two is required with `section` unless `find` is given.
+    /// at its top is dropped, and empty content is refused. Mutually exclusive
+    /// with `content_path`; one of the two is required with `section` unless
+    /// `find` is given.
     #[serde(default)]
     pub content: Option<String>,
     /// Filesystem path the server reads `content` from instead. A relative
@@ -136,7 +137,13 @@ impl PatchEditParams {
             self.content_path.as_deref(),
             "content",
         )?;
+        if self.section.is_none() && (self.level.is_some() || self.occurrence.is_some()) {
+            anyhow::bail!("`level` and `occurrence` choose among headings: they go with `section`");
+        }
         if let Some(find) = &self.find {
+            if self.format.is_some() {
+                anyhow::bail!("`format` is the format of `content`, which `find` does not take");
+            }
             if content.is_some() || self.append {
                 anyhow::bail!(
                     "`find` replaces text; it takes no `content` or `append`. Give `section` and \
@@ -439,6 +446,20 @@ mod tests {
                 "`replace`, `all` and `nth` go with `find`",
             ),
             (PatchEditParams::default(), "Name the section to edit"),
+            (
+                PatchEditParams {
+                    level: Some(2),
+                    ..find("a", "b")
+                },
+                "they go with `section`",
+            ),
+            (
+                PatchEditParams {
+                    format: Some("jfm".to_string()),
+                    ..find("a", "b")
+                },
+                "which `find` does not take",
+            ),
             (
                 PatchEditParams {
                     content: None,

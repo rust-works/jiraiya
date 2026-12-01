@@ -10,7 +10,7 @@
 //! kept as the same value, so inline-comment `annotation` marks, extensions,
 //! `localId`s and anything JFM cannot spell stay exactly as they were.
 //!
-//! Three edits are offered (issue #444):
+//! Three edits are offered (issue rust-works/jiraiya#444):
 //!
 //! - [`PatchEdit::ReplaceSection`] replaces the body of a section. The heading
 //!   node is kept, so its anchor and links into the page stay valid.
@@ -99,6 +99,8 @@ pub struct Patched {
     pub target: String,
     /// The number of matches found, for a find and replace.
     pub matches: Option<usize>,
+    /// What the edit changes that the caller may not expect.
+    pub warnings: Vec<String>,
 }
 
 /// A heading found in a document.
@@ -199,19 +201,31 @@ fn splice_section(
     let start = heading.index + 1;
 
     let mut content = content.to_vec();
-    // A copy of the heading at the top of a new body is the heading itself,
-    // which is kept as it is.
-    let dropped_heading = splice == Splice::Replace
-        && content
-            .first()
-            .is_some_and(|first| same_heading(first, &heading));
+    // A copy of the heading at the top of the new content is the heading
+    // itself, which is kept as it is: a second one would make the section
+    // ambiguous.
+    let dropped_heading = content
+        .first()
+        .is_some_and(|first| same_heading(first, &heading));
     if dropped_heading {
         content.remove(0);
     }
-    if splice == Splice::Append && content.is_empty() {
+    // Empty content is more likely a mistake (an empty file or standard
+    // input) than a wish to delete the section's body.
+    if content.is_empty() {
+        let besides = if dropped_heading {
+            " besides a copy of its heading"
+        } else {
+            ""
+        };
         bail!(
-            "There is nothing to append to section {}: the new content is empty",
-            heading.describe()
+            "The new content for section {} is empty{besides}, so nothing was changed. Give the \
+             blocks to {}",
+            heading.describe(),
+            match splice {
+                Splice::Replace => "put in place of its body",
+                Splice::Append => "add to it",
+            }
         );
     }
 
@@ -246,6 +260,7 @@ fn splice_section(
         summary,
         target: describe_range(&heading, start, end),
         matches: None,
+        warnings: Vec::new(),
     })
 }
 
@@ -297,7 +312,7 @@ fn same_heading(node: &AdfNode, heading: &HeadingAt) -> bool {
 
 /// The one heading `selector` names, or an error listing the candidates.
 fn find_section(doc: &AdfDocument, selector: &SectionSelector) -> Result<HeadingAt> {
-    let (wanted, level) = parse_heading(selector)?;
+    let wanted = parse_heading(selector)?;
     let mut headings = Vec::new();
     collect_headings(
         &doc.content,
@@ -308,12 +323,16 @@ fn find_section(doc: &AdfDocument, selector: &SectionSelector) -> Result<Heading
 
     let matching: Vec<&HeadingAt> = headings
         .iter()
-        .filter(|heading| heading.plain == wanted || heading.jfm == wanted)
-        .filter(|heading| level.is_none_or(|level| heading.level == level))
+        .filter(|heading| {
+            wanted.iter().any(|(text, level)| {
+                (heading.plain == *text || heading.jfm == *text)
+                    && level.is_none_or(|level| heading.level == level)
+            })
+        })
         .collect();
-    let named = match level {
-        Some(level) => format!("\"{wanted}\" (h{level})"),
-        None => format!("\"{wanted}\""),
+    let named = match &wanted[0] {
+        (text, Some(level)) => format!("\"{text}\" (h{level})"),
+        (text, None) => format!("\"{text}\""),
     };
 
     if let Some(occurrence) = selector.occurrence {
@@ -357,9 +376,11 @@ fn find_section(doc: &AdfDocument, selector: &SectionSelector) -> Result<Heading
     }
 }
 
-/// The heading text and level `selector` asks for. A leading run of up to six
-/// `#` and a space gives the level, as a JFM heading line does.
-fn parse_heading(selector: &SectionSelector) -> Result<(String, Option<u8>)> {
+/// The heading texts and levels `selector` may mean, most likely first. A
+/// leading run of up to six `#` and a space gives the level, as a JFM heading
+/// line does, unless the level asked for is another: then, and as a second
+/// choice, the `#`s are part of the text (a heading such as "# of users").
+fn parse_heading(selector: &SectionSelector) -> Result<Vec<(String, Option<u8>)>> {
     if let Some(level) = selector.level {
         if !(1..=6).contains(&level) {
             bail!("A heading level is 1 to 6, not {level}");
@@ -371,24 +392,19 @@ fn parse_heading(selector: &SectionSelector) -> Result<(String, Option<u8>)> {
     let rest = after_hashes
         .strip_prefix(' ')
         .or_else(|| after_hashes.is_empty().then_some(""));
-    let (text, level) = match rest {
-        Some(rest) if (1..=6).contains(&hashes) => {
-            let from_hashes = u8::try_from(hashes).ok();
-            if selector.level.is_some() && selector.level != from_hashes {
-                bail!(
-                    "The heading {text:?} is at level {hashes}, but level {} was asked for",
-                    selector.level.unwrap_or_default()
-                );
-            }
-            (rest, from_hashes)
+    let mut wanted = Vec::new();
+    if let Some(rest) = rest.filter(|_| (1..=6).contains(&hashes)) {
+        let from_hashes = u8::try_from(hashes).ok();
+        if selector.level.is_none() || selector.level == from_hashes {
+            wanted.push((normalize_space(rest), from_hashes));
         }
-        _ => (text, selector.level),
-    };
-    let wanted = normalize_space(text);
+    }
+    wanted.push((normalize_space(text), selector.level));
+    wanted.retain(|(text, _)| !text.is_empty());
     if wanted.is_empty() {
         bail!("The heading to find is empty");
     }
-    Ok((wanted, level))
+    Ok(wanted)
 }
 
 /// Lists up to [`LISTED`] items, counting the rest.
@@ -538,33 +554,48 @@ fn check_ids(
     range: std::ops::Range<usize>,
     content: &[AdfNode],
 ) -> Result<()> {
-    let mut new_ids = BTreeSet::new();
-    collect_ids(content, &mut new_ids);
+    let mut listed_ids = Vec::new();
+    collect_ids(content, &mut listed_ids);
+    let new_ids: BTreeSet<String> = listed_ids.iter().cloned().collect();
     if new_ids.is_empty() {
         return Ok(());
+    }
+    let twice: BTreeSet<&String> = listed_ids
+        .iter()
+        .enumerate()
+        .filter(|(n, id)| listed_ids[..*n].contains(id))
+        .map(|(_, id)| id)
+        .collect();
+    if !twice.is_empty() {
+        bail!(
+            "The new content holds {} more than once: {}. Keep one of each",
+            if twice.len() == 1 { "an id" } else { "ids" },
+            list(twice.into_iter().cloned())
+        );
     }
     let mut outside = doc.clone();
     if let Ok(blocks) = container_mut(&mut outside.content, path) {
         blocks.drain(range);
     }
-    let mut kept_ids = BTreeSet::new();
+    let mut kept_ids = Vec::new();
     collect_ids(&outside.content, &mut kept_ids);
+    let kept_ids: BTreeSet<String> = kept_ids.into_iter().collect();
     let reused: Vec<String> = new_ids.intersection(&kept_ids).cloned().collect();
     if reused.is_empty() {
         return Ok(());
     }
+    let pronoun = if reused.len() == 1 { "it" } else { "them" };
     bail!(
-        "The new content reuses {} that the rest of the document holds: {}. Remove {} from the \
-         new content (a missing `localId` is assigned on write)",
+        "The new content reuses {} that the rest of the document holds: {}. Remove {pronoun} \
+         from the new content (a missing `localId` is assigned on write)",
         if reused.len() == 1 { "an id" } else { "ids" },
-        list(reused.into_iter()),
-        if new_ids.len() == 1 { "it" } else { "them" }
+        list(reused.into_iter())
     )
 }
 
 /// Collects the non-empty `localId`s (in `attrs` or on the node) and the
 /// inline-comment `annotation` ids of `nodes` and their descendants.
-fn collect_ids(nodes: &[AdfNode], out: &mut BTreeSet<String>) {
+fn collect_ids(nodes: &[AdfNode], out: &mut Vec<String>) {
     for node in nodes {
         let attr_id = node
             .attrs
@@ -573,7 +604,7 @@ fn collect_ids(nodes: &[AdfNode], out: &mut BTreeSet<String>) {
             .and_then(serde_json::Value::as_str);
         for id in [attr_id, node.local_id.as_deref()].into_iter().flatten() {
             if !id.is_empty() {
-                out.insert(format!("localId {id}"));
+                out.push(format!("localId {id}"));
             }
         }
         for mark in node.marks.iter().flatten() {
@@ -584,7 +615,7 @@ fn collect_ids(nodes: &[AdfNode], out: &mut BTreeSet<String>) {
                     .and_then(|attrs| attrs.get("id"))
                     .and_then(serde_json::Value::as_str)
                 {
-                    out.insert(format!("annotation-id {id}"));
+                    out.push(format!("annotation-id {id}"));
                 }
             }
         }
@@ -628,6 +659,10 @@ struct Walk<'a> {
     straddling: Vec<Found>,
     /// The heading the walk is under.
     heading: Option<String>,
+    /// Whether the walk is in a heading's own text.
+    in_heading: bool,
+    /// The headings whose text a replacement changed.
+    renamed: Vec<String>,
 }
 
 impl Walk<'_> {
@@ -639,24 +674,38 @@ impl Walk<'_> {
         }
     }
 
-    /// Walks `nodes` and their descendants in document order.
-    fn nodes(&mut self, nodes: &mut [AdfNode]) {
-        for node in nodes {
-            if node.node_type == "heading" {
+    /// Walks `nodes` and their descendants in document order. Returns the
+    /// indices of the text nodes among `nodes` that a replacement emptied.
+    fn nodes(&mut self, nodes: &mut [AdfNode]) -> Vec<usize> {
+        let mut emptied = Vec::new();
+        for (index, node) in nodes.iter_mut().enumerate() {
+            let is_heading = node.node_type == "heading";
+            if is_heading {
                 self.heading = Some(heading_texts(node).0);
             }
             if let Some(text) = node.text.as_mut() {
-                *text = self.text(text);
+                let edited = self.text(text);
+                if edited.is_empty() && !text.is_empty() {
+                    emptied.push(index);
+                }
+                *text = edited;
             } else if let Some(children) = node.content.as_mut() {
+                self.in_heading = is_heading;
                 self.straddles(children);
-                self.nodes(children);
+                let empty = self.nodes(children);
+                self.in_heading = false;
                 if self.apply {
-                    // A match replaced with nothing can leave an empty text
+                    // A match replaced with nothing leaves an empty text
                     // node, which ADF does not allow.
-                    children.retain(|child| child.text.as_deref() != Some(""));
+                    let mut index = 0;
+                    children.retain(|_| {
+                        index += 1;
+                        !empty.contains(&(index - 1))
+                    });
                 }
             }
         }
+        emptied
     }
 
     /// Counts the matches in `text`, and returns it with the selected ones
@@ -672,6 +721,13 @@ impl Walk<'_> {
             });
             edited.push_str(&text[last..start]);
             if self.selected(self.found.len()) {
+                if self.apply && self.in_heading {
+                    if let Some(heading) = &self.heading {
+                        if !self.renamed.contains(heading) {
+                            self.renamed.push(heading.clone());
+                        }
+                    }
+                }
                 edited.push_str(self.replace);
             } else {
                 edited.push_str(&text[start..end]);
@@ -759,9 +815,11 @@ fn find_replace(
         found: Vec::new(),
         straddling: Vec::new(),
         heading: section.as_ref().map(|heading| heading.plain.clone()),
+        in_heading: false,
+        renamed: Vec::new(),
     };
     let blocks = scope_blocks(&mut edited, section.as_ref())?;
-    walk.nodes(&mut blocks.to_vec());
+    let _ = walk.nodes(&mut blocks.to_vec());
 
     let count = walk.found.len();
     if !walk.straddling.is_empty() {
@@ -805,7 +863,8 @@ fn find_replace(
     walk.apply = true;
     walk.found.clear();
     walk.heading = section.as_ref().map(|heading| heading.plain.clone());
-    walk.nodes(blocks);
+    // The blocks themselves are not text, so none is emptied.
+    let _ = walk.nodes(blocks);
 
     let replaced = match matches {
         Matches::Nth(n) => format!("match {n} of {count} of {find:?}"),
@@ -828,6 +887,16 @@ fn find_replace(
         summary: format!("replaced {replaced} with {replace:?} in {scope}"),
         target: format!("in {scope}, match {target}"),
         matches: Some(count),
+        warnings: walk
+            .renamed
+            .iter()
+            .map(|heading| {
+                format!(
+                    "the edit renames the heading \"{heading}\", which changes its anchor: links \
+                     to it from other pages stop going to it"
+                )
+            })
+            .collect(),
     })
 }
 
@@ -1007,27 +1076,42 @@ mod tests {
     }
 
     #[test]
-    fn appending_nothing_is_refused() {
-        let edit = PatchEdit::AppendToSection {
-            section: first_install(),
-            content: Vec::new(),
-        };
-        let err = apply_patch(&page(), &edit).unwrap_err().to_string();
-        assert!(err.contains("nothing to append"), "{err}");
+    fn empty_new_content_is_refused() {
+        for (edit, wanted) in [
+            (
+                PatchEdit::AppendToSection {
+                    section: first_install(),
+                    content: Vec::new(),
+                },
+                "The new content for section \"Install\" (h2) is empty, so nothing was changed. \
+                 Give the blocks to add to it",
+            ),
+            (
+                PatchEdit::ReplaceSection {
+                    section: section("Usage"),
+                    content: blocks("## Usage\n"),
+                },
+                "The new content for section \"Usage\" (h2) is empty besides a copy of its \
+                 heading, so nothing was changed. Give the blocks to put in place of its body",
+            ),
+        ] {
+            let err = apply_patch(&page(), &edit).unwrap_err().to_string();
+            assert_eq!(err, wanted);
+        }
     }
 
     #[test]
-    fn replacing_with_nothing_empties_the_section() {
+    fn a_section_body_runs_to_the_end_of_its_container() {
         let before = page();
         let edit = PatchEdit::ReplaceSection {
             section: section("Usage"),
-            content: Vec::new(),
+            content: blocks("Only this."),
         };
         let patched = apply_patch(&before, &edit).unwrap();
-        // The section ends at the end of the document's own blocks: the
-        // layout and the expand are blocks of it.
-        assert_only_changed(&before, &patched.doc, &[], 8..12, 0);
-        assert_eq!(patched.doc.content.len(), 8);
+        // The layout and the expand are blocks of the document, so of the
+        // last section in it.
+        assert_only_changed(&before, &patched.doc, &[], 8..12, 1);
+        assert_eq!(patched.doc.content.len(), 9);
     }
 
     #[test]
@@ -1116,7 +1200,14 @@ mod tests {
         };
         assert_eq!(apply_patch(&before, &edit).unwrap().doc, patched.doc);
 
-        for (level, heading) in [(Some(7), "Usage"), (Some(2), "### Usage")] {
+        for (level, heading, wanted) in [
+            (Some(7), "Usage", "A heading level is 1 to 6, not 7"),
+            (
+                Some(2),
+                "### Usage",
+                "There is no heading \"### Usage\" (h2)",
+            ),
+        ] {
             let edit = PatchEdit::ReplaceSection {
                 section: SectionSelector {
                     level,
@@ -1125,7 +1216,7 @@ mod tests {
                 content: Vec::new(),
             };
             let err = apply_patch(&before, &edit).unwrap_err().to_string();
-            assert!(err.contains("level"), "{err}");
+            assert!(err.starts_with(wanted), "{err}");
         }
     }
 
@@ -1161,13 +1252,38 @@ mod tests {
         let err = apply_patch(
             &page(),
             &PatchEdit::ReplaceSection {
-                section: section("  ## "),
+                section: section("   "),
                 content: Vec::new(),
             },
         )
         .unwrap_err()
         .to_string();
         assert_eq!(err, "The heading to find is empty");
+    }
+
+    #[test]
+    fn a_heading_that_starts_with_hashes_is_found_by_its_text() {
+        let doc = AdfDocument {
+            content: vec![
+                AdfNode::heading(3, vec![AdfNode::text("# of users")]),
+                AdfNode::paragraph(vec![AdfNode::text("Ten.")]),
+            ],
+            ..AdfDocument::new()
+        };
+        for selector in [
+            section("# of users"),
+            SectionSelector {
+                level: Some(3),
+                ..section("# of users")
+            },
+        ] {
+            let edit = PatchEdit::ReplaceSection {
+                section: selector,
+                content: blocks("Eleven."),
+            };
+            let patched = apply_patch(&doc, &edit).unwrap();
+            assert_only_changed(&doc, &patched.doc, &[], 1..2, 1);
+        }
     }
 
     #[test]
@@ -1243,6 +1359,12 @@ mod tests {
         };
         let patched = apply_patch(&before, &edit).unwrap();
         assert_only_changed(&before, &patched.doc, &[], 8..12, 1);
+        let append = PatchEdit::AppendToSection {
+            section: section("Usage"),
+            content: blocks("## Usage\n\nMore usage.\n"),
+        };
+        let appended = apply_patch(&before, &append).unwrap();
+        assert_only_changed(&before, &appended.doc, &[], 12..12, 1);
         assert!(patched
             .summary
             .ends_with("the copy of its heading at the top of the new content was dropped"));
@@ -1253,7 +1375,7 @@ mod tests {
         let before = page();
         let reused_task = blocks("- [ ] Copied {localId=ti-1}\n");
         let task_id = collect_ids_of(&reused_task);
-        assert!(task_id.contains("localId ti-1"), "{task_id:?}");
+        assert!(task_id.contains(&"localId ti-1".to_string()), "{task_id:?}");
         for content in [
             reused_task,
             blocks(r#"Some :span[text]{annotation-id="ann-usage"} here."#),
@@ -1263,8 +1385,27 @@ mod tests {
                 content,
             };
             let err = apply_patch(&before, &edit).unwrap_err().to_string();
-            assert!(err.starts_with("The new content reuses an id"), "{err}");
+            assert!(
+                err.starts_with("The new content reuses an id")
+                    && err.ends_with(
+                        "Remove it from the new content (a missing `localId` is assigned on write)"
+                    ),
+                "{err}"
+            );
         }
+        // Nor may the new content hold one id twice, even one being replaced.
+        let edit = PatchEdit::ReplaceSection {
+            section: section("Usage"),
+            content: blocks(
+                "[a]{annotation-id=\"ann-usage\" annotation-type=inlineComment}\n\n\
+                 [b]{annotation-id=\"ann-usage\" annotation-type=inlineComment}\n",
+            ),
+        };
+        let err = apply_patch(&before, &edit).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "The new content holds an id more than once: annotation-id ann-usage. Keep one of each"
+        );
         // The ids of the blocks being replaced may come back.
         let edit = PatchEdit::ReplaceSection {
             section: section("Usage"),
@@ -1273,8 +1414,8 @@ mod tests {
         apply_patch(&before, &edit).unwrap();
     }
 
-    fn collect_ids_of(nodes: &[AdfNode]) -> BTreeSet<String> {
-        let mut ids = BTreeSet::new();
+    fn collect_ids_of(nodes: &[AdfNode]) -> Vec<String> {
+        let mut ids = Vec::new();
         collect_ids(nodes, &mut ids);
         ids
     }
@@ -1412,6 +1553,34 @@ mod tests {
         let paragraph = patched.doc.content[8].content.as_ref().unwrap();
         assert_eq!(paragraph.len(), 2);
         assert_eq!(paragraph[1], before.content[8].content.as_ref().unwrap()[1]);
+    }
+
+    #[test]
+    fn only_the_text_nodes_a_replacement_empties_are_removed() {
+        let mut before = page();
+        // An empty text node that the find does not touch stays.
+        before.content[4]
+            .content
+            .as_mut()
+            .unwrap()
+            .push(AdfNode::text(""));
+        let patched = apply_patch(&before, &find("Run the installer.", "", Matches::Only)).unwrap();
+        assert_eq!(
+            patched.doc.content[4].content.as_ref().unwrap(),
+            &vec![AdfNode::text("")]
+        );
+    }
+
+    #[test]
+    fn renaming_a_heading_warns_of_its_anchor() {
+        let patched = apply_patch(&page(), &find("Linux", "GNU/Linux", Matches::Only)).unwrap();
+        assert_eq!(
+            patched.warnings,
+            ["the edit renames the heading \"Linux\", which changes its anchor: links to it from \
+              other pages stop going to it"]
+        );
+        let patched = apply_patch(&page(), &find("package", "crate", Matches::Only)).unwrap();
+        assert!(patched.warnings.is_empty());
     }
 
     #[test]
