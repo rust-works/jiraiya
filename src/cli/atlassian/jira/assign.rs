@@ -166,6 +166,26 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn a_failed_write_is_reported() {
+        use crate::test_support::failing_io::FailingWriter;
+        let server = MockServer::start().await;
+        mount_put(&server, serde_json::json!({"accountId": null})).await;
+        // The dry run's preview, then the line after a real assignment.
+        for dry_run in [true, false] {
+            let err = run_assign(
+                &cloud(&server),
+                "PROJ-1",
+                "none",
+                dry_run,
+                &mut FailingWriter,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("simulated write failure"));
+        }
+    }
+
     #[test]
     fn parses_a_key_url_and_requires_a_user() {
         use clap::Parser as _;
