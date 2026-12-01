@@ -274,7 +274,11 @@ A trashed or archived page is not written, and the command fails. Confluence
 would answer an update of a trashed page by restoring it and discarding the new
 title and body. Restore a trashed page with `confluence restore`
 (`confluence_restore` over MCP) first, or a trashed blog post with
-`confluence blog restore` (`confluence_blog_restore`), then read it again.
+`confluence blog restore` (`confluence_blog_restore`), then read it again. A
+restored page comes back under the space's home page, not under its former
+parent. A document read before the page was trashed still names the former
+parent in `parent_id`, so a write of it is refused until the page is moved back
+(`confluence move`, MCP `confluence_move`).
 
 #### The Confluence Editor's Draft
 

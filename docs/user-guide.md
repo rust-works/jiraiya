@@ -1716,10 +1716,20 @@ jiraiya confluence delete 12345678 --draft       # discard a draft; asks first
 ```
 
 Deleting moves a page to the space trash, from which `confluence restore`
-restores it. `--purge` deletes permanently, cannot be undone and needs space
-administrator permission. Confluence purges only a page that is already in the
-trash, so a page that is not is moved there first. A page already in the trash
-can only be purged.
+restores it, though not to its old place (see
+[drafts, the trash and old versions](#drafts-the-trash-and-old-versions)). On
+Confluence Cloud the page's child pages are not deleted with it: they move up to
+its parent. The trash does not keep that parent, so the result names the page or
+folder the deleted page was under:
+
+```text
+Deleted page 12345678 from https://example.atlassian.net. It was under page 23456789; a restore from the trash puts it under the space's home page.
+```
+
+`--purge` deletes permanently, cannot be undone and needs space administrator
+permission. Confluence purges only a page that is already in the trash, so a
+page that is not is moved there first. A page already in the trash can only be
+purged.
 
 A draft that has never been published is not deleted but discarded, with
 `--draft`. A discarded draft does not go to the trash: it is gone for good.
@@ -1766,11 +1776,22 @@ trashed or archived page is refused too, and so is a draft whose title another
 current or archived page of the space holds, as Confluence would refuse to
 publish it.
 
-`restore` without `--version` restores a trashed page. It returns as it was,
-with its old title, body and version number. A page that is not in the trash is
-refused, and so is one whose title another page has taken since it was
-trashed: rename that page first. `--dry-run` makes the same checks (see
-[page titles](specs/jfm.md#page-titles)).
+`restore` without `--version` restores a trashed page. It returns with its old
+title, body and version number, but not to its old place:
+
+- Confluence puts it under the space's home page, wherever it was before: under
+  a page, in a folder or at the top of the space. Its API does not say where a
+  trashed page was, so jiraiya cannot put it back. The result names the parent
+  the page is under now. To move it, run `confluence move ID --target
+  PARENT_ID` with the old parent's ID, which the result of `delete` names, as
+  does the `parent_id` of a document read or downloaded before the delete;
+- the child pages that moved up to its old parent when it was deleted stay
+  where they are. Move them back the same way.
+
+A page that is not in the trash is refused, and so is one whose title another
+page has taken since it was trashed: rename that page first. The question and
+`--dry-run` say where the page will go, and the dry run makes the same checks
+(see [page titles](specs/jfm.md#page-titles)).
 
 `restore --version` restores an earlier version of a published page on the
 server. Confluence makes a new version holding that version's body exactly,
