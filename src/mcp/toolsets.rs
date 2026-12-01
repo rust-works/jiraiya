@@ -1058,6 +1058,26 @@ mod tests {
         );
     }
 
+    /// With only an allow list, the refusal names just that list.
+    #[test]
+    fn a_refusal_outside_an_allow_list_names_it() {
+        let selection = ToolSelection {
+            enabled_tools: Some(strings(&["jira_read"])),
+            ..ToolSelection::default()
+        };
+        let access = ToolAccess {
+            hidden: selection.hidden_tools(&tools()).unwrap(),
+            selection,
+            total: tools().len(),
+        };
+        assert_eq!(
+            access.refusal("log_search").unwrap(),
+            "tool \"log_search\" is not available on this server: it is not among the \
+             selected enabled tools jira_read (JIRAIYA_MCP_TOOLSETS, \
+             JIRAIYA_MCP_ENABLED_TOOLS / mcp.toolsets, mcp.enabled_tools)"
+        );
+    }
+
     /// A `jira://` or `confluence://` resource follows the read tool it
     /// stands in for; `jiraiya://` resources are always served.
     #[test]

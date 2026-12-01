@@ -486,7 +486,13 @@ impl Settings {
     ///
     /// As described above.
     pub fn load_mcp_checked() -> Result<McpSettings> {
-        match Self::get_settings_path() {
+        Self::load_mcp_checked_at(Self::get_settings_path())
+    }
+
+    /// [`Self::load_mcp_checked`] for the settings path `path` resolved to:
+    /// with no home directory, there is no file to read, so the defaults.
+    fn load_mcp_checked_at(path: Result<PathBuf>) -> Result<McpSettings> {
+        match path {
             Ok(path) => Self::load_mcp_checked_from(&path),
             Err(e) => {
                 warn_settings_fallback(&LOAD_WARN_DEDUP, &format!("{e:#}"));
@@ -2111,6 +2117,13 @@ mod tests {
         let settings = Settings::load_mcp_checked_from(&path).unwrap();
         assert_eq!(settings.read_only, Some(true));
         assert_eq!(settings.other.keys().collect::<Vec<_>>(), ["x"]);
+    }
+
+    #[test]
+    fn load_mcp_checked_without_a_home_directory_is_the_defaults() {
+        let settings =
+            Settings::load_mcp_checked_at(Err(anyhow::anyhow!("no home directory"))).unwrap();
+        assert!(settings.read_only.is_none() && settings.other.is_empty());
     }
 
     #[test]
