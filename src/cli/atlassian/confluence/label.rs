@@ -178,7 +178,8 @@ pub struct RemoveCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be removed without making any API calls.
+    /// Prints what would be removed without removing it. Reads the labels
+    /// to say which of them are there.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -202,7 +203,35 @@ impl RemoveCommand {
     ) -> Result<()> {
         path_segment("content ID", &self.id)?;
         let content_type = ConfluenceContentType::from_blog_flag(self.blog);
-        let names = label_names(&self.labels)?;
+        let mut names = label_names(&self.labels)?;
+        if !self.force || self.dry_run {
+            // Read the labels first, so a missing page fails here, and the
+            // prompt and the dry run name only the labels that are there
+            // (rust-works/jiraiya#490). `--force` alone skips it, as it skips
+            // the prompt.
+            let on = api.label_removal_target(content_type, &self.id).await?;
+            let (present, absent): (Vec<String>, Vec<String>) = names
+                .into_iter()
+                .partition(|name| on.iter().any(|label| label.eq_ignore_ascii_case(name)));
+            if !absent.is_empty() {
+                writeln!(
+                    writer,
+                    "Not on {content_type} {}: {}.",
+                    self.id,
+                    absent.join(", ")
+                )?;
+            }
+            if present.is_empty() {
+                let none = if self.dry_run {
+                    "Would remove"
+                } else {
+                    "Removed"
+                };
+                writeln!(writer, "{none} no labels from {content_type} {}.", self.id)?;
+                return Ok(());
+            }
+            names = present;
+        }
         let joined = names.join(", ");
         let count = names.len();
         let prompt = format!(
@@ -623,10 +652,109 @@ mod tests {
         assert!(out.contains("Removed 2 label(s) from page 12345: draft, old."));
     }
 
+    /// Answers the read of page 12345's labels, `names`, that a removal's
+    /// prompt and dry run make (rust-works/jiraiya#490).
+    async fn mount_page_labels(server: &wiremock::MockServer, names: &[&str]) {
+        let results: Vec<serde_json::Value> = names
+            .iter()
+            .map(|name| serde_json::json!({"id": "1", "name": name, "prefix": "global"}))
+            .collect();
+        crate::test_support::mount_delete_target(
+            server,
+            "/wiki/api/v2/pages/12345/labels",
+            serde_json::json!({"results": results}),
+        )
+        .await;
+    }
+
+    /// rust-works/jiraiya#490: labels that are not on the page are named and
+    /// left out, and with none on it nothing is asked or removed.
+    #[tokio::test]
+    async fn remove_names_the_labels_that_are_not_there() {
+        let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["Draft"]).await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/label",
+            ))
+            .and(wiremock::matchers::query_param("name", "draft"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = label_api(&server);
+        let remove = |labels: &[&str], dry_run: bool| RemoveCommand {
+            id: "12345".to_string(),
+            blog: false,
+            labels: labels.iter().map(|l| (*l).to_string()).collect(),
+            force: false,
+            dry_run,
+        };
+        for (labels, dry_run, input, expected) in [
+            (
+                &["draft", "old"][..],
+                true,
+                &b""[..],
+                "Not on page 12345: old.\nWould remove 1 label(s) from page 12345: draft.\n",
+            ),
+            (
+                &["old"][..],
+                true,
+                &b""[..],
+                "Not on page 12345: old.\nWould remove no labels from page 12345.\n",
+            ),
+            (
+                &["old"][..],
+                false,
+                &b"y\n"[..],
+                "Not on page 12345: old.\nRemoved no labels from page 12345.\n",
+            ),
+            (
+                &["draft", "old"][..],
+                false,
+                &b"y\n"[..],
+                "Not on page 12345: old.\nRemove 1 label(s) [draft] from page 12345? [y/N] \
+                 Removed 1 label(s) from page 12345: draft.\n",
+            ),
+        ] {
+            let mut input = std::io::Cursor::new(input.to_vec());
+            let mut output = Vec::<u8>::new();
+            remove(labels, dry_run)
+                .execute_with_io(&api, &mut input, &mut output)
+                .await
+                .unwrap();
+            assert_eq!(String::from_utf8(output).unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_from_a_missing_page_fails_before_asking() {
+        let server = wiremock::MockServer::start().await;
+        let api = label_api(&server);
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        let err = RemoveCommand {
+            id: "12345".to_string(),
+            blog: false,
+            labels: vec!["draft".to_string()],
+            force: false,
+            dry_run: false,
+        }
+        .execute_with_io(&api, &mut input, &mut output)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Page 12345 does not exist, or you cannot see it, so nothing was removed"
+        );
+        assert!(output.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
     #[tokio::test]
     async fn remove_execute_dry_run_skips_api_and_lists_labels() {
         let server = wiremock::MockServer::start().await;
-        // No mocks: any API call would fail.
+        mount_page_labels(&server, &["draft", "old"]).await;
 
         let api = label_api(&server);
         let cmd = RemoveCommand {
@@ -642,8 +770,11 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would remove 2 label(s) from page 12345: draft, old."));
-        assert!(!out.contains("Removed"));
+        assert_eq!(
+            out,
+            "Would remove 2 label(s) from page 12345: draft, old.\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
@@ -658,7 +789,8 @@ mod tests {
                     "results": [{"id": "1", "name": "news", "prefix": "global"}]
                 })),
             )
-            .expect(1)
+            // Listed, then read again before the removal is asked about.
+            .expect(2)
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -711,6 +843,7 @@ mod tests {
     #[tokio::test]
     async fn remove_execute_prompt_yes_calls_api() {
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft"]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/label",
@@ -742,7 +875,7 @@ mod tests {
     #[tokio::test]
     async fn remove_execute_prompt_no_skips_api() {
         let server = wiremock::MockServer::start().await;
-        // No mocks: any API call would fail.
+        mount_page_labels(&server, &["draft"]).await;
 
         let api = label_api(&server);
         let cmd = RemoveCommand {
@@ -868,6 +1001,7 @@ mod tests {
     async fn remove_execute_dry_run_propagates_guard_error() {
         use crate::test_support::failing_io::FailingWriter;
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft"]).await;
         let api = label_api(&server);
         let cmd = RemoveCommand {
             id: "12345".to_string(),

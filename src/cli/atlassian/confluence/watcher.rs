@@ -7,11 +7,12 @@
 
 use std::io::{self, BufRead, Write};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::WatchTarget;
+use crate::atlassian::delete_target::capitalised;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -122,7 +123,8 @@ pub struct RemoveWatcherCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be removed without making any API calls.
+    /// Prints what would be removed without removing it. Reads whether the
+    /// user is watching.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -150,6 +152,35 @@ impl RemoveWatcherCommand {
         // before asking.
         api.watch_url(target, account_id)?;
         let who = account_id.unwrap_or("you");
+        let verb = if account_id.is_some() { "is" } else { "are" };
+        if !self.force || self.dry_run {
+            // Read the watch first, so a missing page or space fails here and
+            // a watcher who is not there is not asked about
+            // (rust-works/jiraiya#490). `--force` alone skips it, as it skips
+            // the prompt.
+            let status = api
+                .watch_status(target, account_id)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Could not read whether {who} {verb} watching {target}, so nothing was \
+                         removed"
+                    )
+                })?;
+            if !status.watching {
+                writeln!(
+                    writer,
+                    "{} {verb} not watching {target}; nothing {}.",
+                    capitalised(who),
+                    if self.dry_run {
+                        "would be removed"
+                    } else {
+                        "was removed"
+                    }
+                )?;
+                return Ok(());
+            }
+        }
         let outcome = guard_destructive_with_io(
             &GuardOptions {
                 prompt: &format!("Remove watcher {who} from {target}? [y/N] "),
@@ -225,15 +256,33 @@ mod tests {
         assert!(matches!(cmd.command, WatcherSubcommands::Remove(_)));
     }
 
-    /// Runs `command` against a site accepting the removal, with `input` on
-    /// standard input; returns its result, its output and the requests made.
+    /// Runs `command` against a site where the watcher is watching and that
+    /// accepts the removal, with `input` on standard input; returns its
+    /// result, its output and the writes sent.
     async fn run_remove(
         command: RemoveWatcherCommand,
         input: &[u8],
     ) -> (Result<()>, String, Vec<wiremock::Request>) {
+        run_remove_watching(command, input, true).await
+    }
+
+    /// [`run_remove`] where the watcher is `watching` or not: the read a
+    /// removal's prompt and dry run make (rust-works/jiraiya#490).
+    async fn run_remove_watching(
+        command: RemoveWatcherCommand,
+        input: &[u8],
+        watching: bool,
+    ) -> (Result<()>, String, Vec<wiremock::Request>) {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"watching": watching})),
+            )
             .mount(&server)
             .await;
         let client =
@@ -245,8 +294,70 @@ mod tests {
         let result = command
             .execute_with_io(&api, &mut reader, &mut writer)
             .await;
-        let requests = server.received_requests().await.unwrap();
+        let requests = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method.as_str() != "GET")
+            .collect();
         (result, String::from_utf8(writer).unwrap(), requests)
+    }
+
+    /// rust-works/jiraiya#490: a user who is not watching is reported, and
+    /// nothing is asked or removed; `--force` alone does not read.
+    #[tokio::test]
+    async fn remove_of_a_watcher_who_is_not_watching_removes_nothing() {
+        let (result, out, requests) =
+            run_remove_watching(remove_command(false, true), b"", false).await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "You are not watching page 12345; nothing would be removed.\n"
+        );
+        assert!(requests.is_empty());
+        let mut command = remove_command(false, false);
+        command.watch.account_id = Some("0123456789abcdef01234567".to_string());
+        let (result, out, requests) = run_remove_watching(command, b"y\n", false).await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "0123456789abcdef01234567 is not watching page 12345; nothing was removed.\n"
+        );
+        assert!(requests.is_empty());
+        let (result, out, requests) =
+            run_remove_watching(remove_command(true, false), b"", false).await;
+        result.unwrap();
+        assert_eq!(out, "Removed watcher you from page 12345.\n");
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remove_from_a_missing_page_fails_before_asking() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_json(
+                serde_json::json!({"message": "Requested content (id: 12345) doesn't exist"}),
+            ))
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap(),
+        );
+        let mut reader = io::Cursor::new(b"y\n".to_vec());
+        let mut writer = Vec::<u8>::new();
+        let err = remove_command(false, false)
+            .execute_with_io(&api, &mut reader, &mut writer)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Could not read whether you are watching page 12345, so nothing was removed"
+        );
+        assert!(format!("{err:#}").contains("doesn't exist"), "{err:#}");
+        assert!(writer.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]

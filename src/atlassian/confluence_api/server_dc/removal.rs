@@ -128,6 +128,20 @@ impl ConfluenceApi {
         id: &str,
         kind: CommentKind,
     ) -> Result<()> {
+        self.v1_check_comment(id, kind).await?;
+        let url = self.content_url(id)?;
+        self.v1_delete(&url, "Comment", id).await
+    }
+
+    /// Reads comment `id` on Server and Data Center and checks that it is a
+    /// comment, of `kind` when Confluence gives its location: the check
+    /// [`Self::v1_delete_comment`] makes before deleting, which a dry run
+    /// makes alone (rust-works/jiraiya#490).
+    pub(in crate::atlassian::confluence_api) async fn v1_check_comment(
+        &self,
+        id: &str,
+        kind: CommentKind,
+    ) -> Result<()> {
         let Some(found) = self.v1_content::<V1Removable>(id, "").await? else {
             anyhow::bail!("No Confluence comment has ID {id}, so nothing was deleted");
         };
@@ -151,8 +165,7 @@ impl ConfluenceApi {
                 );
             }
         }
-        let url = self.content_url(id)?;
-        self.v1_delete(&url, "Comment", id).await
+        Ok(())
     }
 }
 

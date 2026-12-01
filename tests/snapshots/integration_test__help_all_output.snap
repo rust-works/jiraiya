@@ -173,7 +173,7 @@ Arguments:
 
 Options:
       --force    Skips the confirmation prompt
-      --dry-run  Prints what would be deleted without making any API calls
+      --dry-run  Prints what would be deleted without deleting it. Reads the attachment to name it
       --purge    Permanently purges the attachment instead of moving to trash (requires space admin)
   -h, --help     Print help
 
@@ -571,7 +571,7 @@ Arguments:
 Options:
       --kind <KIND>  Whether the target is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
       --force        Skips the confirmation prompt
-      --dry-run      Prints what would be deleted without making any API calls
+      --dry-run      Prints what would be deleted without deleting it. Reads the comment to name it and check its kind
   -h, --help         Print help (see more with '--help')
 
 
@@ -1074,7 +1074,7 @@ Options:
       --blog             The ID is a blog post's
       --labels <LABELS>  Comma-separated list of labels to remove
       --force            Skips the confirmation prompt
-      --dry-run          Prints what would be removed without making any API calls
+      --dry-run          Prints what would be removed without removing it. Reads the labels to say which of them are there
   -h, --help             Print help
 
 
@@ -1281,7 +1281,7 @@ Options:
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Mutually exclusive with `--group`
       --group <GROUP>            Group ID or name; a name is looked up to find its ID (see `confluence group search`). Mutually exclusive with `--account-id`
       --force                    Skips the confirmation prompt
-      --dry-run                  Prints what would be revoked without revoking it. Reads the site to look up a group; for a user no API calls are made
+      --dry-run                  Prints what would be revoked without revoking it. Reads the site to look up a group, and whether the restriction is in place
   -h, --help                     Print help (see more with '--help')
 
 
@@ -1635,7 +1635,7 @@ Options:
       --label <LABEL>            Name of a label, instead of a page
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
       --force                    Skips the confirmation prompt
-      --dry-run                  Prints what would be removed without making any API calls
+      --dry-run                  Prints what would be removed without removing it. Reads whether the user is watching
   -h, --help                     Print help
 
 
@@ -1825,7 +1825,7 @@ Arguments:
 
 Options:
       --force    Skips the confirmation prompt
-      --dry-run  Prints what would be deleted without making any API calls
+      --dry-run  Prints what would be deleted without deleting it. Reads the attachment to name it
   -h, --help     Print help
 
 
@@ -2362,7 +2362,7 @@ Arguments:
 
 Options:
       --force    Skips the confirmation prompt
-      --dry-run  Prints what would be deleted without making any API calls
+      --dry-run  Prints what would be deleted without deleting it. Reads the comment to name it
   -h, --help     Print help
 
 
@@ -2462,7 +2462,7 @@ Options:
       --force
           Skips the confirmation prompt
       --dry-run
-          Prints what would be deleted without making any API calls
+          Prints what would be deleted without deleting it. Reads the component to name it
   -h, --help
           Print help
 
@@ -2696,7 +2696,7 @@ Arguments:
 
 Options:
       --force    Skips the confirmation prompt
-      --dry-run  Prints what would be deleted without making any API calls
+      --dry-run  Prints what would be deleted without deleting it. Reads the filter to name it
   -h, --help     Print help
 
 
@@ -3049,7 +3049,7 @@ Arguments:
 Options:
       --link-id <LINK_ID>  Remote link ID to delete (from `link remote list`)
       --force              Skips the confirmation prompt
-      --dry-run            Prints what would be deleted without making any API calls
+      --dry-run            Prints what would be deleted without deleting it. Reads the remote link to name it
   -h, --help               Print help
 
 
@@ -3080,7 +3080,7 @@ Usage: remove [OPTIONS] --link-id <LINK_ID>
 Options:
       --link-id <LINK_ID>  Link ID to remove
       --force              Skips the confirmation prompt
-      --dry-run            Prints what would be removed without making any API calls
+      --dry-run            Prints what would be removed without removing it. Reads the link to name it
   -h, --help               Print help
 
 
@@ -3447,7 +3447,7 @@ Usage: delete [OPTIONS] --sprint-id <SPRINT_ID>
 Options:
       --sprint-id <SPRINT_ID>  Sprint ID. Also takes a URL with `?sprint=`
       --force                  Skips the confirmation prompt
-      --dry-run                Prints what would be deleted without making any API calls
+      --dry-run                Prints what would be deleted without deleting it. Reads the sprint to name it
   -h, --help                   Print help
 
 
@@ -3723,7 +3723,7 @@ Options:
       --force
           Skips the confirmation prompt
       --dry-run
-          Prints what would be deleted without making any API calls
+          Prints what would be deleted without deleting it. Reads the version to name it
   -h, --help
           Print help
 
@@ -4058,7 +4058,7 @@ Options:
       --force
           Skips the confirmation prompt
       --dry-run
-          Prints what would be deleted without making any API calls
+          Prints what would be deleted without deleting it. Reads the worklog to name it
   -h, --help
           Print help (see more with '--help')
 

@@ -127,6 +127,7 @@ use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value, rest_next_url,
 };
 
+mod delete_target;
 mod server_dc;
 mod templates;
 
