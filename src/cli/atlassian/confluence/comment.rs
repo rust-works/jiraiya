@@ -2810,6 +2810,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reanchor_writes_once_the_overwrite_is_confirmed() {
+        let server = wiremock::MockServer::start().await;
+        mount_reanchor_fixture(&server).await;
+        crate::test_support::mount_editor_draft(
+            &server,
+            "pages",
+            "12345",
+            "Mock",
+            &crate::test_support::paragraph_body("Unpublished."),
+        )
+        .await;
+        let api = mock_api(&server);
+        let command = ReanchorCommand {
+            overwrite_editor_draft: true,
+            ..reanchor_command(false, false)
+        };
+        let mut reader = io::Cursor::new(b"y\n".to_vec());
+        let mut writer: Vec<u8> = Vec::new();
+        command
+            .execute_with_io(&api, &mut reader, &mut writer)
+            .await
+            .unwrap();
+        let out = String::from_utf8(writer).unwrap();
+        assert!(out.contains("Re-anchored inline comment ic1"), "{out}");
+        assert_eq!(crate::test_support::put_bodies(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn reanchor_overwrites_the_editor_draft_when_asked() {
         for dry_run in [false, true] {
             let command = ReanchorCommand {
