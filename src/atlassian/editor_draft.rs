@@ -42,8 +42,8 @@ pub enum OnEditorDraft {
 enum DraftChange {
     /// A write of a new body, title or both.
     Write,
-    /// A restore of this earlier version.
-    Restore(u32),
+    /// A restore of this earlier version, with its title or without.
+    Restore { version: u32, with_title: bool },
 }
 
 impl DraftChange {
@@ -51,7 +51,7 @@ impl DraftChange {
     fn subject(self) -> &'static str {
         match self {
             Self::Write => "the write",
-            Self::Restore(_) => "the restore",
+            Self::Restore { .. } => "the restore",
         }
     }
 
@@ -59,7 +59,7 @@ impl DraftChange {
     fn refused(self, target: &str) -> String {
         match self {
             Self::Write => format!("Refusing to write {target}"),
-            Self::Restore(version) => {
+            Self::Restore { version, .. } => {
                 format!("Refusing to restore version {version} of {target}")
             }
         }
@@ -69,7 +69,7 @@ impl DraftChange {
     fn nothing_done(self) -> &'static str {
         match self {
             Self::Write => "Nothing was written",
-            Self::Restore(_) => "Nothing was restored",
+            Self::Restore { .. } => "Nothing was restored",
         }
     }
 
@@ -77,7 +77,7 @@ impl DraftChange {
     fn anyway(self, hint: Option<&str>) -> String {
         let verb = match self {
             Self::Write => "write",
-            Self::Restore(_) => "restore",
+            Self::Restore { .. } => "restore",
         };
         hint.map(|hint| format!(". To {verb} it anyway, {hint}"))
             .unwrap_or_default()
@@ -134,6 +134,9 @@ pub async fn check_write_draft(
 /// against its draft in the Confluence editor, as [`check_write_draft`]
 /// checks a write.
 ///
+/// A restore without the version's title leaves the draft's title as it is, so
+/// only a draft whose body differs is refused then.
+///
 /// Returns the warnings to show with the restore.
 pub async fn check_restore_draft(
     api: &ConfluenceApi,
@@ -157,7 +160,10 @@ pub async fn check_restore_draft(
     report_draft(
         &published,
         draft,
-        DraftChange::Restore(restore.version),
+        DraftChange::Restore {
+            version: restore.version,
+            with_title: restore.restored_title.is_some(),
+        },
         on_draft,
     )
 }
@@ -172,7 +178,7 @@ fn report_draft(
 ) -> Result<Vec<String>> {
     let target = format!("{} {}", published.noun, published.id);
     let difference = draft.and_then(|draft| match draft {
-        Some(draft) => difference(published, &draft),
+        Some(draft) => difference(published, &draft, change),
         None => Ok(None),
     });
     let difference = match difference {
@@ -216,8 +222,13 @@ fn report_draft(
     }
 }
 
-/// How `draft` differs from `published`, as a phrase; `None` when it does not.
-fn difference(published: &Published<'_>, draft: &EditorDraft) -> Result<Option<String>> {
+/// How `draft` differs from `published`, as a phrase; `None` when it does not,
+/// or differs only in a title that `change` leaves in the draft.
+fn difference(
+    published: &Published<'_>,
+    draft: &EditorDraft,
+    change: DraftChange,
+) -> Result<Option<String>> {
     let empty = json!({"version": 1, "type": "doc", "content": []});
     let draft_body = match draft.body.as_deref() {
         Some(body) => serde_json::from_str(body).context("Failed to parse the draft's ADF")?,
@@ -232,9 +243,16 @@ fn difference(published: &Published<'_>, draft: &EditorDraft) -> Result<Option<S
         published.id,
     );
     let title = (draft.title != published.title).then(|| format!("its title ({:?})", draft.title));
+    let keeps_title = matches!(
+        change,
+        DraftChange::Restore {
+            with_title: false,
+            ..
+        }
+    );
     Ok(match (title, body_differs) {
         (Some(title), true) => Some(format!("{title} and its body")),
-        (Some(title), false) => Some(title),
+        (Some(title), false) => (!keeps_title).then_some(title),
         (None, true) => Some("its body".to_string()),
         (None, false) => None,
     })
@@ -584,6 +602,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("in its body"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_title_alone_refuses_only_a_restore_that_restores_the_title() {
+        let server = MockServer::start().await;
+        let published = paragraph_body("Published.");
+        mount_editor_draft(&server, "pages", "12345", "Plan B", &published).await;
+        let api = confluence(&server);
+        let mut restore = restore(&published.to_string());
+        // Without the title, the draft keeps its own.
+        let warnings = check_restore_draft(&api, &restore, REFUSE).await.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        restore.restored_title = Some("Old".to_string());
+        let err = check_restore_draft(&api, &restore, REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("in its title (\"Plan B\"), so"), "{err}");
     }
 
     #[tokio::test]

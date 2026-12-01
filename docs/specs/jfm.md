@@ -326,7 +326,8 @@ lose them: a write that merges them is followed by one that does not. For the
 same reason, after a write that merged them the draft still differs, and the
 next change is refused. A draft that is merely out of date, such as one with
 the old title after a title restore, is refused as well, since it cannot be
-told from an unpublished edit.
+told from an unpublished edit. A restore without the version's title leaves the
+draft's title alone, so only a difference in the body refuses it.
 
 Confluence and its editor change a draft in ways nobody typed, which the
 comparison sets aside:
@@ -344,7 +345,8 @@ Any other difference counts, even one no one made on purpose. A page without a
 draft (one published with `confluence publish` has none until it is edited) is
 not checked, nor is a draft page or blog post, which a write updates itself, nor
 a write skipped as [unchanged](#unchanged-writes). The draft is read before the
-change is sent, so an edit saved in between is not seen.
+change is confirmed and sent, so an edit saved after that, while the question
+waits for an answer say, is not seen.
 
 After overriding the check, look at the page in the editor before publishing
 from there. Confluence was also seen to merge a published change into a draft

@@ -1883,6 +1883,7 @@ pub async fn set_comment_resolved_result(
 ///
 /// With `dry_run`, the move is computed and validated but the page or blog
 /// post is not written.
+// One argument for each parameter of the `confluence_comment_reanchor` tool.
 #[allow(clippy::too_many_arguments)]
 pub async fn reanchor_comment_result(
     api: &ConfluenceApi,

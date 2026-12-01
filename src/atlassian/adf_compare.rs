@@ -241,7 +241,8 @@ const DEFAULT_BREAKOUT_WIDTH: u64 = 760;
 /// - the same differences inside the ADF a nested-table macro holds in its
 ///   `parameters`;
 /// - the page's own URL in front of a link to one of its anchors, which the
-///   draft adds to a link written as `#anchor`.
+///   draft adds to a link written as `#anchor`, marking it as its own
+///   (`__confluenceMetadata` with `linkType: self`).
 pub(crate) fn same_draft_body(published: &Value, draft: &Value, content_id: &str) -> bool {
     draft_form(published, content_id) == draft_form(draft, content_id)
 }
@@ -300,7 +301,7 @@ fn editor_attrs(node_type: Option<&str>, attrs: &Map<String, Value>, content_id:
         let value = match (key.as_str(), value) {
             ("localId", _) => continue,
             ("layout", Value::String(layout)) if is_macro && layout == "default" => continue,
-            ("href", Value::String(href)) if node_type == Some("link") => {
+            ("href", Value::String(href)) if is_self_link(node_type, attrs) => {
                 Value::String(own_anchor(href, content_id).to_string())
             }
             ("parameters", parameters) => editor_parameters(parameters, content_id),
@@ -332,6 +333,17 @@ fn editor_parameters(parameters: &Value, content_id: &str) -> Value {
         *nested = normalize(&without_editor_noise(nested, content_id));
     }
     parameters
+}
+
+/// Whether `attrs`, those of a mark of type `node_type`, are of a link
+/// Confluence marks as one to the content that holds it.
+fn is_self_link(node_type: Option<&str>, attrs: &Map<String, Value>) -> bool {
+    node_type == Some("link")
+        && attrs
+            .get("__confluenceMetadata")
+            .and_then(|metadata| metadata.get("linkType"))
+            .and_then(Value::as_str)
+            == Some("self")
 }
 
 /// `#anchor` for an `href` that is the URL of `content_id` with that anchor;
@@ -1080,23 +1092,30 @@ mod draft_tests {
 
     #[test]
     fn a_link_to_the_pages_own_anchor_matches_its_full_url() {
-        let link = |href: &str| {
+        let link = |href: &str, link_type: Option<&str>| {
+            let mut attrs = json!({"href": href});
+            if let Some(link_type) = link_type {
+                attrs["__confluenceMetadata"] = json!({"linkType": link_type});
+            }
             doc(json!([{"type": "paragraph", "content": [
-                {"type": "text", "text": "top", "marks": [{"type": "link", "attrs": {"href": href}}]}
+                {"type": "text", "text": "top", "marks": [{"type": "link", "attrs": attrs}]}
             ]}]))
         };
-        let published = link("#Top");
-        assert!(same_draft(
-            &published,
-            &link("https://example.com/wiki/spaces/ENG/pages/123/Title#Top")
-        ));
+        let published = link("#Top", None);
+        let full = "https://example.com/wiki/spaces/ENG/pages/123/Title#Top";
+        assert!(same_draft(&published, &link(full, Some("self"))));
+        // A link Confluence does not mark as the page's own is compared as it
+        // is: another site may use the same ID.
+        for link_type in [None, Some("page")] {
+            assert!(!same_draft(&published, &link(full, link_type)));
+        }
         // Another page, another anchor, or no anchor.
         for href in [
             "https://example.com/wiki/spaces/ENG/pages/124/Title#Top",
             "https://example.com/wiki/spaces/ENG/pages/123/Title#Other",
             "https://example.com/wiki/spaces/ENG/pages/123/Title",
         ] {
-            assert!(!same_draft(&published, &link(href)), "{href}");
+            assert!(!same_draft(&published, &link(href, Some("self"))), "{href}");
         }
     }
 }
