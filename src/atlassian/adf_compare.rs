@@ -12,6 +12,9 @@
 //! would not change. Values held inside an attribute (an extension's
 //! parameters) are data, and are compared as they are, apart from the order of
 //! their keys.
+//!
+//! `same_draft_body` compares the Confluence editor's draft with the published
+//! body, setting aside more.
 
 use std::collections::BTreeMap;
 
@@ -214,6 +217,130 @@ fn join_text(previous: &Value, node: &Map<String, Value>, text: &str) -> Option<
     let mut joined = previous.clone();
     joined.insert("text".to_string(), Value::String(format!("{before}{text}")));
     Some(Value::Object(joined))
+}
+
+/// Width in pixels of the `breakout` mark the Confluence editor adds to a code
+/// block, expand or layout of default width when the page is opened.
+const DEFAULT_BREAKOUT_WIDTH: u64 = 760;
+
+/// Whether `draft`, the body of the Confluence editor's draft of the content
+/// `content_id`, says the same as `published`, its published body.
+///
+/// Confluence keeps the draft in a form of its own: it differs from the
+/// published body on pages nobody has edited. Set aside on both sides, besides
+/// what [`same_document`] sets aside (all observed on a Confluence Cloud site):
+///
+/// - every `localId`, which the editor gives to nodes that have none;
+/// - the `annotation` marks of inline comments, and the split they make in a
+///   run of text: a write that detaches a comment leaves its mark in the
+///   draft, and a highlight alone holds nothing unpublished;
+/// - the `breakout` mark of the default width, which the editor adds on
+///   opening a page;
+/// - a macro's `layout` of `default`, and the `placeholder` image of its
+///   `macroMetadata`, whose URL the draft makes absolute;
+/// - the same differences inside the ADF a nested-table macro holds in its
+///   `parameters`;
+/// - the page's own URL in front of a link to one of its anchors, which the
+///   draft adds to a link written as `#anchor`.
+pub(crate) fn same_draft_body(published: &Value, draft: &Value, content_id: &str) -> bool {
+    draft_form(published, content_id) == draft_form(draft, content_id)
+}
+
+/// `body` as [`same_draft_body`] compares it.
+fn draft_form(body: &Value, content_id: &str) -> Value {
+    normalize_document(Some(&without_editor_noise(body, content_id)))
+}
+
+/// `value`, a node, mark or document, without what only [`same_draft_body`]
+/// sets aside.
+fn without_editor_noise(value: &Value, content_id: &str) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .filter(|item| !is_default_breakout(item) && !is_annotation(item))
+                .map(|item| without_editor_noise(item, content_id))
+                .collect(),
+        ),
+        Value::Object(members) => {
+            let node_type = members.get("type").and_then(Value::as_str);
+            let mut out = Map::new();
+            for (key, value) in members {
+                let value = match (key.as_str(), value) {
+                    ("localId", _) => continue,
+                    ("attrs", Value::Object(attrs)) => editor_attrs(node_type, attrs, content_id),
+                    ("parameters", parameters) => editor_parameters(parameters, content_id),
+                    (_, value) => without_editor_noise(value, content_id),
+                };
+                out.insert(key.clone(), value);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Whether `mark` is the highlight of an inline comment.
+fn is_annotation(mark: &Value) -> bool {
+    mark.get("type").and_then(Value::as_str) == Some("annotation")
+}
+
+/// Whether `mark` is the `breakout` mark of the default width.
+fn is_default_breakout(mark: &Value) -> bool {
+    mark.get("type").and_then(Value::as_str) == Some("breakout")
+        && mark.pointer("/attrs/width").and_then(Value::as_u64) == Some(DEFAULT_BREAKOUT_WIDTH)
+}
+
+/// The `attrs` of a node or mark of type `node_type`, for
+/// [`without_editor_noise`].
+fn editor_attrs(node_type: Option<&str>, attrs: &Map<String, Value>, content_id: &str) -> Value {
+    let is_macro = node_type.is_some_and(|name| name == "extension" || name.ends_with("Extension"));
+    let mut out = Map::new();
+    for (key, value) in attrs {
+        let value = match (key.as_str(), value) {
+            ("localId", _) => continue,
+            ("layout", Value::String(layout)) if is_macro && layout == "default" => continue,
+            ("href", Value::String(href)) if node_type == Some("link") => {
+                Value::String(own_anchor(href, content_id).to_string())
+            }
+            ("parameters", parameters) => editor_parameters(parameters, content_id),
+            // Attribute values are compared as they are.
+            (_, value) => value.clone(),
+        };
+        out.insert(key.clone(), value);
+    }
+    Value::Object(out)
+}
+
+/// A macro's `parameters`, for [`without_editor_noise`]: as they are, but for
+/// the placeholder image and the ADF a nested-table macro holds.
+fn editor_parameters(parameters: &Value, content_id: &str) -> Value {
+    let mut parameters = parameters.clone();
+    if let Some(metadata) = parameters
+        .get_mut("macroMetadata")
+        .and_then(Value::as_object_mut)
+    {
+        metadata.remove("placeholder");
+    }
+    // The nested ADF, as JSON text and as the nodes the editor shows.
+    if let Some(adf) = parameters.get_mut("adf") {
+        if let Some(Ok(document)) = adf.as_str().map(serde_json::from_str::<Value>) {
+            *adf = draft_form(&document, content_id);
+        }
+    }
+    if let Some(nested) = parameters.get_mut("nestedContent") {
+        *nested = normalize(&without_editor_noise(nested, content_id));
+    }
+    parameters
+}
+
+/// `#anchor` for an `href` that is the URL of `content_id` with that anchor;
+/// otherwise `href`.
+fn own_anchor<'a>(href: &'a str, content_id: &str) -> &'a str {
+    match href.find('#') {
+        Some(at) if href[..at].split('/').any(|segment| segment == content_id) => &href[at..],
+        _ => href,
+    }
 }
 
 #[cfg(test)]
@@ -773,6 +900,203 @@ mod tests {
                 {"type": "text", "text": "x", "marks": []}
             ]}]));
             assert!(same_body(&adf(&doc(json!([paragraph("x")]))), &plain));
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod draft_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn doc(content: Value) -> Value {
+        json!({"version": 1, "type": "doc", "content": content})
+    }
+
+    fn paragraph(text: &str) -> Value {
+        json!({"type": "paragraph", "content": [{"type": "text", "text": text}]})
+    }
+
+    /// Whether the editor's draft of content `123` says the same as the
+    /// published body.
+    fn same_draft(published: &Value, draft: &Value) -> bool {
+        same_draft_body(published, draft, "123") && same_draft_body(draft, published, "123")
+    }
+
+    #[test]
+    fn a_draft_with_the_editors_local_ids_says_the_same() {
+        let published = doc(json!([paragraph("x"),
+        {"type": "taskList", "attrs": {"localId": ""}, "content": [
+            {"type": "taskItem", "attrs": {"localId": "a", "state": "TODO"}}
+        ]}]));
+        let mut first = paragraph("x");
+        first["attrs"] = json!({"localId": "bd394bf7893e"});
+        let draft = doc(json!([first,
+        {"type": "taskList", "attrs": {"localId": "bfe0347c4da2"}, "content": [
+            {"type": "taskItem", "attrs": {"localId": "b", "state": "TODO"}}
+        ]}]));
+        assert!(same_draft(&published, &draft));
+    }
+
+    #[test]
+    fn a_draft_with_other_text_or_state_differs() {
+        let item = |state: &str, text: &str| {
+            doc(
+                json!([{"type": "taskList", "attrs": {"localId": "l"}, "content": [
+                    {"type": "taskItem", "attrs": {"localId": "a", "state": state},
+                     "content": [{"type": "text", "text": text}]}
+                ]}]),
+            )
+        };
+        let published = item("TODO", "one");
+        assert!(!same_draft(&published, &item("DONE", "one")));
+        assert!(!same_draft(&published, &item("TODO", "one, edited")));
+        assert!(!same_draft(
+            &doc(json!([paragraph("x")])),
+            &doc(json!([paragraph("x"), {"type": "paragraph"}]))
+        ));
+    }
+
+    #[test]
+    fn a_comment_highlight_left_in_the_draft_is_set_aside() {
+        let comment = |id: &str| json!({"type": "annotation", "attrs": {"id": id, "annotationType": "inlineComment"}});
+        let strong = json!({"type": "strong"});
+        let text = |text: &str, marks: Value| {
+            let mut node = json!({"type": "text", "text": text});
+            if !marks.is_null() {
+                node["marks"] = marks;
+            }
+            node
+        };
+        let body = |content: Value| doc(json!([{"type": "paragraph", "content": content}]));
+
+        let published = body(json!([
+            text("Second paragraph. ", Value::Null),
+            text("Bold", json!([strong]))
+        ]));
+        let draft = body(json!([
+            text("Second ", Value::Null),
+            text("paragraph", json!([comment("c1")])),
+            text(". ", Value::Null),
+            text("Bo", json!([strong, comment("c2")])),
+            text("ld", json!([strong]))
+        ]));
+        assert!(same_draft(&published, &draft));
+        // The text and its formatting still count.
+        let reworded = body(json!([
+            text("Second ", Value::Null),
+            text("sentence", json!([comment("c1")])),
+            text(". ", Value::Null),
+            text("Bold", json!([strong]))
+        ]));
+        assert!(!same_draft(&published, &reworded));
+        let unbolded = body(json!([text("Second paragraph. Bold", Value::Null)]));
+        assert!(!same_draft(&published, &unbolded));
+    }
+
+    #[test]
+    fn the_default_breakout_the_editor_adds_is_set_aside() {
+        let code = |marks: Value| {
+            let mut node = json!({"type": "codeBlock", "content": [{"type": "text", "text": "x"}]});
+            if !marks.is_null() {
+                node["marks"] = marks;
+            }
+            doc(json!([node]))
+        };
+        let breakout =
+            |width: u64| json!([{"type": "breakout", "attrs": {"mode": "wide", "width": width}}]);
+        let published = code(Value::Null);
+        assert!(same_draft(&published, &code(breakout(760))));
+        assert!(!same_draft(&published, &code(breakout(960))));
+        assert!(!same_draft(&code(breakout(960)), &code(breakout(1200))));
+    }
+
+    #[test]
+    fn what_confluence_adds_to_a_macro_in_the_draft_is_set_aside() {
+        let toc = |layout: Option<&str>, parent: &str, url: &str, level: &str| {
+            let mut attrs = json!({
+                "extensionKey": "toc",
+                "parameters": {
+                    "macroParams": {"_parentId": {"value": parent}, "maxLevel": {"value": level}},
+                    "macroMetadata": {"title": "TOC", "placeholder": [{"data": {"url": url}}]}
+                }
+            });
+            if let Some(layout) = layout {
+                attrs["layout"] = json!(layout);
+            }
+            doc(json!([{"type": "extension", "attrs": attrs}]))
+        };
+        let published = toc(None, "", "/plugins/toc", "2");
+        let draft = toc(Some("default"), "9", "https://example.com/plugins/toc", "2");
+        assert!(same_draft(&published, &draft));
+        assert!(!same_draft(
+            &published,
+            &toc(Some("wide"), "", "/plugins/toc", "2")
+        ));
+        assert!(!same_draft(&published, &toc(None, "", "/plugins/toc", "3")));
+    }
+
+    #[test]
+    fn the_layout_of_anything_but_a_macro_counts() {
+        let image = |layout: &str| {
+            doc(json!([{"type": "mediaSingle", "attrs": {"layout": layout}, "content": []}]))
+        };
+        assert!(!same_draft(
+            &image("default"),
+            &doc(json!([{"type": "mediaSingle", "content": []}]))
+        ));
+    }
+
+    #[test]
+    fn the_nested_adf_of_a_macro_is_compared_as_a_body() {
+        let nested = |extra: Value, text: &str| {
+            let mut table = json!({"type": "table", "content": [paragraph(text)]});
+            if !extra.is_null() {
+                table["attrs"] = extra;
+            }
+            doc(
+                json!([{"type": "extension", "attrs": {"extensionKey": "nested-table", "parameters": {
+                    "adf": doc(json!([table.clone()])).to_string(),
+                    "nestedContent": table
+                }}}]),
+            )
+        };
+        let published = nested(Value::Null, "cell");
+        assert!(same_draft(
+            &published,
+            &nested(json!({"__autoSize": true, "localId": "t"}), "cell")
+        ));
+        assert!(!same_draft(&published, &nested(Value::Null, "other cell")));
+    }
+
+    #[test]
+    fn an_adf_parameter_that_is_not_json_is_compared_as_text() {
+        let node =
+            |adf: &str| doc(json!([{"type": "extension", "attrs": {"parameters": {"adf": adf}}}]));
+        assert!(same_draft(&node("not json"), &node("not json")));
+        assert!(!same_draft(&node("not json"), &node("not json either")));
+    }
+
+    #[test]
+    fn a_link_to_the_pages_own_anchor_matches_its_full_url() {
+        let link = |href: &str| {
+            doc(json!([{"type": "paragraph", "content": [
+                {"type": "text", "text": "top", "marks": [{"type": "link", "attrs": {"href": href}}]}
+            ]}]))
+        };
+        let published = link("#Top");
+        assert!(same_draft(
+            &published,
+            &link("https://example.com/wiki/spaces/ENG/pages/123/Title#Top")
+        ));
+        // Another page, another anchor, or no anchor.
+        for href in [
+            "https://example.com/wiki/spaces/ENG/pages/124/Title#Top",
+            "https://example.com/wiki/spaces/ENG/pages/123/Title#Other",
+            "https://example.com/wiki/spaces/ENG/pages/123/Title",
+        ] {
+            assert!(!same_draft(&published, &link(href)), "{href}");
         }
     }
 }
