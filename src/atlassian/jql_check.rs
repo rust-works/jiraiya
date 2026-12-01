@@ -200,20 +200,40 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_failed_check_is_skipped() {
-        for response in [
-            ResponseTemplate::new(500).set_body_string("down"),
-            ResponseTemplate::new(200).set_body_string("not json"),
+    /// The check runs on this thread (a current-thread runtime), so the
+    /// warning it logs is captured.
+    #[test]
+    fn a_failed_check_is_skipped_with_a_warning() {
+        for (response, cause) in [
+            (
+                ResponseTemplate::new(500).set_body_string("down"),
+                "HTTP 500",
+            ),
+            (
+                ResponseTemplate::new(200).set_body_string("not json"),
+                "Failed to parse JIRA JQL parse response",
+            ),
         ] {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/rest/api/3/jql/parse"))
-                .respond_with(response)
-                .expect(1)
-                .mount(&server)
-                .await;
-            cloud(&server).validate_jql("project = PROJ").await.unwrap();
+            let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let server = MockServer::start().await;
+                        Mock::given(method("POST"))
+                            .and(path("/rest/api/3/jql/parse"))
+                            .respond_with(response)
+                            .mount(&server)
+                            .await;
+                        cloud(&server).validate_jql("project = PROJ").await.unwrap();
+                    });
+            });
+            assert!(
+                logs.contains("Could not check the JQL query, so an unknown field"),
+                "{logs}"
+            );
+            assert!(logs.contains(cause), "{logs}");
         }
     }
 
