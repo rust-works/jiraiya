@@ -2615,6 +2615,18 @@ mod tests {
                 .as_deref(),
             Some("https://jira.dc.example")
         );
+        // The status reports that selection, its instance named by what set it.
+        let status = status_with(&settings, &raw, &CallTarget::default());
+        let scope = &status.scopes[0];
+        assert_eq!(scope.profile.as_deref(), Some("dc"));
+        assert_eq!(
+            scope.instance_url.as_deref(),
+            Some("https://jira.dc.example")
+        );
+        assert_eq!(
+            scope.instance_source.as_deref(),
+            Some(ATLASSIAN_INSTANCE_OVERRIDE_ENV)
+        );
         // An empty `JIRAIYA_PROFILE` selects nothing.
         let raw = MapEnv::new().with(PROFILE_ENV_VAR, "");
         assert_eq!(
