@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
+use super::delimiters::{Delimiter, Rendered};
 use super::{
     escape_list_marker, is_directive_block, is_horizontal_rule, is_leaf_block, is_list_start,
     is_table_separator, names_emoji, shortcode_reads_as_emoji, split_leading_item_ids,
@@ -46,6 +47,13 @@ pub(super) struct InlineBuf {
     text: String,
     /// The byte ranges of `text` that hold document text.
     literals: Vec<Range<usize>>,
+    /// The emphasis delimiters written.
+    emphasis: Vec<Delimiter>,
+    /// The byte ranges of `text` that the parser reads on their own, such as
+    /// the text of a link, apart from the whole.
+    scopes: Vec<Range<usize>>,
+    /// The indices in `scopes` of those still open, innermost last.
+    open_scopes: Vec<usize>,
     /// Whether the content is itself written between brackets.
     in_brackets: bool,
 }
@@ -70,6 +78,39 @@ impl InlineBuf {
         self.text.push_str(syntax);
     }
 
+    /// Appends an emphasis delimiter, such as `*` or `__`, that opens emphasis
+    /// when `opens` and closes it otherwise.
+    pub(super) fn emphasis(&mut self, delimiter: &str, opens: bool) {
+        let start = self.text.len();
+        self.text.push_str(delimiter);
+        let scope = self.open_scopes.last().copied();
+        self.emphasis
+            .push(Delimiter::new(start..self.text.len(), opens, scope));
+    }
+
+    /// The character of the delimiter that closed emphasis at the very end of
+    /// what has been written, if one did.
+    pub(super) fn just_closed(&self) -> Option<u8> {
+        self.emphasis
+            .last()
+            .and_then(|d| d.closes_at(self.text.len()))
+            .map(|start| self.text.as_bytes()[start])
+    }
+
+    /// Starts content that the parser reads on its own, such as the text of a
+    /// link: emphasis inside cannot pair with emphasis outside.
+    pub(super) fn open_scope(&mut self) {
+        self.open_scopes.push(self.scopes.len());
+        self.scopes.push(self.text.len()..usize::MAX);
+    }
+
+    /// Ends the content started by the last [`Self::open_scope`].
+    pub(super) fn close_scope(&mut self) {
+        if let Some(scope) = self.open_scopes.pop() {
+            self.scopes[scope].end = self.text.len();
+        }
+    }
+
     /// Appends document text that has been escaped as far as it can be on its
     /// own.
     pub(super) fn literal(&mut self, literal: &str) {
@@ -86,39 +127,36 @@ impl InlineBuf {
         for range in self.literals {
             literal[range].fill(true);
         }
-        let mut text = self.text;
+        let mut rendered = Rendered::new(self.text, literal, self.emphasis, self.scopes);
         // Whether a `](` or `]{` that could close a link or a span follows.
         let mut closer_follows = false;
         let mut runs = ShortcodeRuns::default();
         // Right to left, so that what follows a character is final when it is
         // considered, and inserting an escape moves nothing still to be seen.
-        for i in (0..literal.len()).rev() {
+        for i in (0..rendered.literal().len()).rev() {
+            let (text, literal) = (rendered.text(), rendered.literal());
             let byte = text.as_bytes()[i];
             let next = text.as_bytes().get(i + 1).copied();
             let closes = byte == b']' && matches!(next, Some(b'(' | b'{'));
-            let run = if byte == b':' {
-                runs.at(&text, i)
-            } else {
-                None
-            };
+            let run = if byte == b':' { runs.at(text, i) } else { None };
             if literal[i] {
                 // The parsers below only probe whether document text would
                 // read as syntax, so a warning they give is dropped.
                 let escape = match byte {
                     b':' => {
                         run.is_some_and(|(run_end, named)| {
-                            shortcode_reads_as_emoji(&text, i, run_end, named)
+                            shortcode_reads_as_emoji(text, i, run_end, named)
                         }) || warnings::discard(|| {
-                            try_dispatch_inline_directive(&text, i, MAX_NESTING_DEPTH).is_some()
+                            try_dispatch_inline_directive(text, i, MAX_NESTING_DEPTH).is_some()
                         })
                     }
                     b']' => in_brackets,
                     b'[' => {
                         in_brackets
                             || (closer_follows
-                                && (try_parse_link(&text, i).is_some()
+                                && (try_parse_link(text, i).is_some()
                                     || warnings::discard(|| {
-                                        try_parse_bracketed_span(&text, i, MAX_NESTING_DEPTH)
+                                        try_parse_bracketed_span(text, i, MAX_NESTING_DEPTH)
                                             .is_some()
                                     })))
                     }
@@ -126,7 +164,7 @@ impl InlineBuf {
                     // before: if they do not parse, neither does it.
                     b'{' => i > 0 && text.as_bytes()[i - 1] == b']' && !literal[i - 1],
                     // Would make an image of the link after it, and be lost.
-                    b'!' => try_parse_inline_image(&text, i).is_some(),
+                    b'!' => try_parse_inline_image(text, i).is_some(),
                     // Two tildes start or end a strikethrough or a fence.
                     b'~' => {
                         let after = &text[i + 1..];
@@ -136,23 +174,35 @@ impl InlineBuf {
                     }
                     b'h' => text[i..].starts_with("http://") || text[i..].starts_with("https://"),
                     // An underscore left bare inside a word, which an escape
-                    // added after it has since put at the word's end.
-                    b'_' => next == Some(b'\\'),
+                    // beside it has since put at the word's end: one added
+                    // after it, or the escaped character before it, as in
+                    // `\n_`.
+                    b'_' => next == Some(b'\\') || follows_escape(text, i),
                     _ => false,
                 };
-                if escape && !is_escaped(&text, i) {
-                    text.insert(i, '\\');
+                if escape && !is_escaped(text, i) {
+                    rendered.escape_at(i);
                 }
             }
             closer_follows |= closes;
         }
         // Two spaces at the end of a line are a hardBreak.
-        let ends_in_text = literal.last() == Some(&true);
-        if ends_in_text && text.ends_with("  ") {
-            text.insert(text.len() - 1, '\\');
+        let ends_in_text = rendered.literal().last() == Some(&true);
+        if ends_in_text && rendered.text().ends_with("  ") {
+            rendered.escape_at(rendered.text().len() - 1);
         }
-        text
+        // Last, as whether a delimiter opens or closes emphasis depends on
+        // the escapes beside it.
+        rendered.settle()
     }
+}
+
+/// Whether the character before byte `i` is an escaped one.
+fn follows_escape(text: &str, i: usize) -> bool {
+    text[..i]
+        .char_indices()
+        .next_back()
+        .is_some_and(|(at, _)| is_escaped(text, at))
 }
 
 /// The runs of back-to-back `:name:` shortcodes met so far by a right-to-left
@@ -164,14 +214,14 @@ impl InlineBuf {
 /// naming an emoji follow it.  Escapes inserted at or before a run's start
 /// leave those distances as they are.
 #[derive(Default)]
-struct ShortcodeRuns(HashMap<usize, (usize, bool)>);
+pub(super) struct ShortcodeRuns(HashMap<usize, (usize, bool)>);
 
 impl ShortcodeRuns {
     /// The end of the shortcode run starting at byte `i` of `text`, and
     /// whether attributes naming an emoji follow it, or `None` when no
     /// shortcode starts there.  Every colon after `i` must have been passed
     /// here first.
-    fn at(&mut self, text: &str, i: usize) -> Option<(usize, bool)> {
+    pub(super) fn at(&mut self, text: &str, i: usize) -> Option<(usize, bool)> {
         let (end, _) = try_parse_emoji_shortcode(text, i)?;
         let len = text.len();
         // A shortcode starting where this one ends carries the run on.
@@ -185,7 +235,7 @@ impl ShortcodeRuns {
 }
 
 /// Whether the character at byte `i` follows an odd number of backslashes.
-fn is_escaped(text: &str, i: usize) -> bool {
+pub(super) fn is_escaped(text: &str, i: usize) -> bool {
     let backslashes = text.as_bytes()[..i]
         .iter()
         .rev()

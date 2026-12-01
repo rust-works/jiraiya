@@ -793,6 +793,48 @@ fn emphasised_text_survives_everywhere() {
     report.assert_clean();
 }
 
+/// Bold and italic starting and ending with no space between, in either
+/// order, where the delimiters of one text run into those of the next
+/// (rust-works/jiraiya#492).
+#[test]
+fn emphasis_changing_inside_words_survives() {
+    const ROUNDS: usize = if cfg!(debug_assertions) {
+        20_000
+    } else {
+        200_000
+    };
+    // Letters (`n` among them, which has no escape), spaces, punctuation and
+    // what reads as syntax beside a delimiter.
+    const TEXTS: &[&str] = &[
+        "a", "n", "é", " ", ".", "(", ")", "。", "_", "*", "a_b", ":", ":b:", "\n", "~~", "[",
+    ];
+    let mut report = Report::default();
+    let mut rng = Rng(0x8546_cd91_0d23_5ab7);
+    for _ in 0..ROUNDS {
+        let count = 1 + rng.below(6);
+        let content = (0..count)
+            .map(|_| {
+                let length = 1 + rng.below(3);
+                let text: String = (0..length).map(|_| *rng.pick(TEXTS)).collect();
+                let marks = match rng.below(5) {
+                    0 => vec![],
+                    1 => vec![AdfMark::strong()],
+                    2 => vec![AdfMark::em()],
+                    3 => vec![AdfMark::strong(), AdfMark::em()],
+                    _ => vec![AdfMark::em(), AdfMark::strong()],
+                };
+                AdfNode::text_with_marks(&text, marks)
+            })
+            .collect();
+        let content = join_runs(content);
+        report.check(
+            "paragraph",
+            &document(vec![AdfNode::paragraph(content), text_paragraph("after")]),
+        );
+    }
+    report.assert_clean();
+}
+
 /// Random runs of punctuation, for the triggers nobody listed.
 #[test]
 fn random_punctuation_survives() {
