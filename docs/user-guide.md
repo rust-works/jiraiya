@@ -1924,6 +1924,13 @@ title and current version) for a blog post too; a blog post's record also says
 `confluence compare` compares two versions section by section (headings divide
 the page), so it reports which sections changed and how. `--blog` compares two
 versions of a blog post; its `page` record then says `content_type: blogpost`.
+A change that leaves the text alone, such as a link's URL, an image's size or
+a macro's parameters, is reported as formatting. The attributes Confluence adds
+for its own use are not changes: those named `__...`, which JFM does not carry
+either and which Confluence adds to the links, images and other media of an
+older version's body, and the identifiers it assigns (`localId`, a macro's ID and
+`_parentId`). So comparing an older version with the current one reports only
+what was edited.
 
 ```bash
 jiraiya confluence compare run 12345678                          # previous against latest
@@ -1963,7 +1970,8 @@ version of the page can be selected; the whole history is listed to find it.
 
 - `--include` chooses from `body`, `title` and `metadata` (default
   `body,title,metadata`). Confluence keeps no history of labels, so `labels` is
-  refused.
+  refused. The `summary` counts the body's changes, so without `body` they are
+  all zero; a changed title is reported in `title_change`.
 - `--filter-section PATH` keeps only the given sections, such as `/h2#design`.
   Repeat it for more.
 - `--min-change-chars N` drops sections with fewer than `N` changed characters.
