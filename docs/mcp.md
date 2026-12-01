@@ -139,15 +139,15 @@ dropped. That is so when:
 
 - the file exists, or may exist, and cannot be read: no permission on it or on
   a directory above it, a directory in its place, a loop of symbolic links, on
-  Unix a `~/.jiraiya` that is a file, or contents that are not UTF-8 text
-  (UTF-16 included);
+  Unix a `~/.jiraiya` or a home directory that is not a directory (such as
+  `HOME=/dev/null`), or contents that are not UTF-8 text (UTF-16 included);
 - it, `~/.jiraiya` or the home directory is a symbolic link to something that
   does not exist, such as a dotfiles checkout or a volume that is not there;
 - no home directory can be determined (`HOME` is unset or empty and the system
   has no entry for the user), so there is nowhere to look;
 - the file does not parse and may configure the tool selection: it mentions
-  `read_only`, `toolsets`, `enabled_tools`, `disabled_tools` or a likely
-  misspelling of one, however it is quoted;
+  `read_only`, `toolsets`, `enabled_tools`, `disabled_tools`, a likely
+  misspelling of one or a `JIRAIYA_MCP_*` variable, however it is quoted;
 - the file sets a `JIRAIYA_MCP_*` variable in an `env` map, where the server
   does not read it.
 
@@ -236,7 +236,7 @@ tool exposed that was meant to be hidden:
 - an unknown toolset or tool name;
 - a `JIRAIYA_MCP_READ_ONLY` that is not a boolean;
 - an `mcp` key that looks like a misspelt selection key, such as `readonly`,
-  `readOnly`, `toolset` or `allowed_tools`;
+  `readOnly`, `toolset`, `allowed_tools` or `disable_tools`;
 - a variable that looks like a misspelt selection variable, such as
   `JIRAIYA_MCP_READONLY`, or a `_FILE`, `_COMMAND` or `_ENV` form of one, such
   as `JIRAIYA_MCP_READ_ONLY_FILE` (only the
@@ -1346,10 +1346,11 @@ assistant's context, use `jira_read_to_file` or `confluence_read_to_file` (with
   error (exit status 2). Remove the `args` list from the client
   configuration, and set options such as the profile through its `env` block
   (`JIRAIYA_PROFILE`, not `--profile`).
-- **The server exits at once with `settings.json cannot be read`.** The lines
-  under it name the file and what is wrong. Make the file and the directories
+- **The server exits at once with `settings.json cannot be read` (or `cannot
+  be looked for`).** The lines under it name the file and what is wrong. Make the file and the directories
   above it readable, repair the symbolic link, save it as UTF-8, or remove the
-  file. With `cannot be looked for`, set `HOME` in the client's `env` block.
+  file. With `Not a directory`, or `cannot be looked for` in place of
+  `cannot be read`, set `HOME` in the client's `env` block to a directory.
   See [A settings file that cannot be
   loaded](#a-settings-file-that-cannot-be-loaded).
 - **Profiles or settings have no effect.** `settings.json` may not load.

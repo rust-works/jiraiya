@@ -19,7 +19,7 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 
 use crate::utils::env::EnvSource;
-use crate::utils::settings::McpSettings;
+use crate::utils::settings::{selection_key_meant_by, McpSettings};
 
 /// Turns read-only mode on or off; overrides `mcp.read_only`.
 pub const READ_ONLY_ENV: &str = "JIRAIYA_MCP_READ_ONLY";
@@ -467,7 +467,7 @@ impl ToolSelection {
             )
         };
         for key in settings.other.keys() {
-            if let Some(meant) = misspelled_selection_key(key) {
+            if let Some(meant) = selection_key_meant_by(key) {
                 bail!(
                     "settings.json mcp.{key} is not a setting; did you mean mcp.{meant}? \
                      (rust-works/jiraiya#441)"
@@ -560,28 +560,6 @@ impl ToolSelection {
     }
 }
 
-/// The selection key an unknown `mcp` key in `settings.json` most likely
-/// means, compared without case, `-`, `_` or a plural `s`: `readOnly`,
-/// `read-only` and `toolset` are caught, as are the usual other names for an
-/// allow or deny list. `None` for anything else, which the server ignores.
-fn misspelled_selection_key(key: &str) -> Option<&'static str> {
-    let mut folded: String = key
-        .chars()
-        .filter(|c| !matches!(c, '-' | '_' | ' '))
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if folded.ends_with('s') {
-        folded.pop();
-    }
-    match folded.as_str() {
-        "readonly" | "readonlymode" => Some("read_only"),
-        "toolset" => Some("toolsets"),
-        "enabledtool" | "allowedtool" | "allowtool" | "tool" => Some("enabled_tools"),
-        "disabledtool" | "deniedtool" | "denytool" | "blockedtool" => Some("disabled_tools"),
-        _ => None,
-    }
-}
-
 /// Refuses a variable meant to select tools that would not be read.
 ///
 /// `variables` is the server's environment, as `(name, value)` pairs.
@@ -632,7 +610,7 @@ fn check_selection_variable(name: &OsStr, value: &OsStr) -> Result<()> {
         .iter()
         .find_map(|companion| suffix.strip_suffix(companion))
         .unwrap_or(suffix);
-    if let Some(meant) = misspelled_selection_key(key) {
+    if let Some(meant) = selection_key_meant_by(key) {
         bail!(
             "{name} is not a variable the server reads; did you mean JIRAIYA_MCP_{}? \
              (rust-works/jiraiya#588)",
@@ -959,6 +937,9 @@ mod tests {
             ("JIRAIYA_MCP_TOOLS", ENABLED_TOOLS_ENV),
             ("JIRAIYA_MCP_ALLOWED_TOOLS", ENABLED_TOOLS_ENV),
             ("JIRAIYA_MCP_DISABLED_TOOL", DISABLED_TOOLS_ENV),
+            ("JIRAIYA_MCP_DISABLE_TOOLS", DISABLED_TOOLS_ENV),
+            ("JIRAIYA_MCP_BLOCK_TOOLS", DISABLED_TOOLS_ENV),
+            ("JIRAIYA_MCP_ENABLE_TOOLS", ENABLED_TOOLS_ENV),
             ("JIRAIYA_MCP_READ_ONLY_FILE", READ_ONLY_ENV),
             ("JIRAIYA_MCP_TOOLSETS_COMMAND", TOOLSETS_ENV),
             ("JIRAIYA_MCP_ENABLED_TOOLS_ENV", ENABLED_TOOLS_ENV),
