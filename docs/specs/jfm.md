@@ -1183,7 +1183,10 @@ and layouts with attributes JFM does not know, media of type `link`, a link mark
 with more than an `href` on text or an image, an inline node that is not text
 with a link, border or data mark, and a line break with a comment on it or a
 `localId`. Attributes whose names start `__`, which Atlassian's editors add for
-their own use, are not carried.
+their own use, are not carried. Confluence adds some of them, such as
+`__confluenceMetadata` on a link and `__fileName` on an image, to the body it
+returns for an older version, so `confluence compare` follows the same rule and
+does not count them as changes.
 
 A block node not listed under [Supported Block Nodes](#supported-block-nodes)
 is always written this way, whatever it holds. The one readers meet most is
