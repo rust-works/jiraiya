@@ -854,19 +854,36 @@ pub(crate) fn check_account_id(key: &str, id: &str) -> Result<()> {
 const SITE_SEARCH_LIMIT: u32 = 1000;
 
 /// Finds the one active user a frontmatter `assignee` names among the users
-/// who can be assigned `scope`. `otherwise` tells the caller what to do when
-/// there is no such single user.
+/// who can be assigned `scope`, and returns their account ID. `otherwise`
+/// tells the caller what to do when there is no such single user.
 ///
-/// Jira's assignable search never lists app accounts by name, though some can
-/// be assigned. So when it matches no one, the name is looked up site-wide,
-/// each match is checked by account ID, and the one Jira confirms can be
-/// assigned `scope` is used.
+/// See [`resolve_assignee_user`], which also gives the user's display name.
 pub(crate) async fn resolve_assignee(
     client: &AtlassianClient,
     assignee: &str,
     scope: &AssignableScope,
     otherwise: &str,
 ) -> Result<String> {
+    Ok(resolve_assignee_user(client, assignee, scope, otherwise)
+        .await?
+        .account_id)
+}
+
+/// Finds the one active user `assignee` (a display name, email or account ID)
+/// names among the users who can be assigned `scope`. `otherwise` tells the
+/// caller what to do when there is no such single user; a name that several
+/// users can be assigned by is refused with each of them listed.
+///
+/// Jira's assignable search never lists app accounts by name, though some can
+/// be assigned. So when it matches no one, the name is looked up site-wide,
+/// each match is checked by account ID, and the one Jira confirms can be
+/// assigned `scope` is used.
+pub(crate) async fn resolve_assignee_user(
+    client: &AtlassianClient,
+    assignee: &str,
+    scope: &AssignableScope,
+    otherwise: &str,
+) -> Result<JiraUserSearchResult> {
     // This works in account IDs, which Server and Data Center do not have.
     client.require_jira_cloud("Looking up an assignee by name", ServerDcGap::AccountIds)?;
     let lookup = || format!("Failed to look up assignee `{assignee}`");
@@ -876,17 +893,17 @@ pub(crate) async fn resolve_assignee(
         .with_context(lookup)?;
     let matches = exact_matches(&found.users, assignee);
     let (assignable, refused) = match matches.as_slice() {
-        [user] => return Ok(user.account_id.clone()),
+        [user] => return Ok((*user).clone()),
         [] => {
-            let site = assignable_site_matches(client, assignee, scope)
+            let mut site = assignable_site_matches(client, assignee, scope)
                 .await
                 .with_context(lookup)?;
-            if let [account_id] = site.assignable.as_slice() {
-                return Ok(account_id.clone());
+            if site.assignable.len() == 1 {
+                return Ok(site.assignable.remove(0));
             }
-            (site.assignable.len(), site.refused)
+            (site.assignable, site.refused)
         }
-        several => (several.len(), 0),
+        several => (several.iter().map(|u| (*u).clone()).collect(), 0),
     };
     let refused = match refused {
         0 => String::new(),
@@ -900,12 +917,34 @@ pub(crate) async fn resolve_assignee(
         ),
     };
     bail!(
-        "assignee `{assignee}` matches {assignable} active users who can be assigned {}, so it \
-         cannot be applied; `jira user assignable {}` (`jira_user_assignable`) lists \
-         them.{refused} {otherwise}",
+        "assignee `{assignee}` matches {} active users who can be assigned {}, so it cannot be \
+         applied{}; `jira user assignable {}` (`jira_user_assignable`) lists them.{refused} \
+         {otherwise}",
+        assignable.len(),
         scope.describe(),
+        candidates(&assignable),
         scope.cli_flag(),
     )
+}
+
+/// The users an ambiguous `assignee` matched, for its error: ` (` each one's
+/// display name, email when Jira shows it, and account ID `)`, or nothing
+/// when there are none.
+fn candidates(users: &[JiraUserSearchResult]) -> String {
+    if users.is_empty() {
+        return String::new();
+    }
+    let listed: Vec<String> = users
+        .iter()
+        .map(|user| {
+            let name = user.display_name.as_deref().unwrap_or("(no name)");
+            match user.email_address.as_deref() {
+                Some(email) => format!("{name} <{email}>, account ID {}", user.account_id),
+                None => format!("{name}, account ID {}", user.account_id),
+            }
+        })
+        .collect();
+    format!(": {}", listed.join("; "))
 }
 
 /// The active users whose display name or email is `assignee`, ignoring case,
@@ -929,8 +968,8 @@ fn exact_matches<'a>(
 
 /// What the site-wide lookup of an `assignee` found among its exact matches.
 struct SiteMatches {
-    /// The account IDs Jira confirms can be assigned the scope.
-    assignable: Vec<String>,
+    /// The users Jira confirms can be assigned the scope.
+    assignable: Vec<JiraUserSearchResult>,
     /// How many it refused.
     refused: usize,
 }
@@ -955,9 +994,9 @@ async fn assignable_site_matches(
             .users
             .iter()
             .any(|u| u.active && u.account_id == user.account_id);
-        Ok::<_, anyhow::Error>(assignable.then(|| user.account_id.clone()))
+        Ok::<_, anyhow::Error>(assignable.then(|| (*user).clone()))
     });
-    let assignable: Vec<String> = futures::future::try_join_all(checks)
+    let assignable: Vec<JiraUserSearchResult> = futures::future::try_join_all(checks)
         .await?
         .into_iter()
         .flatten()
@@ -2818,7 +2857,10 @@ mod tests {
         let doc = document("summary: Old summary\nassignee: Deploy Bot\n", "Body\n");
         let err = plan(&server, &doc).await.unwrap_err().to_string();
         assert!(
-            err.contains("matches 2 active users who can be assigned PROJ-1"),
+            err.contains(
+                "matches 2 active users who can be assigned PROJ-1, so it cannot be applied: \
+                 Deploy Bot, account ID app-1; deploy bot, account ID human-1; `jira user"
+            ),
             "{err}"
         );
         assert!(!err.contains("either"), "{err}");
