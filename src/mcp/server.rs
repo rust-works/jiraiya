@@ -161,7 +161,7 @@ impl ServerHandler for JiraiyaServer {
     ///
     /// A call that changes nothing on the site is dropped as soon as the
     /// client cancels it (rust-works/jiraiya#506; see
-    /// [`cancel::changes_nothing_on_site`]). Any other call runs on, and
+    /// `cancel::changes_nothing_on_site`). Any other call runs on, and
     /// stops only where its tool chooses to.
     async fn call_tool(
         &self,

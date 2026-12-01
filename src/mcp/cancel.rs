@@ -14,7 +14,7 @@
 //!
 //! rmcp only fires the token: it never aborts a handler, and it drops the
 //! response to a cancelled request. So `call_tool` drops the future of a call
-//! that [changes nothing on the site](changes_nothing_on_site) once the token
+//! that changes nothing on the site (`changes_nothing_on_site`) once the token
 //! fires: however many pages a read has left, none is asked for, and a new
 //! listing needs nothing of its own (rust-works/jiraiya#506). A change has to
 //! choose where it may stop: a tool that starts a task on the site reads the
