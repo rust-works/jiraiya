@@ -286,10 +286,14 @@ impl FieldPlan {
 
     /// Notes that a document value lost to an explicit flag or parameter.
     fn overridden(&mut self, name: &str) {
-        self.warnings.push(format!(
-            "the document's `{name}` was not applied: an explicitly supplied value overrides it"
-        ));
+        self.warnings.push(overridden_warning(name));
     }
+}
+
+/// The warning that the document's `name` lost to an explicit flag or
+/// parameter, which a write and a create both give.
+pub(crate) fn overridden_warning(name: &str) -> String {
+    format!("the document's `{name}` was not applied: an explicitly supplied value overrides it")
 }
 
 /// What a document write does to the issue's description.

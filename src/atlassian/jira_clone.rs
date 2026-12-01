@@ -328,8 +328,10 @@ async fn plan_issue(
         Vec::new()
     };
     let explicit_summary = options.summary.as_deref().filter(|_| is_top);
-    let create = resolve_jira_create(&text, None, explicit_summary, None, set_fields)
+    let mut create = resolve_jira_create(&text, None, explicit_summary, None, set_fields)
         .with_context(|| format!("Failed to clone {key}"))?;
+    // Replacing a copied value is asked for, not something to warn of.
+    create.warn_overrides = false;
     let plan = plan_create_fields(client, &create)
         .await
         .with_context(|| format!("Failed to clone {key}"))?;
@@ -1391,17 +1393,29 @@ mod tests {
                 ("Story Points".to_string(), "8".into()),
                 // Clearing a copied value (#414).
                 ("Fix versions".to_string(), "".into()),
+                // A field copied under its name, given by ID, and one copied
+                // as a frontmatter key.
+                ("customfield_101".to_string(), ACCOUNT.into()),
+                ("Labels".to_string(), "frontend".into()),
             ],
             ..CloneOptions::default()
         };
 
         let plan = plan_clone(&client, "PROJ-1", &options).await.unwrap();
+        // Replacing a copied value is what was asked for (issue #507).
+        assert!(
+            !plan.warnings.iter().any(|w| w.contains("overrides it")),
+            "{:?}",
+            plan.warnings
+        );
         run_clone(&client, plan).await.unwrap();
 
         let fields = &json_bodies(&server, "POST", "/rest/api/3/issue").await[0]["fields"];
         assert_eq!(fields["summary"], "Another");
         assert_eq!(fields["customfield_100"], 8);
         assert_eq!(fields["fixVersions"], json!([]));
+        assert_eq!(fields["customfield_101"], json!({"accountId": ACCOUNT}));
+        assert_eq!(fields["labels"], json!(["frontend"]));
     }
 
     #[tokio::test]

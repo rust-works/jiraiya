@@ -27,7 +27,8 @@ use crate::atlassian::document::{
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_types::{AssignableScope, EditMeta, JiraCreatedIssue, JiraField};
 use crate::atlassian::jira_write::{
-    check_account_id, matching_ids, resolve_assignee, site_spelling, FRONTMATTER_KEYS,
+    check_account_id, matching_ids, overridden_warning, resolve_assignee, site_spelling,
+    FRONTMATTER_KEYS,
 };
 
 // ── override warnings ───────────────────────────────────────────────────────
@@ -137,6 +138,10 @@ pub struct ResolvedJiraCreate {
     /// Values supplied outside the document (`--set-field`), which must apply
     /// and take precedence over it.
     pub set_fields: BTreeMap<String, serde_norway::Value>,
+    /// Whether a document value that an explicit one replaces is warned of.
+    /// Not for a clone: its document is the original issue, and replacing what
+    /// would be copied is what its `--set-field` is for.
+    pub warn_overrides: bool,
     /// Frontmatter values shadowed by an explicit override.
     pub shadowed: Vec<ShadowedField>,
     /// Frontmatter the create does not apply, one sentence each.
@@ -178,6 +183,89 @@ impl ResolvedJiraCreate {
             .filter(|_| !fields.contains_key("summary"))
     }
 
+    /// The labels to send with `fields`, the fields [`plan_create_fields`]
+    /// resolved: none when one of them is the labels.
+    pub fn labels_for(&self, fields: &BTreeMap<String, serde_json::Value>) -> &[String] {
+        if fields.contains_key("labels") {
+            &[]
+        } else {
+            &self.labels
+        }
+    }
+
+    /// What a dry run shows when the site could not be read to check the
+    /// create.
+    ///
+    /// Names are not resolved, so a `--set-field` replaces only the document
+    /// values it certainly names: a `custom_fields:` entry or a body section of
+    /// the same name (or section ID), and a frontmatter key in any letter case.
+    /// [`plan_create_fields`] also matches a display name with its field ID.
+    pub fn unchecked(&self) -> UncheckedCreate {
+        let sets = |field: &str| {
+            self.set_fields
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case(field))
+        };
+        let mut replaced = Vec::new();
+        // The summary shown is chosen by the caller; only its loss is noted.
+        if self.summary.is_some() && sets("summary") {
+            replaced.push("summary");
+        }
+        let labels = if !self.labels.is_empty() && sets("labels") {
+            replaced.push("labels");
+            Vec::new()
+        } else {
+            self.labels.clone()
+        };
+        let mut keys = BTreeMap::new();
+        for (key, field, value) in [
+            ("priority", "priority", &self.priority),
+            ("parent", "parent", &self.parent),
+            ("assignee", "assignee", &self.assignee),
+            ("assignee_account_id", "assignee", &self.assignee_account_id),
+            ("reporter_account_id", "reporter", &self.reporter_account_id),
+        ] {
+            match value {
+                Some(_) if sets(field) => replaced.push(key),
+                Some(value) => {
+                    keys.insert(key.to_string(), value.clone().into());
+                }
+                None => {}
+            }
+        }
+        let mut values = BTreeMap::new();
+        for (name, value) in &self.custom_scalars {
+            if !self.set_fields.contains_key(name) {
+                values.insert(name.clone(), value.clone());
+            } else if !is_empty_value(value) {
+                replaced.push(name);
+            }
+        }
+        let mut sections = Vec::new();
+        for section in &self.custom_sections {
+            if !self.set_fields.contains_key(&section.name)
+                && !self.set_fields.contains_key(&section.id)
+            {
+                sections.push(section.clone());
+            } else if !section.body.trim().is_empty() {
+                replaced.push(&section.name);
+            }
+        }
+        values.extend(keys);
+        values.extend(self.set_fields.clone());
+        let warnings = replaced
+            .into_iter()
+            .filter(|_| self.warn_overrides)
+            .map(overridden_warning)
+            .collect();
+        UncheckedCreate {
+            values,
+            sections,
+            labels,
+            warnings,
+        }
+    }
+
     /// Whether any value has to be checked against the create screen.
     fn has_custom_values(&self) -> bool {
         self.parent.is_some()
@@ -196,6 +284,22 @@ impl ResolvedJiraCreate {
             .chain(self.notices.iter().cloned())
             .collect()
     }
+}
+
+/// A create's values as given, for a dry run that could not check them (see
+/// [`ResolvedJiraCreate::unchecked`]).
+#[derive(Debug)]
+pub struct UncheckedCreate {
+    /// Values keyed by the field name, ID or frontmatter key they were given
+    /// for, less the document's that an explicit one replaces.
+    pub values: BTreeMap<String, serde_norway::Value>,
+    /// The body sections no explicit value replaces.
+    pub sections: Vec<CustomFieldSection>,
+    /// The document's labels, empty when an explicit value replaces them.
+    pub labels: Vec<String>,
+    /// The document values that are replaced, one warning each, without a
+    /// `warning: ` prefix.
+    pub warnings: Vec<String>,
 }
 
 /// Why a create cannot take a `--set-field` for the description together with
@@ -394,6 +498,7 @@ pub fn resolve_jira_create(
         custom_scalars: fm.custom_fields,
         custom_sections,
         set_fields,
+        warn_overrides: true,
         shadowed,
         notices,
         site,
@@ -525,17 +630,17 @@ pub async fn plan_create_fields(
         warnings: Vec::new(),
     };
     if create.summary.is_some() && field_summary {
-        plan.overridden("summary");
+        plan.overridden(create, "summary");
     }
     if !create.labels.is_empty() && explicit.contains_key("labels") {
-        plan.overridden("labels");
+        plan.overridden(create, "labels");
     }
     if explicit.contains_key("priority") && plan.fields.remove("priority").is_some() {
-        plan.overridden("priority");
+        plan.overridden(create, "priority");
     }
     if let Some(parent) = &create.parent {
         if explicit.contains_key("parent") {
-            plan.overridden("parent");
+            plan.overridden(create, "parent");
         } else if screen
             .as_ref()
             .is_some_and(|s| s.fields.contains_key("parent"))
@@ -551,7 +656,7 @@ pub async fn plan_create_fields(
     }
     if let Some(assignee) = &create.assignee {
         if explicit.contains_key("assignee") {
-            plan.overridden("assignee");
+            plan.overridden(create, "assignee");
         } else {
             let account_id = resolve_assignee(
                 client,
@@ -604,11 +709,11 @@ pub async fn plan_create_fields(
 }
 
 impl CreateFields {
-    /// Notes that a document value lost to an explicit one.
-    fn overridden(&mut self, name: &str) {
-        self.warnings.push(format!(
-            "the document's `{name}` was not applied: an explicitly supplied value overrides it"
-        ));
+    /// Notes that a document value of `create` lost to an explicit one.
+    fn overridden(&mut self, create: &ResolvedJiraCreate, name: &str) {
+        if create.warn_overrides {
+            self.warnings.push(overridden_warning(name));
+        }
     }
 
     /// Adds a document value, unless another already sets its field.
@@ -691,10 +796,6 @@ async fn plan_document_custom_fields(
     let mut unsupported = Vec::new();
 
     for (name, value) in &create.custom_scalars {
-        // An explicit value of the same name replaces the document's.
-        if create.set_fields.contains_key(name) {
-            continue;
-        }
         let one = BTreeMap::from([(name.clone(), value.clone())]);
         match matching_ids(screen, name).as_slice() {
             [] if site_has_field(client, &mut site, &[name]).await? => {
@@ -702,8 +803,14 @@ async fn plan_document_custom_fields(
                 continue;
             }
             [id] => {
-                if explicit.contains_key(*id) {
-                    plan.overridden(name);
+                // As on a write, an explicit value of the field replaces the
+                // document's, however either names it. An explicit summary is
+                // such a value too.
+                if explicit.contains_key(*id) || (*id == "summary" && create.summary_explicit) {
+                    // An empty entry asks for nothing, so nothing is lost.
+                    if !is_empty_value(value) {
+                        plan.overridden(create, name);
+                    }
                     continue;
                 }
                 if !screen.fields.get(*id).is_some_and(accepts_document_value) {
@@ -742,10 +849,10 @@ async fn plan_document_custom_fields(
         for (id, payload) in
             resolve_custom_fields(&BTreeMap::new(), one, screen).map_err(on_create_screen)?
         {
-            if explicit.contains_key(&id) {
-                plan.overridden(&section.name);
-            } else {
+            if !explicit.contains_key(&id) {
                 plan.add(create, &section.name, id, payload)?;
+            } else if !section.body.trim().is_empty() {
+                plan.overridden(create, &section.name);
             }
         }
     }
@@ -1997,7 +2104,8 @@ mod tests {
                 "customfield_21": [{"accountId": CAROL_ID}, {"accountId": DAN_ID}]
             })
         );
-        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+        // Only the replaced entry is reported, not the name it held.
+        assert_eq!(planned.warnings, replaced(&["Reviewer"]));
 
         // An explicit value must apply, so a name is an error, not a warning.
         let err = plan("", &[("Reviewer", "Carol Example")])
@@ -2187,6 +2295,291 @@ mod tests {
             "{:?}",
             plan.warnings
         );
+    }
+
+    /// The warnings for the document values `names`, replaced by explicit
+    /// ones.
+    fn replaced(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| overridden_warning(name)).collect()
+    }
+
+    #[tokio::test]
+    async fn a_set_field_replacing_a_custom_fields_entry_warns_however_each_names_it() {
+        // Issue #507: an entry spelled as the `--set-field` is was dropped
+        // without a word. `jira write` warns of it, by name or ID.
+        for (entry, flag) in [
+            ("Team notes", "Team notes"),
+            ("customfield_1", "customfield_1"),
+            ("Team notes", "customfield_1"),
+            ("customfield_1", "Team notes"),
+        ] {
+            // The same value warns too, as on a write.
+            for value in ["theirs", "mine"] {
+                let (planned, _server) = plan(
+                    &format!("custom_fields:\n  {entry}: theirs\n"),
+                    &[(flag, value)],
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&planned.fields).unwrap(),
+                    serde_json::json!({"customfield_1": value}),
+                    "{entry} / {flag}"
+                );
+                assert_eq!(
+                    planned.warnings,
+                    [format!(
+                        "the document's `{entry}` was not applied: an explicitly supplied value \
+                         overrides it"
+                    )],
+                    "{entry} / {flag}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_entry_a_set_field_replaces_is_warned_of() {
+        // Two entries for one field are no conflict once both are replaced,
+        // and a standard field is one like any other.
+        let (planned, _server) = plan(
+            "custom_fields:\n  Team notes: a\n  customfield_1: b\n  Labels: a\n  \
+             Due date: 2026-01-01\n",
+            &[
+                ("Team notes", "mine"),
+                ("Labels", "c"),
+                ("Due date", "2027-02-02"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&planned.fields).unwrap(),
+            serde_json::json!({
+                "customfield_1": "mine",
+                "labels": ["c"],
+                "duedate": "2027-02-02"
+            })
+        );
+        assert_eq!(
+            planned.warnings,
+            replaced(&["Due date", "Labels", "Team notes", "customfield_1"])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_value_a_set_field_replaces_is_not_warned_of() {
+        // As a template that leaves a field for the flag to fill: an empty
+        // value is the same as an absent one, however the field is named.
+        for entry in [
+            "Team notes:",
+            "Team notes: ''",
+            "customfield_1: []",
+            "customfield_1: {}",
+        ] {
+            let mut create = resolve(&format!("custom_fields:\n  {entry}\n")).unwrap();
+            create.set_fields = BTreeMap::from([("Team notes".to_string(), "mine".into())]);
+            let server = create_site().await;
+            let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+            assert_eq!(plan.fields["customfield_1"], "mine", "{entry}");
+            assert!(plan.warnings.is_empty(), "{entry}: {:?}", plan.warnings);
+            let unchecked = create.unchecked();
+            assert!(unchecked.warnings.is_empty(), "{entry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_set_field_replacing_a_body_section_warns() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "customfield_30": {"name": "Criteria", "schema": {"type": "string",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textarea"}},
+            }),
+        )
+        .await;
+        let doc = "---\nproject: PROJ\nsummary: S\n---\n\nB\n\n---\n\
+                   <!-- field: Criteria (customfield_30) -->\n\nTheirs\n";
+        for flag in ["Criteria", "customfield_30"] {
+            let create = resolve_jira_create(
+                doc,
+                None,
+                None,
+                None,
+                vec![(flag.to_string(), "Mine".into())],
+            )
+            .unwrap();
+            let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+            assert_eq!(
+                plan.fields["customfield_30"]["content"][0]["content"][0]["text"], "Mine",
+                "{flag}"
+            );
+            assert_eq!(plan.warnings, replaced(&["Criteria"]), "{flag}");
+
+            // An empty section holds nothing to lose.
+            let empty = doc.replace("\n\nTheirs\n", "\n");
+            let create = resolve_jira_create(
+                &empty,
+                None,
+                None,
+                None,
+                vec![(flag.to_string(), "Mine".into())],
+            )
+            .unwrap();
+            assert_eq!(create.custom_sections.len(), 1);
+            let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+            assert!(plan.warnings.is_empty(), "{flag}: {:?}", plan.warnings);
+            let unchecked = create.unchecked();
+            assert!(unchecked.warnings.is_empty(), "{flag}");
+            assert!(unchecked.sections.is_empty(), "{flag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_summary_replaces_a_summary_in_custom_fields_with_a_warning() {
+        // The flag overrides the document, wherever it gives the summary.
+        for frontmatter in ["", "summary: S\n"] {
+            let doc = format!(
+                "---\nproject: PROJ\n{frontmatter}custom_fields:\n  Summary: Theirs\n---\n\nB\n"
+            );
+            let create = resolve_jira_create(&doc, None, Some("Mine"), None, vec![]).unwrap();
+            let server = create_site().await;
+            let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+            assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+            assert_eq!(plan.warnings, replaced(&["Summary"]), "{frontmatter:?}");
+            assert_eq!(create.summary_for(&plan.fields), Some("Mine"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_that_does_not_warn_of_overrides_is_silent_about_them() {
+        // As a clone, whose document is the original issue.
+        let mut create =
+            resolve("labels: [a]\ncustom_fields:\n  Team notes: theirs\n  Due date: 2026-01-01\n")
+                .unwrap();
+        create.warn_overrides = false;
+        create.set_fields = [
+            ("Labels", "b"),
+            ("Team notes", "mine"),
+            ("duedate", "2027-02-02"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.into()))
+        .collect();
+        let server = create_site().await;
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert_eq!(plan.fields["customfield_1"], "mine");
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        let unchecked = create.unchecked();
+        assert!(unchecked.warnings.is_empty(), "{:?}", unchecked.warnings);
+        assert_eq!(unchecked.values["Team notes"], "mine");
+    }
+
+    #[test]
+    fn labels_for_leaves_out_labels_a_field_replaces() {
+        let create = resolve("labels: [a]\n").unwrap();
+        assert_eq!(create.labels_for(&BTreeMap::new()), ["a"]);
+        let fields = BTreeMap::from([("labels".to_string(), serde_json::json!(["b"]))]);
+        assert!(create.labels_for(&fields).is_empty());
+    }
+
+    // ── a dry run that could not read the site (issue #507) ───────────
+
+    /// A document giving every value a create takes besides its type.
+    fn full_doc(set_fields: &[(&str, &str)]) -> ResolvedJiraCreate {
+        let doc = format!(
+            "---\nproject: PROJ\nsummary: S\nlabels: [a]\npriority: Major\n\
+             parent: PROJ-1\nassignee: Alice\nreporter_account_id: {BOB_ID}\n\
+             custom_fields:\n  Team notes: theirs\n  Points: 1\n---\n\nB\n\n---\n\
+             <!-- field: Criteria (customfield_30) -->\n\nTheirs\n"
+        );
+        let set_fields = set_fields
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).into()))
+            .collect();
+        resolve_jira_create(&doc, None, None, None, set_fields).unwrap()
+    }
+
+    #[test]
+    fn an_unchecked_create_shows_the_values_as_given_when_none_is_replaced() {
+        // A name spelled another way may be the same field, which only the
+        // site can say.
+        let unchecked = full_doc(&[("customfield_1", "mine")]).unchecked();
+        assert!(unchecked.warnings.is_empty(), "{:?}", unchecked.warnings);
+        assert_eq!(unchecked.labels, ["a"]);
+        assert_eq!(unchecked.sections.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&unchecked.values).unwrap(),
+            serde_json::json!({
+                "Points": 1,
+                "Team notes": "theirs",
+                "assignee": "Alice",
+                "customfield_1": "mine",
+                "parent": "PROJ-1",
+                "priority": "Major",
+                "reporter_account_id": BOB_ID
+            })
+        );
+    }
+
+    #[test]
+    fn an_unchecked_create_replaces_what_a_set_field_certainly_names() {
+        for section in ["Criteria", "customfield_30"] {
+            let unchecked = full_doc(&[
+                ("Summary", "Mine"),
+                ("Labels", "b"),
+                ("Priority", "Minor"),
+                ("parent", "PROJ-2"),
+                ("Assignee", "x"),
+                ("reporter", "y"),
+                ("Team notes", "mine"),
+                (section, "Mine"),
+            ])
+            .unchecked();
+            assert_eq!(
+                unchecked.warnings,
+                replaced(&[
+                    "summary",
+                    "labels",
+                    "priority",
+                    "parent",
+                    "assignee",
+                    "reporter_account_id",
+                    "Team notes",
+                    "Criteria",
+                ]),
+                "{section}"
+            );
+            assert!(unchecked.labels.is_empty(), "{section}");
+            assert!(unchecked.sections.is_empty(), "{section}");
+            let values = serde_json::to_value(&unchecked.values).unwrap();
+            let mut wanted = serde_json::json!({
+                "Assignee": "x",
+                "Labels": "b",
+                "Points": 1,
+                "Priority": "Minor",
+                "Summary": "Mine",
+                "Team notes": "mine",
+                "parent": "PROJ-2",
+                "reporter": "y"
+            });
+            wanted[section] = "Mine".into();
+            assert_eq!(values, wanted, "{section}");
+        }
+    }
+
+    #[test]
+    fn an_unchecked_create_replaces_the_assignee_account_id() {
+        let id = BOB_ID;
+        let mut create = resolve(&format!("assignee_account_id: {id}\n")).unwrap();
+        assert_eq!(create.unchecked().values["assignee_account_id"], id);
+        create.set_fields = BTreeMap::from([("assignee".to_string(), "x".into())]);
+        let unchecked = create.unchecked();
+        assert_eq!(unchecked.warnings, replaced(&["assignee_account_id"]));
+        assert!(!unchecked.values.contains_key("assignee_account_id"));
     }
 
     #[tokio::test]

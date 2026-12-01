@@ -319,6 +319,138 @@ fn binary_stops_quietly_when_its_output_is_closed() {
     }
 }
 
+/// `jira create` names on standard error each document value a `--set-field`
+/// replaces, whether it creates, previews, or previews without the site
+/// (rust-works/jiraiya#507).
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_create_warns_of_a_document_value_a_set_field_replaces() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/createmeta/PROJ/issuetypes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "startAt": 0, "maxResults": 100, "total": 1,
+            "issueTypes": [{"id": "10001", "name": "Task", "subtask": false}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/createmeta/PROJ/issuetypes/10001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "startAt": 0, "maxResults": 100, "total": 2,
+            "fields": [
+                {"fieldId": "labels", "name": "Labels",
+                 "schema": {"type": "array", "items": "string", "system": "labels"}},
+                {"fieldId": "customfield_10016", "name": "Story point estimate",
+                 "schema": {"type": "number"}}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/issue"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": "100", "key": "PROJ-100", "self": "https://example.com/rest/api/3/issue/100"
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let document = dir.path().join("issue.md");
+    fs::write(
+        &document,
+        "---\ntype: jira\nproject: PROJ\nsummary: S\nlabels: [theirs]\ncustom_fields:\n  \
+         Story point estimate: 2\n---\n\nBody\n",
+    )
+    .unwrap();
+    let create = |site: Option<&str>, dry_run: bool| {
+        let mut command = jiraiya_unlogged();
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy();
+            if name.starts_with("ATLASSIAN_") || name.starts_with("JIRAIYA_") {
+                command.env_remove(name.as_ref());
+            }
+        }
+        command
+            .env("JIRAIYA_LOG_DISABLE", "1")
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env_remove("RUST_LOG")
+            .args(["jira", "create"])
+            .arg(&document)
+            .args(["--set-field", "Story point estimate=5"])
+            .args(["--set-field", "labels=mine"]);
+        if let Some(site) = site {
+            command
+                .env("ATLASSIAN_EMAIL", "user@example.com")
+                .env("ATLASSIAN_API_TOKEN", "token")
+                .env("ATLASSIAN_INSTANCE_URL", site);
+        }
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        let output = command.output().expect("failed to run binary");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        (stdout, stderr)
+    };
+    let warnings = |first: &str, second: &str| {
+        [first, second]
+            .map(|name| {
+                format!(
+                    "warning: the document's `{name}` was not applied: an explicitly supplied \
+                     value overrides it\n"
+                )
+            })
+            .concat()
+    };
+
+    for dry_run in [true, false] {
+        let (stdout, stderr) = create(Some(&server.uri()), dry_run);
+        assert_eq!(
+            stderr,
+            warnings("labels", "Story point estimate"),
+            "dry_run={dry_run}"
+        );
+        if dry_run {
+            assert!(stdout.contains("\"customfield_10016\": 5"), "{stdout}");
+            // The header does not show labels that are not sent.
+            assert!(!stdout.contains("Labels:"), "{stdout}");
+            assert!(!stdout.contains("theirs"), "{stdout}");
+        } else {
+            assert_eq!(stdout, "PROJ-100\n");
+        }
+    }
+    let posts: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(posts.len(), 1, "the dry run creates nothing");
+    assert_eq!(posts[0]["fields"]["customfield_10016"], 5);
+    assert_eq!(posts[0]["fields"]["labels"], serde_json::json!(["mine"]));
+
+    // Without credentials, names the same in both places are still reported,
+    // and the preview shows the values that would win.
+    let (stdout, stderr) = create(None, true);
+    let (unread, replaced) = stderr.split_once('\n').unwrap();
+    assert!(
+        unread.starts_with("warning: the site was not read ("),
+        "{stderr}"
+    );
+    assert_eq!(replaced, warnings("labels", "Story point estimate"));
+    assert!(stdout.contains("Story point estimate: '5'"), "{stdout}");
+    assert!(stdout.contains("labels: mine"), "{stdout}");
+    assert!(!stdout.contains("Labels:"), "{stdout}");
+    assert!(!stdout.contains("theirs"), "{stdout}");
+}
+
 /// Every request of a command is logged, not just the command.
 #[tokio::test(flavor = "multi_thread")]
 async fn issue_reads_and_writes_are_logged() {

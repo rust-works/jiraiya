@@ -106,10 +106,11 @@ pub struct CreateCommand {
     /// does not list, or lists twice (an unlisted numeric ID is sent for JIRA
     /// to judge). Run `jiraiya jira project create-meta`
     /// to list accepted fields, their types, and allowed values. Overrides the
-    /// frontmatter `custom_fields:` entry of the same name. Setting the
-    /// description this way needs an empty body, since the body is the
-    /// description. `Summary` may give the summary instead of --summary, but
-    /// not together with it.
+    /// document's value for the same field (a `custom_fields:` entry, body
+    /// section or frontmatter key), whether the two give its name or its ID,
+    /// and warns that the value was not applied. Setting the description this
+    /// way needs an empty body, since the body is the description. `Summary`
+    /// may give the summary instead of --summary, but not together with it.
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
 
@@ -223,6 +224,7 @@ impl CreateCommand {
             custom_scalars: BTreeMap::new(),
             custom_sections: Vec::new(),
             set_fields: BTreeMap::new(),
+            warn_overrides: true,
             shadowed: Vec::new(),
             notices: Vec::new(),
             site: DocumentSite::default(),
@@ -277,41 +279,29 @@ where
         None if lookup => None,
         None => Some(offline_create_fields(params)),
     };
-    // The values as given, for when they could not be checked.
-    let mut unchecked = params.custom_scalars.clone();
-    unchecked.extend(params.set_fields.clone());
-    for (name, value) in [
-        ("priority", &params.priority),
-        ("parent", &params.parent),
-        ("assignee", &params.assignee),
-        ("assignee_account_id", &params.assignee_account_id),
-        ("reporter_account_id", &params.reporter_account_id),
-    ] {
-        if let Some(value) = value {
-            unchecked.insert(name.to_string(), value.clone().into());
-        }
+    if let Some(fields) = &resolved {
+        return print_create_dry_run(
+            &params.project,
+            &params.issue_type,
+            params.summary_for(fields),
+            params.description_adf(fields),
+            params.labels_for(fields),
+            FieldPreview::Resolved(fields),
+        );
     }
-    let fields = match &resolved {
-        Some(fields) => FieldPreview::Resolved(fields),
-        None => FieldPreview::Unchecked {
-            scalars: &unchecked,
-            sections: &params.custom_sections,
-        },
-    };
-    let unchecked_summary = unchecked_summary(params);
+    // The values as given, since they could not be checked.
+    let unchecked = params.unchecked();
+    print_warnings(&unchecked.warnings);
     print_create_dry_run(
         &params.project,
         &params.issue_type,
-        match &resolved {
-            Some(fields) => params.summary_for(fields),
-            None => Some(&unchecked_summary),
+        Some(&unchecked_summary(params)),
+        Some(&params.adf),
+        &unchecked.labels,
+        FieldPreview::Unchecked {
+            scalars: &unchecked.values,
+            sections: &unchecked.sections,
         },
-        match &resolved {
-            Some(fields) => params.description_adf(fields),
-            None => Some(&params.adf),
-        },
-        &params.labels,
-        fields,
     )
 }
 
@@ -920,6 +910,7 @@ mod tests {
             custom_scalars: BTreeMap::new(),
             custom_sections: Vec::new(),
             set_fields: BTreeMap::new(),
+            warn_overrides: true,
             shadowed: Vec::new(),
             notices: Vec::new(),
             site: DocumentSite::default(),

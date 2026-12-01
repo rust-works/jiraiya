@@ -3801,6 +3801,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_jira_create_summary_param_overrides_a_summary_in_custom_fields() {
+        // Issue #507: the parameter replaces the document's summary wherever
+        // it is given, with a warning, in a dry run as in the create.
+        let server = MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {"name": "Summary", "schema": {"type": "string"}}
+            }),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({ "fields": { "summary": "Mine" } }),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100", "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let doc = "---\ntype: jira\nproject: PROJ\nsummary: Theirs\ncustom_fields:\n  \
+                   Summary: Also theirs\n---\n\nBody\n";
+        let client = mock_client(&server.uri());
+        let mut params = jira_create_doc_params(doc, None);
+        params.summary = Some("Mine".to_string());
+        for dry_run in [true, false] {
+            params.dry_run = dry_run;
+            let yaml = run_jira_create(&client, &params).await.unwrap();
+            let (result, warnings) = parse_with_warnings(&yaml);
+            assert_eq!(
+                warnings,
+                [
+                    "frontmatter `summary` (\"Theirs\") was overridden by an explicit `summary` \
+                     argument (\"Mine\")",
+                    "the document's `Summary` was not applied: an explicitly supplied value \
+                     overrides it"
+                ],
+                "{yaml}"
+            );
+            if dry_run {
+                assert_eq!(
+                    result["body"]["fields"]["summary"].as_str(),
+                    Some("Mine"),
+                    "{yaml}"
+                );
+            } else {
+                assert_eq!(result["key"].as_str(), Some("PROJ-100"), "{yaml}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn run_jira_create_document_without_project_or_key_errors() {
         let doc = "---\ntype: jira\ninstance: https://org.atlassian.net\nsummary: No project\n---\n\nBody\n";
         let client = mock_client("http://127.0.0.1:1");
