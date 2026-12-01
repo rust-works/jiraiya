@@ -35,7 +35,9 @@ use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
     JiraVisibilityType,
 };
-use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
+use crate::atlassian::jira_write::{
+    plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
+};
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
@@ -1143,7 +1145,7 @@ async fn run_jira_write(
     // Before any request, such as the edit screen read below.
     check_user_overrides(assignee, reporter)?;
     let mut document: Option<JiraDocument> = None;
-    let adf: Option<ValidatedAdfDocument> = match content {
+    let mut adf: Option<ValidatedAdfDocument> = match content {
         Some(c) => {
             let validated: ValidatedAdfDocument = match format {
                 ReadFormat::Jfm => {
@@ -1220,13 +1222,28 @@ async fn run_jira_write(
         let current = client
             .get_issue_with_fields(key, document.field_selection())
             .await?;
-        let planned =
+        let mut planned =
             plan_document_fields(client, key, document, &current, &merged, &mut None).await?;
+        // Issue #486: an unchanged body is not sent, so the issue's history
+        // records no description change, and a `null` one stays `null`.
+        if let Some(body) = &adf {
+            planned.set_description(DescriptionEffect::of(&current, body)?, &current);
+            if !planned.description.sends() {
+                adf = None;
+            }
+        }
         merged = planned.fields.clone();
         Some(planned)
     } else {
         None
     };
+
+    if let (Some(plan), None, true) = (&plan, &adf, merged.is_empty()) {
+        let would = if dry_run { "would be" } else { "was" };
+        let mut report = format!("No writable changes for {key}; nothing {would} sent.\n");
+        report.push_str(&yaml_result(&JiraWritePreview::from(plan))?);
+        return Ok(report);
+    }
 
     if dry_run {
         client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
@@ -1266,7 +1283,8 @@ async fn run_jira_write(
 /// `jira_write` result.
 #[derive(Debug, Serialize)]
 struct JiraWritePreview {
-    /// One line per changed field; the description is always rewritten.
+    /// One line per changed field, the description included when it is
+    /// sent.
     changes: Vec<String>,
     /// Requested changes that were not applied.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1815,8 +1833,10 @@ impl JiraiyaServer {
                        a `---` line is a document with YAML frontmatter (e.g. edited `jira_read` \
                        output), and the writable fields that differ from the issue are applied too: `summary`, `labels`, `priority`, \
                        `issue_type`, `parent` (an issue key), `assignee` (a display name matching exactly one active user), \
-                       `custom_fields` and custom field body sections. The result lists the \
-                       `changes`, with `warnings` for requested changes that were not applied \
+                       `custom_fields` and custom field body sections. The description is sent only \
+                       when the body differs from it in content; a body equal to it (or empty, \
+                       for an issue with none) is left out. The result lists the \
+                       `changes`, the description among them when sent, with `warnings` for requested changes that were not applied \
                        (e.g. `status`); unknown frontmatter keys, or a `key` naming another \
                        issue, are rejected. To set the parent for hierarchy \
                        (Epic → Story, Story → Sub-task) use the `jira_link_parent` tool — \
@@ -9092,5 +9112,143 @@ mod tests {
         );
         let requests = server.received_requests().await.unwrap();
         assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    // ── an unchanged description (issue #486) ─────────────────────────
+
+    /// Writes `content` to an issue labelled `old` whose description is
+    /// `description`. Returns the result and the fields of each PUT sent.
+    async fn write_over_description(
+        description: Option<serde_json::Value>,
+        content: &str,
+        dry_run: bool,
+    ) -> (String, Vec<serde_json::Value>) {
+        let server = MockServer::start().await;
+        let mut fields = serde_json::json!({"summary": "T", "labels": ["old"]});
+        if let Some(description) = description {
+            fields["description"] = description;
+        }
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "PROJ-1", "fields": fields})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let report = write_content(&server, content, dry_run).await.unwrap();
+        let puts = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json::<serde_json::Value>().unwrap()["fields"].clone())
+            .collect();
+        (report, puts)
+    }
+
+    /// A document for PROJ-1 with `labels` and `body`.
+    fn labelled_document(labels: &str, body: &str) -> String {
+        format!("---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\nlabels: [{labels}]\n---\n\n{body}")
+    }
+
+    /// `Body` as Jira stores it, with an attribute the server fills in.
+    fn stored_body() -> serde_json::Value {
+        serde_json::json!({"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "attrs": {"localId": ""},
+             "content": [{"type": "text", "text": "Body"}]}
+        ]})
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_of_an_unchanged_document_sends_nothing() {
+        let (report, puts) = write_over_description(
+            Some(stored_body()),
+            &labelled_document("old", "Body\n"),
+            false,
+        )
+        .await;
+        assert!(puts.is_empty(), "{puts:?}");
+        assert_eq!(
+            report,
+            "No writable changes for PROJ-1; nothing was sent.\nchanges: []\n"
+        );
+
+        let (report, puts) = write_over_description(
+            Some(stored_body()),
+            &labelled_document("old", "Body\n"),
+            true,
+        )
+        .await;
+        assert!(puts.is_empty(), "{puts:?}");
+        assert!(
+            report.starts_with("No writable changes for PROJ-1; nothing would be sent.\n"),
+            "{report}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_leaves_an_unchanged_description_out() {
+        let (report, puts) = write_over_description(
+            Some(stored_body()),
+            &labelled_document("new", "Body\n"),
+            false,
+        )
+        .await;
+        assert_eq!(puts, [serde_json::json!({"labels": ["new"]})]);
+        assert!(!report.contains("description"), "{report}");
+
+        let (preview, puts) = write_over_description(
+            Some(stored_body()),
+            &labelled_document("new", "Body\n"),
+            true,
+        )
+        .await;
+        assert!(puts.is_empty());
+        let yaml: serde_norway::Value = serde_norway::from_str(&preview).unwrap();
+        assert!(
+            yaml["body"]["fields"].get("description").is_none(),
+            "{preview}"
+        );
+        assert!(yaml["body"]["fields"].get("labels").is_some(), "{preview}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_leaves_a_missing_description_missing() {
+        let (_, puts) = write_over_description(None, &labelled_document("new", ""), false).await;
+        assert_eq!(puts, [serde_json::json!({"labels": ["new"]})]);
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_lists_a_changed_description() {
+        let (report, puts) =
+            write_over_description(None, &labelled_document("old", "New\n"), false).await;
+        assert_eq!(
+            puts,
+            [serde_json::json!({"description": adf_paragraph("New")})]
+        );
+        assert!(
+            report.contains("description: (none) -> (rewritten from the body)"),
+            "{report}"
+        );
+
+        let (preview, _) =
+            write_over_description(Some(stored_body()), &labelled_document("old", ""), true).await;
+        let yaml: serde_norway::Value = serde_norway::from_str(&preview).unwrap();
+        assert_eq!(
+            yaml["body"]["fields"]["description"]["content"],
+            serde_norway::Value::Sequence(Vec::new()),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("description: (rich text) -> (none)"),
+            "{preview}"
+        );
     }
 }

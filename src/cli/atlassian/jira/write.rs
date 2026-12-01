@@ -13,7 +13,7 @@ use crate::atlassian::custom_fields::{
 };
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
-use crate::atlassian::jira_write::{plan_document_fields, JiraDocument};
+use crate::atlassian::jira_write::{plan_document_fields, DescriptionEffect, JiraDocument};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     create_client, prepare_write, print_jira_document_dry_run, print_jira_fields_dry_run,
@@ -321,7 +321,7 @@ impl WriteCommand {
             FieldSelection::All
         };
         let current = client.get_issue_with_fields(&self.key, selection).await?;
-        let plan = plan_document_fields(
+        let mut plan = plan_document_fields(
             &client,
             &self.key,
             document,
@@ -330,13 +330,17 @@ impl WriteCommand {
             &mut editmeta,
         )
         .await?;
+        // Issue #486: an unchanged body is not sent, so the issue's history
+        // records no description change, and a `null` one stays `null`.
+        plan.set_description(DescriptionEffect::of(&current, &adf)?, &current);
 
         if self.dry_run {
             return print_jira_document_dry_run(&self.key, &plan, &adf, &document.body);
         }
 
         let validated = ValidatedAdfDocument::try_new_with_source(adf, Some(&document.body))?;
-        run_write_jira_document(&self.key, Some(&validated), &plan, self.force, &client).await
+        let description = plan.description.sends().then_some(&validated);
+        run_write_jira_document(&self.key, description, &plan, self.force, &client).await
     }
 
     /// Resolves `--set-field`, `--assignee` and `--reporter` to API values.
@@ -1747,5 +1751,126 @@ mod tests {
             "{calls:?}"
         );
         assert_eq!(calls.len(), 2);
+    }
+
+    // ── an unchanged description (issue #486) ─────────────────────────
+
+    /// The description `Body` as Jira stores it, with attributes a server
+    /// adds that a conversion from JFM does not.
+    fn stored_body() -> serde_json::Value {
+        serde_json::json!({"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "attrs": {"localId": ""}, "content": [
+                {"type": "text", "text": "Bo"},
+                {"type": "text", "text": "dy", "marks": []}
+            ]}
+        ]})
+    }
+
+    /// Writes a document with `labels` and `body` to an issue whose
+    /// description is `description`, as `--dry-run` says. Returns the fields
+    /// of each PUT sent.
+    async fn write_over(
+        description: Option<serde_json::Value>,
+        labels: &str,
+        body: &str,
+        dry_run: bool,
+    ) -> Vec<serde_json::Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("issue.md");
+        let content = format!(
+            "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\nlabels: [{labels}]\n---\n\n{body}"
+        );
+        fs::write(&p, content).unwrap();
+
+        let server = wiremock::MockServer::start().await;
+        let mut fields = serde_json::json!({"summary": "T", "labels": ["old"]});
+        if let Some(description) = description {
+            fields["description"] = description;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "PROJ-1", "fields": fields})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let mut c = cmd("PROJ-1");
+        c.file = Some(p.to_str().unwrap().to_string());
+        c.dry_run = dry_run;
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json::<serde_json::Value>().unwrap()["fields"].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_document_sends_nothing() {
+        assert!(write_over(Some(stored_body()), "old", "Body\n", false)
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_labels_change_leaves_an_unchanged_description_out() {
+        assert_eq!(
+            write_over(Some(stored_body()), "new", "Body\n", false).await,
+            [serde_json::json!({"labels": ["new"]})]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_body_leaves_a_missing_description_missing() {
+        assert!(write_over(None, "old", "", false).await.is_empty());
+        assert_eq!(
+            write_over(None, "new", "\n", false).await,
+            [serde_json::json!({"labels": ["new"]})]
+        );
+        // An empty document is no description either.
+        let empty = serde_json::json!({"type": "doc", "version": 1, "content": []});
+        assert!(write_over(Some(empty), "old", "", false).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_changed_body_is_sent() {
+        let sent = write_over(Some(stored_body()), "old", "New body\n", false).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]["description"]["content"][0]["content"][0]["text"],
+            "New body"
+        );
+        let sent = write_over(None, "old", "New body\n", false).await;
+        assert_eq!(
+            sent[0].as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["description"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_emptied_body_clears_the_description() {
+        assert_eq!(
+            write_over(Some(stored_body()), "old", "", false).await,
+            [serde_json::json!({"description": {"type": "doc", "version": 1, "content": []}})]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_an_unchanged_document_sends_nothing() {
+        assert!(write_over(Some(stored_body()), "new", "Body\n", true)
+            .await
+            .is_empty());
     }
 }

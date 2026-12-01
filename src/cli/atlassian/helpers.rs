@@ -26,7 +26,9 @@ use crate::atlassian::document::{
 };
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
-use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
+use crate::atlassian::jira_write::{
+    plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
+};
 use crate::cli::confirm::ask;
 
 use super::edit_session::{edit_and_apply, OpenEditor, ReadLine};
@@ -502,21 +504,18 @@ fn describe_jira_fields_dry_run(
 }
 
 /// Renders the field changes and description effect of a JIRA document write.
-fn describe_jira_plan(plan: &FieldPlan, writes_description: bool) -> String {
+fn describe_jira_plan(plan: &FieldPlan) -> String {
     let mut out = String::new();
-    if plan.changes.is_empty() {
+    let mut changes = plan.field_changes().peekable();
+    if changes.peek().is_none() {
         out.push_str("Field changes: none\n");
     } else {
         out.push_str("Field changes:\n");
-        for change in plan.changes.values() {
+        for change in changes {
             out.push_str(&format!("  {change}\n"));
         }
     }
-    out.push_str(if writes_description {
-        "Description: (will overwrite)\n"
-    } else {
-        "Description: (unchanged)\n"
-    });
+    out.push_str(&format!("Description: ({})\n", plan.description.label()));
     out
 }
 
@@ -528,7 +527,8 @@ pub fn print_write_warnings(warnings: &[String]) {
 }
 
 /// Prints the dry run of a JIRA document write: the planned field changes,
-/// the converted description and its validation result.
+/// what happens to the description, and the converted description and its
+/// validation result, which are shown even when it is not sent.
 pub fn print_jira_document_dry_run(
     key: &str,
     plan: &FieldPlan,
@@ -536,12 +536,15 @@ pub fn print_jira_document_dry_run(
     source: &str,
 ) -> Result<()> {
     println!("Dry run for {key}:\n");
-    print!("{}", describe_jira_plan(plan, true));
+    print!("{}", describe_jira_plan(plan));
     print_write_warnings(&plan.warnings);
     print_adf_and_validation(adf, Some(source))
 }
 
 /// Confirms and pushes the description and planned fields of a JIRA document.
+///
+/// `description_adf` is the body to send, given exactly when
+/// `plan.description` sends it.
 pub async fn run_write_jira_document(
     key: &str,
     description_adf: Option<&ValidatedAdfDocument>,
@@ -557,7 +560,7 @@ pub async fn run_write_jira_document(
 
     if !force {
         println!("About to update {key}:");
-        print!("{}", describe_jira_plan(plan, description_adf.is_some()));
+        print!("{}", describe_jira_plan(plan));
         if !confirm_apply()? {
             return Ok(());
         }
@@ -773,14 +776,14 @@ async fn apply_jira_edit(
     let after = JiraDocument::parse(final_content)?;
 
     // An untouched body is not sent: converting it back could only lose detail.
-    let description = if after.body.trim_end() == before.body.trim_end() {
-        None
+    // Nor is one edited into the same content, as for `jira write`.
+    let (description, effect) = if after.body.trim_end() == before.body.trim_end() {
+        (None, DescriptionEffect::Unchanged)
     } else {
         let adf = markdown_to_adf(&after.body)?;
-        Some(ValidatedAdfDocument::try_new_with_source(
-            adf,
-            Some(&after.body),
-        )?)
+        let effect = DescriptionEffect::of(original, &adf)?;
+        let validated = ValidatedAdfDocument::try_new_with_source(adf, Some(&after.body))?;
+        (effect.sends().then_some(validated), effect)
     };
 
     // Compare with the issue as the user saw it, so that a change someone else
@@ -794,7 +797,7 @@ async fn apply_jira_edit(
             .custom_fields;
     }
 
-    let plan = plan_document_fields(
+    let mut plan = plan_document_fields(
         client,
         key,
         &after,
@@ -803,6 +806,7 @@ async fn apply_jira_edit(
         &mut None,
     )
     .await?;
+    plan.set_description(effect, original);
 
     run_write_jira_document(key, description.as_ref(), &plan, true, client).await
 }
@@ -2094,6 +2098,40 @@ mod tests {
         let sent = edited("\nBody", "\nNew body").await;
         let names: Vec<_> = sent[0].as_object().unwrap().keys().collect();
         assert_eq!(names, ["description"]);
+    }
+
+    #[tokio::test]
+    async fn jira_edit_of_the_body_into_the_same_content_sends_nothing() {
+        // Issue #486: the text changed, but not what it says.
+        let document = |body: &str| {
+            JiraDocument::parse(&format!(
+                "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\n---\n{body}"
+            ))
+            .unwrap()
+        };
+        assert_ne!(document("\nBody\n").body, document("\n\nBody\n").body);
+        let sent = edited("\nBody", "\n\nBody").await;
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[test]
+    fn jira_plan_says_what_happens_to_the_description() {
+        let issue = edit_issue();
+        let mut plan = FieldPlan::default();
+        assert_eq!(
+            describe_jira_plan(&plan),
+            "Field changes: none\nDescription: (unchanged)\n"
+        );
+        plan.set_description(DescriptionEffect::Overwrite, &issue);
+        assert_eq!(
+            describe_jira_plan(&plan),
+            "Field changes: none\nDescription: (will overwrite)\n"
+        );
+        plan.set_description(DescriptionEffect::Clear, &issue);
+        assert_eq!(
+            describe_jira_plan(&plan),
+            "Field changes: none\nDescription: (will clear)\n"
+        );
     }
 
     #[tokio::test]

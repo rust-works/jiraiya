@@ -7,8 +7,10 @@
 //! and a difference that cannot be written is rejected or reported as a
 //! warning. Nothing is dropped silently.
 //!
-//! The description is not planned here. Callers convert [`JiraDocument::body`]
-//! themselves, so it can be validated before any request is made.
+//! The description is not planned with the fields. Callers convert
+//! [`JiraDocument::body`] themselves, so it can be validated before any request
+//! is made, and [`DescriptionEffect::of`] says whether it differs from the
+//! issue's, and so whether it is sent.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +19,7 @@ use serde::Serialize;
 
 use crate::atlassian::account_id::{is_account_id, ACCOUNT_ID_FORMS};
 use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::adf_compare::same_document;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::adf_to_markdown;
@@ -52,6 +55,9 @@ pub(crate) const FRONTMATTER_KEYS: [&str; 15] = [
     "labels",
     "custom_fields",
 ];
+
+/// The field ID of the description.
+const DESCRIPTION: &str = "description";
 
 /// Longest rendering of a field value in a [`FieldChange`].
 const PREVIEW_CHARS: usize = 80;
@@ -231,6 +237,9 @@ pub struct FieldPlan {
     pub changes: BTreeMap<String, FieldChange>,
     /// Requested changes that will not be applied.
     pub warnings: Vec<String>,
+    /// What the write does to the description, which travels apart from
+    /// [`Self::fields`]. Set by [`Self::set_description`].
+    pub description: DescriptionEffect,
 }
 
 impl FieldPlan {
@@ -256,11 +265,95 @@ impl FieldPlan {
             .insert(id.to_string(), serde_json::json!({ "name": name }));
     }
 
+    /// Records `effect`, the description's, and lists the description among
+    /// the changes when it is sent. `current` is the issue it was computed
+    /// against.
+    pub fn set_description(&mut self, effect: DescriptionEffect, current: &JiraIssue) {
+        self.description = effect;
+        if let Some(change) = effect.change(current) {
+            self.changes.insert(DESCRIPTION.to_string(), change);
+        }
+    }
+
+    /// The changes to the fields, without the description.
+    pub fn field_changes(&self) -> impl Iterator<Item = &FieldChange> {
+        self.changes
+            .iter()
+            .filter(|(id, _)| *id != DESCRIPTION)
+            .map(|(_, change)| change)
+    }
+
     /// Notes that a document value lost to an explicit flag or parameter.
     fn overridden(&mut self, name: &str) {
         self.warnings.push(format!(
             "the document's `{name}` was not applied: an explicitly supplied value overrides it"
         ));
+    }
+}
+
+/// What a document write does to the issue's description.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DescriptionEffect {
+    /// The body says what the description says, so it is not sent.
+    #[default]
+    Unchanged,
+    /// The body replaces the description.
+    Overwrite,
+    /// The body is empty and empties the description.
+    Clear,
+}
+
+impl DescriptionEffect {
+    /// Compares `wanted`, the document body as ADF, with the description of
+    /// `current`. The comparison is of content, not spelling (see
+    /// [`same_document`]), and a description that is `null` counts as empty,
+    /// so an empty body leaves it `null`.
+    pub fn of(current: &JiraIssue, wanted: &AdfDocument) -> Result<Self> {
+        let wanted = serde_json::to_value(wanted).context("Failed to serialize ADF document")?;
+        let current = current.description_adf.as_ref();
+        Ok(if same_document(current, Some(&wanted)) {
+            Self::Unchanged
+        } else if same_document(None, Some(&wanted)) {
+            Self::Clear
+        } else {
+            Self::Overwrite
+        })
+    }
+
+    /// Whether the write sends the description.
+    pub fn sends(self) -> bool {
+        self != Self::Unchanged
+    }
+
+    /// How a preview describes the effect: `unchanged`, `will overwrite` or
+    /// `will clear`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Overwrite => "will overwrite",
+            Self::Clear => "will clear",
+        }
+    }
+
+    /// The change listed with the field changes, or `None` when the
+    /// description is not sent. `current` is the issue the effect was
+    /// computed against.
+    pub fn change(self, current: &JiraIssue) -> Option<FieldChange> {
+        let from = if same_document(current.description_adf.as_ref(), None) {
+            "(none)"
+        } else {
+            "(rich text)"
+        };
+        let to = match self {
+            Self::Unchanged => return None,
+            Self::Overwrite => "(rewritten from the body)",
+            Self::Clear => "(none)",
+        };
+        Some(FieldChange {
+            field: DESCRIPTION.to_string(),
+            from: from.to_string(),
+            to: to.to_string(),
+        })
     }
 }
 
@@ -3394,5 +3487,98 @@ mod tests {
         let preview = preview_str(&"x".repeat(500));
         assert!(preview.ends_with("..."));
         assert!(preview.len() < 100);
+    }
+
+    // ── the description (issue #486) ──────────────────────────────────
+
+    fn body(markdown: &str) -> AdfDocument {
+        crate::atlassian::convert::markdown_to_adf(markdown).unwrap()
+    }
+
+    #[test]
+    fn description_effect_compares_content() {
+        let current = issue();
+        assert_eq!(
+            DescriptionEffect::of(&current, &body("Body\n")).unwrap(),
+            DescriptionEffect::Unchanged
+        );
+        assert_eq!(
+            DescriptionEffect::of(&current, &body("New body")).unwrap(),
+            DescriptionEffect::Overwrite
+        );
+        assert_eq!(
+            DescriptionEffect::of(&current, &body("")).unwrap(),
+            DescriptionEffect::Clear
+        );
+    }
+
+    #[test]
+    fn description_effect_keeps_a_missing_description_missing() {
+        let mut current = issue();
+        current.description_adf = None;
+        assert_eq!(
+            DescriptionEffect::of(&current, &body("")).unwrap(),
+            DescriptionEffect::Unchanged
+        );
+        assert_eq!(
+            DescriptionEffect::of(&current, &body("Body")).unwrap(),
+            DescriptionEffect::Overwrite
+        );
+    }
+
+    #[test]
+    fn description_effect_says_what_it_does() {
+        let effects = [
+            DescriptionEffect::Unchanged,
+            DescriptionEffect::Overwrite,
+            DescriptionEffect::Clear,
+        ];
+        let labels: Vec<_> = effects.iter().map(|e| e.label()).collect();
+        assert_eq!(labels, ["unchanged", "will overwrite", "will clear"]);
+        let sends: Vec<_> = effects.iter().map(|e| e.sends()).collect();
+        assert_eq!(sends, [false, true, true]);
+        assert_eq!(DescriptionEffect::default(), DescriptionEffect::Unchanged);
+    }
+
+    #[test]
+    fn set_description_lists_a_sent_description_apart_from_the_fields() {
+        let current = issue();
+        let mut plan = FieldPlan::default();
+        plan.set(
+            "labels",
+            "labels",
+            serde_json::json!(["x"]),
+            "a".into(),
+            "x".into(),
+        );
+        plan.set_description(DescriptionEffect::Overwrite, &current);
+        assert_eq!(plan.description, DescriptionEffect::Overwrite);
+        assert_eq!(
+            plan.changes["description"].to_string(),
+            "description: (rich text) -> (rewritten from the body)"
+        );
+        assert!(!plan.fields.contains_key("description"));
+        let fields: Vec<_> = plan.field_changes().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields, ["labels"]);
+
+        let mut plan = FieldPlan::default();
+        plan.set_description(DescriptionEffect::Clear, &current);
+        assert_eq!(
+            plan.changes["description"].to_string(),
+            "description: (rich text) -> (none)"
+        );
+
+        let mut none = issue();
+        none.description_adf = None;
+        let mut plan = FieldPlan::default();
+        plan.set_description(DescriptionEffect::Overwrite, &none);
+        assert_eq!(
+            plan.changes["description"].to_string(),
+            "description: (none) -> (rewritten from the body)"
+        );
+
+        let mut plan = FieldPlan::default();
+        plan.set_description(DescriptionEffect::Unchanged, &current);
+        assert!(plan.changes.is_empty());
     }
 }
