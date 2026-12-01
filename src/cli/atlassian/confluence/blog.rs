@@ -259,17 +259,17 @@ pub struct ReadCommand {
     pub id: String,
 
     /// Output file (writes to stdout if omitted).
-    #[arg(long = "out-file", value_name = "PATH", conflicts_with = "web")]
+    #[arg(long = "out-file", value_name = "PATH", conflicts_with_all = ["web", "print"])]
     pub out_file: Option<String>,
 
     /// Output format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with = "web")]
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with_all = ["web", "print"])]
     pub format: ContentFormat,
 
     /// Read a specific historical version instead of the current head
     /// (e.g. `--version 3`). Confluence stores each version as an immutable
     /// snapshot; omit for the latest. `confluence history --blog` lists them.
-    #[arg(long, conflicts_with = "web")]
+    #[arg(long, conflicts_with_all = ["web", "print"])]
     pub version: Option<u32>,
 
     /// `--web` and `--print`: opens the blog post instead.
@@ -282,8 +282,8 @@ impl ReadCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, instance_url) = create_client()?;
         if self.web.web {
-            let url = web::content_url(&instance_url, client.auth_mode(), &self.id);
-            return web::open_urls(&[url], self.web.print);
+            let url = web::content_url(&instance_url, client.auth_mode(), &self.id)?;
+            return web::open_url(&url, self.web.print);
         }
         run_read_blog_post(&ConfluenceApi::new(client), &self, &instance_url).await
     }

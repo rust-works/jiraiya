@@ -37,24 +37,24 @@ pub struct SearchCommand {
     pub filter: Option<String>,
 
     /// Maximum number of results, 0 for unlimited (default: 50).
-    #[arg(long, default_value_t = 50, conflicts_with = "web")]
+    #[arg(long, default_value_t = 50, conflicts_with_all = ["web", "print"])]
     pub limit: u32,
 
     /// Fields to show for each issue (comma-separated), each a field ID
     /// (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`).
     /// The table adds a column per field; JSON and YAML list them under
     /// `custom_fields`.
-    #[arg(long, value_delimiter = ',', conflicts_with_all = ["count", "web"])]
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["count", "web", "print"])]
     pub fields: Vec<String>,
 
     /// Prints how many issues match instead of listing them: an estimate on
     /// Jira Cloud, which refuses a query with no restriction here, and the
     /// exact count on Server and Data Center.
-    #[arg(long, conflicts_with = "web")]
+    #[arg(long, conflicts_with_all = ["web", "print"])]
     pub count: bool,
 
     /// Output format.
-    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table, conflicts_with = "web")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table, conflicts_with_all = ["web", "print"])]
     pub output: OutputFormat,
 
     /// `--web` and `--print`: opens the search in Jira's issue navigator.
@@ -101,13 +101,13 @@ impl SearchCommand {
     ) -> Result<()> {
         let url = if let Some(filter_id) = self.filter.as_deref() {
             let (_client, instance_url) = client()?;
-            web::filter_search_url(&instance_url, filter_id)
+            web::filter_search_url(&instance_url, filter_id)?
         } else {
             let jql = self.build_jql()?;
             let (_client, instance_url) = client()?;
             web::jql_search_url(&instance_url, &jql)
         };
-        web::open_urls(&[url], self.web.print)
+        web::open_url(&url, self.web.print)
     }
 
     /// Builds a JQL query from the provided flags, or returns the raw `--jql` value.
