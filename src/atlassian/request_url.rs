@@ -1108,16 +1108,39 @@ mod builder_tests {
             api.get_space_root_pages(RAW),
             format!("GET /wiki/api/v2/spaces/{ENC}/pages?depth=root&limit=50")
         );
+        // A delete reads the attachment first; a purge sends only the DELETE.
         sends!(
             s,
             api.delete_attachment(RAW, false),
-            format!("DELETE /wiki/api/v2/attachments/{ENC}")
+            format!("GET /wiki/api/v2/attachments/{ENC}")
         );
-        // A purge is only ever requested by the flag, not by the ID.
         sends!(
             s,
-            api.delete_attachment("att1?purge=true", false),
-            "DELETE /wiki/api/v2/attachments/att1%3Fpurge%3Dtrue"
+            api.delete_attachment(RAW, true),
+            format!("DELETE /wiki/api/v2/attachments/{ENC}?purge=true")
+        );
+        // A purge is only ever requested by the flag, not by the ID.
+        s.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "att1", "title": "a.png"})),
+            )
+            .mount(&s)
+            .await;
+        let _ = api.delete_attachment("att1?purge=true", false).await;
+        let deleted = s.received_requests().await.unwrap().pop().unwrap();
+        assert_eq!(
+            (
+                deleted.method.as_str(),
+                deleted.url.path(),
+                deleted.url.query()
+            ),
+            (
+                "DELETE",
+                "/wiki/api/v2/attachments/att1%3Fpurge%3Dtrue",
+                None
+            )
         );
         sends!(
             s,

@@ -47,6 +47,16 @@ fn holder(value: &Value) -> String {
     .unwrap_or_default()
 }
 
+/// An attachment as read before its delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentDeleteTarget {
+    /// `attachment att123 (report.pdf on page 456)`.
+    pub name: String,
+    /// Its status, such as `current`, or `trashed` once it is in the trash,
+    /// when Confluence says.
+    pub status: Option<String>,
+}
+
 impl ConfluenceApi {
     /// `GET url` as JSON, or the error a failed read gives.
     async fn read_json(&self, url: &str) -> Result<Value> {
@@ -96,8 +106,12 @@ impl ConfluenceApi {
     }
 
     /// Names attachment `attachment_id`:
-    /// `attachment att123 (report.pdf on page 456)`.
-    pub async fn attachment_delete_target(&self, attachment_id: &str) -> Result<String> {
+    /// `attachment att123 (report.pdf on page 456)`, and gives its status,
+    /// since one in the trash can only be purged (rust-works/jiraiya#494).
+    pub async fn attachment_delete_target(
+        &self,
+        attachment_id: &str,
+    ) -> Result<AttachmentDeleteTarget> {
         let target = format!("attachment {attachment_id}");
         // Server and Data Center leave a trashed attachment out of a plain
         // read, and one in the trash can still be purged.
@@ -114,7 +128,10 @@ impl ConfluenceApi {
             Some((_, id)) => format!(" on custom content {id}"),
             None => String::new(),
         };
-        Ok(format!("{target} ({}{on})", entry.title))
+        Ok(AttachmentDeleteTarget {
+            name: format!("{target} ({}{on})", entry.title),
+            status: entry.status,
+        })
     }
 
     /// The names of the labels on page or blog post `id`, failing when it
@@ -363,13 +380,38 @@ mod tests {
             ("att3", "attachment att3 (report.pdf on custom content 12)"),
             ("att4", "attachment att4 (report.pdf)"),
         ] {
-            assert_eq!(api.attachment_delete_target(id).await.unwrap(), expected);
+            let target = api.attachment_delete_target(id).await.unwrap();
+            assert_eq!(target.name, expected);
+            assert_eq!(target.status, None);
         }
         let err = api.attachment_delete_target("att9").await.unwrap_err();
         assert_eq!(
             err.to_string(),
             "Attachment att9 does not exist, or you cannot see it, so nothing was deleted"
         );
+    }
+
+    /// rust-works/jiraiya#494: the status Confluence gives is passed on, so
+    /// a trashed attachment can be told from a current one.
+    #[tokio::test]
+    async fn an_attachment_is_read_with_its_status() {
+        let server = MockServer::start().await;
+        for status in ["current", "trashed"] {
+            serve(
+                &server,
+                &format!("/wiki/api/v2/attachments/att-{status}"),
+                serde_json::json!({"id": "att1", "title": "a.png", "status": status}),
+            )
+            .await;
+        }
+        let api = api(&server.uri());
+        for status in ["current", "trashed"] {
+            let target = api
+                .attachment_delete_target(&format!("att-{status}"))
+                .await
+                .unwrap();
+            assert_eq!(target.status.as_deref(), Some(status));
+        }
     }
 
     /// On Server and Data Center an attachment in the trash is read too, so
@@ -389,7 +431,12 @@ mod tests {
             .await;
         let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
         let target = api.attachment_delete_target("att1").await.unwrap();
-        assert!(target.starts_with("attachment att1 (a.png"), "{target}");
+        assert!(
+            target.name.starts_with("attachment att1 (a.png"),
+            "{}",
+            target.name
+        );
+        assert_eq!(target.status.as_deref(), Some("trashed"));
     }
 
     #[tokio::test]

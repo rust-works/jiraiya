@@ -2268,6 +2268,15 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
         .mount(&server)
         .await;
 
+    // A delete reads the attachment first, to refuse one already trashed.
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/attachments/att-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "att-1", "title": "hello.txt", "status": "current", "pageId": "12345"
+        })))
+        .mount(&server)
+        .await;
+
     Mock::given(method("DELETE"))
         .and(path("/wiki/api/v2/attachments/att-1"))
         .respond_with(ResponseTemplate::new(204))

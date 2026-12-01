@@ -974,7 +974,8 @@ pub struct ConfluenceAttachmentDeleteParams {
     #[serde(default)]
     pub confirm: bool,
     /// Permanently purge the attachment instead of moving it to trash
-    /// (requires space admin). Defaults to false.
+    /// (requires space admin). An attachment already in the trash is refused
+    /// without it. Defaults to false.
     #[serde(default)]
     pub purge: Option<bool>,
 }
@@ -4241,7 +4242,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Delete a Confluence attachment by ID. Requires `confirm: true`. \
                        Set `purge: true` to permanently purge instead of moving to trash \
-                       (requires space admin). Mirrors \
+                       (requires space admin). An attachment already in the trash is \
+                       refused without `purge: true`. Mirrors \
                        `jiraiya confluence attachment delete --force`.",
         annotations(
             title = "Delete Confluence attachment",
@@ -13950,6 +13952,60 @@ mod tests {
         assert!(error.message.contains("confirm: true"), "{}", error.message);
 
         assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
+    /// rust-works/jiraiya#494: a confirmed delete of a trashed attachment is
+    /// refused with nothing sent, and `purge: true` still purges it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_attachment_delete_refuses_a_trashed_attachment_without_purge() {
+        use wiremock::matchers::{method, path, query_param};
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/attachments/att1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "att1", "title": "a.png", "status": "trashed", "pageId": "12345"
+                })),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/attachments/att1"))
+            .and(query_param("purge", "true"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let params = |purge| {
+            Parameters(ConfluenceAttachmentDeleteParams {
+                attachment_id: "att1".to_string(),
+                confirm: true,
+                purge,
+            })
+        };
+
+        for purge in [None, Some(false)] {
+            let error = make_server()
+                .confluence_attachment_delete(params(purge))
+                .await
+                .unwrap_err();
+            assert!(
+                error.message.contains(
+                    "Attachment att1 is already in the trash; pass --purge (MCP: `purge`)"
+                ),
+                "{}",
+                error.message
+            );
+        }
+        assert!(crate::test_support::writes_sent(&srv).await.is_empty());
+
+        let purged = make_server()
+            .confluence_attachment_delete(params(Some(true)))
+            .await
+            .unwrap();
+        assert!(format!("{purged:?}").contains("Deleted attachment att1 (purged)."));
     }
 
     // ── confluence_publish, confluence_restore, draft discard (issue rust-works/jiraiya#91) ──
