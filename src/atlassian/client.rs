@@ -14358,7 +14358,13 @@ impl AtlassianClient {
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
-        Box::pin(oauth.session.recover(generation)).await?;
+        // The site rejected the token: if it cannot be replaced, say what
+        // was seen as well as why.
+        Box::pin(oauth.session.recover(generation))
+            .await
+            .map_err(|error| {
+                error.context("The site answered 401: the access token was rejected")
+            })?;
         Box::pin(send(self.target(url).await?)).await
     }
 

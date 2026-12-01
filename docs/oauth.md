@@ -73,8 +73,10 @@ jiraiya login
 
 Login saves the client ID and the secret, in the form you gave them, next to the
 tokens, so the MCP server, which does not inherit your shell, can refresh the
-tokens too. A secret you gave as a literal is saved as a literal, in the owner-only
-`settings.json`, as an API token would be.
+tokens too, and says which keys it saved. A secret you gave as a literal is
+saved as a literal, in the owner-only `settings.json`, as an API token would be;
+give it as `_COMMAND`, `_FILE` or `_ENV` to keep the value itself out of the
+file (the command, path or variable name is saved instead).
 
 ## 3. Sign in
 
@@ -130,7 +132,9 @@ profile.
 The redirect URI is `http://localhost:<port>/callback` and must match the one
 registered in the app exactly, so the port is fixed (default `8976`) rather than
 chosen at random: set `--port` or `JIRAIYA_OAUTH_REDIRECT_PORT`, and register
-that URL. The listener answers only that path on `127.0.0.1`, only for the
+that URL. The listener is IPv4 only (`127.0.0.1`), and a browser that resolves
+`localhost` to `::1` first is expected to fall back to it. The listener answers
+only that path on `127.0.0.1`, only for the
 `Host` `localhost:<port>` or `127.0.0.1:<port>`, ignores requests for anything
 else, refuses a redirect whose `state` is not the random one it sent, accepts the
 code once, and closes. If you refuse consent, login says so and saves nothing.

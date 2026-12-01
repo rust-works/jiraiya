@@ -191,19 +191,27 @@ pub fn choose_site<'a>(
     if let Some(wanted) = wanted {
         let wanted = wanted.trim();
         let normalised = wanted.trim_end_matches('/').to_ascii_lowercase();
-        return resources
+        let matching: Vec<&Resource> = resources
             .iter()
-            .find(|r| {
+            .filter(|r| {
                 r.url.trim_end_matches('/').to_ascii_lowercase() == normalised
                     || r.name.eq_ignore_ascii_case(wanted)
             })
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No site named or addressed `{}` is covered by the grant; it covers: {}",
-                    terminal::line(wanted),
-                    site_list(resources)
-                )
-            });
+            .collect();
+        return match matching.as_slice() {
+            [one] => Ok(one),
+            [] => Err(anyhow::anyhow!(
+                "No site named or addressed `{}` is covered by the grant; it covers: {}",
+                terminal::line(wanted),
+                site_list(resources)
+            )),
+            several => Err(anyhow::anyhow!(
+                "`{}` matches {} sites: {}; give the URL of the one you mean",
+                terminal::line(wanted),
+                several.len(),
+                site_list_of(several)
+            )),
+        };
     }
     match resources {
         [only] => Ok(only),
@@ -219,6 +227,11 @@ pub fn choose_site<'a>(
 /// The sites as one line, for messages.
 #[must_use]
 pub fn site_list(resources: &[Resource]) -> String {
+    site_list_of(&resources.iter().collect::<Vec<_>>())
+}
+
+/// [`site_list`] of some of the sites.
+fn site_list_of(resources: &[&Resource]) -> String {
     resources
         .iter()
         .map(|r| format!("{} ({})", terminal::line(&r.name), terminal::line(&r.url)))
@@ -610,6 +623,23 @@ mod tests {
         );
         assert!(error.contains("One (https://one.atlassian.net)"), "{error}");
         assert!(!error.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_name_that_two_sites_share_is_not_guessed() {
+        let sites = [
+            site("1", "Acme", "https://acme-one.atlassian.net"),
+            site("2", "Acme", "https://acme-two.atlassian.net"),
+        ];
+        let error = choose_site(&sites, Some("acme"), |_| Ok(0))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("matches 2 sites"), "{error}");
+        assert!(error.contains("acme-two.atlassian.net"), "{error}");
+        // The URL tells them apart.
+        let chosen =
+            choose_site(&sites, Some("https://acme-two.atlassian.net"), |_| Ok(0)).unwrap();
+        assert_eq!(chosen.id, "2");
     }
 
     #[test]

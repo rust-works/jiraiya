@@ -97,10 +97,15 @@ impl CallbackListener {
         let accept = async {
             loop {
                 let Ok((stream, _)) = self.listener.accept().await else {
+                    // Out of descriptors, say: do not spin until something frees.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
                 let sender = sender.clone();
                 let state = state.clone();
+                // Each connection is read on its own and given up after
+                // `REQUEST_TIMEOUT`, so idle ones cannot hold the real
+                // redirect back (a cap on them would let them).
                 tokio::spawn(async move {
                     if let Some(callback) = serve(stream, port, &state).await {
                         // The receiver is gone once a callback was taken.
@@ -474,6 +479,26 @@ mod tests {
         let text = format!("{error:#}");
         assert!(text.contains("--port"), "{text}");
         assert!(text.contains("JIRAIYA_OAUTH_REDIRECT_PORT"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn idle_connections_do_not_hold_the_real_redirect_back() {
+        let listener = CallbackListener::bind(0).await.unwrap();
+        let port = listener.port();
+        let waiting = tokio::spawn(listener.wait(STATE, Duration::from_secs(10)));
+        let mut idle = Vec::new();
+        for _ in 0..40 {
+            idle.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        }
+        let real = get(
+            port,
+            &format!("/callback?code=ok&state={STATE}"),
+            &format!("localhost:{port}"),
+        )
+        .await;
+        assert!(real.starts_with("HTTP/1.1 200"), "{real}");
+        assert!(waiting.await.unwrap().is_ok());
+        assert_eq!(idle.len(), 40, "the idle connections were open throughout");
     }
 
     #[tokio::test]

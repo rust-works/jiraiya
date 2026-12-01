@@ -171,7 +171,20 @@ pub(crate) async fn run_login(
             },
         )?;
     }
-    report(out, profile, &site_url, site, &granted.tokens, &scopes)
+    let app_keys: Vec<String> = app
+        .saved_settings()
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    report(
+        out,
+        profile,
+        &site_url,
+        site,
+        &granted.tokens,
+        &scopes,
+        &app_keys,
+    )
 }
 
 /// The loopback port: the flag, else `JIRAIYA_OAUTH_REDIRECT_PORT`, else the
@@ -251,6 +264,7 @@ fn report(
     site: &Resource,
     tokens: &oauth::TokenSet,
     requested: &[String],
+    app_keys: &[String],
 ) -> Result<()> {
     safe_writeln!(
         out,
@@ -260,6 +274,12 @@ fn report(
     safe_writeln!(out, "  Site: {} ({site_url})", terminal::line(&site.name))?;
     safe_writeln!(out, "  Authentication: OAuth")?;
     safe_writeln!(out, "  Scopes: {}", tokens.scopes.join(" "))?;
+    safe_writeln!(
+        out,
+        "  Your OAuth app, saved too so that tokens can be refreshed without your shell's \
+         environment: {}",
+        app_keys.join(", ")
+    )?;
     let missing: Vec<&str> = requested
         .iter()
         .map(String::as_str)
@@ -658,6 +678,11 @@ mod tests {
         );
         assert!(
             shown.contains("Scopes: read:jira-work offline_access"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("saved too so that tokens can be refreshed")
+                && shown.contains("JIRAIYA_OAUTH_CLIENT_ID, JIRAIYA_OAUTH_CLIENT_SECRET"),
             "{shown}"
         );
         for secret in ["access-1", "refresh-1", CLIENT_SECRET, "the-code"] {

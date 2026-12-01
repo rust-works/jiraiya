@@ -30,6 +30,10 @@ use crate::utils::secret::Secret;
 /// How long before it expires an access token is refreshed, in seconds.
 pub const REFRESH_MARGIN_SECS: i64 = 60;
 
+/// How long, in seconds, after a refresh that failed while the token still
+/// worked, requests use the token without trying again.
+pub const REFRESH_BACKOFF_SECS: i64 = 30;
+
 /// An `Authorization` header and the generation of the tokens it came from.
 #[derive(Debug, Clone)]
 pub struct Authorization {
@@ -47,6 +51,9 @@ struct State {
     expires_at: Option<i64>,
     /// Incremented each time the tokens change.
     generation: u64,
+    /// No refresh is attempted before this time (seconds since the Unix
+    /// epoch), after one failed while the token still worked.
+    retry_at: i64,
 }
 
 impl State {
@@ -106,6 +113,7 @@ impl Session {
                 refresh: credentials.refresh_token.clone(),
                 expires_at: credentials.expires_at,
                 generation: 0,
+                retry_at: i64::MIN,
             }),
             store: credentials.store.clone(),
             app: credentials.app.clone(),
@@ -135,11 +143,14 @@ impl Session {
     pub async fn authorization(&self) -> Result<Authorization> {
         let mut state = self.state.lock().await;
         let now = (self.clock)();
-        if state.expiring(now) {
+        if state.expiring(now) && (state.expired(now) || now >= state.retry_at) {
             if let Err(error) = Box::pin(self.refresh(&mut state, &Why::Expiring)).await {
                 if state.expired((self.clock)()) {
                     return Err(error);
                 }
+                // The token still works: carry on with it, and do not try
+                // again (nor warn again) for every request that follows.
+                state.retry_at = now.saturating_add(REFRESH_BACKOFF_SECS);
                 tracing::warn!("could not refresh the OAuth access token yet: {error:#}");
             }
         }
@@ -483,6 +494,41 @@ mod tests {
         let error = session.authorization().await.unwrap_err().to_string();
         assert!(error.contains("no refresh token"), "{error}");
         assert!(error.contains("offline_access"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_fails_while_the_token_works_is_not_repeated_for_every_request() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static CLOCK: AtomicI64 = AtomicI64::new(NOW);
+        fn clock() -> i64 {
+            CLOCK.load(Ordering::SeqCst)
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = settings_store(dir.path(), NOW + 50);
+        let session = Session::new(&credentials(store, endpoints(&server), Some(NOW + 50)))
+            .unwrap()
+            .with_clock(clock);
+
+        for _ in 0..5 {
+            let authorization = session.authorization().await.unwrap();
+            assert_eq!(text(&authorization.header), "Bearer access-1");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // After the pause it tries again.
+        CLOCK.store(NOW + REFRESH_BACKOFF_SECS, Ordering::SeqCst);
+        session.authorization().await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        // Once the token has expired every request tries, and fails loudly.
+        CLOCK.store(NOW + 51, Ordering::SeqCst);
+        session.authorization().await.unwrap_err();
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     #[tokio::test]

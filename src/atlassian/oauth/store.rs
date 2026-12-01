@@ -167,9 +167,6 @@ pub struct LoginSave<'a> {
 ///
 /// As [`write_tokens`].
 pub fn save_login(path: &Path, profile: Option<&str>, save: &LoginSave<'_>) -> Result<()> {
-    // The app's secret is rewritten as the user configured it; the old
-    // spellings go first so that none is left to conflict with it.
-    Settings::remove_env_vars_in(path, profile, &[JIRAIYA_OAUTH_CLIENT_SECRET])?;
     let expires = save.tokens.expires_at.to_string();
     let scopes = save.tokens.scopes.join(" ");
     let mut vars: Vec<(&str, &str)> = vec![
@@ -182,7 +179,15 @@ pub fn save_login(path: &Path, profile: Option<&str>, save: &LoginSave<'_>) -> R
         (ATLASSIAN_OAUTH_EXPIRES_AT, &expires),
         (ATLASSIAN_OAUTH_SCOPES, &scopes),
     ];
-    let mut remove: Vec<&str> = vec![ATLASSIAN_EMAIL, ATLASSIAN_API_TOKEN, ATLASSIAN_PAT];
+    // The app's secret is rewritten as the user configured it: the old
+    // spellings go in the same write, so that none is left to conflict with
+    // it and a failed write loses none.
+    let mut remove: Vec<&str> = vec![
+        ATLASSIAN_EMAIL,
+        ATLASSIAN_API_TOKEN,
+        ATLASSIAN_PAT,
+        JIRAIYA_OAUTH_CLIENT_SECRET,
+    ];
     match &save.tokens.refresh_token {
         Some(refresh) => vars.push((ATLASSIAN_OAUTH_REFRESH_TOKEN, refresh.expose_secret())),
         None => remove.push(ATLASSIAN_OAUTH_REFRESH_TOKEN),
@@ -202,11 +207,12 @@ pub fn save_login(path: &Path, profile: Option<&str>, save: &LoginSave<'_>) -> R
 ///
 /// The settings file could not be read or written.
 pub fn remove_login(path: &Path, profile: Option<&str>) -> Result<bool> {
-    let removed = Settings::remove_env_vars_in(path, profile, &OAUTH_KEYS)?;
-    if removed {
-        Settings::remove_env_vars_in(path, profile, &[ATLASSIAN_INSTANCE_URL])?;
+    let mut keys = OAUTH_KEYS.to_vec();
+    // The site goes with the login, but a map with no login keeps its own.
+    if map_has_oauth(&Settings::load_from_path(path)?, profile) {
+        keys.push(ATLASSIAN_INSTANCE_URL);
     }
-    Ok(removed)
+    Settings::remove_env_vars_in(path, profile, &keys)
 }
 
 /// Every spelling of the OAuth secrets, for naming what a source sets.
