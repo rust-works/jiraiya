@@ -567,7 +567,7 @@ from it is sent in the same request as the description.
 
 | Frontmatter                       | On write                                                                                 |
 |-----------------------------------|------------------------------------------------------------------------------------------|
-| body                              | Becomes the description (`jira edit` sends it only when you changed it)                  |
+| body                              | Becomes the description, sent only when its content differs (below)                     |
 | `summary`                         | Applied. An empty summary is reported and the current one kept                           |
 | `labels`                          | Applied; order is ignored. `labels: []` (or a bare `labels:`) removes all                |
 | `priority`, `issue_type`          | Applied by name. They cannot be cleared; Jira may refuse an issue type                   |
@@ -585,6 +585,21 @@ from it is sent in the same request as the description.
 
 A key that is **omitted** leaves the field alone, so deleting a line never
 clears anything.
+
+The body is sent only when it says something other than the description: it
+is converted to ADF and compared with the issue's description, ignoring what
+carries no content (attributes the server fills in, such as keys starting with
+`__`, an empty `localId` and a hard break's `text`; `null` or empty attributes,
+marks and content; the order of marks; and how text is split into text nodes).
+Writing back an unchanged read, or one that changes only `labels`, so leaves
+the description out of the request, and the issue's history records no
+description change. An issue with no description keeps none when the body is
+empty; an emptied body clears a description that has content. The dry run and
+the confirmation say `Description: (unchanged)`, `(will overwrite)` or
+`(will clear)`, and `jira_write` lists a sent description among its `changes`
+(`description: (rich text) -> (rewritten from the body)`). When neither the
+description nor any field changes, nothing is sent. `jira edit` first checks
+whether the body's text changed, then compares it the same way.
 
 The assignee has two keys. When `assignee_account_id` differs from the issue's
 assignee, it decides: the issue is assigned to that account ID, without looking

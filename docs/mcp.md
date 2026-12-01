@@ -1151,7 +1151,8 @@ warning: the ID `confluence_create` and `confluence_blog_create` return, the
 `Updated …` of `confluence_write` and `confluence_blog_write`, the
 `Published …` of `confluence_blog_publish`, and the `Restored …` of
 `confluence_restore` and `confluence_blog_restore`. `jira_write` lists what a
-document write leaves out under `warnings` after its `changes`. The conversion
+document write leaves out under `warnings` after its `changes`, which name the
+description only when it is sent: a body equal to it in content is left out. The conversion
 warnings above still come in their own block after any of these.
 
 ### Response size cap
