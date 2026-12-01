@@ -13,6 +13,7 @@ use std::process;
 use clap::Parser;
 use jiraiya::mcp;
 use jiraiya::mcp::runtime::McpArgs;
+use jiraiya::utils::env::SystemEnv;
 use jiraiya::utils::settings::Settings;
 use rmcp::transport::stdio;
 
@@ -29,7 +30,13 @@ async fn main() {
     // A refused `JIRAIYA_PROFILE` or `JIRAIYA_INSTANCE` is named now, not
     // only by each call it refuses (rust-works/jiraiya#415).
     mcp::log_server_selection();
-    if let Err(e) = mcp::serve_with(stdio()).await {
+    // The tools the `JIRAIYA_MCP_*` variables and settings select
+    // (rust-works/jiraiya#441); an invalid selection stops the server here.
+    let served = match mcp::build_server(&SystemEnv, &mcp_settings) {
+        Ok(server) => mcp::serve_server(server, stdio()).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = served {
         let mut stderr = std::io::stderr().lock();
         let _ = mcp::write_error_chain(&mut stderr, &e);
         process::exit(1);

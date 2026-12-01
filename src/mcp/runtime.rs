@@ -14,8 +14,10 @@ use rmcp::{
 };
 use tracing_subscriber::EnvFilter;
 
+use super::toolsets::ToolSelection;
 use super::JiraiyaServer;
 use crate::utils::env::{EnvSource, SystemEnv};
+use crate::utils::settings::McpSettings;
 
 /// Text shown after the options in `jiraiya-mcp --help`: what the server
 /// reads instead of command-line arguments.
@@ -39,11 +41,21 @@ Environment:
                      be a site of that profile's credentials
   RUST_LOG           Tracing filter for the stderr log (default: settings
                      mcp.log_level, otherwise warn)
+  JIRAIYA_MCP_READ_ONLY
+                     1/true/yes exposes only the read-only tools; a call to
+                     any other is refused (default: settings mcp.read_only)
+  JIRAIYA_MCP_TOOLSETS, JIRAIYA_MCP_ENABLED_TOOLS
+                     Comma-separated toolsets and tools to expose, as a
+                     union; unset, every tool is (default: settings
+                     mcp.toolsets, mcp.enabled_tools)
+  JIRAIYA_MCP_DISABLED_TOOLS
+                     Comma-separated tools to hide (default: settings
+                     mcp.disabled_tools)
 
 Settings:
   ~/.jiraiya/settings.json holds the saved credentials and profiles (see
-  `jiraiya auth login`) and, in its `mcp` section, log_level and
-  max_response_bytes.
+  `jiraiya auth login`) and, in its `mcp` section, log_level,
+  max_response_bytes, read_only, toolsets, enabled_tools and disabled_tools.
 
 Set the variables in the `env` block of the MCP client configuration.";
 
@@ -106,7 +118,8 @@ pub fn try_init_tracing(settings_log_level: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Constructs an [`JiraiyaServer`] and starts serving on the given transport.
+/// Constructs an [`JiraiyaServer`] exposing every tool and starts serving on
+/// the given transport.
 ///
 /// The returned future resolves once the peer disconnects.
 pub async fn serve_with<T, E, A>(transport: T) -> Result<()>
@@ -114,10 +127,40 @@ where
     T: rmcp::transport::IntoTransport<RoleServer, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let service: RunningService<RoleServer, JiraiyaServer> =
-        JiraiyaServer::new().serve(transport).await?;
+    serve_server(JiraiyaServer::new(), transport).await
+}
+
+/// Starts serving `server` on the given transport; the returned future
+/// resolves once the peer disconnects.
+pub async fn serve_server<T, E, A>(server: JiraiyaServer, transport: T) -> Result<()>
+where
+    T: rmcp::transport::IntoTransport<RoleServer, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let service: RunningService<RoleServer, JiraiyaServer> = server.serve(transport).await?;
     service.waiting().await?;
     Ok(())
+}
+
+/// Builds the server the `jiraiya-mcp` binary runs.
+///
+/// It has the tools the `JIRAIYA_MCP_*` variables in `env` and the `mcp`
+/// settings select (rust-works/jiraiya#441), every tool when neither
+/// configures any. A configured selection is logged at `info`.
+///
+/// # Errors
+///
+/// When the selection is invalid: a variable that is not a boolean, or a
+/// toolset or tool that does not exist. The server then does not start, so a
+/// typo cannot expose a tool that was meant to be hidden.
+pub fn build_server(env: &impl EnvSource, settings: &McpSettings) -> Result<JiraiyaServer> {
+    let selection = ToolSelection::resolve(env, settings)
+        .and_then(|selection| JiraiyaServer::with_tool_selection(&selection))
+        .map_err(|e| e.context("Invalid MCP tool selection"))?;
+    if let Some(sentence) = selection.tool_access.instructions() {
+        tracing::info!("{sentence}");
+    }
+    Ok(selection)
 }
 
 /// Returns a comma-separated list of compiled-in MCP feature flags, suitable
@@ -209,6 +252,41 @@ mod tests {
         // Either Ok (clean disconnect) or Err (transport error) — both
         // exercise the function. We just need the function body covered.
         let _ = result;
+    }
+
+    /// rust-works/jiraiya#441: the binary's server exposes every tool by
+    /// default and only the selected ones when configured, and refuses to
+    /// start on an invalid selection.
+    #[test]
+    fn build_server_applies_the_tool_selection() {
+        let settings = McpSettings::default();
+        let all = build_server(&MapEnv::new(), &settings).unwrap();
+        assert_eq!(
+            all.tool_router.list_all().len(),
+            JiraiyaServer::new().tool_router.list_all().len()
+        );
+        assert!(all.tool_access.hidden.is_empty());
+
+        let env = MapEnv::new().with("JIRAIYA_MCP_READ_ONLY", "1");
+        let read_only = build_server(&env, &settings).unwrap();
+        assert!(read_only.tool_router.has_route("jira_read"));
+        assert!(!read_only.tool_router.has_route("jira_create"));
+
+        let env = MapEnv::new().with("JIRAIYA_MCP_READ_ONLY", "maybe");
+        let err = build_server(&env, &settings).err().unwrap();
+        assert_eq!(err.to_string(), "Invalid MCP tool selection");
+        let env = MapEnv::new().with("JIRAIYA_MCP_TOOLSETS", "jira-nope");
+        let err = format!("{:#}", build_server(&env, &settings).err().unwrap());
+        assert!(err.contains("unknown toolsets: jira-nope"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn serve_server_handles_peer_disconnect() {
+        let (server_transport, client_transport) = tokio::io::duplex(4096);
+        let server = build_server(&MapEnv::new(), &McpSettings::default()).unwrap();
+        let handle = tokio::spawn(async move { serve_server(server, server_transport).await });
+        drop(client_transport);
+        let _ = handle.await.unwrap();
     }
 
     #[test]
@@ -313,6 +391,9 @@ mod tests {
                 "RUST_LOG",
                 "ATLASSIAN_API_TOKEN",
                 "~/.jiraiya/settings.json",
+                "JIRAIYA_MCP_READ_ONLY",
+                "JIRAIYA_MCP_TOOLSETS",
+                "JIRAIYA_MCP_DISABLED_TOOLS",
                 "--version",
             ] {
                 assert!(

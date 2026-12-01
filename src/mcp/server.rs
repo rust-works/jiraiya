@@ -18,6 +18,7 @@ use super::cancel;
 use super::catalogue_cache::CatalogueCache;
 use super::params_check;
 use super::resources;
+use super::toolsets::{ToolAccess, ToolSelection};
 use super::warnings_yaml::warnings_block;
 use crate::atlassian::{auth, warnings};
 use crate::request_log;
@@ -34,6 +35,9 @@ pub struct JiraiyaServer {
     /// Wrapped in `Arc` so cloning the server stays cheap (rmcp clones the
     /// handler per request).
     pub catalogue_cache: Arc<CatalogueCache>,
+    /// The tool selection the server was built with and the tools it hides
+    /// (rust-works/jiraiya#441); empty for [`Self::new`].
+    pub tool_access: Arc<ToolAccess>,
 }
 
 impl Default for JiraiyaServer {
@@ -68,10 +72,50 @@ impl JiraiyaServer {
             params_check::close_input_schema(schema);
         }
 
+        let total = tool_router.map.len();
         Self {
             tool_router,
             catalogue_cache: Arc::new(CatalogueCache::default()),
+            tool_access: Arc::new(ToolAccess {
+                total,
+                ..ToolAccess::default()
+            }),
         }
+    }
+
+    /// Constructs a server exposing only the tools `selection` selects
+    /// (rust-works/jiraiya#441). The tools it hides are removed from the
+    /// router, so they are neither listed nor dispatched, and a call to one is
+    /// refused with the reason (see [`ToolAccess::refusal`]).
+    ///
+    /// # Errors
+    ///
+    /// When `selection` names a toolset or tool that does not exist.
+    pub fn with_tool_selection(selection: &ToolSelection) -> anyhow::Result<Self> {
+        let mut server = Self::new();
+        let tools: Vec<(String, bool)> = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| {
+                let read_only = tool
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.read_only_hint)
+                    == Some(true);
+                (tool.name.into_owned(), read_only)
+            })
+            .collect();
+        let hidden = selection.hidden_tools(&tools)?;
+        for name in hidden.keys() {
+            server.tool_router.remove_route(name);
+        }
+        server.tool_access = Arc::new(ToolAccess {
+            selection: selection.clone(),
+            hidden,
+            total: tools.len(),
+        });
+        Ok(server)
     }
 }
 
@@ -106,6 +150,9 @@ impl ServerHandler for JiraiyaServer {
     /// are taken out of the call and checked first; the tool then runs with
     /// the selection they make, and its result names it in a last content
     /// block (see [`call_target`]).
+    ///
+    /// A tool the server's tool selection hides (rust-works/jiraiya#441) is
+    /// refused the same way, with the reason, before anything else.
     async fn call_tool(
         &self,
         mut request: rmcp::model::CallToolRequestParams,
@@ -113,12 +160,14 @@ impl ServerHandler for JiraiyaServer {
     ) -> Result<CallToolResponse, McpError> {
         let tool = request.name.to_string();
         let registered = self.tool_router.get(&tool);
-        let rejection = registered.and_then(|attr| {
-            params_check::unknown_arguments_error(
-                &tool,
-                &attr.input_schema,
-                request.arguments.as_ref(),
-            )
+        let rejection = self.tool_access.refusal(&tool).or_else(|| {
+            registered.and_then(|attr| {
+                params_check::unknown_arguments_error(
+                    &tool,
+                    &attr.input_schema,
+                    request.arguments.as_ref(),
+                )
+            })
         });
         let registered = registered.is_some();
         let target = if registered && call_target::takes_target(&tool) {
@@ -195,6 +244,19 @@ impl ServerHandler for JiraiyaServer {
     }
 
     fn get_info(&self) -> ServerConfig {
+        let mut instructions = String::from(
+            "jiraiya MCP server. Provides tools to read, search and write Jira \
+             issues and Confluence pages as JFM (JIRA-Flavoured Markdown), \
+             and to search the local request log. Resources expose \
+             URI-addressable content via `jira://`, `confluence://`, and \
+             `jiraiya://` (e.g. `jiraiya://specs/jfm` for the \
+             JIRA-Flavoured Markdown reference — fetch before writing JIRA or \
+             Confluence content).",
+        );
+        if let Some(selection) = self.tool_access.instructions() {
+            instructions.push(' ');
+            instructions.push_str(&selection);
+        }
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -210,15 +272,7 @@ impl ServerHandler for JiraiyaServer {
         // one. `LATEST` has no `initialize` handshake, so rmcp falls back to
         // the newest supported version that has one, rather than the oldest.
         .with_protocol_version(ProtocolVersion::LATEST)
-        .with_instructions(
-            "jiraiya MCP server. Provides tools to read, search and write Jira \
-             issues and Confluence pages as JFM (JIRA-Flavoured Markdown), \
-             and to search the local request log. Resources expose \
-             URI-addressable content via `jira://`, `confluence://`, and \
-             `jiraiya://` (e.g. `jiraiya://specs/jfm` for the \
-             JIRA-Flavoured Markdown reference — fetch before writing JIRA or \
-             Confluence content).",
-        )
+        .with_instructions(instructions)
     }
 
     async fn list_resources(
@@ -699,6 +753,120 @@ mod tests {
         // Guard against the counts silently collapsing.
         assert!(read_only >= 55, "{read_only} read-only tools");
         assert!(destructive >= 30, "{destructive} destructive tools");
+    }
+
+    /// rust-works/jiraiya#441: every tool belongs to a toolset, so a new
+    /// tool cannot ship outside one, and every tool a toolset names exists, so
+    /// a renamed one cannot leave a stale entry.
+    #[test]
+    fn every_tool_is_in_a_toolset() {
+        use super::super::toolsets::{toolset_tools, TOOLSETS, UMBRELLAS};
+        let server = JiraiyaServer::new();
+        let names: std::collections::BTreeSet<String> = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect();
+        let mut grouped = std::collections::BTreeSet::new();
+        for toolset in TOOLSETS {
+            for tool in toolset.tools {
+                assert!(
+                    names.contains(*tool),
+                    "toolset {} names {tool}, which is not a tool",
+                    toolset.name
+                );
+                grouped.insert((*tool).to_string());
+            }
+        }
+        let ungrouped: Vec<_> = names.difference(&grouped).collect();
+        assert!(
+            ungrouped.is_empty(),
+            "not in any toolset in src/mcp/toolsets.rs: {ungrouped:?}"
+        );
+        // Each family's umbrella holds exactly that family's tools.
+        for (umbrella, _) in UMBRELLAS {
+            let prefix = format!("{umbrella}_");
+            let mut family: Vec<&str> = names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| name.starts_with(&prefix))
+                .collect();
+            let mut members = toolset_tools(umbrella).unwrap();
+            family.sort_unstable();
+            members.sort_unstable();
+            assert_eq!(members, family, "{umbrella}");
+        }
+    }
+
+    /// rust-works/jiraiya#441: read-only mode leaves exactly the tools
+    /// annotated read-only, and the server reports the selection.
+    #[test]
+    fn read_only_mode_keeps_exactly_the_read_only_tools() {
+        let all = JiraiyaServer::new().tool_router.list_all();
+        let server = JiraiyaServer::with_tool_selection(&ToolSelection {
+            read_only: true,
+            ..ToolSelection::default()
+        })
+        .unwrap();
+        let mut expected: Vec<String> = all
+            .iter()
+            .filter(|tool| {
+                tool.annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.read_only_hint)
+                    == Some(true)
+            })
+            .map(|tool| tool.name.to_string())
+            .collect();
+        let mut listed: Vec<String> = server
+            .tool_router
+            .list_all()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        expected.sort();
+        listed.sort();
+        assert_eq!(listed, expected);
+        assert!(listed.len() >= 55, "{}", listed.len());
+        assert_eq!(server.tool_access.total, all.len());
+        assert_eq!(server.tool_access.hidden.len(), all.len() - listed.len());
+        assert!(server
+            .tool_access
+            .refusal("jira_read_to_file")
+            .unwrap()
+            .contains("read-only mode"));
+        let instructions = server.get_info().instructions.unwrap();
+        assert!(
+            instructions.ends_with(&format!(
+                "This server exposes {} of its {} tools (read-only mode); a call to any \
+                 other is refused.",
+                listed.len(),
+                all.len()
+            )),
+            "{instructions}"
+        );
+    }
+
+    /// rust-works/jiraiya#441: with nothing configured, the server is the
+    /// one [`JiraiyaServer::new`] builds, instructions included.
+    #[test]
+    fn the_default_selection_hides_nothing() {
+        let server = JiraiyaServer::with_tool_selection(&ToolSelection::default()).unwrap();
+        let new = JiraiyaServer::new();
+        assert_eq!(
+            server.tool_router.list_all().len(),
+            new.tool_router.list_all().len()
+        );
+        assert!(server.tool_access.hidden.is_empty());
+        assert_eq!(server.get_info().instructions, new.get_info().instructions);
+        let err = JiraiyaServer::with_tool_selection(&ToolSelection {
+            disabled_tools: vec!["jira_raed".to_string()],
+            ..ToolSelection::default()
+        })
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("jira_raed"), "{err}");
     }
 
     /// Each document read stays read-only, and its `*_to_file` sibling,
