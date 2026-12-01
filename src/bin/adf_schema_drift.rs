@@ -4,9 +4,13 @@
 //!
 //! Used by `.github/workflows/adf-schema-drift.yml` on a weekly schedule.
 //! Writes `drift-report.md` and/or `drift-report.json` to `--output-dir` and
-//! emits `drift=<bool>` and `version_changed=<bool>` to stdout (and to
-//! `$GITHUB_OUTPUT` if set), so the workflow can decide whether to open or
-//! update a tracking issue.
+//! emits `drift=<bool>`, `version_changed=<bool>` and `schema_changed=<bool>`
+//! to stdout (and to `$GITHUB_OUTPUT` if set), so the workflow can decide
+//! whether to open or update a tracking issue. `drift` is true when the
+//! schema content or content model changed, not for a version-only bump.
+//!
+//! The vendored `assets/adf-schema/full.json` is compiled in as the baseline
+//! for the content hash and the attribute and mark comparison.
 
 use std::fs;
 use std::io::Write;
@@ -15,6 +19,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use jiraiya::atlassian::adf_schema::drift::{fetch_latest_drift_report, DriftReport};
+
+/// The vendored upstream schema the snapshot was last refreshed from.
+const VENDORED_FULL_JSON: &[u8] = include_bytes!("../../assets/adf-schema/full.json");
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 enum Format {
@@ -41,7 +48,7 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let report = fetch_latest_drift_report().await?;
+    let report = fetch_latest_drift_report(VENDORED_FULL_JSON).await?;
     process_report(
         &report,
         cli.format,
@@ -83,6 +90,8 @@ fn process_report(
     writeln!(stdout, "drift={drift}").context("writing drift= to stdout")?;
     writeln!(stdout, "version_changed={}", report.version_changed)
         .context("writing version_changed= to stdout")?;
+    writeln!(stdout, "schema_changed={}", report.schema_content_changed)
+        .context("writing schema_changed= to stdout")?;
 
     if let Some(path) = github_output {
         let mut f = fs::OpenOptions::new()
@@ -93,6 +102,8 @@ fn process_report(
         writeln!(f, "drift={drift}").context("appending drift= to $GITHUB_OUTPUT")?;
         writeln!(f, "version_changed={}", report.version_changed)
             .context("appending version_changed= to $GITHUB_OUTPUT")?;
+        writeln!(f, "schema_changed={}", report.schema_content_changed)
+            .context("appending schema_changed= to $GITHUB_OUTPUT")?;
     }
 
     Ok(())
@@ -103,9 +114,10 @@ fn process_report(
 mod tests {
     use super::*;
     use clap::Parser;
+    use jiraiya::atlassian::adf_schema::drift::ConstraintDrift;
     use std::collections::{BTreeMap, BTreeSet};
 
-    fn fixture_report(version_changed: bool, with_content_drift: bool) -> DriftReport {
+    fn fixture_report(schema_content_changed: bool, with_content_drift: bool) -> DriftReport {
         let mut per_parent = BTreeMap::new();
         if with_content_drift {
             per_parent.insert(
@@ -119,9 +131,13 @@ mod tests {
         DriftReport {
             upstream_version: "99.0.0".to_string(),
             upstream_tarball_sha256: "sha".to_string(),
+            upstream_full_json_sha256: "jsonsha".to_string(),
             local_version: "52.9.5-2026-05-10".to_string(),
             local_tarball_sha256: "localsha".to_string(),
-            version_changed,
+            local_full_json_sha256: "localjsonsha".to_string(),
+            version_changed: true,
+            schema_content_changed,
+            constraints: ConstraintDrift::default(),
             per_parent,
             added_parents: BTreeSet::new(),
             removed_parents: BTreeSet::new(),
@@ -158,8 +174,10 @@ mod tests {
         assert!(dir.path().join("drift-report.md").exists());
         assert!(!dir.path().join("drift-report.json").exists());
         let stdout = String::from_utf8(buf).unwrap();
+        // A version-only bump is not drift (issue #427).
         assert!(stdout.contains("drift=false"));
-        assert!(stdout.contains("version_changed=false"));
+        assert!(stdout.contains("version_changed=true"));
+        assert!(stdout.contains("schema_changed=false"));
     }
 
     #[test]
@@ -174,6 +192,7 @@ mod tests {
         let stdout = String::from_utf8(buf).unwrap();
         assert!(stdout.contains("drift=true"));
         assert!(stdout.contains("version_changed=true"));
+        assert!(stdout.contains("schema_changed=true"));
     }
 
     #[test]
@@ -186,9 +205,9 @@ mod tests {
         assert!(dir.path().join("drift-report.md").exists());
         assert!(dir.path().join("drift-report.json").exists());
         let stdout = String::from_utf8(buf).unwrap();
-        // Content drift counts as drift even if version is unchanged.
+        // Content drift counts as drift even if the schema bytes are unchanged.
         assert!(stdout.contains("drift=true"));
-        assert!(stdout.contains("version_changed=false"));
+        assert!(stdout.contains("schema_changed=false"));
     }
 
     #[test]
@@ -213,6 +232,7 @@ mod tests {
         assert!(contents.starts_with("existing-line\n"));
         assert!(contents.contains("drift=true"));
         assert!(contents.contains("version_changed=true"));
+        assert!(contents.contains("schema_changed=true"));
     }
 
     #[test]
