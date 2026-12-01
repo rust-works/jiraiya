@@ -149,12 +149,15 @@ pub(crate) enum Os {
 impl Os {
     /// The system this binary was built for.
     pub(crate) fn current() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::Mac
-        } else if cfg!(windows) {
-            Self::Windows
-        } else {
-            Self::OtherUnix
+        Self::from_name(std::env::consts::OS)
+    }
+
+    /// The family of the system [`std::env::consts::OS`] calls `name`.
+    fn from_name(name: &str) -> Self {
+        match name {
+            "macos" => Self::Mac,
+            "windows" => Self::Windows,
+            _ => Self::OtherUnix,
         }
     }
 }
@@ -251,7 +254,7 @@ fn run_opener(mut command: Command, patience: Duration) -> Result<()> {
     loop {
         let status = child
             .try_wait()
-            .with_context(|| format!("Failed to wait for {program}"))?;
+            .with_context(|| format!("Failed to wait for {program}"))?; // patchcov: coverage ignore-line reason="try_wait on a live, owned child fails only if waitpid itself errors, which a test cannot provoke"
         match status {
             Some(status) if !status.success() => bail!("{program} exited with {status}"),
             Some(_) => return Ok(()),
@@ -327,6 +330,7 @@ mod tests {
     use super::*;
     use crate::cli::Cli;
     use crate::test_support::env::MapEnv;
+    use crate::test_support::failing_io::assert_every_write_failure_propagates;
 
     const SITE: &str = "https://example.atlassian.net";
 
@@ -482,6 +486,16 @@ mod tests {
     }
 
     #[test]
+    fn os_families() {
+        assert_eq!(Os::from_name("macos"), Os::Mac);
+        assert_eq!(Os::from_name("windows"), Os::Windows);
+        for unix in ["linux", "freebsd", "openbsd"] {
+            assert_eq!(Os::from_name(unix), Os::OtherUnix, "{unix}");
+        }
+        assert_eq!(Os::current(), Os::from_name(std::env::consts::OS));
+    }
+
+    #[test]
     fn display_detection() {
         let none = MapEnv::new();
         let ssh = MapEnv::new().with("SSH_CONNECTION", "192.0.2.1 1 192.0.2.2 22");
@@ -606,6 +620,30 @@ mod tests {
             err.contains("could not open a browser (no opener here)"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn every_failed_write_is_returned() {
+        let working = RecordingOpener::default();
+        let failing = RecordingOpener {
+            fail: true,
+            ..RecordingOpener::default()
+        };
+        let mut sink = Vec::new();
+        // The printed URL, the "Opening" message, and after a failed opener
+        // the warning and then the URL.
+        assert_every_write_failure_propagates(|out| {
+            deliver(SITE, true, true, &working, out, &mut sink)
+        });
+        assert_every_write_failure_propagates(|err| {
+            deliver(SITE, false, true, &working, &mut sink, err)
+        });
+        assert_every_write_failure_propagates(|err| {
+            deliver(SITE, false, true, &failing, &mut sink, err)
+        });
+        assert_every_write_failure_propagates(|out| {
+            deliver(SITE, false, true, &failing, out, &mut sink)
+        });
     }
 
     #[test]
