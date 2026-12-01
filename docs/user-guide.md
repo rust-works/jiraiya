@@ -2090,8 +2090,10 @@ Error: 23456789 is a blog post, not a page: pass `--blog` for a blog post
 ```
 
 The extra request is made only after such a failure, never on a successful
-read. An ID that no blog post has either gets Confluence's error unchanged. If
-Confluence's answer to the extra request does not say (it refuses it, or fails),
+read. An ID that no blog post has either may be
+[something else](#ids-that-are-neither-a-page-nor-a-blog-post), such as a
+folder's; if not, Confluence's error is unchanged. If Confluence's answer to the
+extra request does not say (it refuses it, or fails),
 the error offers `--blog` as a possibility instead: "If 23456789 is a blog post,
 pass `--blog` for a blog post".
 
@@ -2110,6 +2112,36 @@ edit`, `blog delete`, `blog publish` or `blog restore`). The `blog` commands
 given a page's ID name the page commands in the same way. Each asks only after
 its first read of the ID fails, which comes before any prompt, so a dry run
 gives the same error and nothing is asked or changed.
+
+### IDs that are neither a page nor a blog post
+
+The page tree also holds folders, whiteboards, databases, embeds and slides, and
+their IDs look like a page's. Confluence answers a page request for one of them,
+too, as it would for a page that does not exist. So when a command above has
+asked for the other type and found nothing, it makes one last request for what
+the ID is, and the error names it and what to use instead:
+
+```text
+Error: 34567890 is a folder, not a page: use `confluence folder delete` for a folder
+  Caused by: Atlassian API request failed: HTTP 404: ...
+```
+
+| The ID is                              | What the error points to                                                                                   |
+|----------------------------------------|------------------------------------------------------------------------------------------------------------|
+| a folder                               | `confluence folder get`, `delete` or `restore`, or `confluence children`, as the command that failed needs |
+| a whiteboard, database, embed or slide | `confluence children`, as jiraiya cannot read, edit or delete one                                          |
+| an attachment                          | `confluence attachment download` or `delete`                                                               |
+| a comment                              | `confluence comment replies`, `reply`, `edit` or `delete`                                                  |
+
+`confluence attachment list` and `upload`, which take a page or a blog post, do
+the same, without asking for either type again. `confluence download` takes a
+folder or other content as its root; only with `--blog` does it fail, saying to
+drop the flag for a folder. `children` and `move` take a folder as it is.
+
+As above, these requests follow only a failure (a 404 or 400). An ID that is no
+content's, content of another kind, or a lookup that Confluence refuses or fails
+leaves its error unchanged. Server and Data Center have none of this content
+and are not asked.
 
 ### Searching
 
@@ -2200,7 +2232,10 @@ create itself.
 
 `get` shows the folder's title, status, space, parent, ancestors (from the top
 of the space down) and web link. A trashed folder has no parent or ancestors.
-The ID must be a folder's: a page's ID is not found.
+The ID must be a folder's: a page's ID is not found. A page command given a
+folder's ID says that it is
+[a folder](#ids-that-are-neither-a-page-nor-a-blog-post) and names the command
+for it.
 
 `delete` moves only the folder to the trash. Its pages and folders are not
 deleted: Confluence moves them up to the folder's parent, and the question,
