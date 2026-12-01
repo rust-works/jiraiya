@@ -1538,10 +1538,10 @@ pub(crate) mod tests {
             let after = &rest[at..];
             let brace = after.find('{');
             let semi = after.find(';');
-            // Skip any further attribute lines, then look for `mod …`.
+            // Skip any further attributes, then look for `mod …`.
             let mut item = after["#[cfg(test)]".len()..].trim_start();
             while item.starts_with("#[") {
-                item = item.find('\n').map_or("", |nl| item[nl..].trim_start());
+                item = after_attribute(item).trim_start();
             }
             let is_mod_block = (item.starts_with("mod ") || item.starts_with("pub(crate) mod "))
                 && brace.is_some_and(|b| semi.is_none_or(|s| b < s));
@@ -1557,6 +1557,21 @@ pub(crate) mod tests {
         }
         out.push_str(rest);
         out
+    }
+
+    /// What follows the attribute `text` starts with, which may take several
+    /// lines: the text after the `]` that closes its `[`.
+    fn after_attribute(text: &str) -> &str {
+        let mut depth = 0usize;
+        for (at, c) in text.char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' if depth == 1 => return &text[at + 1..],
+                ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        ""
     }
 
     /// Byte offset of the `}` closing the `{` that `text` starts with,
@@ -1811,6 +1826,20 @@ pub(crate) mod tests {
         assert!(stripped.contains("fn helper()"));
         assert!(stripped.contains("fn b()"));
         assert!(!stripped.contains("fn t()"));
+    }
+
+    /// Self-check: an attribute of several lines between the gate and the
+    /// module, as `cargo fmt` writes a long `allow`, does not keep the
+    /// module in.
+    #[test]
+    fn strip_test_modules_skips_an_attribute_of_several_lines() {
+        let text =
+            "#[cfg(test)]\n#[allow(\n    clippy::unwrap_used,\n    clippy::expect_used\n)]\n\
+                    mod tests {\n fn t() {}\n}\nfn b() {}\n";
+        let stripped = strip_test_modules("t.rs", text);
+        assert!(!stripped.contains("fn t()"), "{stripped}");
+        assert!(stripped.contains("fn b()"), "{stripped}");
+        assert_eq!(after_attribute("#[never closed"), "");
     }
 
     /// Self-check: braces inside strings, chars and comments inside a test
