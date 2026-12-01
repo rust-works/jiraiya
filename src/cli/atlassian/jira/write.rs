@@ -1767,13 +1767,11 @@ mod tests {
     }
 
     /// Writes a document with `labels` and `body` to an issue whose
-    /// description is `description`, as `--dry-run` says. Returns the fields
-    /// of each PUT sent.
+    /// description is `description`. Returns the fields of each PUT sent.
     async fn write_over(
         description: Option<serde_json::Value>,
         labels: &str,
         body: &str,
-        dry_run: bool,
     ) -> Vec<serde_json::Value> {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("issue.md");
@@ -1803,7 +1801,6 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.file = Some(p.to_str().unwrap().to_string());
-        c.dry_run = dry_run;
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
@@ -1819,7 +1816,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unchanged_document_sends_nothing() {
-        assert!(write_over(Some(stored_body()), "old", "Body\n", false)
+        assert!(write_over(Some(stored_body()), "old", "Body\n")
             .await
             .is_empty());
     }
@@ -1827,32 +1824,32 @@ mod tests {
     #[tokio::test]
     async fn a_labels_change_leaves_an_unchanged_description_out() {
         assert_eq!(
-            write_over(Some(stored_body()), "new", "Body\n", false).await,
+            write_over(Some(stored_body()), "new", "Body\n").await,
             [serde_json::json!({"labels": ["new"]})]
         );
     }
 
     #[tokio::test]
     async fn an_empty_body_leaves_a_missing_description_missing() {
-        assert!(write_over(None, "old", "", false).await.is_empty());
+        assert!(write_over(None, "old", "").await.is_empty());
         assert_eq!(
-            write_over(None, "new", "\n", false).await,
+            write_over(None, "new", "\n").await,
             [serde_json::json!({"labels": ["new"]})]
         );
         // An empty document is no description either.
         let empty = serde_json::json!({"type": "doc", "version": 1, "content": []});
-        assert!(write_over(Some(empty), "old", "", false).await.is_empty());
+        assert!(write_over(Some(empty), "old", "").await.is_empty());
     }
 
     #[tokio::test]
     async fn a_changed_body_is_sent() {
-        let sent = write_over(Some(stored_body()), "old", "New body\n", false).await;
+        let sent = write_over(Some(stored_body()), "old", "New body\n").await;
         assert_eq!(sent.len(), 1);
         assert_eq!(
             sent[0]["description"]["content"][0]["content"][0]["text"],
             "New body"
         );
-        let sent = write_over(None, "old", "New body\n", false).await;
+        let sent = write_over(None, "old", "New body\n").await;
         assert_eq!(
             sent[0].as_object().unwrap().keys().collect::<Vec<_>>(),
             ["description"]
@@ -1862,15 +1859,8 @@ mod tests {
     #[tokio::test]
     async fn an_emptied_body_clears_the_description() {
         assert_eq!(
-            write_over(Some(stored_body()), "old", "", false).await,
+            write_over(Some(stored_body()), "old", "").await,
             [serde_json::json!({"description": {"type": "doc", "version": 1, "content": []}})]
         );
-    }
-
-    #[tokio::test]
-    async fn a_dry_run_of_an_unchanged_document_sends_nothing() {
-        assert!(write_over(Some(stored_body()), "new", "Body\n", true)
-            .await
-            .is_empty());
     }
 }

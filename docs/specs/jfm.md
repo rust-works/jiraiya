@@ -593,8 +593,8 @@ carries no content (attributes the server fills in, such as keys starting with
 marks and content; the order of marks; and how text is split into text nodes).
 Writing back an unchanged read, or one that changes only `labels`, so leaves
 the description out of the request, and the issue's history records no
-description change. An issue with no description keeps none when the body is
-empty; an emptied body clears a description that has content. The dry run and
+description change. An issue with no description (or one holding only empty
+paragraphs) keeps it when the body is empty; an emptied body clears a description that has content. The dry run and
 the confirmation say `Description: (unchanged)`, `(will overwrite)` or
 `(will clear)`, and `jira_write` lists a sent description among its `changes`
 (`description: (rich text) -> (rewritten from the body)`). When neither the
