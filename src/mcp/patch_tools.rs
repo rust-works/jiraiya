@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_MCP};
+use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::content_patch::{
     parse_fragment, plan_patch, send_patch, PatchChecks, PatchPlan, PatchProduct,
@@ -49,6 +50,14 @@ pub struct ConfluencePatchParams {
     /// refused, naming the comments. Defaults to `false`.
     #[serde(default)]
     pub detach_comments: bool,
+    /// Makes an edit of a page holding media whose attachment Confluence
+    /// cannot find (`id=UNKNOWN_MEDIA_ID`, as for an attachment in the
+    /// trash), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them
+    /// for good. The untouched part of the body is written back too, so this
+    /// applies to media anywhere in it. Without it such an edit (and its dry
+    /// run) is refused. Defaults to `false`.
+    #[serde(default)]
+    pub unlink_media: bool,
 }
 
 /// Parameters for the `jira_patch` tool.
@@ -251,6 +260,11 @@ pub(super) async fn patch_confluence(
         } else {
             OnDetach::Refuse(Some("set `detach_comments: true`"))
         },
+        on_unknown_media: if params.unlink_media {
+            OnUnknownMedia::Unlink
+        } else {
+            OnUnknownMedia::Refuse(Some("set `unlink_media: true`"))
+        },
     };
     let (client, _) = create_client()?;
     let confluence = ConfluenceApi::new(client);
@@ -276,6 +290,7 @@ pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
     let checks = PatchChecks {
         expected_version: None,
         on_detach: OnDetach::Allow,
+        on_unknown_media: OnUnknownMedia::Refuse(None),
     };
     run(&api, &current, &edit, checks, params.edit.dry_run).await
 }
@@ -299,7 +314,9 @@ impl JiraiyaServer {
                        held elsewhere on the page is refused. The edit is written only if the \
                        page has not changed since it was read (and `version`, if given, is \
                        refused on mismatch: read again and reapply). Dropping the highlight \
-                       of an open inline comment is refused unless `detach_comments: true`. \
+                       of an open inline comment is refused unless `detach_comments: true`, and \
+                       a page holding media whose attachment Confluence cannot find (as when \
+                       it is in the trash) is refused unless `unlink_media: true`. \
                        Returns YAML: the edit, its `target` (heading, level, container and \
                        blocks, or the matches), `matches`, the new `version` and a JFM `diff`. \
                        Set `dry_run: true` to see that without writing. Use \
@@ -332,7 +349,7 @@ impl JiraiyaServer {
                        replace text (`find` + `replace`). Everything outside the edited part is \
                        written back exactly as it is in ADF, inline-comment highlights \
                        included; the same checks apply (`version`, `detach_comments`, \
-                       `dry_run`). Returns the same YAML. Use `confluence_patch` for a page. \
+                       `unlink_media`, `dry_run`). Returns the same YAML. Use `confluence_patch` for a page. \
                        Mirrors `jiraiya confluence blog patch --force` (and `--dry-run`).",
         annotations(
             title = "Edit Confluence blog post section",
@@ -575,6 +592,7 @@ mod tests {
             id: "12345".to_string(),
             edit: section_edit("Build it."),
             detach_comments: true,
+            unlink_media: true,
             ..ConfluencePatchParams::default()
         };
         let result = tool.confluence_patch(Parameters(write)).await.unwrap();

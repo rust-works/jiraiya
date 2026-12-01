@@ -13,6 +13,7 @@ use crate::atlassian::adf_patch::{apply_patch, jfm_diff, PatchEdit};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
+use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::PageStatus;
 use crate::atlassian::confluence_write::PageContent;
 use crate::atlassian::convert::markdown_to_adf;
@@ -66,6 +67,10 @@ pub struct PatchChecks {
     pub expected_version: Option<u32>,
     /// What to do when the edit drops the highlight of open inline comments.
     pub on_detach: OnDetach,
+    /// What to do when the page or blog post holds media whose attachment
+    /// Confluence cannot find, which writing the body back would unlink.
+    /// Jira issues ignore it.
+    pub on_unknown_media: OnUnknownMedia,
 }
 
 /// An edit checked against the item as it stands, ready to send.
@@ -99,7 +104,9 @@ pub struct PatchPlan {
 /// has moved on from `checks.expected_version`, when the edit cannot be
 /// made (see [`apply_patch`]), when the result is not valid ADF, or when it
 /// drops the highlight of an open inline comment and `checks.on_detach`
-/// refuses that.
+/// refuses that, or when a page or blog post holds media whose attachment
+/// Confluence cannot find and `checks.on_unknown_media` refuses unlinking
+/// them (rust-works/jiraiya#483).
 pub async fn plan_patch(
     api: &dyn AtlassianApi,
     current: &ContentItem,
@@ -144,7 +151,16 @@ pub async fn plan_patch(
     let body = ValidatedAdfDocument::try_new(patched.doc)?;
 
     let mut warnings = patched.warnings;
-    if let ContentMetadata::Confluence { .. } = current.metadata {
+    if let ContentMetadata::Confluence { content_type, .. } = current.metadata {
+        // The untouched blocks are written back too, so media in the trash
+        // anywhere in the body would be unlinked, not only in the edited part.
+        warnings.extend(check_unknown_media(
+            &body,
+            BodyWrite::Document,
+            content_type,
+            &id,
+            checks.on_unknown_media,
+        )?);
         if let PatchEdit::ReplaceSection { content, .. }
         | PatchEdit::AppendToSection { content, .. } = edit
         {
@@ -207,6 +223,7 @@ mod tests {
     use crate::atlassian::adf_patch::{Matches, SectionSelector};
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_api::ConfluenceApi;
+    use crate::atlassian::confluence_media::UNKNOWN_MEDIA_ID;
     use crate::atlassian::confluence_types::ConfluenceContentType;
     use crate::atlassian::jira_api::JiraApi;
     use serde_json::json;
@@ -244,14 +261,21 @@ mod tests {
     /// A page `12345` at `version` with [`body`], its space, its inline
     /// comment 101 (open, on marker `a`), and an update that succeeds.
     async fn mock_page(version: u32, status: &str) -> MockServer {
+        mock_page_with(version, status, &body()).await
+    }
+
+    /// [`mock_page`] with `page_body` in place of [`body`].
+    async fn mock_page_with(
+        version: u32,
+        status: &str,
+        page_body: &serde_json::Value,
+    ) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/wiki/api/v2/pages/12345"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page_json(
-                version,
-                status,
-                &body(),
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(page_json(version, status, page_body)),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -300,6 +324,7 @@ mod tests {
     const REFUSE: PatchChecks = PatchChecks {
         expected_version: None,
         on_detach: OnDetach::Refuse(Some("pass --detach-comments")),
+        on_unknown_media: OnUnknownMedia::Refuse(Some("pass --unlink-media")),
     };
 
     /// The bodies of the updates `server` received, as ADF.
@@ -353,6 +378,44 @@ mod tests {
         expected["content"][2] = json!({"type": "paragraph", "content": [
             {"type": "text", "text": "Build it."}]});
         assert_eq!(written, expected);
+    }
+
+    /// Media in the trash in a section the edit does not touch is written
+    /// back too, so the edit is refused unless unlinking it is allowed
+    /// (rust-works/jiraiya#483).
+    #[tokio::test]
+    async fn media_in_the_trash_outside_the_edit_is_refused_unless_unlinked() {
+        let mut page_body = body();
+        page_body["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                {"type": "media", "attrs": {"type": "file", "id": UNKNOWN_MEDIA_ID, "collection": ""}}
+            ]}));
+        let server = mock_page_with(3, "current", &page_body).await;
+
+        let err = patch_page(&server, &replace("Install", "Build it."), REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pass --unlink-media"), "{err}");
+        assert!(sent(&server).await.is_empty());
+
+        let allowed = PatchChecks {
+            on_unknown_media: OnUnknownMedia::Unlink,
+            ..REFUSE
+        };
+        let plan = patch_page(&server, &replace("Install", "Build it."), allowed)
+            .await
+            .unwrap();
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("UNKNOWN_ATTACHMENT")),
+            "{:?}",
+            plan.warnings
+        );
+        assert_eq!(sent(&server).await.len(), 1);
     }
 
     #[tokio::test]

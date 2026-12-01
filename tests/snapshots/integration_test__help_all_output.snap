@@ -373,6 +373,7 @@ Options:
       --dry-run            Shows the section or matches the edit applies to and the change as a diff, without writing
       --version <N>        The version of the blog post the edit is based on, as `blog read` shows it. The edit is refused when the blog post is at another version
       --detach-comments    Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
+      --unlink-media       Makes an edit of a blog post holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
   -h, --help               Print help (see more with '--help')
 
 
@@ -1152,6 +1153,7 @@ Options:
       --dry-run            Shows the section or matches the edit applies to and the change as a diff, without writing
       --version <N>        The version of the page the edit is based on, as `read` shows it. The edit is refused when the page is at another version
       --detach-comments    Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
+      --unlink-media       Makes an edit of a page holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
   -h, --help               Print help (see more with '--help')
 
 

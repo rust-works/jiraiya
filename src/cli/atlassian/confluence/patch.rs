@@ -6,6 +6,7 @@ use clap::Parser;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_CLI};
+use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::content_patch::{PatchChecks, PatchProduct};
 use crate::atlassian::inline_comment::OnDetach;
@@ -44,6 +45,13 @@ pub struct PatchCommand {
     /// detaching them from the text. Without it such an edit is refused.
     #[arg(long)]
     pub detach_comments: bool,
+
+    /// Makes an edit of a page holding media whose attachment Confluence
+    /// cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is
+    /// refused.
+    #[arg(long)]
+    pub unlink_media: bool,
 }
 
 impl PatchCommand {
@@ -70,6 +78,11 @@ impl PatchCommand {
                 OnDetach::Allow
             } else {
                 OnDetach::Refuse(Some("pass --detach-comments"))
+            },
+            on_unknown_media: if self.unlink_media {
+                OnUnknownMedia::Unlink
+            } else {
+                OnUnknownMedia::Refuse(Some("pass --unlink-media"))
             },
         };
         let (client, _) = make_client()?;
@@ -121,6 +134,7 @@ mod tests {
             },
             version: None,
             detach_comments: false,
+            unlink_media: false,
         }
     }
 
@@ -176,6 +190,7 @@ mod tests {
         let (result, sent) = patch(|cmd| {
             cmd.version = Some(3);
             cmd.detach_comments = true;
+            cmd.unlink_media = true;
         })
         .await;
         result.unwrap();
