@@ -1200,3 +1200,26 @@ mod capture_writer_tests {
         assert_eq!(&*writer.0.lock().unwrap(), b"hello world");
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod delete_target_helper_tests {
+    /// `writes_sent` names each request but a `GET`.
+    #[tokio::test]
+    async fn writes_sent_lists_all_but_reads() {
+        let server = wiremock::MockServer::start().await;
+        super::mount_delete_target(&server, "/r", serde_json::json!({})).await;
+        let client = reqwest::Client::new();
+        client
+            .get(format!("{}/r", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        client
+            .delete(format!("{}/r", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(super::writes_sent(&server).await, ["DELETE /r"]);
+    }
+}

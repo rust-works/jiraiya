@@ -784,6 +784,30 @@ mod tests {
         );
     }
 
+    /// A write failure on the "Not on" line is reported.
+    #[tokio::test]
+    async fn remove_propagates_a_failed_not_on_line() {
+        use crate::test_support::failing_io::FailingWriter;
+        let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &[]).await;
+        let api = label_api(&server);
+        let err = RemoveCommand {
+            id: "12345".to_string(),
+            blog: false,
+            labels: vec!["old".to_string()],
+            force: false,
+            dry_run: true,
+        }
+        .execute_with_io(
+            &api,
+            &mut std::io::Cursor::new(Vec::new()),
+            &mut FailingWriter,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"));
+    }
+
     #[tokio::test]
     async fn remove_from_a_missing_page_fails_before_asking() {
         let server = wiremock::MockServer::start().await;

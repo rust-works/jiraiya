@@ -605,6 +605,19 @@ mod tests {
                 )
             );
         }
+        // A write failure on that line is reported.
+        let mut command = revoke_command(false, true);
+        command.subject.group = None;
+        command.subject.account_id = Some("0000000000000000000acc01".to_string());
+        let err = command
+            .execute_with_io(
+                &api,
+                &mut io::Cursor::new(Vec::new()),
+                &mut crate::test_support::failing_io::FailingWriter,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"));
         let mut command = revoke_command(false, true);
         command.subject.id = "99999".to_string();
         command.subject.group = None;
