@@ -376,19 +376,31 @@ const FORMULA_STARTS: [char; 11] = [
     '=', '+', '-', '@', '\t', '\r', '\n', '\u{ff1d}', '\u{ff0b}', '\u{ff0d}', '\u{ff20}',
 ];
 
+/// Whether `value` is a negative number written out, such as `-1` or `-2.5`,
+/// which a spreadsheet reads as that number and cannot take for anything else.
+fn is_negative_number(value: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    value
+        .strip_prefix('-')
+        .is_some_and(|number| match number.split_once('.') {
+            Some((whole, fraction)) => digits(whole) && digits(fraction),
+            None => digits(number),
+        })
+}
+
 /// A value as a CSV field.
 ///
 /// Most values come from other users of the site, so control characters other
 /// than tab, CR and LF are removed, and a value that starts as a formula
-/// gets a leading `'`, which has a spreadsheet read it as text. A field that
-/// was prefixed, or holds a comma, a quote or a line break, is quoted, with its
-/// quotes doubled.
+/// gets a leading `'`, which has a spreadsheet read it as text. A negative
+/// number is left as it is. A field that was prefixed, or holds a comma, a
+/// quote or a line break, is quoted, with its quotes doubled.
 fn csv_field(value: &str) -> String {
     let mut field: String = value
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n'))
         .collect();
-    let formula = field.starts_with(FORMULA_STARTS);
+    let formula = field.starts_with(FORMULA_STARTS) && !is_negative_number(&field);
     if formula {
         field.insert(0, '\'');
     }
@@ -898,7 +910,15 @@ mod tests {
         for (value, field) in [
             ("=1+1", "\"'=1+1\""),
             ("+1", "\"'+1\""),
-            ("-1", "\"'-1\""),
+            ("-1+1", "\"'-1+1\""),
+            ("-A1", "\"'-A1\""),
+            ("-", "\"'-\""),
+            ("-1.", "\"'-1.\""),
+            ("-.5", "\"'-.5\""),
+            ("-1.2.3", "\"'-1.2.3\""),
+            ("-1e9", "\"'-1e9\""),
+            ("- 1", "\"'- 1\""),
+            ("-\u{ff11}", "\"'-\u{ff11}\""),
             ("@SUM(A1)", "\"'@SUM(A1)\""),
             ("\t=1", "\"'\t=1\""),
             ("\r=1", "\"'\r=1\""),
@@ -920,6 +940,13 @@ mod tests {
             ("'=1", "'=1"),
         ] {
             assert_eq!(csv_field(value), field, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn csv_leaves_a_negative_number_as_it_is() {
+        for value in ["-1", "-0", "-42", "-2.5", "-1000000.000001"] {
+            assert_eq!(csv_field(value), value);
         }
     }
 

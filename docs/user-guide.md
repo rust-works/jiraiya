@@ -70,11 +70,13 @@ Most values are written by other users of the site, and a spreadsheet runs a
 cell that starts like a formula. Following OWASP's guidance on
 [CSV injection](https://community.owasp.org/attacks/CSV_Injection), a field
 (header names too) that starts with `=`, `+`, `-`, `@`, a tab, CR, LF or one of
-the full-width `＝` `＋` `－` `＠` is written with a leading `'` and in quotes. This
-changes the value, negative numbers included (`-5` is written `"'-5"`): use
-`-o json` where a program needs values exactly. The protection assumes the file
-is read as comma-separated. Importing it with another delimiter, such as the `;`
-some locales default to, can split a field and expose a formula.
+the full-width `＝` `＋` `－` `＠` is written with a leading `'` and in quotes
+(`=1+1` is written `"'=1+1"`). The one exception is a negative number such as
+`-1` or `-2.5`, which a spreadsheet reads as that number. The `'` is part of the
+value to a program reading the file: use `-o json` where it needs values
+exactly. The protection assumes the file is read as comma-separated. Importing it
+with another delimiter, such as the `;` some locales default to, can split a
+field and expose a formula.
 
 **`plain`** writes one line for each row, its values separated by tabs, with no
 header, colour or truncation; an empty listing prints nothing. A tab or line
