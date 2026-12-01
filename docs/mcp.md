@@ -69,7 +69,8 @@ single tool call can choose another profile or site with its
 With `JIRAIYA_PROFILE`, the server's credentials come from that profile's
 `env` map in `settings.json` alone, as with the CLI's `--profile`: an
 `ATLASSIAN_*` variable in the same `env` block is ignored (the server logs a
-warning naming it), so put the token in the profile, as a `_FILE` or
+warning naming it the first time it loads credentials), so put the token in
+the profile, as a `_FILE` or
 `_COMMAND` form if it must stay out of the file (see
 [Keeping a token out of the file](configuration.md#keeping-a-token-out-of-the-file)).
 A `JIRAIYA_INSTANCE` next to it must be a site of that profile's credentials;
