@@ -1285,7 +1285,8 @@ the two nest and share runs as they do there:
 Delimiters that make no emphasis are not an error, so a space left inside them
 (`**Note: **`) leaves the asterisks on the page. Put the space outside
 (`**Note:** `), or escape it to keep it bold (`**Note:\ **`). Where they look
-meant as bold, the conversion gives a [warning](#delimiters-left-as-text).
+meant as formatting, the conversion gives a
+[warning](#delimiters-left-as-text).
 
 JFM departs from CommonMark in these ways:
 
@@ -1975,7 +1976,7 @@ the number it starts at.
 
 What the conversion drops is reported as a warning, which does not stop the
 conversion. So are [delimiters left as text](#delimiters-left-as-text) which
-look meant as bold:
+look meant as formatting:
 
 - an image's title (`![alt](url "title")` or `![alt](url (title))`), which ADF
   has no place for;
@@ -2050,34 +2051,38 @@ stays as written. Write `\![` for a `!` before a link.
 
 `**` and `__` that pair with nothing stay on the page (see [Bold and
 italic](#bold-and-italic)). The conversion warns of the first such place in each
-paragraph, heading, cell or other stretch of text where they look meant as bold:
+paragraph, heading, cell or other stretch of text where they look meant as
+formatting. The warning names the run, quotes the text around it, says what can
+have left it over and gives the escape that keeps it as text:
 
 ```text
-Left `**` as text in `**Note: **text`, where it does not make bold: spaces and
-punctuation just inside it can stop it pairing, so move them outside; if it is
-meant as text, write `\*\*` or use a code span
+Left `**` as text in `**Note: **text`, where it pairs with nothing, which a
+space or punctuation just inside it can cause, so move those outside; read the
+page again if an earlier version saved this file, or, if the `**` is meant as
+text, write `\*\*` or use a code span
 ```
 
 A warning is given when two or more delimiters are left
 
-- inside bold or italic, as in `**a****b**`;
+- inside bold or italic, even between spaces, as in `**a****b**` or `*b ** c*`;
 - with another run of `**` (or `__`) that they look meant to pair with, the
   first having text after it or the second text before it, as in
   `**Note: **text`, `**Note:**text` and `**see ****[docs](url)**`; or
 - beside two single `*` which are left too (`*b **b *`), or at the start or
   end of a word where a `***` run made emphasis (`**a****a***a*`).
 
-So are two `_` left as text, each beside a `*` (`**a **_**b**_`), as an earlier
+So are two `_` left as text, each beside a `**` (`**a **_**b**_`), as an earlier
 version wrote italic around bold.
 
 No warning is given for a single stray run (`**kwargs`, `2**10`), for runs
-between spaces (`a ** b ** c`, `a * b * c`), for runs touching a `/`
-(`**/*.md`), for `__` inside a word, or for escaped delimiters and code spans.
-The test is of how the text looks, so two unrelated runs in one stretch of text
-can warn (`**args and **kwargs`): escape them or use code spans. It can also
-miss delimiters that only look meant as bold, and cannot tell when delimiters
-pair other than as intended. What ADF to JFM conversion writes gives no such
-warning.
+between spaces outside bold and italic (`a ** b ** c`, `a * b * c`), for runs
+touching a `/` (`**/*.md`), for `__` inside a word or beside a single `*`
+(`*__*.py`), for an `_` beside a single `*` (`log_*`), or for escaped
+delimiters and code spans. The test is of how the text looks, so two unrelated
+runs in one stretch of text can warn (`**args and **kwargs`): escape them or use
+code spans. It can also miss delimiters that only look meant as formatting, and
+cannot tell when delimiters pair other than as intended. What ADF to JFM
+conversion writes gives no such warning.
 
 ### Blocks in List Items
 
