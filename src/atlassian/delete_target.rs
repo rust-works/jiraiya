@@ -1,0 +1,580 @@
+//! Reads the target of a Jira delete before its dry run or its confirmation
+//! prompt (rust-works/jiraiya#490).
+//!
+//! A dry run that only echoed the ID said "Would delete version 99999." for a
+//! version that did not exist, so it could not confirm the right thing was
+//! about to go. Each method here reads one kind of target and returns a short
+//! description that names it (`version 10001 (1.0)`), for the prompt and the
+//! dry run to show. A target Jira does not return fails with an error that
+//! says so, before anything is deleted.
+
+use anyhow::Result;
+use serde_json::Value;
+
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::error::AtlassianError;
+use crate::atlassian::request_url::path_segment;
+
+/// Explains a failed read of a delete's target. A 404 means the target does
+/// not exist, or the caller may not see it: Jira and Confluence answer both
+/// the same way. Other errors are returned unchanged.
+pub fn missing_target(err: anyhow::Error, target: &str) -> anyhow::Error {
+    missing_target_of(err, target, "deleted")
+}
+
+/// [`missing_target`] for a removal that is not a delete: the message says
+/// nothing was `done` (`removed`, `revoked`).
+pub fn missing_target_of(err: anyhow::Error, target: &str, done: &str) -> anyhow::Error {
+    let missing = matches!(
+        err.downcast_ref::<AtlassianError>(),
+        Some(AtlassianError::ApiRequestFailed { status: 404, .. })
+    );
+    if missing {
+        err.context(format!(
+            "{} does not exist, or you cannot see it, so nothing was {done}",
+            capitalised(target)
+        ))
+    } else {
+        err
+    }
+}
+
+/// `target` with its first character upper-cased, to start a sentence with
+/// a description from this module.
+pub fn capitalised(target: &str) -> String {
+    let mut chars = target.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().collect::<String>() + chars.as_str()
+    })
+}
+
+/// A string field of `value`, when it is present and not blank.
+fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// The date part of a Jira timestamp (`2026-11-01T10:00:00.000+0000`).
+fn date(timestamp: &str) -> &str {
+    timestamp.get(..10).unwrap_or(timestamp)
+}
+
+/// `target (details)`, leaving out blank details, or `target` alone when
+/// there are none.
+fn named(target: &str, details: &[String]) -> String {
+    let details: Vec<&str> = details
+        .iter()
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if details.is_empty() {
+        target.to_string()
+    } else {
+        format!("{target} ({})", details.join(", "))
+    }
+}
+
+/// `by NAME` and the date of `timestamp_field`, for a comment or worklog.
+fn authored(value: &Value, timestamp_field: &str, prefix: &str) -> Vec<String> {
+    let mut details = Vec::new();
+    if let Some(author) = text(value, "/author/displayName") {
+        details.push(format!("by {author}"));
+    }
+    if let Some(when) = text(value, timestamp_field) {
+        details.push(format!("{prefix}{}", date(when)));
+    }
+    details
+}
+
+impl AtlassianClient {
+    /// Reads `url` as JSON, explaining a 404 as a missing `target`.
+    async fn read_delete_target(&self, url: &str, target: &str) -> Result<Value> {
+        self.read_target(url, target, "deleted").await
+    }
+
+    /// [`Self::read_delete_target`] for a removal that says nothing was
+    /// `done`.
+    async fn read_target(&self, url: &str, target: &str, done: &str) -> Result<Value> {
+        let response = self.get_json(url).await?;
+        let response = Self::ensure_success(response)
+            .await
+            .map_err(|err| missing_target_of(err, target, done))?;
+        Self::parse_json(response, "Failed to parse the item to delete").await
+    }
+
+    /// Names project version `version_id`: `version 10001 (1.0)`.
+    ///
+    /// `GET /rest/api/3/version/{id}`.
+    pub async fn version_delete_target(&self, version_id: &str) -> Result<String> {
+        let target = format!("version {version_id}");
+        let url = self.jira_api_url(&format!(
+            "version/{}",
+            path_segment("version ID", version_id)?
+        ));
+        let version = self.read_delete_target(&url, &target).await?;
+        let details: Vec<String> = text(&version, "/name")
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        Ok(named(&target, &details))
+    }
+
+    /// Names component `component_id`: `component 10001 (Backend in PROJ)`.
+    ///
+    /// `GET /rest/api/3/component/{id}`.
+    pub async fn component_delete_target(&self, component_id: &str) -> Result<String> {
+        let target = format!("component {component_id}");
+        let url = self.jira_api_url(&format!(
+            "component/{}",
+            path_segment("component ID", component_id)?
+        ));
+        let component = self.read_delete_target(&url, &target).await?;
+        let details: Vec<String> = match (text(&component, "/name"), text(&component, "/project")) {
+            (Some(name), Some(project)) => vec![format!("{name} in {project}")],
+            (Some(name), None) => vec![name.to_string()],
+            _ => Vec::new(),
+        };
+        Ok(named(&target, &details))
+    }
+
+    /// Names comment `comment_id` on issue `key`:
+    /// `comment 10001 on PROJ-1 (by A User, 2026-11-01)`.
+    ///
+    /// `GET /rest/api/3/issue/{key}/comment/{id}`.
+    pub async fn comment_delete_target(&self, key: &str, comment_id: &str) -> Result<String> {
+        let target = format!("comment {comment_id} on {key}");
+        let url = self.jira_api_url(&format!(
+            "issue/{}/comment/{}",
+            path_segment("issue key", key)?,
+            path_segment("comment ID", comment_id)?
+        ));
+        let comment = self.read_delete_target(&url, &target).await?;
+        Ok(named(&target, &authored(&comment, "/created", "")))
+    }
+
+    /// Names worklog `worklog_id` on issue `key`:
+    /// `worklog 100 on PROJ-1 (2h, by A User, started 2026-11-01)`.
+    ///
+    /// `GET /rest/api/3/issue/{key}/worklog/{id}`.
+    pub async fn worklog_delete_target(&self, key: &str, worklog_id: &str) -> Result<String> {
+        let target = format!("worklog {worklog_id} on {key}");
+        let url = self.jira_api_url(&format!(
+            "issue/{}/worklog/{}",
+            path_segment("issue key", key)?,
+            path_segment("worklog ID", worklog_id)?
+        ));
+        let worklog = self.read_delete_target(&url, &target).await?;
+        let mut details: Vec<String> = text(&worklog, "/timeSpent")
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        details.extend(authored(&worklog, "/started", "started "));
+        Ok(named(&target, &details))
+    }
+
+    /// Names attachment `attachment_id`: `attachment 10001 (report.pdf)`.
+    ///
+    /// `GET /rest/api/3/attachment/{id}`.
+    pub async fn attachment_delete_target(&self, attachment_id: &str) -> Result<String> {
+        let target = format!("attachment {attachment_id}");
+        let url = self.jira_api_url(&format!(
+            "attachment/{}",
+            path_segment("attachment ID", attachment_id)?
+        ));
+        let attachment = self.read_delete_target(&url, &target).await?;
+        let details: Vec<String> = text(&attachment, "/filename")
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        Ok(named(&target, &details))
+    }
+
+    /// Names remote link `link_id` on issue `key`:
+    /// `remote link 10010 on PROJ-1 (Design doc)`.
+    ///
+    /// `GET /rest/api/3/issue/{key}/remotelink/{id}`.
+    pub async fn remote_link_delete_target(&self, key: &str, link_id: &str) -> Result<String> {
+        let target = format!("remote link {link_id} on {key}");
+        let url = self.jira_api_url(&format!(
+            "issue/{}/remotelink/{}",
+            path_segment("issue key", key)?,
+            path_segment("remote link ID", link_id)?
+        ));
+        let link = self.read_delete_target(&url, &target).await?;
+        let details: Vec<String> = text(&link, "/object/title")
+            .or_else(|| text(&link, "/object/url"))
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        Ok(named(&target, &details))
+    }
+
+    /// Names issue link `link_id`: `link 10001 (PROJ-1 blocks PROJ-2)`.
+    ///
+    /// `GET /rest/api/3/issueLink/{id}`. The inward issue is the one the link
+    /// type's outward phrase describes, as `jira link create` takes them.
+    pub async fn issue_link_delete_target(&self, link_id: &str) -> Result<String> {
+        let target = format!("link {link_id}");
+        let url = self.jira_api_url(&format!("issueLink/{}", path_segment("link ID", link_id)?));
+        // A link is removed, not deleted, in the commands' own words.
+        let link = self.read_target(&url, &target, "removed").await?;
+        let inward = text(&link, "/inwardIssue/key");
+        let outward = text(&link, "/outwardIssue/key");
+        let phrase = text(&link, "/type/outward").or_else(|| text(&link, "/type/name"));
+        let details = match (inward, phrase, outward) {
+            (Some(inward), Some(phrase), Some(outward)) => {
+                vec![format!("{inward} {phrase} {outward}")]
+            }
+            _ => Vec::new(),
+        };
+        Ok(named(&target, &details))
+    }
+
+    /// Names saved filter `filter_id`: `filter 10000 (My bugs)`.
+    pub async fn filter_delete_target(&self, filter_id: &str) -> Result<String> {
+        let target = format!("filter {filter_id}");
+        let filter = self
+            .get_filter(filter_id)
+            .await
+            .map_err(|err| missing_target(err, &target))?;
+        Ok(named(&target, &[filter.name]))
+    }
+
+    /// Names sprint `sprint_id`: `sprint 5 (Sprint 5, closed)`.
+    pub async fn sprint_delete_target(&self, sprint_id: u64) -> Result<String> {
+        let target = format!("sprint {sprint_id}");
+        let sprint = self
+            .get_sprint(sprint_id)
+            .await
+            .map_err(|err| missing_target(err, &target))?;
+        Ok(named(&target, &[sprint.name, sprint.state]))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn mock_client(base_url: &str) -> AtlassianClient {
+        AtlassianClient::new(base_url, "u@t.com", "tok").unwrap()
+    }
+
+    /// Answers `GET route` with `body`.
+    async fn serve(server: &MockServer, route: &str, body: Value) {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// The whole error chain, one message per line.
+    fn chain(err: &anyhow::Error) -> String {
+        format!("{err:#}")
+    }
+
+    #[tokio::test]
+    async fn each_target_is_named_from_what_jira_returns() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/rest/api/3/version/10001",
+            serde_json::json!({"id": "10001", "name": "1.0"}),
+        )
+        .await;
+        serve(
+            &server,
+            "/rest/api/3/component/10002",
+            serde_json::json!({"id": "10002", "name": "Backend", "project": "PROJ"}),
+        )
+        .await;
+        serve(
+            &server,
+            "/rest/api/3/issue/PROJ-1/comment/10003",
+            serde_json::json!({
+                "id": "10003",
+                "author": {"displayName": "A User"},
+                "created": "2026-11-01T10:00:00.000+0000"
+            }),
+        )
+        .await;
+        serve(
+            &server,
+            "/rest/api/3/issue/PROJ-1/worklog/100",
+            serde_json::json!({
+                "id": "100",
+                "timeSpent": "2h",
+                "author": {"displayName": "A User"},
+                "started": "2026-11-02T09:00:00.000+0000"
+            }),
+        )
+        .await;
+        serve(
+            &server,
+            "/rest/api/3/attachment/10004",
+            serde_json::json!({"id": "10004", "filename": "report.pdf"}),
+        )
+        .await;
+        serve(
+            &server,
+            "/rest/api/3/issue/PROJ-1/remotelink/10010",
+            serde_json::json!({"id": 10010, "object": {"url": "https://example.com", "title": "Design doc"}}),
+        )
+        .await;
+        serve(
+            &server,
+            "/rest/api/3/issueLink/10005",
+            serde_json::json!({
+                "id": "10005",
+                "type": {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"},
+                "inwardIssue": {"key": "PROJ-1"},
+                "outwardIssue": {"key": "PROJ-2"}
+            }),
+        )
+        .await;
+        serve(
+            &server,
+            "/rest/api/3/filter/10000",
+            serde_json::json!({"id": "10000", "name": "My bugs", "jql": "assignee = currentUser()"}),
+        )
+        .await;
+        serve(
+            &server,
+            "/rest/agile/1.0/sprint/5",
+            serde_json::json!({"id": 5, "name": "Sprint 5", "state": "closed"}),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+
+        assert_eq!(
+            client.version_delete_target("10001").await.unwrap(),
+            "version 10001 (1.0)"
+        );
+        assert_eq!(
+            client.component_delete_target("10002").await.unwrap(),
+            "component 10002 (Backend in PROJ)"
+        );
+        assert_eq!(
+            client
+                .comment_delete_target("PROJ-1", "10003")
+                .await
+                .unwrap(),
+            "comment 10003 on PROJ-1 (by A User, 2026-11-01)"
+        );
+        assert_eq!(
+            client.worklog_delete_target("PROJ-1", "100").await.unwrap(),
+            "worklog 100 on PROJ-1 (2h, by A User, started 2026-11-02)"
+        );
+        assert_eq!(
+            client.attachment_delete_target("10004").await.unwrap(),
+            "attachment 10004 (report.pdf)"
+        );
+        assert_eq!(
+            client
+                .remote_link_delete_target("PROJ-1", "10010")
+                .await
+                .unwrap(),
+            "remote link 10010 on PROJ-1 (Design doc)"
+        );
+        assert_eq!(
+            client.issue_link_delete_target("10005").await.unwrap(),
+            "link 10005 (PROJ-1 blocks PROJ-2)"
+        );
+        assert_eq!(
+            client.filter_delete_target("10000").await.unwrap(),
+            "filter 10000 (My bugs)"
+        );
+        assert_eq!(
+            client.sprint_delete_target(5).await.unwrap(),
+            "sprint 5 (Sprint 5, closed)"
+        );
+    }
+
+    /// What Jira leaves out is left out of the name, rather than failing.
+    #[tokio::test]
+    async fn a_target_without_details_is_named_by_its_id() {
+        let server = MockServer::start().await;
+        let bare = serde_json::json!({"id": "1"});
+        for route in [
+            "/rest/api/3/version/1",
+            "/rest/api/3/component/1",
+            "/rest/api/3/issue/PROJ-1/comment/1",
+            "/rest/api/3/issue/PROJ-1/worklog/1",
+            "/rest/api/3/attachment/1",
+            "/rest/api/3/issue/PROJ-1/remotelink/1",
+            "/rest/api/3/issueLink/1",
+        ] {
+            serve(&server, route, bare.clone()).await;
+        }
+        serve(
+            &server,
+            "/rest/api/3/issue/PROJ-1/remotelink/2",
+            serde_json::json!({"id": 2, "object": {"url": "https://example.com/x"}}),
+        )
+        .await;
+        serve(
+            &server,
+            "/rest/api/3/component/2",
+            serde_json::json!({"id": "2", "name": "Backend"}),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+
+        assert_eq!(
+            client.version_delete_target("1").await.unwrap(),
+            "version 1"
+        );
+        assert_eq!(
+            client.component_delete_target("1").await.unwrap(),
+            "component 1"
+        );
+        assert_eq!(
+            client.comment_delete_target("PROJ-1", "1").await.unwrap(),
+            "comment 1 on PROJ-1"
+        );
+        assert_eq!(
+            client.worklog_delete_target("PROJ-1", "1").await.unwrap(),
+            "worklog 1 on PROJ-1"
+        );
+        assert_eq!(
+            client.attachment_delete_target("1").await.unwrap(),
+            "attachment 1"
+        );
+        assert_eq!(
+            client
+                .remote_link_delete_target("PROJ-1", "1")
+                .await
+                .unwrap(),
+            "remote link 1 on PROJ-1"
+        );
+        assert_eq!(
+            client.issue_link_delete_target("1").await.unwrap(),
+            "link 1"
+        );
+        assert_eq!(
+            client
+                .remote_link_delete_target("PROJ-1", "2")
+                .await
+                .unwrap(),
+            "remote link 2 on PROJ-1 (https://example.com/x)"
+        );
+        assert_eq!(
+            client.component_delete_target("2").await.unwrap(),
+            "component 2 (Backend)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_target_says_it_does_not_exist() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(serde_json::json!({"errorMessages": ["Not here"]})),
+            )
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        let cases = [
+            (
+                client.version_delete_target("99999").await,
+                "Version 99999 does not exist",
+            ),
+            (
+                client.component_delete_target("99999").await,
+                "Component 99999 does not exist",
+            ),
+            (
+                client.comment_delete_target("PROJ-1", "99999").await,
+                "Comment 99999 on PROJ-1 does not exist",
+            ),
+            (
+                client.worklog_delete_target("PROJ-1", "99999").await,
+                "Worklog 99999 on PROJ-1 does not exist",
+            ),
+            (
+                client.attachment_delete_target("99999").await,
+                "Attachment 99999 does not exist",
+            ),
+            (
+                client.remote_link_delete_target("PROJ-1", "99999").await,
+                "Remote link 99999 on PROJ-1 does not exist",
+            ),
+            (
+                client.issue_link_delete_target("99999").await,
+                "Link 99999 does not exist",
+            ),
+            (
+                client.filter_delete_target("99999").await,
+                "Filter 99999 does not exist",
+            ),
+            (
+                client.sprint_delete_target(99999).await,
+                "Sprint 99999 does not exist",
+            ),
+        ];
+        for (result, expected) in cases {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().starts_with(expected),
+                "{expected:?} not in {err}"
+            );
+            assert!(
+                err.to_string().ends_with("so nothing was deleted")
+                    || err.to_string().ends_with("so nothing was removed"),
+                "{err}"
+            );
+            // Jira's own reason stays in the chain.
+            assert!(chain(&err).contains("Not here"), "{}", chain(&err));
+        }
+        // Nothing but the reads went out.
+        let sent = server.received_requests().await.unwrap();
+        assert!(sent.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    /// Only a 404 means missing: another failure is reported as it is.
+    #[tokio::test]
+    async fn other_failures_are_not_called_missing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = client.version_delete_target("1").await.unwrap_err();
+        assert!(!err.to_string().contains("does not exist"), "{err}");
+        assert!(err.to_string().contains("500"), "{err}");
+    }
+
+    #[test]
+    fn missing_target_leaves_other_errors_alone() {
+        let err = missing_target(anyhow::anyhow!("plain"), "version 1");
+        assert_eq!(err.to_string(), "plain");
+        assert_eq!(capitalised(""), "");
+        assert_eq!(date("2026"), "2026");
+    }
+
+    /// A bad ID is refused before any request.
+    #[tokio::test]
+    async fn an_id_that_is_not_one_path_segment_is_refused() {
+        let client = mock_client("http://127.0.0.1:1");
+        assert!(client.version_delete_target("a/b").await.is_err());
+        assert!(client.component_delete_target("a/b").await.is_err());
+        assert!(client.comment_delete_target("PROJ-1", "a/b").await.is_err());
+        assert!(client.worklog_delete_target("a/b", "1").await.is_err());
+        assert!(client.attachment_delete_target("a/b").await.is_err());
+        assert!(client
+            .remote_link_delete_target("PROJ-1", "a/b")
+            .await
+            .is_err());
+        assert!(client.issue_link_delete_target("a/b").await.is_err());
+    }
+}

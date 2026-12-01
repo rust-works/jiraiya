@@ -167,7 +167,8 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without making any API calls.
+    /// Prints what would be deleted without deleting it. Reads the comment
+    /// to name it.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -192,9 +193,13 @@ impl DeleteCommand {
         path_segment("issue key", &self.key)?;
         path_segment("comment ID", &self.comment_id)?;
         if !self.force || self.dry_run {
-            let prompt = format!("Delete comment {} on {}? [y/N] ", self.comment_id, self.key);
-            let dry_run_message =
-                format!("Would delete comment {} on {}.", self.comment_id, self.key);
+            // Read the comment first, so the prompt and the dry run name it
+            // and a missing ID fails here (rust-works/jiraiya#490).
+            let target = client
+                .comment_delete_target(&self.key, &self.comment_id)
+                .await?;
+            let prompt = format!("Delete {target}? [y/N] ");
+            let dry_run_message = format!("Would delete {target}.");
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -1412,10 +1417,27 @@ mod tests {
         assert!(out.contains("Deleted comment 100 on PROJ-1."));
     }
 
+    /// A server holding comment 100 on PROJ-1, for the read a delete's
+    /// prompt and dry run make (rust-works/jiraiya#490).
+    async fn server_with_comment() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/3/issue/PROJ-1/comment/100",
+            serde_json::json!({
+                "id": "100",
+                "author": {"displayName": "A User"},
+                "created": "2026-11-01T10:00:00.000+0000"
+            }),
+        )
+        .await;
+        server
+    }
+
     #[tokio::test]
-    async fn delete_comment_dry_run_makes_no_api_call() {
-        // No mock mounted: any HTTP call would fail the connection.
-        let client = mock_client("http://127.0.0.1:1");
+    async fn delete_comment_dry_run_names_the_comment_and_deletes_nothing() {
+        let server = server_with_comment().await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteCommand {
             key: "PROJ-1".to_string(),
             comment_id: "100".to_string(),
@@ -1428,13 +1450,43 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would delete comment 100 on PROJ-1."));
-        assert!(!out.contains("Deleted comment"));
+        assert_eq!(
+            out,
+            "Would delete comment 100 on PROJ-1 (by A User, 2026-11-01).\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// rust-works/jiraiya#490: a dry run of a comment that does not exist
+    /// fails, rather than saying it would delete it.
+    #[tokio::test]
+    async fn delete_comment_dry_run_of_a_missing_comment_fails() {
+        let server = wiremock::MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let cmd = DeleteCommand {
+            key: "PROJ-1".to_string(),
+            comment_id: "99999".to_string(),
+            force: false,
+            dry_run: true,
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let err = cmd
+            .execute_with_io(&client, &mut input, &mut output)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Comment 99999 on PROJ-1 does not exist"),
+            "{err}"
+        );
+        assert!(output.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
     async fn delete_comment_prompt_yes_calls_delete() {
-        let server = wiremock::MockServer::start().await;
+        let server = server_with_comment().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/comment/100",
@@ -1457,14 +1509,15 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Delete comment 100 on PROJ-1?"));
+        assert!(out.contains("Delete comment 100 on PROJ-1 (by A User, 2026-11-01)? [y/N] "));
         assert!(out.contains("Deleted comment 100 on PROJ-1."));
     }
 
     #[tokio::test]
     async fn delete_comment_prompt_no_makes_no_delete() {
-        // No mock mounted: a DELETE would fail the connection.
-        let client = mock_client("http://127.0.0.1:1");
+        // Only the read is mounted: a DELETE would fail.
+        let server = server_with_comment().await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteCommand {
             key: "PROJ-1".to_string(),
             comment_id: "100".to_string(),
@@ -1485,7 +1538,8 @@ mod tests {
     #[tokio::test]
     async fn delete_comment_dry_run_propagates_guard_error() {
         use crate::test_support::failing_io::FailingWriter;
-        let client = mock_client("http://127.0.0.1:1");
+        let server = server_with_comment().await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteCommand {
             key: "PROJ-1".to_string(),
             comment_id: "100".to_string(),

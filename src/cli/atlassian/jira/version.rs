@@ -456,7 +456,8 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without making any API calls.
+    /// Prints what would be deleted without deleting it. Reads the version
+    /// to name it.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -492,8 +493,11 @@ impl DeleteCommand {
             &self.move_custom_fields,
         )?;
         if !self.force || self.dry_run {
-            let prompt = format!("Delete version {}? [y/N] ", self.version_id);
-            let dry_run_message = format!("Would delete version {}.", self.version_id);
+            // Read the version first, so the prompt and the dry run name it
+            // and a missing ID fails here (rust-works/jiraiya#490).
+            let target = client.version_delete_target(&self.version_id).await?;
+            let prompt = format!("Delete {target}? [y/N] ");
+            let dry_run_message = format!("Would delete {target}.");
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -1369,15 +1373,31 @@ mod tests {
             .contains("Deleted version 100."));
     }
 
+    /// A server whose version `id` is named "1.0", for the read a delete's
+    /// prompt and dry run make (rust-works/jiraiya#490).
+    async fn server_with_version(id: &str) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            &format!("/rest/api/3/version/{id}"),
+            serde_json::json!({"id": id, "name": "1.0"}),
+        )
+        .await;
+        server
+    }
+
+    /// The dry run reads the version to name it, and deletes nothing, even
+    /// with `--force`.
     #[tokio::test]
-    async fn delete_version_dry_run_makes_no_api_call() {
-        let (client, _) = create_client_from(mock_credentials("http://127.0.0.1:1")).unwrap();
+    async fn delete_version_dry_run_names_the_version_and_deletes_nothing() {
+        let server = server_with_version("100").await;
+        let (client, _) = create_client_from(mock_credentials(&server.uri())).unwrap();
         let cmd = DeleteCommand {
             version_id: "100".to_string(),
             move_fix_issues_to: None,
             move_affected_issues_to: None,
             move_custom_fields: Vec::new(),
-            force: false,
+            force: true,
             dry_run: true,
         };
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
@@ -1386,8 +1406,37 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would delete version 100."));
-        assert!(!out.contains("Deleted version"));
+        assert_eq!(out, "Would delete version 100 (1.0).\n");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// rust-works/jiraiya#490: a dry run of a version that does not exist
+    /// fails, rather than saying it would delete it.
+    #[tokio::test]
+    async fn delete_version_dry_run_of_a_missing_version_fails() {
+        let server = wiremock::MockServer::start().await;
+        let (client, _) = create_client_from(mock_credentials(&server.uri())).unwrap();
+        let cmd = DeleteCommand {
+            version_id: "99999".to_string(),
+            move_fix_issues_to: None,
+            move_affected_issues_to: None,
+            move_custom_fields: Vec::new(),
+            force: false,
+            dry_run: true,
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let err = cmd
+            .execute_with_io(&client, &mut input, &mut output)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Version 99999 does not exist, or you cannot see it"),
+            "{err}"
+        );
+        assert!(output.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     /// The `Archive` arm of the `execute_with` DI-seam dispatch.
@@ -1433,7 +1482,7 @@ mod tests {
     /// Answering "y" takes the `GuardOutcome::Proceed` arm.
     #[tokio::test]
     async fn delete_version_prompt_yes_calls_delete() {
-        let server = wiremock::MockServer::start().await;
+        let server = server_with_version("10000").await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/version/10000/removeAndSwap",
@@ -1458,7 +1507,7 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Delete version 10000?"));
+        assert!(out.contains("Delete version 10000 (1.0)? [y/N] "));
         assert!(out.contains("Deleted version 10000."));
     }
 
@@ -1467,7 +1516,8 @@ mod tests {
     #[tokio::test]
     async fn delete_version_dry_run_propagates_guard_error() {
         use crate::test_support::failing_io::FailingWriter;
-        let (client, _) = create_client_from(mock_credentials("http://127.0.0.1:1")).unwrap();
+        let server = server_with_version("10000").await;
+        let (client, _) = create_client_from(mock_credentials(&server.uri())).unwrap();
         let cmd = DeleteCommand {
             version_id: "10000".to_string(),
             move_fix_issues_to: None,
@@ -1487,7 +1537,8 @@ mod tests {
 
     #[tokio::test]
     async fn delete_version_prompt_no_makes_no_delete() {
-        let (client, _) = create_client_from(mock_credentials("http://127.0.0.1:1")).unwrap();
+        let server = server_with_version("100").await;
+        let (client, _) = create_client_from(mock_credentials(&server.uri())).unwrap();
         let cmd = DeleteCommand {
             version_id: "100".to_string(),
             move_fix_issues_to: None,

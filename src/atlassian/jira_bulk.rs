@@ -985,6 +985,72 @@ impl AtlassianClient {
         .await
     }
 
+    /// Refuses a bulk delete of `selected` (keys or IDs) when any of them
+    /// names no issue the caller can see, naming them (rust-works/jiraiya#490).
+    ///
+    /// Jira's search leaves a key that names no issue out of `key in (…)`
+    /// rather than failing, so the keys are looked up, one search per 100,
+    /// and what came back is compared with what was asked for. Only a search
+    /// that returns fewer issues than it was asked for is compared, so an
+    /// issue that moved project, which comes back under its new key, is not
+    /// called missing on its own.
+    ///
+    /// # Errors
+    ///
+    /// When a search fails, or any of `selected` names no issue.
+    pub async fn check_bulk_delete_keys(&self, selected: &[String]) -> Result<()> {
+        self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
+        let url = format!("{}/rest/api/3/search/jql", self.instance_url());
+        let mut missing = Vec::new();
+        for chunk in selected.chunks(SUBTASK_LOOKUP_CHUNK) {
+            let listed = chunk
+                .iter()
+                .map(|k| jql_literal(k))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let body = serde_json::json!({
+                "jql": format!("key in ({listed})"),
+                "maxResults": SUBTASK_LOOKUP_CHUNK,
+                "fields": ["key"],
+            });
+            let response = self
+                .post_json(&url, &body)
+                .await
+                .context("Failed to look up the issues to delete")?;
+            let page: SubtaskSearchRaw = Self::parse_json(
+                Self::ensure_success(response)
+                    .await
+                    .context("Failed to look up the issues to delete")?,
+                "Failed to parse JIRA search response",
+            )
+            .await?;
+            if page.issues.len() >= chunk.len() {
+                continue;
+            }
+            let found: HashSet<String> = page
+                .issues
+                .iter()
+                .flat_map(|i| [i.key.to_ascii_uppercase(), i.id.clone()])
+                .collect();
+            let unmatched: Vec<String> = chunk
+                .iter()
+                .filter(|k| !found.contains(&k.to_ascii_uppercase()))
+                .cloned()
+                .collect();
+            missing.extend(unmatched);
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let one = missing.len() == 1;
+        bail!(
+            "{} {} not exist, or you cannot see {}, so nothing was deleted",
+            describe_keys(&missing),
+            if one { "does" } else { "do" },
+            if one { "it" } else { "them" }
+        )
+    }
+
     /// Lists the keys of the sub-tasks of `selected` (keys or IDs) that a bulk
     /// delete of them would also delete, with one JQL search per 100 issues,
     /// following its pages.
