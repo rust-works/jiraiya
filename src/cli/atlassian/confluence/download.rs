@@ -12,6 +12,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::confluence_api::{ConfluenceApi, ContentTypeHint, BLOG_FLAG_CLI};
@@ -239,11 +241,56 @@ impl DownloadCommand {
     }
 }
 
+/// A download stopped by its cancellation token
+/// ([`run_download_until`]): the error it ends with.
+#[derive(Debug)]
+pub struct DownloadCancelled {
+    /// The pages this run downloaded or found in place before it stopped.
+    pub pages: usize,
+    /// The output directory, whose `manifest.json` lists them.
+    pub output_dir: PathBuf,
+}
+
+impl std::fmt::Display for DownloadCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.pages == 0 {
+            return write!(f, "Download cancelled before any page was downloaded");
+        }
+        write!(
+            f,
+            "Download cancelled after {} page(s); the rest were not downloaded. {} lists \
+             the pages in place",
+            self.pages,
+            self.output_dir.join(MANIFEST_FILE).display()
+        )
+    }
+}
+
+impl std::error::Error for DownloadCancelled {}
+
 /// Recursively downloads a Confluence page tree, and returns the manifest
 /// entries of the pages this run found or put in place, by page ID.
 pub async fn run_download(
     api: &Arc<ConfluenceApi>,
     params: &DownloadParams,
+) -> Result<BTreeMap<String, ManifestEntry>> {
+    run_download_until(api, params, &CancellationToken::new()).await
+}
+
+/// [`run_download`], stopped when `cancel` fires (an MCP client's
+/// cancellation, rust-works/jiraiya#417).
+///
+/// The tree walk stops before its next item, a listing in flight is
+/// abandoned, and the download tasks are aborted. A task stops at its next
+/// `.await`, and every file is written whole with no `.await` in the middle
+/// ([`replace_file`]; a backup is a copy), so no file is left half-written.
+/// `manifest.json` and `download.log` are then written for the pages that
+/// finished, and the run fails with [`DownloadCancelled`]. Dropping the
+/// future also aborts the tasks, as they belong to its [`JoinSet`].
+pub async fn run_download_until(
+    api: &Arc<ConfluenceApi>,
+    params: &DownloadParams,
+    cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, ManifestEntry>> {
     // With no permits, no page would ever be fetched.
     if params.concurrency == 0 {
@@ -280,20 +327,33 @@ pub async fn run_download(
     // Seed the queue. Either one explicit root page or every
     // top-level page in a space.
     let mut queue: VecDeque<PageTask> = VecDeque::new();
-    let roots = seed_roots(
-        api,
-        params.id.as_deref(),
-        params.space.as_deref(),
-        params.blog,
-    )
-    .await;
-    let roots = match params.id.as_deref() {
-        Some(id) => {
-            let content_type = ConfluenceContentType::from_blog_flag(params.blog);
-            api.hint_content_type(roots, content_type, id, params.content_type_hint)
-                .await?
+    let seeded = async {
+        let roots = seed_roots(
+            api,
+            params.id.as_deref(),
+            params.space.as_deref(),
+            params.blog,
+        )
+        .await;
+        match params.id.as_deref() {
+            Some(id) => {
+                let content_type = ConfluenceContentType::from_blog_flag(params.blog);
+                api.hint_content_type(roots, content_type, id, params.content_type_hint)
+                    .await
+            }
+            None => roots,
         }
-        None => roots?,
+    };
+    let roots = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(DownloadCancelled {
+                pages: 0,
+                output_dir: params.output_dir.clone(),
+            }
+            .into());
+        }
+        roots = seeded => roots?,
     };
     if roots.is_empty() {
         eprintln!("No pages to download.");
@@ -313,11 +373,15 @@ pub async fn run_download(
         });
     }
 
-    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // Dropping the set, as when the call is dropped, aborts the tasks.
+    let mut handles: JoinSet<()> = JoinSet::new();
     // Why parts of the tree are missing, for the error that ends the run.
     let mut unlisted: Vec<String> = Vec::new();
 
     while let Some(task) = queue.pop_front() {
+        if cancel.is_cancelled() {
+            break;
+        }
         // Folders and the like have no page body, but pages can sit below them.
         let Some(body_type) = body_type(&task.content_type) else {
             eprintln!(
@@ -330,7 +394,9 @@ pub async fn run_download(
                 path: String::new(),
                 detail: task.content_type.clone(),
             });
-            if let Err(problem) = enqueue_children(api, &task, params.max_depth, &mut queue).await {
+            if let Err(problem) =
+                enqueue_children(api, &task, params.max_depth, &mut queue, cancel).await
+            {
                 record_unlisted(&task, &problem, &stats, &log_entries, &mut unlisted).await;
             }
             continue;
@@ -347,7 +413,9 @@ pub async fn run_download(
                 path: String::new(),
                 detail: "title-filter".to_string(),
             });
-            if let Err(problem) = enqueue_children(api, &task, params.max_depth, &mut queue).await {
+            if let Err(problem) =
+                enqueue_children(api, &task, params.max_depth, &mut queue, cancel).await
+            {
                 record_unlisted(&task, &problem, &stats, &log_entries, &mut unlisted).await;
             }
             continue;
@@ -435,16 +503,36 @@ pub async fn run_download(
             );
         }
 
-        if let Err(problem) = enqueue_children(api, &task, params.max_depth, &mut queue).await {
+        if let Err(problem) =
+            enqueue_children(api, &task, params.max_depth, &mut queue, cancel).await
+        {
             record_unlisted(&task, &problem, &stats, &log_entries, &mut unlisted).await;
         }
     }
 
-    // Await all download tasks
-    for handle in handles {
-        if let Err(e) = handle.await {
-            stats.failed.fetch_add(1, Ordering::Relaxed);
-            eprintln!("  FAILED: a download task stopped: {e}");
+    // A listing cancelled on the last item leaves its children out.
+    let mut cancelled = cancel.is_cancelled();
+    if cancelled {
+        handles.abort_all();
+    }
+    // Await all download tasks, or abort them when the run is cancelled.
+    loop {
+        let joined = tokio::select! {
+            biased;
+            () = cancel.cancelled(), if !cancelled => {
+                cancelled = true;
+                handles.abort_all();
+                continue;
+            }
+            joined = handles.join_next() => joined,
+        };
+        match joined {
+            None => break,
+            Some(Err(e)) if !e.is_cancelled() => {
+                stats.failed.fetch_add(1, Ordering::Relaxed);
+                eprintln!("  FAILED: a download task stopped: {e}");
+            }
+            Some(_) => {}
         }
     }
 
@@ -456,7 +544,7 @@ pub async fn run_download(
 
     // Write log
     let entries = log_entries.lock().await;
-    write_log(&params.output_dir, &timestamp, &entries, &stats);
+    write_log(&params.output_dir, &timestamp, &entries, &stats, cancelled);
 
     // Summary
     let downloaded = stats.downloaded.load(Ordering::Relaxed);
@@ -464,9 +552,19 @@ pub async fn run_download(
     let clobbered = stats.clobbered.load(Ordering::Relaxed);
     let failed = stats.failed.load(Ordering::Relaxed);
 
+    let outcome = if cancelled { "Cancelled" } else { "Done" };
     eprintln!(
-            "\nDone. Downloaded: {downloaded}, Clobbered: {clobbered}, Skipped: {skipped}, Failed: {failed}"
+            "\n{outcome}. Downloaded: {downloaded}, Clobbered: {clobbered}, Skipped: {skipped}, Failed: {failed}"
         );
+
+    // What finished is in the manifest; whatever else went wrong is moot.
+    if cancelled {
+        return Err(DownloadCancelled {
+            pages: manifest.len(),
+            output_dir: params.output_dir.clone(),
+        }
+        .into());
+    }
 
     let attachments_failed = stats.attachments_failed.load(Ordering::Relaxed);
     let mut problems = Vec::new();
@@ -641,12 +739,14 @@ fn body_type(content_type: &str) -> Option<ConfluenceContentType> {
 /// Fetches an item's children and enqueues them.
 ///
 /// A failure is returned rather than raised, so that the rest of the tree is
-/// still downloaded before the run is reported as incomplete.
+/// still downloaded before the run is reported as incomplete. When `cancel`
+/// fires, the listing is abandoned and nothing is enqueued.
 async fn enqueue_children(
     api: &ConfluenceApi,
     task: &PageTask,
     max_depth: u32,
     queue: &mut VecDeque<PageTask>,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     if max_depth > 0 && task.depth >= max_depth {
         return Ok(());
@@ -655,7 +755,11 @@ async fn enqueue_children(
     if body_type(&task.content_type) == Some(ConfluenceContentType::BlogPost) {
         return Ok(());
     }
-    let children = api.get_children_of(&task.id, &task.content_type).await?;
+    let children = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        children = api.get_children_of(&task.id, &task.content_type) => children?,
+    };
     for child in children {
         queue.push_back(child_to_task(child, task));
     }
@@ -695,7 +799,7 @@ fn title_matches(filter: &Option<String>, title: &str) -> bool {
 /// Spawns a download task for a page or blog post.
 #[allow(clippy::too_many_arguments)]
 fn spawn_download(
-    handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    handles: &mut JoinSet<()>,
     api: &Arc<ConfluenceApi>,
     semaphore: &Arc<Semaphore>,
     stats: &Arc<DownloadStats>,
@@ -748,14 +852,14 @@ fn spawn_download(
         }
     };
     // Its HTTP stays linked to the invocation (rust-works/jiraiya#406).
-    handles.push(tokio::spawn(request_log::with_current_context(work)));
+    handles.spawn(request_log::with_current_context(work));
 }
 
 /// Spawns a task that downloads whichever attachments of an already downloaded
 /// page or blog post are missing.
 #[allow(clippy::too_many_arguments)]
 fn spawn_attachment_restore(
-    handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    handles: &mut JoinSet<()>,
     api: &Arc<ConfluenceApi>,
     semaphore: &Arc<Semaphore>,
     stats: &Arc<DownloadStats>,
@@ -791,7 +895,7 @@ fn spawn_attachment_restore(
             .fetch_add(failures, Ordering::Relaxed);
     };
     // Its HTTP stays linked to the invocation (rust-works/jiraiya#406).
-    handles.push(tokio::spawn(request_log::with_current_context(work)));
+    handles.spawn(request_log::with_current_context(work));
 }
 
 /// Downloads a single page or blog post. Returns true if successfully recorded
@@ -1240,7 +1344,13 @@ fn write_manifest(output_dir: &Path, manifest: &BTreeMap<String, ManifestEntry>)
 }
 
 /// Appends a run block to the download log.
-fn write_log(output_dir: &Path, timestamp: &str, entries: &[LogEntry], stats: &DownloadStats) {
+fn write_log(
+    output_dir: &Path,
+    timestamp: &str,
+    entries: &[LogEntry],
+    stats: &DownloadStats,
+    cancelled: bool,
+) {
     use std::fmt::Write;
     let path = output_dir.join("download.log");
 
@@ -1270,9 +1380,11 @@ fn write_log(output_dir: &Path, timestamp: &str, entries: &[LogEntry], stats: &D
     if unlisted > 0 {
         let _ = write!(incomplete, ", {unlisted} children not listed");
     }
+    // A cancelled run lists only what finished before it stopped.
+    let outcome = if cancelled { "cancelled" } else { "done" };
     let _ = writeln!(
         buf,
-        "=== done: {downloaded} downloaded, {clobbered} clobbered, {skipped} skipped, {failed} failed{incomplete} ==="
+        "=== {outcome}: {downloaded} downloaded, {clobbered} clobbered, {skipped} skipped, {failed} failed{incomplete} ==="
     );
 
     // Append to log file
@@ -1548,7 +1660,7 @@ mod tests {
             path: "12345-page/index.json".to_string(),
             detail: String::new(),
         }];
-        write_log(dir.path(), "2026-04-12T10-00-00", &entries, &stats);
+        write_log(dir.path(), "2026-04-12T10-00-00", &entries, &stats, false);
         let content = std::fs::read_to_string(dir.path().join("download.log")).unwrap();
         assert!(content.contains("=== 2026-04-12T10-00-00 ==="));
         assert!(content.contains("[downloaded]"));
@@ -1560,11 +1672,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let stats = DownloadStats::new();
         let entries = vec![];
-        write_log(dir.path(), "run1", &entries, &stats);
-        write_log(dir.path(), "run2", &entries, &stats);
+        write_log(dir.path(), "run1", &entries, &stats, false);
+        write_log(dir.path(), "run2", &entries, &stats, true);
         let content = std::fs::read_to_string(dir.path().join("download.log")).unwrap();
         assert!(content.contains("run1"));
         assert!(content.contains("run2"));
+        // The second run was cancelled, and its summary says so.
+        assert!(content.contains("=== done: 0 downloaded"), "{content}");
+        assert!(content.contains("=== cancelled: 0 downloaded"), "{content}");
     }
 
     // ── backup_file ────────────────────────────────────────────────
@@ -1905,7 +2020,9 @@ mod tests {
             parent_id: None,
         };
         let mut queue: VecDeque<PageTask> = VecDeque::new();
-        enqueue_children(&api, &task, 3, &mut queue).await.unwrap();
+        enqueue_children(&api, &task, 3, &mut queue, &CancellationToken::new())
+            .await
+            .unwrap();
         assert!(queue.is_empty());
         assert!(server.received_requests().await.unwrap().is_empty());
     }
@@ -1935,7 +2052,7 @@ mod tests {
             parent_id: None,
         };
         let mut queue: VecDeque<PageTask> = VecDeque::new();
-        let err = enqueue_children(&api, &parent, 0, &mut queue)
+        let err = enqueue_children(&api, &parent, 0, &mut queue, &CancellationToken::new())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("500"), "{err}");
@@ -3550,5 +3667,216 @@ mod tests {
                 assert!(!temp.path().join("manifest.json").exists());
             }
         }
+    }
+
+    // ── cancellation (rust-works/jiraiya#417) ──────────────────────
+
+    /// How long the child page's body takes to arrive in the cancellation
+    /// tests: long enough to cancel while it is in flight.
+    const SLOW_BODY: std::time::Duration = std::time::Duration::from_millis(1000);
+
+    /// A root page `100`, downloaded at once, with one child page `200`,
+    /// whose body is slow.
+    async fn mock_root_and_slow_child(server: &wiremock::MockServer) {
+        mock_children(server, "pages", "100", &[("200", "page", "Child")]).await;
+        mock_leaf_page(server, "100").await;
+        mock_children(server, "pages", "200", &[]).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/200"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "id": "200", "title": "Child", "status": "current",
+                        "spaceId": "98765", "version": {"number": 1},
+                        "body": {"atlas_doc_format":
+                            {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}}
+                    }))
+                    .set_delay(SLOW_BODY),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// Returns once the root page is written and the child's body has been
+    /// asked for.
+    async fn child_body_in_flight(server: &wiremock::MockServer, dir: &Path) {
+        loop {
+            let asked = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.url.path() == "/wiki/api/v2/pages/200");
+            if asked && dir.join("100-root-page/meta.json").is_file() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Every file below `dir`, relative to it, with `/` separators.
+    fn files_below(dir: &Path) -> Vec<String> {
+        fn visit(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(root, &path, out);
+                } else {
+                    let relative = path.strip_prefix(root).unwrap().to_string_lossy();
+                    out.push(portable_path(&relative));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        visit(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_download_stops_its_requests_and_writes() {
+        let server = wiremock::MockServer::start().await;
+        mock_root_and_slow_child(&server).await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let params = DownloadParams {
+            id: Some("100".to_string()),
+            ..base_params(temp.path(), server.uri())
+        };
+        let cancel = CancellationToken::new();
+        let (result, ()) = tokio::join!(run_download_until(&api, &params, &cancel), async {
+            child_body_in_flight(&server, temp.path()).await;
+            cancel.cancel();
+        });
+
+        // It stops at once, rather than when the child's body arrives: only
+        // the root page finished.
+        let err = result.unwrap_err();
+        let cancelled = err.downcast_ref::<DownloadCancelled>().unwrap();
+        assert_eq!(cancelled.pages, 1);
+        assert!(
+            err.to_string()
+                .starts_with("Download cancelled after 1 page(s); the rest were not downloaded."),
+            "{err}"
+        );
+
+        // Nothing more is asked for or written once the call has returned.
+        let asked = server.received_requests().await.unwrap().len();
+        tokio::time::sleep(SLOW_BODY + std::time::Duration::from_millis(500)).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), asked);
+        assert_eq!(
+            files_below(temp.path()),
+            [
+                "100-root-page/index.md",
+                "100-root-page/meta.json",
+                "download.log",
+                "manifest.json"
+            ]
+        );
+        // The manifest lists the page that finished, and the log says the
+        // run was cancelled.
+        assert_eq!(
+            load_manifest(temp.path()).keys().collect::<Vec<_>>(),
+            ["100"]
+        );
+        let log = std::fs::read_to_string(temp.path().join("download.log")).unwrap();
+        assert!(log.contains("=== cancelled: 1 downloaded"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_download_cancelled_while_listing_children_stops_the_walk() {
+        let server = wiremock::MockServer::start().await;
+        // The root page is answered at once, and its children slowly.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/100/direct-children",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [
+                        {"id": "200", "type": "page", "title": "Child"}
+                    ]}))
+                    .set_delay(SLOW_BODY),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mock_leaf_page(&server, "100").await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let params = DownloadParams {
+            id: Some("100".to_string()),
+            ..base_params(temp.path(), server.uri())
+        };
+        let cancel = CancellationToken::new();
+        let (result, ()) = tokio::join!(run_download_until(&api, &params, &cancel), async {
+            loop {
+                let listed = server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.url.path() == "/wiki/api/v2/pages/100/direct-children");
+                if listed {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+        });
+
+        // The child was never listed, so never asked for.
+        let err = result.unwrap_err();
+        assert!(err.downcast_ref::<DownloadCancelled>().is_some(), "{err}");
+        let asked = server.received_requests().await.unwrap().len();
+        tokio::time::sleep(SLOW_BODY + std::time::Duration::from_millis(500)).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), asked);
+        assert!(!temp.path().join("100-root-page/200-child").exists());
+        let log = std::fs::read_to_string(temp.path().join("download.log")).unwrap();
+        assert!(log.contains("=== cancelled: "), "{log}");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_download_aborts_its_tasks() {
+        let server = wiremock::MockServer::start().await;
+        mock_root_and_slow_child(&server).await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let params = DownloadParams {
+            id: Some("100".to_string()),
+            ..base_params(temp.path(), server.uri())
+        };
+        tokio::select! {
+            result = run_download(&api, &params) => panic!("finished first: {result:?}"),
+            () = child_body_in_flight(&server, temp.path()) => {}
+        }
+
+        // The child's task went with the dropped call: it neither asks for
+        // anything more nor writes the child's files (#412).
+        let asked = server.received_requests().await.unwrap().len();
+        tokio::time::sleep(SLOW_BODY + std::time::Duration::from_millis(500)).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), asked);
+        assert_eq!(
+            files_below(temp.path()),
+            ["100-root-page/index.md", "100-root-page/meta.json"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_download_cancelled_before_it_starts_sends_nothing() {
+        let server = wiremock::MockServer::start().await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = run_download_until(&api, &base_params(temp.path(), server.uri()), &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Download cancelled before any page was downloaded"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(files_below(temp.path()).is_empty());
     }
 }
