@@ -6787,6 +6787,119 @@ mod tests {
         assert!(summary.contains("Root Page"));
     }
 
+    /// A `confluence_download` call made through the server links every HTTP
+    /// record it causes to its invocation, including the page and attachment
+    /// requests its download tasks send from other tasks
+    /// (rust-works/jiraiya#406).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_download_through_the_server_links_every_request_to_its_invocation() {
+        use crate::request_log::{test_sink, RecordKind};
+        use rmcp::{model::CallToolRequestParams, service::ServiceExt};
+
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        // A page ID no other test uses, to find this call's records by.
+        mock_page(&server, "406001").await;
+        for (path, body) in [
+            (
+                "/wiki/api/v2/pages/406001/direct-children",
+                serde_json::json!({"results": []}),
+            ),
+            (
+                "/wiki/api/v2/pages/406001/attachments",
+                serde_json::json!({"results": [{
+                    "id": "att-1",
+                    "title": "a.txt",
+                    "downloadLink": "/download/attachments/406001/a.txt"
+                }]}),
+            ),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(path))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        let attachment = "/wiki/download/attachments/406001/a.txt";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(attachment))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("text"))
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+        let tmp = tempfile::tempdir().unwrap();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (mcp, client) = tokio::join!(
+            crate::mcp::JiraiyaServer::new().serve(server_io),
+            ().serve(client_io)
+        );
+        let (mcp, client) = (mcp.unwrap(), client.unwrap());
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("confluence_download").with_arguments(
+                    serde_json::json!({
+                        "id": "406001",
+                        "output_dir": tmp.path().to_string_lossy(),
+                        "include_attachments": true,
+                        "concurrency": 2,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        client.cancel().await.unwrap();
+        let _ = mcp.waiting().await;
+        assert!(!result.is_error.unwrap_or(false), "{result:?}");
+        let saved = tmp.path().join("406001-mock-page/attachments/a.txt");
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "text");
+
+        // Every record naming the page, from whichever task, has one invocation.
+        let ids: std::collections::BTreeSet<_> = test_sink::records_matching(|record| {
+            record
+                .url
+                .as_deref()
+                .is_some_and(|url| url.contains("/406001"))
+        })
+        .into_iter()
+        .map(|record| record.invocation_id)
+        .collect();
+        assert_eq!(ids.len(), 1, "linked to more than one invocation: {ids:?}");
+        let records = test_sink::records_for(ids.first().unwrap());
+        let invocation = records
+            .iter()
+            .find(|record| record.kind == RecordKind::Invocation)
+            .expect("the call's invocation record");
+        assert_eq!(invocation.mcp_tool.as_deref(), Some("confluence_download"));
+        assert!(records
+            .iter()
+            .all(|record| record.mcp_tool.as_deref() == Some("confluence_download")));
+        // And it holds every request the site received, the attachment's too.
+        let mut logged: Vec<_> = records
+            .iter()
+            .filter(|record| record.kind == RecordKind::Http)
+            .filter_map(|record| record.url.as_deref())
+            .map(|url| url.trim_start_matches(&server.uri()).to_string())
+            .collect();
+        let mut received: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| request.url[url::Position::BeforePath..].to_string())
+            .collect();
+        logged.sort();
+        received.sort();
+        assert_eq!(logged, received);
+        assert!(
+            received.iter().any(|url| url.ends_with(attachment)),
+            "{received:?}"
+        );
+    }
+
     // ── run_confluence_write with a document ───────────────────────
 
     /// Mounts page `12345` and its space, accepting updates, then writes the

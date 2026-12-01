@@ -27,6 +27,9 @@ const CANCELLED_MESSAGE: &str = "request cancelled";
 /// Cancellation is cooperative at the OS thread level — the blocking closure
 /// continues to run to completion on the blocking pool, but its result is
 /// discarded. The future returned here resolves as soon as the token fires.
+///
+/// The closure runs in the caller's request-log context, so any HTTP it sends
+/// stays linked to the tool call that caused it (rust-works/jiraiya#406).
 pub async fn spawn_blocking_cancellable<F, T>(
     token: &CancellationToken,
     f: F,
@@ -35,7 +38,8 @@ where
     F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    let handle = tokio::task::spawn_blocking(f);
+    let ctx = crate::request_log::current_context();
+    let handle = tokio::task::spawn_blocking(move || crate::request_log::CTX.sync_scope(ctx, f));
     tokio::select! {
         () = token.cancelled() => Err(cancelled_error()),
         join = handle => match join {
@@ -88,6 +92,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value, 42);
+    }
+
+    #[tokio::test]
+    async fn spawn_blocking_runs_in_the_callers_request_log_context() {
+        use crate::request_log::{current_context, RequestLogContext, CTX};
+
+        let token = CancellationToken::new();
+        let ctx = RequestLogContext::mcp("blocking-test");
+        let id = ctx.invocation_id.clone();
+        let seen = CTX
+            .scope(
+                ctx,
+                spawn_blocking_cancellable(&token, || Ok(current_context().invocation_id)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seen, id);
     }
 
     #[tokio::test]
