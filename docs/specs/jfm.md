@@ -1576,16 +1576,32 @@ conversion:
   other than `false`, or a `fragmentName` without a `fragmentLocalId`. Such a
   value is read as if it were not written: `| {colspan=two} x |` is a cell
   with `{}` attributes, and the conversion warns that it ignored
-  `colspan=two`.
+  `colspan=two`;
+- an attribute that a block image's `{…}` does not read, such as the `foo` of
+  `![a](https://example.com/a.png){foo=1}`, or a value it cannot use, such as
+  a size that is not a number (`imageWidth=abc`). A file image and an external
+  image read different keys (see
+  [`mediaSingle` with Image](#mediasingle-with-image)), and the warning for a
+  key the other kind reads says which to write instead;
+- an attribute that a block attribute line does not read under the block it
+  follows, such as the `foo` of `{align=center foo=1}` under a paragraph or
+  the `order` of `{order=2}` under a code block, or a value it cannot use: an
+  `indent` or `order` that is not a whole number, a `breakoutWidth` that is
+  not a number or has no `breakout`, a `wrap` or `hideLineNumbers` other than
+  `true` or `false`, or a `list` other than `separate` (see
+  [Block Attributes](#block-attributes)). A `{…}` line none of whose
+  attributes can be read under its block is not an attribute line at all but
+  text, so it loses nothing and gives no warning.
 
   As for spans, each one gets its own warning, which names the attribute and
-  quotes the directive or cell, with the text between its brackets shortened
-  (see [Attribute Syntax](#attribute-syntax)). A `:mention` or `:extension`
+  quotes the directive, cell, image or attribute line, with the text between
+  its brackets, or an image's alt text, shortened (see
+  [Attribute Syntax](#attribute-syntax)). A `:mention` or `:extension`
   with text between its brackets does not read a `text` attribute, which
   stands in for empty brackets, so the warning for it says to leave them
-  empty. Every attribute ADF to JFM conversion writes is one its directive
-  reads, so converting a document to JFM and back gives none of these
-  warnings.
+  empty. Every attribute ADF to JFM conversion writes is one its directive,
+  image or attribute line reads, so converting a document to JFM and back
+  gives none of these warnings.
 
 The CLI prints each on stderr as a `warning: …` line. The MCP tools return
 them with their result, so that a caller that cannot see the server's stderr
@@ -1659,6 +1675,11 @@ Block-level attributes can follow a block on a separate line:
 Supported attributes: `align`, `indent`, `breakout` (with `breakoutWidth`),
 `fontSize`, `localId`, `order` (on `orderedList`), `wrap`, `hideLineNumbers`
 and `uniqueId` (on a code block), and `list` (on any list).
+
+`indent` and `order` are whole numbers, `breakoutWidth` a number, `wrap` and
+`hideLineNumbers` `true` or `false`, and `list` only `separate`. An attribute
+the line does not read under its block, or a value it cannot use, is dropped
+with a [warning](#conversion-warnings).
 
 `align`, `indent`, `breakout` and `fontSize` are marks, and a block takes only
 the marks Confluence and Jira keep on it where it stands. Any other is refused
@@ -1939,14 +1960,14 @@ headers, in which some cell differs from its column, or whose rows have
 File-hosted media:
 
 ```markdown
-![alt](){type=file id=UUID collection=NAME width=N height=N}
+![alt](){type=file id=UUID collection=NAME width=800 height=600}
 ```
 
 The `occurrenceKey` attribute is preserved when present on the ADF `media`
 node:
 
 ```markdown
-![alt](){type=file id=UUID collection=NAME occurrenceKey=KEY width=N height=N}
+![alt](){type=file id=UUID collection=NAME occurrenceKey=KEY width=800 height=600}
 ```
 
 External media:
@@ -1958,6 +1979,11 @@ External media:
 In both forms `layout`, `widthType` and `mode` belong to the `mediaSingle`. Its
 `width` is `mediaWidth` for a file and `width` for an external image; the size
 of an external image itself is `imageWidth` and `imageHeight`.
+
+The sizes (`width`, `height`, `mediaWidth`, `imageWidth`, `imageHeight`) and
+`border-size` are numbers. An attribute an image does not read, such as an
+`imageWidth` on a file image, or a value it cannot use, is dropped with a
+[warning](#conversion-warnings).
 
 ### Links and Comments on Media
 
