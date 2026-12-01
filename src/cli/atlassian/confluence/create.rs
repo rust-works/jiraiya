@@ -16,6 +16,7 @@ use crate::atlassian::create::{resolve_confluence_create, DocumentSite};
 use crate::atlassian::warnings;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, read_input};
+use crate::cli::atlassian::pasted_url;
 
 /// Creates a new Confluence page.
 ///
@@ -49,8 +50,8 @@ pub struct CreateCommand {
     pub vars: Vec<String>,
 
     /// Space key (e.g., "ENG"). Overrides frontmatter; required when the input
-    /// has no `space_key`, as with `--format adf`.
-    #[arg(long)]
+    /// has no `space_key`, as with `--format adf`. Also takes a URL in the space.
+    #[arg(long, value_parser = pasted_url::space_key)]
     pub space: Option<String>,
 
     /// Page title. Overrides frontmatter; required when the input has no
@@ -58,8 +59,8 @@ pub struct CreateCommand {
     #[arg(long)]
     pub title: Option<String>,
 
-    /// ID of the page or folder to create the page under (e.g., 12345678).
-    #[arg(long)]
+    /// ID of the page or folder to create the page under (e.g., 12345678). Also takes its URL.
+    #[arg(long, value_parser = pasted_url::page_id)]
     pub parent: Option<String>,
 
     /// Shows what would be sent without creating. Makes the create's checks:

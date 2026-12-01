@@ -20,6 +20,7 @@ use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::comment::comment_added_message;
 use crate::cli::atlassian::jira::visibility::{self, Caller, VisibilityArgs};
+use crate::cli::atlassian::pasted_url;
 
 /// Lists or executes workflow transitions on a JIRA issue.
 #[derive(Parser)]
@@ -51,7 +52,8 @@ impl TransitionCommand {
 /// Lists available workflow transitions for a JIRA issue.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Output format.
@@ -75,7 +77,8 @@ impl ListCommand {
     })
 )]
 pub struct ExecuteCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Transition name or ID to execute.

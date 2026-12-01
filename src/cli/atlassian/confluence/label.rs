@@ -10,6 +10,7 @@ use crate::atlassian::confluence_types::{ConfluenceContentType, ConfluenceLabel}
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Manages labels on Confluence pages and blog posts.
@@ -46,6 +47,8 @@ impl LabelCommand {
 #[derive(Parser)]
 pub struct ListCommand {
     /// Confluence page ID (e.g., 12345678), or blog post ID with `--blog`.
+    /// Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
     /// The ID is a blog post's.
@@ -103,6 +106,8 @@ fn display_labels(labels: &Vec<ConfluenceLabel>, output: &OutputFormat) -> Resul
 #[derive(Parser)]
 pub struct AddCommand {
     /// Confluence page ID (e.g., 12345678), or blog post ID with `--blog`.
+    /// Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
     /// The ID is a blog post's.
@@ -157,6 +162,8 @@ fn add_confirmation(added: &[String], content_type: ConfluenceContentType, id: &
 #[derive(Parser)]
 pub struct RemoveCommand {
     /// Confluence page ID (e.g., 12345678), or blog post ID with `--blog`.
+    /// Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
     /// The ID is a blog post's.

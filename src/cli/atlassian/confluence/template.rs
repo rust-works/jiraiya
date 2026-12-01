@@ -7,6 +7,7 @@ use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_template::{ConfluenceTemplatePage, TemplateFormat, TemplateKind};
 use crate::cli::atlassian::format::{format_columns, output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// Lists and reads Confluence page templates. Create a page from one with
 /// `confluence create --template`.
@@ -41,8 +42,8 @@ impl TemplateCommand {
 #[derive(Parser)]
 pub struct ListCommand {
     /// Space key (e.g. `ENG`) whose templates to list, instead of the global
-    /// ones.
-    #[arg(long)]
+    /// ones. Also takes a URL in the space.
+    #[arg(long, value_parser = pasted_url::space_key)]
     pub space: Option<String>,
 
     /// Lists blueprint templates (those that come with Confluence and its

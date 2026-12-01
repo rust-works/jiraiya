@@ -23,6 +23,7 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::document::content_item_to_document;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::request_log;
 use crate::utils::download::{holds_a_file, replace_file, unwritten_destination};
 use crate::utils::path::{attachment_destinations, id_component};
@@ -58,15 +59,16 @@ pub enum OnConflict {
 ))]
 pub struct DownloadCommand {
     /// Root Confluence page or folder ID to start from, or a blog post ID with
-    /// `--blog`.
+    /// `--blog`. Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: Option<String>,
 
     /// The ID is a blog post's.
     #[arg(long, conflicts_with = "space")]
     pub blog: bool,
 
-    /// Space key — downloads every top-level page in the space.
-    #[arg(long)]
+    /// Space key — downloads every top-level page in the space. Also takes a URL in the space.
+    #[arg(long, value_parser = pasted_url::space_key)]
     pub space: Option<String>,
 
     /// Output directory.

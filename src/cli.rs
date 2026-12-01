@@ -167,9 +167,14 @@ impl Cli {
         // run inside it.
         let target = self.call_target(&crate::utils::env::SystemEnv);
 
+        // The keys and IDs given as URLs must be on the site the command
+        // goes to, which loading credentials checks (rust-works/jiraiya#440).
+        let pasted = atlassian::pasted_url::take_parsed_urls();
+
         // What a conversion drops is printed as a `warning:` line (issue #162).
-        let run = Box::pin(crate::atlassian::warnings::print_to_stderr(
-            self.command.dispatch(),
+        let run = Box::pin(crate::atlassian::pasted_url::with_pasted_urls(
+            pasted,
+            crate::atlassian::warnings::print_to_stderr(self.command.dispatch()),
         ));
         match target {
             Some(target) => crate::atlassian::auth::with_call_target(target, run).await,
@@ -766,6 +771,59 @@ mod tests {
             authorizations(&site_a).await,
             [basic("test@example.com", "test-token")]
         );
+        drop(guard);
+    }
+
+    /// A key given as the issue's URL sends exactly the request the bare key
+    /// does, and one for another site sends nothing (rust-works/jiraiya#440).
+    #[tokio::test]
+    async fn an_issue_url_sends_the_bare_keys_request_and_a_foreign_one_none() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let site = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/votes"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"votes": 0, "hasVoted": false, "voters": []}),
+                ),
+            )
+            .mount(&site)
+            .await;
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&site.uri());
+
+        let url = format!("{}/browse/PROJ-1?focusedCommentId=1", site.uri());
+        run(&["jiraiya", "jira", "vote", "list", &url])
+            .await
+            .unwrap();
+        run(&["jiraiya", "jira", "vote", "list", "PROJ-1"])
+            .await
+            .unwrap();
+        let requests = site.received_requests().await.unwrap();
+        let sent: Vec<_> = requests.iter().map(|r| r.url.to_string()).collect();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0], sent[1]);
+
+        for foreign in [
+            "https://other.atlassian.net/browse/PROJ-1".to_string(),
+            format!(
+                "{}/browse/PROJ-1",
+                site.uri().replace("127.0.0.1", "localhost")
+            ),
+        ] {
+            let refused = run(&["jiraiya", "jira", "vote", "list", &foreign]).await;
+            let msg = format!("{:#}", refused.unwrap_err());
+            assert!(msg.contains("nothing was sent"), "{msg}");
+        }
+        // A URL that names no issue is refused as the arguments are parsed.
+        let error = Cli::try_parse_from(["jiraiya", "jira", "vote", "list", "https://x.example/"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("names no issue key"), "{error}");
+        assert_eq!(site.received_requests().await.unwrap().len(), 2);
         drop(guard);
     }
 

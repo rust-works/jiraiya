@@ -10,6 +10,7 @@ use crate::atlassian::jira_types::{JiraIssueLink, JiraLinkType, JiraRemoteIssueL
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Manages JIRA issue links.
@@ -55,7 +56,8 @@ impl LinkCommand {
 /// Lists links on a JIRA issue.
 #[derive(Parser)]
 pub struct ListLinksCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Output format.
@@ -95,11 +97,12 @@ pub struct CreateLinkCommand {
     pub r#type: String,
 
     /// Source issue key (e.g., for "Blocks": the issue doing the blocking).
-    #[arg(long)]
+    /// Also takes the issue's URL.
+    #[arg(long, value_parser = pasted_url::issue_key)]
     pub inward: String,
 
-    /// Target issue key (e.g., for "Blocks": the issue being blocked).
-    #[arg(long)]
+    /// Target issue key (e.g., for "Blocks": the issue being blocked). Also takes the issue's URL.
+    #[arg(long, value_parser = pasted_url::issue_key)]
     pub outward: String,
 }
 
@@ -174,17 +177,19 @@ impl RemoveLinkCommand {
 #[derive(Parser)]
 pub struct ParentLinkCommand {
     /// Parent issue key (e.g., the epic). Accepts `--epic` as an alias.
-    /// Required unless `--remove` is given.
+    /// Required unless `--remove` is given. Also takes the issue's URL.
     #[arg(
         long,
         alias = "epic",
         required_unless_present = "remove",
-        conflicts_with = "remove"
+        conflicts_with = "remove",
+        value_parser = pasted_url::issue_key,
     )]
     pub parent: Option<String>,
 
     /// Child issue key to place under the parent. Accepts `--issue` as an alias.
-    #[arg(long, alias = "issue")]
+    /// Also takes the issue's URL.
+    #[arg(long, alias = "issue", value_parser = pasted_url::issue_key)]
     pub child: String,
 
     /// Removes the child's parent instead of setting one, taking a story out
@@ -234,7 +239,8 @@ impl RemoteLinkCommand {
 /// Lists remote (external URL) links on a JIRA issue.
 #[derive(Parser)]
 pub struct ListRemoteLinksCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Output format.
@@ -253,7 +259,8 @@ impl ListRemoteLinksCommand {
 /// Adds a remote (external URL) link to a JIRA issue.
 #[derive(Parser)]
 pub struct CreateRemoteLinkCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// External URL to link to.
@@ -320,7 +327,8 @@ async fn run_create_remote_link(
 /// Deletes a remote (external URL) link from a JIRA issue.
 #[derive(Parser)]
 pub struct DeleteRemoteLinkCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Remote link ID to delete (from `link remote list`).

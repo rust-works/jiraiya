@@ -10,11 +10,13 @@ use crate::atlassian::jira_types::{
 };
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// Shows development status (PRs, branches, repositories) for a JIRA issue.
 #[derive(Parser)]
 pub struct DevCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Data type filter.

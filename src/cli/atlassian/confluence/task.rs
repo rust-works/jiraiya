@@ -11,6 +11,7 @@ use crate::atlassian::confluence_task::{
 };
 use crate::cli::atlassian::format::OutputFormat;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::format::write_output;
 
 /// Lists, completes and reopens Confluence tasks.
@@ -76,16 +77,16 @@ pub struct ListCommand {
     #[arg(long)]
     pub completed_by: Option<String>,
 
-    /// Only tasks in the space with this key (e.g. `ENG`).
-    #[arg(long)]
+    /// Only tasks in the space with this key (e.g. `ENG`). Also takes a URL in the space.
+    #[arg(long, value_parser = pasted_url::space_key)]
     pub space: Option<String>,
 
-    /// Only tasks on this page ID.
-    #[arg(long)]
+    /// Only tasks on this page ID. Also takes its URL.
+    #[arg(long, value_parser = pasted_url::page_id)]
     pub page: Option<String>,
 
-    /// Only tasks on this blog post ID.
-    #[arg(long)]
+    /// Only tasks on this blog post ID. Also takes the blog post's URL.
+    #[arg(long, value_parser = pasted_url::blog_post_id)]
     pub blog_post: Option<String>,
 
     /// Only tasks due on or after this date or timestamp.

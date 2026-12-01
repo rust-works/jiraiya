@@ -9,12 +9,14 @@ use clap::Parser;
 use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval, DELETE_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Deletes a Confluence page.
 #[derive(Parser)]
 pub struct DeleteCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
     /// Skips the confirmation prompt.

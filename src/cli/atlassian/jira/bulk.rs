@@ -22,6 +22,7 @@ use crate::atlassian::jira_bulk::{
 use crate::atlassian::jira_bulk_edit::{parse_field_edits, resolve_field_edits};
 use crate::cli::atlassian::format::{write_scalar_jsonl, JsonlSerialize, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::cli::format::write_output;
 
@@ -87,8 +88,8 @@ impl BulkCommand {
 #[derive(Args, Debug, Default)]
 pub struct IssueSelectionArgs {
     /// Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use
-    /// `--jql`.
-    #[arg(value_name = "KEY", required_unless_present = "jql")]
+    /// `--jql`. Also takes the issue's URL.
+    #[arg(value_name = "KEY", required_unless_present = "jql", value_parser = pasted_url::issue_key)]
     pub keys: Vec<String>,
 
     /// Acts on the issues this JQL query matches instead of named keys. It

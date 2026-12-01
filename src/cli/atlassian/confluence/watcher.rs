@@ -13,6 +13,7 @@ use clap::{ArgGroup, Parser, Subcommand};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::WatchTarget;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Manages watchers on a Confluence page, space or label.
@@ -53,10 +54,12 @@ impl WatcherCommand {
 #[command(group(ArgGroup::new("target").required(true).args(["id", "space", "label"])))]
 pub struct WatchArgs {
     /// Confluence page (content) ID. Give this, `--space` or `--label`.
+    /// Also takes the page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
     pub id: Option<String>,
 
-    /// Key of a space (e.g. `ENG`), instead of a page.
-    #[arg(long)]
+    /// Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space.
+    #[arg(long, value_parser = pasted_url::space_key)]
     pub space: Option<String>,
 
     /// Name of a label, instead of a page.

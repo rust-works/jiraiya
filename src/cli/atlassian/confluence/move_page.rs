@@ -12,6 +12,7 @@ use crate::atlassian::confluence_types::{
     CrossSpaceMove, MovePosition as ApiMovePosition, MovedPage,
 };
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// Position for a Confluence page move.
 #[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
@@ -43,12 +44,13 @@ impl From<MovePosition> for ApiMovePosition {
 /// page's `space_key`, and `previous_space_key` when the space changed.
 #[derive(Parser)]
 pub struct MoveCommand {
-    /// Confluence page ID to move.
+    /// Confluence page ID to move. Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
     /// Target page or folder ID — new parent for `append`, or sibling reference for
-    /// `before`/`after`.
-    #[arg(long)]
+    /// `before`/`after`. Also takes its URL.
+    #[arg(long, value_parser = pasted_url::page_id)]
     pub target: String,
 
     /// Position relative to the target.

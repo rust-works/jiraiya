@@ -9,6 +9,7 @@ use crate::atlassian::confluence_types::{
 };
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// Confluence space operations.
 #[derive(Parser)]
@@ -46,7 +47,8 @@ impl SpaceCommand {
 #[derive(Parser)]
 pub struct ListCommand {
     /// Filter to specific space keys. Combined with `--type`/`--status` as AND.
-    #[arg(long, value_delimiter = ',')]
+    /// Also takes a URL in the space.
+    #[arg(long, value_delimiter = ',', value_parser = pasted_url::space_key)]
     pub keys: Vec<String>,
 
     /// Filter by space type. Common values: `global`, `personal`,
@@ -190,7 +192,8 @@ fn print_spaces(page: &ConfluenceSpacePage) {
 /// Shows one Confluence space in detail.
 #[derive(Parser)]
 pub struct GetCommand {
-    /// Space key (e.g. `ENG`) or space ID (all digits).
+    /// Space key (e.g. `ENG`) or space ID (all digits). Also takes a URL in the space.
+    #[arg(value_parser = pasted_url::space_key)]
     pub space: String,
 
     /// Output format.
@@ -289,7 +292,8 @@ fn group_operations(operations: &[ConfluenceSpaceOperation]) -> Vec<(&str, Vec<&
 /// Enumerates pages within a Confluence space.
 #[derive(Parser)]
 pub struct PagesCommand {
-    /// Space key whose pages to enumerate (e.g. `ENG`).
+    /// Space key whose pages to enumerate (e.g. `ENG`). Also takes a URL in the space.
+    #[arg(value_parser = pasted_url::space_key)]
     pub key: String,
 
     /// Filter by page status: `current`, `archived`, `trashed` or `deleted`.

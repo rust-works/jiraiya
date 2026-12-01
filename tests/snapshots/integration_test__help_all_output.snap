@@ -203,7 +203,7 @@ Lists attachments on a Confluence page (mirrors the `confluence_attachment_list`
 Usage: list [OPTIONS] <PAGE_ID>
 
 Arguments:
-  <PAGE_ID>  Confluence page ID (e.g., 12345678)
+  <PAGE_ID>  Confluence page ID (e.g., 12345678). Also takes its URL
 
 Options:
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
@@ -221,7 +221,7 @@ Uploads a new binary version of an existing attachment (mirrors the `confluence_
 Usage: update [OPTIONS] <PAGE_ID> <ATTACHMENT_ID> <FILE>
 
 Arguments:
-  <PAGE_ID>        Confluence page ID (e.g., 12345678)
+  <PAGE_ID>        Confluence page ID (e.g., 12345678). Also takes its URL
   <ATTACHMENT_ID>  Attachment ID to update (from `attachment list`)
   <FILE>           Path to the local file whose contents become the new version
 
@@ -241,7 +241,7 @@ Uploads a file as an attachment to a Confluence page (mirrors the `confluence_at
 Usage: upload [OPTIONS] <PAGE_ID> <FILE>
 
 Arguments:
-  <PAGE_ID>  Confluence page ID (e.g., 12345678)
+  <PAGE_ID>  Confluence page ID (e.g., 12345678). Also takes its URL
   <FILE>     Path to the local file to upload
 
 Options:
@@ -287,7 +287,7 @@ Arguments:
 
 Options:
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
-      --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`
+      --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`. Also takes a URL in the space
       --title <TITLE>    Blog post title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
       --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, and for a published blog post looks the title up among the blog posts of the day
   -h, --help             Print help (see more with '--help')
@@ -302,7 +302,7 @@ Deletes a blog post (mirrors the `confluence_blog_delete` MCP tool)
 Usage: delete [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence blog post ID (e.g., 12345678)
+  <ID>  Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL
 
 Options:
       --force    Skips the confirmation prompt
@@ -321,7 +321,7 @@ Interactive fetch-edit-push cycle for a blog post
 Usage: edit <ID>
 
 Arguments:
-  <ID>  Confluence blog post ID (e.g., 12345678)
+  <ID>  Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL
 
 Options:
   -h, --help  Print help (see more with '--help')
@@ -336,7 +336,7 @@ Lists blog posts in a space or across the site (mirrors the `confluence_blog_lis
 Usage: list [OPTIONS]
 
 Options:
-      --space <SPACE>    Space key whose blog posts to list (e.g. `ENG`). Lists every space's when omitted
+      --space <SPACE>    Space key whose blog posts to list (e.g. `ENG`). Lists every space's when omitted. Also takes a URL in the space
       --status <STATUS>  Filter by status: `current`, `trashed` or `deleted` (on Server/Data Center, `current` or `trashed`). Several are separated by commas. Confluence cannot list drafts
       --sort <SORT>      Sort order. Common values: `id`, `-id`, `title`, `-title`, `created-date`, `-created-date`, `modified-date`, `-modified-date`. Passed through to the Confluence Cloud API verbatim. Confluence Server/Data Center cannot sort, and refuse it
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
@@ -354,7 +354,7 @@ Publishes a draft blog post that has never been published (mirrors the `confluen
 Usage: publish [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence blog post ID (e.g., 12345678)
+  <ID>  Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL
 
 Options:
       --force    Skips the confirmation prompt
@@ -371,7 +371,7 @@ Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `con
 Usage: read [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence blog post ID (e.g., 12345678)
+  <ID>  Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL
 
 Options:
       --out-file <PATH>    Output file (writes to stdout if omitted)
@@ -389,7 +389,7 @@ Restores a blog post from the trash, or restores an earlier version (mirrors the
 Usage: restore [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence blog post ID (e.g., 12345678)
+  <ID>  Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL
 
 Options:
       --version <VERSION>  Restores this earlier version of a published blog post, as a new version, instead of restoring the blog post from the trash
@@ -410,7 +410,7 @@ Pushes content to a blog post (mirrors the `confluence_blog_write` MCP tool)
 Usage: write [OPTIONS] <ID> [FILE]
 
 Arguments:
-  <ID>    Confluence blog post ID (e.g., 12345678)
+  <ID>    Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
@@ -432,10 +432,10 @@ Lists child pages of a Confluence page or top-level pages in a space (mirrors th
 Usage: children [OPTIONS] [ID]
 
 Arguments:
-  [ID]  Page or folder ID whose children should be listed. Omit when using `--space`
+  [ID]  Page or folder ID whose children should be listed. Omit when using `--space`. Also takes its URL
 
 Options:
-      --space <SPACE>          List top-level pages in this space (mutually exclusive with `id`)
+      --space <SPACE>          List top-level pages in this space (mutually exclusive with `id`). Also takes a URL in the space
       --recursive              Recursively fetch descendants
       --max-depth <MAX_DEPTH>  Maximum tree depth when `--recursive` is set (0 = unlimited) [default: 0]
   -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -477,7 +477,7 @@ Adds a footer comment to a Confluence page or blog post (mirrors the `confluence
 Usage: add [OPTIONS] <ID> [FILE]
 
 Arguments:
-  <ID>    Confluence page ID, or blog post ID with `--blog`
+  <ID>    Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
@@ -495,7 +495,7 @@ Adds an inline (anchored) comment to a Confluence page or blog post (mirrors the
 Usage: add-inline [OPTIONS] --anchor-text <ANCHOR_TEXT> <ID> [FILE]
 
 Arguments:
-  <ID>    Confluence page ID, or blog post ID with `--blog`
+  <ID>    Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
@@ -515,7 +515,7 @@ Audits inline comments for anchor drift (mirrors the `confluence_comment_audit` 
 Usage: audit [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID, or blog post ID with `--blog`
+  <ID>  Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL
 
 Options:
       --blog             The ID is a blog post's
@@ -569,7 +569,7 @@ Lists comments on a Confluence page or blog post (mirrors the `confluence_commen
 Usage: list [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID, or blog post ID with `--blog`
+  <ID>  Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL
 
 Options:
       --blog             The ID is a blog post's
@@ -588,7 +588,7 @@ Moves an inline comment's anchor to a new text run (mirrors the `confluence_comm
 Usage: reanchor [OPTIONS] --comment <COMMENT> --anchor-text <ANCHOR_TEXT> <ID>
 
 Arguments:
-  <ID>  Confluence page ID, or blog post ID with `--blog`
+  <ID>  Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL
 
 Options:
       --blog                       The ID is a blog post's
@@ -693,7 +693,7 @@ Diff two versions of a Confluence page or blog post (mirrors the `confluence_com
 Usage: run [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID, or blog post ID with `--blog`
+  <ID>  Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL
 
 Options:
       --blog
@@ -743,11 +743,11 @@ Copies a Confluence page, alone or with its descendants, under a parent or to th
 Usage: copy [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Source Confluence page ID to copy
+  <ID>  Source Confluence page ID to copy. Also takes its URL
 
 Options:
-      --parent <PARENT>          Destination parent page or folder ID the copy is placed under
-      --space <KEY>              Copies the page to the top level of this space (a key) instead of under a parent. Not with `--recursive`, which needs a parent page or folder
+      --parent <PARENT>          Destination parent page or folder ID the copy is placed under. Also takes its URL
+      --space <KEY>              Copies the page to the top level of this space (a key) instead of under a parent. Not with `--recursive`, which needs a parent page or folder. Also takes a URL in the space
       --title <TITLE>            Title for the new copied page. Required without `--recursive`; a hierarchy copy keeps the pages' titles, changed only by `--title-prefix` and `--title-replace`
       --recursive                Copies the page with all its descendants, as a Confluence long-running task
       --title-prefix <PREFIX>    Puts this text before the title of every page a hierarchy copy creates
@@ -772,9 +772,9 @@ Options:
       --format <FORMAT>   Input format [default: jfm] [possible values: jfm, adf]
       --template <ID>     ID of a template to create the page from (see `confluence template list`), instead of an input file. Needs `--space` and `--title`; the page is published and given the template's labels
       --var <NAME=VALUE>  Fills the template variable NAME with VALUE (repeatable). A variable given no value shows on the page as `{NAME}`, with a warning
-      --space <SPACE>     Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`
+      --space <SPACE>     Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`. Also takes a URL in the space
       --title <TITLE>     Page title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
-      --parent <PARENT>   ID of the page or folder to create the page under (e.g., 12345678)
+      --parent <PARENT>   ID of the page or folder to create the page under (e.g., 12345678). Also takes its URL
       --dry-run           Shows what would be sent without creating. Makes the create's checks: reads the space, looks up the title in it, and reads the parent (and reads the template, with `--template`)
   -h, --help              Print help (see more with '--help')
 
@@ -788,7 +788,7 @@ Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` 
 Usage: delete [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678)
+  <ID>  Confluence page ID (e.g., 12345678). Also takes its URL
 
 Options:
       --force    Skips the confirmation prompt
@@ -807,11 +807,11 @@ Recursively downloads a Confluence page tree, or a blog post (mirrors the `confl
 Usage: download [OPTIONS] <ID|--space <SPACE>>
 
 Arguments:
-  [ID]  Root Confluence page or folder ID to start from, or a blog post ID with `--blog`
+  [ID]  Root Confluence page or folder ID to start from, or a blog post ID with `--blog`. Also takes the page's or blog post's URL
 
 Options:
       --blog                         The ID is a blog post's
-      --space <SPACE>                Space key — downloads every top-level page in the space
+      --space <SPACE>                Space key — downloads every top-level page in the space. Also takes a URL in the space
       --output-dir <OUTPUT_DIR>      Output directory [default: .]
       --format <FORMAT>              Output format per page [default: jfm] [possible values: jfm, adf]
       --concurrency <CONCURRENCY>    Maximum concurrent downloads, at least 1 [default: 8]
@@ -832,7 +832,7 @@ Interactive fetch-edit-push cycle for a Confluence page
 Usage: edit <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678)
+  <ID>  Confluence page ID (e.g., 12345678). Also takes its URL
 
 Options:
   -h, --help  Print help
@@ -866,9 +866,9 @@ Creates a folder and prints its ID (mirrors the `confluence_folder_create` MCP t
 Usage: create [OPTIONS] --space <SPACE> --title <TITLE>
 
 Options:
-      --space <SPACE>    Space key (e.g., "ENG")
+      --space <SPACE>    Space key (e.g., "ENG"). Also takes a URL in the space
       --title <TITLE>    Folder title. Must not be blank, nor held by another folder of the space (ignoring case), as Confluence refuses that
-      --parent <PARENT>  ID of the page or folder to create the folder under (e.g., 12345678)
+      --parent <PARENT>  ID of the page or folder to create the folder under (e.g., 12345678). Also takes its URL
       --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, the folders that may hold the title, and the parent
   -h, --help             Print help (see more with '--help')
 
@@ -882,7 +882,7 @@ Moves a folder to the trash (mirrors the `confluence_folder_delete` MCP tool)
 Usage: delete [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Folder ID (e.g., 12345678)
+  <ID>  Folder ID (e.g., 12345678). Also takes its URL
 
 Options:
       --force    Skips the confirmation prompt
@@ -899,7 +899,7 @@ Shows a folder: its title, status, space, parent and ancestors (mirrors the `con
 Usage: get [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Folder ID (e.g., 12345678)
+  <ID>  Folder ID (e.g., 12345678). Also takes its URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -915,7 +915,7 @@ Restores a folder from the trash (mirrors the `confluence_folder_restore` MCP to
 Usage: restore [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Folder ID (e.g., 12345678)
+  <ID>  Folder ID (e.g., 12345678). Also takes its URL
 
 Options:
       --force    Skips the confirmation prompt
@@ -963,7 +963,7 @@ Lists version history (metadata) for a Confluence page or blog post (mirrors the
 Usage: history [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID, or blog post ID with `--blog`
+  <ID>  Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL
 
 Options:
       --blog             The ID is a blog post's
@@ -1000,7 +1000,7 @@ Adds labels to a Confluence page or blog post (mirrors the `confluence_label_add
 Usage: add [OPTIONS] --labels <LABELS> <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`
+  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`. Also takes the page's or blog post's URL
 
 Options:
       --blog             The ID is a blog post's
@@ -1017,7 +1017,7 @@ Lists labels on a Confluence page or blog post (mirrors the `confluence_label_li
 Usage: list [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`
+  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`. Also takes the page's or blog post's URL
 
 Options:
       --blog             The ID is a blog post's
@@ -1034,7 +1034,7 @@ Removes labels from a Confluence page or blog post (mirrors the `confluence_labe
 Usage: remove [OPTIONS] --labels <LABELS> <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`
+  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`. Also takes the page's or blog post's URL
 
 Options:
       --blog             The ID is a blog post's
@@ -1085,10 +1085,10 @@ Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool)
 Usage: move [OPTIONS] --target <TARGET> <ID>
 
 Arguments:
-  <ID>  Confluence page ID to move
+  <ID>  Confluence page ID to move. Also takes its URL
 
 Options:
-      --target <TARGET>      Target page or folder ID — new parent for `append`, or sibling reference for `before`/`after`
+      --target <TARGET>      Target page or folder ID — new parent for `append`, or sibling reference for `before`/`after`. Also takes its URL
       --position <POSITION>  Position relative to the target [default: append] [possible values: append, before, after]
       --allow-cross-space    Allow a target in another space, which moves the page to that space and changes its permissions, URL and search scope
   -h, --help                 Print help (see more with '--help')
@@ -1103,7 +1103,7 @@ Publishes a Confluence draft that has never been published (mirrors the `conflue
 Usage: publish [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678)
+  <ID>  Confluence page ID (e.g., 12345678). Also takes its URL
 
 Options:
       --force    Skips the confirmation prompt
@@ -1120,7 +1120,7 @@ Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors th
 Usage: read [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678)
+  <ID>  Confluence page ID (e.g., 12345678). Also takes its URL
 
 Options:
       --out-file <PATH>    Output file (writes to stdout if omitted)
@@ -1138,7 +1138,7 @@ Restores a Confluence page from the trash, or an earlier version of it (mirrors 
 Usage: restore [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678)
+  <ID>  Confluence page ID (e.g., 12345678). Also takes its URL
 
 Options:
       --version <VERSION>  Restores this earlier version of a published page, as a new version, instead of restoring the page from the trash
@@ -1177,7 +1177,7 @@ Shows the current restrictions on a page (mirrors the `confluence_restriction_ge
 Usage: get <ID>
 
 Arguments:
-  <ID>  Confluence page (content) ID
+  <ID>  Confluence page (content) ID. Also takes the page's or blog post's URL
 
 Options:
   -h, --help  Print help
@@ -1192,7 +1192,7 @@ Grants a user or group a restriction for an operation (mirrors the `confluence_r
 Usage: grant [OPTIONS] --operation <OPERATION> <ID>
 
 Arguments:
-  <ID>  Confluence page (content) ID
+  <ID>  Confluence page (content) ID. Also takes the page's or blog post's URL
 
 Options:
       --operation <OPERATION>    Operation the restriction applies to [possible values: read, update]
@@ -1210,7 +1210,7 @@ Revokes a user's or group's restriction for an operation (mirrors the `confluenc
 Usage: revoke [OPTIONS] --operation <OPERATION> <ID>
 
 Arguments:
-  <ID>  Confluence page (content) ID
+  <ID>  Confluence page (content) ID. Also takes the page's or blog post's URL
 
 Options:
       --operation <OPERATION>    Operation the restriction applies to [possible values: read, update]
@@ -1231,7 +1231,7 @@ Usage: search [OPTIONS]
 
 Options:
       --cql <CQL>          Raw CQL query string (e.g., "space = ENG AND title ~ 'architecture'"). Cannot be combined with the filter flags
-      --space <SPACE>      Filter by space key
+      --space <SPACE>      Filter by space key. Also takes a URL in the space
       --title <TITLE>      Filter by words in the title. Confluence's `title ~` text search matches whole words, not parts of words; end a word with `*` for a prefix (e.g. `chil*`)
       --text <TEXT>        Filter by words anywhere in the title, body or labels (Confluence's `text ~` full-text search)
       --type <TYPE>        Content types to find, comma-separated (e.g. `page,blogpost`; also `attachment`, `comment`, `folder`, `space`). Default: `page`
@@ -1268,7 +1268,7 @@ Shows one Confluence space with its description, labels and the operations you m
 Usage: get [OPTIONS] <SPACE>
 
 Arguments:
-  <SPACE>  Space key (e.g. `ENG`) or space ID (all digits)
+  <SPACE>  Space key (e.g. `ENG`) or space ID (all digits). Also takes a URL in the space
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -1284,7 +1284,7 @@ Lists Confluence spaces (mirrors the `confluence_space_list` MCP tool)
 Usage: list [OPTIONS]
 
 Options:
-      --keys <KEYS>      Filter to specific space keys. Combined with `--type`/`--status` as AND
+      --keys <KEYS>      Filter to specific space keys. Combined with `--type`/`--status` as AND. Also takes a URL in the space
       --type <TYPE>      Filter by space type. Common values: `global`, `personal`, `collaboration`, `knowledge_base`, `onboarding`. Passed through to Confluence verbatim — Atlassian adds template-derived types over time, so any string the server accepts is accepted here
       --status <STATUS>  Filter by space status. Common values: `current`, `archived`. Passed through to Confluence verbatim
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
@@ -1302,7 +1302,7 @@ Enumerates pages within a Confluence space (mirrors the `confluence_space_pages`
 Usage: pages [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  Space key whose pages to enumerate (e.g. `ENG`)
+  <KEY>  Space key whose pages to enumerate (e.g. `ENG`). Also takes a URL in the space
 
 Options:
       --status <STATUS>  Filter by page status: `current`, `archived`, `trashed` or `deleted`. Passed through to the Confluence Cloud API, which cannot list drafts. Confluence Server/Data Center list only current pages, and refuse any other status
@@ -1381,11 +1381,11 @@ Options:
       --completed-by <COMPLETED_BY>
           Only tasks completed by this account ID, or `me`
       --space <SPACE>
-          Only tasks in the space with this key (e.g. `ENG`)
+          Only tasks in the space with this key (e.g. `ENG`). Also takes a URL in the space
       --page <PAGE>
-          Only tasks on this page ID
+          Only tasks on this page ID. Also takes its URL
       --blog-post <BLOG_POST>
-          Only tasks on this blog post ID
+          Only tasks on this blog post ID. Also takes the blog post's URL
       --due-from <DUE_FROM>
           Only tasks due on or after this date or timestamp
       --due-to <DUE_TO>
@@ -1449,7 +1449,7 @@ Lists the global or a space's templates (mirrors the `confluence_template_list` 
 Usage: list [OPTIONS]
 
 Options:
-      --space <SPACE>    Space key (e.g. `ENG`) whose templates to list, instead of the global ones
+      --space <SPACE>    Space key (e.g. `ENG`) whose templates to list, instead of the global ones. Also takes a URL in the space
       --blueprints       Lists blueprint templates (those that come with Confluence and its apps) instead of content templates
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
       --limit <LIMIT>    Maximum number of templates to return per page, 0 for every template [default: 25]
@@ -1546,10 +1546,10 @@ Adds a watcher to a page, space or label (mirrors the `confluence_watcher_add` M
 Usage: add [OPTIONS] <ID|--space <SPACE>|--label <LABEL>>
 
 Arguments:
-  [ID]  Confluence page (content) ID. Give this, `--space` or `--label`
+  [ID]  Confluence page (content) ID. Give this, `--space` or `--label`. Also takes the page's or blog post's URL
 
 Options:
-      --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page
+      --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space
       --label <LABEL>            Name of a label, instead of a page
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
   -h, --help                     Print help
@@ -1564,10 +1564,10 @@ Removes a watcher from a page, space or label (mirrors the `confluence_watcher_r
 Usage: remove [OPTIONS] <ID|--space <SPACE>|--label <LABEL>>
 
 Arguments:
-  [ID]  Confluence page (content) ID. Give this, `--space` or `--label`
+  [ID]  Confluence page (content) ID. Give this, `--space` or `--label`. Also takes the page's or blog post's URL
 
 Options:
-      --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page
+      --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space
       --label <LABEL>            Name of a label, instead of a page
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
       --force                    Skips the confirmation prompt
@@ -1584,10 +1584,10 @@ Reports whether a user watches a page, space or label (mirrors the `confluence_w
 Usage: status [OPTIONS] <ID|--space <SPACE>|--label <LABEL>>
 
 Arguments:
-  [ID]  Confluence page (content) ID. Give this, `--space` or `--label`
+  [ID]  Confluence page (content) ID. Give this, `--space` or `--label`. Also takes the page's or blog post's URL
 
 Options:
-      --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page
+      --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space
       --label <LABEL>            Name of a label, instead of a page
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
   -h, --help                     Print help
@@ -1602,7 +1602,7 @@ Pushes content to a Confluence page (mirrors the `confluence_write` MCP tool)
 Usage: write [OPTIONS] <ID> [FILE]
 
 Arguments:
-  <ID>    Confluence page ID (e.g., 12345678)
+  <ID>    Confluence page ID (e.g., 12345678). Also takes its URL
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
@@ -1770,7 +1770,7 @@ Downloads all attachments (or filtered by pattern) (mirrors the `jira_attachment
 Usage: download [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
       --output-dir <OUTPUT_DIR>  Output directory (defaults to current directory). Nothing is downloaded if a file is already there, unless `--overwrite` is passed. Attachments sharing a name each get their ID in the file name [default: .]
@@ -1788,7 +1788,7 @@ Downloads only image attachments (mirrors the `jira_attachment_images` MCP tool)
 Usage: images [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
       --output-dir <OUTPUT_DIR>  Output directory (defaults to current directory). Nothing is downloaded if a file is already there, unless `--overwrite` is passed. Images sharing a name each get their ID in the file name [default: .]
@@ -1805,7 +1805,7 @@ Lists an issue's attachments without downloading them (mirrors the `jira_attachm
 Usage: list [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -1821,7 +1821,7 @@ Uploads one or more files as attachments to an issue (mirrors the `jira_attachme
 Usage: upload <KEY> <FILES>...
 
 Arguments:
-  <KEY>       JIRA issue key (e.g., PROJ-123)
+  <KEY>       JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
   <FILES>...  Path(s) to the local file(s) to upload
 
 Options:
@@ -1853,10 +1853,10 @@ Moves issues to the backlog, out of their sprints (mirrors the `jira_backlog_add
 Usage: add [OPTIONS] --issues <ISSUES>
 
 Options:
-      --issues <ISSUES>      Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2")
-      --board-id <BOARD_ID>  Moves the issues to this board's backlog (they must be on the board)
-      --before <KEY>         Ranks the moved issues immediately before this issue (needs `--board-id`)
-      --after <KEY>          Ranks the moved issues immediately after this issue (needs `--board-id`)
+      --issues <ISSUES>      Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2"). Each may be an issue URL
+      --board-id <BOARD_ID>  Moves the issues to this board's backlog (they must be on the board). Also takes the board's URL
+      --before <KEY>         Ranks the moved issues immediately before this issue (needs `--board-id`). Also takes the issue's URL
+      --after <KEY>          Ranks the moved issues immediately after this issue (needs `--board-id`). Also takes the issue's URL
   -o, --output <OUTPUT>      Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                 Print help (see more with '--help')
 
@@ -1891,10 +1891,10 @@ Moves issues from a board's backlog onto the board (mirrors the `jira_board_add`
 Usage: add [OPTIONS] --board-id <BOARD_ID> --issues <ISSUES>
 
 Options:
-      --board-id <BOARD_ID>  Board ID
-      --issues <ISSUES>      Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2")
-      --before <KEY>         Ranks the moved issues immediately before this issue (needs `--board-id`)
-      --after <KEY>          Ranks the moved issues immediately after this issue (needs `--board-id`)
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
+      --issues <ISSUES>      Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2"). Each may be an issue URL
+      --before <KEY>         Ranks the moved issues immediately before this issue (needs `--board-id`). Also takes the issue's URL
+      --after <KEY>          Ranks the moved issues immediately after this issue (needs `--board-id`). Also takes the issue's URL
   -o, --output <OUTPUT>      Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                 Print help (see more with '--help')
 
@@ -1908,7 +1908,7 @@ Lists a board's backlog in rank order (mirrors the `jira_board_backlog` MCP tool
 Usage: backlog [OPTIONS] --board-id <BOARD_ID>
 
 Options:
-      --board-id <BOARD_ID>  Board ID
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
       --jql <JQL>            JQL filter for issues. An ORDER BY replaces the rank order
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -1924,7 +1924,7 @@ Shows a board's columns, filter, estimation and rank field (mirrors the `jira_bo
 Usage: config [OPTIONS] --board-id <BOARD_ID>
 
 Options:
-      --board-id <BOARD_ID>  Board ID
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                 Print help (see more with '--help')
 
@@ -1938,7 +1938,7 @@ Lists the epics on a board (mirrors the `jira_board_epics` MCP tool)
 Usage: epics [OPTIONS] --board-id <BOARD_ID>
 
 Options:
-      --board-id <BOARD_ID>  Board ID
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
       --done <BOOL>          List only the epics that are done (`true`) or not done (`false`); omit for all [possible values: true, false]
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -1954,7 +1954,7 @@ Lists issues on a board (mirrors the `jira_board_issues` MCP tool)
 Usage: issues [OPTIONS] --board-id <BOARD_ID>
 
 Options:
-      --board-id <BOARD_ID>  Board ID
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
       --jql <JQL>            JQL filter for issues
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
       --fields <FIELDS>      Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
@@ -2028,7 +2028,7 @@ Deletes many issues at once, permanently (mirrors the `jira_bulk_delete` MCP too
 Usage: delete [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
 
 Options:
       --jql <JQL>  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2048,7 +2048,7 @@ Edits fields on many issues at once (mirrors the `jira_bulk_edit` MCP tool)
 Usage: edit [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
 
 Options:
       --jql <JQL>                  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2073,7 +2073,7 @@ Lists the fields a set of issues can be bulk edited in (mirrors the `jira_bulk_f
 Usage: fields [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
 
 Options:
       --jql <JQL>        Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2107,7 +2107,7 @@ Transitions many issues at once (mirrors the `jira_bulk_transition` MCP tool)
 Usage: transition [OPTIONS] --transition <NAME|ID> [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
 
 Options:
       --jql <JQL>             Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2128,7 +2128,7 @@ Lists the transitions a set of issues can take in bulk (mirrors the `jira_bulk_t
 Usage: transitions [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
 
 Options:
       --jql <JQL>        Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2145,7 +2145,7 @@ Stops watching many issues at once (mirrors the `jira_bulk_unwatch` MCP tool)
 Usage: unwatch [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
 
 Options:
       --jql <JQL>  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2163,7 +2163,7 @@ Watches many issues at once (mirrors the `jira_bulk_watch` MCP tool)
 Usage: watch [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
 
 Options:
       --jql <JQL>  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2181,7 +2181,7 @@ Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool, whi
 Usage: changelog [OPTIONS] <KEYS>
 
 Arguments:
-  <KEYS>  Issue keys, comma-separated (e.g., PROJ-1 or PROJ-1,PROJ-2)
+  <KEYS>  Issue keys, comma-separated (e.g., PROJ-1 or PROJ-1,PROJ-2). Each may be an issue URL
 
 Options:
       --limit <LIMIT>    Maximum number of changelog entries per issue, 0 for unlimited (default: 50) [default: 50]
@@ -2217,7 +2217,7 @@ Adds a comment to a JIRA issue (mirrors the `jira_comment` MCP tool with `action
 Usage: add [OPTIONS] <KEY> [FILE]
 
 Arguments:
-  <KEY>   JIRA issue key (e.g., PROJ-123)
+  <KEY>   JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
@@ -2242,7 +2242,7 @@ Deletes a comment from a JIRA issue (mirrors the `jira_comment_delete` MCP tool)
 Usage: delete [OPTIONS] <KEY> <COMMENT_ID>
 
 Arguments:
-  <KEY>         JIRA issue key (e.g., PROJ-123)
+  <KEY>         JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
   <COMMENT_ID>  Comment ID to delete
 
 Options:
@@ -2260,7 +2260,7 @@ Edits an existing comment on a JIRA issue (mirrors the `jira_comment_edit` MCP t
 Usage: edit [OPTIONS] <KEY> <COMMENT_ID> [FILE]
 
 Arguments:
-  <KEY>         JIRA issue key (e.g., PROJ-123)
+  <KEY>         JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
   <COMMENT_ID>  Comment ID to edit
   [FILE]        Input file (reads from stdin if omitted or "-")
 
@@ -2288,7 +2288,7 @@ Lists comments on a JIRA issue (mirrors the `jira_comment` MCP tool with `action
 Usage: list [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -2438,7 +2438,7 @@ Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
 Usage: delete [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
       --force            Skips the confirmation prompt
@@ -2456,7 +2456,7 @@ Shows development status (linked PRs, branches, repositories) for a JIRA issue (
 Usage: dev [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
       --type <TYPE>      Data type filter [possible values: pullrequest, branch, repository]
@@ -2475,7 +2475,7 @@ Interactive fetch-edit-push cycle for a JIRA issue
 Usage: edit <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
   -h, --help  Print help
@@ -2790,7 +2790,7 @@ Adds one or more labels to a JIRA issue (mirrors the `jira_label_add` MCP tool)
 Usage: add [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
       --labels <LABELS>  Labels to add (comma-separated). JIRA labels cannot contain spaces
@@ -2806,7 +2806,7 @@ Removes one or more labels from a JIRA issue (mirrors the `jira_label_remove` MC
 Usage: remove [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
       --labels <LABELS>  Labels to remove (comma-separated)
@@ -2846,8 +2846,8 @@ Usage: create --type <TYPE> --inward <INWARD> --outward <OUTWARD>
 
 Options:
       --type <TYPE>        Link type name (e.g., "Blocks", "Clones")
-      --inward <INWARD>    Source issue key (e.g., for "Blocks": the issue doing the blocking)
-      --outward <OUTWARD>  Target issue key (e.g., for "Blocks": the issue being blocked)
+      --inward <INWARD>    Source issue key (e.g., for "Blocks": the issue doing the blocking). Also takes the issue's URL
+      --outward <OUTWARD>  Target issue key (e.g., for "Blocks": the issue being blocked). Also takes the issue's URL
   -h, --help               Print help
 
 
@@ -2860,7 +2860,7 @@ Lists links on a JIRA issue (mirrors the `jira_link_list` MCP tool)
 Usage: list [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -2876,8 +2876,8 @@ Sets or removes an issue's parent — Epic → Story or Story → Sub-task (mirr
 Usage: parent [OPTIONS] --child <CHILD>
 
 Options:
-      --parent <PARENT>  Parent issue key (e.g., the epic). Accepts `--epic` as an alias. Required unless `--remove` is given
-      --child <CHILD>    Child issue key to place under the parent. Accepts `--issue` as an alias
+      --parent <PARENT>  Parent issue key (e.g., the epic). Accepts `--epic` as an alias. Required unless `--remove` is given. Also takes the issue's URL
+      --child <CHILD>    Child issue key to place under the parent. Accepts `--issue` as an alias. Also takes the issue's URL
       --remove           Removes the child's parent instead of setting one, taking a story out of its epic. A sub-task's parent cannot be removed
   -h, --help             Print help
 
@@ -2909,7 +2909,7 @@ Adds a remote (external URL) link to a JIRA issue (mirrors the `jira_link_remote
 Usage: create [OPTIONS] --url <URL> --title <TITLE> <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
       --url <URL>                    External URL to link to
@@ -2929,7 +2929,7 @@ Deletes a remote (external URL) link from a JIRA issue (mirrors the `jira_link_r
 Usage: delete [OPTIONS] --link-id <LINK_ID> <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
       --link-id <LINK_ID>  Remote link ID to delete (from `link remote list`)
@@ -2947,7 +2947,7 @@ Lists remote (external URL) links on a JIRA issue (mirrors the `jira_link_remote
 Usage: list [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -2991,13 +2991,13 @@ Moves issues to another project, issue type or parent (mirrors the `jira_move` M
 Usage: move [OPTIONS] --project <KEY> --type <NAME|ID> [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
 
 Options:
       --jql <JQL>             Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
       --project <KEY>         Destination project key
       --type <NAME|ID>        Destination issue type, by name (any case) or ID, as the destination project offers it
-      --parent <KEY>          Destination parent issue (key or ID). Required when the type is a subtask type; makes the issues children of an epic otherwise
+      --parent <KEY>          Destination parent issue (key or ID). Required when the type is a subtask type; makes the issues children of an epic otherwise. Also takes the issue's URL
       --status-map <FROM=TO>  Moves the issues in status FROM to the destination's status TO, each a name (any case) or ID: `--status-map "In Review=In Progress"`. Can be used multiple times. FROM is a status the issues are in and the destination workflow lacks (Jira keeps a status it has), TO one of the destination workflow's. With it Jira stops sending statuses the destination lacks to its initial status, so each such status must be mapped. Subtasks that move with the issues are not mapped: one in a status the destination lacks goes to its initial status
       --field <NAME=VALUE>    Gives a value for a field the destination requires, by name (any case) or ID on its create screen: `--field "Fix versions=1.0"`. Can be used multiple times. Issues that have a value keep it. VALUE is text: JFM for a rich-text field; for a list field, comma-separated values or `[a, b]`. Select options, versions, components and other values the screen lists are named (any case) or given by ID, and sent as IDs; other values as written. A field the destination does not require is refused, since Jira ignores it. With it Jira stops inferring required field values, so give one for each required field some issue leaves empty. Subtasks that move with the issues keep their own values: Jira refuses the move if one leaves a required field empty
       --no-notify             Sends no bulk change notification email. Jira sends one by default
@@ -3016,7 +3016,7 @@ Emails people about a JIRA issue without adding a comment (mirrors the `jira_not
 Usage: notify [OPTIONS] --subject <SUBJECT> <KEY> [FILE]
 
 Arguments:
-  <KEY>   Issue key (e.g., "PROJ-123")
+  <KEY>   Issue key (e.g., "PROJ-123"). Also takes the issue's URL
   [FILE]  JFM file holding the body. Omitted, the body is read from piped stdin, or is empty when stdin is a terminal; "-" always reads stdin. An empty body sends only the subject
 
 Options:
@@ -3164,9 +3164,9 @@ Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP to
 Usage: rank [OPTIONS] --issues <ISSUES>
 
 Options:
-      --issues <ISSUES>  Comma-separated issue keys or IDs, in the order they should end up (e.g., "PROJ-1,PROJ-2")
-      --before <KEY>     Ranks the issues immediately before this issue
-      --after <KEY>      Ranks the issues immediately after this issue
+      --issues <ISSUES>  Comma-separated issue keys or IDs, in the order they should end up (e.g., "PROJ-1,PROJ-2"). Each may be an issue URL
+      --before <KEY>     Ranks the issues immediately before this issue. Also takes the issue's URL
+      --after <KEY>      Ranks the issues immediately after this issue. Also takes the issue's URL
   -o, --output <OUTPUT>  Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
@@ -3180,7 +3180,7 @@ Fetches a JIRA issue and outputs it as JFM markdown or ADF JSON (mirrors the `ji
 Usage: read [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
       --out-file <PATH>  Output file (writes to stdout if omitted)
@@ -3271,8 +3271,8 @@ Adds issues to a sprint (mirrors the `jira_sprint_add` MCP tool)
 Usage: add [OPTIONS] --sprint-id <SPRINT_ID> --issues <ISSUES>
 
 Options:
-      --sprint-id <SPRINT_ID>  Sprint ID
-      --issues <ISSUES>        Comma-separated issue keys (e.g., "PROJ-1,PROJ-2"), sent 50 per request
+      --sprint-id <SPRINT_ID>  Sprint ID. Also takes a URL with `?sprint=`
+      --issues <ISSUES>        Comma-separated issue keys (e.g., "PROJ-1,PROJ-2"), sent 50 per request. Each may be an issue URL
   -o, --output <OUTPUT>        Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                   Print help (see more with '--help')
 
@@ -3286,7 +3286,7 @@ Creates a new sprint (mirrors the `jira_sprint_create` MCP tool)
 Usage: create [OPTIONS] --board-id <BOARD_ID> --name <NAME>
 
 Options:
-      --board-id <BOARD_ID>      Board ID to create the sprint on
+      --board-id <BOARD_ID>      Board ID to create the sprint on. Also takes the board's URL
       --name <NAME>              Sprint name
       --start-date <START_DATE>  Start date (ISO 8601, e.g., "2026-05-01")
       --end-date <END_DATE>      End date (ISO 8601, e.g., "2026-05-14")
@@ -3303,7 +3303,7 @@ Deletes a sprint (mirrors the `jira_sprint_delete` MCP tool)
 Usage: delete [OPTIONS] --sprint-id <SPRINT_ID>
 
 Options:
-      --sprint-id <SPRINT_ID>  Sprint ID
+      --sprint-id <SPRINT_ID>  Sprint ID. Also takes a URL with `?sprint=`
       --force                  Skips the confirmation prompt
       --dry-run                Prints what would be deleted without making any API calls
   -h, --help                   Print help
@@ -3318,7 +3318,7 @@ Lists issues in a sprint (mirrors the `jira_sprint_issues` MCP tool)
 Usage: issues [OPTIONS] --sprint-id <SPRINT_ID>
 
 Options:
-      --sprint-id <SPRINT_ID>  Sprint ID
+      --sprint-id <SPRINT_ID>  Sprint ID. Also takes a URL with `?sprint=`
       --jql <JQL>              JQL filter for issues
       --limit <LIMIT>          Maximum number of results, 0 for unlimited (default: 50) [default: 50]
       --fields <FIELDS>        Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
@@ -3335,7 +3335,7 @@ Lists sprints for a board (mirrors the `jira_sprint_list` MCP tool)
 Usage: list [OPTIONS] --board-id <BOARD_ID>
 
 Options:
-      --board-id <BOARD_ID>  Board ID
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
       --state <STATE>        Filter by sprint state: `active`, `future` or `closed`, or a comma-separated list (e.g. `active,future`)
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -3351,7 +3351,7 @@ Shows one sprint (mirrors the `jira_sprint_read` MCP tool)
 Usage: read [OPTIONS] --sprint-id <SPRINT_ID>
 
 Options:
-      --sprint-id <SPRINT_ID>  Sprint ID
+      --sprint-id <SPRINT_ID>  Sprint ID. Also takes a URL with `?sprint=`
   -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                   Print help (see more with '--help')
 
@@ -3365,7 +3365,7 @@ Updates an existing sprint (mirrors the `jira_sprint_update` MCP tool)
 Usage: update [OPTIONS] --sprint-id <SPRINT_ID>
 
 Options:
-      --sprint-id <SPRINT_ID>    Sprint ID
+      --sprint-id <SPRINT_ID>    Sprint ID. Also takes a URL with `?sprint=`
       --name <NAME>              New sprint name
       --state <STATE>            New state (e.g., "active", "closed")
       --start-date <START_DATE>  New start date (ISO 8601)
@@ -3400,7 +3400,7 @@ Executes a workflow transition on a JIRA issue (mirrors the `jira_transition` MC
 Usage: execute [OPTIONS] <KEY> <TRANSITION>
 
 Arguments:
-  <KEY>         JIRA issue key (e.g., PROJ-123)
+  <KEY>         JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
   <TRANSITION>  Transition name or ID to execute
 
 Options:
@@ -3429,7 +3429,7 @@ Lists workflow transitions available from the issue's current status (mirrors th
 Usage: list [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -3463,7 +3463,7 @@ Lists the users who can be assigned an issue, or new issues in one or more proje
 Usage: assignable [OPTIONS] <--issue <KEY>|--project <KEY>>
 
 Options:
-      --issue <KEY>      The issue to assign (e.g. `PROJ-123`)
+      --issue <KEY>      The issue to assign (e.g. `PROJ-123`). Also takes the issue's URL
       --project <KEY>    The project of a new issue, by key (case-sensitive). Several comma-separated keys list the users who can be assigned issues in those projects
       --query <QUERY>    Search text, matched like `jira user search`'s. Without it, every assignable user is listed
       --account-id <ID>  Checks one account: it is listed only if it can be assigned. This is how to check an app account, which Jira leaves out of the list. On Server/Data Center, give a user name
@@ -3730,7 +3730,7 @@ Adds your vote to an issue (mirrors the `jira_vote_add` MCP tool)
 Usage: add <KEY>
 
 Arguments:
-  <KEY>  Issue key (e.g., "PROJ-123")
+  <KEY>  Issue key (e.g., "PROJ-123"). Also takes the issue's URL
 
 Options:
   -h, --help  Print help
@@ -3745,7 +3745,7 @@ Shows an issue's vote count, whether you have voted, and the voters you may see 
 Usage: list [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  Issue key (e.g., "PROJ-123")
+  <KEY>  Issue key (e.g., "PROJ-123"). Also takes the issue's URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -3761,7 +3761,7 @@ Withdraws your vote from an issue (mirrors the `jira_vote_remove` MCP tool)
 Usage: remove [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  Issue key (e.g., "PROJ-123")
+  <KEY>  Issue key (e.g., "PROJ-123"). Also takes the issue's URL
 
 Options:
       --force    Skips the confirmation prompt
@@ -3796,7 +3796,7 @@ Adds a user as a watcher on an issue (mirrors the `jira_watcher_add` MCP tool)
 Usage: add --user <USER> <KEY>
 
 Arguments:
-  <KEY>  Issue key (e.g., "PROJ-123")
+  <KEY>  Issue key (e.g., "PROJ-123"). Also takes the issue's URL
 
 Options:
       --user <USER>  Account ID of the user to add, or on Server/Data Center their user name (not a display name or email: `jira user search` finds one)
@@ -3812,7 +3812,7 @@ Lists current watchers on an issue (mirrors the `jira_watcher_list` MCP tool)
 Usage: list [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  Issue key (e.g., "PROJ-123")
+  <KEY>  Issue key (e.g., "PROJ-123"). Also takes the issue's URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -3828,7 +3828,7 @@ Removes a user from watchers on an issue (mirrors the `jira_watcher_remove` MCP 
 Usage: remove [OPTIONS] --user <USER> <KEY>
 
 Arguments:
-  <KEY>  Issue key (e.g., "PROJ-123")
+  <KEY>  Issue key (e.g., "PROJ-123"). Also takes the issue's URL
 
 Options:
       --user <USER>  Account ID of the user to remove, or on Server/Data Center their user name (not a display name or email: `jira user search` finds one)
@@ -3865,7 +3865,7 @@ Adds a worklog entry to a JIRA issue (mirrors the `jira_worklog_add` MCP tool)
 Usage: add [OPTIONS] --time-spent <TIME_SPENT> <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
       --time-spent <TIME_SPENT>
@@ -3901,7 +3901,7 @@ Deletes a worklog entry from a JIRA issue (mirrors the `jira_worklog_delete` MCP
 Usage: delete [OPTIONS] <KEY> <WORKLOG_ID>
 
 Arguments:
-  <KEY>         JIRA issue key (e.g., PROJ-123)
+  <KEY>         JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
   <WORKLOG_ID>  Worklog ID to delete (from `worklog list`)
 
 Options:
@@ -3930,7 +3930,7 @@ Edits a worklog entry on a JIRA issue (mirrors the `jira_worklog_update` MCP too
 Usage: edit [OPTIONS] <KEY> <WORKLOG_ID>
 
 Arguments:
-  <KEY>         JIRA issue key (e.g., PROJ-123)
+  <KEY>         JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
   <WORKLOG_ID>  Worklog ID to edit (from `worklog list`)
 
 Options:
@@ -3967,7 +3967,7 @@ Lists worklogs on a JIRA issue (mirrors the `jira_worklog_list` MCP tool)
 Usage: list [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  JIRA issue key (e.g., PROJ-123)
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 50) [default: 50]
@@ -3984,7 +3984,7 @@ Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
 Usage: write [OPTIONS] <KEY> [FILE]
 
 Arguments:
-  <KEY>   JIRA issue key (e.g., PROJ-123)
+  <KEY>   JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
   [FILE]  Input file (reads from stdin if omitted or "-"). Pass `--no-content`, or omit when `--assignee`/`--reporter`/`--set-field` is supplied alone, to leave the description untouched
 
 Options:

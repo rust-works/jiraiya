@@ -4,11 +4,13 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::cli::atlassian::helpers::{create_client, run_jira_edit};
+use crate::cli::atlassian::pasted_url;
 
 /// Interactive fetch-edit-push cycle for a JIRA issue.
 #[derive(Parser)]
 pub struct EditCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 }
 

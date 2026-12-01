@@ -10,6 +10,7 @@ use crate::atlassian::jira_types::RankPosition;
 use crate::cli::atlassian::format::OutputFormat;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results, RankArgs};
+use crate::cli::atlassian::pasted_url;
 
 /// Manages the JIRA Software backlog.
 #[derive(Parser)]
@@ -41,12 +42,13 @@ impl BacklogCommand {
 /// With it, they move to that board's backlog and can be ranked there.
 #[derive(Parser)]
 pub struct AddCommand {
-    /// Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2").
-    #[arg(long)]
+    /// Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2"). Each may be an issue URL.
+    #[arg(long, value_parser = pasted_url::issue_keys)]
     pub issues: String,
 
     /// Moves the issues to this board's backlog (they must be on the board).
-    #[arg(long)]
+    /// Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
     pub board_id: Option<u64>,
 
     /// Where to rank the moved issues (needs `--board-id`).

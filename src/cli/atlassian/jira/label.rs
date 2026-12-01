@@ -15,6 +15,7 @@ use crate::atlassian::jira_label::{
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Adds or removes labels on a JIRA issue incrementally.
@@ -65,7 +66,8 @@ fn require_addable_labels(labels: &[String]) -> Result<()> {
 /// ones are sent.
 #[derive(Parser)]
 pub struct AddCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Labels to add (comma-separated). JIRA labels cannot contain spaces.
@@ -102,7 +104,8 @@ impl AddCommand {
 /// Prompts for confirmation unless `--force`.
 #[derive(Parser)]
 pub struct RemoveCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Labels to remove (comma-separated).

@@ -10,6 +10,7 @@ use crate::atlassian::jira_types::{named_by_user_name, JiraVotes};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Reads, adds and withdraws your vote on a JIRA issue.
@@ -45,7 +46,8 @@ impl VoteCommand {
 /// Shows an issue's votes.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// Issue key (e.g., "PROJ-123").
+    /// Issue key (e.g., "PROJ-123"). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Output format.
@@ -78,7 +80,8 @@ async fn run_list(
 /// Adds your vote to an issue.
 #[derive(Parser)]
 pub struct AddCommand {
-    /// Issue key (e.g., "PROJ-123").
+    /// Issue key (e.g., "PROJ-123"). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 }
 
@@ -110,7 +113,8 @@ async fn run_add(
 /// Withdraws your vote from an issue.
 #[derive(Parser)]
 pub struct RemoveCommand {
-    /// Issue key (e.g., "PROJ-123").
+    /// Issue key (e.g., "PROJ-123"). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Skips the confirmation prompt.

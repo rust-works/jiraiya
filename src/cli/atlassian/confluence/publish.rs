@@ -8,6 +8,7 @@ use clap::Parser;
 use crate::atlassian::confluence_api::{ConfluenceApi, PUBLISH_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Publishes a Confluence draft that has never been published, as version 1.
@@ -17,7 +18,8 @@ use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome}
 /// a change made through the API can leave the editor's draft out of date.
 #[derive(Parser)]
 pub struct PublishCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
     /// Skips the confirmation prompt.

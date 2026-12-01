@@ -12,6 +12,7 @@ use crate::atlassian::jira_types::JiraAttachment;
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::download::{ensure_nothing_overwritten, save_download, unwritten_destination};
 use crate::utils::path::attachment_destinations;
@@ -64,7 +65,8 @@ impl AttachmentCommand {
 /// Lists an issue's attachments without downloading them.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Output format.
@@ -133,7 +135,8 @@ fn format_attachment_table(attachments: &[JiraAttachment]) -> String {
 /// Uploads one or more files as attachments to an issue.
 #[derive(Parser)]
 pub struct UploadCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Path(s) to the local file(s) to upload.
@@ -238,7 +241,8 @@ fn format_delete_prompt(attachment_id: &str) -> String {
 /// Downloads all attachments for an issue.
 #[derive(Parser)]
 pub struct DownloadCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Output directory (defaults to current directory). Nothing is downloaded
@@ -296,7 +300,8 @@ async fn run_download(
 /// Downloads only image attachments for an issue.
 #[derive(Parser)]
 pub struct ImagesCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// Output directory (defaults to current directory). Nothing is downloaded

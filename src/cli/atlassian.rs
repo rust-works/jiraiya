@@ -7,6 +7,7 @@ pub(crate) mod edit_session;
 pub(crate) mod format;
 pub(crate) mod helpers;
 pub mod jira;
+pub(crate) mod pasted_url;
 
 use clap::Args;
 
