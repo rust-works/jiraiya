@@ -88,8 +88,10 @@ pub enum JiraSubcommands {
     /// assigned the issue (an app account is found too); an account ID, sent
     /// as written; `me`; `none`, which unassigns the issue; or `default`, the
     /// project's default assignee. A name or email that several users match
-    /// is refused, with each of them listed. `--dry-run` looks the user up
-    /// and shows the request without sending it. Jira Cloud only.
+    /// is refused, with each of them listed. `--dry-run` shows the request
+    /// without sending it: it looks up a name, email or `me`, but with an
+    /// account ID, `none` or `default` it checks nothing, not even that the
+    /// issue exists. Jira Cloud only.
     Assign(assign::AssignCommand),
     /// Manages comments on a JIRA issue.
     Comment(comment::CommentCommand),

@@ -96,8 +96,11 @@ impl JiraAssignment {
 }
 
 /// What to do when a name or email matches no single user who can be
-/// assigned the issue.
-const OTHERWISE: &str = "Give their email or account ID instead";
+/// assigned the issue. Jira hides some email addresses, and one it hides
+/// cannot be matched, so the account ID is what always works.
+const OTHERWISE: &str = "Give their account ID instead (`jira user search`, MCP \
+     `jira_user_search`, finds it): a display name or email must match in full, and an email \
+     only matches where Jira shows it to you";
 
 impl AtlassianClient {
     /// Resolves `who` (a display name, email, account ID, `me`, `none` or
@@ -314,7 +317,9 @@ mod tests {
             err,
             "assignee `Nobody Here` matches 0 active users who can be assigned PROJ-1, so it \
              cannot be applied; `jira user assignable --issue PROJ-1` (`jira_user_assignable`) \
-             lists them. Give their email or account ID instead"
+             lists them. Give their account ID instead (`jira user search`, MCP \
+             `jira_user_search`, finds it): a display name or email must match in full, and an \
+             email only matches where Jira shows it to you"
         );
     }
 
@@ -339,24 +344,25 @@ mod tests {
             .to_string();
         assert_eq!(
             err,
-            "assignee `Sam` matches 2 active users who can be assigned PROJ-1, so it cannot be \
-             applied: Sam <sam@example.com>, account ID sam-1; sam, account ID sam-2; `jira user \
-             assignable --issue PROJ-1` (`jira_user_assignable`) lists them. Give their email or \
-             account ID instead"
+            format!(
+                "assignee `Sam` matches 2 active users who can be assigned PROJ-1, so it cannot \
+                 be applied. The matches: Sam <sam@example.com> (account ID sam-1); sam \
+                 (account ID sam-2). {OTHERWISE}"
+            )
         );
         let requests = server.received_requests().await.unwrap();
         assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
     }
 
     #[tokio::test]
-    async fn a_shared_email_lists_a_candidate_without_a_name() {
+    async fn a_shared_email_lists_a_candidate_without_a_name_or_shown_email() {
         let server = MockServer::start().await;
         mount_assignable(
             &server,
             "sam@example.com",
             serde_json::json!([
-                {"accountId": "sam-1", "displayName": "Sam", "active": true,
-                 "emailAddress": "sam@example.com"},
+                {"accountId": "sam-1", "displayName": "sam@example.com", "active": true,
+                 "emailAddress": ""},
                 {"accountId": "sam-2", "active": true, "emailAddress": "SAM@example.com"}
             ]),
         )
@@ -368,9 +374,35 @@ mod tests {
             .to_string();
         assert!(
             err.contains(
-                "applied: Sam <sam@example.com>, account ID sam-1; (no name) \
-                 <SAM@example.com>, account ID sam-2; `jira user"
+                "The matches: sam@example.com (account ID sam-1); (no name) <SAM@example.com> \
+                 (account ID sam-2). Give"
             ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_user_whose_email_jira_hides_is_not_matched_by_it() {
+        // Jira finds the user by the email but does not return it, so there
+        // is nothing to tell this match from a partial one.
+        let server = MockServer::start().await;
+        let found = serde_json::json!([
+            {"accountId": ALICE, "displayName": "Alice Example", "active": true}
+        ]);
+        mount_assignable(&server, "alice@example.com", found.clone()).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(found))
+            .mount(&server)
+            .await;
+        let err = cloud(&server)
+            .resolve_assignment("PROJ-1", "alice@example.com")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matches 0 active users"), "{err}");
+        assert!(
+            err.ends_with("only matches where Jira shows it to you"),
             "{err}"
         );
     }

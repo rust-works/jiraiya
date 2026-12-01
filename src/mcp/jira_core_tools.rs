@@ -1845,7 +1845,8 @@ impl JiraiyaServer {
                        accept an `accountId` (use the empty string `\"\"` to clear, where the \
                        project allows it; `\"-1\"` assigns automatically, for `assignee` only); \
                        call `jira_user_assignable` (the users this issue can be assigned) or \
-                       `jira_user_search` first if you only have a name or email. `fields` is an escape hatch — a map of canonical \
+                       `jira_user_search` first if you only have a name or email, or use \
+                       `jira_assign` to change only the assignee by name or email. `fields` is an escape hatch — a map of canonical \
                        JIRA field id to its API JSON value (e.g. `{\"priority\": {\"name\": \
                        \"High\"}}`) — for fields without a typed parameter. String values \
                        targeting rich-text custom fields (e.g. Acceptance Criteria) are \
