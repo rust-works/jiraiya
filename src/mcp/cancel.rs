@@ -836,6 +836,21 @@ mod server_tests {
         assert!(waited.is_ok(), "{endpoint} was not asked {count} times");
     }
 
+    /// Finds the invocation record of a `tool` call, made from now on, that
+    /// sends a request to `url`.
+    fn next_invocation<'a>(tool: &'a str, url: &'a str) -> impl Fn() -> Option<LogRecord> + 'a {
+        // Calls an earlier test made to a site on the same port.
+        let earlier: HashSet<String> = invocations_of(tool, url)
+            .into_iter()
+            .map(|r| r.invocation_id)
+            .collect();
+        move || {
+            invocations_of(tool, url)
+                .into_iter()
+                .find(|r| !earlier.contains(&r.invocation_id))
+        }
+    }
+
     /// Calls `tool` and cancels it once `site` has had `count` requests for
     /// `endpoint`. Returns the call's invocation record, having checked that
     /// no request reaches the site, or the request log, after the cancel. An
@@ -849,16 +864,7 @@ mod server_tests {
         count: usize,
     ) -> LogRecord {
         let url = format!("{}/", site.uri());
-        // Calls an earlier test made to a site on the same port.
-        let earlier: HashSet<String> = invocations_of(tool, &url)
-            .into_iter()
-            .map(|r| r.invocation_id)
-            .collect();
-        let this_call = || {
-            invocations_of(tool, &url)
-                .into_iter()
-                .find(|r| !earlier.contains(&r.invocation_id))
-        };
+        let this_call = next_invocation(tool, &url);
         let (client, _server) = Box::pin(connect(ProgressClient::default())).await;
         tokio::select! {
             result = client.call_tool(call(tool, arguments)) => {
@@ -1176,7 +1182,7 @@ mod server_tests {
             "GET",
             endpoint,
             json!({"transitions": [{"id": "31", "name": "Done"}]}),
-            PAGE * 3,
+            PAGE * 5,
         )
         .await;
         Mock::given(method("POST"))
@@ -1185,6 +1191,8 @@ mod server_tests {
             .expect(1)
             .mount(&site)
             .await;
+        let url = format!("{}{endpoint}", site.uri());
+        let this_call = next_invocation("jira_transition", &url);
         let (client, _server) = Box::pin(connect(ProgressClient::default())).await;
         let params = call(
             "jira_transition",
@@ -1195,10 +1203,8 @@ mod server_tests {
             () = asked(&site, endpoint, 1) => {}
         }
         asked(&site, endpoint, 2).await;
-        let url = format!("{}{endpoint}", site.uri());
-        until("the invocation record", || {
-            invocation_of("jira_transition", &url).is_some()
-        })
-        .await;
+        until("the invocation record", || this_call().is_some()).await;
+        // Recorded as cancelled, so the cancel arrived before the call ended.
+        assert_eq!(this_call().unwrap().exit_code, Some(130));
     }
 }
