@@ -21,6 +21,7 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::document::content_item_to_document;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
+use crate::request_log;
 use crate::utils::download::{holds_a_file, replace_file, unwritten_destination};
 use crate::utils::path::{attachment_destinations, id_component};
 
@@ -717,7 +718,7 @@ fn spawn_download(
     let task_parent = task.parent_id.clone();
     let rel_path = relative_path.to_string();
 
-    handles.push(tokio::spawn(async move {
+    let work = async move {
         let Ok(_permit) = sem_clone.acquire().await else {
             return;
         };
@@ -745,7 +746,9 @@ fn spawn_download(
                 },
             );
         }
-    }));
+    };
+    // Its HTTP stays linked to the invocation (rust-works/jiraiya#406).
+    handles.push(tokio::spawn(request_log::with_current_context(work)));
 }
 
 /// Spawns a task that downloads whichever attachments of an already downloaded
@@ -768,7 +771,7 @@ fn spawn_attachment_restore(
     let log_entries = Arc::clone(log_entries);
     let (id, title, dir) = (task.id.clone(), task.title.clone(), task.dir.clone());
 
-    handles.push(tokio::spawn(async move {
+    let work = async move {
         let Ok(_permit) = semaphore.acquire().await else {
             return;
         };
@@ -786,7 +789,9 @@ fn spawn_attachment_restore(
         stats
             .attachments_failed
             .fetch_add(failures, Ordering::Relaxed);
-    }));
+    };
+    // Its HTTP stays linked to the invocation (rust-works/jiraiya#406).
+    handles.push(tokio::spawn(request_log::with_current_context(work)));
 }
 
 /// Downloads a single page or blog post. Returns true if successfully recorded
@@ -3157,6 +3162,64 @@ mod tests {
         let requests = requested(&server).await;
         assert_eq!(times(&requests, BLOG_PATH), 1, "{requests:?}");
         assert_eq!(times(&requests, BLOG_ATTACHMENTS_PATH), 1, "{requests:?}");
+    }
+
+    /// Both kinds of download task (a fresh download, and a resumed one that
+    /// only restores a missing attachment) link the HTTP they send to the
+    /// invocation that started them (rust-works/jiraiya#406).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_tasks_link_their_requests_to_the_invocation() {
+        use crate::request_log::{test_sink, RequestLogContext, CTX};
+
+        let server = wiremock::MockServer::start().await;
+        mock_blog_post(&server).await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let mut params = blog_params(temp.path(), server.uri());
+        let fresh = RequestLogContext::mcp("confluence_download");
+        let fresh_id = fresh.invocation_id.clone();
+        CTX.scope(fresh, run_download(&api, &params)).await.unwrap();
+
+        params.resume = true;
+        std::fs::remove_file(temp.path().join(BLOG_ATTACHMENT)).unwrap();
+        let resumed = RequestLogContext::mcp("confluence_download");
+        let resumed_id = resumed.invocation_id.clone();
+        CTX.scope(resumed, run_download(&api, &params))
+            .await
+            .unwrap();
+
+        let paths = |id: &str| -> Vec<String> {
+            test_sink::records_for(id)
+                .iter()
+                .filter_map(|record| record.url.as_deref())
+                .map(|url| url.trim_start_matches(&server.uri()).to_string())
+                .collect()
+        };
+        let (fresh, resumed) = (paths(&fresh_id), paths(&resumed_id));
+        // The download task fetches the body and the attachments.
+        assert!(
+            fresh.iter().any(|p| p.starts_with(BLOG_ATTACHMENTS_PATH)),
+            "{fresh:?}"
+        );
+        assert!(fresh.iter().any(|p| p.ends_with("/a.txt")), "{fresh:?}");
+        // The restore task fetches the list and the missing attachment.
+        assert!(
+            resumed.iter().any(|p| p.starts_with(BLOG_ATTACHMENTS_PATH)),
+            "{resumed:?}"
+        );
+        assert!(resumed.iter().any(|p| p.ends_with("/a.txt")), "{resumed:?}");
+        // Nothing the site received went unlinked.
+        let mut received: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| request.url[url::Position::BeforePath..].to_string())
+            .collect();
+        let mut logged = [fresh, resumed].concat();
+        received.sort();
+        logged.sort();
+        assert_eq!(logged, received);
     }
 
     #[tokio::test]

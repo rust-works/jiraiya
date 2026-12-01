@@ -276,6 +276,21 @@ pub fn current_context() -> RequestLogContext {
     RequestLogContext::default()
 }
 
+/// Runs `future` in the context active where this is called, for work handed
+/// to another task.
+///
+/// [`CTX`] is task-local, so a task started with `tokio::spawn` does not
+/// inherit it, and the HTTP it sends would not be linked to the MCP tool call
+/// that caused it (rust-works/jiraiya#406). Wrap the spawned future:
+/// `tokio::spawn(request_log::with_current_context(async move { … }))`. This
+/// is a plain function, not `async`, so the context is resolved on the
+/// spawning task, not when the new task first polls the future.
+pub fn with_current_context<F: std::future::Future>(
+    future: F,
+) -> tokio::task::futures::TaskLocalFuture<RequestLogContext, F> {
+    CTX.scope(current_context(), future)
+}
+
 /// Whether logging is disabled entirely (`JIRAIYA_LOG_DISABLE=1`).
 pub fn disabled() -> bool {
     disabled_with(&SystemEnv)
@@ -385,6 +400,18 @@ pub(crate) mod test_sink {
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|entry| entry.invocation_id == invocation_id)
+            .cloned()
+            .collect()
+    }
+
+    /// The records written so far that `keep` accepts, in order, whatever
+    /// invocation each was linked to.
+    pub(crate) fn records_matching(keep: impl Fn(&LogRecord) -> bool) -> Vec<LogRecord> {
+        RECORDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|entry| keep(entry))
             .cloned()
             .collect()
     }
@@ -2568,6 +2595,29 @@ mod tests {
         );
         assert!(result.is_err(), "a failing rewrite surfaces as an error");
         let _ = std::fs::remove_dir(&tmp);
+    }
+
+    // --- rust-works/jiraiya#406: work handed to another task keeps the context ---
+
+    /// The context is the one where `with_current_context` is called, not the
+    /// one (if any) where its future is polled, which for a spawned task has
+    /// no `CTX` at all.
+    #[tokio::test]
+    async fn with_current_context_keeps_the_callers_context() {
+        let ctx = RequestLogContext::mcp("carry-test");
+        let id = ctx.invocation_id.clone();
+        let carried = CTX.sync_scope(ctx, || {
+            with_current_context(async { current_context().invocation_id })
+        });
+        assert!(CTX.try_with(|_| ()).is_err(), "awaited outside any scope");
+        assert_eq!(carried.await, id);
+
+        let other = RequestLogContext::mcp("other");
+        let carried = CTX.sync_scope(RequestLogContext::mcp("carry-test"), || {
+            with_current_context(async { current_context().mcp_tool })
+        });
+        let tool = CTX.scope(other, carried).await;
+        assert_eq!(tool.as_deref(), Some("carry-test"));
     }
 
     // --- rust-works/jiraiya#225: unit tests never write the on-disk log ---
