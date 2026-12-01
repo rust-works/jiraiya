@@ -875,6 +875,13 @@ Where the delete would be refused (a trashed item without `purge`, a draft
 without `draft`, `draft` on anything else, or a folder that is not current),
 the dry run fails with `Deleting page 12345 would be refused` and the reason.
 
+The dry runs of `jira_link_remove` and `jira_link_remote_delete` read the link
+and add an `outcome` that names it
+(`outcome: Link 10001 (PROJ-1 blocks PROJ-2) would be removed.`). A link that
+does not exist fails the dry run (`Link 99999 does not exist, or you cannot
+see it, so nothing was removed`), as a `keys` entry that names no issue fails
+the dry run of `jira_bulk_delete`.
+
 A clone creates several issues and links, so the dry run of `jira_clone`
 returns `dry_run: true` and a list of `clones` instead: each issue it would
 create, with its `original`, the `create` request (`method`, `path` and
@@ -893,7 +900,9 @@ where that call would fail before writing. These read from the site:
 | `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen |
 | `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                   |
 | `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names     |
-| `jira_bulk_delete`            | the issues `jql` matches                                                                                                                            |
+| `jira_link_remove`            | the link, to name it                                                                                                                                |
+| `jira_link_remote_delete`     | the remote link, to name it                                                                                                                         |
+| `jira_bulk_delete`            | the issues `jql` matches, or the issues `keys` names, to refuse a key that names none; their sub-tasks                                              |
 | `jira_bulk_watch`             | the issues `jql` matches                                                                                                                            |
 | `jira_bulk_unwatch`           | the issues `jql` matches                                                                                                                            |
 | `confluence_create`           | the space; the pages that may hold the title; the parent                                                                                            |
