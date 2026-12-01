@@ -1,0 +1,262 @@
+//! Whether a write would leave a stored ADF body as it is.
+//!
+//! A document read from Jira or Confluence and written back unchanged converts
+//! to the ADF the server already holds, apart from what the server keeps for
+//! itself and JFM does not carry. [`same_body`] compares the two with those
+//! differences set aside, so a write can skip an update that would change
+//! nothing but the version number.
+//!
+//! It errs towards "changed": anything not listed in [`normalize`] counts, so a
+//! real edit is never mistaken for none.
+
+use serde_json::{Map, Value};
+
+use crate::atlassian::adf::AdfDocument;
+
+/// Whether writing `written` would store the body `stored` already holds.
+///
+/// Set aside on both sides:
+///
+/// - attributes whose names start `__`, which Atlassian's editors add for
+///   their own use and JFM does not carry;
+/// - `_parentId` in a macro's `macroParams`, the ID of the content holding the
+///   macro, which Confluence fills in;
+/// - a `localId` that is empty, and any attribute that is `null`;
+/// - an empty `attrs` object or `marks` list, which say the same as none;
+/// - the order of a node's marks, which are a set.
+pub(crate) fn same_body(written: &AdfDocument, stored: &Value) -> bool {
+    // A document that cannot be serialized is not skipped.
+    serde_json::to_value(written).is_ok_and(|written| normalize(&written) == normalize(stored))
+}
+
+/// `value` with what [`same_body`] sets aside removed, and marks in a fixed
+/// order.
+fn normalize(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(normalize_object(map, false)),
+        Value::Array(items) => Value::Array(items.iter().map(normalize).collect()),
+        other => other.clone(),
+    }
+}
+
+/// [`normalize`] for an object; `in_macro_params` says it is a macro's
+/// `macroParams`.
+fn normalize_object(map: &Map<String, Value>, in_macro_params: bool) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (key, value) in map {
+        if is_set_aside(key, value, in_macro_params) {
+            continue;
+        }
+        let value = match (key.as_str(), value) {
+            ("macroParams", Value::Object(params)) => Value::Object(normalize_object(params, true)),
+            ("marks", Value::Array(marks)) => Value::Array(sorted_marks(marks)),
+            _ => normalize(value),
+        };
+        let empty = match (key.as_str(), &value) {
+            ("attrs", Value::Object(attrs)) => attrs.is_empty(),
+            ("marks", Value::Array(marks)) => marks.is_empty(),
+            _ => false,
+        };
+        if !empty {
+            out.insert(key.clone(), value);
+        }
+    }
+    out
+}
+
+/// Whether the member `key: value` is one [`same_body`] ignores.
+fn is_set_aside(key: &str, value: &Value, in_macro_params: bool) -> bool {
+    key.starts_with("__")
+        || (in_macro_params && key == "_parentId")
+        || value.is_null()
+        || (key == "localId" && value.as_str().is_some_and(str::is_empty))
+}
+
+/// `marks`, normalized and in the order of their JSON text.
+fn sorted_marks(marks: &[Value]) -> Vec<Value> {
+    let mut keyed: Vec<(String, Value)> = marks
+        .iter()
+        .map(|mark| {
+            let mark = normalize(mark);
+            (canonical(&mark), mark)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.into_iter().map(|(_, mark)| mark).collect()
+}
+
+/// JSON text of `value` with every object's keys in order, whatever order the
+/// map keeps them in.
+fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut members: Vec<(&String, &Value)> = map.iter().collect();
+            members.sort_by(|a, b| a.0.cmp(b.0));
+            let members: Vec<String> = members
+                .into_iter()
+                .map(|(key, value)| format!("{}:{}", Value::from(key.as_str()), canonical(value)))
+                .collect();
+            format!("{{{}}}", members.join(","))
+        }
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(canonical).collect();
+            format!("[{}]", items.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn doc(content: Value) -> Value {
+        json!({"version": 1, "type": "doc", "content": content})
+    }
+
+    fn adf(value: &Value) -> AdfDocument {
+        serde_json::from_value(value.clone()).unwrap()
+    }
+
+    fn paragraph(text: &str) -> Value {
+        json!({"type": "paragraph", "content": [{"type": "text", "text": text}]})
+    }
+
+    #[test]
+    fn the_same_document_is_the_same_body() {
+        let stored = doc(json!([paragraph("Hello")]));
+        assert!(same_body(&adf(&stored), &stored));
+    }
+
+    #[test]
+    fn a_document_read_from_markdown_matches_its_own_adf() {
+        let written = crate::atlassian::convert::markdown_to_adf(
+            "# Title\n\nSome **bold** and a [link](https://example.com).\n",
+        )
+        .unwrap();
+        let stored = serde_json::to_value(&written).unwrap();
+        assert!(same_body(&written, &stored));
+    }
+
+    #[test]
+    fn changed_text_is_a_change() {
+        let stored = doc(json!([paragraph("Hello")]));
+        let written = doc(json!([paragraph("Hello!")]));
+        assert!(!same_body(&adf(&written), &stored));
+    }
+
+    #[test]
+    fn an_added_block_is_a_change() {
+        let stored = doc(json!([paragraph("Hello")]));
+        let written = doc(json!([paragraph("Hello"), paragraph("More")]));
+        assert!(!same_body(&adf(&written), &stored));
+    }
+
+    #[test]
+    fn a_changed_attribute_is_a_change() {
+        let heading = |level: u8| {
+            json!({"type": "heading", "attrs": {"level": level},
+                   "content": [{"type": "text", "text": "Title"}]})
+        };
+        let stored = doc(json!([heading(1)]));
+        let written = doc(json!([heading(2)]));
+        assert!(!same_body(&adf(&written), &stored));
+    }
+
+    #[test]
+    fn an_added_mark_is_a_change() {
+        let stored = doc(json!([paragraph("Hello")]));
+        let written = doc(json!([{"type": "paragraph", "content": [
+            {"type": "text", "text": "Hello", "marks": [{"type": "strong"}]}
+        ]}]));
+        assert!(!same_body(&adf(&written), &stored));
+    }
+
+    #[test]
+    fn a_changed_local_id_is_a_change() {
+        let table = |id: &str| json!({"type": "table", "attrs": {"localId": id}, "content": []});
+        let stored = doc(json!([table("a")]));
+        let written = doc(json!([table("b")]));
+        assert!(!same_body(&adf(&written), &stored));
+    }
+
+    #[test]
+    fn an_empty_or_null_local_id_is_set_aside() {
+        let item = |local_id: Value| {
+            json!({"type": "paragraph", "attrs": {"localId": local_id},
+                   "content": [{"type": "text", "text": "Hi"}]})
+        };
+        let stored = doc(json!([item(Value::Null)]));
+        let written = doc(json!([item(json!(""))]));
+        assert!(same_body(&adf(&written), &stored));
+        assert!(same_body(&adf(&doc(json!([paragraph("Hi")]))), &stored));
+    }
+
+    #[test]
+    fn editor_attributes_are_set_aside() {
+        let media = |attrs: Value| json!({"type": "mediaSingle", "content": [{"type": "media", "attrs": attrs}]});
+        let stored = doc(json!([media(json!({
+            "id": "abc", "type": "file", "collection": "c",
+            "__fileName": "a.png", "__fileSize": 10
+        }))]));
+        let written = doc(json!([media(
+            json!({"id": "abc", "type": "file", "collection": "c"})
+        )]));
+        assert!(same_body(&adf(&written), &stored));
+    }
+
+    #[test]
+    fn a_macros_parent_id_is_set_aside_but_its_other_parameters_are_not() {
+        let toc = |params: Value| {
+            json!({"type": "extension", "attrs": {
+                "extensionKey": "toc",
+                "parameters": {"macroParams": params}
+            }})
+        };
+        let stored = doc(json!([toc(json!({
+            "_parentId": {"value": "111"}, "maxLevel": {"value": "2"}
+        }))]));
+        let written = doc(json!([toc(json!({
+            "_parentId": {"value": "222"}, "maxLevel": {"value": "2"}
+        }))]));
+        assert!(same_body(&adf(&written), &stored));
+
+        let changed = doc(json!([toc(json!({"maxLevel": {"value": "3"}}))]));
+        assert!(!same_body(&adf(&changed), &stored));
+    }
+
+    #[test]
+    fn a_parent_id_outside_macro_params_counts() {
+        let node = |id: &str| json!({"type": "extension", "attrs": {"_parentId": id}});
+        let stored = doc(json!([node("1")]));
+        let written = doc(json!([node("2")]));
+        assert!(!same_body(&adf(&written), &stored));
+    }
+
+    #[test]
+    fn mark_order_and_empty_attrs_and_marks_are_set_aside() {
+        let text = |marks: Value| {
+            json!({"type": "paragraph", "attrs": {}, "content": [
+                {"type": "text", "text": "x", "marks": marks}
+            ]})
+        };
+        let annotation = json!({"type": "annotation",
+                                "attrs": {"id": "c1", "annotationType": "inlineComment"}});
+        let stored = doc(json!([text(json!([{"type": "code"}, annotation]))]));
+        let written = doc(json!([text(json!([annotation, {"type": "code"}]))]));
+        assert!(same_body(&adf(&written), &stored));
+
+        let plain = doc(json!([{"type": "paragraph", "content": [
+            {"type": "text", "text": "x", "marks": []}
+        ]}]));
+        assert!(same_body(&adf(&doc(json!([paragraph("x")]))), &plain));
+    }
+
+    #[test]
+    fn canonical_text_ignores_key_order() {
+        let a: Value = serde_json::from_str(r#"{"b":1,"a":[{"d":null,"c":"x"}]}"#).unwrap();
+        assert_eq!(canonical(&a), r#"{"a":[{"c":"x","d":null}],"b":1}"#);
+    }
+}
