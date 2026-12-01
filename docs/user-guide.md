@@ -66,6 +66,48 @@ names the page only by its title), is refused with the forms taken. Only text
 that starts with `http://` or `https://` is read as a URL; anything else is
 used as given, as before.
 
+### Opening in the browser
+
+`jira open` and `confluence open` open an issue, or a page or blog post, in
+the web browser; `--web` on the read and search commands opens what the
+command would have output:
+
+```bash
+jiraiya jira open PROJ-123
+jiraiya confluence open 123456                       # a page or a blog post
+jiraiya jira read PROJ-1 PROJ-2 --web                # one issue search for both
+jiraiya jira search --project PROJ --status Open --web
+jiraiya jira search --filter 10000 --web             # the saved filter's search
+jiraiya confluence search --space SPACE --title Roadmap --web
+jiraiya jira open PROJ-123 --print                   # print the URL instead
+```
+
+| Command                                                                           | Opens, under the instance URL                                                                |
+|-----------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
+| `jira open KEY`, `jira read KEY --web`                                            | `/browse/KEY`                                                                                |
+| `jira read KEY KEY... --web`                                                      | `/issues/?jql=...`, the issue search for `key in (...)`                                      |
+| `jira search ... --web`                                                           | `/issues/?jql=...`, or `/issues/?filter=ID` for `--filter`                                   |
+| `confluence open ID`, `confluence read ID --web`, `confluence blog read ID --web` | `/wiki/pages/viewpage.action?pageId=ID`, which Confluence redirects to the page or blog post |
+| `confluence search ... --web`                                                     | `/wiki/search?cql=...`, the search for the CQL the command would run                         |
+
+The URL is built from the site the command uses (`--instance`, the profile or
+the configured instance), with the key, ID or query percent-encoded; no request
+is sent, so these also work with a personal access token, where Confluence's
+two addresses are `/pages/viewpage.action?pageId=ID` and
+`/dosearchsite.action?cql=...` (Server and Data Center have no `/wiki`).
+`--web` cannot be combined with the flags that shape the output
+(`--out-file`, `--format`, `--fields`, `--version`, `--limit`, `-o` and the like).
+
+The URL is opened with `open` on macOS, `xdg-open` on Linux and the other Unix
+systems, and the URL protocol handler (`rundll32 url.dll,FileProtocolHandler`)
+on Windows, each run directly with the URL as its argument, never through a
+shell. It is printed instead, one per line:
+
+- with `--print` (or its alias `--no-browser`);
+- when there is no display to open it on: in an SSH session on macOS or
+  Windows, and on Linux when neither `DISPLAY` nor `WAYLAND_DISPLAY` is set;
+- when the opener fails, after a warning.
+
 ### Limits
 
 Commands fetch as many pages of results as `--limit` needs. `--limit 0` fetches
@@ -1407,6 +1449,10 @@ These commands, and their MCP tools, work with a personal access token:
 | Filters                 | `filter show/create/update/delete` without shares or editors, `filter list --favourite`, `filter favourite/unfavourite`, `filter share list/add/remove` (and `--edit`), `filter share default` |
 | Other                   | `auth status`                                                                                                                                                                                  |
 
+`open`, `read --web` and `search --web`
+[open the browser](#opening-in-the-browser) without sending a request, so they
+work too.
+
 These are refused until each gets its Server/Data Center form:
 
 - **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `edit`,
@@ -2291,6 +2337,10 @@ Some of them answer differently there, because the v1 API does:
   trash. `--draft` (discarding a draft) is refused.
 - **Attachments.** One v1 listing serves pages and blog posts alike, and the
   download link is resolved under the instance URL, context path included.
+
+`open`, and `--web` on `read`, `blog read` and `search`,
+[open the browser](#opening-in-the-browser) without sending a request, so they
+work too.
 
 These are refused until each gets its Server/Data Center form:
 
