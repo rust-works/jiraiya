@@ -1220,7 +1220,8 @@ group (they do not exist, or the caller cannot transition them), and
 When a tool call loses part of what it was given, it says so in its result.
 What a JFM conversion drops (an image's title, the address of an image inside a
 link, and the others listed under
-[conversion warnings](specs/jfm.md#conversion-warnings)), and what Confluence
+[conversion warnings](specs/jfm.md#conversion-warnings)), `**` or `__` it leaves
+as text where they look meant as bold, what Confluence
 will change in a create's or comment's links (a link's title, an `href` it
 stores as `#`, a fragment link a comment replaces with its own address; see
 [Links](specs/jfm.md#links)), and a worklog comment
