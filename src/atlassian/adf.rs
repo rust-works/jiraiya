@@ -817,8 +817,8 @@ fn uuid_placeholder() -> String {
 /// `__fileMimeType` and `__fileSize` on a media node. They are not in the ADF
 /// schema and say nothing a reader sees. Confluence adds them to the body it
 /// returns, of an older version in particular, so the same content can come
-/// back with or without them. JFM does not carry them, and `confluence compare`
-/// does not count them as changes.
+/// back with or without them. JFM does not carry them, and neither
+/// `confluence compare` nor the check for an unchanged write counts them.
 #[must_use]
 pub fn is_editor_attr(key: &str) -> bool {
     key.starts_with("__")

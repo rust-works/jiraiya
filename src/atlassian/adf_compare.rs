@@ -3,20 +3,21 @@
 //!
 //! A document read from a server and the same document converted back from
 //! JFM differ in details that carry no content: attributes the server fills in
-//! (keys starting with `__` on a node, a mark or among its attributes, an
-//! empty, `null` or all-zero `localId`, a hard break's `text: "\n"`, a
-//! Confluence macro's `macroParams._parentId`), `null` attributes, empty
-//! `attrs`, `marks` or `content`, the order of marks and of keys, and where a
-//! run of text is split into text nodes. [`same_document`] and [`same_body`]
-//! ignore all of these, so a write can leave out a body that would not change.
-//! Values held inside an attribute (an extension's parameters) are data, and
-//! are compared as they are, apart from the order of their keys.
+//! (keys starting with `__`, [`is_editor_attr`], on a node, a mark or among
+//! its attributes, an empty, `null` or all-zero `localId`, a hard break's
+//! `text: "\n"`, a Confluence macro's `macroParams._parentId`), `null`
+//! attributes, empty `attrs`, `marks` or `content`, the order of marks and of
+//! keys, and where a run of text is split into text nodes. [`same_document`]
+//! and [`same_body`] ignore all of these, so a write can leave out a body that
+//! would not change. Values held inside an attribute (an extension's
+//! parameters) are data, and are compared as they are, apart from the order of
+//! their keys.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::adf::{is_editor_attr, AdfDocument};
 
 /// The `localId` an editor gives a node before it has a real one.
 const NIL_LOCAL_ID: &str = "00000000-0000-0000-0000-000000000000";
@@ -79,7 +80,7 @@ fn normalize_node(map: &Map<String, Value>) -> Value {
     let node_type = map.get("type").and_then(Value::as_str);
     let mut out = BTreeMap::new();
     for (key, value) in map {
-        if key.starts_with("__") || value.is_null() || (key == "localId" && is_blank(value)) {
+        if is_editor_attr(key) || value.is_null() || (key == "localId" && is_blank(value)) {
             continue;
         }
         let value = match (key.as_str(), value) {
@@ -137,7 +138,7 @@ fn without_macro_parent(parameters: &Value) -> Value {
 fn normalize_attrs(node_type: Option<&str>, attrs: &Map<String, Value>) -> Map<String, Value> {
     let mut out = BTreeMap::new();
     for (key, value) in attrs {
-        let assigned = key.starts_with("__")
+        let assigned = is_editor_attr(key)
             || value.is_null()
             || (key == "localId" && is_blank(value))
             || (node_type == Some("hardBreak") && key == "text" && value.as_str() == Some("\n"));
