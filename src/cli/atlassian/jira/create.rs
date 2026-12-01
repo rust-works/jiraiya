@@ -93,13 +93,14 @@ pub struct CreateCommand {
     /// components, versions) accept comma-separated values (`Labels=a,b,c`)
     /// or a list (`Labels=[a, b]`). A user-valued custom field takes an
     /// account ID (a list of them for a multi-user field), never a display
-    /// name.
+    /// name. A version picker takes a version's name or ID, sent as
+    /// `{"id": ...}`.
     ///
     /// NAME resolves against the project + issue-type create screen: a
     /// `customfield_<digits>` id matches first, otherwise the display name.
     /// The field must be on the create screen or the command errors listing
-    /// the accepted fields; for option fields a value outside the allowed set
-    /// is rejected up front. Run `jiraiya jira project create-meta`
+    /// the accepted fields; for option fields and version pickers a value
+    /// outside the allowed set is rejected up front. Run `jiraiya jira project create-meta`
     /// to list accepted fields, their types, and allowed values. Overrides the
     /// frontmatter `custom_fields:` entry of the same name. Setting the
     /// description this way needs an empty body, since the body is the
@@ -1047,6 +1048,86 @@ mod tests {
             serde_norway::Value::String("Unplanned".to_string()),
         );
         run_create(&client, &params).await.unwrap();
+    }
+
+    /// Mounts a create screen with two version pickers (issue #404).
+    async fn mount_version_screen(server: &wiremock::MockServer) {
+        let picker = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "schema": {
+                    "type": "version",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:version"
+                },
+                "allowedValues": [
+                    {"id": "10200", "name": "1.0"},
+                    {"id": "10201", "name": "2.0"}
+                ]
+            })
+        };
+        crate::test_support::mount_create_screen(
+            server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "customfield_30": picker("Target version"),
+                "customfield_31": picker("Found in"),
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn run_create_sets_version_pickers_by_name_or_id() {
+        // Issue #404: from a document (as a read gives the version) and from
+        // --set-field (by name), each sent by ID.
+        let server = wiremock::MockServer::start().await;
+        mount_version_screen(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {
+                    "customfield_30": {"id": "10201"},
+                    "customfield_31": {"id": "10200"}
+                }
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100",
+                    "key": "PROJ-100",
+                    "self": "https://org.atlassian.net/rest/api/3/issue/100"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let mut params = sample_params();
+        params.custom_scalars.insert(
+            "Found in".to_string(),
+            serde_norway::from_str("{id: '10200', name: '1.0', archived: false}").unwrap(),
+        );
+        params
+            .set_fields
+            .insert("Target version".to_string(), "2.0".into());
+        run_create(&client, &params).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_create_refuses_a_version_the_screen_does_not_list() {
+        let server = wiremock::MockServer::start().await;
+        mount_version_screen(&server).await;
+        // No POST is mounted: the name is refused before the create.
+        let client = mock_client(&server.uri());
+        let mut params = sample_params();
+        params
+            .set_fields
+            .insert("Target version".to_string(), "3.0".into());
+        let err = run_create(&client, &params).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("takes one of its versions"), "{msg}");
+        assert!(msg.contains("\"3.0\" is not one of its options"), "{msg}");
     }
 
     #[tokio::test]

@@ -8,6 +8,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::atlassian::jira_bulk::BulkFieldOption;
+
 /// JIRA issue data returned by `GET /rest/api/3/issue/{key}`.
 ///
 /// The [`custom_fields`](Self::custom_fields) vector is selection-gated:
@@ -137,6 +139,12 @@ pub struct EditMetaField {
     /// option before the request; see
     /// [`crate::atlassian::custom_fields`].
     pub allowed_values: Vec<String>,
+
+    /// The meta `allowedValues` that carry an ID, with their display names:
+    /// the versions a version picker offers, for one. A version picker's
+    /// value is resolved against these and sent by ID; see
+    /// [`crate::atlassian::custom_fields`]. Empty when the meta lists none.
+    pub allowed_options: Vec<BulkFieldOption>,
 
     /// Whether the screen marks the field required, so it cannot be emptied:
     /// a sub-task's `parent`, for one. `false` when the meta leaves it out.
@@ -2125,6 +2133,23 @@ impl JiraEditMetaField {
         self.allowed_values
             .iter()
             .filter_map(|v| v.value.clone().or_else(|| v.name.clone()))
+            .collect()
+    }
+
+    /// The raw `allowedValues` that carry an ID, each with its display
+    /// `value` (falling back to `name`, then to the ID).
+    pub(crate) fn allowed_options(&self) -> Vec<BulkFieldOption> {
+        self.allowed_values
+            .iter()
+            .filter_map(|v| {
+                let id = v.id.clone()?;
+                let name = v
+                    .value
+                    .clone()
+                    .or_else(|| v.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                Some(BulkFieldOption { id, name })
+            })
             .collect()
     }
 }

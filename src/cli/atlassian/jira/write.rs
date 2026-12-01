@@ -75,7 +75,9 @@ pub struct WriteCommand {
     /// fields (labels, components, versions) take comma-separated values
     /// (`Labels=a,b,c`) or a list (`Labels=[a, b]`), and a user-valued
     /// custom field takes an account ID (a list of them for a multi-user
-    /// field), never a display name. An empty VALUE clears the field.
+    /// field), never a display name. A version picker takes a version's
+    /// name or ID (sent as `{"id": ...}`); a name its edit screen does not
+    /// list is refused. An empty VALUE clears the field.
     /// Overrides values
     /// from the frontmatter `custom_fields:` map for the same name. Setting
     /// the description this way needs `--no-content` (or no FILE), since a
@@ -1346,6 +1348,63 @@ mod tests {
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("\"Carol Example\" is not an account ID"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_set_field_sets_a_version_picker_by_name_or_id() {
+        // Issue #404: a name is resolved against the edit screen's versions
+        // and the version is sent by ID.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "fields": {
+                        "customfield_30": {"name": "Target version", "schema": {
+                            "type": "version",
+                            "custom": "com.atlassian.jira.plugin.system.customfieldtypes:version"},
+                            "allowedValues": [
+                                {"id": "10200", "name": "1.0"},
+                                {"id": "10201", "name": "2.0"}
+                            ]}
+                    }
+                })),
+            )
+            .mount(&server)
+            .await;
+        for (value, id) in [("2.0", "10201"), ("10200", "10200")] {
+            let put = wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+                .and(wiremock::matchers::body_json(serde_json::json!({
+                    "fields": {"customfield_30": {"id": id}}
+                })))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let mut c = cmd("PROJ-1");
+            c.no_content = true;
+            c.set_fields = vec![format!("Target version={value}")];
+            c.execute_with_client(mock_client(&server.uri()))
+                .await
+                .unwrap();
+            drop(put);
+        }
+
+        // A name the screen does not list is refused, and nothing is sent.
+        let mut c = cmd("PROJ-1");
+        c.no_content = true;
+        c.set_fields = vec!["Target version=3.0".to_string()];
+        let err = c
+            .execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"3.0\" is not one of its options"),
             "{err:#}"
         );
     }
