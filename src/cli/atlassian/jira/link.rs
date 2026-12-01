@@ -8,7 +8,7 @@ use std::io::{self, BufRead, Write};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{JiraIssueLink, JiraLinkType, JiraRemoteIssueLink};
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -417,21 +417,13 @@ impl DeleteRemoteLinkCommand {
 /// Fetches and displays issue links.
 async fn run_list_links(client: &AtlassianClient, key: &str, output: &OutputFormat) -> Result<()> {
     let links = client.get_issue_links(key).await?;
-    if output_as(&links, output)? {
-        return Ok(());
-    }
-    print_issue_links(key, &links);
-    Ok(())
+    print_listing(&links, output, || issue_links_listing(key, &links))
 }
 
 /// Fetches and displays link types.
 async fn run_link_types(client: &AtlassianClient, output: &OutputFormat) -> Result<()> {
     let types = client.get_link_types().await?;
-    if output_as(&types, output)? {
-        return Ok(());
-    }
-    print_link_types(&types);
-    Ok(())
+    print_listing(&types, output, || link_types_listing(&types))
 }
 
 /// Creates a link between two issues.
@@ -479,86 +471,40 @@ fn format_link_direction(type_name: &str) -> &str {
     }
 }
 
-/// Prints issue links as a formatted table.
-fn print_issue_links(key: &str, links: &[JiraIssueLink]) {
-    if links.is_empty() {
-        println!("{key}: no links.");
-        return;
-    }
-
-    let id_width = links.iter().map(|l| l.id.len()).max().unwrap_or(2).max(2);
-    let type_width = links
-        .iter()
-        .map(|l| l.link_type.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let dir_width = 7; // "outward" is the longest
-    let key_width = links
-        .iter()
-        .map(|l| l.linked_issue_key.len())
-        .max()
-        .unwrap_or(3)
-        .max(3);
-
-    println!(
-        "{:<id_width$}  {:<type_width$}  {:<dir_width$}  {:<key_width$}  SUMMARY",
-        "ID", "TYPE", "DIR", "KEY"
-    );
-    let summary_sep = "-".repeat(7);
-    println!(
-        "{:<id_width$}  {:<type_width$}  {:<dir_width$}  {:<key_width$}  {summary_sep}",
-        "-".repeat(id_width),
-        "-".repeat(type_width),
-        "-".repeat(dir_width),
-        "-".repeat(key_width),
-    );
-
-    for link in links {
-        println!(
-            "{:<id_width$}  {:<type_width$}  {:<dir_width$}  {:<key_width$}  {}",
-            link.id,
-            link.link_type,
-            link.direction,
-            link.linked_issue_key,
-            link.linked_issue_summary
-        );
-    }
+/// An issue's links as a listing.
+fn issue_links_listing(key: &str, links: &[JiraIssueLink]) -> Listing {
+    let columns = [
+        Column::new("ID"),
+        Column::new("TYPE"),
+        // "outward" is the longest direction.
+        Column::new("DIR").min_width(7),
+        Column::new("KEY"),
+        Column::new("SUMMARY"),
+    ];
+    let rows = links.iter().map(|link| {
+        vec![
+            Cell::new(&link.id),
+            Cell::new(&link.link_type),
+            Cell::new(&link.direction),
+            Cell::new(&link.linked_issue_key),
+            Cell::new(&link.linked_issue_summary),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows)).empty_text(format!("{key}: no links."))
 }
 
-fn print_link_types(types: &[JiraLinkType]) {
-    if types.is_empty() {
-        println!("No link types found.");
-        return;
-    }
-
-    let id_width = types.iter().map(|t| t.id.len()).max().unwrap_or(2).max(2);
-    let name_width = types.iter().map(|t| t.name.len()).max().unwrap_or(4).max(4);
-    let inward_width = types
-        .iter()
-        .map(|t| t.inward.len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-
-    println!(
-        "{:<id_width$}  {:<name_width$}  {:<inward_width$}  OUTWARD",
-        "ID", "NAME", "INWARD"
-    );
-    let out_sep = "-".repeat(7);
-    println!(
-        "{:<id_width$}  {:<name_width$}  {:<inward_width$}  {out_sep}",
-        "-".repeat(id_width),
-        "-".repeat(name_width),
-        "-".repeat(inward_width),
-    );
-
-    for t in types {
-        println!(
-            "{:<id_width$}  {:<name_width$}  {:<inward_width$}  {}",
-            t.id, t.name, t.inward, t.outward
-        );
-    }
+/// The link types as a listing.
+fn link_types_listing(types: &[JiraLinkType]) -> Listing {
+    let rows = types.iter().map(|t| {
+        vec![
+            Cell::new(&t.id),
+            Cell::new(&t.name),
+            Cell::new(&t.inward),
+            Cell::new(&t.outward),
+        ]
+    });
+    Listing::new(Table::new(["ID", "NAME", "INWARD", "OUTWARD"]).rows(rows))
+        .empty_text("No link types found.")
 }
 
 /// Fetches and displays remote (external URL) issue links.
@@ -568,55 +514,21 @@ async fn run_list_remote_links(
     output: &OutputFormat,
 ) -> Result<()> {
     let links = client.get_remote_issue_links(key).await?;
-    if output_as(&links, output)? {
-        return Ok(());
-    }
-    print_remote_links(key, &links);
-    Ok(())
+    print_listing(&links, output, || remote_links_listing(key, &links))
 }
 
-/// Prints remote (external URL) issue links as a formatted table.
-fn print_remote_links(key: &str, links: &[JiraRemoteIssueLink]) {
-    if links.is_empty() {
-        println!("{key}: no remote links.");
-        return;
-    }
-
-    let id_width = links.iter().map(|l| l.id.len()).max().unwrap_or(2).max(2);
-    let rel_width = links
-        .iter()
-        .map(|l| l.relationship.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(12)
-        .max(12); // "RELATIONSHIP"
-    let title_width = links
-        .iter()
-        .map(|l| l.object.title.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(5)
-        .max(5); // "TITLE"
-
-    println!(
-        "{:<id_width$}  {:<rel_width$}  {:<title_width$}  URL",
-        "ID", "RELATIONSHIP", "TITLE"
-    );
-    let url_sep = "-".repeat(3);
-    println!(
-        "{:<id_width$}  {:<rel_width$}  {:<title_width$}  {url_sep}",
-        "-".repeat(id_width),
-        "-".repeat(rel_width),
-        "-".repeat(title_width),
-    );
-
-    for link in links {
-        println!(
-            "{:<id_width$}  {:<rel_width$}  {:<title_width$}  {}",
-            link.id,
-            link.relationship.as_deref().unwrap_or("-"),
-            link.object.title.as_deref().unwrap_or("-"),
-            link.object.url,
-        );
-    }
+/// An issue's remote links as a listing.
+fn remote_links_listing(key: &str, links: &[JiraRemoteIssueLink]) -> Listing {
+    let rows = links.iter().map(|link| {
+        vec![
+            Cell::new(&link.id),
+            Cell::optional(link.relationship.as_deref()),
+            Cell::optional(link.object.title.as_deref()),
+            Cell::new(&link.object.url),
+        ]
+    });
+    Listing::new(Table::new(["ID", "RELATIONSHIP", "TITLE", "URL"]).rows(rows))
+        .empty_text(format!("{key}: no remote links."))
 }
 
 #[cfg(test)]
@@ -659,17 +571,24 @@ mod tests {
     // ── print_link_types ───────────────────────────────────────────
 
     #[test]
-    fn print_types_empty() {
-        print_link_types(&[]);
+    fn link_types_listing_without_types() {
+        assert_eq!(
+            link_types_listing(&[]).table_view(),
+            "No link types found.\n"
+        );
     }
 
     #[test]
-    fn print_types_with_data() {
+    fn link_types_listing_orders_its_columns() {
         let types = vec![
             sample_link_type("1", "Blocks", "is blocked by", "blocks"),
             sample_link_type("2", "Clones", "is cloned by", "clones"),
         ];
-        print_link_types(&types);
+        assert_eq!(
+            link_types_listing(&types).csv_view(),
+            "ID,NAME,INWARD,OUTWARD\r\n1,Blocks,is blocked by,blocks\r\n\
+             2,Clones,is cloned by,clones\r\n"
+        );
     }
 
     // ── print_issue_links ───────────────────────────────────────────
@@ -691,17 +610,28 @@ mod tests {
     }
 
     #[test]
-    fn print_issue_links_empty() {
-        print_issue_links("PROJ-1", &[]);
+    fn issue_links_listing_without_links() {
+        assert_eq!(
+            issue_links_listing("PROJ-1", &[]).table_view(),
+            "PROJ-1: no links.\n"
+        );
     }
 
     #[test]
-    fn print_issue_links_with_data() {
+    fn issue_links_listing_orders_its_columns() {
         let links = vec![
             sample_link("100", "Blocks", "outward", "PROJ-2", "Blocked issue"),
             sample_link("101", "Relates", "inward", "PROJ-3", "Related issue"),
         ];
-        print_issue_links("PROJ-1", &links);
+        let listing = issue_links_listing("PROJ-1", &links);
+        assert_eq!(
+            listing.csv_view(),
+            "ID,TYPE,DIR,KEY,SUMMARY\r\n100,Blocks,outward,PROJ-2,Blocked issue\r\n\
+             101,Relates,inward,PROJ-3,Related issue\r\n"
+        );
+        assert!(listing
+            .table_view()
+            .starts_with("ID   TYPE     DIR      KEY     SUMMARY\n"));
     }
 
     // ── dispatch ───────────────────────────────────────────────────
@@ -1323,13 +1253,15 @@ mod tests {
     }
 
     #[test]
-    fn print_remote_links_empty() {
-        // Just exercises the empty-print path; no panic.
-        print_remote_links("PROJ-1", &[]);
+    fn remote_links_listing_without_links() {
+        assert_eq!(
+            remote_links_listing("PROJ-1", &[]).table_view(),
+            "PROJ-1: no remote links.\n"
+        );
     }
 
     #[test]
-    fn print_remote_links_with_data() {
+    fn remote_links_listing_orders_its_columns() {
         let links = vec![
             sample_remote_link(
                 "10001",
@@ -1346,7 +1278,12 @@ mod tests {
                 None,
             ),
         ];
-        print_remote_links("PROJ-1", &links);
+        assert_eq!(
+            remote_links_listing("PROJ-1", &links).csv_view(),
+            "ID,RELATIONSHIP,TITLE,URL\r\n\
+             10001,mentioned in,Design doc,https://example.atlassian.net/wiki/page/1\r\n\
+             10002,,,https://bitbucket.org/acme/repo/pull-requests/42\r\n"
+        );
     }
 
     #[test]

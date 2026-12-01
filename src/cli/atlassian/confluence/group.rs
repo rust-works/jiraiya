@@ -7,9 +7,8 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::ConfluenceGroupSearchResults;
-use crate::cli::atlassian::format::OutputFormat;
+use crate::cli::atlassian::format::{write_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
-use crate::cli::format::write_output;
 
 /// Confluence group operations.
 #[derive(Parser)]
@@ -67,47 +66,26 @@ impl GroupSearchCommand {
         let result = api
             .search_groups(self.query.as_deref().unwrap_or(""), self.limit)
             .await?;
-        if write_output(&result, &self.output, out)? {
-            return Ok(());
-        }
-        write_group_table(&result, out)
+        write_listing(&result, &self.output, out, || groups_listing(&result))
     }
 }
 
-/// The width of a column holding `values` under `header`, in characters.
-fn column_width<'a>(values: impl Iterator<Item = &'a str>, header: &str) -> usize {
-    values
-        .map(|v| v.chars().count())
-        .chain([header.len()])
-        .max()
-        .unwrap_or(0)
-}
-
-/// Writes group search results as a NAME / ID table.
-fn write_group_table(
-    result: &ConfluenceGroupSearchResults,
-    out: &mut (dyn Write + Send),
-) -> Result<()> {
-    if result.groups.is_empty() {
-        writeln!(out, "No groups found.")?;
-        return Ok(());
-    }
-    let name_width = column_width(result.groups.iter().map(|g| g.name.as_str()), "NAME");
-    let id_width = column_width(result.groups.iter().map(|g| g.id.as_str()), "ID");
-    writeln!(out, "{:<name_width$}  ID", "NAME")?;
-    writeln!(out, "{}  {}", "-".repeat(name_width), "-".repeat(id_width))?;
-    for group in &result.groups {
-        writeln!(out, "{:<name_width$}  {}", group.name, group.id)?;
-    }
-    if result.has_more {
-        let noun = if result.total == 1 { "group" } else { "groups" };
-        writeln!(
-            out,
-            "\nShowing the first {} {noun}; more match (raise --limit, or 0 for all).",
+/// Group search results as a listing of names and IDs.
+fn groups_listing(result: &ConfluenceGroupSearchResults) -> Listing {
+    let rows = result
+        .groups
+        .iter()
+        .map(|group| vec![Cell::new(&group.name), Cell::new(&group.id)]);
+    // The rule spans the IDs, the last column.
+    let listing = Listing::new(Table::new(["NAME", "ID"]).full_rule().rows(rows))
+        .empty_text("No groups found.");
+    let noun = if result.total == 1 { "group" } else { "groups" };
+    listing.maybe_note(result.has_more.then(|| {
+        format!(
+            "Showing the first {} {noun}; more match (raise --limit, or 0 for all).",
             result.total
-        )?;
-    }
-    Ok(())
+        )
+    }))
 }
 
 #[cfg(test)]

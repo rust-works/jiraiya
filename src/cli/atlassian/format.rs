@@ -1,19 +1,26 @@
 //! Atlassian-specific output-format helpers.
 //!
-//! The machine-readable [`OutputFormat`] enum and the generic rendering
-//! machinery (`write_output`/`output_as`, the [`JsonlSerialize`] trait, and the
-//! blanket `Vec<T>` impl) live in the shared [`crate::cli::format`] module and
-//! are re-exported here so the Atlassian command call sites are unchanged. This
-//! module adds only the [`ContentFormat`] input/output enum (JFM vs ADF) and the
-//! `JsonlSerialize` impls for Atlassian collection wrapper types.
+//! The [`OutputFormat`] enum and the serializing formats (`write_output`, the
+//! [`JsonlSerialize`] trait and the blanket `Vec<T>` impl) live in the shared
+//! [`crate::cli::format`] module and are re-exported here. This module adds the
+//! [`ContentFormat`] input/output enum (JFM vs ADF), the `JsonlSerialize` impls
+//! for Atlassian collection wrapper types, and the one renderer of `table`,
+//! `csv` and `plain`.
+//!
+//! A command writes its output with [`write_listing`] or [`print_listing`],
+//! giving the data to serialize and a [`Listing`]: the [`Table`] its three
+//! column formats show, and what `-o table` puts around it. So every command
+//! that takes `-o table` takes `csv` and `plain`, with the same columns.
 
 use std::io::Write;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::ValueEnum;
+use serde::Serialize;
 
+use crate::cli::format::write_output;
 pub use crate::cli::format::{
-    output_as, write_items_jsonl, write_scalar_jsonl, JsonlSerialize, OutputFormat,
+    write_items_jsonl, write_scalar_jsonl, Columnar, JsonlSerialize, OutputFormat,
 };
 
 use crate::atlassian::confluence_task::{ConfluenceTask, TaskPage};
@@ -44,43 +51,488 @@ pub enum ContentFormat {
     Adf,
 }
 
-/// Lays `rows` out in columns under `headers`, with a dashed rule beneath
-/// the headers and two spaces between columns. The last column is not
-/// padded. Every row has one cell per header.
-pub fn format_columns(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let widths: Vec<usize> = headers
-        .iter()
-        .enumerate()
-        .map(|(i, header)| {
-            rows.iter()
-                .map(|row| row[i].chars().count())
-                .max()
-                .unwrap_or(0)
-                .max(header.chars().count())
-        })
-        .collect();
-    let line = |cells: Vec<&str>| {
-        let last = cells.len() - 1;
-        let mut text = String::new();
-        for (i, cell) in cells.into_iter().enumerate() {
-            if i == last {
-                text.push_str(cell);
-            } else {
-                let pad = widths[i] - cell.chars().count();
-                text.push_str(cell);
-                text.push_str(&" ".repeat(pad + 2));
-            }
+/// One cell of a [`Table`]: the value `csv` and `plain` write, whole, and what
+/// `table` shows when that differs.
+#[derive(Clone, Debug, Default)]
+pub struct Cell {
+    value: String,
+    shown: Option<String>,
+}
+
+impl Cell {
+    /// A value every format shows as it is.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            shown: None,
         }
-        text.push('\n');
-        text
-    };
-    let mut table = line(headers.to_vec());
-    let rules: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
-    table.push_str(&line(rules.iter().map(String::as_str).collect()));
-    for row in rows {
-        table.push_str(&line(row.iter().map(String::as_str).collect()));
     }
-    table
+
+    /// A value that may be absent: `table` shows `-`, and `csv` and `plain`
+    /// leave the field empty.
+    pub fn optional(value: Option<impl Into<String>>) -> Self {
+        value.map_or_else(|| Self::default().shown_as("-"), Self::new)
+    }
+
+    /// A yes/no value of a column that `table` marks only where it is set.
+    pub fn mark(set: bool) -> Self {
+        if set {
+            Self::new("yes")
+        } else {
+            Self::new("no").shown_as("-")
+        }
+    }
+
+    /// Has `table` show `shown`, such as a shortened value, in place of the
+    /// value.
+    #[must_use]
+    pub fn shown_as(mut self, shown: impl Into<String>) -> Self {
+        self.shown = Some(shown.into());
+        self
+    }
+
+    /// What `table` shows.
+    fn shown(&self) -> &str {
+        self.shown.as_deref().unwrap_or(&self.value)
+    }
+}
+
+impl From<String> for Cell {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&String> for Cell {
+    fn from(value: &String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for Cell {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+/// One column of a [`Table`]. The alignment and width apply to `table` only.
+#[derive(Clone, Debug, Default)]
+pub struct Column {
+    header: String,
+    right: bool,
+    min_width: usize,
+    data_only: bool,
+}
+
+impl Column {
+    /// A left-aligned column headed `header`.
+    pub fn new(header: impl Into<String>) -> Self {
+        Self {
+            header: header.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Aligns the column, and its header, to the right.
+    #[must_use]
+    pub fn right(mut self) -> Self {
+        self.right = true;
+        self
+    }
+
+    /// Keeps the column at least `width` characters wide.
+    #[must_use]
+    pub fn min_width(mut self, width: usize) -> Self {
+        self.min_width = width;
+        self
+    }
+
+    /// Leaves the column to `csv` and `plain`, for a value that `table` shows
+    /// under its row instead (see [`Table::push_with_detail`]).
+    #[must_use]
+    pub fn data_only(mut self) -> Self {
+        self.data_only = true;
+        self
+    }
+}
+
+impl From<&str> for Column {
+    fn from(header: &str) -> Self {
+        Self::new(header)
+    }
+}
+
+/// The dashes `table` draws under the headers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Rule {
+    /// Under each column, those of the last one only as long as its header, so
+    /// a long free-text column does not draw a long line.
+    #[default]
+    Header,
+    /// Across the whole width of every column.
+    Full,
+    /// None.
+    Omitted,
+}
+
+/// One row of a [`Table`], and the lines `table` prints under it.
+#[derive(Clone, Debug, Default)]
+struct Row {
+    cells: Vec<Cell>,
+    detail: String,
+}
+
+/// Rows under named columns: what `table`, `csv` and `plain` show.
+#[derive(Clone, Debug, Default)]
+pub struct Table {
+    columns: Vec<Column>,
+    rows: Vec<Row>,
+    headerless: bool,
+    rule: Rule,
+    indent: usize,
+}
+
+impl Table {
+    /// An empty table with these columns.
+    pub fn new<C: Into<Column>>(columns: impl IntoIterator<Item = C>) -> Self {
+        Self {
+            columns: columns.into_iter().map(Into::into).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// The two-column table of one record's fields.
+    pub fn fields<N: Into<Cell>, V: Into<Cell>>(fields: impl IntoIterator<Item = (N, V)>) -> Self {
+        let mut table = Self::new(["FIELD", "VALUE"]).full_rule();
+        for (name, value) in fields {
+            table.push(vec![name.into(), value.into()]);
+        }
+        table
+    }
+
+    /// Adds a row, which has one cell per column.
+    pub fn push(&mut self, row: Vec<Cell>) {
+        self.push_with_detail(row, String::new());
+    }
+
+    /// Adds a row under which `table` prints `detail`: whole lines, each ended
+    /// by a newline. `csv` and `plain` leave it out, so a value they need has a
+    /// column.
+    pub fn push_with_detail(&mut self, cells: Vec<Cell>, detail: String) {
+        debug_assert_eq!(cells.len(), self.columns.len(), "one cell per column");
+        self.rows.push(Row { cells, detail });
+    }
+
+    /// The table with these rows added.
+    #[must_use]
+    pub fn rows(mut self, rows: impl IntoIterator<Item = Vec<Cell>>) -> Self {
+        for row in rows {
+            self.push(row);
+        }
+        self
+    }
+
+    /// Has `table` rule the whole width of the last column, too.
+    #[must_use]
+    pub fn full_rule(mut self) -> Self {
+        self.rule = Rule::Full;
+        self
+    }
+
+    /// Has `table` draw no rule under the headers.
+    #[must_use]
+    pub fn without_rule(mut self) -> Self {
+        self.rule = Rule::Omitted;
+        self
+    }
+
+    /// Has `table` show the rows alone, without headers or a rule.
+    #[must_use]
+    pub fn without_header(mut self) -> Self {
+        self.headerless = true;
+        self
+    }
+
+    /// Has `table` indent every line by `spaces`.
+    #[must_use]
+    pub fn indented(mut self, spaces: usize) -> Self {
+        self.indent = spaces;
+        self
+    }
+
+    /// The `table` form: the headers, the rule and the rows in columns two
+    /// spaces apart, widths counted in characters.
+    pub fn text(&self) -> String {
+        // Each column `table` shows, with its index and width.
+        let shown: Vec<(usize, &Column, usize)> = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| !column.data_only)
+            .map(|(i, column)| {
+                let header = (!self.headerless).then(|| column.header.chars().count());
+                let width = self
+                    .rows
+                    .iter()
+                    .map(|row| row.cells[i].shown().chars().count())
+                    .chain(header)
+                    .chain([column.min_width])
+                    .max()
+                    .unwrap_or(0);
+                (i, column, width)
+            })
+            .collect();
+        let line = |text: &mut String, cell: &dyn Fn(usize, &Column, usize) -> String| {
+            let mut line = " ".repeat(self.indent);
+            for (position, &(i, column, width)) in shown.iter().enumerate() {
+                if position > 0 {
+                    line.push_str("  ");
+                }
+                let cell = cell(i, column, width);
+                if column.right {
+                    line.push_str(&format!("{cell:>width$}"));
+                } else {
+                    line.push_str(&format!("{cell:<width$}"));
+                }
+            }
+            // The last column is not padded, and an empty one leaves no gap.
+            text.push_str(line.trim_end());
+            text.push('\n');
+        };
+        let mut text = String::new();
+        if !self.headerless {
+            line(&mut text, &|_, column, _| column.header.clone());
+        }
+        if !self.headerless && self.rule != Rule::Omitted {
+            let last = shown.last().map(|&(i, _, _)| i);
+            line(&mut text, &|i, column, width| {
+                let width = if Some(i) == last && self.rule == Rule::Header {
+                    column.header.chars().count()
+                } else {
+                    width
+                };
+                "-".repeat(width)
+            });
+        }
+        for row in &self.rows {
+            line(&mut text, &|i, _, _| row.cells[i].shown().to_string());
+            text.push_str(&row.detail);
+        }
+        text
+    }
+
+    /// The `csv` form (RFC 4180): a header record, then one per row, each
+    /// ended by CRLF.
+    fn write_csv(&self, out: &mut dyn Write) -> Result<()> {
+        write_record(
+            out,
+            self.columns.iter().map(|c| csv_field(&c.header)),
+            ",",
+            "\r\n",
+        )?;
+        for row in &self.rows {
+            let fields = row.cells.iter().map(|c| csv_field(&c.value));
+            write_record(out, fields, ",", "\r\n")?;
+        }
+        Ok(())
+    }
+
+    /// The `plain` form: one line per row, its values separated by tabs.
+    fn write_plain(&self, out: &mut dyn Write) -> Result<()> {
+        for row in &self.rows {
+            let fields = row.cells.iter().map(|c| plain_field(&c.value));
+            write_record(out, fields, "\t", "\n")?;
+        }
+        Ok(())
+    }
+}
+
+/// Writes one `csv` or `plain` record.
+fn write_record(
+    out: &mut dyn Write,
+    fields: impl Iterator<Item = String>,
+    separator: &str,
+    end: &str,
+) -> Result<()> {
+    let line = fields.collect::<Vec<_>>().join(separator);
+    write!(out, "{line}{end}").context("Failed to write the listing")
+}
+
+/// What a spreadsheet may take for the start of a formula: OWASP's list for
+/// CSV injection, with the full-width forms.
+const FORMULA_STARTS: [char; 11] = [
+    '=', '+', '-', '@', '\t', '\r', '\n', '\u{ff1d}', '\u{ff0b}', '\u{ff0d}', '\u{ff20}',
+];
+
+/// A value as a CSV field.
+///
+/// Most values come from other users of the site, so control characters other
+/// than tab, CR and LF are removed, and a value that starts as a formula
+/// gets a leading `'`, which has a spreadsheet read it as text. A field that
+/// was prefixed, or holds a comma, a quote or a line break, is quoted, with its
+/// quotes doubled.
+fn csv_field(value: &str) -> String {
+    let mut field: String = value
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let formula = field.starts_with(FORMULA_STARTS);
+    if formula {
+        field.insert(0, '\'');
+    }
+    if formula || field.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field
+    }
+}
+
+/// A value on one line without tabs: each tab or line break (CRLF counting as
+/// one) becomes a space, and every other control character is removed, so text
+/// from the site cannot break a row or send escapes to a terminal.
+fn plain_field(value: &str) -> String {
+    value
+        .replace("\r\n", "\n")
+        .chars()
+        .filter_map(|c| match c {
+            '\t' | '\n' | '\r' | '\u{2028}' | '\u{2029}' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// What a command shows in the column formats: a [`Table`], and what `-o
+/// table` puts around it.
+#[derive(Clone, Debug, Default)]
+pub struct Listing {
+    table: Table,
+    text: Option<String>,
+    empty: Option<String>,
+    notes: Vec<String>,
+}
+
+impl Listing {
+    /// A listing whose `table` form is the table itself.
+    pub fn new(table: Table) -> Self {
+        Self {
+            table,
+            ..Self::default()
+        }
+    }
+
+    /// Has `table` print `line` in place of a table without rows.
+    #[must_use]
+    pub fn empty_text(mut self, line: impl Into<String>) -> Self {
+        self.empty = Some(line.into());
+        self
+    }
+
+    /// Adds a footnote, such as how to fetch the next page: `table` prints it
+    /// after the rows, and `csv` and `plain` on stderr, apart from the data.
+    #[must_use]
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
+        self
+    }
+
+    /// Adds a footnote if there is one.
+    #[must_use]
+    pub fn maybe_note(self, note: Option<String>) -> Self {
+        match note {
+            Some(note) => self.note(note),
+            None => self,
+        }
+    }
+
+    /// Has `table` print `text` as it is, for a view that is not one table.
+    /// It says what the footnotes say itself.
+    #[must_use]
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    /// Writes the listing to `out`, and in `csv` and `plain` its footnotes to
+    /// `err`.
+    pub fn write(&self, format: Columnar, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+        match format {
+            Columnar::Table => return self.write_table(out),
+            Columnar::Csv => self.table.write_csv(out)?,
+            Columnar::Plain => self.table.write_plain(out)?,
+        }
+        for note in &self.notes {
+            writeln!(err, "{}", plain_field(note)).context("Failed to write a note")?;
+        }
+        Ok(())
+    }
+
+    /// The `table` form.
+    fn write_table(&self, out: &mut dyn Write) -> Result<()> {
+        let text = match (&self.text, &self.empty) {
+            (Some(text), _) => text.clone(),
+            (None, Some(empty)) if self.table.rows.is_empty() => format!("{empty}\n"),
+            (None, _) => {
+                let notes = self.notes.iter().map(|note| format!("\n{note}\n"));
+                std::iter::once(self.table.text()).chain(notes).collect()
+            }
+        };
+        out.write_all(text.as_bytes())
+            .context("Failed to write the listing")
+    }
+
+    /// What `format` writes to stdout, and to stderr.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    pub(crate) fn rendered(&self, format: Columnar) -> (String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        self.write(format, &mut out, &mut err).unwrap();
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    /// What `-o table` writes.
+    #[cfg(test)]
+    pub(crate) fn table_view(&self) -> String {
+        self.rendered(Columnar::Table).0
+    }
+
+    /// What `-o csv` writes to stdout.
+    #[cfg(test)]
+    pub(crate) fn csv_view(&self) -> String {
+        self.rendered(Columnar::Csv).0
+    }
+
+    /// What `-o plain` writes to stdout.
+    #[cfg(test)]
+    pub(crate) fn plain_view(&self) -> String {
+        self.rendered(Columnar::Plain).0
+    }
+}
+
+/// Writes a command's output to `out` in `format`: `data` serialized, or the
+/// `listing` of it as a table, CSV or tab-separated rows (whose footnotes go
+/// to stderr).
+pub fn write_listing<T: Serialize + JsonlSerialize>(
+    data: &T,
+    format: &OutputFormat,
+    out: &mut dyn Write,
+    listing: impl FnOnce() -> Listing,
+) -> Result<()> {
+    write_output(data, format, out, |columns, out| {
+        listing().write(columns, out, &mut std::io::stderr())
+    })
+}
+
+/// [`write_listing`] to stdout.
+pub fn print_listing<T: Serialize + JsonlSerialize>(
+    data: &T,
+    format: &OutputFormat,
+    listing: impl FnOnce() -> Listing,
+) -> Result<()> {
+    write_listing(data, format, &mut std::io::stdout().lock(), listing)
 }
 
 impl JsonlSerialize for ConfluenceFolder {
@@ -288,14 +740,19 @@ impl JsonlSerialize for JiraDevStatusSummary {
 mod tests {
     use super::*;
 
+    // ── Table: the `table` form ────────────────────────────────────
+
+    fn cells(values: &[&str]) -> Vec<Cell> {
+        values.iter().map(|v| Cell::new(*v)).collect()
+    }
+
     #[test]
-    fn format_columns_pads_all_but_the_last_column() {
-        let rows = vec![
-            vec!["1".to_string(), "Täsk".to_string(), "x".to_string()],
-            vec!["100".to_string(), "B".to_string(), "longer".to_string()],
-        ];
+    fn table_pads_all_but_the_last_column_by_characters() {
+        let table = Table::new(["ID", "NAME", "NOTE"])
+            .full_rule()
+            .rows([cells(&["1", "Täsk", "x"]), cells(&["100", "B", "longer"])]);
         assert_eq!(
-            format_columns(&["ID", "NAME", "NOTE"], &rows),
+            table.text(),
             "ID   NAME  NOTE\n\
              ---  ----  ------\n\
              1    Täsk  x\n\
@@ -304,15 +761,303 @@ mod tests {
     }
 
     #[test]
-    fn format_columns_with_no_rows_is_the_header() {
-        assert_eq!(format_columns(&["A", "BB"], &[]), "A  BB\n-  --\n");
+    fn table_rules_the_last_column_only_as_wide_as_its_header() {
+        let table = Table::new(["ID", "NOTE"]).rows([cells(&["1", "a longer note"])]);
+        assert_eq!(table.text(), "ID  NOTE\n--  ----\n1   a longer note\n");
+    }
+
+    #[test]
+    fn table_with_no_rows_is_the_header() {
+        assert_eq!(Table::new(["A", "BB"]).full_rule().text(), "A  BB\n-  --\n");
+    }
+
+    #[test]
+    fn table_aligns_indents_and_widens_columns() {
+        let columns = [
+            Column::new("N").right(),
+            Column::new("KEY").min_width(5),
+            Column::new("SIZE").right().min_width(6),
+        ];
+        let table = Table::new(columns)
+            .indented(2)
+            .without_rule()
+            .rows([cells(&["100", "a", "42"])]);
+        assert_eq!(table.text(), "    N  KEY      SIZE\n  100  a          42\n");
+    }
+
+    #[test]
+    fn table_without_a_header_is_as_wide_as_its_rows() {
+        let table = Table::new(["IDENTIFIER", "NAME"])
+            .without_header()
+            .indented(2)
+            .rows([cells(&["1", "One"]), cells(&["22", "Two"])]);
+        assert_eq!(table.text(), "  1   One\n  22  Two\n");
+    }
+
+    #[test]
+    fn table_leaves_no_gap_after_empty_trailing_cells() {
+        let table = Table::new(["ID", "A", "B"]).rows([cells(&["1", "", ""])]);
+        assert_eq!(table.text(), "ID  A  B\n--  -  -\n1\n");
+    }
+
+    #[test]
+    fn table_prints_a_detail_under_its_row_in_place_of_a_data_only_column() {
+        let mut table = Table::new([
+            Column::new("ID"),
+            Column::new("TITLE"),
+            Column::new("EXCERPT").data_only(),
+        ]);
+        table.push_with_detail(
+            cells(&["1", "One", "a long excerpt"]),
+            "    a long…\n".to_string(),
+        );
+        table.push(cells(&["2", "Two", ""]));
+        assert_eq!(
+            table.text(),
+            "ID  TITLE\n--  -----\n1   One\n    a long…\n2   Two\n"
+        );
+        assert_eq!(
+            Listing::new(table).csv_view(),
+            "ID,TITLE,EXCERPT\r\n1,One,a long excerpt\r\n2,Two,\r\n"
+        );
+    }
+
+    #[test]
+    fn cells_show_placeholders_in_the_table_only() {
+        let table = Table::new(["A", "B", "C", "D", "E"]).rows([vec![
+            Cell::optional(None::<String>),
+            Cell::mark(false),
+            Cell::mark(true),
+            Cell::new("whole value").shown_as("whole…"),
+            Cell::optional(Some("set")),
+        ]]);
+        let listing = Listing::new(table);
+        assert!(listing.table_view().ends_with("\n-  -  yes  whole…  set\n"));
+        assert_eq!(
+            listing.csv_view(),
+            "A,B,C,D,E\r\n,no,yes,whole value,set\r\n"
+        );
+        assert_eq!(listing.plain_view(), "\tno\tyes\twhole value\tset\n");
+    }
+
+    #[test]
+    fn table_of_fields_has_a_row_per_field() {
+        let table = Table::fields([("Key", "PROJ"), ("Name", "A project")]);
+        assert_eq!(
+            table.text(),
+            "FIELD  VALUE\n-----  ---------\nKey    PROJ\nName   A project\n"
+        );
+    }
+
+    // ── CSV ────────────────────────────────────────────────────────
+
+    #[test]
+    fn csv_quotes_commas_quotes_and_line_breaks_only() {
+        for (value, field) in [
+            ("plain text", "plain text"),
+            (" spaced ", " spaced "),
+            ("a;b\tc", "a;b\tc"),
+            ("a,b", "\"a,b\""),
+            ("say \"hi\"", "\"say \"\"hi\"\"\""),
+            ("\"", "\"\"\"\""),
+            ("one\ntwo", "\"one\ntwo\""),
+            ("one\r\ntwo", "\"one\r\ntwo\""),
+            ("one\rtwo", "\"one\rtwo\""),
+            ("Zoë 日本", "Zoë 日本"),
+            ("", ""),
+        ] {
+            assert_eq!(csv_field(value), field, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn csv_keeps_a_spreadsheet_from_reading_a_formula() {
+        for (value, field) in [
+            ("=1+1", "\"'=1+1\""),
+            ("+1", "\"'+1\""),
+            ("-1", "\"'-1\""),
+            ("@SUM(A1)", "\"'@SUM(A1)\""),
+            ("\t=1", "\"'\t=1\""),
+            ("\r=1", "\"'\r=1\""),
+            ("\n=1", "\"'\n=1\""),
+            ("\u{ff1d}1", "\"'\u{ff1d}1\""),
+            ("\u{ff0b}1", "\"'\u{ff0b}1\""),
+            ("\u{ff0d}1", "\"'\u{ff0d}1\""),
+            ("\u{ff20}x", "\"'\u{ff20}x\""),
+            (
+                "=HYPERLINK(\"https://example.com\",\"x\")",
+                "\"'=HYPERLINK(\"\"https://example.com\"\",\"\"x\"\")\"",
+            ),
+            // A removed control character does not hide a formula.
+            ("\u{1b}=1", "\"'=1\""),
+            ("\0@x", "\"'@x\""),
+            // Only the start of a field makes a formula.
+            ("a=1", "a=1"),
+            (" =1", " =1"),
+            ("'=1", "'=1"),
+        ] {
+            assert_eq!(csv_field(value), field, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn csv_removes_control_characters_other_than_tab_and_line_breaks() {
+        assert_eq!(
+            csv_field("a\u{1b}[31mb\u{7}c\u{7f}d\u{9b}e\0f"),
+            "a[31mbcdef"
+        );
+    }
+
+    #[test]
+    fn csv_writes_a_header_then_rows_in_column_order_ended_by_crlf() {
+        let table = Table::new(["KEY", "=HEAD", "A,B"])
+            .rows([cells(&["1", "2", "3"]), cells(&["4", "5", "6"])]);
+        assert_eq!(
+            Listing::new(table).csv_view(),
+            "KEY,\"'=HEAD\",\"A,B\"\r\n1,2,3\r\n4,5,6\r\n"
+        );
+    }
+
+    // ── plain ──────────────────────────────────────────────────────
+
+    #[test]
+    fn plain_keeps_a_value_on_one_row_in_one_field() {
+        for (value, field) in [
+            ("a\tb", "a b"),
+            ("a\nb", "a b"),
+            ("a\rb", "a b"),
+            ("a\r\nb", "a b"),
+            ("a\n\nb", "a  b"),
+            ("a\u{2028}b\u{2029}c", "a b c"),
+            ("a,\"b\"", "a,\"b\""),
+            ("=1+1", "=1+1"),
+        ] {
+            assert_eq!(plain_field(value), field, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn plain_removes_terminal_escapes_and_other_control_characters() {
+        assert_eq!(
+            plain_field("\u{1b}]0;title\u{7}a\u{1b}[2Jb\u{8}c\u{b}d\u{c}e\u{85}f\u{9b}g\u{7f}\0"),
+            "]0;titlea[2Jbcdefg"
+        );
+    }
+
+    #[test]
+    fn plain_writes_tab_separated_rows_without_a_header_or_truncation() {
+        let long = "x".repeat(500);
+        let table = Table::new(["KEY", "TEXT"]).rows([
+            vec!["1".into(), Cell::new(&long).shown_as("x...")],
+            cells(&["2", "two\tparts"]),
+        ]);
+        assert_eq!(
+            Listing::new(table).plain_view(),
+            format!("1\t{long}\n2\ttwo parts\n")
+        );
+    }
+
+    // ── Listing ────────────────────────────────────────────────────
+
+    fn noted() -> Listing {
+        Listing::new(Table::new(["ID"]).rows([cells(&["1"])]))
+            .empty_text("Nothing found.")
+            .note("Next page: --cursor abc")
+            .maybe_note(None)
+            .maybe_note(Some("1 of 2 \u{1b}[31mshown\nso far".to_string()))
+    }
+
+    #[test]
+    fn footnotes_follow_the_table_but_go_to_stderr_with_the_data_formats() {
+        let (out, err) = noted().rendered(Columnar::Table);
+        assert_eq!(
+            out,
+            "ID\n--\n1\n\nNext page: --cursor abc\n\n1 of 2 \u{1b}[31mshown\nso far\n"
+        );
+        assert_eq!(err, "");
+        for (format, data) in [(Columnar::Csv, "ID\r\n1\r\n"), (Columnar::Plain, "1\n")] {
+            let (out, err) = noted().rendered(format);
+            assert_eq!(out, data);
+            // One line each, without the control characters.
+            assert_eq!(err, "Next page: --cursor abc\n1 of 2 [31mshown so far\n");
+        }
+    }
+
+    #[test]
+    fn empty_listing_says_so_in_the_table_only() {
+        let listing = Listing::new(Table::new(["ID"]))
+            .empty_text("Nothing found.")
+            .note("a note");
+        assert_eq!(listing.table_view(), "Nothing found.\n");
+        assert_eq!(listing.csv_view(), "ID\r\n");
+        assert_eq!(listing.plain_view(), "");
+        // Without such a line, the headers show.
+        assert_eq!(Listing::new(Table::new(["ID"])).table_view(), "ID\n--\n");
+    }
+
+    #[test]
+    fn text_replaces_the_table_in_the_table_form_only() {
+        let listing = Listing::new(Table::new(["ID"]).rows([cells(&["1"])]))
+            .empty_text("unused")
+            .note("a note")
+            .text("A block view.\n");
+        assert_eq!(listing.table_view(), "A block view.\n");
+        assert_eq!(listing.plain_view(), "1\n");
+    }
+
+    #[test]
+    fn listing_propagates_every_write_failure() {
+        for format in [Columnar::Table, Columnar::Csv, Columnar::Plain] {
+            assert_every_write_failure_propagates(|out| {
+                noted().write(format, out, &mut Vec::new())
+            });
+        }
+        for format in [Columnar::Csv, Columnar::Plain] {
+            assert_every_write_failure_propagates(|err| {
+                noted().write(format, &mut Vec::new(), err)
+            });
+        }
+    }
+
+    // ── write_listing / print_listing ──────────────────────────────
+
+    #[test]
+    fn write_listing_builds_the_listing_only_for_the_column_formats() {
+        let data = vec![1_i32, 2];
+        let listing = || {
+            let rows = data.iter().map(|n| vec![Cell::new(n.to_string())]);
+            Listing::new(Table::new(["N"]).rows(rows))
+        };
+        for (format, expected) in [
+            (OutputFormat::Table, "N\n-\n1\n2\n"),
+            (OutputFormat::Csv, "N\r\n1\r\n2\r\n"),
+            (OutputFormat::Plain, "1\n2\n"),
+        ] {
+            let mut out = Vec::new();
+            write_listing(&data, &format, &mut out, listing).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "{format:?}");
+        }
+        let mut out = Vec::new();
+        write_listing(&data, &OutputFormat::Jsonl, &mut out, || {
+            panic!("jsonl serializes the data")
+        })
+        .unwrap();
+        assert_eq!(out, b"1\n2\n");
+    }
+
+    #[test]
+    fn print_listing_writes_to_stdout() {
+        let data = vec![1_i32];
+        for format in [OutputFormat::Plain, OutputFormat::Json] {
+            print_listing(&data, &format, || Listing::new(Table::new(["N"]))).unwrap();
+        }
     }
     use crate::atlassian::confluence_types::{ConfluenceSearchResult, ConfluenceUserSearchResult};
     use crate::atlassian::jira_types::{
         AgileBoard, AgileSprint, JiraComment, JiraDevStatusCount, JiraIssue, JiraProject,
         JiraProjectVersion, JiraUser, JiraWorklog,
     };
-    use crate::cli::format::write_output;
+    use crate::test_support::failing_io::assert_every_write_failure_propagates;
 
     // ── ContentFormat ──────────────────────────────────────────────
 
@@ -889,57 +1634,45 @@ mod tests {
         assert_eq!(out.lines().count(), 1);
     }
 
-    // ── output_as / write_output over wrapper types ────────────────
+    // ── write_listing over wrapper types ───────────────────────────
 
-    #[test]
-    fn output_as_jsonl_wrapper_returns_true() {
-        let list = AgileBoardList {
-            boards: vec![sample_board(1, "b")],
-            total: 1,
-            has_more: false,
-        };
-        assert!(output_as(&list, &OutputFormat::Jsonl).unwrap());
+    /// What `write_listing` serializes `data` as.
+    fn serialized<T: Serialize + JsonlSerialize>(data: &T, format: &OutputFormat) -> String {
+        let mut buf = Vec::new();
+        write_listing(data, format, &mut buf, Listing::default).unwrap();
+        String::from_utf8(buf).unwrap()
     }
 
     #[test]
-    fn write_output_jsonl_wrapper() {
+    fn write_listing_jsonl_wrapper() {
         let list = AgileBoardList {
             boards: vec![sample_board(1, "b1"), sample_board(2, "b2")],
             total: 2,
             has_more: false,
         };
-        let mut buf = Vec::new();
-        let wrote = write_output(&list, &OutputFormat::Jsonl, &mut buf).unwrap();
-        assert!(wrote);
-        let out = String::from_utf8(buf).unwrap();
+        let out = serialized(&list, &OutputFormat::Jsonl);
         assert_eq!(out.lines().count(), 2);
         assert!(out.contains("\"id\":1"));
         assert!(out.contains("\"id\":2"));
     }
 
     #[test]
-    fn write_output_json_wrapper_includes_total_field() {
+    fn write_listing_json_wrapper_includes_total_field() {
         let list = AgileBoardList {
             boards: vec![sample_board(1, "b1")],
             total: 42,
             has_more: false,
         };
-        let mut buf = Vec::new();
-        write_output(&list, &OutputFormat::Json, &mut buf).unwrap();
-        let out = String::from_utf8(buf).unwrap();
-        assert!(out.contains("\"total\": 42"));
+        assert!(serialized(&list, &OutputFormat::Json).contains("\"total\": 42"));
     }
 
     #[test]
-    fn write_output_yaml_wrapper_includes_total_field() {
+    fn write_listing_yaml_wrapper_includes_total_field() {
         let list = AgileBoardList {
             boards: vec![],
             total: 0,
             has_more: false,
         };
-        let mut buf = Vec::new();
-        write_output(&list, &OutputFormat::Yaml, &mut buf).unwrap();
-        let out = String::from_utf8(buf).unwrap();
-        assert!(out.contains("total: 0"));
+        assert!(serialized(&list, &OutputFormat::Yaml).contains("total: 0"));
     }
 }

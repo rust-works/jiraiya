@@ -11,13 +11,15 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::ContentMetadata;
 use crate::atlassian::confluence_api::{resolve_version, ConfluenceApi, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageVersion};
-use crate::atlassian::diff::{diff_documents, DiffOptions};
+use crate::atlassian::diff::{diff_documents, ChangeKind, DiffOptions};
 use crate::atlassian::diff_format::{
     render, render_section, CompareContext, CompareOutput, Cursor, Detail, Filter, Includes,
     SectionFormat, VersionInfo, DEFAULT_OUTPUT_BUDGET,
 };
 use crate::atlassian::request_url::query_value;
-use crate::cli::atlassian::format::{output_as, JsonlSerialize, OutputFormat};
+use crate::cli::atlassian::format::{
+    print_listing, Cell, JsonlSerialize, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::data::yaml::to_yaml;
@@ -188,13 +190,51 @@ impl CompareCommand {
                 BLOG_FLAG_CLI,
             )
             .await?;
-        if output_as(&compare, &output)? {
-            return Ok(());
-        }
-        // Default (non-`-o` form) prints YAML.
+        // A compare is a document: `table` prints it as YAML.
         let yaml = to_yaml(&compare)?;
-        println!("{yaml}");
-        Ok(())
+        print_listing(&compare, &output, || compare_listing(&compare, &yaml))
+    }
+}
+
+/// A compare as a listing: `table` shows the whole document as `yaml`; `csv`
+/// and `plain` show a row per changed section, and note on stderr what the rows
+/// leave out.
+fn compare_listing(compare: &CompareOutput, yaml: &str) -> Listing {
+    let columns = ["PATH", "CHANGE", "HEADING", "SUMMARY", "CURSOR"];
+    let rows = compare.sections.iter().map(|section| {
+        vec![
+            Cell::new(&section.path),
+            Cell::new(change_label(section.change)),
+            Cell::new(&section.heading),
+            Cell::new(&section.summary),
+            Cell::new(&section.cursor),
+        ]
+    });
+    let listing = Listing::new(Table::new(columns).rows(rows)).text(format!("{yaml}\n"));
+    let title = compare
+        .title_change
+        .as_ref()
+        .map(|title| format!("Title changed from {:?} to {:?}.", title.from, title.to));
+    let changes = compare.summary.total_changes;
+    let unlisted = (compare.sections.is_empty() && changes > 0)
+        .then(|| format!("{changes} change(s) with no section listed; -o yaml shows them."));
+    let truncated = compare
+        .truncated
+        .then(|| "The output stopped at --budget; raise it to list the rest.".to_string());
+    listing
+        .maybe_note(title)
+        .maybe_note(unlisted)
+        .maybe_note(truncated)
+}
+
+/// A change kind as the serialized forms name it.
+fn change_label(change: ChangeKind) -> &'static str {
+    match change {
+        ChangeKind::Added => "added",
+        ChangeKind::Removed => "removed",
+        ChangeKind::Modified => "modified",
+        ChangeKind::Unchanged => "unchanged",
+        ChangeKind::Moved => "moved",
     }
 }
 

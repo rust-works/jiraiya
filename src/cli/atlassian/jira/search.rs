@@ -6,9 +6,9 @@ use clap::Parser;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::adf_to_plain_text;
-use crate::atlassian::jira_types::{JiraIssue, JiraSearchResult};
+use crate::atlassian::jira_types::{JiraIssue, JiraIssueCount, JiraSearchResult};
 use crate::atlassian::query_literal::jql_literal;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::web::{self, WebArgs};
 
@@ -193,22 +193,20 @@ async fn run_search(
     let result = client
         .search_issues(jql, limit, &selected_ids(&fields))
         .await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_issue_table(&result, &fields);
-    Ok(())
+    print_listing(&result, output, || issue_listing(&result, &fields))
 }
 
 /// Counts the issues a query matches (an estimate on Jira Cloud) and
 /// displays the count.
 async fn run_count(client: &AtlassianClient, jql: &str, output: &OutputFormat) -> Result<()> {
     let count = client.count_issues(jql).await?;
-    if output_as(&count, output)? {
-        return Ok(());
-    }
-    println!("{}", count.count);
-    Ok(())
+    print_listing(&count, output, || count_listing(&count))
+}
+
+/// An issue count: the bare number in `table`, and a one-column table.
+fn count_listing(count: &JiraIssueCount) -> Listing {
+    let row = vec![Cell::new(count.count.to_string())];
+    Listing::new(Table::new(["COUNT"]).rows([row])).text(format!("{}\n", count.count))
 }
 
 /// A field picked with `--fields`: its ID, and the entry it was given as,
@@ -296,9 +294,9 @@ fn field_columns<'a>(
     columns
 }
 
-/// The table cell for field `id` of `issue`: standard fields come from their
-/// own slots, the rest from `custom_fields`.
-fn field_cell(issue: &JiraIssue, id: &str) -> String {
+/// The value of field `id` of `issue`, when it has one: standard fields come
+/// from their own slots, the rest from `custom_fields`.
+fn field_value(issue: &JiraIssue, id: &str) -> Option<String> {
     let text = match id {
         "issuetype" => issue.issue_type.clone(),
         "priority" => issue.priority.clone(),
@@ -313,7 +311,6 @@ fn field_cell(issue: &JiraIssue, id: &str) -> String {
             .map(|field| display_field_value(&field.value)),
     };
     text.filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "-".to_string())
 }
 
 /// Shows a raw field value on one line: strings and numbers as they are,
@@ -356,66 +353,31 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Prints the issues of a search, board or sprint listing as a table: key,
-/// status, assignee, one column per selected field in `fields`, and summary,
-/// followed by a note when the listing does not show every match.
-pub(crate) fn print_issue_table(result: &JiraSearchResult, fields: &[SelectedField]) {
-    if result.issues.is_empty() {
-        println!("No issues found.");
-        return;
-    }
-
+/// The issues of a search, board or sprint listing: key, status, assignee, one
+/// column per selected field in `fields`, and summary, with a note when the
+/// listing does not show every match.
+pub(crate) fn issue_listing(result: &JiraSearchResult, fields: &[SelectedField]) -> Listing {
     let columns = field_columns(result, fields);
-    let mut header = vec![
-        "KEY".to_string(),
-        "STATUS".to_string(),
-        "ASSIGNEE".to_string(),
-    ];
-    header.extend(columns.iter().map(|c| c.header.clone()));
-    let rows: Vec<Vec<String>> = result
-        .issues
-        .iter()
-        .map(|issue| {
-            let mut row = vec![
-                issue.key.clone(),
-                issue.status.clone().unwrap_or_else(|| "-".to_string()),
-                issue.assignee.clone().unwrap_or_else(|| "-".to_string()),
-            ];
-            row.extend(columns.iter().map(|c| field_cell(issue, c.id)));
-            row
-        })
-        .collect();
-
-    let widths: Vec<usize> = header
-        .iter()
-        .enumerate()
-        .map(|(i, h)| {
-            rows.iter()
-                .map(|row| row[i].chars().count())
-                .chain(std::iter::once(h.chars().count()))
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-
-    let print_row = |cells: &[String], last: &str| {
-        let mut line = String::new();
-        for (cell, width) in cells.iter().zip(&widths) {
-            line.push_str(&format!("{cell:<width$}  "));
-        }
-        line.push_str(last);
-        println!("{line}");
-    };
-    let separators: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
-    print_row(&header, "SUMMARY");
-    print_row(&separators, &"-".repeat(7));
-    for (row, issue) in rows.iter().zip(&result.issues) {
-        print_row(row, &issue.summary);
-    }
-
-    if let Some(note) = result.truncation_note() {
-        println!("\n{note}");
-    }
+    let mut headers = vec!["KEY", "STATUS", "ASSIGNEE"];
+    headers.extend(columns.iter().map(|c| c.header.as_str()));
+    headers.push("SUMMARY");
+    let rows = result.issues.iter().map(|issue| {
+        let mut row = vec![
+            Cell::new(&issue.key),
+            Cell::optional(issue.status.as_deref()),
+            Cell::optional(issue.assignee.as_deref()),
+        ];
+        row.extend(
+            columns
+                .iter()
+                .map(|c| Cell::optional(field_value(issue, c.id))),
+        );
+        row.push(Cell::new(&issue.summary));
+        row
+    });
+    Listing::new(Table::new(headers).rows(rows))
+        .empty_text("No issues found.")
+        .maybe_note(result.truncation_note())
 }
 
 #[cfg(test)]
@@ -423,6 +385,7 @@ pub(crate) fn print_issue_table(result: &JiraSearchResult, fields: &[SelectedFie
 mod tests {
     use super::*;
     use crate::atlassian::jira_types::JiraIssue;
+    use crate::cli::atlassian::format::Columnar;
 
     fn sample_issue(
         key: &str,
@@ -569,32 +532,48 @@ mod tests {
     // ── print_search_results ───────────────────────────────────────
 
     #[test]
-    fn print_results_empty() {
+    fn issue_listing_without_issues() {
         let result = JiraSearchResult {
             issues: vec![],
             total: 0,
             has_more: false,
         };
-        // Should print "No issues found." and not panic
-        print_issue_table(&result, &[]);
+        let listing = issue_listing(&result, &[]);
+        assert_eq!(listing.table_view(), "No issues found.\n");
+        assert_eq!(listing.csv_view(), "KEY,STATUS,ASSIGNEE,SUMMARY\r\n");
+        assert_eq!(listing.plain_view(), "");
     }
 
     #[test]
-    fn print_results_with_issues() {
+    fn issue_listing_orders_its_columns_and_quotes_values() {
         let result = JiraSearchResult {
             issues: vec![
-                sample_issue("PROJ-1", "Fix login", Some("Open"), Some("Alice")),
-                sample_issue("PROJ-2", "Add feature", None, None),
+                sample_issue(
+                    "PROJ-1",
+                    "Fix \"login\", then\nlogout",
+                    Some("Open"),
+                    Some("Alice"),
+                ),
+                sample_issue("PROJ-2", "=1+1", None, None),
             ],
             total: 2,
             has_more: false,
         };
-        // Should print table without pagination note
-        print_issue_table(&result, &[]);
+        let listing = issue_listing(&result, &[]);
+        assert_eq!(
+            listing.csv_view(),
+            "KEY,STATUS,ASSIGNEE,SUMMARY\r\n\
+             PROJ-1,Open,Alice,\"Fix \"\"login\"\", then\nlogout\"\r\n\
+             PROJ-2,,,\"'=1+1\"\r\n"
+        );
+        assert_eq!(
+            listing.plain_view(),
+            "PROJ-1\tOpen\tAlice\tFix \"login\", then logout\nPROJ-2\t\t\t=1+1\n"
+        );
     }
 
     #[test]
-    fn print_results_with_pagination() {
+    fn issue_listing_notes_further_issues() {
         let result = JiraSearchResult {
             issues: vec![sample_issue(
                 "PROJ-1",
@@ -605,19 +584,23 @@ mod tests {
             total: 100,
             has_more: false,
         };
-        // Should print table plus "Showing 1 of 100 results."
-        print_issue_table(&result, &[]);
+        let (rows, notes) = issue_listing(&result, &[]).rendered(Columnar::Plain);
+        assert_eq!(rows, "PROJ-1\tOpen\tAlice\tFirst issue\n");
+        assert!(notes.starts_with("Showing 1 of 100 "), "{notes}");
     }
 
     #[test]
-    fn print_results_all_fields_none() {
+    fn issue_listing_marks_missing_values_in_the_table() {
         let result = JiraSearchResult {
             issues: vec![sample_issue("X-1", "Minimal", None, None)],
             total: 1,
             has_more: false,
         };
-        // Should use "-" for missing status/assignee
-        print_issue_table(&result, &[]);
+        assert_eq!(
+            issue_listing(&result, &[]).table_view(),
+            "KEY  STATUS  ASSIGNEE  SUMMARY\n---  ------  --------  -------\n\
+             X-1  -       -         Minimal\n"
+        );
     }
 
     // ── run_search ─────────────────────────────────────────────────
@@ -784,22 +767,25 @@ mod tests {
     }
 
     #[test]
-    fn field_cell_reads_slots_and_custom_fields() {
+    fn field_value_reads_slots_and_custom_fields() {
         let mut issue = issue_with_fields(
             "P-1",
             &[("duedate", "Due date", serde_json::json!("2027-01-31"))],
         );
         issue.labels = vec!["a".to_string(), "b".to_string()];
-        assert_eq!(field_cell(&issue, "duedate"), "2027-01-31");
-        assert_eq!(field_cell(&issue, "priority"), "High");
-        assert_eq!(field_cell(&issue, "labels"), "a, b");
-        assert_eq!(field_cell(&issue, "issuetype"), "-");
-        assert_eq!(field_cell(&issue, "description"), "-");
-        assert_eq!(field_cell(&issue, "parent"), "-");
+        assert_eq!(
+            field_value(&issue, "duedate").as_deref(),
+            Some("2027-01-31")
+        );
+        assert_eq!(field_value(&issue, "priority").as_deref(), Some("High"));
+        assert_eq!(field_value(&issue, "labels").as_deref(), Some("a, b"));
+        assert_eq!(field_value(&issue, "issuetype"), None);
+        assert_eq!(field_value(&issue, "description"), None);
+        assert_eq!(field_value(&issue, "parent"), None);
     }
 
     #[test]
-    fn print_issue_table_with_field_columns() {
+    fn issue_listing_adds_a_column_for_each_selected_field() {
         let result = JiraSearchResult {
             issues: vec![
                 issue_with_fields(
@@ -811,12 +797,19 @@ mod tests {
             total: 3,
             has_more: false,
         };
-        // Should print a DUE DATE column, "-" for P-2, and a pagination note.
         let fields = [SelectedField {
             id: "duedate".to_string(),
             entry: "Due date".to_string(),
         }];
-        print_issue_table(&result, &fields);
+        let listing = issue_listing(&result, &fields);
+        assert_eq!(
+            listing.csv_view(),
+            "KEY,STATUS,ASSIGNEE,DUE DATE,SUMMARY\r\n\
+             P-1,Open,,2027-01-31,Summary\r\nP-2,Open,,,Summary\r\n"
+        );
+        let table = listing.table_view();
+        assert!(table.contains("P-2  Open    -         -  "), "{table}");
+        assert!(table.contains("\nShowing 2 of 3 "), "{table}");
     }
 
     #[tokio::test]

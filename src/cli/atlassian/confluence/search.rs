@@ -6,7 +6,7 @@ use clap::Parser;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{ConfluenceSearchResults, SearchExcerpt};
 use crate::atlassian::query_literal::cql_literal;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::web::{self, WebArgs};
@@ -187,11 +187,7 @@ async fn run_confluence_search(
     output: &OutputFormat,
 ) -> Result<()> {
     let result = client.search_confluence(cql, limit, excerpt).await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_search_results(&result);
-    Ok(())
+    print_listing(&result, output, || search_results_listing(&result))
 }
 
 /// Longest excerpt the table shows, in characters.
@@ -208,75 +204,58 @@ fn table_excerpt(excerpt: &str) -> String {
     }
 }
 
-/// Prints search results as a formatted table, each excerpt on an indented
-/// line under its hit.
-fn print_search_results(result: &ConfluenceSearchResults) {
-    if result.results.is_empty() {
-        println!("No results found.");
-        return;
+/// Search results as a listing. `table` shows each excerpt, cut short, on an
+/// indented line under its hit; `csv` and `plain` carry it whole in an
+/// `EXCERPT` column, present when any hit has one.
+fn search_results_listing(result: &ConfluenceSearchResults) -> Listing {
+    let hits = || result.results.iter();
+    let with_excerpts = hits().any(|hit| hit.excerpt.is_some());
+    let mut columns = vec![
+        Column::new("ID"),
+        Column::new("TYPE"),
+        Column::new("SPACE"),
+        Column::new("MODIFIED").min_width(10),
+        Column::new("TITLE"),
+    ];
+    if with_excerpts {
+        columns.push(Column::new("EXCERPT").data_only());
     }
-
-    let width =
-        |field: fn(&crate::atlassian::confluence_types::ConfluenceSearchResult) -> usize,
-         header: &str| {
-            result
-                .results
-                .iter()
-                .map(field)
-                .max()
-                .unwrap_or(0)
-                .max(header.len())
-        };
-    let id_width = width(|r| r.id.chars().count(), "ID");
-    let type_width = width(|r| r.content_type.chars().count(), "TYPE");
-    let space_width = width(|r| r.space_key.chars().count(), "SPACE");
-    let modified_width = "MODIFIED".len().max(10);
-
-    // Header
-    println!(
-        "{:<id_width$}  {:<type_width$}  {:<space_width$}  {:<modified_width$}  TITLE",
-        "ID", "TYPE", "SPACE", "MODIFIED"
-    );
-    println!(
-        "{}  {}  {}  {}  {}",
-        "-".repeat(id_width),
-        "-".repeat(type_width),
-        "-".repeat(space_width),
-        "-".repeat(modified_width),
-        "-".repeat(5),
-    );
-
-    // Rows
-    for hit in &result.results {
-        // The date part of an ISO 8601 timestamp.
-        let modified = hit
-            .last_modified
+    let mut table = Table::new(columns);
+    for hit in hits() {
+        // `table` shows the date part of an ISO 8601 timestamp.
+        let modified = hit.last_modified.as_deref().unwrap_or_default();
+        let mut row = vec![
+            Cell::new(&hit.id),
+            Cell::new(&hit.content_type),
+            Cell::new(&hit.space_key),
+            Cell::new(modified).shown_as(modified.get(..10).unwrap_or(modified)),
+            Cell::new(&hit.title),
+        ];
+        if with_excerpts {
+            row.push(Cell::new(hit.excerpt.clone().unwrap_or_default()));
+        }
+        let detail = hit
+            .excerpt
             .as_deref()
-            .map_or("", |m| m.get(..10).unwrap_or(m));
-        println!(
-            "{:<id_width$}  {:<type_width$}  {:<space_width$}  {:<modified_width$}  {}",
-            hit.id, hit.content_type, hit.space_key, modified, hit.title
-        );
-        if let Some(excerpt) = hit.excerpt.as_deref() {
-            println!("    {}", table_excerpt(excerpt));
-        }
+            .map(|excerpt| format!("    {}\n", table_excerpt(excerpt)))
+            .unwrap_or_default();
+        table.push_with_detail(row, detail);
     }
 
-    // Pagination note
-    if result.has_more {
-        match result.total_size {
-            Some(total_size) => println!(
-                "\nShowing the first {} of {total_size} results. Raise --limit, or pass 0 for \
-                 all, to see more.",
-                result.results.len()
-            ),
-            None => println!(
-                "\nShowing the first {} results; more match. Raise --limit, or pass 0 for all, \
-                 to see more.",
-                result.results.len()
-            ),
-        }
-    }
+    let shown = result.results.len();
+    let more = result.has_more.then(|| match result.total_size {
+        Some(total_size) => format!(
+            "Showing the first {shown} of {total_size} results. Raise --limit, or pass 0 for \
+             all, to see more."
+        ),
+        None => format!(
+            "Showing the first {shown} results; more match. Raise --limit, or pass 0 for all, \
+             to see more."
+        ),
+    });
+    Listing::new(table)
+        .empty_text("No results found.")
+        .maybe_note(more)
 }
 
 #[cfg(test)]
@@ -284,6 +263,7 @@ fn print_search_results(result: &ConfluenceSearchResults) {
 mod tests {
     use super::*;
     use crate::atlassian::confluence_types::ConfluenceSearchResult;
+    use crate::cli::atlassian::format::Columnar;
 
     fn sample_page(id: &str, title: &str, space: &str) -> ConfluenceSearchResult {
         ConfluenceSearchResult {
@@ -559,18 +539,20 @@ mod tests {
     // ── print_search_results ───────────────────────────────────────
 
     #[test]
-    fn print_results_empty() {
+    fn search_listing_without_results() {
         let result = ConfluenceSearchResults {
             results: vec![],
             total: 0,
             has_more: false,
             total_size: None,
         };
-        print_search_results(&result);
+        let listing = search_results_listing(&result);
+        assert_eq!(listing.table_view(), "No results found.\n");
+        assert_eq!(listing.csv_view(), "ID,TYPE,SPACE,MODIFIED,TITLE\r\n");
     }
 
     #[test]
-    fn print_results_with_pages() {
+    fn search_listing_orders_its_columns() {
         let result = ConfluenceSearchResults {
             results: vec![
                 sample_page("12345", "Architecture Overview", "ENG"),
@@ -580,24 +562,34 @@ mod tests {
             has_more: false,
             total_size: None,
         };
-        print_search_results(&result);
+        assert_eq!(
+            search_results_listing(&result).csv_view(),
+            "ID,TYPE,SPACE,MODIFIED,TITLE\r\n\
+             12345,page,ENG,,Architecture Overview\r\n\
+             67890,page,DOC,,Getting Started\r\n"
+        );
     }
 
     #[test]
-    fn print_results_with_pagination() {
+    fn search_listing_notes_further_results() {
         let result = ConfluenceSearchResults {
             results: vec![sample_page("111", "First Page", "ENG")],
             total: 1,
             has_more: true,
             total_size: Some(50),
         };
-        print_search_results(&result);
+        let (_, notes) = search_results_listing(&result).rendered(Columnar::Plain);
+        assert_eq!(
+            notes,
+            "Showing the first 1 of 50 results. Raise --limit, or pass 0 for all, to see more.\n"
+        );
     }
 
     #[test]
-    fn print_results_with_excerpt_date_and_more_without_a_total() {
+    fn search_listing_cuts_the_excerpt_and_date_in_the_table_only() {
         let mut hit = sample_page("1", "Plan", "ENG");
-        hit.excerpt = Some("Text\naround the match".to_string());
+        let long = format!("Text\naround the match {}", "x".repeat(TABLE_EXCERPT_CHARS));
+        hit.excerpt = Some(long.clone());
         hit.last_modified = Some("2026-11-30T03:07:42.000Z".to_string());
         let mut short_date = sample_page("2", "Other", "ENG");
         short_date.last_modified = Some("today".to_string());
@@ -607,18 +599,38 @@ mod tests {
             has_more: true,
             total_size: None,
         };
-        print_search_results(&result);
+        let listing = search_results_listing(&result);
+        let table = listing.table_view();
+        assert!(
+            table.contains("2026-11-30  Plan\n    Text around the match "),
+            "{table}"
+        );
+        assert!(table.contains("…\n2 "), "{table}");
+        assert!(!table.contains("EXCERPT"), "{table}");
+        assert!(table.contains("more match"), "{table}");
+        assert_eq!(
+            listing.csv_view(),
+            format!(
+                "ID,TYPE,SPACE,MODIFIED,TITLE,EXCERPT\r\n\
+                 1,page,ENG,2026-11-30T03:07:42.000Z,Plan,\"{long}\"\r\n\
+                 2,page,ENG,today,Other,\r\n"
+            )
+        );
+        assert_eq!(listing.plain_view().lines().count(), 2);
     }
 
     #[test]
-    fn print_results_empty_space_key() {
+    fn search_listing_with_an_empty_space_key() {
         let result = ConfluenceSearchResults {
             results: vec![sample_page("999", "Orphan Page", "")],
             total: 1,
             has_more: false,
             total_size: None,
         };
-        print_search_results(&result);
+        assert_eq!(
+            search_results_listing(&result).plain_view(),
+            "999\tpage\t\t\tOrphan Page\n"
+        );
     }
 
     // ── SearchCommand struct ───────────────────────────────────────

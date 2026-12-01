@@ -18,11 +18,12 @@ use crate::atlassian::inline_comment::{
     audit_inline_comments, reanchor_inline_comment, CommentDrift, DriftStatus, ReanchorOutcome,
 };
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
+use crate::cli::atlassian::format::{
+    print_listing, write_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::{create_client, print_write_warnings, read_input};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::cli::format::write_output;
 
 /// Manages comments on a Confluence page.
 #[derive(Parser)]
@@ -390,11 +391,7 @@ async fn run_audit(
             BLOG_FLAG_CLI,
         )
         .await?;
-    if output_as(&drifts, output)? {
-        return Ok(());
-    }
-    print_drifts(&drifts);
-    Ok(())
+    print_listing(&drifts, output, || drifts_listing(&drifts))
 }
 
 /// Moves an inline comment's anchor to a new run of text in the current-version
@@ -714,39 +711,77 @@ impl ReopenCommand {
     }
 }
 
-/// Prints inline-comment drift reports in a readable format.
-fn print_drifts(drifts: &[CommentDrift]) {
+/// Inline-comment drift reports as a listing: `table` shows a block for each;
+/// `csv` and `plain` show a row for each.
+fn drifts_listing(drifts: &[CommentDrift]) -> Listing {
+    let columns = [
+        "ID",
+        "STATUS",
+        "RESOLUTION",
+        "ORIGINAL",
+        "CURRENT",
+        "SUGGESTED",
+        "MATCHES",
+    ];
+    let rows = drifts.iter().map(|drift| {
+        let matches = drift
+            .suggested_new_anchor
+            .as_ref()
+            .map(|_| drift.suggested_match_count.unwrap_or(0).to_string());
+        vec![
+            Cell::new(&drift.comment_id),
+            Cell::new(drift_label(drift.status)),
+            Cell::new(drift.resolution_status.clone().unwrap_or_default()),
+            Cell::new(&drift.original_selection),
+            Cell::new(drift.current_anchored_text.clone().unwrap_or_default()),
+            Cell::new(drift.suggested_new_anchor.clone().unwrap_or_default()),
+            Cell::new(matches.unwrap_or_default()),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows)).text(render_drifts(drifts))
+}
+
+/// How a drift status reads.
+fn drift_label(status: DriftStatus) -> &'static str {
+    match status {
+        DriftStatus::Ok => "OK",
+        DriftStatus::Torn => "TORN",
+        DriftStatus::MarkLost => "MARK LOST",
+        DriftStatus::Drifted => "DRIFTED",
+    }
+}
+
+/// Renders inline-comment drift reports in a readable format.
+fn render_drifts(drifts: &[CommentDrift]) -> String {
     if drifts.is_empty() {
-        println!("No inline comments.");
-        return;
+        return "No inline comments.\n".to_string();
     }
 
-    for (i, drift) in drifts.iter().enumerate() {
-        if i > 0 {
-            println!();
-        }
-        let status = match drift.status {
-            DriftStatus::Ok => "OK",
-            DriftStatus::Torn => "TORN",
-            DriftStatus::MarkLost => "MARK LOST",
-            DriftStatus::Drifted => "DRIFTED",
-        };
-        match &drift.resolution_status {
-            Some(resolution) => {
-                println!("--- {} | {status} | {resolution} ---", drift.comment_id);
+    let blocks: Vec<String> = drifts
+        .iter()
+        .map(|drift| {
+            let status = drift_label(drift.status);
+            let mut block = match &drift.resolution_status {
+                Some(resolution) => {
+                    format!("--- {} | {status} | {resolution} ---\n", drift.comment_id)
+                }
+                None => format!("--- {} | {status} ---\n", drift.comment_id),
+            };
+            block.push_str(&format!("  original:  {:?}\n", drift.original_selection));
+            match &drift.current_anchored_text {
+                Some(text) => block.push_str(&format!("  current:   {text:?}\n")),
+                None => block.push_str("  current:   (mark not present)\n"),
             }
-            None => println!("--- {} | {status} ---", drift.comment_id),
-        }
-        println!("  original:  {:?}", drift.original_selection);
-        match &drift.current_anchored_text {
-            Some(text) => println!("  current:   {text:?}"),
-            None => println!("  current:   (mark not present)"),
-        }
-        if let Some(suggestion) = &drift.suggested_new_anchor {
-            let count = drift.suggested_match_count.unwrap_or(0);
-            println!("  suggested: {suggestion:?} (appears {count}x in the current version)");
-        }
-    }
+            if let Some(suggestion) = &drift.suggested_new_anchor {
+                let count = drift.suggested_match_count.unwrap_or(0);
+                block.push_str(&format!(
+                    "  suggested: {suggestion:?} (appears {count}x in the current version)\n"
+                ));
+            }
+            block
+        })
+        .collect();
+    blocks.join("\n")
 }
 
 /// Parses a comment input file (or stdin) into a validated ADF document.
@@ -834,9 +869,7 @@ fn print_limited_comments(
     output: &OutputFormat,
 ) -> Result<()> {
     let omitted = limit_comments(&mut comments, limit);
-    if !output_as(&comments, output)? {
-        print_comments(&comments);
-    }
+    print_listing(&comments, output, || comments_listing(&comments))?;
     if let Some(omitted) = omitted {
         eprintln!("{omitted}; pass --limit 0 for all of them.");
     }
@@ -857,9 +890,7 @@ async fn run_list_replies(
     let (replies, more) = api
         .get_comment_reply_tree(comment_id, kind, max_depth, limit)
         .await?;
-    if !write_output(&replies, output, writer)? {
-        write!(writer, "{}", render_comments(&replies))?;
-    }
+    write_listing(&replies, output, writer, || comments_listing(&replies))?;
     if more {
         eprintln!(
             "{}; pass --limit 0 for all of them.",
@@ -1059,9 +1090,33 @@ pub(crate) fn reply_notes(reply: &CommentReply, reopen: &str) -> Vec<String> {
     notes
 }
 
-/// Prints comments in a readable format.
-fn print_comments(comments: &[ConfluenceComment]) {
-    print!("{}", render_comments(comments));
+/// Comments as a listing: `table` shows a block for each (see
+/// [`render_comments`]); `csv` and `plain` show a row for each, with the whole
+/// body.
+fn comments_listing(comments: &[ConfluenceComment]) -> Listing {
+    let columns = [
+        "ID",
+        "AUTHOR",
+        "CREATED",
+        "KIND",
+        "RESOLUTION",
+        "UPDATED",
+        "REPLY TO",
+        "BODY",
+    ];
+    let rows = comments.iter().map(|comment| {
+        vec![
+            Cell::new(&comment.id),
+            Cell::new(&comment.author),
+            Cell::new(&comment.created),
+            Cell::new(comment.kind.to_string()),
+            Cell::new(comment.resolution_status.clone().unwrap_or_default()),
+            Cell::new(comment.updated.clone().unwrap_or_default()),
+            Cell::new(comment.parent_comment_id.clone().unwrap_or_default()),
+            Cell::new(format_comment_body(&comment.body_adf)),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows)).text(render_comments(comments))
 }
 
 /// Renders comments for display. Each header leads with the comment ID, which
@@ -1180,46 +1235,65 @@ mod tests {
     // ── print_comments ─────────────────────────────────────────────
 
     #[test]
-    fn print_comments_empty() {
-        print_comments(&[]);
+    fn comments_listing_without_comments() {
+        let listing = comments_listing(&[]);
+        assert_eq!(listing.table_view(), "No comments.\n");
+        assert_eq!(
+            listing.csv_view(),
+            "ID,AUTHOR,CREATED,KIND,RESOLUTION,UPDATED,REPLY TO,BODY\r\n"
+        );
     }
 
     #[test]
-    fn print_comments_with_adf_body() {
+    fn comments_listing_with_adf_body() {
         let adf = serde_json::json!({
             "version": 1,
             "type": "doc",
             "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Hello world"}]}]
         });
         let comments = vec![sample_comment("1", "Alice", Some(adf))];
-        print_comments(&comments);
+        assert_eq!(
+            comments_listing(&comments).plain_view(),
+            "1\tAlice\t2026-04-01T10:30:00.000Z\tfooter\t\t\t\tHello world\n"
+        );
     }
 
     #[test]
-    fn print_comments_with_null_body() {
+    fn comments_listing_with_null_body() {
         let comments = vec![sample_comment("1", "Bob", None)];
-        print_comments(&comments);
+        assert!(comments_listing(&comments).table_view().contains("[empty]"));
     }
 
     #[test]
-    fn print_comments_with_invalid_adf() {
+    fn comments_listing_with_invalid_adf() {
         let invalid = serde_json::json!({"not": "adf"});
         let comments = vec![sample_comment("1", "Carol", Some(invalid))];
-        print_comments(&comments);
+        assert!(comments_listing(&comments)
+            .csv_view()
+            .ends_with(",[ADF content]\r\n"));
     }
 
     #[test]
-    fn print_comments_multiple() {
+    fn comments_listing_orders_its_columns() {
         let adf = serde_json::json!({
             "version": 1,
             "type": "doc",
-            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "First"}]}]
+            "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "First, quoted"}]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "Second"}]}
+            ]
         });
-        let comments = vec![
-            sample_comment("1", "Alice", Some(adf)),
-            sample_inline_comment("2", "Bob", None),
-        ];
-        print_comments(&comments);
+        let mut reply = sample_inline_comment("2", "Bob", None);
+        reply.resolution_status = Some("resolved".to_string());
+        reply.updated = Some("2026-04-03T10:30:00.000Z".to_string());
+        reply.parent_comment_id = Some("1".to_string());
+        let comments = vec![sample_comment("1", "Alice", Some(adf)), reply];
+        assert_eq!(
+            comments_listing(&comments).csv_view(),
+            "ID,AUTHOR,CREATED,KIND,RESOLUTION,UPDATED,REPLY TO,BODY\r\n\
+             1,Alice,2026-04-01T10:30:00.000Z,footer,,,,\"First, quoted\n\nSecond\"\r\n\
+             2,Bob,2026-04-02T10:30:00.000Z,inline,resolved,2026-04-03T10:30:00.000Z,1,[empty]\r\n"
+        );
     }
 
     #[test]
@@ -2527,12 +2601,14 @@ mod tests {
     }
 
     #[test]
-    fn print_drifts_empty() {
-        print_drifts(&[]);
+    fn drifts_listing_without_comments() {
+        let listing = drifts_listing(&[]);
+        assert_eq!(listing.table_view(), "No inline comments.\n");
+        assert_eq!(listing.plain_view(), "");
     }
 
     #[test]
-    fn print_drifts_all_statuses() {
+    fn drifts_listing_shows_every_status() {
         let mut lost = sample_drift("c3", DriftStatus::MarkLost);
         lost.current_anchored_text = None;
         lost.suggested_new_anchor = Some("original text".to_string());
@@ -2540,13 +2616,28 @@ mod tests {
         let mut drifted = sample_drift("c4", DriftStatus::Drifted);
         // Suggestion without a count exercises the `unwrap_or(0)` fallback.
         drifted.suggested_new_anchor = Some("original text".to_string());
-        let drifts = vec![
-            sample_drift("c1", DriftStatus::Ok),
-            sample_drift("c2", DriftStatus::Torn),
-            lost,
-            drifted,
-        ];
-        print_drifts(&drifts);
+        let mut torn = sample_drift("c2", DriftStatus::Torn);
+        torn.resolution_status = Some("open".to_string());
+        let drifts = vec![sample_drift("c1", DriftStatus::Ok), torn, lost, drifted];
+        let listing = drifts_listing(&drifts);
+        assert_eq!(
+            listing.csv_view(),
+            "ID,STATUS,RESOLUTION,ORIGINAL,CURRENT,SUGGESTED,MATCHES\r\n\
+             c1,OK,,original text,current text,,\r\n\
+             c2,TORN,open,original text,current text,,\r\n\
+             c3,MARK LOST,,original text,,original text,2\r\n\
+             c4,DRIFTED,,original text,current text,original text,0\r\n"
+        );
+        let table = listing.table_view();
+        assert!(table.contains("--- c2 | TORN | open ---\n"), "{table}");
+        assert!(
+            table.contains("  current:   (mark not present)\n"),
+            "{table}"
+        );
+        assert!(
+            table.contains("  suggested: \"original text\" (appears 2x in the current version)\n"),
+            "{table}"
+        );
     }
 
     // ── audit / reanchor command execution ──────────────────────────

@@ -8,7 +8,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{
     CreateMeta, JiraIssueType, JiraIssueTypeStatuses, JiraProjectDetails, JiraProjectList,
 };
-use crate::cli::atlassian::format::{format_columns, output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Manages JIRA projects.
@@ -74,66 +74,28 @@ async fn run_list_projects(
     output: &OutputFormat,
 ) -> Result<()> {
     let result = client.get_projects(limit).await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_projects(&result);
-    Ok(())
+    print_listing(&result, output, || projects_listing(&result))
 }
 
-/// Prints projects as a formatted table.
-fn print_projects(result: &JiraProjectList) {
-    if result.projects.is_empty() {
-        println!("No projects found.");
-        return;
-    }
-
-    let key_width = result
-        .projects
-        .iter()
-        .map(|p| p.key.len())
-        .max()
-        .unwrap_or(3)
-        .max(3);
-    let type_width = result
-        .projects
-        .iter()
-        .filter_map(|p| p.project_type.as_ref().map(String::len))
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let lead_width = result
-        .projects
-        .iter()
-        .filter_map(|p| p.lead.as_ref().map(String::len))
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    println!(
-        "{:<key_width$}  {:<type_width$}  {:<lead_width$}  NAME",
-        "KEY", "TYPE", "LEAD"
-    );
-    let name_sep = "-".repeat(4);
-    println!(
-        "{:<key_width$}  {:<type_width$}  {:<lead_width$}  {name_sep}",
-        "-".repeat(key_width),
-        "-".repeat(type_width),
-        "-".repeat(lead_width),
-    );
-
-    for project in &result.projects {
-        let ptype = project.project_type.as_deref().unwrap_or("-");
-        let lead = project.lead.as_deref().unwrap_or("-");
-        println!(
-            "{:<key_width$}  {:<type_width$}  {:<lead_width$}  {}",
-            project.key, ptype, lead, project.name
-        );
-    }
-
-    if let Some(note) = result.truncation_note() {
-        println!("\n{note}");
-    }
+/// The projects as a listing.
+fn projects_listing(result: &JiraProjectList) -> Listing {
+    let columns = [
+        Column::new("KEY").min_width(3),
+        Column::new("TYPE"),
+        Column::new("LEAD"),
+        Column::new("NAME"),
+    ];
+    let rows = result.projects.iter().map(|project| {
+        vec![
+            Cell::new(&project.key),
+            Cell::optional(project.project_type.as_deref()),
+            Cell::optional(project.lead.as_deref()),
+            Cell::new(&project.name),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows))
+        .empty_text("No projects found.")
+        .maybe_note(result.truncation_note())
 }
 
 /// Shows one project's details.
@@ -162,31 +124,47 @@ async fn run_read_project(
     output: &OutputFormat,
 ) -> Result<()> {
     let details = client.get_project(project).await?;
-    if output_as(&details, output)? {
-        return Ok(());
-    }
-    print!("{}", format_project(&details));
-    Ok(())
+    print_listing(&details, output, || project_listing(&details))
 }
 
-/// Formats a project's details, then its issue types as a table.
-fn format_project(project: &JiraProjectDetails) -> String {
+/// A project: `table` shows its details, then its issue types as a table;
+/// `csv` and `plain` show one row per field, and one per issue type.
+fn project_listing(project: &JiraProjectDetails) -> Listing {
+    let fields = [
+        ("Key", Some(project.key.as_str())),
+        ("Name", Some(project.name.as_str())),
+        ("ID", Some(project.id.as_str())),
+        ("Type", project.project_type.as_deref()),
+        ("Style", project.style.as_deref()),
+        ("Lead", project.lead.as_deref()),
+        ("Description", project.description.as_deref()),
+    ];
     let mut text = String::new();
-    let mut field = |label: &str, value: Option<&str>| {
+    for (label, value) in fields {
         // Continuation lines of a multi-line value stay under the value column.
         let value = value.unwrap_or("-").replace('\n', &format!("\n{:13}", ""));
-        text.push_str(&format!("{label:<13}{value}\n"));
-    };
-    field("Key:", Some(&project.key));
-    field("Name:", Some(&project.name));
-    field("ID:", Some(&project.id));
-    field("Type:", project.project_type.as_deref());
-    field("Style:", project.style.as_deref());
-    field("Lead:", project.lead.as_deref());
-    field("Description:", project.description.as_deref());
+        text.push_str(&format!("{:<13}{value}\n", format!("{label}:")));
+    }
     text.push_str("\nIssue types:\n");
-    text.push_str(&format_issue_types(&project.issue_types));
-    text
+    text.push_str(&issue_types_table_text(&project.issue_types));
+
+    let mut table = Table::fields(fields.map(|(label, value)| (label, Cell::optional(value))));
+    for t in &project.issue_types {
+        table.push(vec![
+            "Issue type".into(),
+            format!("{} (ID {})", t.name, t.id).into(),
+        ]);
+    }
+    Listing::new(table).text(text)
+}
+
+/// The issue types as the project view shows them.
+fn issue_types_table_text(types: &[JiraIssueType]) -> String {
+    if types.is_empty() {
+        format!("{NO_ISSUE_TYPES}\n")
+    } else {
+        issue_types_table(types).text()
+    }
 }
 
 /// Lists the issue types you may create in a project.
@@ -215,31 +193,30 @@ async fn run_issue_types(
     output: &OutputFormat,
 ) -> Result<()> {
     let types = client.get_project_issue_types(project).await?;
-    if output_as(&types, output)? {
-        return Ok(());
-    }
-    print!("{}", format_issue_types(&types));
-    Ok(())
+    print_listing(&types, output, || issue_types_listing(&types))
 }
 
-/// Formats issue types as a table.
-fn format_issue_types(types: &[JiraIssueType]) -> String {
-    if types.is_empty() {
-        return "No issue types found.\n".to_string();
-    }
-    let rows: Vec<Vec<String>> = types
-        .iter()
-        .map(|t| {
-            vec![
-                t.id.clone(),
-                t.hierarchy_level
-                    .map_or_else(|| "-".to_string(), |l| l.to_string()),
-                if t.subtask { "yes" } else { "-" }.to_string(),
-                t.name.clone(),
-            ]
-        })
-        .collect();
-    format_columns(&["ID", "LEVEL", "SUBTASK", "NAME"], &rows)
+/// What the issue type listings say when there are none.
+const NO_ISSUE_TYPES: &str = "No issue types found.";
+
+/// The issue types as a table.
+fn issue_types_table(types: &[JiraIssueType]) -> Table {
+    let rows = types.iter().map(|t| {
+        vec![
+            Cell::new(&t.id),
+            Cell::optional(t.hierarchy_level.map(|l| l.to_string())),
+            Cell::mark(t.subtask),
+            Cell::new(&t.name),
+        ]
+    });
+    Table::new(["ID", "LEVEL", "SUBTASK", "NAME"])
+        .full_rule()
+        .rows(rows)
+}
+
+/// The issue types as a listing.
+fn issue_types_listing(types: &[JiraIssueType]) -> Listing {
+    Listing::new(issue_types_table(types)).empty_text(NO_ISSUE_TYPES)
 }
 
 /// Lists a project's statuses by issue type.
@@ -268,32 +245,25 @@ async fn run_statuses(
     output: &OutputFormat,
 ) -> Result<()> {
     let by_type = client.get_project_statuses(project).await?;
-    if output_as(&by_type, output)? {
-        return Ok(());
-    }
-    print!("{}", format_statuses(&by_type));
-    Ok(())
+    print_listing(&by_type, output, || statuses_listing(&by_type))
 }
 
-/// Formats statuses as a table, one row per issue type and status.
-fn format_statuses(by_type: &[JiraIssueTypeStatuses]) -> String {
-    let rows: Vec<Vec<String>> = by_type
-        .iter()
-        .flat_map(|t| {
-            t.statuses.iter().map(|s| {
-                vec![
-                    t.issue_type.clone(),
-                    s.id.clone(),
-                    s.category.clone().unwrap_or_else(|| "-".to_string()),
-                    s.name.clone(),
-                ]
-            })
+/// The statuses as a listing, one row per issue type and status.
+fn statuses_listing(by_type: &[JiraIssueTypeStatuses]) -> Listing {
+    let rows = by_type.iter().flat_map(|t| {
+        t.statuses.iter().map(|s| {
+            vec![
+                Cell::new(&t.issue_type),
+                Cell::new(&s.id),
+                Cell::optional(s.category.as_deref()),
+                Cell::new(&s.name),
+            ]
         })
-        .collect();
-    if rows.is_empty() {
-        return "No statuses found.\n".to_string();
-    }
-    format_columns(&["ISSUE TYPE", "ID", "CATEGORY", "STATUS"], &rows)
+    });
+    let table = Table::new(["ISSUE TYPE", "ID", "CATEGORY", "STATUS"])
+        .full_rule()
+        .rows(rows);
+    Listing::new(table).empty_text("No statuses found.")
 }
 
 /// Shows the create-screen fields for a project + issue type.
@@ -340,92 +310,52 @@ async fn run_create_meta(
     output: &OutputFormat,
 ) -> Result<()> {
     let meta = client.get_project_create_meta(project, issue_type).await?;
-    if output_as(&meta, output)? {
-        return Ok(());
-    }
-    print_create_meta(&meta);
-    Ok(())
+    print_listing(&meta, output, || create_meta_listing(&meta))
 }
 
-/// Prints create-screen fields as a formatted table.
-fn print_create_meta(meta: &CreateMeta) {
-    if meta.fields.is_empty() {
-        println!(
-            "No create-screen fields found for {} / {}.",
-            meta.project, meta.issue_type
-        );
-        return;
-    }
-
-    let id_width = meta
-        .fields
-        .iter()
-        .map(|f| f.field_id.len())
-        .max()
-        .unwrap_or(8)
-        .max(8);
-    let type_width = meta
-        .fields
-        .iter()
-        .map(|f| f.schema_type.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let name_width = meta
-        .fields
-        .iter()
-        .map(|f| f.name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    println!(
-        "{:<8}  {:<id_width$}  {:<type_width$}  {:<name_width$}  ALLOWED",
-        "REQUIRED", "FIELD ID", "TYPE", "NAME"
-    );
-    println!(
-        "{:<8}  {:<id_width$}  {:<type_width$}  {:<name_width$}  {}",
-        "-".repeat(8),
-        "-".repeat(id_width),
-        "-".repeat(type_width),
-        "-".repeat(name_width),
-        "-".repeat(7),
-    );
-
-    for field in &meta.fields {
-        let required = if field.required { "yes" } else { "-" };
-        println!(
-            "{:<8}  {:<id_width$}  {:<type_width$}  {:<name_width$}  {}",
-            required,
-            field.field_id,
-            field.schema_type,
-            field.name,
-            summarize_allowed(field),
-        );
-    }
+/// The create-screen fields as a listing.
+fn create_meta_listing(meta: &CreateMeta) -> Listing {
+    let columns = [
+        Column::new("REQUIRED"),
+        Column::new("FIELD ID"),
+        Column::new("TYPE"),
+        Column::new("NAME"),
+        Column::new("ALLOWED"),
+    ];
+    let rows = meta.fields.iter().map(|field| {
+        vec![
+            Cell::mark(field.required),
+            Cell::new(&field.field_id),
+            Cell::new(&field.schema_type),
+            Cell::new(&field.name),
+            allowed_cell(field),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows)).empty_text(format!(
+        "No create-screen fields found for {} / {}.",
+        meta.project, meta.issue_type
+    ))
 }
 
-/// Summarizes a field's allowed values for the table's `ALLOWED` column:
-/// the first few display values, with a trailing count when truncated.
-fn summarize_allowed(field: &crate::atlassian::jira_types::CreateMetaField) -> String {
+/// A field's allowed values for the `ALLOWED` column: all of them in `csv` and
+/// `plain`, and in `table` the first few, with a count of the rest.
+fn allowed_cell(field: &crate::atlassian::jira_types::CreateMetaField) -> Cell {
     const MAX_SHOWN: usize = 3;
     if field.allowed_values.is_empty() {
-        return "-".to_string();
+        return Cell::optional(None::<String>);
     }
-    let shown: Vec<&str> = field
+    let values: Vec<&str> = field
         .allowed_values
         .iter()
-        .take(MAX_SHOWN)
         .map(|v| v.value.as_deref().unwrap_or("?"))
         .collect();
-    let mut summary = shown.join(", ");
-    if field.allowed_values.len() > MAX_SHOWN {
-        summary.push_str(&format!(
-            " (+{} more)",
-            field.allowed_values.len() - MAX_SHOWN
-        ));
+    let cell = Cell::new(values.join(", "));
+    match values.len().checked_sub(MAX_SHOWN) {
+        Some(more) if more > 0 => {
+            cell.shown_as(format!("{} (+{more} more)", values[..MAX_SHOWN].join(", ")))
+        }
+        _ => cell,
     }
-    summary
 }
 
 #[cfg(test)]
@@ -452,17 +382,20 @@ mod tests {
     // ── print_projects ─────────────────────────────────────────────
 
     #[test]
-    fn print_projects_empty() {
+    fn projects_listing_without_projects() {
         let result = JiraProjectList {
             projects: vec![],
             total: 0,
             has_more: false,
         };
-        print_projects(&result);
+        assert_eq!(
+            projects_listing(&result).table_view(),
+            "No projects found.\n"
+        );
     }
 
     #[test]
-    fn print_projects_with_data() {
+    fn projects_listing_orders_its_columns() {
         let result = JiraProjectList {
             projects: vec![
                 sample_project("PROJ", "My Project", Some("software"), Some("Alice")),
@@ -471,11 +404,15 @@ mod tests {
             total: 2,
             has_more: false,
         };
-        print_projects(&result);
+        assert_eq!(
+            projects_listing(&result).csv_view(),
+            "KEY,TYPE,LEAD,NAME\r\nPROJ,software,Alice,My Project\r\n\
+             OPS,business,,Operations\r\n"
+        );
     }
 
     #[test]
-    fn print_projects_with_pagination() {
+    fn projects_listing_notes_further_projects() {
         let result = JiraProjectList {
             projects: vec![sample_project(
                 "PROJ",
@@ -486,17 +423,21 @@ mod tests {
             total: 100,
             has_more: true,
         };
-        print_projects(&result);
+        let table = projects_listing(&result).table_view();
+        assert!(table.contains("\n\nShowing 1 of 100 projects."), "{table}");
     }
 
     #[test]
-    fn print_projects_all_fields_none() {
+    fn projects_listing_all_fields_none() {
         let result = JiraProjectList {
             projects: vec![sample_project("X", "Minimal", None, None)],
             total: 1,
             has_more: false,
         };
-        print_projects(&result);
+        assert_eq!(
+            projects_listing(&result).table_view(),
+            "KEY  TYPE  LEAD  NAME\n---  ----  ----  ----\nX    -     -     Minimal\n"
+        );
     }
 
     // ── run_list_projects ──────────────────────────────────────────
@@ -619,17 +560,20 @@ mod tests {
     }
 
     #[test]
-    fn print_create_meta_empty() {
+    fn create_meta_listing_without_fields() {
         let meta = CreateMeta {
             project: "PROJ".to_string(),
             issue_type: "Task".to_string(),
             fields: vec![],
         };
-        print_create_meta(&meta);
+        assert_eq!(
+            create_meta_listing(&meta).table_view(),
+            "No create-screen fields found for PROJ / Task.\n"
+        );
     }
 
     #[test]
-    fn print_create_meta_with_data() {
+    fn create_meta_listing_orders_its_columns() {
         let meta = CreateMeta {
             project: "PROJ".to_string(),
             issue_type: "Task".to_string(),
@@ -638,26 +582,43 @@ mod tests {
                 sample_field(
                     "customfield_1",
                     "Work Type",
-                    true,
+                    false,
                     vec!["Planned", "Unplanned"],
                 ),
             ],
         };
-        print_create_meta(&meta);
+        assert_eq!(
+            create_meta_listing(&meta).csv_view(),
+            "REQUIRED,FIELD ID,TYPE,NAME,ALLOWED\r\nyes,summary,option,Summary,\r\n\
+             no,customfield_1,option,Work Type,\"Planned, Unplanned\"\r\n"
+        );
     }
 
     #[test]
-    fn summarize_allowed_truncates_after_three() {
-        let field = sample_field("cf", "Sprint", false, vec!["A", "B", "C", "D", "E"]);
-        let summary = summarize_allowed(&field);
-        assert!(summary.contains("A, B, C"));
-        assert!(summary.contains("(+2 more)"));
+    fn allowed_values_are_cut_after_three_in_the_table_only() {
+        let meta = CreateMeta {
+            project: "PROJ".to_string(),
+            issue_type: "Task".to_string(),
+            fields: vec![sample_field(
+                "cf",
+                "Sprint",
+                false,
+                vec!["A", "B", "C", "D", "E"],
+            )],
+        };
+        let listing = create_meta_listing(&meta);
+        assert!(listing.table_view().ends_with("A, B, C (+2 more)\n"));
+        assert!(listing.plain_view().ends_with("A, B, C, D, E\n"));
     }
 
     #[test]
-    fn summarize_allowed_dash_when_empty() {
-        let field = sample_field("summary", "Summary", true, vec![]);
-        assert_eq!(summarize_allowed(&field), "-");
+    fn allowed_values_show_a_dash_when_there_are_none() {
+        let meta = CreateMeta {
+            project: "PROJ".to_string(),
+            issue_type: "Task".to_string(),
+            fields: vec![sample_field("summary", "Summary", true, vec![])],
+        };
+        assert!(create_meta_listing(&meta).table_view().ends_with("  -\n"));
     }
 
     // ── run_create_meta ────────────────────────────────────────────
@@ -760,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn format_project_lists_details_then_issue_types() {
+    fn project_listing_lists_details_then_issue_types() {
         let project = JiraProjectDetails {
             id: "10002".to_string(),
             key: "PROJ".to_string(),
@@ -771,8 +732,15 @@ mod tests {
             lead: Some("Alice".to_string()),
             issue_types: vec![issue_type("10112", "Epic", false, Some(1))],
         };
+        let listing = project_listing(&project);
         assert_eq!(
-            format_project(&project),
+            listing.csv_view(),
+            "FIELD,VALUE\r\nKey,PROJ\r\nName,Project\r\nID,10002\r\nType,software\r\n\
+             Style,\r\nLead,Alice\r\nDescription,\"What we build.\nAnd why.\"\r\n\
+             Issue type,Epic (ID 10112)\r\n"
+        );
+        assert_eq!(
+            listing.table_view(),
             "Key:         PROJ\n\
              Name:        Project\n\
              ID:          10002\n\
@@ -790,22 +758,31 @@ mod tests {
     }
 
     #[test]
-    fn format_issue_types_table_and_empty() {
+    fn issue_types_listing_table_and_empty() {
+        let listing = issue_types_listing(&[
+            issue_type("1", "Task", false, Some(0)),
+            issue_type("2", "Subtask", true, None),
+        ]);
         assert_eq!(
-            format_issue_types(&[
-                issue_type("1", "Task", false, Some(0)),
-                issue_type("2", "Subtask", true, None),
-            ]),
+            listing.csv_view(),
+            "ID,LEVEL,SUBTASK,NAME\r\n1,0,no,Task\r\n2,,yes,Subtask\r\n"
+        );
+        assert_eq!(
+            listing.table_view(),
             "ID  LEVEL  SUBTASK  NAME\n\
              --  -----  -------  -------\n\
              1   0      -        Task\n\
              2   -      yes      Subtask\n"
         );
-        assert_eq!(format_issue_types(&[]), "No issue types found.\n");
+        assert_eq!(
+            issue_types_listing(&[]).table_view(),
+            "No issue types found.\n"
+        );
+        assert_eq!(issue_types_table_text(&[]), "No issue types found.\n");
     }
 
     #[test]
-    fn format_statuses_one_row_per_type_and_status() {
+    fn statuses_listing_one_row_per_type_and_status() {
         let status = |id: &str, name: &str, category: Option<&str>| JiraStatus {
             id: id.to_string(),
             name: name.to_string(),
@@ -829,14 +806,19 @@ mod tests {
             },
         ];
         assert_eq!(
-            format_statuses(&by_type),
+            statuses_listing(&by_type).csv_view(),
+            "ISSUE TYPE,ID,CATEGORY,STATUS\r\nTask,10,new,To Do\r\nTask,11,done,Done\r\n\
+             Bug,12,,Triage\r\n"
+        );
+        assert_eq!(
+            statuses_listing(&by_type).table_view(),
             "ISSUE TYPE  ID  CATEGORY  STATUS\n\
              ----------  --  --------  ------\n\
              Task        10  new       To Do\n\
              Task        11  done      Done\n\
              Bug         12  -         Triage\n"
         );
-        assert_eq!(format_statuses(&[]), "No statuses found.\n");
+        assert_eq!(statuses_listing(&[]).table_view(), "No statuses found.\n");
     }
 
     #[tokio::test]

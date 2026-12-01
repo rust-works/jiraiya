@@ -9,10 +9,9 @@ use clap::Parser;
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{AgileIssueResults, RankPosition};
-use crate::cli::atlassian::format::OutputFormat;
+use crate::cli::atlassian::format::{write_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
-use crate::cli::format::write_output;
 
 /// Ranks issues before or after another issue, keeping their given order
 /// (mirrors the `jira_issue_rank` MCP tool).
@@ -145,12 +144,9 @@ pub(crate) fn report_issue_results(
     done: &str,
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
-    if !write_output(results, output, out)? {
-        writeln!(out, "{} issue(s) {done}.", results.succeeded)?;
-        for failure in results.issues.iter().filter(|r| !r.ok) {
-            writeln!(out, "{}: {}", failure.issue, failure.errors.join("; "))?;
-        }
-    }
+    write_listing(results, output, out, || {
+        issue_results_listing(results, done)
+    })?;
     if results.failed > 0 {
         anyhow::bail!(
             "{} of {} issue(s) were not {done}",
@@ -159,6 +155,27 @@ pub(crate) fn report_issue_results(
         );
     }
     Ok(())
+}
+
+/// The outcome of a move or rank as a listing: `table` counts the issues that
+/// succeeded and lists the others; `csv` and `plain` show a row per issue.
+fn issue_results_listing(results: &AgileIssueResults, done: &str) -> Listing {
+    let mut text = format!("{} issue(s) {done}.\n", results.succeeded);
+    for failure in results.issues.iter().filter(|r| !r.ok) {
+        text.push_str(&format!(
+            "{}: {}\n",
+            failure.issue,
+            failure.errors.join("; ")
+        ));
+    }
+    let rows = results.issues.iter().map(|r| {
+        vec![
+            Cell::new(&r.issue),
+            Cell::mark(r.ok),
+            Cell::new(r.errors.join("; ")),
+        ]
+    });
+    Listing::new(Table::new(["ISSUE", "OK", "ERRORS"]).rows(rows)).text(text)
 }
 
 #[cfg(test)]

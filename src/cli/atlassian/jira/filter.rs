@@ -10,7 +10,8 @@ use crate::atlassian::jira_filter::{FilterListScope, FilterUpdate, JiraFilter, J
 use crate::atlassian::jira_filter_share::FilterShareSpec;
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{
-    output_as, write_items_jsonl, write_scalar_jsonl, JsonlSerialize, OutputFormat,
+    print_listing, write_items_jsonl, write_scalar_jsonl, Cell, Column, JsonlSerialize, Listing,
+    OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -117,11 +118,7 @@ impl ListCommand {
         let (client, _instance_url) = client?;
         let scope = list_scope(self.mine, self.favourite, self.name, self.owner);
         let filters = client.get_filters(&scope, self.limit).await?;
-        if output_as(&filters, &self.output)? {
-            return Ok(());
-        }
-        print_filters(&filters);
-        Ok(())
+        print_listing(&filters, &self.output, || filters_listing(&filters))
     }
 }
 
@@ -166,11 +163,8 @@ impl ShowCommand {
     async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
         let (client, _instance_url) = client?;
         let filter = client.get_filter(&self.filter_id).await?;
-        if output_as(&filter, &self.output)? {
-            return Ok(());
-        }
-        print_filter(&filter, &mut std::io::stdout())?;
-        Ok(())
+        let text = filter_text(&filter)?;
+        print_listing(&filter, &self.output, || filter_listing(&filter, text))
     }
 }
 
@@ -435,40 +429,74 @@ impl JsonlSerialize for JiraFilter {
     }
 }
 
-/// Prints filters as a table: ID, name, owner, a `*` for favourites, and JQL.
-fn print_filters(list: &JiraFilterList) {
-    if list.filters.is_empty() {
-        println!("No filters found.");
-        return;
-    }
-    let id_width = column_width(list.filters.iter().map(|f| f.id.chars().count()), "ID");
-    let name_width = column_width(list.filters.iter().map(|f| f.name.chars().count()), "NAME");
-    let owner_width = column_width(
-        list.filters
-            .iter()
-            .map(|f| f.owner.as_deref().unwrap_or("-").chars().count()),
-        "OWNER",
-    );
-    println!(
-        "{:<id_width$}  {:<name_width$}  {:<owner_width$}  FAV  JQL",
-        "ID", "NAME", "OWNER"
-    );
-    for f in &list.filters {
-        println!(
-            "{:<id_width$}  {:<name_width$}  {:<owner_width$}  {:<3}  {}",
-            f.id,
-            f.name,
-            f.owner.as_deref().unwrap_or("-"),
-            if f.favourite { "*" } else { "" },
-            f.jql.as_deref().unwrap_or("-"),
-        );
-    }
+/// The filters as a listing: ID, name, owner, whether a favourite (a `*` in
+/// `table`), and JQL.
+fn filters_listing(list: &JiraFilterList) -> Listing {
+    let columns = [
+        Column::new("ID"),
+        Column::new("NAME"),
+        Column::new("OWNER"),
+        Column::new("FAV"),
+        Column::new("JQL"),
+    ];
+    let rows = list.filters.iter().map(|f| {
+        let favourite = if f.favourite {
+            Cell::new("yes").shown_as("*")
+        } else {
+            Cell::new("no").shown_as("")
+        };
+        vec![
+            Cell::new(&f.id),
+            Cell::new(&f.name),
+            Cell::optional(f.owner.as_deref()),
+            favourite,
+            Cell::optional(f.jql.as_deref()),
+        ]
+    });
+    Listing::new(Table::new(columns).without_rule().rows(rows)).empty_text("No filters found.")
 }
 
-/// The width, in characters, of a column holding `lengths` under `header`.
-/// `format!` pads by characters, so the lengths count characters too.
-fn column_width(lengths: impl Iterator<Item = usize>, header: &str) -> usize {
-    lengths.max().unwrap_or(0).max(header.len())
+/// One filter: `table` shows `text` (see [`filter_text`]); `csv` and `plain`
+/// show one row per field and per permission.
+fn filter_listing(filter: &JiraFilter, text: String) -> Listing {
+    let mut fields = vec![("ID", filter.id.clone()), ("Name", filter.name.clone())];
+    fields.extend(filter.owner.clone().map(|owner| ("Owner", owner)));
+    fields.push((
+        "Favourite",
+        if filter.favourite { "yes" } else { "no" }.to_string(),
+    ));
+    let optional = [
+        ("Description", &filter.description),
+        ("JQL", &filter.jql),
+        ("URL", &filter.view_url),
+    ];
+    for (name, value) in optional {
+        fields.extend(
+            value
+                .clone()
+                .filter(|v| !v.is_empty())
+                .map(|value| (name, value)),
+        );
+    }
+    if filter.share_permissions.as_ref().is_some_and(Vec::is_empty) {
+        fields.push(("Shared with", nobody_shared_with(filter).to_string()));
+    }
+    for share in filter.share_permissions.iter().flatten() {
+        let value = format!("{} (share {})", share.describe(), share.id);
+        fields.push(("Shared with", value));
+    }
+    for edit in filter.edit_permissions.iter().flatten() {
+        let value = format!("{} (edit {})", edit.describe(), edit.id);
+        fields.push(("Editable by", value));
+    }
+    Listing::new(Table::fields(fields)).text(text)
+}
+
+/// One filter as the labelled lines `table` shows.
+fn filter_text(filter: &JiraFilter) -> Result<String> {
+    let mut text = Vec::new();
+    print_filter(filter, &mut text)?;
+    Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
 /// Prints one filter as labelled lines.
@@ -495,20 +523,25 @@ fn print_filter(filter: &JiraFilter, out: &mut dyn std::io::Write) -> Result<()>
     print_filter_permissions(filter, out)
 }
 
-/// Prints who a filter is shared with and who else can edit it, each with
-/// its permission ID, when the filter carries them.
-fn print_filter_permissions(filter: &JiraFilter, out: &mut dyn std::io::Write) -> Result<()> {
+/// Who sees a filter that has no share permissions.
+fn nobody_shared_with(filter: &JiraFilter) -> &'static str {
     let has_editors = filter
         .edit_permissions
         .as_ref()
         .is_some_and(|e| !e.is_empty());
+    if has_editors {
+        "only its editors"
+    } else {
+        "nobody (private)"
+    }
+}
+
+/// Prints who a filter is shared with and who else can edit it, each with
+/// its permission ID, when the filter carries them.
+fn print_filter_permissions(filter: &JiraFilter, out: &mut dyn std::io::Write) -> Result<()> {
     if let Some(shares) = &filter.share_permissions {
         if shares.is_empty() {
-            if has_editors {
-                writeln!(out, "Shared with: only its editors")?;
-            } else {
-                writeln!(out, "Shared with: nobody (private)")?;
-            }
+            writeln!(out, "Shared with: {}", nobody_shared_with(filter))?;
         }
         for (i, share) in shares.iter().enumerate() {
             let label = if i == 0 { "Shared with:" } else { "" };
@@ -614,29 +647,66 @@ mod tests {
     }
 
     #[test]
-    fn print_filters_empty_and_populated() {
-        print_filters(&JiraFilterList {
+    fn filters_listing_empty_and_populated() {
+        let empty = filters_listing(&JiraFilterList {
             filters: vec![],
             total: 0,
         });
+        assert_eq!(empty.table_view(), "No filters found.\n");
         let mut bare = sample_filter();
         bare.owner = None;
         bare.jql = None;
         bare.favourite = false;
-        print_filters(&JiraFilterList {
+        let listing = filters_listing(&JiraFilterList {
             filters: vec![sample_filter(), bare],
             total: 2,
         });
+        assert_eq!(
+            listing.table_view(),
+            "ID     NAME  OWNER  FAV  JQL\n\
+             10000  Bugs  Alice  *    type = Bug\n\
+             10000  Bugs  -           -\n"
+        );
+        assert_eq!(
+            listing.csv_view(),
+            "ID,NAME,OWNER,FAV,JQL\r\n10000,Bugs,Alice,yes,type = Bug\r\n10000,Bugs,,no,\r\n"
+        );
     }
 
     #[test]
-    fn column_width_counts_characters() {
-        let names = ["Fehler – offen", "Zoë"];
+    fn filter_listing_shows_a_row_per_field_and_permission() {
+        let mut filter = sample_filter();
+        filter.share_permissions = Some(vec![]);
+        filter.edit_permissions = Some(vec![]);
         assert_eq!(
-            column_width(names.iter().map(|n| n.chars().count()), "NAME"),
-            14
+            filter_listing(&filter, String::new()).csv_view(),
+            "FIELD,VALUE\r\nID,10000\r\nName,Bugs\r\nOwner,Alice\r\nFavourite,yes\r\n\
+             Description,Open bugs\r\nJQL,type = Bug\r\n\
+             URL,https://example.atlassian.net/issues/?filter=10000\r\n\
+             Shared with,nobody (private)\r\n"
         );
-        assert_eq!(column_width(std::iter::empty(), "OWNER"), 5);
+
+        let permissions: Vec<crate::atlassian::jira_filter_share::FilterSharePermission> =
+            serde_json::from_value::<Vec<crate::atlassian::jira_filter_share::SharePermissionEntry>>(
+                serde_json::json!([{"id": 7, "type": "loggedin"}]),
+            )
+            .unwrap()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        filter.share_permissions = Some(permissions.clone());
+        filter.edit_permissions = Some(permissions);
+        filter.description = Some(String::new());
+        filter.owner = None;
+        filter.favourite = false;
+        let listing = filter_listing(&filter, filter_text(&filter).unwrap());
+        let csv = listing.csv_view();
+        assert!(!csv.contains("Description,"), "{csv}");
+        assert!(!csv.contains("Owner,"), "{csv}");
+        assert!(csv.contains("Favourite,no\r\n"), "{csv}");
+        assert!(csv.contains(" (share 7)\r\nEditable by,"), "{csv}");
+        assert!(csv.ends_with(" (edit 7)\r\n"), "{csv}");
+        assert!(listing.table_view().starts_with("ID:          10000\n"));
     }
 
     #[test]

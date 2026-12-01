@@ -20,11 +20,12 @@ use crate::atlassian::jira_bulk::{
     WAIT_INTERVAL, WAIT_TIMEOUT,
 };
 use crate::atlassian::jira_bulk_edit::{parse_field_edits, resolve_field_edits};
-use crate::cli::atlassian::format::{write_scalar_jsonl, JsonlSerialize, OutputFormat};
+use crate::cli::atlassian::format::{
+    write_listing, write_scalar_jsonl, Cell, Column, JsonlSerialize, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::cli::format::write_output;
 
 /// Applies one change to many JIRA issues.
 #[derive(Parser)]
@@ -228,12 +229,18 @@ impl JsonlSerialize for BulkTaskProgress {
     }
 }
 
-/// Writes a task's progress as text.
+/// Writes a task's progress as text (see [`progress_text`]).
+fn write_progress(progress: &BulkTaskProgress, writer: &mut (dyn Write + Send)) -> Result<()> {
+    writer.write_all(progress_text(progress).as_bytes())?;
+    Ok(())
+}
+
+/// A task's progress as text.
 ///
 /// Jira lists no processed issue IDs for a finished watch or unwatch, so a
 /// task that completed without failures but lists none says so, rather than
 /// `0 of N processed`.
-fn write_progress(progress: &BulkTaskProgress, writer: &mut (dyn Write + Send)) -> Result<()> {
+fn progress_text(progress: &BulkTaskProgress) -> String {
     let total = issue_count(usize::try_from(progress.total_issue_count).unwrap_or(usize::MAX));
     let counts = if progress.processed_issue_ids.is_empty()
         && progress.status == "COMPLETE"
@@ -246,24 +253,46 @@ fn write_progress(progress: &BulkTaskProgress, writer: &mut (dyn Write + Send)) 
             progress.processed_issue_ids.len()
         )
     };
-    writeln!(
-        writer,
-        "Bulk task {}: {}, {}% ({counts}).",
+    let mut text = format!(
+        "Bulk task {}: {}, {}% ({counts}).\n",
         progress.task_id, progress.status, progress.progress_percent,
-    )?;
+    );
     for (issue, reasons) in &progress.failed_issues {
-        writeln!(writer, "  Issue {issue} failed: {}", reasons.join("; "))?;
+        text.push_str(&format!("  Issue {issue} failed: {}\n", reasons.join("; ")));
     }
     if progress.invalid_or_inaccessible_issue_count > 0 {
-        writeln!(
-            writer,
-            "  {} invalid or inaccessible.",
+        text.push_str(&format!(
+            "  {} invalid or inaccessible.\n",
             issue_count(
                 usize::try_from(progress.invalid_or_inaccessible_issue_count).unwrap_or(usize::MAX)
             )
-        )?;
+        ));
     }
-    Ok(())
+    text
+}
+
+/// A task's progress: [`progress_text`] in `table`, and a row per field and
+/// per failed issue in `csv` and `plain`.
+fn progress_listing(progress: &BulkTaskProgress) -> Listing {
+    let mut table = Table::fields([
+        ("Task", progress.task_id.clone()),
+        ("Status", progress.status.clone()),
+        ("Progress percent", progress.progress_percent.to_string()),
+        ("Total issues", progress.total_issue_count.to_string()),
+        (
+            "Processed issues",
+            progress.processed_issue_ids.len().to_string(),
+        ),
+        (
+            "Invalid or inaccessible issues",
+            progress.invalid_or_inaccessible_issue_count.to_string(),
+        ),
+    ]);
+    for (issue, reasons) in &progress.failed_issues {
+        let failure = format!("{issue}: {}", reasons.join("; "));
+        table.push(vec!["Failed issue".into(), failure.into()]);
+    }
+    Listing::new(table).text(progress_text(progress))
 }
 
 // ── transition ─────────────────────────────────────────────────────────────
@@ -358,61 +387,79 @@ impl TransitionsCommand {
     ) -> Result<()> {
         let keys = self.selection.resolve(client).await?;
         let groups = client.bulk_transitions(&keys).await?;
-        if write_output(&groups, &self.output, writer)? {
-            return Ok(());
-        }
-        write_transition_groups(&groups, writer)
+        write_listing(&groups, &self.output, writer, || {
+            transition_groups_listing(&groups)
+        })
     }
 }
 
-/// Writes workflow groups and their transitions as text.
-fn write_transition_groups(
-    groups: &[BulkTransitionGroup],
-    writer: &mut (dyn Write + Send),
-) -> Result<()> {
-    if groups.is_empty() {
-        writeln!(writer, "No transitions available.")?;
-        return Ok(());
+/// What a listing of bulk transitions says of a workflow that has some it
+/// cannot offer.
+const FIELD_INPUT_NOT_OFFERED: &str = "Transitions that need field input are not offered in bulk.";
+
+/// Workflow groups and their transitions: `table` lists them under each group's
+/// issues, and `csv` and `plain` show a row per group and transition.
+fn transition_groups_listing(groups: &[BulkTransitionGroup]) -> Listing {
+    let mut table = Table::new(["ISSUES", "ID", "NAME", "TO STATUS"]);
+    for group in groups {
+        let issues = group.issues.join(", ");
+        for t in &group.transitions {
+            table.push(vec![
+                Cell::new(&issues),
+                Cell::new(&t.id),
+                Cell::new(&t.name),
+                Cell::new(t.to_status.clone().unwrap_or_default()),
+            ]);
+        }
     }
+    let listing = Listing::new(table).text(transition_groups_text(groups));
+    let notes = groups.iter().filter_map(|group| {
+        let issues = describe_keys(&group.issues);
+        if group.transitions.is_empty() {
+            Some(format!("No transitions available for {issues}."))
+        } else {
+            group
+                .filtered
+                .then(|| format!("{issues}: {FIELD_INPUT_NOT_OFFERED}"))
+        }
+    });
+    notes.fold(listing, Listing::note)
+}
+
+/// A group's transitions as `table` lines them up under its issues.
+fn transitions_table(group: &BulkTransitionGroup) -> Table {
+    let columns = [
+        Column::new("ID").min_width(2),
+        Column::new("NAME").min_width(4),
+        Column::new("TO STATUS"),
+    ];
+    let rows = group.transitions.iter().map(|t| {
+        let to_status = format!("-> {}", t.to_status.as_deref().unwrap_or("?"));
+        vec![Cell::new(&t.id), Cell::new(&t.name), Cell::new(to_status)]
+    });
+    Table::new(columns).without_header().indented(2).rows(rows)
+}
+
+/// Workflow groups and their transitions as text.
+fn transition_groups_text(groups: &[BulkTransitionGroup]) -> String {
+    if groups.is_empty() {
+        return "No transitions available.\n".to_string();
+    }
+    let mut text = String::new();
     for (n, group) in groups.iter().enumerate() {
         if n > 0 {
-            writeln!(writer)?;
+            text.push('\n');
         }
-        writeln!(writer, "Issues: {}", describe_keys(&group.issues))?;
+        text.push_str(&format!("Issues: {}\n", describe_keys(&group.issues)));
         if group.transitions.is_empty() {
-            writeln!(writer, "  No transitions available.")?;
+            text.push_str("  No transitions available.\n");
         }
-        let id_width = group
-            .transitions
-            .iter()
-            .map(|t| t.id.len())
-            .max()
-            .unwrap_or(0)
-            .max(2);
-        let name_width = group
-            .transitions
-            .iter()
-            .map(|t| t.name.len())
-            .max()
-            .unwrap_or(0)
-            .max(4);
-        for t in &group.transitions {
-            writeln!(
-                writer,
-                "  {:<id_width$}  {:<name_width$}  -> {}",
-                t.id,
-                t.name,
-                t.to_status.as_deref().unwrap_or("?")
-            )?;
-        }
+        text.push_str(&transitions_table(group).text());
         if group.filtered {
-            writeln!(
-                writer,
-                "  (Transitions that need field input are not offered in bulk.)"
-            )?;
+            text.push_str(&format!("  ({FIELD_INPUT_NOT_OFFERED})\n"));
         }
     }
-    Ok(())
+    text
 }
 
 // ── edit ───────────────────────────────────────────────────────────────────
@@ -590,39 +637,13 @@ impl FieldsCommand {
         let fields = client
             .bulk_editable_fields(&keys, self.search.as_deref())
             .await?;
-        if write_output(&fields, &self.output, writer)? {
-            return Ok(());
-        }
-        write_fields(&fields, writer)
+        write_listing(&fields, &self.output, writer, || fields_listing(&fields))
     }
 }
 
-/// Writes editable fields as a table.
-fn write_fields(fields: &[BulkEditableField], writer: &mut (dyn Write + Send)) -> Result<()> {
-    if fields.is_empty() {
-        writeln!(writer, "No fields can be bulk edited.")?;
-        return Ok(());
-    }
-    let id_width = fields.iter().map(|f| f.id.len()).max().unwrap_or(0).max(2);
-    let name_width = fields
-        .iter()
-        .map(|f| f.name.len())
-        .max()
-        .unwrap_or(0)
-        .max(4);
-    writeln!(
-        writer,
-        "{:<id_width$}  {:<name_width$}  OPTIONS",
-        "ID", "NAME"
-    )?;
-    writeln!(
-        writer,
-        "{}  {}  {}",
-        "-".repeat(id_width),
-        "-".repeat(name_width),
-        "-".repeat(7)
-    )?;
-    for f in fields {
+/// Editable fields as a listing.
+fn fields_listing(fields: &[BulkEditableField]) -> Listing {
+    let rows = fields.iter().map(|f| {
         let mut notes = f.multi_select_options.join(",");
         if let Some(why) = &f.unavailable {
             if !notes.is_empty() {
@@ -630,13 +651,10 @@ fn write_fields(fields: &[BulkEditableField], writer: &mut (dyn Write + Send)) -
             }
             notes.push_str(&format!("(unavailable: {why})"));
         }
-        writeln!(
-            writer,
-            "{:<id_width$}  {:<name_width$}  {notes}",
-            f.id, f.name
-        )?;
-    }
-    Ok(())
+        vec![Cell::new(&f.id), Cell::new(&f.name), Cell::new(notes)]
+    });
+    Listing::new(Table::new(["ID", "NAME", "OPTIONS"]).rows(rows))
+        .empty_text("No fields can be bulk edited.")
 }
 
 // ── delete ─────────────────────────────────────────────────────────────────
@@ -860,10 +878,9 @@ impl StatusCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         let progress = client.bulk_task_progress(&self.task_id).await?;
-        if write_output(&progress, &self.output, writer)? {
-            return Ok(());
-        }
-        write_progress(&progress, writer)
+        write_listing(&progress, &self.output, writer, || {
+            progress_listing(&progress)
+        })
     }
 }
 
@@ -990,6 +1007,7 @@ impl CreateCommand {
 pub(crate) mod tests {
     use super::*;
     use crate::atlassian::jira_bulk::BulkTransitionOption;
+    use crate::cli::atlassian::format::Columnar;
     use crate::test_support::failing_io::{assert_every_write_failure_propagates, FailingWriter};
     use crate::test_support::mount_bulk_delete_keys;
     use std::io::Cursor;
@@ -1356,39 +1374,53 @@ pub(crate) mod tests {
 
     #[test]
     fn transition_groups_text_handles_empty() {
-        let mut out = Vec::new();
-        write_transition_groups(&[], &mut out).unwrap();
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            transition_groups_listing(&[]).table_view(),
             "No transitions available.\n"
         );
-        let mut out = Vec::new();
-        write_transition_groups(
-            &[BulkTransitionGroup {
-                issues: vec!["P-1".to_string()],
-                transitions: vec![],
-                filtered: false,
-            }],
-            &mut out,
-        )
-        .unwrap();
-        assert!(String::from_utf8(out)
-            .unwrap()
-            .contains("  No transitions available."));
+        let listing = transition_groups_listing(&[BulkTransitionGroup {
+            issues: vec!["P-1".to_string()],
+            transitions: vec![],
+            filtered: false,
+        }]);
+        assert!(listing.table_view().contains("  No transitions available."));
+        let (rows, notes) = listing.rendered(Columnar::Plain);
+        assert_eq!(rows, "");
+        assert_eq!(notes, "No transitions available for P-1.\n");
     }
 
     #[test]
-    fn transition_groups_text_propagates_every_write_failure() {
-        let groups = [BulkTransitionGroup {
-            issues: vec!["P-1".to_string()],
-            transitions: vec![BulkTransitionOption {
-                id: "41".to_string(),
-                name: "Done".to_string(),
-                to_status: Some("Done".to_string()),
-            }],
-            filtered: true,
-        }];
-        assert_every_write_failure_propagates(|w| write_transition_groups(&groups, w));
+    fn transition_groups_listing_shows_a_row_per_group_and_transition() {
+        let transition = BulkTransitionOption {
+            id: "41".to_string(),
+            name: "Done".to_string(),
+            to_status: Some("Done".to_string()),
+        };
+        let groups = [
+            BulkTransitionGroup {
+                issues: vec!["P-1".to_string(), "P-2".to_string()],
+                transitions: vec![transition.clone()],
+                filtered: true,
+            },
+            BulkTransitionGroup {
+                issues: vec!["Q-1".to_string()],
+                transitions: vec![BulkTransitionOption {
+                    to_status: None,
+                    ..transition
+                }],
+                filtered: false,
+            },
+        ];
+        let (csv, notes) = transition_groups_listing(&groups).rendered(Columnar::Csv);
+        assert_eq!(
+            csv,
+            "ISSUES,ID,NAME,TO STATUS\r\n\"P-1, P-2\",41,Done,Done\r\nQ-1,41,Done,\r\n"
+        );
+        assert!(
+            notes.contains("Transitions that need field input are not offered in bulk."),
+            "{notes}"
+        );
+        assert_eq!(notes.lines().count(), 1, "{notes}");
     }
 
     // ── edit ───────────────────────────────────────────────────────────────
@@ -1798,26 +1830,27 @@ pub(crate) mod tests {
 
     #[test]
     fn fields_text_handles_empty() {
-        let mut out = Vec::new();
-        write_fields(&[], &mut out).unwrap();
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            fields_listing(&[]).table_view(),
             "No fields can be bulk edited.\n"
         );
     }
 
     #[test]
-    fn fields_text_propagates_every_write_failure() {
+    fn fields_listing_orders_its_columns() {
         let fields = [BulkEditableField {
             id: "components".to_string(),
             name: "Components".to_string(),
             field_type: "components".to_string(),
             required: false,
-            multi_select_options: vec!["ADD".to_string()],
+            multi_select_options: vec!["ADD".to_string(), "REMOVE".to_string()],
             unavailable: Some("NOTE: none".to_string()),
             options: vec![],
         }];
-        assert_every_write_failure_propagates(|w| write_fields(&fields, w));
+        assert_eq!(
+            fields_listing(&fields).csv_view(),
+            "ID,NAME,OPTIONS\r\ncomponents,Components,\"ADD,REMOVE (unavailable: NOTE: none)\"\r\n"
+        );
     }
 
     // ── status ─────────────────────────────────────────────────────────────

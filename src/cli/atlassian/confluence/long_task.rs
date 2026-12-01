@@ -8,9 +8,10 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::ConfluenceLongTask;
-use crate::cli::atlassian::format::{write_scalar_jsonl, JsonlSerialize, OutputFormat};
+use crate::cli::atlassian::format::{
+    write_listing, write_scalar_jsonl, JsonlSerialize, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::create_client;
-use crate::cli::format::write_output;
 
 /// Reads Confluence long-running tasks.
 #[derive(Parser)]
@@ -61,10 +62,7 @@ impl StatusCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         let task = api.get_long_task(&self.task_id).await?;
-        if write_output(&task, &self.output, writer)? {
-            return Ok(());
-        }
-        write_task(&task, writer)
+        write_listing(&task, &self.output, writer, || task_listing(&task))
     }
 }
 
@@ -74,32 +72,61 @@ impl JsonlSerialize for ConfluenceLongTask {
     }
 }
 
-/// Writes a task as text.
-fn write_task(task: &ConfluenceLongTask, writer: &mut (dyn Write + Send)) -> Result<()> {
-    let state = match (task.finished, task.successful) {
+/// A task as text.
+fn task_text(task: &ConfluenceLongTask) -> String {
+    let state = task_state(task);
+    let status = task
+        .status
+        .as_ref()
+        .map(|status| format!(" ({status})"))
+        .unwrap_or_default();
+    let mut text = format!(
+        "Confluence task {}: {state}, {}%{status}.\n",
+        task.id, task.percentage_complete
+    );
+    if let Some(root) = &task.destination_id {
+        text.push_str(&format!("  New root page: {root}\n"));
+    }
+    if let Some(pages) = task.pages_to_copy {
+        text.push_str(&format!("  Pages to copy: {pages}\n"));
+    }
+    for error in &task.errors {
+        text.push_str(&format!("  Error: {error}\n"));
+    }
+    text
+}
+
+/// Where a task stands, in a word.
+fn task_state(task: &ConfluenceLongTask) -> &'static str {
+    match (task.finished, task.successful) {
         (false, _) => "running",
         (true, true) => "finished",
         (true, false) => "failed",
-    };
-    write!(
-        writer,
-        "Confluence task {}: {state}, {}%",
-        task.id, task.percentage_complete
-    )?;
-    if let Some(status) = &task.status {
-        write!(writer, " ({status})")?;
     }
-    writeln!(writer, ".")?;
-    if let Some(root) = &task.destination_id {
-        writeln!(writer, "  New root page: {root}")?;
-    }
-    if let Some(pages) = task.pages_to_copy {
-        writeln!(writer, "  Pages to copy: {pages}")?;
+}
+
+/// A task: [`task_text`] in `table`, and a row per field and per error in
+/// `csv` and `plain`.
+fn task_listing(task: &ConfluenceLongTask) -> Listing {
+    let mut table = Table::fields([
+        ("Task", task.id.clone()),
+        ("State", task_state(task).to_string()),
+        ("Percent complete", task.percentage_complete.to_string()),
+    ]);
+    let optional = [
+        ("Status", task.status.clone()),
+        ("New root page", task.destination_id.clone()),
+        ("Pages to copy", task.pages_to_copy.map(|p| p.to_string())),
+    ];
+    for (name, value) in optional {
+        if let Some(value) = value {
+            table.push(vec![name.into(), value.into()]);
+        }
     }
     for error in &task.errors {
-        writeln!(writer, "  Error: {error}")?;
+        table.push(vec!["Error".into(), error.into()]);
     }
-    Ok(())
+    Listing::new(table).text(task_text(task))
 }
 
 #[cfg(test)]
@@ -174,23 +201,26 @@ mod tests {
     }
 
     #[test]
-    fn write_task_reports_a_failed_write() {
+    fn task_listing_shows_a_row_per_field_and_error() {
         let task = ConfluenceLongTask {
             id: "777".to_string(),
             name: None,
             status: Some("STATUS_COPIED_PAGES".to_string()),
             finished: true,
-            successful: true,
+            successful: false,
             percentage_complete: 100,
             elapsed_ms: None,
-            destination_id: None,
-            pages_to_copy: None,
+            destination_id: Some("900".to_string()),
+            pages_to_copy: Some(3),
             messages: vec![],
-            errors: vec![],
+            errors: vec!["Permission denied".to_string()],
         };
-        let error =
-            write_task(&task, &mut crate::test_support::failing_io::FailingWriter).unwrap_err();
-        assert!(error.to_string().contains("simulated"), "{error}");
+        assert_eq!(
+            task_listing(&task).csv_view(),
+            "FIELD,VALUE\r\nTask,777\r\nState,failed\r\nPercent complete,100\r\n\
+             Status,STATUS_COPIED_PAGES\r\nNew root page,900\r\nPages to copy,3\r\n\
+             Error,Permission denied\r\n"
+        );
     }
 
     #[tokio::test]

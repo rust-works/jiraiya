@@ -9,14 +9,13 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{
     AgileBoardColumnStatus, AgileBoardConfig, AgileBoardList, AgileEpicList, RankPosition,
 };
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{
+    print_listing, write_listing, Cell, Column, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results, RankArgs};
-use crate::cli::atlassian::jira::search::{
-    print_issue_table, resolve_selected_fields, selected_ids,
-};
+use crate::cli::atlassian::jira::search::{issue_listing, resolve_selected_fields, selected_ids};
 use crate::cli::atlassian::pasted_url;
-use crate::cli::format::write_output;
 
 /// Manages JIRA agile boards.
 #[derive(Parser)]
@@ -276,11 +275,7 @@ async fn run_list_boards(
     output: &OutputFormat,
 ) -> Result<()> {
     let result = client.get_boards(project, board_type, limit).await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_boards(&result);
-    Ok(())
+    print_listing(&result, output, || boards_listing(&result))
 }
 
 /// Fetches and displays issues on a board.
@@ -296,11 +291,7 @@ async fn run_board_issues(
     let result = client
         .get_board_issues(board_id, jql, limit, &selected_ids(&fields))
         .await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_issue_table(&result, &fields);
-    Ok(())
+    print_listing(&result, output, || issue_listing(&result, &fields))
 }
 
 /// Fetches and displays a board's backlog, in rank order.
@@ -312,11 +303,7 @@ async fn run_board_backlog(
     output: &OutputFormat,
 ) -> Result<()> {
     let result = client.get_board_backlog(board_id, jql, limit).await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_issue_table(&result, &[]);
-    Ok(())
+    print_listing(&result, output, || issue_listing(&result, &[]))
 }
 
 /// Fetches and displays a board's configuration.
@@ -327,10 +314,7 @@ async fn run_board_config(
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let config = client.get_board_configuration(board_id).await?;
-    if write_output(&config, output, out)? {
-        return Ok(());
-    }
-    write_board_config(&config, out)
+    write_listing(&config, output, out, || board_config_listing(&config))
 }
 
 /// Fetches and displays the epics on a board.
@@ -343,10 +327,7 @@ async fn run_board_epics(
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let epics = client.get_board_epics(board_id, done, limit).await?;
-    if write_output(&epics, output, out)? {
-        return Ok(());
-    }
-    write_epics(&epics, out)
+    write_listing(&epics, output, out, || epics_listing(&epics))
 }
 
 /// Moves issues from a board's backlog onto the board and reports the result.
@@ -370,11 +351,11 @@ async fn run_board_add(
     )
 }
 
-/// Writes a board's configuration as labelled lines and a column table.
-fn write_board_config(config: &AgileBoardConfig, out: &mut dyn Write) -> Result<()> {
-    writeln!(
-        out,
-        "Board {}: {}{}",
+/// A board's configuration: `table` shows labelled lines and then the columns
+/// as a table, which is what `csv` and `plain` show.
+fn board_config_listing(config: &AgileBoardConfig) -> Listing {
+    let mut text = format!(
+        "Board {}: {}{}\n",
         config.id,
         config.name,
         config
@@ -382,7 +363,7 @@ fn write_board_config(config: &AgileBoardConfig, out: &mut dyn Write) -> Result<
             .as_deref()
             .map(|t| format!(" ({t})"))
             .unwrap_or_default()
-    )?;
+    );
     if let Some(location) = &config.location {
         let kind = location.location_type.as_deref().unwrap_or("location");
         let name = location
@@ -391,13 +372,13 @@ fn write_board_config(config: &AgileBoardConfig, out: &mut dyn Write) -> Result<
             .or(location.name.as_deref())
             .or(location.id.as_deref())
             .unwrap_or("-");
-        writeln!(out, "Location:   {kind} {name}")?;
+        text.push_str(&format!("Location:   {kind} {name}\n"));
     }
     if let Some(filter) = &config.filter_id {
-        writeln!(out, "Filter:     {filter}")?;
+        text.push_str(&format!("Filter:     {filter}\n"));
     }
     if let Some(query) = &config.sub_query {
-        writeln!(out, "Sub-query:  {query}")?;
+        text.push_str(&format!("Sub-query:  {query}\n"));
     }
     if let Some(estimation) = &config.estimation {
         let field = match (&estimation.field_id, &estimation.field_name) {
@@ -405,64 +386,34 @@ fn write_board_config(config: &AgileBoardConfig, out: &mut dyn Write) -> Result<
             (Some(id), None) => format!(" {id}"),
             _ => String::new(),
         };
-        writeln!(out, "Estimation: {}{field}", estimation.estimation_type)?;
+        text.push_str(&format!(
+            "Estimation: {}{field}\n",
+            estimation.estimation_type
+        ));
     }
     if let Some(rank) = config.rank_field_id {
-        writeln!(out, "Rank field: customfield_{rank}")?;
+        text.push_str(&format!("Rank field: customfield_{rank}\n"));
     }
     if let Some(constraint) = &config.constraint_type {
-        writeln!(out, "Limits:     {constraint}")?;
-    }
-    if config.columns.is_empty() {
-        return Ok(());
+        text.push_str(&format!("Limits:     {constraint}\n"));
     }
 
-    // Widths count characters, as `{:<width$}` pads by characters.
-    let limit = |value: Option<u64>| value.map_or_else(|| "-".to_string(), |v| v.to_string());
-    let width = |header: &str, cells: &mut dyn Iterator<Item = usize>| {
-        cells.max().unwrap_or(0).max(header.len())
-    };
-    let name_width = width(
-        "COLUMN",
-        &mut config.columns.iter().map(|c| c.name.chars().count()),
-    );
-    let min_width = width(
-        "MIN",
-        &mut config.columns.iter().map(|c| limit(c.min).len()),
-    );
-    let max_width = width(
-        "MAX",
-        &mut config.columns.iter().map(|c| limit(c.max).len()),
-    );
-    writeln!(out)?;
-    writeln!(
-        out,
-        "{:<name_width$}  {:<min_width$}  {:<max_width$}  STATUSES",
-        "COLUMN", "MIN", "MAX"
-    )?;
-    writeln!(
-        out,
-        "{}  {}  {}  --------",
-        "-".repeat(name_width),
-        "-".repeat(min_width),
-        "-".repeat(max_width)
-    )?;
-    for column in &config.columns {
-        writeln!(
-            out,
-            "{:<name_width$}  {:<min_width$}  {:<max_width$}  {}",
-            column.name,
+    let limit = |value: Option<u64>| Cell::optional(value.map(|v| v.to_string()));
+    let rows = config.columns.iter().map(|column| {
+        let statuses: Vec<String> = column.statuses.iter().map(status_label).collect();
+        vec![
+            Cell::new(&column.name),
             limit(column.min),
             limit(column.max),
-            column
-                .statuses
-                .iter()
-                .map(status_label)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )?;
+            Cell::new(statuses.join(", ")),
+        ]
+    });
+    let table = Table::new(["COLUMN", "MIN", "MAX", "STATUSES"]).rows(rows);
+    if !config.columns.is_empty() {
+        text.push('\n');
+        text.push_str(&table.text());
     }
-    Ok(())
+    Listing::new(table).text(text)
 }
 
 /// A column status as `Name (ID)`, or the bare ID when it has no name.
@@ -473,106 +424,40 @@ fn status_label(status: &AgileBoardColumnStatus) -> String {
     }
 }
 
-/// Writes a board's epics as a table: ID, key, whether done, and the title.
-fn write_epics(epics: &AgileEpicList, out: &mut dyn Write) -> Result<()> {
-    if epics.epics.is_empty() {
-        writeln!(out, "No epics found.")?;
-        return Ok(());
-    }
-    // Widths count characters, as `{:<width$}` pads by characters.
-    let id_width = epics
-        .epics
-        .iter()
-        .map(|e| e.id.to_string().len())
-        .max()
-        .unwrap_or(0)
-        .max("ID".len());
-    let key_width = epics
-        .epics
-        .iter()
-        .map(|e| e.key.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("KEY".len());
-    writeln!(
-        out,
-        "{:<id_width$}  {:<key_width$}  DONE  TITLE",
-        "ID", "KEY"
-    )?;
-    writeln!(
-        out,
-        "{}  {}  ----  -----",
-        "-".repeat(id_width),
-        "-".repeat(key_width)
-    )?;
-    for epic in &epics.epics {
-        writeln!(
-            out,
-            "{:<id_width$}  {:<key_width$}  {:<4}  {}",
-            epic.id,
-            epic.key,
-            if epic.done { "yes" } else { "no" },
-            epic.title()
-        )?;
-    }
-    if let Some(note) = epics.truncation_note() {
-        writeln!(out, "\n{note}")?;
-    }
-    Ok(())
+/// A board's epics as a listing: ID, key, whether done, and the title.
+fn epics_listing(epics: &AgileEpicList) -> Listing {
+    let rows = epics.epics.iter().map(|epic| {
+        vec![
+            Cell::new(epic.id.to_string()),
+            Cell::new(&epic.key),
+            Cell::new(if epic.done { "yes" } else { "no" }),
+            Cell::new(epic.title()),
+        ]
+    });
+    Listing::new(Table::new(["ID", "KEY", "DONE", "TITLE"]).rows(rows))
+        .empty_text("No epics found.")
+        .maybe_note(epics.truncation_note())
 }
 
-/// Prints boards as a formatted table.
-fn print_boards(result: &AgileBoardList) {
-    if result.boards.is_empty() {
-        println!("No boards found.");
-        return;
-    }
-
-    let id_width = result
-        .boards
-        .iter()
-        .map(|b| b.id.to_string().len())
-        .max()
-        .unwrap_or(2)
-        .max(2);
-    let type_width = result
-        .boards
-        .iter()
-        .map(|b| b.board_type.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let proj_width = result
-        .boards
-        .iter()
-        .filter_map(|b| b.project_key.as_ref().map(String::len))
-        .max()
-        .unwrap_or(7)
-        .max(7);
-
-    println!(
-        "{:<id_width$}  {:<type_width$}  {:<proj_width$}  NAME",
-        "ID", "TYPE", "PROJECT"
-    );
-    let name_sep = "-".repeat(4);
-    println!(
-        "{:<id_width$}  {:<type_width$}  {:<proj_width$}  {name_sep}",
-        "-".repeat(id_width),
-        "-".repeat(type_width),
-        "-".repeat(proj_width),
-    );
-
-    for board in &result.boards {
-        let proj = board.project_key.as_deref().unwrap_or("-");
-        println!(
-            "{:<id_width$}  {:<type_width$}  {:<proj_width$}  {}",
-            board.id, board.board_type, proj, board.name
-        );
-    }
-
-    if let Some(note) = result.truncation_note() {
-        println!("\n{note}");
-    }
+/// The boards as a listing.
+fn boards_listing(result: &AgileBoardList) -> Listing {
+    let columns = [
+        Column::new("ID"),
+        Column::new("TYPE"),
+        Column::new("PROJECT"),
+        Column::new("NAME"),
+    ];
+    let rows = result.boards.iter().map(|board| {
+        vec![
+            Cell::new(board.id.to_string()),
+            Cell::new(&board.board_type),
+            Cell::optional(board.project_key.as_deref()),
+            Cell::new(&board.name),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows))
+        .empty_text("No boards found.")
+        .maybe_note(result.truncation_note())
 }
 
 #[cfg(test)]
@@ -583,7 +468,7 @@ mod tests {
         AgileBoard, AgileBoardColumn, AgileBoardConfigLocation, AgileBoardEstimation, AgileEpic,
         JiraIssue, JiraSearchResult,
     };
-    use crate::test_support::failing_io::assert_every_write_failure_propagates;
+    use crate::cli::atlassian::format::Columnar;
 
     fn sample_board(id: u64, name: &str, board_type: &str, project: Option<&str>) -> AgileBoard {
         AgileBoard {
@@ -621,17 +506,19 @@ mod tests {
     // ── print_boards ───────────────────────────────────────────────
 
     #[test]
-    fn print_boards_empty() {
+    fn boards_listing_without_boards() {
         let result = AgileBoardList {
             boards: vec![],
             total: 0,
             has_more: false,
         };
-        print_boards(&result);
+        let listing = boards_listing(&result);
+        assert_eq!(listing.table_view(), "No boards found.\n");
+        assert_eq!(listing.csv_view(), "ID,TYPE,PROJECT,NAME\r\n");
     }
 
     #[test]
-    fn print_boards_with_data() {
+    fn boards_listing_orders_its_columns() {
         let result = AgileBoardList {
             boards: vec![
                 sample_board(1, "PROJ Board", "scrum", Some("PROJ")),
@@ -640,33 +527,40 @@ mod tests {
             total: 2,
             has_more: false,
         };
-        print_boards(&result);
+        assert_eq!(
+            boards_listing(&result).csv_view(),
+            "ID,TYPE,PROJECT,NAME\r\n1,scrum,PROJ,PROJ Board\r\n2,kanban,,Kanban\r\n"
+        );
     }
 
     #[test]
-    fn print_boards_with_pagination() {
+    fn boards_listing_notes_further_boards() {
         let result = AgileBoardList {
             boards: vec![sample_board(1, "Board", "scrum", Some("PROJ"))],
             total: 100,
             has_more: true,
         };
-        print_boards(&result);
+        let (_, notes) = boards_listing(&result).rendered(Columnar::Csv);
+        assert!(notes.starts_with("Showing 1 of 100 boards."), "{notes}");
     }
 
-    // ── print_board_issues ─────────────────────────────────────────
+    // ── board issue listings ────────────────────────────────────────
 
     #[test]
-    fn print_board_issues_empty() {
+    fn board_issue_listing_empty() {
         let result = JiraSearchResult {
             issues: vec![],
             total: 0,
             has_more: false,
         };
-        print_issue_table(&result, &[]);
+        assert_eq!(
+            issue_listing(&result, &[]).table_view(),
+            "No issues found.\n"
+        );
     }
 
     #[test]
-    fn print_board_issues_with_data() {
+    fn board_issue_listing_with_data() {
         let result = JiraSearchResult {
             issues: vec![
                 sample_issue("PROJ-1", "Fix login", Some("Open"), Some("Alice")),
@@ -675,17 +569,21 @@ mod tests {
             total: 2,
             has_more: false,
         };
-        print_issue_table(&result, &[]);
+        assert_eq!(
+            issue_listing(&result, &[]).plain_view(),
+            "PROJ-1\tOpen\tAlice\tFix login\nPROJ-2\t\t\tAdd feature\n"
+        );
     }
 
     #[test]
-    fn print_board_issues_with_pagination() {
+    fn board_issue_listing_with_pagination() {
         let result = JiraSearchResult {
             issues: vec![sample_issue("PROJ-1", "Issue", Some("Open"), None)],
             total: 50,
             has_more: false,
         };
-        print_issue_table(&result, &[]);
+        let table = issue_listing(&result, &[]).table_view();
+        assert!(table.contains("\nShowing 1 of 50 "), "{table}");
     }
 
     // ── dispatch ───────────────────────────────────────────────────
@@ -1074,10 +972,13 @@ mod tests {
             estimation: None,
             rank_field_id: None,
         };
-        let mut out = Vec::new();
-        write_board_config(&config, &mut out).unwrap();
+        let listing = board_config_listing(&config);
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            listing.csv_view(),
+            "COLUMN,MIN,MAX,STATUSES\r\nГотово,,1000,1\r\n"
+        );
+        assert_eq!(
+            listing.table_view(),
             "Board 5: Wide\n\
              \n\
              COLUMN  MIN  MAX   STATUSES\n\
@@ -1100,10 +1001,8 @@ mod tests {
             estimation: None,
             rank_field_id: None,
         };
-        let mut out = Vec::new();
-        write_board_config(&config, &mut out).unwrap();
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            board_config_listing(&config).table_view(),
             "Board 5: Bare\nSub-query:  resolution = EMPTY\n"
         );
     }
@@ -1137,10 +1036,8 @@ mod tests {
             }),
             ..bare_config()
         };
-        let mut out = Vec::new();
-        write_board_config(&config, &mut out).unwrap();
-        String::from_utf8(out)
-            .unwrap()
+        board_config_listing(&config)
+            .table_view()
             .lines()
             .nth(1)
             .unwrap()
@@ -1167,10 +1064,8 @@ mod tests {
                 location: Some(location),
                 ..bare_config()
             };
-            let mut out = Vec::new();
-            write_board_config(&config, &mut out).unwrap();
-            String::from_utf8(out)
-                .unwrap()
+            board_config_listing(&config)
+                .table_view()
                 .lines()
                 .nth(1)
                 .unwrap()
@@ -1206,36 +1101,6 @@ mod tests {
             location_line(location(None, None, None, None)),
             "Location:   location -"
         );
-    }
-
-    #[test]
-    fn write_board_config_propagates_every_write_failure() {
-        let config = AgileBoardConfig {
-            board_type: Some("scrum".into()),
-            location: Some(AgileBoardConfigLocation {
-                location_type: Some("project".into()),
-                key: Some("PROJ".into()),
-                name: None,
-                id: None,
-            }),
-            filter_id: Some("10002".into()),
-            sub_query: Some("resolution = EMPTY".into()),
-            columns: vec![AgileBoardColumn {
-                name: "To Do".into(),
-                statuses: vec![bare_status("1")],
-                min: Some(1),
-                max: None,
-            }],
-            constraint_type: Some("issueCount".into()),
-            estimation: Some(AgileBoardEstimation {
-                estimation_type: "issueCount".into(),
-                field_id: None,
-                field_name: None,
-            }),
-            rank_field_id: Some(10019),
-            ..bare_config()
-        };
-        assert_every_write_failure_propagates(|out| write_board_config(&config, out));
     }
 
     fn epic(id: u64, key: &str, name: Option<&str>, summary: &str, done: bool) -> AgileEpic {
@@ -1341,10 +1206,13 @@ mod tests {
             total: 2,
             has_more: false,
         };
-        let mut out = Vec::new();
-        write_epics(&list, &mut out).unwrap();
+        let listing = epics_listing(&list);
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            listing.csv_view(),
+            "ID,KEY,DONE,TITLE\r\n7,P-1,yes,Ünïcode\r\n12345,PROJ-10,no,By summary\r\n"
+        );
+        assert_eq!(
+            listing.table_view(),
             "ID     KEY      DONE  TITLE\n\
              -----  -------  ----  -----\n\
              7      P-1      yes   Ünïcode\n\
@@ -1356,25 +1224,7 @@ mod tests {
             total: 0,
             has_more: false,
         };
-        let mut out = Vec::new();
-        write_epics(&empty, &mut out).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "No epics found.\n");
-    }
-
-    #[test]
-    fn write_epics_propagates_every_write_failure() {
-        let list = AgileEpicList {
-            epics: vec![epic(1, "P-1", Some("One"), "One", false)],
-            total: 2,
-            has_more: true,
-        };
-        let empty = AgileEpicList {
-            epics: vec![],
-            total: 0,
-            has_more: false,
-        };
-        assert_every_write_failure_propagates(|out| write_epics(&empty, out));
-        assert_every_write_failure_propagates(|out| write_epics(&list, out));
+        assert_eq!(epics_listing(&empty).table_view(), "No epics found.\n");
     }
 
     #[test]

@@ -1,16 +1,16 @@
 //! Shared output-format types for the CLI.
 //!
 //! One `-o/--output <format>` convention is used across the whole CLI surface
-//! (issue #1125). This module owns the machine-readable [`OutputFormat`] enum
-//! and the rendering machinery (`write_output`/`output_as` and the
-//! [`JsonlSerialize`] trait); command modules bind `-o/--output` to this enum
-//! and delegate serialization here, rendering their own `Table` branch when
-//! `output_as` returns `Ok(false)`.
+//! (issue #1125). This module owns the [`OutputFormat`] enum and the rendering
+//! machinery (`write_output` and the [`JsonlSerialize`] trait); command
+//! modules bind `-o/--output` to this enum and delegate here. The formats that
+//! serialize the data are written here; the ones that show rows and columns
+//! ([`Columnar`]) are handed to the renderer the caller passes.
 //!
-//! Atlassian-specific `JsonlSerialize` impls for its collection wrapper types
-//! live in `crate::cli::atlassian::format` (they need the wrapper types); this
-//! module carries only the trait, the blanket `Vec<T>` impl, and the generic
-//! helpers.
+//! Atlassian-specific `JsonlSerialize` impls for its collection wrapper types,
+//! and the shared `table`, `csv` and `plain` renderer, live in
+//! `crate::cli::atlassian::format` (they need the wrapper types); this module
+//! carries only the trait, the blanket `Vec<T>` impl, and the generic helpers.
 
 use std::io::Write;
 
@@ -32,6 +32,22 @@ pub enum OutputFormat {
     Yamls,
     /// JSON Lines: one compact JSON object per line, streaming-friendly.
     Jsonl,
+    /// CSV (RFC 4180): a header row, then the table's columns.
+    Csv,
+    /// The table's columns separated by tabs, without a header.
+    Plain,
+}
+
+/// The formats that show data as rows and columns, which the caller of
+/// `write_output` renders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Columnar {
+    /// Human-readable table.
+    Table,
+    /// CSV (RFC 4180).
+    Csv,
+    /// Tab-separated values.
+    Plain,
 }
 
 /// Writes a value as newline-terminated JSON Lines.
@@ -72,35 +88,32 @@ impl<T: Serialize> JsonlSerialize for Vec<T> {
 
 /// Writes `data` to `out` in the requested format.
 ///
-/// Returns `Ok(true)` when `data` was written (json/yaml/yamls/jsonl), `Ok(false)`
-/// when `format` is `Table` (the caller is expected to render its own table).
-pub fn write_output<T: Serialize + JsonlSerialize>(
+/// `json`, `yaml`, `yamls` and `jsonl` serialize `data`. For `table`, `csv`
+/// and `plain`, `columns` writes the rows to `out` instead.
+pub(crate) fn write_output<T: Serialize + JsonlSerialize>(
     data: &T,
     format: &OutputFormat,
     out: &mut dyn Write,
-) -> Result<bool> {
+    columns: impl FnOnce(Columnar, &mut dyn Write) -> Result<()>,
+) -> Result<()> {
     match format {
-        OutputFormat::Table => Ok(false),
+        OutputFormat::Table => columns(Columnar::Table, out),
+        OutputFormat::Csv => columns(Columnar::Csv, out),
+        OutputFormat::Plain => columns(Columnar::Plain, out),
         OutputFormat::Json => {
             let rendered =
                 serde_json::to_string_pretty(data).context("Failed to serialize as JSON")?;
-            writeln!(out, "{rendered}").context("Failed to write JSON output")?;
-            Ok(true)
+            writeln!(out, "{rendered}").context("Failed to write JSON output")
         }
         OutputFormat::Yaml => {
             let rendered = serde_norway::to_string(data).context("Failed to serialize as YAML")?;
-            write!(out, "{rendered}").context("Failed to write YAML output")?;
-            Ok(true)
+            write!(out, "{rendered}").context("Failed to write YAML output")
         }
         OutputFormat::Yamls => {
             let rendered = format_yaml_stream(data)?;
-            write!(out, "{rendered}").context("Failed to write YAML stream output")?;
-            Ok(true)
+            write!(out, "{rendered}").context("Failed to write YAML stream output")
         }
-        OutputFormat::Jsonl => {
-            data.write_jsonl(out)?;
-            Ok(true)
-        }
+        OutputFormat::Jsonl => data.write_jsonl(out),
     }
 }
 
@@ -122,21 +135,10 @@ fn format_yaml_stream<T: Serialize>(data: &T) -> Result<String> {
     }
 }
 
-/// Serializes data in the requested output format to stdout.
-/// Returns `Ok(true)` if data was printed (json/yaml/yamls/jsonl), `Ok(false)`
-/// if the caller should handle table output.
-pub fn output_as<T: Serialize + JsonlSerialize>(data: &T, format: &OutputFormat) -> Result<bool> {
-    let stdout = std::io::stdout();
-    let mut handle = stdout.lock();
-    write_output(data, format, &mut handle)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    // ── sanitize_for_terminal ──────────────────────────────────────
 
     #[test]
     fn output_default_is_table() {
@@ -173,38 +175,6 @@ mod tests {
         let format = OutputFormat::Jsonl;
         let cloned = format;
         assert!(matches!(cloned, OutputFormat::Jsonl));
-    }
-
-    // ── output_as ──────────────────────────────────────────────────
-
-    #[test]
-    fn output_as_table_returns_false() {
-        let data = vec![1, 2, 3];
-        assert!(!output_as(&data, &OutputFormat::Table).unwrap());
-    }
-
-    #[test]
-    fn output_as_json_returns_true() {
-        let data = vec![1, 2, 3];
-        assert!(output_as(&data, &OutputFormat::Json).unwrap());
-    }
-
-    #[test]
-    fn output_as_yaml_returns_true() {
-        let data = vec![1, 2, 3];
-        assert!(output_as(&data, &OutputFormat::Yaml).unwrap());
-    }
-
-    #[test]
-    fn output_as_yamls_returns_true() {
-        let data = vec![1, 2, 3];
-        assert!(output_as(&data, &OutputFormat::Yamls).unwrap());
-    }
-
-    #[test]
-    fn output_as_jsonl_returns_true() {
-        let data = vec![1, 2, 3];
-        assert!(output_as(&data, &OutputFormat::Jsonl).unwrap());
     }
 
     // ── write_items_jsonl / Vec impl ───────────────────────────────
@@ -358,22 +328,38 @@ mod tests {
 
     // ── write_output ───────────────────────────────────────────────
 
-    #[test]
-    fn write_output_table_returns_false_and_writes_nothing() {
-        let data = vec![1_i32, 2];
+    /// What `write_output` writes for `data`, failing the test if it asks
+    /// for columns.
+    fn serialized<T: Serialize + JsonlSerialize>(data: &T, format: &OutputFormat) -> String {
         let mut buf = Vec::new();
-        let wrote = write_output(&data, &OutputFormat::Table, &mut buf).unwrap();
-        assert!(!wrote);
-        assert!(buf.is_empty());
+        write_output(data, format, &mut buf, |columns, _| {
+            panic!("asked for {columns:?} columns")
+        })
+        .unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn write_output_hands_the_column_formats_to_the_caller() {
+        let data = vec![1_i32, 2];
+        for (format, expected) in [
+            (OutputFormat::Table, Columnar::Table),
+            (OutputFormat::Csv, Columnar::Csv),
+            (OutputFormat::Plain, Columnar::Plain),
+        ] {
+            let mut buf = Vec::new();
+            write_output(&data, &format, &mut buf, |columns, out| {
+                assert_eq!(columns, expected);
+                Ok(writeln!(out, "rows")?)
+            })
+            .unwrap();
+            assert_eq!(buf, b"rows\n", "{format:?}");
+        }
     }
 
     #[test]
     fn write_output_json_emits_pretty_array() {
-        let data = vec![1_i32, 2, 3];
-        let mut buf = Vec::new();
-        let wrote = write_output(&data, &OutputFormat::Json, &mut buf).unwrap();
-        assert!(wrote);
-        let out = String::from_utf8(buf).unwrap();
+        let out = serialized(&vec![1_i32, 2, 3], &OutputFormat::Json);
         assert!(out.starts_with('['));
         assert!(out.contains("  1,\n"));
         assert!(out.ends_with("]\n"));
@@ -381,31 +367,20 @@ mod tests {
 
     #[test]
     fn write_output_yaml_emits_list() {
-        let data = vec![1_i32, 2];
-        let mut buf = Vec::new();
-        let wrote = write_output(&data, &OutputFormat::Yaml, &mut buf).unwrap();
-        assert!(wrote);
-        let out = String::from_utf8(buf).unwrap();
+        let out = serialized(&vec![1_i32, 2], &OutputFormat::Yaml);
         assert_eq!(out, "- 1\n- 2\n");
     }
 
     #[test]
     fn write_output_yamls_emits_yaml_stream() {
-        let data = vec![1_i32, 2];
-        let mut buf = Vec::new();
-        let wrote = write_output(&data, &OutputFormat::Yamls, &mut buf).unwrap();
-        assert!(wrote);
-        let out = String::from_utf8(buf).unwrap();
+        let out = serialized(&vec![1_i32, 2], &OutputFormat::Yamls);
         assert_eq!(out, "---\n1\n---\n2\n");
     }
 
     #[test]
     fn write_output_jsonl_emits_one_line_per_item() {
-        let data = vec![1_i32, 2, 3];
-        let mut buf = Vec::new();
-        let wrote = write_output(&data, &OutputFormat::Jsonl, &mut buf).unwrap();
-        assert!(wrote);
-        assert_eq!(String::from_utf8(buf).unwrap(), "1\n2\n3\n");
+        let out = serialized(&vec![1_i32, 2, 3], &OutputFormat::Jsonl);
+        assert_eq!(out, "1\n2\n3\n");
     }
 
     struct FailingWriter;
@@ -424,10 +399,15 @@ mod tests {
         let data = vec![1_i32];
         let mut writer = FailingWriter;
 
-        assert!(write_output(&data, &OutputFormat::Json, &mut writer).is_err());
-        assert!(write_output(&data, &OutputFormat::Yaml, &mut writer).is_err());
-        assert!(write_output(&data, &OutputFormat::Yamls, &mut writer).is_err());
-        assert!(write_output(&data, &OutputFormat::Jsonl, &mut writer).is_err());
+        for format in [
+            OutputFormat::Json,
+            OutputFormat::Yaml,
+            OutputFormat::Yamls,
+            OutputFormat::Jsonl,
+        ] {
+            let result = write_output(&data, &format, &mut writer, |_, _| Ok(()));
+            assert!(result.is_err(), "{format:?}");
+        }
         assert!(writer.write(b"x").is_err());
         assert!(writer.flush().is_err());
     }
@@ -452,14 +432,20 @@ mod tests {
     #[test]
     fn write_output_propagates_json_serialize_errors() {
         let mut buf = Vec::new();
-        let err = write_output(&FailingSerialize, &OutputFormat::Json, &mut buf).unwrap_err();
+        let err = write_output(&FailingSerialize, &OutputFormat::Json, &mut buf, |_, _| {
+            Ok(())
+        })
+        .unwrap_err();
         assert!(err.to_string().contains("Failed to serialize as JSON"));
     }
 
     #[test]
     fn write_output_propagates_yaml_serialize_errors() {
         let mut buf = Vec::new();
-        let err = write_output(&FailingSerialize, &OutputFormat::Yaml, &mut buf).unwrap_err();
+        let err = write_output(&FailingSerialize, &OutputFormat::Yaml, &mut buf, |_, _| {
+            Ok(())
+        })
+        .unwrap_err();
         assert!(err.to_string().contains("Failed to serialize as YAML"));
     }
 

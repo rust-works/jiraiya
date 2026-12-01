@@ -10,7 +10,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_bulk_read::BulkOutcome;
 use crate::atlassian::jira_types::{JiraChangelogEntry, JiraChangelogItem};
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 
@@ -68,18 +68,9 @@ async fn run_changelog(
 fn output_changelogs(collected: CollectedChangelogs, output: &OutputFormat) -> Result<()> {
     let all_changelogs = &collected.changelogs;
 
-    if !output_as(all_changelogs, output)? {
-        let mut first = true;
-        for changelog in all_changelogs {
-            if let ChangelogOutcome::Read { entries } = &changelog.outcome {
-                if !first {
-                    println!();
-                }
-                first = false;
-                print_changelog(&changelog.key, entries);
-            }
-        }
-    }
+    print_listing(all_changelogs, output, || {
+        changelogs_listing(all_changelogs)
+    })?;
 
     if let Some(stopped) = collected.stopped {
         return Err(stopped);
@@ -271,21 +262,47 @@ fn parse_keys(input: &str) -> Vec<String> {
     keys
 }
 
-/// Prints changelog entries for a single issue.
-fn print_changelog(key: &str, entries: &[JiraChangelogEntry]) {
-    if entries.is_empty() {
-        println!("{key}: no changes.");
-        return;
-    }
-
-    println!("{key}:");
-    for entry in entries {
-        let timestamp = format_timestamp(&entry.created);
-        println!("  {timestamp} by {}", entry.author);
-        for item in &entry.items {
-            println!("    {} {}", item.field, format_change(item));
+/// The changelogs as a listing: `table` shows each issue's entries under its
+/// key; `csv` and `plain` show one row per changed field.
+fn changelogs_listing(changelogs: &[IssueChangelog]) -> Listing {
+    let mut table = Table::new(["KEY", "DATE", "AUTHOR", "FIELD", "FROM", "TO"]);
+    let mut blocks = Vec::new();
+    for changelog in changelogs {
+        let ChangelogOutcome::Read { entries } = &changelog.outcome else {
+            continue;
+        };
+        blocks.push(render_changelog(&changelog.key, entries));
+        for entry in entries {
+            for item in &entry.items {
+                table.push(vec![
+                    Cell::new(&changelog.key),
+                    Cell::new(&entry.created),
+                    Cell::new(&entry.author),
+                    Cell::new(&item.field),
+                    Cell::new(item.from_string.clone().unwrap_or_default()),
+                    Cell::new(item.to_string.clone().unwrap_or_default()),
+                ]);
+            }
         }
     }
+    Listing::new(table).text(blocks.join("\n"))
+}
+
+/// Renders changelog entries for a single issue.
+fn render_changelog(key: &str, entries: &[JiraChangelogEntry]) -> String {
+    if entries.is_empty() {
+        return format!("{key}: no changes.\n");
+    }
+
+    let mut text = format!("{key}:\n");
+    for entry in entries {
+        let timestamp = format_timestamp(&entry.created);
+        text.push_str(&format!("  {timestamp} by {}\n", entry.author));
+        for item in &entry.items {
+            text.push_str(&format!("    {} {}\n", item.field, format_change(item)));
+        }
+    }
+    text
 }
 
 /// Formats a changelog item as "from → to".
@@ -413,12 +430,12 @@ mod tests {
     // ── print_changelog ────────────────────────────────────────────
 
     #[test]
-    fn print_changelog_empty() {
-        print_changelog("PROJ-1", &[]);
+    fn render_changelog_empty() {
+        assert_eq!(render_changelog("PROJ-1", &[]), "PROJ-1: no changes.\n");
     }
 
     #[test]
-    fn print_changelog_with_entries() {
+    fn changelogs_listing_shows_a_row_per_change() {
         let entries = vec![
             sample_entry(
                 "100",
@@ -431,16 +448,49 @@ mod tests {
             sample_entry(
                 "101",
                 "Bob",
-                vec![sample_item("priority", Some("Medium"), Some("High"))],
+                vec![sample_item("priority", Some("Medium"), None)],
             ),
         ];
-        print_changelog("PROJ-1", &entries);
+        let read = |key: &str, entries: Vec<JiraChangelogEntry>| IssueChangelog {
+            key: key.to_string(),
+            outcome: ChangelogOutcome::Read { entries },
+        };
+        let changelogs = [
+            read("PROJ-1", entries),
+            IssueChangelog {
+                key: "PROJ-2".to_string(),
+                outcome: ChangelogOutcome::Failed {
+                    error: "HTTP 404".to_string(),
+                },
+            },
+            read("PROJ-3", vec![]),
+        ];
+        let listing = changelogs_listing(&changelogs);
+        let at = "2026-04-01T10:00:00.000+0000";
+        assert_eq!(
+            listing.csv_view(),
+            format!(
+                "KEY,DATE,AUTHOR,FIELD,FROM,TO\r\n\
+                 PROJ-1,{at},Alice,status,Open,In Progress\r\n\
+                 PROJ-1,{at},Alice,assignee,,Bob\r\n\
+                 PROJ-1,{at},Bob,priority,Medium,\r\n"
+            )
+        );
+        assert_eq!(
+            listing.table_view(),
+            "PROJ-1:\n  2026-04-01T10:00:00 by Alice\n    status Open → In Progress\n    \
+             assignee (none) → Bob\n  2026-04-01T10:00:00 by Bob\n    \
+             priority Medium → (none)\n\nPROJ-3: no changes.\n"
+        );
     }
 
     #[test]
-    fn print_changelog_no_items() {
+    fn render_changelog_no_items() {
         let entries = vec![sample_entry("100", "System", vec![])];
-        print_changelog("PROJ-1", &entries);
+        assert_eq!(
+            render_changelog("PROJ-1", &entries),
+            "PROJ-1:\n  2026-04-01T10:00:00 by System\n"
+        );
     }
 
     // ── run_changelog (wiremock) ─────────────────────────────────────

@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraPriority;
-use crate::cli::atlassian::format::{format_columns, output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Lists JIRA issue priorities.
@@ -60,42 +60,28 @@ async fn run_list_priorities(
     output: &OutputFormat,
 ) -> Result<()> {
     let priorities = client.get_priorities(project).await?;
-    if output_as(&priorities, output)? {
-        return Ok(());
-    }
-    print!("{}", format_priorities(&priorities));
-    Ok(())
+    print_listing(&priorities, output, || priorities_listing(&priorities))
 }
 
-/// Formats priorities as a table.
-fn format_priorities(priorities: &[JiraPriority]) -> String {
-    if priorities.is_empty() {
-        return "No priorities found.\n".to_string();
-    }
+/// The priorities as a listing.
+fn priorities_listing(priorities: &[JiraPriority]) -> Listing {
     // Server and Data Center do not say which is the default.
-    if priorities.iter().all(|p| p.is_default.is_none()) {
-        let rows: Vec<Vec<String>> = priorities
-            .iter()
-            .map(|p| vec![p.id.clone(), p.name.clone()])
-            .collect();
-        return format_columns(&["ID", "NAME"], &rows);
-    }
-    let rows: Vec<Vec<String>> = priorities
-        .iter()
-        .map(|p| {
-            vec![
-                p.id.clone(),
-                if p.is_default == Some(true) {
-                    "yes"
-                } else {
-                    "-"
-                }
-                .to_string(),
-                p.name.clone(),
-            ]
-        })
-        .collect();
-    format_columns(&["ID", "DEFAULT", "NAME"], &rows)
+    let with_default = priorities.iter().any(|p| p.is_default.is_some());
+    let headers: &[&str] = if with_default {
+        &["ID", "DEFAULT", "NAME"]
+    } else {
+        &["ID", "NAME"]
+    };
+    let rows = priorities.iter().map(|p| {
+        let mut row = vec![Cell::new(&p.id)];
+        if with_default {
+            row.push(Cell::mark(p.is_default == Some(true)));
+        }
+        row.push(Cell::new(&p.name));
+        row
+    });
+    let table = Table::new(headers.iter().copied()).full_rule().rows(rows);
+    Listing::new(table).empty_text("No priorities found.")
 }
 
 #[cfg(test)]
@@ -117,13 +103,17 @@ mod tests {
     }
 
     #[test]
-    fn format_priorities_table() {
-        let table = format_priorities(&[
+    fn priorities_listing_table() {
+        let listing = priorities_listing(&[
             priority("1", "Highest", false),
             priority("3", "Medium", true),
         ]);
         assert_eq!(
-            table,
+            listing.csv_view(),
+            "ID,DEFAULT,NAME\r\n1,no,Highest\r\n3,yes,Medium\r\n"
+        );
+        assert_eq!(
+            listing.table_view(),
             "ID  DEFAULT  NAME\n\
              --  -------  -------\n\
              1   -        Highest\n\
@@ -132,11 +122,11 @@ mod tests {
     }
 
     #[test]
-    fn format_priorities_without_defaults_drops_the_column() {
+    fn priorities_listing_without_defaults_drops_the_column() {
         let mut major = priority("3", "Major", false);
         major.is_default = None;
         assert_eq!(
-            format_priorities(&[major]),
+            priorities_listing(&[major]).table_view(),
             "ID  NAME\n\
              --  -----\n\
              3   Major\n"
@@ -144,8 +134,11 @@ mod tests {
     }
 
     #[test]
-    fn format_priorities_empty() {
-        assert_eq!(format_priorities(&[]), "No priorities found.\n");
+    fn priorities_listing_empty() {
+        assert_eq!(
+            priorities_listing(&[]).table_view(),
+            "No priorities found.\n"
+        );
     }
 
     async fn search_server(project_id: Option<&str>) -> wiremock::MockServer {

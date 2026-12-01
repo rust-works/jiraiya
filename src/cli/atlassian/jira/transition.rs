@@ -16,7 +16,7 @@ use crate::atlassian::jira_types::{
     JiraAuthoredComment, JiraComment, JiraTransition, JiraVisibility,
 };
 use crate::atlassian::transition_fields::resolve_transition_fields;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::comment::comment_added_message;
 use crate::cli::atlassian::jira::visibility::{self, Caller, VisibilityArgs};
@@ -142,11 +142,7 @@ async fn run_list_transitions(
     output: &OutputFormat,
 ) -> Result<()> {
     let transitions = client.get_transitions(key).await?;
-    if output_as(&transitions, output)? {
-        return Ok(());
-    }
-    print_transitions(&transitions);
-    Ok(())
+    print_listing(&transitions, output, || transitions_listing(&transitions))
 }
 
 /// Resolves and executes a transition on an issue, optionally setting
@@ -530,58 +526,29 @@ fn resolve_transition<'a>(
     }
 }
 
-/// Prints transitions as a formatted table.
-fn print_transitions(transitions: &[JiraTransition]) {
-    if transitions.is_empty() {
-        println!("No transitions available.");
-        return;
-    }
-
-    let id_width = transitions
-        .iter()
-        .map(|t| t.id.len())
-        .max()
-        .unwrap_or(2)
-        .max(2);
-
-    let name_width = transitions
-        .iter()
-        .map(|t| t.name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    let to_status_width = transitions
-        .iter()
-        .map(|t| t.to_status.as_ref().map_or(0, |s| s.name.len()))
-        .max()
-        .unwrap_or(9)
-        .max(9);
-
-    println!(
-        "{:<id_width$}  {:<name_width$}  {:<to_status_width$}  CATEGORY",
-        "ID", "NAME", "TO STATUS"
-    );
-    println!(
-        "{}  {}  {}  {}",
-        "-".repeat(id_width),
-        "-".repeat(name_width),
-        "-".repeat(to_status_width),
-        "-".repeat(8),
-    );
-
-    for t in transitions {
+/// The transitions as a listing.
+fn transitions_listing(transitions: &[JiraTransition]) -> Listing {
+    let columns = [
+        Column::new("ID"),
+        Column::new("NAME"),
+        Column::new("TO STATUS"),
+        Column::new("CATEGORY"),
+    ];
+    let rows = transitions.iter().map(|t| {
         let to_name = t.to_status.as_ref().map_or("", |s| s.name.as_str());
         let category = t
             .to_status
             .as_ref()
             .and_then(|s| s.category.as_deref())
             .unwrap_or("");
-        println!(
-            "{:<id_width$}  {:<name_width$}  {:<to_status_width$}  {}",
-            t.id, t.name, to_name, category,
-        );
-    }
+        vec![
+            Cell::new(&t.id),
+            Cell::new(&t.name),
+            Cell::new(to_name),
+            Cell::new(category),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows)).empty_text("No transitions available.")
 }
 
 #[cfg(test)]
@@ -698,19 +665,23 @@ mod tests {
     // ── print_transitions ──────────────────────────────────────────
 
     #[test]
-    fn print_transitions_with_items() {
-        let transitions = sample_transitions();
-        // Should not panic
-        print_transitions(&transitions);
+    fn transitions_listing_with_items() {
+        assert_eq!(
+            transitions_listing(&sample_transitions()).plain_view(),
+            "11\tIn Progress\t\t\n21\tDone\t\t\n31\tWon't Do\t\t\n"
+        );
     }
 
     #[test]
-    fn print_transitions_empty() {
-        print_transitions(&[]);
+    fn transitions_listing_without_transitions() {
+        assert_eq!(
+            transitions_listing(&[]).table_view(),
+            "No transitions available.\n"
+        );
     }
 
     #[test]
-    fn print_transitions_with_rich_to_status() {
+    fn transitions_listing_orders_its_columns() {
         let transitions = vec![
             JiraTransition {
                 id: "21".to_string(),
@@ -733,8 +704,11 @@ mod tests {
                 has_screen: Some(true),
             },
         ];
-        // Should not panic and exercise the Some(to_status) branches
-        print_transitions(&transitions);
+        assert_eq!(
+            transitions_listing(&transitions).csv_view(),
+            "ID,NAME,TO STATUS,CATEGORY\r\n21,In Progress,In Progress,indeterminate\r\n\
+             31,Done,Done,done\r\n"
+        );
     }
 
     // ── run_list_transitions / run_execute_transition (wiremock) ───

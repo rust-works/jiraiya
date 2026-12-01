@@ -210,7 +210,7 @@ Arguments:
 Options:
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
       --limit <LIMIT>    Maximum number of attachments to return per page (1-250), 0 for every attachment [default: 25]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -344,7 +344,7 @@ Options:
       --sort <SORT>      Sort order. Common values: `id`, `-id`, `title`, `-title`, `created-date`, `-created-date`, `modified-date`, `-modified-date`. Passed through to the Confluence Cloud API verbatim. Confluence Server/Data Center cannot sort, and refuse it
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
       --limit <LIMIT>    Maximum number of blog posts to return per response (1-250), 0 for every one [default: 25]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -478,7 +478,7 @@ Options:
       --space <SPACE>          List top-level pages in this space (mutually exclusive with `id`). Also takes a URL in the space
       --recursive              Recursively fetch descendants
       --max-depth <MAX_DEPTH>  Maximum tree depth when `--recursive` is set (0 = unlimited) [default: 0]
-  -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                   Print help (see more with '--help')
 
 
@@ -559,7 +559,7 @@ Arguments:
 
 Options:
       --blog             The ID is a blog post's
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -615,7 +615,7 @@ Options:
       --blog             The ID is a blog post's
       --kind <KIND>      Which kind of comments to show [default: all] [possible values: footer, inline, all]
       --limit <LIMIT>    Maximum number of comments to display, 0 for unlimited (default: 25) [default: 25]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -671,7 +671,7 @@ Options:
       --kind <KIND>            Whether the parent is a footer or inline comment (the Confluence API requires this to pick the right endpoint) [possible values: footer, inline]
       --max-depth <MAX_DEPTH>  Levels of footer replies to list (0 = every level, 1 = direct replies only). Listing a reply's own replies costs a request per reply. Inline threads have one level [default: 0]
       --limit <LIMIT>          Maximum number of replies to display, 0 for unlimited (default: 25) [default: 25]
-  -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                   Print help (see more with '--help')
 
 
@@ -756,7 +756,7 @@ Options:
       --budget <BUDGET>
           Output budget in bytes. Defaults to ~16 KiB (≈4000 tokens) [default: 16384]
   -o, --output <OUTPUT>
-          Output format. `yaml` is the most useful target for AI agents [default: yaml] [possible values: table, json, yaml, yamls, jsonl]
+          Output format. `yaml` is the most useful target for AI agents [default: yaml] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help
           Print help (see more with '--help')
 
@@ -943,7 +943,7 @@ Arguments:
   <ID>  Folder ID (e.g., 12345678). Also takes its URL
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -991,7 +991,7 @@ Usage: search [OPTIONS]
 Options:
       --query <QUERY>    Text to match anywhere in a group name, ignoring case. Omit it to list every group
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1010,7 +1010,7 @@ Options:
       --blog             The ID is a blog post's
       --since <SINCE>    Filter to versions at or after this point. Accepts a numeric version number (e.g. `5`) or an ISO 8601 date or timestamp (e.g. `2026-01-01T00:00:00Z`). Without an offset it is UTC; a date alone is its midnight
       --limit <LIMIT>    Maximum number of versions to return. `0` means unlimited [default: 20]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1062,7 +1062,7 @@ Arguments:
 
 Options:
       --blog             The ID is a blog post's
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1113,7 +1113,7 @@ Arguments:
   <TASK_ID>  The task ID, as `confluence copy --recursive --no-wait` printed it
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1328,7 +1328,7 @@ Options:
       --type <TYPE>        Content types to find, comma-separated (e.g. `page,blogpost`; also `attachment`, `comment`, `folder`, `space`). Default: `page`
       --excerpt <EXCERPT>  Excerpt shown with each hit: the text around the match, the start of the indexed text, or none [default: highlight] [possible values: highlight, indexed, none]
       --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 25) [default: 25]
-  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
       --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
       --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
   -h, --help               Print help (see more with '--help')
@@ -1364,7 +1364,7 @@ Arguments:
   <SPACE>  Space key (e.g. `ENG`) or space ID (all digits). Also takes a URL in the space
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1382,7 +1382,7 @@ Options:
       --status <STATUS>  Filter by space status. Common values: `current`, `archived`. Passed through to Confluence verbatim
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
       --limit <LIMIT>    Maximum number of spaces to return per page (1-250), 0 for every space [default: 25]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1402,7 +1402,7 @@ Options:
       --sort <SORT>      Sort order. Common values: `id`, `-id`, `title`, `-title`, `created-date`, `-created-date`, `modified-date`, `-modified-date`. Passed through to the Confluence Cloud API verbatim. Confluence Server/Data Center cannot sort, and refuse it
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
       --limit <LIMIT>    Maximum number of pages to return per response (1-250), 0 for every page [default: 25]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1452,7 +1452,7 @@ Arguments:
   <ID>  Task ID (the `ID` column of `task list`)
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1496,7 +1496,7 @@ Options:
       --limit <LIMIT>
           Maximum number of tasks to return per page (1-250), 0 for every task [default: 25]
   -o, --output <OUTPUT>
-          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help
           Print help (see more with '--help')
 
@@ -1546,7 +1546,7 @@ Options:
       --blueprints       Lists blueprint templates (those that come with Confluence and its apps) instead of content templates
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
       --limit <LIMIT>    Maximum number of templates to return per page, 0 for every template [default: 25]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1593,7 +1593,7 @@ Usage: get [OPTIONS] --account-id <ACCOUNT_ID>
 
 Options:
       --account-id <ACCOUNT_ID>  Account ID to resolve (repeat for a bulk lookup). Unknown or deactivated IDs are returned as a stub record with an `error` field rather than failing the whole batch
-  -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                     Print help (see more with '--help')
 
 
@@ -1608,7 +1608,7 @@ Usage: search [OPTIONS] --query <QUERY>
 Options:
       --query <QUERY>    Search text (matches display names; for email use `jira user search`)
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1925,7 +1925,7 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1974,7 +1974,7 @@ Options:
       --board-id <BOARD_ID>  Moves the issues to this board's backlog (they must be on the board). Also takes the board's URL
       --before <KEY>         Ranks the moved issues immediately before this issue (needs `--board-id`). Also takes the issue's URL
       --after <KEY>          Ranks the moved issues immediately after this issue (needs `--board-id`). Also takes the issue's URL
-  -o, --output <OUTPUT>      Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>      Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                 Print help (see more with '--help')
 
 
@@ -2012,7 +2012,7 @@ Options:
       --issues <ISSUES>      Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2"). Each may be an issue URL
       --before <KEY>         Ranks the moved issues immediately before this issue (needs `--board-id`). Also takes the issue's URL
       --after <KEY>          Ranks the moved issues immediately after this issue (needs `--board-id`). Also takes the issue's URL
-  -o, --output <OUTPUT>      Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>      Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                 Print help (see more with '--help')
 
 
@@ -2028,7 +2028,7 @@ Options:
       --board-id <BOARD_ID>  Board ID. Also takes the board's URL
       --jql <JQL>            JQL filter for issues. An ORDER BY replaces the rank order
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
-  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                 Print help (see more with '--help')
 
 
@@ -2042,7 +2042,7 @@ Usage: config [OPTIONS] --board-id <BOARD_ID>
 
 Options:
       --board-id <BOARD_ID>  Board ID. Also takes the board's URL
-  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                 Print help (see more with '--help')
 
 
@@ -2058,7 +2058,7 @@ Options:
       --board-id <BOARD_ID>  Board ID. Also takes the board's URL
       --done <BOOL>          List only the epics that are done (`true`) or not done (`false`); omit for all [possible values: true, false]
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
-  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                 Print help (see more with '--help')
 
 
@@ -2075,7 +2075,7 @@ Options:
       --jql <JQL>            JQL filter for issues
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
       --fields <FIELDS>      Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
-  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                 Print help (see more with '--help')
 
 
@@ -2091,7 +2091,7 @@ Options:
       --project <PROJECT>  Filter by project key or ID
       --type <TYPE>        Filter by board type: `scrum`, `kanban` or `simple`, or a comma-separated list (e.g. `scrum,kanban`)
       --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 50) [default: 50]
-  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
 
 
@@ -2195,7 +2195,7 @@ Arguments:
 Options:
       --jql <JQL>        Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
       --search <TEXT>    Lists only the fields whose name matches this text
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -2211,7 +2211,7 @@ Arguments:
   <TASK_ID>  The task ID a bulk move, transition, edit, delete, watch or unwatch printed
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -2249,7 +2249,7 @@ Arguments:
 
 Options:
       --jql <JQL>        Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -2302,7 +2302,7 @@ Arguments:
 
 Options:
       --limit <LIMIT>    Maximum number of changelog entries per issue, 0 for unlimited (default: 50) [default: 50]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -2455,7 +2455,7 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
       --limit <LIMIT>    Maximum number of comments to return. Use 0 for unlimited [default: 0]
   -h, --help             Print help (see more with '--help')
 
@@ -2526,7 +2526,7 @@ Usage: list [OPTIONS] --project <PROJECT>
 
 Options:
       --project <PROJECT>  Project key (e.g., "PROJ")
-  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
 
 
@@ -2626,7 +2626,7 @@ Options:
       --type <TYPE>      Data type filter [possible values: pullrequest, branch, repository]
       --app <APP>        Application type filter (e.g., GitHub, bitbucket, stash). If omitted, queries all available integrations
       --summary          Show summary counts instead of full details
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -2672,7 +2672,7 @@ Usage: list [OPTIONS]
 
 Options:
       --search <SEARCH>  Filter fields by name (case-insensitive substring match)
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -2687,7 +2687,7 @@ Usage: options [OPTIONS] --field-id <FIELD_ID>
 Options:
       --field-id <FIELD_ID>      Field ID (e.g., "customfield_10001")
       --context-id <CONTEXT_ID>  Context ID. Required when the field has several contexts; a field with one uses it
-  -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                     Print help (see more with '--help')
 
 
@@ -2778,7 +2778,7 @@ Options:
       --name <TEXT>         Lists filters whose name contains this text
       --owner <ACCOUNT_ID>  Lists filters owned by this account ID (from `jira user search`)
       --limit <LIMIT>       Maximum number of filters, 0 for unlimited [default: 50]
-  -o, --output <OUTPUT>     Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>     Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                Print help (see more with '--help')
 
 
@@ -2821,7 +2821,7 @@ Options:
       --authenticated    Shares with every logged-in user
       --global           Shares with everyone, including anonymous users (most sites refuse it)
       --edit             Lets the target edit the filter (and so see it) instead of only see it
-  -o, --output <OUTPUT>  Output format of the filter's share (or edit) permissions afterwards [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format of the filter's share (or edit) permissions afterwards [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -2835,7 +2835,7 @@ Usage: default [OPTIONS]
 
 Options:
       --set <SCOPE>      Sets the default share scope instead of showing it [possible values: global, authenticated, private]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -2852,7 +2852,7 @@ Arguments:
 
 Options:
       --edit             Lists who besides the owner can edit the filter instead
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -2887,7 +2887,7 @@ Arguments:
   <FILTER_ID>  Filter ID (from `filter list`)
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3027,7 +3027,7 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3114,7 +3114,7 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3142,7 +3142,7 @@ Lists available issue link types (mirrors the `jira_link_types` MCP tool)
 Usage: types [OPTIONS]
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3261,7 +3261,7 @@ Usage: list [OPTIONS]
 
 Options:
       --project <PROJECT>  Only the priorities of this project (e.g., "PROJ"). On Server and Data Center this needs Data Center 9 or later
-  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
 
 
@@ -3296,7 +3296,7 @@ Usage: create-meta [OPTIONS] --project <PROJECT> --issue-type <ISSUE_TYPE>
 Options:
       --project <PROJECT>        Project key (e.g., "PROJ")
       --issue-type <ISSUE_TYPE>  Issue type name (e.g., "Task", "Bug")
-  -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                     Print help (see more with '--help')
 
 
@@ -3312,7 +3312,7 @@ Arguments:
   <PROJECT>  Project key (e.g., "PROJ")
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3326,7 +3326,7 @@ Usage: list [OPTIONS]
 
 Options:
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 50) [default: 50]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3342,7 +3342,7 @@ Arguments:
   <PROJECT>  Project key (e.g., "PROJ")
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3358,7 +3358,7 @@ Arguments:
   <PROJECT>  Project key (e.g., "PROJ")
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3374,7 +3374,7 @@ Options:
       --issues <ISSUES>  Comma-separated issue keys or IDs, in the order they should end up (e.g., "PROJ-1,PROJ-2"). Each may be an issue URL
       --before <KEY>     Ranks the issues immediately before this issue. Also takes the issue's URL
       --after <KEY>      Ranks the issues immediately after this issue. Also takes the issue's URL
-  -o, --output <OUTPUT>  Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3424,7 +3424,7 @@ Lists resolutions, the names `transition execute --resolution` takes (mirrors th
 Usage: list [OPTIONS]
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3445,7 +3445,7 @@ Options:
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
       --fields <FIELDS>      Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
       --count                Prints how many issues match instead of listing them: an estimate on Jira Cloud, which refuses a query with no restriction here, and the exact count on Server and Data Center
-  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
       --web                  Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
       --print                With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
   -h, --help                 Print help (see more with '--help')
@@ -3484,7 +3484,7 @@ Usage: add [OPTIONS] --sprint-id <SPRINT_ID> --issues <ISSUES>
 Options:
       --sprint-id <SPRINT_ID>  Sprint ID. Also takes a URL with `?sprint=`
       --issues <ISSUES>        Comma-separated issue keys (e.g., "PROJ-1,PROJ-2"), sent 50 per request. Each may be an issue URL
-  -o, --output <OUTPUT>        Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>        Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                   Print help (see more with '--help')
 
 
@@ -3533,7 +3533,7 @@ Options:
       --jql <JQL>              JQL filter for issues
       --limit <LIMIT>          Maximum number of results, 0 for unlimited (default: 50) [default: 50]
       --fields <FIELDS>        Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
-  -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                   Print help (see more with '--help')
 
 
@@ -3549,7 +3549,7 @@ Options:
       --board-id <BOARD_ID>  Board ID. Also takes the board's URL
       --state <STATE>        Filter by sprint state: `active`, `future` or `closed`, or a comma-separated list (e.g. `active,future`)
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
-  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                 Print help (see more with '--help')
 
 
@@ -3563,7 +3563,7 @@ Usage: read [OPTIONS] --sprint-id <SPRINT_ID>
 
 Options:
       --sprint-id <SPRINT_ID>  Sprint ID. Also takes a URL with `?sprint=`
-  -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                   Print help (see more with '--help')
 
 
@@ -3643,7 +3643,7 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3679,7 +3679,7 @@ Options:
       --query <QUERY>    Search text, matched like `jira user search`'s. Without it, every assignable user is listed
       --account-id <ID>  Checks one account: it is listed only if it can be assigned. This is how to check an app account, which Jira leaves out of the list. On Server/Data Center, give a user name
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3693,7 +3693,7 @@ Usage: get [OPTIONS] --account-id <ACCOUNT_ID>
 
 Options:
       --account-id <ACCOUNT_ID>  Account ID to resolve (repeat for a bulk lookup), or on Server/Data Center a user name. Unknown or deactivated IDs are returned as a stub record with an `error` field rather than failing the whole batch
-  -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                     Print help (see more with '--help')
 
 
@@ -3708,7 +3708,7 @@ Usage: search [OPTIONS] --query <QUERY>
 Options:
       --query <QUERY>    Search text. Jira matches it against the start of each word of a display name (`al` finds "Alice Smith", `lic` does not); a full email address also finds its user. It is not a general substring search. Server and Data Center match the start of a user name, display name or email
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3830,7 +3830,7 @@ Options:
       --unreleased         Show only unreleased versions
       --archived           Show only archived versions
       --unarchived         Show only non-archived versions
-  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
 
 
@@ -3880,7 +3880,7 @@ Arguments:
   <VERSION_ID>  Version ID (from `version list`)
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3959,7 +3959,7 @@ Arguments:
   <KEY>  Issue key (e.g., "PROJ-123"). Also takes the issue's URL
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -4026,7 +4026,7 @@ Arguments:
   <KEY>  Issue key (e.g., "PROJ-123"). Also takes the issue's URL
 
 Options:
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -4182,7 +4182,7 @@ Arguments:
 
 Options:
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 50) [default: 50]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 

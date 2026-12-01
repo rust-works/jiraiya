@@ -8,10 +8,11 @@ use clap::{ArgGroup, Parser, Subcommand};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{JiraProjectVersionList, JiraVersionDetails};
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{
+    print_listing, write_listing, Cell, Column, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::cli::format::write_output;
 
 /// Manages JIRA project versions (release versions).
 #[derive(Parser)]
@@ -564,11 +565,7 @@ async fn run_list_versions(
     let result = client
         .get_project_versions(project, released, archived)
         .await?;
-    if output_as(&result, output)? {
-        return Ok(());
-    }
-    print_versions(&result);
-    Ok(())
+    print_listing(&result, output, || versions_listing(&result))
 }
 
 /// Fetches one version with its issue counts and writes it to `out`.
@@ -579,10 +576,7 @@ async fn run_show_version(
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let details = client.get_project_version_details(version_id).await?;
-    if write_output(&details, output, out)? {
-        return Ok(());
-    }
-    write_version_details(&details, out)
+    write_listing(&details, output, out, || version_listing(&details))
 }
 
 /// Releases a version, writing the confirmation to `out` and any warning
@@ -631,11 +625,16 @@ async fn run_create_version(
     Ok(())
 }
 
-/// Writes one version and its issue counts as labelled lines.
-fn write_version_details(details: &JiraVersionDetails, out: &mut dyn Write) -> Result<()> {
+/// One version and its issue counts: labelled lines in `table`, and a row per
+/// field in `csv` and `plain`.
+fn version_listing(details: &JiraVersionDetails) -> Listing {
     let counts = &details.issue_counts;
+    let description = details.description.as_deref().filter(|d| !d.is_empty());
+    let start = details.start_date.as_deref();
+    let release = details.release_date.as_deref();
+
     let mut lines = vec![format!("Version {}: {}", details.id, details.name)];
-    if let Some(description) = details.description.as_deref().filter(|d| !d.is_empty()) {
+    if let Some(description) = description {
         lines.push(format!("Description: {description}"));
     }
     lines.push(format!("Released:    {}", yes_no(details.released)));
@@ -643,14 +642,8 @@ fn write_version_details(details: &JiraVersionDetails, out: &mut dyn Write) -> R
     if let Some(overdue) = details.overdue {
         lines.push(format!("Overdue:     {}", yes_no(overdue)));
     }
-    lines.push(format!(
-        "Start:       {}",
-        format_date(details.start_date.as_deref())
-    ));
-    lines.push(format!(
-        "Release:     {}",
-        format_date(details.release_date.as_deref())
-    ));
+    lines.push(format!("Start:       {}", format_date(start)));
+    lines.push(format!("Release:     {}", format_date(release)));
     lines.push(format!(
         "Issues:      {} ({} unresolved)",
         counts.issues, counts.unresolved
@@ -664,55 +657,66 @@ fn write_version_details(details: &JiraVersionDetails, out: &mut dyn Write) -> R
             field.field_name, field.field_id, field.issues
         )
     }));
-    writeln!(out, "{}", lines.join("\n"))?;
-    Ok(())
+
+    let mut fields = vec![
+        ("ID", Cell::new(&details.id)),
+        ("Name", Cell::new(&details.name)),
+    ];
+    fields.extend(description.map(|d| ("Description", Cell::new(d))));
+    fields.push(("Released", Cell::new(yes_no(details.released))));
+    fields.push(("Archived", Cell::new(yes_no(details.archived))));
+    fields.extend(
+        details
+            .overdue
+            .map(|overdue| ("Overdue", Cell::new(yes_no(overdue)))),
+    );
+    fields.push(("Start", date_cell(start)));
+    fields.push(("Release", date_cell(release)));
+    for (name, count) in [
+        ("Issues", counts.issues),
+        ("Unresolved", counts.unresolved),
+        ("Fixed in", counts.fixed),
+        ("Affected", counts.affected),
+        ("In custom fields", counts.in_custom_fields),
+    ] {
+        fields.push((name, Cell::new(count.to_string())));
+    }
+    let mut table = Table::fields(fields);
+    for field in &counts.custom_fields {
+        let name = format!("{} ({})", field.field_name, field.field_id);
+        table.push(vec![name.into(), field.issues.to_string().into()]);
+    }
+    Listing::new(table).text(format!("{}\n", lines.join("\n")))
 }
 
-/// Prints versions as a formatted table.
-fn print_versions(result: &JiraProjectVersionList) {
-    if result.versions.is_empty() {
-        println!("No versions found.");
-        return;
-    }
+/// The versions as a listing.
+fn versions_listing(result: &JiraProjectVersionList) -> Listing {
+    let columns = [
+        Column::new("ID"),
+        Column::new("NAME"),
+        Column::new("RELEASED"),
+        Column::new("ARCHIVED"),
+        Column::new("RELEASE").min_width(10),
+        Column::new("DESCRIPTION"),
+    ];
+    let rows = result.versions.iter().map(|v| {
+        vec![
+            Cell::new(&v.id),
+            Cell::new(&v.name),
+            Cell::new(yes_no(v.released)),
+            Cell::new(yes_no(v.archived)),
+            date_cell(v.release_date.as_deref()),
+            Cell::optional(v.description.as_deref()),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows)).empty_text("No versions found.")
+}
 
-    let id_width = result
-        .versions
-        .iter()
-        .map(|v| v.id.len())
-        .max()
-        .unwrap_or(2)
-        .max(2);
-    let name_width = result
-        .versions
-        .iter()
-        .map(|v| v.name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    println!(
-        "{:<id_width$}  {:<name_width$}  RELEASED  ARCHIVED  RELEASE     DESCRIPTION",
-        "ID", "NAME"
-    );
-    let desc_sep = "-".repeat(11);
-    println!(
-        "{:<id_width$}  {:<name_width$}  --------  --------  ----------  {desc_sep}",
-        "-".repeat(id_width),
-        "-".repeat(name_width),
-    );
-
-    for v in &result.versions {
-        let release = format_date(v.release_date.as_deref());
-        let description = v.description.as_deref().unwrap_or("-");
-        println!(
-            "{:<id_width$}  {:<name_width$}  {:<8}  {:<8}  {:<10}  {}",
-            v.id,
-            v.name,
-            yes_no(v.released),
-            yes_no(v.archived),
-            release,
-            description,
-        );
+/// A date: whole in `csv` and `plain`, its first ten characters in `table`.
+fn date_cell(date: Option<&str>) -> Cell {
+    match date {
+        Some(whole) => Cell::new(whole).shown_as(format_date(date)),
+        None => Cell::optional(date),
     }
 }
 
@@ -819,24 +823,41 @@ mod tests {
     // ── print_versions ─────────────────────────────────────────────
 
     #[test]
-    fn print_versions_empty() {
+    fn versions_listing_without_versions() {
         let result = JiraProjectVersionList {
             versions: vec![],
             total: 0,
         };
-        print_versions(&result);
+        assert_eq!(
+            versions_listing(&result).table_view(),
+            "No versions found.\n"
+        );
     }
 
     #[test]
-    fn print_versions_with_data() {
+    fn versions_listing_orders_its_columns() {
+        let mut dated = sample_version(
+            "10000",
+            "1.0.0",
+            true,
+            false,
+            Some("2026-04-01T00:00:00.000Z"),
+        );
+        dated.description = Some("First, final".to_string());
         let result = JiraProjectVersionList {
-            versions: vec![
-                sample_version("10000", "1.0.0", true, false, Some("2026-04-01")),
-                sample_version("10001", "1.1.0", false, false, None),
-            ],
+            versions: vec![dated, sample_version("10001", "1.1.0", false, false, None)],
             total: 2,
         };
-        print_versions(&result);
+        let listing = versions_listing(&result);
+        assert_eq!(
+            listing.csv_view(),
+            "ID,NAME,RELEASED,ARCHIVED,RELEASE,DESCRIPTION\r\n\
+             10000,1.0.0,yes,no,2026-04-01T00:00:00.000Z,\"First, final\"\r\n\
+             10001,1.1.0,no,no,,\r\n"
+        );
+        let table = listing.table_view();
+        assert!(table.contains("  2026-04-01  First, final\n"), "{table}");
+        assert!(table.ends_with("  -           -\n"), "{table}");
     }
 
     // ── dispatch ───────────────────────────────────────────────────
@@ -1644,7 +1665,7 @@ mod tests {
     }
 
     #[test]
-    fn write_version_details_leaves_out_what_jira_did_not_send() {
+    fn version_listing_leaves_out_what_jira_did_not_send() {
         let details = JiraVersionDetails {
             id: "1".to_string(),
             name: "1.0".to_string(),
@@ -1657,10 +1678,15 @@ mod tests {
             start_date: None,
             issue_counts: crate::atlassian::jira_types::JiraVersionIssueCounts::default(),
         };
-        let mut out = Vec::new();
-        write_version_details(&details, &mut out).unwrap();
+        let listing = version_listing(&details);
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            listing.csv_view(),
+            "FIELD,VALUE\r\nID,1\r\nName,1.0\r\nReleased,yes\r\nArchived,yes\r\n\
+             Start,\r\nRelease,2027-02-01\r\nIssues,0\r\nUnresolved,0\r\nFixed in,0\r\n\
+             Affected,0\r\nIn custom fields,0\r\n"
+        );
+        assert_eq!(
+            listing.table_view(),
             "Version 1: 1.0\n\
              Released:    yes\n\
              Archived:    yes\n\
@@ -1949,6 +1975,9 @@ mod tests {
         let err = run_show_version(&client, "10000", &OutputFormat::Table, &mut FailingWriter)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("simulated write failure"), "{err}");
+        assert!(
+            format!("{err:#}").contains("simulated write failure"),
+            "{err}"
+        );
     }
 }

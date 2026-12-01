@@ -12,7 +12,9 @@ use crate::atlassian::confluence_api::{ConfluenceApi, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_types::{
     ConfluenceContentType, PageMetadata, PageVersion, SinceFilter,
 };
-use crate::cli::atlassian::format::{output_as, JsonlSerialize, OutputFormat};
+use crate::cli::atlassian::format::{
+    print_listing, Cell, Column, JsonlSerialize, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 
@@ -133,12 +135,7 @@ pub async fn run_history(
         )
         .await?;
 
-    if output_as(&history, output)? {
-        return Ok(());
-    }
-
-    print_table(&history);
-    Ok(())
+    print_listing(&history, output, || history_listing(&history))
 }
 
 /// Builds the [`HistoryOutput`] for the given page or blog post, filter, and
@@ -167,58 +164,39 @@ pub async fn fetch_history(
     })
 }
 
-/// Renders a table view of the version history.
-fn print_table(history: &HistoryOutput) {
-    println!("{}", table_heading(&history.page));
+/// The version history as a listing: `table` heads it with what it is the
+/// history of.
+fn history_listing(history: &HistoryOutput) -> Listing {
+    let columns = [
+        Column::new("VER").right(),
+        Column::new("DATE"),
+        Column::new("AUTHOR"),
+        Column::new("MIN"),
+        Column::new("MESSAGE"),
+    ];
+    let rows = history.versions.iter().map(|v| {
+        vec![
+            Cell::new(v.number.to_string()),
+            Cell::new(&v.created_at),
+            Cell::new(&v.author_id),
+            Cell::new(if v.minor_edit { "yes" } else { "no" }),
+            Cell::new(&v.message),
+        ]
+    });
+    let table = Table::new(columns).rows(rows);
 
+    const TRUNCATED: &str = "(truncated — increase --limit or pass --since to scope further)";
+    let mut text = format!("{}\n", table_heading(&history.page));
     if history.versions.is_empty() {
-        println!("No versions found.");
-        return;
+        text.push_str("No versions found.\n");
+    } else {
+        text.push_str(&table.text());
+        if history.truncated {
+            text.push_str(&format!("{TRUNCATED}\n"));
+        }
     }
-
-    let num_width = history
-        .versions
-        .iter()
-        .map(|v| v.number.to_string().len())
-        .max()
-        .unwrap_or(1)
-        .max(3);
-    let date_width = history
-        .versions
-        .iter()
-        .map(|v| v.created_at.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let author_width = history
-        .versions
-        .iter()
-        .map(|v| v.author_id.len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-
-    println!(
-        "{:>num_width$}  {:<date_width$}  {:<author_width$}  MIN  MESSAGE",
-        "VER", "DATE", "AUTHOR"
-    );
-    println!(
-        "{:>num_width$}  {:<date_width$}  {:<author_width$}  ---  -------",
-        "-".repeat(num_width),
-        "-".repeat(date_width),
-        "-".repeat(author_width),
-    );
-    for v in &history.versions {
-        let minor = if v.minor_edit { "yes" } else { "no" };
-        println!(
-            "{:>num_width$}  {:<date_width$}  {:<author_width$}  {minor:<3}  {}",
-            v.number, v.created_at, v.author_id, v.message
-        );
-    }
-
-    if history.truncated {
-        println!("(truncated — increase --limit or pass --since to scope further)");
-    }
+    let note = history.truncated.then(|| TRUNCATED.to_string());
+    Listing::new(table).text(text).maybe_note(note)
 }
 
 /// The line that heads the table: what the history is of.
@@ -243,6 +221,7 @@ fn table_heading(page: &PageInfo) -> String {
 mod tests {
     use super::*;
     use crate::atlassian::client::AtlassianClient;
+    use crate::cli::atlassian::format::Columnar;
 
     async fn setup_api() -> (wiremock::MockServer, ConfluenceApi) {
         let server = wiremock::MockServer::start().await;
@@ -420,10 +399,9 @@ mod tests {
     }
 
     #[test]
-    fn print_table_with_no_current_version_falls_back_to_empty_suffix() {
-        // Exercises the `None` arm of the `match history.page.current_version`
-        // (line 146): the table header should still render without the
-        // "current version N" suffix when the page metadata lacks one.
+    fn history_listing_orders_its_columns_and_heads_the_table() {
+        // Without a current version in the page metadata, the heading has no
+        // "current version N" suffix.
         let history = HistoryOutput {
             page: PageInfo {
                 id: "1".to_string(),
@@ -435,12 +413,30 @@ mod tests {
                 number: 1,
                 created_at: "2026-05-06T10:00:00Z".to_string(),
                 author_id: "a".to_string(),
-                message: "first".to_string(),
+                message: "first, \"draft\"".to_string(),
                 minor_edit: false,
             }],
-            truncated: false,
+            truncated: true,
         };
-        print_table(&history);
+        let listing = history_listing(&history);
+        assert_eq!(
+            listing.table_view(),
+            "PAGE: T (1)\n\
+             VER  DATE                  AUTHOR  MIN  MESSAGE\n\
+             ---  --------------------  ------  ---  -------\n  \
+             1  2026-05-06T10:00:00Z  a       no   first, \"draft\"\n\
+             (truncated — increase --limit or pass --since to scope further)\n"
+        );
+        let (csv, notes) = listing.rendered(Columnar::Csv);
+        assert_eq!(
+            csv,
+            "VER,DATE,AUTHOR,MIN,MESSAGE\r\n\
+             1,2026-05-06T10:00:00Z,a,no,\"first, \"\"draft\"\"\"\r\n"
+        );
+        assert_eq!(
+            notes,
+            "(truncated — increase --limit or pass --since to scope further)\n"
+        );
     }
 
     #[tokio::test]

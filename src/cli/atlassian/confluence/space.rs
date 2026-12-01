@@ -7,7 +7,9 @@ use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{
     ConfluenceSpaceDetails, ConfluenceSpaceOperation, ConfluenceSpacePage, PageSummaryPage,
 };
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{
+    print_listing, write_listing, Cell, Column, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 
@@ -111,82 +113,33 @@ async fn run_list(
 
 /// Formats and displays spaces in the requested output format.
 fn display_spaces(page: &ConfluenceSpacePage, output: &OutputFormat) -> Result<()> {
-    if output_as(page, output)? {
-        return Ok(());
-    }
-    print_spaces(page);
-    Ok(())
+    print_listing(page, output, || spaces_listing(page))
 }
 
-/// Prints spaces as a formatted table.
-fn print_spaces(page: &ConfluenceSpacePage) {
-    if page.results.is_empty() {
-        println!("No spaces found.");
-        return;
-    }
-
-    let id_width = page
-        .results
-        .iter()
-        .map(|s| s.id.len())
-        .max()
-        .unwrap_or(2)
-        .max(2);
-    let key_width = page
-        .results
-        .iter()
-        .map(|s| s.key.len())
-        .max()
-        .unwrap_or(3)
-        .max(3);
-    let name_width = page
-        .results
-        .iter()
-        .map(|s| s.name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let type_width = page
-        .results
-        .iter()
-        .map(|s| s.type_.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let status_width = page
-        .results
-        .iter()
-        .map(|s| s.status.len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-
-    println!(
-        "{:<id_width$}  {:<key_width$}  {:<name_width$}  {:<type_width$}  {:<status_width$}  HOMEPAGE",
-        "ID", "KEY", "NAME", "TYPE", "STATUS"
-    );
-    println!(
-        "{:<id_width$}  {:<key_width$}  {:<name_width$}  {:<type_width$}  {:<status_width$}  {:<8}",
-        "-".repeat(id_width),
-        "-".repeat(key_width),
-        "-".repeat(name_width),
-        "-".repeat(type_width),
-        "-".repeat(status_width),
-        "-".repeat(8),
-    );
-
-    for s in &page.results {
-        let homepage = s.homepage_id.as_deref().unwrap_or("-");
-        println!(
-            "{:<id_width$}  {:<key_width$}  {:<name_width$}  {:<type_width$}  {:<status_width$}  {homepage}",
-            s.id, s.key, s.name, s.type_, s.status,
-        );
-    }
-
-    if let Some(cursor) = &page.next_cursor {
-        println!();
-        println!("Next page: --cursor {cursor}");
-    }
+/// A page of spaces as a listing.
+fn spaces_listing(page: &ConfluenceSpacePage) -> Listing {
+    let columns = [
+        Column::new("ID"),
+        Column::new("KEY"),
+        Column::new("NAME"),
+        Column::new("TYPE"),
+        Column::new("STATUS"),
+        Column::new("HOMEPAGE"),
+    ];
+    let rows = page.results.iter().map(|s| {
+        vec![
+            Cell::new(&s.id),
+            Cell::new(&s.key),
+            Cell::new(&s.name),
+            Cell::new(&s.type_),
+            Cell::new(&s.status),
+            Cell::optional(s.homepage_id.as_deref()),
+        ]
+    });
+    let next = page.next_cursor.as_ref();
+    Listing::new(Table::new(columns).rows(rows))
+        .empty_text("No spaces found.")
+        .maybe_note(next.map(|cursor| format!("Next page: --cursor {cursor}")))
 }
 
 /// Shows one Confluence space in detail.
@@ -219,36 +172,59 @@ async fn run_get(
     out: &mut (dyn std::io::Write + Send),
 ) -> Result<()> {
     let details = api.get_space(space).await?;
-    if output_as(&details, output)? {
-        return Ok(());
-    }
-    write_space_details(&details, out)
+    write_listing(&details, output, out, || space_listing(&details))
 }
 
-/// Writes a space as labelled lines, with its operations grouped by what
-/// they act on.
-fn write_space_details(d: &ConfluenceSpaceDetails, out: &mut dyn std::io::Write) -> Result<()> {
-    let s = &d.space;
+/// A space: [`space_text`] in `table`, and in `csv` and `plain` a row per
+/// field, and one per target of the permitted operations.
+fn space_listing(d: &ConfluenceSpaceDetails) -> Listing {
     let labels: Vec<&str> = d.labels.iter().map(|l| l.name.as_str()).collect();
-    let rows = [
-        ("ID", s.id.as_str()),
-        ("Key", s.key.as_str()),
-        ("Name", s.name.as_str()),
-        ("Type", s.type_.as_str()),
-        ("Status", s.status.as_str()),
-        ("Homepage", s.homepage_id.as_deref().unwrap_or("-")),
-        ("Created", d.created_at.as_deref().unwrap_or("-")),
-        ("Author", d.author_id.as_deref().unwrap_or("-")),
-    ];
-    for (name, value) in rows {
-        writeln!(out, "{:<13}{value}", format!("{name}:"))?;
+    let mut table =
+        Table::fields(space_fields(d).map(|(name, value)| (name, Cell::optional(value))));
+    let labels = (!labels.is_empty()).then(|| labels.join(", "));
+    table.push(vec!["Labels".into(), Cell::optional(labels)]);
+    table.push(vec![
+        "Description".into(),
+        Cell::optional(d.description.as_deref()),
+    ]);
+    for (target, operations) in d.operations.iter().flat_map(|o| group_operations(o)) {
+        table.push(vec![
+            format!("Permitted operations on {target}").into(),
+            operations.join(", ").into(),
+        ]);
+    }
+    Listing::new(table).text(space_text(d))
+}
+
+/// The single-valued fields of a space, in the order shown.
+fn space_fields(d: &ConfluenceSpaceDetails) -> [(&'static str, Option<&str>); 8] {
+    let s = &d.space;
+    [
+        ("ID", Some(s.id.as_str())),
+        ("Key", Some(s.key.as_str())),
+        ("Name", Some(s.name.as_str())),
+        ("Type", Some(s.type_.as_str())),
+        ("Status", Some(s.status.as_str())),
+        ("Homepage", s.homepage_id.as_deref()),
+        ("Created", d.created_at.as_deref()),
+        ("Author", d.author_id.as_deref()),
+    ]
+}
+
+/// A space as labelled lines, with its operations grouped by what they act on.
+fn space_text(d: &ConfluenceSpaceDetails) -> String {
+    let labels: Vec<&str> = d.labels.iter().map(|l| l.name.as_str()).collect();
+    let mut text = String::new();
+    for (name, value) in space_fields(d) {
+        let value = value.unwrap_or("-");
+        text.push_str(&format!("{:<13}{value}\n", format!("{name}:")));
     }
     let labels = if labels.is_empty() {
         "-".to_string()
     } else {
         labels.join(", ")
     };
-    writeln!(out, "{:<13}{labels}", "Labels:")?;
+    text.push_str(&format!("{:<13}{labels}\n", "Labels:"));
     // A description of several lines keeps them under its first.
     let description = d
         .description
@@ -257,22 +233,22 @@ fn write_space_details(d: &ConfluenceSpaceDetails, out: &mut dyn std::io::Write)
         .lines()
         .collect::<Vec<_>>()
         .join(&format!("\n{:13}", ""));
-    writeln!(out, "{:<13}{description}", "Description:")?;
+    text.push_str(&format!("{:<13}{description}\n", "Description:"));
     // Server and Data Center report no operations: say nothing rather than
     // seem to permit none.
     let Some(operations) = &d.operations else {
-        return Ok(());
+        return text;
     };
-    writeln!(out, "Permitted operations:")?;
+    text.push_str("Permitted operations:\n");
     let groups = group_operations(operations);
     if groups.is_empty() {
-        writeln!(out, "  -")?;
+        text.push_str("  -\n");
     }
     let width = groups.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
     for (target, operations) in groups {
-        writeln!(out, "  {target:<width$}  {}", operations.join(", "))?;
+        text.push_str(&format!("  {target:<width$}  {}\n", operations.join(", ")));
     }
-    Ok(())
+    text
 }
 
 /// Groups operations by target type, keeping the order Confluence gave both
@@ -363,84 +339,33 @@ async fn run_pages(
 
 /// Formats and displays page summaries in the requested output format.
 fn display_pages(page: &PageSummaryPage, output: &OutputFormat) -> Result<()> {
-    if output_as(page, output)? {
-        return Ok(());
-    }
-    print_pages(page);
-    Ok(())
+    print_listing(page, output, || pages_listing(page))
 }
 
-/// Prints page summaries as a formatted table.
-fn print_pages(page: &PageSummaryPage) {
-    if page.results.is_empty() {
-        println!("No pages found.");
-        return;
-    }
-
-    let id_width = page
-        .results
-        .iter()
-        .map(|p| p.id.len())
-        .max()
-        .unwrap_or(2)
-        .max(2);
-    let status_width = page
-        .results
-        .iter()
-        .map(|p| p.status.len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    let parent_width = page
-        .results
-        .iter()
-        .map(|p| p.parent_id.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    let author_width = page
-        .results
-        .iter()
-        .map(|p| p.author_id.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    let created_width = page
-        .results
-        .iter()
-        .map(|p| p.created_at.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(7)
-        .max(7);
-
-    println!(
-        "{:<id_width$}  {:<status_width$}  {:<parent_width$}  {:<author_width$}  {:<created_width$}  TITLE",
-        "ID", "STATUS", "PARENT", "AUTHOR", "CREATED",
-    );
-    println!(
-        "{:<id_width$}  {:<status_width$}  {:<parent_width$}  {:<author_width$}  {:<created_width$}  {:<5}",
-        "-".repeat(id_width),
-        "-".repeat(status_width),
-        "-".repeat(parent_width),
-        "-".repeat(author_width),
-        "-".repeat(created_width),
-        "-".repeat(5),
-    );
-
-    for p in &page.results {
-        let parent = p.parent_id.as_deref().unwrap_or("-");
-        let author = p.author_id.as_deref().unwrap_or("-");
-        let created = p.created_at.as_deref().unwrap_or("-");
-        println!(
-            "{:<id_width$}  {:<status_width$}  {parent:<parent_width$}  {author:<author_width$}  {created:<created_width$}  {}",
-            p.id, p.status, p.title,
-        );
-    }
-
-    if let Some(cursor) = &page.next_cursor {
-        println!();
-        println!("Next page: --cursor {cursor}");
-    }
+/// A page of page summaries as a listing.
+fn pages_listing(page: &PageSummaryPage) -> Listing {
+    let columns = [
+        Column::new("ID"),
+        Column::new("STATUS"),
+        Column::new("PARENT"),
+        Column::new("AUTHOR"),
+        Column::new("CREATED").min_width(7),
+        Column::new("TITLE"),
+    ];
+    let rows = page.results.iter().map(|p| {
+        vec![
+            Cell::new(&p.id),
+            Cell::new(&p.status),
+            Cell::optional(p.parent_id.as_deref()),
+            Cell::optional(p.author_id.as_deref()),
+            Cell::optional(p.created_at.as_deref()),
+            Cell::new(&p.title),
+        ]
+    });
+    let next = page.next_cursor.as_ref();
+    Listing::new(Table::new(columns).rows(rows))
+        .empty_text("No pages found.")
+        .maybe_note(next.map(|cursor| format!("Next page: --cursor {cursor}")))
 }
 
 #[cfg(test)]
@@ -523,17 +448,27 @@ mod tests {
     }
 
     #[test]
-    fn print_spaces_with_cursor() {
+    fn spaces_listing_orders_its_columns_and_notes_the_cursor() {
         let page = sample_page(vec![sample_space("1", "ENG", false)], Some("NEXT"));
-        print_spaces(&page);
+        let listing = spaces_listing(&page);
+        assert_eq!(
+            listing.csv_view(),
+            "ID,KEY,NAME,TYPE,STATUS,HOMEPAGE\r\n1,ENG,ENG space,global,current,1-home\r\n"
+        );
+        assert!(listing
+            .table_view()
+            .ends_with("\nNext page: --cursor NEXT\n"));
     }
 
     #[test]
-    fn print_spaces_archived_and_missing_homepage() {
+    fn spaces_listing_archived_and_missing_homepage() {
         let mut space = sample_space("2", "OPS", true);
         space.homepage_id = None;
         let page = sample_page(vec![space], None);
-        print_spaces(&page);
+        assert_eq!(
+            spaces_listing(&page).plain_view(),
+            "2\tOPS\tOPS space\tglobal\tarchived\t\n"
+        );
     }
 
     // ── run_list (wiremock) ─────────────────────────────────────────
@@ -763,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn print_pages_with_cursor_and_missing_fields() {
+    fn pages_listing_with_cursor_and_missing_fields() {
         let bare = PageSummary {
             id: "9".to_string(),
             title: "Bare".to_string(),
@@ -773,7 +708,16 @@ mod tests {
             created_at: None,
         };
         let page = sample_pages(vec![sample_page_summary("1", "Home"), bare], Some("NEXT"));
-        print_pages(&page);
+        let listing = pages_listing(&page);
+        assert_eq!(
+            listing.csv_view(),
+            "ID,STATUS,PARENT,AUTHOR,CREATED,TITLE\r\n\
+             1,current,100,u-1,2024-05-06T07:08:09Z,Home\r\n\
+             9,,,,,Bare\r\n"
+        );
+        assert!(listing
+            .table_view()
+            .contains("\nNext page: --cursor NEXT\n"));
     }
 
     #[tokio::test]
@@ -1000,9 +944,7 @@ mod tests {
     }
 
     fn written(details: &ConfluenceSpaceDetails) -> String {
-        let mut out = Vec::new();
-        write_space_details(details, &mut out).unwrap();
-        String::from_utf8(out).unwrap()
+        space_listing(details).table_view()
     }
 
     #[test]
@@ -1103,16 +1045,18 @@ mod tests {
         assert!(out.contains("Key:         ENG\n"), "{out}");
         assert!(out.contains("  page  create\n"), "{out}");
 
-        // Structured formats go to standard output, not `out`.
-        for format in [
-            OutputFormat::Json,
-            OutputFormat::Yaml,
-            OutputFormat::Yamls,
-            OutputFormat::Jsonl,
+        for (format, start) in [
+            (OutputFormat::Csv, "FIELD,VALUE\r\nID,123456\r\n"),
+            (OutputFormat::Plain, "ID\t123456\n"),
+            (OutputFormat::Json, "{\n"),
+            (OutputFormat::Yaml, "id: "),
+            (OutputFormat::Yamls, "---\n"),
+            (OutputFormat::Jsonl, "{\""),
         ] {
             let mut out = Vec::new();
             run_get(&api, "123456", &format, &mut out).await.unwrap();
-            assert!(out.is_empty());
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with(start), "{format:?}: {out}");
         }
     }
 

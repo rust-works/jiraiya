@@ -1,8 +1,6 @@
 //! CLI commands for JIRA issue worklogs.
 
-use std::fmt::Write as _;
-
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
@@ -12,14 +10,13 @@ use crate::atlassian::jira_types::{
     WorklogWrite, WorklogWriteOptions,
 };
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::OutputFormat;
+use crate::cli::atlassian::format::{write_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::visibility::{
     self, check_visibility_applied, Caller, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
 };
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::cli::format::write_output;
 
 /// Manages worklogs (time tracking) on a JIRA issue.
 #[derive(Parser)]
@@ -99,10 +96,7 @@ async fn run_list_worklogs(
     out: &mut (dyn std::io::Write + Send),
 ) -> Result<()> {
     let result = client.get_worklogs(key, limit).await?;
-    if !write_output(&result, output, out)? {
-        write!(out, "{}", render_worklogs(&result)).context("Failed to write worklogs")?;
-    }
-    Ok(())
+    write_listing(&result, output, out, || worklogs_listing(&result))
 }
 
 /// How logging or deleting work changes the issue's remaining estimate.
@@ -575,102 +569,65 @@ const VISIBLE_TO: &str = "VISIBLE TO";
 /// as JFM, as `comment list` shows such a comment.
 const UNRENDERED_COMMENT: &str = "[ADF content]";
 
-/// Renders worklogs as a table led by the worklog ID, which `worklog edit` and
-/// `worklog delete` take.
-fn render_worklogs(result: &JiraWorklogList) -> String {
-    if result.worklogs.is_empty() {
-        return "No worklogs.\n".to_string();
-    }
-
-    let id_width = result
-        .worklogs
-        .iter()
-        .map(|w| w.id.len())
-        .max()
-        .unwrap_or(2)
-        .max(2);
-    let author_width = result
-        .worklogs
-        .iter()
-        .map(|w| w.author.chars().count())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    let time_width = result
-        .worklogs
-        .iter()
-        .map(|w| w.time_spent.len())
-        .max()
-        .unwrap_or(5)
-        .max(5);
-
+/// The worklogs as a listing, led by the worklog ID, which `worklog edit` and
+/// `worklog delete` take. `table` shows each comment on one line, cut to
+/// [`COMMENT_WIDTH`] characters; `csv` and `plain` carry it whole.
+fn worklogs_listing(result: &JiraWorklogList) -> Listing {
     // A restriction column only when some worklog is restricted, so a list of
     // unrestricted worklogs reads as before.
-    let restrictions: Vec<Option<String>> = result
-        .worklogs
-        .iter()
-        .map(|w| w.visibility.as_ref().map(ToString::to_string))
-        .collect();
-    let visibility_width = restrictions
-        .iter()
-        .flatten()
-        .map(|v| v.chars().count())
-        .max()
-        .map(|width| width.max(VISIBLE_TO.len()));
-
-    let visibility_header = visibility_width
-        .map(|width| format!("{VISIBLE_TO:<width$}  "))
-        .unwrap_or_default();
-    let mut out = format!(
-        "{:<id_width$}  {:<author_width$}  {:<time_width$}  STARTED     {visibility_header}COMMENT\n",
-        "ID", "AUTHOR", "SPENT"
-    );
-    let visibility_sep = visibility_width
-        .map(|width| format!("{}  ", "-".repeat(width)))
-        .unwrap_or_default();
-    let comment_sep = "-".repeat(7);
-    let _ = writeln!(
-        out,
-        "{}  {}  {}  ----------  {visibility_sep}{comment_sep}",
-        "-".repeat(id_width),
-        "-".repeat(author_width),
-        "-".repeat(time_width),
-    );
-
-    for (worklog, restriction) in result.worklogs.iter().zip(&restrictions) {
-        let started = format_date(&worklog.started);
-        let visibility = visibility_width
-            .map(|width| format!("{:<width$}  ", restriction.as_deref().unwrap_or("-")))
-            .unwrap_or_default();
-        let comment = match (&worklog.comment, &worklog.comment_unrendered) {
-            (Some(comment), _) => one_line(comment),
-            (None, Some(_)) => UNRENDERED_COMMENT.to_string(),
-            (None, None) => "-".to_string(),
-        };
-        let comment = comment.as_str();
-        // Truncate long comments for table display.
-        let comment_display = if comment.chars().count() > COMMENT_WIDTH {
-            let head: String = comment.chars().take(COMMENT_WIDTH - 3).collect();
-            format!("{head}...")
-        } else {
-            comment.to_string()
-        };
-        let _ = writeln!(
-            out,
-            "{:<id_width$}  {:<author_width$}  {:<time_width$}  {:<10}  {visibility}{}",
-            worklog.id, worklog.author, worklog.time_spent, started, comment_display
-        );
+    let restricted = result.worklogs.iter().any(|w| w.visibility.is_some());
+    let mut columns = vec![
+        Column::new("ID"),
+        Column::new("AUTHOR").min_width(6),
+        Column::new("SPENT"),
+        Column::new("STARTED").min_width(10),
+    ];
+    if restricted {
+        columns.push(Column::new(VISIBLE_TO));
     }
+    columns.push(Column::new("COMMENT"));
 
-    if result.total > result.worklogs.len() as u32 {
-        let _ = writeln!(
-            out,
-            "\nShowing {} of {} worklogs.",
-            result.worklogs.len(),
-            result.total
-        );
-    }
-    out
+    let rows = result.worklogs.iter().map(|worklog| {
+        let started = Cell::new(&worklog.started).shown_as(format_date(&worklog.started));
+        let mut row = vec![
+            Cell::new(&worklog.id),
+            Cell::new(&worklog.author),
+            Cell::new(&worklog.time_spent),
+            started,
+        ];
+        if restricted {
+            row.push(Cell::optional(
+                worklog.visibility.as_ref().map(ToString::to_string),
+            ));
+        }
+        row.push(comment_cell(worklog));
+        row
+    });
+
+    let shown = result.worklogs.len();
+    let more = (result.total > shown as u32)
+        .then(|| format!("Showing {shown} of {} worklogs.", result.total));
+    Listing::new(Table::new(columns).rows(rows))
+        .empty_text("No worklogs.")
+        .maybe_note(more)
+}
+
+/// A worklog's comment, as the `COMMENT` column shows it.
+fn comment_cell(worklog: &JiraWorklog) -> Cell {
+    let comment = match (&worklog.comment, &worklog.comment_unrendered) {
+        (Some(comment), _) => comment,
+        (None, Some(_)) => return Cell::new(UNRENDERED_COMMENT),
+        (None, None) => return Cell::optional(None::<String>),
+    };
+    let line = one_line(comment);
+    // Truncate long comments for table display.
+    let shown = if line.chars().count() > COMMENT_WIDTH {
+        let head: String = line.chars().take(COMMENT_WIDTH - 3).collect();
+        format!("{head}...")
+    } else {
+        line
+    };
+    Cell::new(comment).shown_as(shown)
 }
 
 /// Joins a multi-line comment into one line, so it stays on its table row.
@@ -744,19 +701,19 @@ mod tests {
         assert_eq!(format_date(""), "");
     }
 
-    // ── render_worklogs ────────────────────────────────────────────
+    // ── worklogs_listing ───────────────────────────────────────────
 
     #[test]
-    fn render_worklogs_empty() {
+    fn worklogs_listing_empty() {
         let result = JiraWorklogList {
             worklogs: vec![],
             total: 0,
         };
-        assert_eq!(render_worklogs(&result), "No worklogs.\n");
+        assert_eq!(worklogs_listing(&result).table_view(), "No worklogs.\n");
     }
 
     #[test]
-    fn render_worklogs_with_data() {
+    fn worklogs_listing_with_data() {
         let result = JiraWorklogList {
             worklogs: vec![
                 sample_worklog(
@@ -778,11 +735,18 @@ mod tests {
             ],
             total: 2,
         };
-        assert!(render_worklogs(&result).contains("Debugging login"));
+        let listing = worklogs_listing(&result);
+        assert!(listing.table_view().contains("Debugging login"));
+        assert_eq!(
+            listing.csv_view(),
+            "ID,AUTHOR,SPENT,STARTED,COMMENT\r\n\
+             1,Alice,2h,2026-04-16T09:00:00.000+0000,Debugging login\r\n\
+             2,Bob,1d,2026-04-15T10:00:00.000+0000,\r\n"
+        );
     }
 
     #[test]
-    fn render_worklogs_with_pagination() {
+    fn worklogs_listing_with_pagination() {
         let result = JiraWorklogList {
             worklogs: vec![sample_worklog(
                 "1",
@@ -794,11 +758,13 @@ mod tests {
             )],
             total: 50,
         };
-        assert!(render_worklogs(&result).ends_with("\nShowing 1 of 50 worklogs.\n"));
+        assert!(worklogs_listing(&result)
+            .table_view()
+            .ends_with("\nShowing 1 of 50 worklogs.\n"));
     }
 
     #[test]
-    fn render_worklogs_long_comment_truncated() {
+    fn worklogs_listing_long_comment_truncated() {
         let long_comment = "a".repeat(100);
         let result = JiraWorklogList {
             worklogs: vec![sample_worklog(
@@ -811,7 +777,13 @@ mod tests {
             )],
             total: 1,
         };
-        assert!(render_worklogs(&result).contains(&format!("{}...", "a".repeat(COMMENT_WIDTH - 3))));
+        assert!(worklogs_listing(&result)
+            .table_view()
+            .contains(&format!("{}...", "a".repeat(COMMENT_WIDTH - 3))));
+        // The data formats carry the whole comment.
+        assert!(worklogs_listing(&result)
+            .plain_view()
+            .ends_with(&format!("\t{long_comment}\n")));
     }
 
     #[test]
@@ -824,7 +796,7 @@ mod tests {
             total: 3,
         };
         assert_eq!(
-            render_worklogs(&result),
+            worklogs_listing(&result).table_view(),
             "ID     AUTHOR  SPENT  STARTED     COMMENT\n\
              -----  ------  -----  ----------  -------\n\
              10001  Alice   2h     2026-04-16  Fix\n\
@@ -850,7 +822,7 @@ mod tests {
             total: 1,
         };
         let expected = format!("{}...", "é".repeat(COMMENT_WIDTH - 3));
-        assert!(render_worklogs(&result).contains(&expected));
+        assert!(worklogs_listing(&result).table_view().contains(&expected));
     }
 
     /// A comment of several paragraphs stays on its row.
@@ -867,7 +839,9 @@ mod tests {
             )],
             total: 1,
         };
-        assert!(render_worklogs(&result).ends_with("First  part second - item\n"));
+        assert!(worklogs_listing(&result)
+            .table_view()
+            .ends_with("First  part second - item\n"));
     }
 
     // ── unrendered comments ────────────────────────────────────────
@@ -895,7 +869,7 @@ mod tests {
     #[test]
     fn rendered_worklogs_show_a_placeholder_for_an_unrendered_comment() {
         assert_eq!(
-            render_worklogs(&worklogs_with_an_unrendered_comment()),
+            worklogs_listing(&worklogs_with_an_unrendered_comment()).table_view(),
             "ID     AUTHOR  SPENT  STARTED     COMMENT\n\
              -----  ------  -----  ----------  -------\n\
              10001  Alice   2h     2026-04-16  [ADF content]\n\
@@ -2253,10 +2227,11 @@ mod tests {
         });
         let open = sample_worklog("7", "Bob", "1d", 28800, "2026-04-15", None);
         assert_eq!(
-            render_worklogs(&JiraWorklogList {
+            worklogs_listing(&JiraWorklogList {
                 worklogs: vec![restricted, open],
                 total: 2,
-            }),
+            })
+            .table_view(),
             "ID     AUTHOR  SPENT  STARTED     VISIBLE TO           COMMENT\n\
              -----  ------  -----  ----------  -------------------  -------\n\
              10001  Alice   2h     2026-04-16  role Administrators  Fix\n\
@@ -2264,10 +2239,11 @@ mod tests {
         );
         // The column is at least as wide as its header.
         assert_eq!(
-            render_worklogs(&JiraWorklogList {
+            worklogs_listing(&JiraWorklogList {
                 worklogs: vec![short],
                 total: 1,
-            }),
+            })
+            .table_view(),
             "ID     AUTHOR  SPENT  STARTED     VISIBLE TO  COMMENT\n\
              -----  ------  -----  ----------  ----------  -------\n\
              10002  Bob     1h     2026-04-16  role Dev    -\n"

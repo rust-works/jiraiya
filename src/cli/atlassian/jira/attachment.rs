@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraAttachment;
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -85,51 +85,22 @@ impl ListCommand {
 /// Fetches an issue's attachment metadata and prints it.
 async fn run_list(client: &AtlassianClient, key: &str, output: &OutputFormat) -> Result<()> {
     let attachments = client.get_attachments(key).await?;
-    if output_as(&attachments, output)? {
-        return Ok(());
-    }
-    print!("{}", format_attachment_table(&attachments));
-    Ok(())
+    print_listing(&attachments, output, || attachments_listing(&attachments))
 }
 
-/// Formats attachments as a table: ID, size, MIME type and file name.
-fn format_attachment_table(attachments: &[JiraAttachment]) -> String {
-    if attachments.is_empty() {
-        return "No attachments found.\n".to_string();
-    }
-    let sizes: Vec<String> = attachments.iter().map(|a| format_size(a.size)).collect();
-    let id_width = attachments
-        .iter()
-        .map(|a| a.id.len())
-        .chain([2])
-        .max()
-        .unwrap_or(2);
-    let size_width = sizes.iter().map(String::len).chain([4]).max().unwrap_or(4);
-    let type_width = attachments
-        .iter()
-        .map(|a| a.mime_type.len())
-        .chain([4])
-        .max()
-        .unwrap_or(4);
-
-    let mut out = format!(
-        "{:<id_width$}  {:<size_width$}  {:<type_width$}  FILENAME\n",
-        "ID", "SIZE", "TYPE"
-    );
-    out.push_str(&format!(
-        "{}  {}  {}  {}\n",
-        "-".repeat(id_width),
-        "-".repeat(size_width),
-        "-".repeat(type_width),
-        "-".repeat(8)
-    ));
-    for (attachment, size) in attachments.iter().zip(&sizes) {
-        out.push_str(&format!(
-            "{:<id_width$}  {:<size_width$}  {:<type_width$}  {}\n",
-            attachment.id, size, attachment.mime_type, attachment.filename
-        ));
-    }
-    out
+/// An issue's attachments as a listing: ID, size, MIME type and file name.
+/// `table` shows the size rounded to a unit, `csv` and `plain` in bytes.
+fn attachments_listing(attachments: &[JiraAttachment]) -> Listing {
+    let rows = attachments.iter().map(|attachment| {
+        vec![
+            Cell::new(&attachment.id),
+            Cell::new(attachment.size.to_string()).shown_as(format_size(attachment.size)),
+            Cell::new(&attachment.mime_type),
+            Cell::new(&attachment.filename),
+        ]
+    });
+    Listing::new(Table::new(["ID", "SIZE", "TYPE", "FILENAME"]).rows(rows))
+        .empty_text("No attachments found.")
 }
 
 /// Uploads one or more files as attachments to an issue.
@@ -1114,23 +1085,32 @@ mod tests {
     // ── list ───────────────────────────────────────────────────────
 
     #[test]
-    fn attachment_table_lists_id_size_type_and_name() {
-        let table = format_attachment_table(&[
+    fn attachment_listing_lists_id_size_type_and_name() {
+        let listing = attachments_listing(&[
             sample_attachment("10001", "screenshot.png", "image/png", 2048),
             sample_attachment("7", "notes.txt", "text/plain", 12),
         ]);
         assert_eq!(
-            table,
+            listing.table_view(),
             "ID     SIZE    TYPE        FILENAME\n\
              -----  ------  ----------  --------\n\
              10001  2.0 KB  image/png   screenshot.png\n\
              7      12 B    text/plain  notes.txt\n"
         );
+        // Sizes are in bytes in the data formats.
+        assert_eq!(
+            listing.csv_view(),
+            "ID,SIZE,TYPE,FILENAME\r\n10001,2048,image/png,screenshot.png\r\n\
+             7,12,text/plain,notes.txt\r\n"
+        );
     }
 
     #[test]
     fn attachment_table_says_when_there_are_none() {
-        assert_eq!(format_attachment_table(&[]), "No attachments found.\n");
+        assert_eq!(
+            attachments_listing(&[]).table_view(),
+            "No attachments found.\n"
+        );
     }
 
     #[tokio::test]
