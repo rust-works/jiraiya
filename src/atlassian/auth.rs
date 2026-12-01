@@ -317,8 +317,8 @@ pub(crate) fn load_credentials_for_target(
 
 /// The credential variables the process environment `raw` sets (non-empty)
 /// that a selected profile ignores, each with the variable it supplies: the
-/// instance URL, the email, each token with its `_FILE` and `_COMMAND`
-/// forms, the `http://` opt-in, and, when `instance_ignored`,
+/// instance URL, the email, each token with its `_FILE`, `_COMMAND` and
+/// `_ENV` forms, the `http://` opt-in, and, when `instance_ignored`,
 /// `JIRAIYA_INSTANCE`. Names only; nothing is read or run.
 fn ignored_process_credentials(
     raw: &impl EnvSource,
@@ -1048,7 +1048,7 @@ pub(crate) mod test_util {
     use crate::atlassian::instance_url::ALLOW_INSECURE_HTTP_ENV;
     use crate::utils::settings::PROFILE_ENV_VAR;
 
-    /// The `_FILE` and `_COMMAND` forms of the token variables, which count as
+    /// The `_FILE`, `_COMMAND` and `_ENV` forms of the token variables, which count as
     /// a token just as the plain variables do, so a guard clears them too: a
     /// developer's exported helper must neither run nor complete a test's
     /// credentials.
@@ -1109,7 +1109,7 @@ pub(crate) mod test_util {
         }
 
         /// Clears the Atlassian credential env vars (with the token
-        /// variables' `_FILE` and `_COMMAND` forms) plus `JIRAIYA_PROFILE`
+        /// variables' `_FILE`, `_COMMAND` and `_ENV` forms) plus `JIRAIYA_PROFILE`
         /// and points `HOME` at a fresh empty tempdir so `load_credentials()`
         /// returns `CredentialsNotFound` and settings writes target the base
         /// `env` map. Useful for testing the Err propagation path of code that

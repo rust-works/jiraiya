@@ -45,7 +45,7 @@
 //!   must be a plain variable name that does not end in `_ENV` and is not a
 //!   registered secret or companion (so there are no chains), and it must be
 //!   set; empty is an error, not "unset". The name is shown in errors only
-//!   when it is written in capitals, so a secret pasted into `NAME_ENV` by
+//!   when it looks like a variable name, so a secret pasted into `NAME_ENV` by
 //!   mistake is never echoed.
 
 use std::fmt;
@@ -324,11 +324,19 @@ pub enum SecretEnvError {
 
 /// The variable a `NAME_ENV` companion names, as an error message shows it.
 ///
-/// The name is shown when it is written like an environment variable in
-/// capitals (`[A-Z_][A-Z0-9_]*`), and otherwise not at all, so a secret
-/// pasted into `NAME_ENV` by mistake is never echoed.
+/// The name is shown only when it looks like a variable name rather than a
+/// secret pasted into `NAME_ENV` by mistake: capitals, digits and `_`, not
+/// starting with a digit, at most [`MAX_SHOWN_NAME`] characters, and with an
+/// `_` unless it is at most [`SHORT_NAME`] characters (`PATH`, `HOME`). An
+/// all-capitals token is long and has no `_`, so it is never echoed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvTarget(Option<String>);
+
+/// The longest `NAME_ENV` target an error shows.
+const MAX_SHOWN_NAME: usize = 64;
+
+/// The longest `NAME_ENV` target without an `_` that an error shows.
+const SHORT_NAME: usize = 12;
 
 impl EnvTarget {
     fn of(name: &str) -> Self {
@@ -336,7 +344,9 @@ impl EnvTarget {
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
             && name.bytes().next().is_some_and(|b| !b.is_ascii_digit());
-        Self(capitals.then(|| name.to_string()))
+        let shaped =
+            name.len() <= MAX_SHOWN_NAME && (name.contains('_') || name.len() <= SHORT_NAME);
+        Self((capitals && shaped).then(|| name.to_string()))
     }
 }
 
@@ -344,7 +354,9 @@ impl fmt::Display for EnvTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
             Some(name) => f.write_str(name),
-            None => f.write_str("a variable whose name is not shown (it is not in capitals)"),
+            None => f.write_str(
+                "a variable whose name is not shown (it does not look like a variable name)",
+            ),
         }
     }
 }
@@ -1419,9 +1431,16 @@ pub(crate) mod tests {
         );
         assert_eq!(EnvTarget::of("WORK_PAT").to_string(), "WORK_PAT");
         assert_eq!(EnvTarget::of("_X1").to_string(), "_X1");
+        assert_eq!(EnvTarget::of("PATH").to_string(), "PATH");
         assert_eq!(EnvTarget::of("Work_Pat"), EnvTarget(None));
         assert_eq!(EnvTarget::of("1X"), EnvTarget(None));
         assert_eq!(EnvTarget::of(""), EnvTarget(None));
+        // An all-capitals token: long with no `_`, or simply too long.
+        assert_eq!(EnvTarget::of("JBSWY3DPEHPK3PXPJBSWY3DP"), EnvTarget(None));
+        assert_eq!(EnvTarget::of(&"A_".repeat(40)), EnvTarget(None));
+        let env = MapEnv::new().with(ENV_VAR, "JBSWY3DPEHPK3PXPJBSWY3DP");
+        let text = resolve(&env).unwrap_err().to_string();
+        assert!(!text.contains("JBSWY3DPEHPK3PXP"), "{text}");
     }
 
     #[test]
@@ -1733,7 +1752,7 @@ pub(crate) mod tests {
     /// (c) No registered `<NAME>_FILE`, `<NAME>_COMMAND` or `<NAME>_ENV` collides with a
     /// variable that already means something else: the companion names must
     /// not appear as literals anywhere in production code (they are only ever
-    /// built by [`file_var_name`] and [`command_var_name`]).
+    /// built by [`file_var_name`], [`command_var_name`] and [`env_var_name`]).
     #[test]
     fn no_registered_file_companion_collides_with_an_existing_variable() {
         let companions: Vec<String> = SECRET_ENV_VARS

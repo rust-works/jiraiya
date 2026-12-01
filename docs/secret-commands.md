@@ -86,8 +86,9 @@ profile still names the site, so the token-to-site pairing stays explicit.
   `NAME_ENV`, not "no token".
 - **The value is used as it is.** Nothing is trimmed.
 - **Errors never show the secret.** They name `NAME_ENV` and the variable it
-  names. If the value of `NAME_ENV` is not a variable name, or is not written
-  in capitals, it is not shown at all, in case a token was pasted into
+  names. The name is shown only when it looks like one (capitals, digits and
+  `_`, at most 64 characters, and with an `_` unless it is 12 characters or
+  fewer); otherwise it is not shown at all, in case a token was pasted into
   `NAME_ENV` by mistake.
 
 `_ENV` keeps the token out of settings.json, not out of the environment: the
