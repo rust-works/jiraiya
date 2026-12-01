@@ -926,14 +926,25 @@ whose type a document cannot express (attachments, comments and similar), or a
 user named without an account ID, is skipped with a warning, as is a `parent` the create screen does not have. A
 name that is no field's is an error, as are two entries setting one field.
 `--set-field` values (and the `custom_fields` parameter without a document) are
-explicit: they must apply, and take precedence over the document. The
+explicit: they must apply, and take precedence over the document, as on a write.
+Each document value one replaces (a `custom_fields` entry, body section or
+frontmatter key for the same field, unless empty) is named in a warning, whether
+the two give the field's name or its ID. Without credentials, a dry run cannot tell that a
+name and an ID are one field: it warns only where they are spelled alike (a
+frontmatter key in any letter case). The
 description is the exception: the body supplies it, so a `--set-field` value for
 it is rejected unless the body is empty, as is a `Description` entry in
 `custom_fields` alongside the `description` parameter.
 A `--set-field` value for the summary (a `Summary` entry in `custom_fields`
 without a document) gives the summary on its own and overrides the frontmatter
 `summary:` with a warning, but is rejected together with an explicit summary
-(`--summary`, or the `summary` parameter).
+(`--summary`, or the `summary` parameter). An explicit summary overrides a
+`Summary` entry under the document's `custom_fields` too, with a warning.
+
+The MCP `jira_create` tool rejects `custom_fields` together with `document`, so
+only its `project`, `summary` and `issue_type` parameters override a document.
+`jira clone` (`jira_clone`) warns of none of this: replacing a value it would
+copy is what its `--set-field` (`custom_fields`) is for.
 
 A Confluence create takes `space_key`, `title` and `parent_id` from the
 frontmatter, and `--space`, `--title` and `--parent` (the `space_key`, `title`

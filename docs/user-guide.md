@@ -559,8 +559,14 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   structured fields cannot be set this way, and are refused before the request;
   use `--assignee`, `--reporter` or [`jira sprint add`](#boards-and-sprints).
 
-`--set-field` overrides a `custom_fields:` entry of the same name in a document,
-and needs `--format jfm`.
+`--set-field` overrides a document's value for the same field (a
+`custom_fields:` entry, body section or frontmatter key such as `labels`),
+whether the two give its name or its ID. A `warning:` names the value that was
+not applied: from `jira create` for any value but an empty one, from `jira write`
+for one that differs from the issue's, and not from
+[`jira clone`](#cloning-issues). A create dry run without credentials cannot
+match a name with an ID, so it warns only where the two are spelled alike (a
+frontmatter key in any letter case). `--set-field` needs `--format jfm`.
 
 ### Editing in your editor
 
@@ -794,7 +800,8 @@ the like) are not copied and not reported.
 - **Project, type and fields.** `--project` and `--type` default to the
   original's. The parent (an epic, or a sub-task's parent) is copied, unless
   `--project` moves the clone to another project. `--set-field NAME=VALUE`
-  sets a field over the copied value, as on [`jira create`](#--set-field). A
+  sets a field over the copied value, as on [`jira create`](#--set-field),
+  without a warning that the copied value was replaced. A
   copied value the target rejects, such as a version another project does not
   have, stops the clone before anything is created and names the field: clear
   it with `--set-field "Fix versions="` to leave it out (of the sub-tasks'
