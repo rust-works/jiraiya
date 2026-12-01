@@ -292,6 +292,7 @@ Options:
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
       --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`. Also takes a URL in the space
       --title <TITLE>    Blog post title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
+      --unlink-media     Creates from a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a create is refused
       --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, and for a published blog post looks the title up among the blog posts of the day
   -h, --help             Print help (see more with '--help')
 
@@ -818,6 +819,7 @@ Options:
       --space <SPACE>     Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`. Also takes a URL in the space
       --title <TITLE>     Page title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
       --parent <PARENT>   ID of the page or folder to create the page under (e.g., 12345678). Also takes its URL
+      --unlink-media      Creates from a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a create is refused
       --dry-run           Shows what would be sent without creating. Makes the create's checks: reads the space, looks up the title in it, and reads the parent (and reads the template, with `--template`)
   -h, --help              Print help (see more with '--help')
 

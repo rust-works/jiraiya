@@ -477,7 +477,9 @@ impl From<PatchBlogCommand> for PatchCommand {
 /// The blog post is published, unless the document's frontmatter says
 /// `status: draft`. A page's document (one with a `page_id` and no
 /// `content_type: blogpost`) is refused, and so is one with a `parent_id`, as
-/// a blog post has no parent page.
+/// a blog post has no parent page. A body holding media whose attachment
+/// Confluence cannot find is refused (dry run included) unless
+/// `--unlink-media` is given.
 #[derive(Parser)]
 pub struct CreateBlogCommand {
     /// Input file containing a JFM document, markdown without frontmatter, or ADF
@@ -498,6 +500,13 @@ pub struct CreateBlogCommand {
     #[arg(long)]
     pub title: Option<String>,
 
+    /// Creates from a body holding media whose attachment Confluence cannot
+    /// find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a create is
+    /// refused.
+    #[arg(long)]
+    pub unlink_media: bool,
+
     /// Shows what would be sent without creating. Makes the create's checks:
     /// reads the space, and for a published blog post looks the title up
     /// among the blog posts of the day.
@@ -513,6 +522,7 @@ impl From<CreateBlogCommand> for CreateCommand {
             space: cmd.space,
             title: cmd.title,
             parent: None,
+            unlink_media: cmd.unlink_media,
             dry_run: cmd.dry_run,
             template: None,
             vars: vec![],
@@ -1048,9 +1058,11 @@ mod tests {
             format: ContentFormat::Jfm,
             space: Some("ENG".to_string()),
             title: Some("T".to_string()),
+            unlink_media: true,
             dry_run: true,
         });
         assert!(create.parent.is_none());
+        assert!(create.unlink_media && create.dry_run);
         assert_eq!(create.space.as_deref(), Some("ENG"));
 
         let patch = PatchCommand::from(PatchBlogCommand {
@@ -1182,6 +1194,7 @@ mod tests {
                 format: ContentFormat::Adf,
                 space: Some("ENG".to_string()),
                 title: Some("T".to_string()),
+                unlink_media: false,
                 dry_run: false,
             }),
             BlogSubcommands::List(list_command(None, OutputFormat::Table)),

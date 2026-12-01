@@ -51,6 +51,7 @@ use crate::atlassian::inline_comment::{
     OnDetach,
 };
 use crate::atlassian::request_url::path_segment;
+use crate::atlassian::warnings;
 use crate::cli::atlassian::confluence::comment::{
     describe_added_comment, describe_added_inline_comment, fetch_comments, limit_comments,
     replies_left_out, reply_headline, reply_notes, CommentKindFilter,
@@ -211,6 +212,13 @@ pub struct ConfluenceCreateParams {
     /// Ignored for the `document` path (a document is always JFM).
     #[serde(default)]
     pub format: Option<String>,
+    /// Creates from a body (or a template) holding media whose attachment
+    /// Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as for an attachment in
+    /// the trash), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken
+    /// reference. Without it such a create (and its dry run) is refused.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub unlink_media: bool,
     /// When true, validate, make the create's checks against the site (the
     /// space, the title and the parent), and return the would-be request
     /// (method, path, body) without creating the page. Defaults to `false`.
@@ -2688,7 +2696,11 @@ impl JiraiyaServer {
                        override frontmatter and a warning is returned when they do. A `document` \
                        whose `instance` names another site is refused when it gives the parent, \
                        and otherwise created with a warning. `content` is the body alone: one \
-                       that opens with frontmatter is refused. JFM is \
+                       that opens with frontmatter is refused. A body holding media whose \
+                       attachment Confluence cannot find (read as `id=UNKNOWN_MEDIA_ID`, as \
+                       when the attachment is in the trash), or a template holding such media, \
+                       is refused, dry run included, unless `unlink_media: true`: Confluence \
+                       would store each as `UNKNOWN_ATTACHMENT`, a broken reference. JFM is \
                        GitHub-style markdown, NOT Confluence wiki markup — see resource \
                        `jiraiya://specs/jfm`. The `document`/`content` bodies each also accept a \
                        filesystem-path form (`document_path`/`content_path`) the server reads from \
@@ -4772,6 +4784,13 @@ pub(super) async fn create_content(
             tracing::warn!("{}", shadowed.message());
         }
         check_page_title(&resolved.title)?;
+        let media_warnings = check_unknown_media(
+            &resolved.adf,
+            BodyWrite::Create,
+            content_type,
+            &resolved.title,
+            on_unknown_media(params.unlink_media),
+        )?;
 
         if params.dry_run {
             return confluence_create_dry_run(
@@ -4786,10 +4805,12 @@ pub(super) async fn create_content(
                     .shadowed
                     .iter()
                     .map(ShadowedField::message)
+                    .chain(media_warnings)
                     .collect(),
             )
             .await;
         }
+        media_warnings.into_iter().for_each(warnings::report);
 
         let (client, instance_url) = create_client()?;
         resolved.site.check(&instance_url)?;
@@ -4834,6 +4855,13 @@ pub(super) async fn create_content(
         ContentFormat::Adf => ValidatedAdfDocument::try_new(AdfDocument::from_json_str(content)?)?,
     };
     check_links(&adf, LinkWrite::Create)?;
+    let media_warnings = check_unknown_media(
+        &adf,
+        BodyWrite::Create,
+        content_type,
+        title,
+        on_unknown_media(params.unlink_media),
+    )?;
 
     if params.dry_run {
         return confluence_create_dry_run(
@@ -4844,10 +4872,11 @@ pub(super) async fn create_content(
             PageStatus::Current,
             &adf,
             &DocumentSite::default(),
-            Vec::new(),
+            media_warnings,
         )
         .await;
     }
+    media_warnings.into_iter().for_each(warnings::report);
 
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
@@ -4965,6 +4994,16 @@ pub(super) fn confluence_create_dry_run_preview(
     )
 }
 
+/// What a tool does with media whose attachment Confluence cannot find, as its
+/// `unlink_media` says.
+pub(super) fn on_unknown_media(unlink: bool) -> OnUnknownMedia {
+    if unlink {
+        OnUnknownMedia::Unlink
+    } else {
+        OnUnknownMedia::Refuse(Some("set `unlink_media: true`"))
+    }
+}
+
 /// What a tool does with an editor draft that differs from the content it
 /// changes, as its `overwrite_editor_draft` says.
 pub(super) fn on_editor_draft(overwrite: bool) -> OnEditorDraft {
@@ -5024,17 +5063,12 @@ pub(super) async fn write_content(
     };
     // Refuse what can be refused without a request.
     check_target(&content, id, content_type, None, on_mismatch)?;
-    let on_unknown_media = if unlink_media {
-        OnUnknownMedia::Unlink
-    } else {
-        OnUnknownMedia::Refuse(Some("set `unlink_media: true`"))
-    };
     let media_warnings = check_unknown_media(
         &content.adf,
         BodyWrite::Document,
         content_type,
         id,
-        on_unknown_media,
+        on_unknown_media(unlink_media),
     )?;
 
     let (client, instance_url) = match create_client() {
@@ -6204,6 +6238,7 @@ mod tests {
             content: Some("Body".to_string()),
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: false,
         };
         let id = run_confluence_create(&params).await.unwrap();
@@ -6243,6 +6278,7 @@ mod tests {
             content: Some(r#"{"version":1,"type":"doc","content":[]}"#.to_string()),
             parent_id: Some("11111".to_string()),
             format: Some("adf".to_string()),
+            unlink_media: false,
             dry_run: false,
         };
         let id = run_confluence_create(&params).await.unwrap();
@@ -6264,6 +6300,7 @@ mod tests {
             ),
             parent_id: None,
             format: Some("jfm".to_string()),
+            unlink_media: false,
             dry_run: false,
         };
         let err = run_confluence_create(&params).await.unwrap_err();
@@ -6350,6 +6387,7 @@ mod tests {
             content: Some("not json".to_string()),
             parent_id: None,
             format: Some("adf".to_string()),
+            unlink_media: false,
             dry_run: false,
         };
         assert!(run_confluence_create(&params).await.is_err());
@@ -6371,6 +6409,7 @@ mod tests {
             content: None,
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: false,
         }
     }
@@ -6548,6 +6587,7 @@ mod tests {
             content_path: Some(path.to_str().unwrap().to_string()),
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: false,
         };
         let id = run_confluence_create(&params).await.unwrap();
@@ -6579,6 +6619,7 @@ mod tests {
             content_path: None,
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: false,
         };
         let id = run_confluence_create(&params).await.unwrap();
@@ -6597,6 +6638,7 @@ mod tests {
             content_path: Some("/tmp/whatever.md".to_string()),
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: false,
         };
         let err = run_confluence_create(&params).await.unwrap_err();
@@ -6618,6 +6660,7 @@ mod tests {
             content_path: None,
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: false,
         };
         let err = run_confluence_create(&params).await.unwrap_err();
@@ -6657,6 +6700,7 @@ mod tests {
             content: Some("conflicting".to_string()),
             parent_id: None,
             format: None,
+                    unlink_media: false,
                     dry_run: false,
         };
         let err = run_confluence_create(&params).await.unwrap_err();
@@ -6816,6 +6860,98 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
+    // ── #530: media Confluence cannot find ──────────────────────────
+
+    /// An ADF image as Confluence reads one whose attachment it cannot find.
+    const UNKNOWN_MEDIA_ADF: &str = r#"{"version":1,"type":"doc","content":[{"type":"mediaSingle","content":[{"type":"media","attrs":{"type":"file","id":"UNKNOWN_MEDIA_ID","collection":""}}]}]}"#;
+
+    /// Creates of a body holding media Confluence cannot find: as a
+    /// `document`, as JFM `content` and as ADF `content`.
+    fn unknown_media_creates() -> [ConfluenceCreateParams; 3] {
+        let image = UNKNOWN_MEDIA[1];
+        let document =
+            format!("---\ntype: confluence\ntitle: Copy\nspace_key: ENG\n---\n\n{image}\n");
+        let content = |body: &str, format: Option<&str>| ConfluenceCreateParams {
+            title: Some("Copy".to_string()),
+            format: format.map(String::from),
+            ..confluence_create_content_params(body)
+        };
+        [
+            confluence_create_doc_params(&document, None),
+            content(image, None),
+            content(UNKNOWN_MEDIA_ADF, Some("adf")),
+        ]
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_create_refuses_media_confluence_cannot_find_before_any_request() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+        for dry_run in [false, true] {
+            for mut params in unknown_media_creates() {
+                params.dry_run = dry_run;
+                let err = make_server()
+                    .confluence_create(Parameters(params.into()))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.message.starts_with(
+                        "Refusing to create page \"Copy\": its body holds an image whose"
+                    ),
+                    "{}",
+                    err.message
+                );
+                assert!(
+                    err.message
+                        .ends_with("To unlink it anyway, set `unlink_media: true`"),
+                    "{}",
+                    err.message
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_create_unlinks_media_when_asked_and_says_so() {
+        let _lock = env_lock();
+        let warning = "an image whose attachment Confluence cannot find is stored as \
+                       `UNKNOWN_ATTACHMENT`, unlinking it for good";
+        for dry_run in [false, true] {
+            for mut params in unknown_media_creates() {
+                let server = wiremock::MockServer::start().await;
+                mount_space_and_page(&server, "54321").await;
+                let _env = EnvGuard::set(&server.uri());
+                params.unlink_media = true;
+                params.dry_run = dry_run;
+                let (result, reported) =
+                    crate::atlassian::warnings::collect(run_confluence_create(&params)).await;
+                let text = result.unwrap();
+                let posted: Vec<serde_json::Value> = server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.method == wiremock::http::Method::POST)
+                    .map(|r| r.body_json().unwrap())
+                    .collect();
+                if dry_run {
+                    let (_, listed) = parse_with_warnings(&text);
+                    assert_eq!(listed, [warning]);
+                    assert!(reported.is_empty(), "{reported:?}");
+                    assert!(posted.is_empty(), "{posted:?}");
+                } else {
+                    assert_eq!(text, "54321");
+                    assert_eq!(reported, [warning]);
+                    assert_eq!(posted.len(), 1, "{posted:?}");
+                    let body = posted[0]["body"]["value"].as_str().unwrap();
+                    assert!(body.contains("\"id\":\"UNKNOWN_MEDIA_ID\""), "{body}");
+                }
+            }
+        }
+    }
+
     // The non-document (explicit-fields) path required-field errors short-circuit
     // before any client/HTTP, so they need no env or mock.
 
@@ -6830,6 +6966,7 @@ mod tests {
             content: None,
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: false,
         };
         let err = run_confluence_create(&params).await.unwrap_err();
@@ -6847,6 +6984,7 @@ mod tests {
             content: None,
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: false,
         };
         let err = run_confluence_create(&params).await.unwrap_err();
@@ -6864,6 +7002,7 @@ mod tests {
             content: None,
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: false,
         };
         let err = run_confluence_create(&params).await.unwrap_err();
@@ -7641,6 +7780,7 @@ mod tests {
             content: Some("Body".to_string()),
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: false,
         };
         for mut params in [confluence_create_doc_params(&doc, None), explicit] {
@@ -8878,6 +9018,7 @@ mod tests {
                     content: Some("body".to_string()),
                     parent_id: None,
                     format: Some("xml".to_string()),
+                    unlink_media: false,
                     dry_run: false,
                 }
                 .into(),
@@ -8903,6 +9044,7 @@ mod tests {
                     content: Some("body".to_string()),
                     parent_id: None,
                     format: None,
+                    unlink_media: false,
                     dry_run: false,
                 }
                 .into(),
@@ -8975,6 +9117,7 @@ mod tests {
                     content: Some("Body".to_string()),
                     parent_id: None,
                     format: None,
+                    unlink_media: false,
                     dry_run: false,
                 }
                 .into(),
@@ -12870,6 +13013,7 @@ mod tests {
             content: Some("# Hello".to_string()),
             parent_id: Some("123".to_string()),
             format: None,
+            unlink_media: false,
             dry_run: true,
         };
         let yaml = run_confluence_create(&params).await.unwrap();
@@ -12899,6 +13043,7 @@ mod tests {
             ),
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: true,
         };
         let err = run_confluence_create(&params).await.unwrap_err();
@@ -12939,6 +13084,7 @@ mod tests {
             content: Some("# Hello".to_string()),
             parent_id: None,
             format: None,
+            unlink_media: false,
             dry_run: true,
         };
         let result = run_confluence_create(&params).await;
