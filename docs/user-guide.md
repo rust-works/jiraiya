@@ -508,6 +508,67 @@ that the create screen lacks, or that a document cannot express, are skipped wit
 a warning. See [creating from frontmatter](specs/jfm.md#creating-from-frontmatter),
 and [projects](#projects) to find out which fields a project requires.
 
+### Cloning issues
+
+```bash
+# The clone gets "CLONE - " before the summary, and a Cloners link
+jiraiya jira clone PROJ-123
+
+# With the sub-tasks, the issue links and the attachments
+jiraiya jira clone PROJ-123 --with-subtasks --with-links --with-attachments
+
+# Into another project and type, keeping the summary, with a field changed
+jiraiya jira clone PROJ-123 --project OTHER --type Bug --summary-prefix "" \
+  --set-field "Story Points=3"
+
+# Preview: the create requests, links and attachments
+jiraiya jira clone PROJ-123 --with-subtasks --dry-run
+```
+
+A clone copies what the target's create screen accepts, the way a `jira read
+--all-fields` document given to `jira create` is created: the description,
+labels, priority, assignee, reporter (when the create screen has it, which
+needs the Modify Reporter permission), the parent, and the custom fields. A
+field the original has a value in, and that people set (it is on the
+original's edit screen), but that the create screen lacks or that cannot be
+set from a value (time tracking, a sprint, a cascading select), is named in a
+warning on standard error. Jira's own fields (created, updated, status, rank and
+the like) are not copied and not reported.
+
+- **Summary.** The original's, after `CLONE - ` (as in Jira's own clone).
+  `--summary-prefix TEXT` changes the prefix, and `--summary-prefix ""` keeps
+  the summary as it is; `--summary TEXT` replaces it.
+- **Project, type and fields.** `--project` and `--type` default to the
+  original's. The parent (an epic, or a sub-task's parent) is copied, unless
+  `--project` moves the clone to another project. `--set-field NAME=VALUE`
+  sets a field over the copied value, as on [`jira create`](#--set-field). A
+  copied value the target rejects, such as a version another project does not
+  have, stops the clone before anything is created and names the field: clear
+  it with `--set-field "Fix versions="` to leave it out.
+- **Links.** The clone *clones* the original (a `Cloners` link).
+  `--with-links` makes each of the original's issue links again with the clone
+  in its place, of the same type and in the same direction, except its own
+  `Cloners` links: what the original was cloned from or into is not so of the
+  clone.
+- **Attachments.** `--with-attachments` downloads each attachment to a
+  temporary directory and uploads it to the clone.
+- **Sub-tasks.** `--with-subtasks` clones each sub-task under the clone,
+  keeping its summary and type. `--with-links` and `--with-attachments` apply
+  to them too; `--set-field`, `--summary` and `--type` do not.
+
+Comments, worklogs, history, watchers, votes and remote (web) links are never
+copied, and the clone starts in its workflow's first status.
+
+Every issue is checked against its create screen before anything is created.
+Prints a YAML report: each clone's `original`, `key`, `self_url`, the `links`
+made and the `attachments` copied. Jira has no transactions, so a failure
+after the clone is created (a link, an attachment, a sub-task) does not undo
+it or stop the rest: it is listed under `failed:`, and the command exits
+non-zero. `--dry-run` prints `dry_run: true` and, for each clone, the `create`
+request, the `links` and the `attachments`, with `<clone of PROJ-123>` for the
+key it does not have yet; it reads the original and the create screens and
+creates nothing.
+
 ### Transitions
 
 ```bash
@@ -1236,7 +1297,7 @@ These commands, and their MCP tools, work with a personal access token:
 These are refused until each gets its Server/Data Center form:
 
 - **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `edit`,
-  `create`, `comment list/add/edit`, `worklog list`, and a comment on
+  `create`, `clone`, `comment list/add/edit`, `worklog list`, and a comment on
   `transition execute`, `worklog add` or `worklog edit`.
 - **Cloud-only endpoints**: `field options`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
