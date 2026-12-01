@@ -76,8 +76,9 @@ struct SubmittedReport {
     /// How many issues the request named; for a delete, the selected issues
     /// and the sub-tasks that go with them.
     issue_count: usize,
-    /// How many of those are sub-tasks of the selected issues (delete only).
-    /// Jira's own count, `progress.total_issue_count`, leaves them out.
+    /// How many of those are sub-tasks of the selected issues (delete only),
+    /// as found when the call was made: Jira deletes any added after that
+    /// too. Jira's own count, `progress.total_issue_count`, leaves them out.
     #[serde(skip_serializing_if = "Option::is_none")]
     subtask_count: Option<usize>,
     /// The task ID, for `jira_bulk_status`.
@@ -856,7 +857,7 @@ impl JiraiyaServer {
                        any `failure` when `wait: true` (it waits up to 60 s). `issue_count` \
                        again counts the issues and their sub-tasks, but Jira's \
                        `progress.total_issue_count` counts the selected issues only and \
-                       leaves the sub-tasks out, so a complete delete reports it \
+                       leaves the sub-tasks out, so a complete delete normally reports it \
                        `subtask_count` lower. `send_notification` defaults to true. Mirrors \
                        `jiraiya jira bulk delete`.",
         annotations(
@@ -1842,7 +1843,7 @@ mod tests {
 
     /// A confirmed delete reports the sub-tasks that go with the issues, while
     /// the task Jira reports when waited for counts the selected issues only
-    /// (#397).
+    /// (rust-works/jiraiya#397).
     #[tokio::test]
     async fn delete_submits_the_keys_and_waits() {
         let server = MockServer::start().await;
@@ -1891,7 +1892,7 @@ mod tests {
     /// The delete and status descriptions say that Jira's
     /// `total_issue_count` leaves out the sub-tasks a delete removes, so a
     /// caller comparing it with `issue_count` does not read a complete delete
-    /// as partial (#397).
+    /// as partial (rust-works/jiraiya#397).
     #[test]
     fn delete_and_status_descriptions_explain_the_two_counts() {
         let server = JiraiyaServer::new();
@@ -1910,7 +1911,7 @@ mod tests {
             "Returns YAML {operation, issue_count, subtask_count, task_id}",
             "`issue_count` again counts the issues and their sub-tasks",
             "Jira's `progress.total_issue_count` counts the selected issues only and leaves \
-             the sub-tasks out, so a complete delete reports it `subtask_count` lower.",
+             the sub-tasks out, so a complete delete normally reports it `subtask_count` lower.",
         ] {
             assert!(delete.contains(text), "{text:?} not in {delete:?}");
         }
