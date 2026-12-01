@@ -177,6 +177,12 @@ impl CatalogueCache {
         );
         Ok(value)
     }
+
+    /// Drops the cached editmeta of an issue, so that the next
+    /// [`Self::editmeta`] reads the edit screen as it is now.
+    pub async fn forget_editmeta(&self, key: &str) {
+        self.editmeta.write().await.remove(key);
+    }
 }
 
 /// What a cached response is valid for: the instance `client` talks to,
