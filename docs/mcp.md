@@ -608,7 +608,7 @@ as unknown.
 Every parameter that holds a Jira issue key, or a Confluence page, folder,
 blog post, space, board or sprint ID, also takes the address a browser shows
 for it: `key`, `keys`, `issue_keys`, `parent`, `child`, `inward`, `outward`,
-`board_id` and `sprint_id` on the `jira_*` tools; `id`, `page_id`,
+`before`, `after`, `board_id` and `sprint_id` on the `jira_*` tools; `id`, `page_id`,
 `parent_id`, `target_id`, `content_id`, `blog_post_id`, `space`, `space_key`
 (and `keys` on `confluence_space_list`) on the `confluence_*` tools. Their
 descriptions say so, and `board_id` and `sprint_id` accept a string as well
