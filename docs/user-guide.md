@@ -91,22 +91,30 @@ jiraiya jira open PROJ-123 --print                   # print the URL instead
 | `confluence search ... --web`                                                     | `/wiki/search?cql=...`, the search for the CQL the command would run                         |
 
 The URL is built from the site the command uses (`--instance`, the profile or
-the configured instance), with the key, ID or query percent-encoded; no request
-is sent, so these also work with a personal access token, where Confluence's
-two addresses are `/pages/viewpage.action?pageId=ID` and
-`/dosearchsite.action?cql=...` (Server and Data Center have no `/wiki`).
-`--web` cannot be combined with the flags that shape the output
-(`--out-file`, `--format`, `--fields`, `--version`, `--limit`, `-o` and the like).
+the configured instance), with the key, ID or query percent-encoded. No request
+is sent, but the command needs credentials, as every Jira and Confluence command
+does. With a personal access token, Confluence's two addresses are
+`/pages/viewpage.action?pageId=ID` and `/dosearchsite.action?cql=...` (Server
+and Data Center have no `/wiki`).
+
+A page, blog post or filter ID must be a number. A URL over 8,000 bytes (about
+350 keys given to `jira read --web`) is refused, since Jira Cloud answers a much
+longer one with an error. `--web` cannot be combined with the flags that shape
+the output (`--out-file`, `--format`, `--fields`, `--version`, `--limit`, `-o`
+and the like).
 
 The URL is opened with `open` on macOS, `xdg-open` on Linux and the other Unix
 systems, and the URL protocol handler (`rundll32 url.dll,FileProtocolHandler`)
 on Windows, each run directly with the URL as its argument, never through a
-shell. It is printed instead, one per line:
+shell. jiraiya waits up to three seconds for the opener to fail, then leaves it
+running. The URL is printed to standard output instead:
 
 - with `--print` (or its alias `--no-browser`);
 - when there is no display to open it on: in an SSH session on macOS or
   Windows, and on Linux when neither `DISPLAY` nor `WAYLAND_DISPLAY` is set;
-- when the opener fails, after a warning.
+- when the opener fails, after a warning. The Windows handler does not report
+  a failure; the message on standard error that a browser is being opened shows
+  the URL there too.
 
 ### Limits
 
