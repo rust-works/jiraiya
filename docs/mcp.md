@@ -428,6 +428,13 @@ replies unless `orphan_replies: true`; with it, the result lists them under
 [`warnings`](#warnings) (see [Comments](user-guide.md#comments-1) for what
 becomes of them).
 
+`confluence_comment_add`, `confluence_comment_add_inline`,
+`confluence_comment_reply` and `confluence_comment_edit` refuse a body holding
+media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as for one
+in the trash), before any request, unless `unlink_media: true`: Confluence would
+store it as `UNKNOWN_ATTACHMENT`. With it, the result warns of the media (see
+[Media Confluence Cannot Find](specs/jfm.md#media-confluence-cannot-find)).
+
 `confluence_read`, `confluence_read_to_file`, `confluence_write`,
 `confluence_patch`, `confluence_delete`, `confluence_publish` and
 `confluence_restore`, given a blog post's `id`, fail with an error naming
