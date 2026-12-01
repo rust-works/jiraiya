@@ -1531,16 +1531,39 @@ the page first:
   would store each as `UNKNOWN_ATTACHMENT`, and restoring the attachment would
   no longer bring it back. Restore the attachment and read the page again, or
   remove the media. `--unlink-media` writes it anyway.
-- Confluence does not keep the page's draft in the Confluence editor in step
-  with a write: the draft can lose someone's unpublished edits, or hold a
-  written change twice when it was already pending there. Check the page in the
-  editor before publishing from there (see
-  [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
+- A published page whose draft in the Confluence editor differs from it, and so
+  may hold unpublished changes, is refused: Confluence overwrites the draft with
+  what is written (see
+  [unpublished changes in the editor](#unpublished-changes-in-the-editor)).
 
 To go back to an old version, restore it with `confluence restore --version`
 (see [drafts, the trash and old versions](#drafts-the-trash-and-old-versions)).
 The full rules are in
 [writing a Confluence document back](specs/jfm.md#writing-a-confluence-document-back).
+
+### Unpublished changes in the editor
+
+Edits made in the Confluence editor and not yet published live in the page's
+draft. A change through the API can discard them: a version restore does so at
+once, and a write replaces an unpublished title change and, if not the first
+time then the next, the body edits (see
+[the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)). So
+`write`, `edit`, `patch`, `comment reanchor` and `restore --version`, and their
+`blog` forms, first compare the draft of a published page or blog post with it,
+and refuse the change, dry run included, when the title or body differs:
+
+```text
+Error: Refusing to write page 12345678: its draft in the Confluence editor differs from the published page in its body, so it may hold unpublished changes, which the write can discard. Nothing was written: publish or discard them in the Confluence editor first. To write it anyway, pass --overwrite-editor-draft
+```
+
+Open the page in the editor, publish or discard what is there, and try again; a
+write then also needs the page read again if you published.
+`--overwrite-editor-draft` makes the change anyway, with a warning, and
+`--force` does not skip the check. `edit` keeps your document, to be written with
+`write --overwrite-editor-draft`. A draft that is only out of date, as one
+keeping the old title after `restore --restore-title`, is refused the same way.
+What the comparison ignores is listed in
+[changes refused for the editor's draft](specs/jfm.md#changes-refused-for-the-editors-draft).
 
 ### Editing one section
 
@@ -1583,6 +1606,9 @@ jiraiya confluence patch 12345678 install.md --section Install --version 7
 - Dropping the highlight of an open inline comment is refused, as `write`
   refuses it, unless `--detach-comments` is given. Rewording highlighted text
   only warns.
+- A published page with
+  [unpublished changes in the editor](#unpublished-changes-in-the-editor) is
+  refused, as `write` refuses it, unless `--overwrite-editor-draft` is given.
 - `--dry-run` shows the section or matches the edit applies to, the version it
   would write, and the change as a diff of the JFM.
 
@@ -1805,10 +1831,14 @@ holds the version's title now: Confluence would restore it anyway and leave
 two pages with the same title. `confluence history` lists the versions. Restore
 a trashed page from the trash before restoring one of its versions.
 
-After `--restore-title`, the page's draft in the Confluence editor keeps the
-title the restore replaced, so publishing from the editor would put it back.
-Check the title there before publishing (see
-[the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
+A restored version's body replaces that of the page's draft in the Confluence
+editor, so a page with
+[unpublished changes in the editor](#unpublished-changes-in-the-editor) is not
+restored, dry run included, unless `--overwrite-editor-draft` is given. After
+`--restore-title`, the draft keeps the title the restore replaced, so
+publishing from the editor would put it back, and the next write is refused
+until the draft is published or discarded there, or `--overwrite-editor-draft`
+is given.
 
 A version whose body lacks the `annotation-id` span of an open inline comment
 that the page has now would detach the comment, as a write that drops the span
@@ -1857,9 +1887,9 @@ for a page (see [drafts, the trash and old versions](#drafts-the-trash-and-old-v
 Their title checks compare the blog posts of one date: the day of publishing
 for a draft, the post's own date for a restore. Confluence would restore a
 blog post whose title another post of its date has taken since, leaving two;
-`blog restore` refuses it instead. A blog post's draft in the Confluence editor
-goes out of date after a write or restore as a page's does (see
-[the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
+`blog restore` refuses it instead. A write, patch or version restore of a blog
+post with [unpublished changes in the editor](#unpublished-changes-in-the-editor)
+is refused as a page's is.
 
 The history, compare, comment, label and download commands take `--blog` to
 work on a blog post instead of a page; `attachment list` finds a blog post's
@@ -2150,7 +2180,9 @@ jiraiya confluence comment reanchor 12345678 --comment 555 \
 When you edit a page as JFM, keep the `annotation-id` spans around commented
 text, so that the comments stay attached. A write that drops the span of an
 open comment is refused unless you pass `--detach-comments`, and so is
-`confluence restore --version` of a version without the span.
+`confluence restore --version` of a version without the span. `reanchor` writes
+the page, so it too is refused for
+[unpublished changes in the editor](#unpublished-changes-in-the-editor).
 
 ### Labels, watchers and restrictions
 
