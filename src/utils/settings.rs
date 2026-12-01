@@ -537,7 +537,8 @@ impl Settings {
     /// rust-works/jiraiya#415): the process environment configures a default
     /// site, and letting it win would pair that site's credentials or
     /// instance with the selected profile's. Secrets still resolve through
-    /// [`secret_env`], so the profile's `_FILE` and `_COMMAND` forms work.
+    /// [`secret_env`], so the profile's `_FILE`, `_COMMAND` and `_ENV` forms
+    /// work (an `_ENV`'s variable is read from the process environment).
     #[must_use]
     pub fn profile_env_source(&self, profile: &str) -> SettingsEnvRef<'_> {
         SettingsEnvRef {
@@ -632,7 +633,7 @@ impl Settings {
     /// Replaces keys and removes obsolete credentials in one settings write.
     ///
     /// Preserves unrelated settings, rejects selected secret helpers before any
-    /// mutation, and removes obsolete secrets' file and command companions.
+    /// mutation, and removes obsolete secrets' file, command and env companions.
     pub(crate) fn replace_env_vars_in(
         path: &Path,
         profile: Option<&str>,

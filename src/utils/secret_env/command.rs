@@ -11,7 +11,9 @@
 //!   and standard error is captured rather than passed through. It appears in
 //!   an error only when the command fails, escaped and truncated.
 //! - The child inherits the environment minus every registered secret and its
-//!   `_FILE`/`_COMMAND` companion, so a helper never receives sibling secrets.
+//!   `_FILE`/`_COMMAND`/`_ENV` companions, so a helper never receives sibling
+//!   secrets. A variable an `_ENV` names is the user's own and is inherited
+//!   like their other variables (rust-works/jiraiya#421).
 //! - A timeout (default 60 s: a biometric prompt needs a human) kills the
 //!   child. With no terminal attached (the MCP server, a pipe, CI) the
 //!   helper runs in its own process group and the whole group is killed. With
@@ -208,7 +210,10 @@ fn cached(
 }
 
 /// Builds the helper's [`Command`]: argv, null stdin, piped output, its own
-/// process group when `own_group`, and no registered secret in its environment.
+/// process group when `own_group`, and no registered secret or companion in
+/// its environment. (A variable an `_ENV` companion names is the user's own,
+/// so it is passed on; a helper and an `_ENV` for the same secret are never
+/// both in effect.)
 fn build(argv: &[String], own_group: bool) -> Command {
     let mut command = Command::new(&argv[0]);
     command
