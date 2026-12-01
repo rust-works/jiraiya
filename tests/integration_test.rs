@@ -117,6 +117,40 @@ fn binary_warns_of_an_attribute_a_directive_ignores() {
 }
 
 #[test]
+fn binary_warns_of_attributes_a_block_image_and_attribute_line_ignore() {
+    // Issue #411: the attribute an image does not read, and the value a
+    // paragraph's attribute line cannot read, are `warning:` lines, and what
+    // each does read is kept.
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.md");
+    std::fs::write(
+        &input,
+        "![a](https://example.com/a.png){foo=1 imageHeight=5}\n\npara\n{align=center indent=x}\n",
+    )
+    .unwrap();
+    let output = jiraiya_unlogged()
+        .env_remove("RUST_LOG")
+        .args(["convert", "to-adf", "--compact"])
+        .arg(&input)
+        .output()
+        .expect("failed to run binary");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr,
+        "warning: Ignored `foo=1` on the external image \
+         `![a](https://example.com/a.png){foo=1 imageHeight=5}`, which reads only `type`, \
+         `imageWidth`, `imageHeight`, `width`, `localId`, `layout`, `widthType`, `mode`, `link`, \
+         `mediaLink`, `annotation-id`, `annotation-type`, `border-color` and `border-size`\n\
+         warning: Ignored `indent=x` on the paragraph's attribute line `{align=center indent=x}`, \
+         which reads `indent` only as a whole number\n"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"height\":5"), "{stdout}");
+    assert!(stdout.contains("\"align\":\"center\""), "{stdout}");
+}
+
+#[test]
 fn binary_version_flag_succeeds() {
     let output = jiraiya_unlogged()
         .arg("--version")

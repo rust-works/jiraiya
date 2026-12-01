@@ -1024,6 +1024,9 @@ impl<'a> MarkdownParser<'a> {
             || order.is_some()
             || list_separate;
         if has_attrs {
+            // A line it does not take as attributes stays text, and so loses
+            // nothing.
+            report_ignored_attrs(&attrs, line, block_line_reads(&node.node_type));
             for (key, value) in code_attrs {
                 let node_attrs = node.attrs.get_or_insert_with(|| serde_json::json!({}));
                 node_attrs[key] = value;
@@ -1470,9 +1473,7 @@ impl<'a> MarkdownParser<'a> {
     fn try_image(&mut self) -> Option<AdfNode> {
         let line = self.current_line().trim();
         let (mut node, dropped) = media::parse_media_single_from_line(line)?;
-        if let Some(warning) = dropped {
-            warnings::report(warning);
-        }
+        dropped.report();
         self.advance();
 
         // Check for a trailing :::caption directive
@@ -3268,6 +3269,112 @@ const TABLE_READS: AttrsRead = AttrsRead {
     )
 };
 
+/// What the attribute line under a block reads, with `form` naming it and
+/// `names` the keys: [`block_marks`] and a `localId` under every block, and
+/// more under some ([`MarkdownParser::try_apply_block_attrs`]).
+const fn block_line(form: &'static str, names: &'static [&'static str]) -> AttrsRead {
+    AttrsRead {
+        unusable: |attrs, name, value| match name {
+            "indent" | "order" => value.parse::<u32>().is_err().then_some("as a whole number"),
+            // Its width is read only with the breakout's mode.
+            "breakoutWidth" if attrs.get("breakout").is_none() => Some("with a `breakout`"),
+            "breakoutWidth" => unless_number(value),
+            "wrap" | "hideLineNumbers" => value
+                .parse::<bool>()
+                .is_err()
+                .then_some("as `true` or `false`"),
+            LIST_SEPARATE_ATTR => (value != "separate").then_some("as `list=separate`"),
+            _ => None,
+        },
+        elsewhere: |name, flag| match (name, flag) {
+            ("wrap" | "hideLineNumbers" | "uniqueId", false) => {
+                Some("write it on the line under a code block")
+            }
+            ("order", false) => Some("write it on the line under an ordered list"),
+            (LIST_SEPARATE_ATTR, false) => Some("write it on the line under a list"),
+            _ => None,
+        },
+        ..AttrsRead::keys(form, names)
+    }
+}
+
+/// What the attribute line under any block reads: [`block_marks`] and a
+/// `localId`.
+const BLOCK_LINE_KEYS: &[&str] = &[
+    "align",
+    "indent",
+    "breakout",
+    "breakoutWidth",
+    "fontSize",
+    "localId",
+];
+
+/// What the attribute line under a paragraph reads.
+const PARAGRAPH_LINE_READS: AttrsRead = block_line("paragraph's attribute line", BLOCK_LINE_KEYS);
+
+/// What the attribute line under a heading reads.
+const HEADING_LINE_READS: AttrsRead = block_line("heading's attribute line", BLOCK_LINE_KEYS);
+
+/// What the attribute line under a code block reads ([`code_block_attrs`]).
+const CODE_BLOCK_LINE_READS: AttrsRead = block_line(
+    "code block's attribute line",
+    &[
+        "align",
+        "indent",
+        "breakout",
+        "breakoutWidth",
+        "fontSize",
+        "localId",
+        "wrap",
+        "hideLineNumbers",
+        "uniqueId",
+    ],
+);
+
+/// What the attribute line under an ordered list reads.
+const ORDERED_LIST_LINE_READS: AttrsRead = block_line(
+    "ordered list's attribute line",
+    &[
+        "align",
+        "indent",
+        "breakout",
+        "breakoutWidth",
+        "fontSize",
+        "localId",
+        "order",
+        LIST_SEPARATE_ATTR,
+    ],
+);
+
+/// What the attribute line under a bullet or task list reads.
+const LIST_LINE_READS: AttrsRead = block_line(
+    "list's attribute line",
+    &[
+        "align",
+        "indent",
+        "breakout",
+        "breakoutWidth",
+        "fontSize",
+        "localId",
+        LIST_SEPARATE_ATTR,
+    ],
+);
+
+/// What the attribute line under any other block reads.
+const BLOCK_LINE_READS: AttrsRead = block_line("block's attribute line", BLOCK_LINE_KEYS);
+
+/// What the attribute line under a node of `node_type` reads.
+fn block_line_reads(node_type: &str) -> &'static AttrsRead {
+    match node_type {
+        "paragraph" => &PARAGRAPH_LINE_READS,
+        "heading" => &HEADING_LINE_READS,
+        "codeBlock" => &CODE_BLOCK_LINE_READS,
+        "orderedList" => &ORDERED_LIST_LINE_READS,
+        _ if is_list_node_type(node_type) => &LIST_LINE_READS,
+        _ => &BLOCK_LINE_READS,
+    }
+}
+
 /// What a `:::panel` reads.
 const PANEL_READS: AttrsRead =
     AttrsRead::keys("panel", &["type", "icon", "iconId", "iconText", "color"]);
@@ -3446,7 +3553,13 @@ fn report_ignored_attr(
     } else {
         message.push_str(&format!("reads only {}", read.listed()));
     }
-    if let Some(instead) = (read.elsewhere)(name, flag) {
+    // Only for an attribute the form does not read at all.
+    let instead = if read.names.contains(&name) {
+        None
+    } else {
+        (read.elsewhere)(name, flag)
+    };
+    if let Some(instead) = instead {
         message.push_str(&format!("; for `{name}`, {instead}"));
     }
     warnings::report(message);
@@ -7824,6 +7937,466 @@ g
     #[test]
     fn a_round_trip_of_every_directive_gives_no_ignored_attribute_warning() {
         let doc = markdown_to_adf(EVERY_DIRECTIVE_ATTRIBUTE).unwrap();
+        let (md, warnings) = warnings::collect_sync(|| adf_to_markdown(&doc));
+        let md = md.unwrap();
+        assert!(warnings.is_empty(), "{md}: {warnings:?}");
+        let (back, warnings) = warnings::collect_sync(|| markdown_to_adf(&md));
+        assert_eq!(back.unwrap(), doc, "{md}");
+        assert!(warnings.is_empty(), "{md}: {warnings:?}");
+    }
+
+    /// The attributes a file image reads, as its warnings list them.
+    const FILE_IMAGE_LISTED: &str = "`type`, `id`, `collection`, `occurrenceKey`, `height`, \
+        `width`, `mediaWidth`, `localId`, `layout`, `widthType`, `mode`, `link`, `mediaLink`, \
+        `annotation-id`, `annotation-type`, `border-color` and `border-size`";
+
+    /// The attributes an external image reads, as its warnings list them.
+    const EXTERNAL_IMAGE_LISTED: &str = "`type`, `imageWidth`, `imageHeight`, `width`, \
+        `localId`, `layout`, `widthType`, `mode`, `link`, `mediaLink`, `annotation-id`, \
+        `annotation-type`, `border-color` and `border-size`";
+
+    /// An external image reports each attribute it ignores and each value it
+    /// cannot read, after its title, and keeps those it can
+    /// (rust-works/jiraiya#411).
+    #[test]
+    fn an_external_image_reports_attributes_it_ignores_or_cannot_read() {
+        let line = r#"![a](https://example.com/a.png "t"){foo=1 imageWidth=abc imageHeight=5 type=other bar}"#;
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(line));
+        let doc = doc.unwrap();
+        let media = &doc.content[0].content.as_ref().unwrap()[0];
+        assert_eq!(
+            media.attrs,
+            Some(serde_json::json!({
+                "type": "external",
+                "url": "https://example.com/a.png",
+                "alt": "a",
+                "height": 5,
+            }))
+        );
+        assert_eq!(
+            warnings,
+            [
+                "An image has no title in ADF, so \"t\" is dropped from the image \
+                 https://example.com/a.png"
+                    .to_string(),
+                format!(
+                    "Ignored `foo=1` on the external image `{line}`, which reads only \
+                     {EXTERNAL_IMAGE_LISTED}"
+                ),
+                format!(
+                    "Ignored `imageWidth=abc` on the external image `{line}`, which reads \
+                     `imageWidth` only as a number"
+                ),
+                format!(
+                    "Ignored `type=other` on the external image `{line}`, which reads `type` \
+                     only as `type=external` or `type=file`"
+                ),
+                format!(
+                    "Ignored `bar` on the external image `{line}`, which reads only \
+                     {EXTERNAL_IMAGE_LISTED}"
+                ),
+            ]
+        );
+    }
+
+    /// A file image reports each attribute it ignores and each value it
+    /// cannot read, and keeps those it can (rust-works/jiraiya#411).
+    #[test]
+    fn a_file_image_reports_attributes_it_ignores_or_cannot_read() {
+        let line = "![](){type=external id=i collection=c imageWidth=3 width=w layout=wide \
+                    layout=center annotation-id=x annotation-type=inlineComment \
+                    annotation-type=y}";
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(line));
+        let doc = doc.unwrap();
+        let single = &doc.content[0];
+        assert_eq!(single.attrs, Some(serde_json::json!({"layout": "wide"})));
+        let media = &single.content.as_ref().unwrap()[0];
+        assert_eq!(
+            media.attrs,
+            Some(serde_json::json!({"type": "file", "id": "i", "collection": "c"}))
+        );
+        assert_eq!(media.marks.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            warnings,
+            [
+                format!(
+                    "Ignored `type=external` on the file image `{line}`, which reads `type` only \
+                     as `type=file`"
+                ),
+                format!(
+                    "Ignored `imageWidth=3` on the file image `{line}`, which reads only \
+                     {FILE_IMAGE_LISTED}; for `imageWidth`, write `width` on a file image"
+                ),
+                format!(
+                    "Ignored `width=w` on the file image `{line}`, which reads `width` only as a \
+                     number"
+                ),
+                format!(
+                    "Ignored `layout=center` on the file image `{line}`, which has more `layout` \
+                     values than it reads"
+                ),
+                format!(
+                    "Ignored `annotation-type=y` on the file image `{line}`, which has more \
+                     `annotation-type` values than it reads"
+                ),
+            ]
+        );
+    }
+
+    /// An image's warnings quote it with its alt text shortened, and a linked
+    /// image with its link; each is reported once, wherever the image stands
+    /// (rust-works/jiraiya#411).
+    #[test]
+    fn each_block_image_reports_attributes_it_ignores_once() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "[![a long alt text that keeps going and going](https://example.com/a.png)]\
+                 (https://example.com/p){height=2}",
+                "Ignored `height=2` on the external image `[![a long alt text that keeps goi…]\
+                 (https://example.com/a.png)](https://example.com/p){height=2}`",
+                "; for `height`, write `imageHeight` on an external image",
+            ),
+            (
+                "text\n![a](https://example.com/a.png){mediaWidth=1}",
+                "Ignored `mediaWidth=1` on the external image \
+                 `![a](https://example.com/a.png){mediaWidth=1}`",
+                "; for `mediaWidth`, write `width` on an external image",
+            ),
+            (
+                "- ![a](https://example.com/a.png){collection=c}",
+                "Ignored `collection=c` on the external image \
+                 `![a](https://example.com/a.png){collection=c}`",
+                "; for `collection`, only a file image, one with an `id`, reads it",
+            ),
+            (
+                "![a](https://example.com/a.png){occurrenceKey}",
+                "Ignored `occurrenceKey` on the external image \
+                 `![a](https://example.com/a.png){occurrenceKey}`",
+                "",
+            ),
+        ];
+        for (md, ignored, hint) in cases {
+            let expected = format!("{ignored}, which reads only {EXTERNAL_IMAGE_LISTED}{hint}");
+            assert_eq!(conversion_warnings(md), [expected], "{md}");
+        }
+    }
+
+    /// The attributes a block's attribute line reads, as its warnings list
+    /// them, before those only some blocks read.
+    const BLOCK_LINE_LISTED: &str =
+        "`align`, `indent`, `breakout`, `breakoutWidth`, `fontSize` and `localId`";
+
+    /// A block attribute line reports each attribute it ignores and each value
+    /// it cannot read, and keeps those it can (rust-works/jiraiya#411).
+    #[test]
+    fn a_paragraphs_attribute_line_reports_attributes_it_ignores_or_cannot_read() {
+        let (doc, warnings) =
+            warnings::collect_sync(|| markdown_to_adf("para\n{align=center foo=1 indent=x}"));
+        let doc = doc.unwrap();
+        assert_eq!(doc.content.len(), 1);
+        assert_eq!(
+            doc.content[0].marks,
+            Some(vec![AdfMark::alignment("center")])
+        );
+        let quote = "{align=center foo=1 indent=x}";
+        assert_eq!(
+            warnings,
+            [
+                format!(
+                    "Ignored `foo=1` on the paragraph's attribute line `{quote}`, which reads \
+                     only {BLOCK_LINE_LISTED}"
+                ),
+                format!(
+                    "Ignored `indent=x` on the paragraph's attribute line `{quote}`, which reads \
+                     `indent` only as a whole number"
+                ),
+            ]
+        );
+    }
+
+    /// The attribute line under each kind of block reports what it ignores:
+    /// each case is the JFM, and the attribute, form, quote and reason of each
+    /// warning it gives (rust-works/jiraiya#411).
+    #[test]
+    fn each_blocks_attribute_line_reports_attributes_it_ignores() {
+        /// A warning: the attribute, the form, its quote and the reason.
+        type Warning = (&'static str, &'static str, &'static str, String);
+        let code_listed = "`align`, `indent`, `breakout`, `breakoutWidth`, `fontSize`, \
+                           `localId`, `wrap`, `hideLineNumbers` and `uniqueId`";
+        let list_listed = "`align`, `indent`, `breakout`, `breakoutWidth`, `fontSize`, \
+                           `localId` and `list`";
+        let cases: Vec<(&str, Vec<Warning>)> = vec![
+            (
+                "# h\n{indent=1 breakoutWidth=5 bar}",
+                vec![
+                    (
+                        "breakoutWidth=5",
+                        "heading's attribute line",
+                        "{indent=1 breakoutWidth=5 bar}",
+                        "reads `breakoutWidth` only with a `breakout`".to_string(),
+                    ),
+                    (
+                        "bar",
+                        "heading's attribute line",
+                        "{indent=1 breakoutWidth=5 bar}",
+                        format!("reads only {BLOCK_LINE_LISTED}"),
+                    ),
+                ],
+            ),
+            (
+                "```\nx\n```\n{wrap=yes wrap=true hideLineNumbers=1 uniqueId=u order=2}",
+                vec![
+                    (
+                        "wrap=yes",
+                        "code block's attribute line",
+                        "{wrap=yes wrap=true hideLineNumbers=1 uniqueId=u order=2}",
+                        "reads `wrap` only as `true` or `false`".to_string(),
+                    ),
+                    (
+                        "wrap=true",
+                        "code block's attribute line",
+                        "{wrap=yes wrap=true hideLineNumbers=1 uniqueId=u order=2}",
+                        "has more `wrap` values than it reads".to_string(),
+                    ),
+                    (
+                        "hideLineNumbers=1",
+                        "code block's attribute line",
+                        "{wrap=yes wrap=true hideLineNumbers=1 uniqueId=u order=2}",
+                        "reads `hideLineNumbers` only as `true` or `false`".to_string(),
+                    ),
+                    (
+                        "order=2",
+                        "code block's attribute line",
+                        "{wrap=yes wrap=true hideLineNumbers=1 uniqueId=u order=2}",
+                        format!(
+                            "reads only {code_listed}; for `order`, write it on the line under \
+                             an ordered list"
+                        ),
+                    ),
+                ],
+            ),
+            (
+                "1. a\n{order=x list=other localId=l breakout=wide breakoutWidth=big}",
+                vec![
+                    (
+                        "order=x",
+                        "ordered list's attribute line",
+                        "{order=x list=other localId=l breakout=wide breakoutWidth=big}",
+                        "reads `order` only as a whole number".to_string(),
+                    ),
+                    (
+                        "list=other",
+                        "ordered list's attribute line",
+                        "{order=x list=other localId=l breakout=wide breakoutWidth=big}",
+                        "reads `list` only as `list=separate`".to_string(),
+                    ),
+                    (
+                        "breakoutWidth=big",
+                        "ordered list's attribute line",
+                        "{order=x list=other localId=l breakout=wide breakoutWidth=big}",
+                        "reads `breakoutWidth` only as a number".to_string(),
+                    ),
+                ],
+            ),
+            (
+                "- a\n{localId=l order=1 wrap=true}",
+                vec![
+                    (
+                        "order=1",
+                        "list's attribute line",
+                        "{localId=l order=1 wrap=true}",
+                        format!(
+                            "reads only {list_listed}; for `order`, write it on the line under \
+                             an ordered list"
+                        ),
+                    ),
+                    (
+                        "wrap=true",
+                        "list's attribute line",
+                        "{localId=l order=1 wrap=true}",
+                        format!(
+                            "reads only {list_listed}; for `wrap`, write it on the line under a \
+                             code block"
+                        ),
+                    ),
+                ],
+            ),
+            (
+                "- [ ] a\n{localId=l uniqueId=u}",
+                vec![(
+                    "uniqueId=u",
+                    "list's attribute line",
+                    "{localId=l uniqueId=u}",
+                    format!(
+                        "reads only {list_listed}; for `uniqueId`, write it on the line under a \
+                         code block"
+                    ),
+                )],
+            ),
+            (
+                "> q\n{localId=q list=separate hideLineNumbers}",
+                vec![
+                    (
+                        "list=separate",
+                        "block's attribute line",
+                        "{localId=q list=separate hideLineNumbers}",
+                        format!(
+                            "reads only {BLOCK_LINE_LISTED}; for `list`, write it on the line \
+                             under a list"
+                        ),
+                    ),
+                    (
+                        "hideLineNumbers",
+                        "block's attribute line",
+                        "{localId=q list=separate hideLineNumbers}",
+                        format!("reads only {BLOCK_LINE_LISTED}"),
+                    ),
+                ],
+            ),
+            (
+                "- a\n  {fontSize=small foo=1}",
+                vec![(
+                    "foo=1",
+                    "paragraph's attribute line",
+                    "{fontSize=small foo=1}",
+                    format!("reads only {BLOCK_LINE_LISTED}"),
+                )],
+            ),
+        ];
+        for (md, expected) in cases {
+            let expected: Vec<String> = expected
+                .iter()
+                .map(|(attr, form, quote, why)| {
+                    format!("Ignored `{attr}` on the {form} `{quote}`, which {why}")
+                })
+                .collect();
+            assert_eq!(conversion_warnings(md), expected, "{md}");
+        }
+    }
+
+    /// A `{…}` line none of whose attributes its block can read is text, which
+    /// loses nothing, so it gives no warning (rust-works/jiraiya#411).
+    #[test]
+    fn an_attribute_line_a_block_cannot_read_stays_text_without_a_warning() {
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf("para\n{indent=x}"));
+        let doc = doc.unwrap();
+        assert_eq!(doc.content.len(), 2);
+        assert_eq!(
+            doc.content[1].content.as_ref().unwrap()[0].text.as_deref(),
+            Some("{indent=x}")
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf("para\n{foo=1}"));
+        assert_eq!(doc.unwrap().content.len(), 1);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// A value of each key a block's attribute line reads that it can use,
+    /// but for `list`.
+    const BLOCK_LINE_VALUES: [(&str, &str); 10] = [
+        ("align", "align=center"),
+        ("indent", "indent=1"),
+        ("breakout", "breakout=wide"),
+        ("breakoutWidth", "breakoutWidth=5"),
+        ("fontSize", "fontSize=small"),
+        ("localId", "localId=v"),
+        ("wrap", "wrap=true"),
+        ("hideLineNumbers", "hideLineNumbers=true"),
+        ("uniqueId", "uniqueId=v"),
+        ("order", "order=1"),
+    ];
+
+    /// Each key a block's attribute line reads changes the block it follows,
+    /// so the line's table lists only keys it reads (rust-works/jiraiya#411).
+    #[test]
+    fn each_key_a_blocks_attribute_line_lists_is_read() {
+        let blocks: &[(&str, &AttrsRead)] = &[
+            ("para", &PARAGRAPH_LINE_READS),
+            ("# h", &HEADING_LINE_READS),
+            ("```\nx\n```", &CODE_BLOCK_LINE_READS),
+            ("1. a", &ORDERED_LIST_LINE_READS),
+            ("- a", &LIST_LINE_READS),
+            ("- [ ] a", &LIST_LINE_READS),
+            ("> q", &BLOCK_LINE_READS),
+        ];
+        for (block, read) in blocks {
+            let node_type = markdown_to_adf(block).unwrap().content[0].node_type.clone();
+            assert_eq!(block_line_reads(&node_type).form, read.form, "{block}");
+            for name in read.names {
+                // `list` carries no ADF meaning: it only ends the list.
+                let Some(&(_, attr)) = BLOCK_LINE_VALUES.iter().find(|(key, _)| key == name) else {
+                    continue;
+                };
+                // Another key, so that the line is read without it too.
+                let base = match *name {
+                    "breakoutWidth" => "breakout=wide",
+                    "fontSize" => "localId=x",
+                    _ => "fontSize=small",
+                };
+                let without = markdown_to_adf(&format!("{block}\n{{{base}}}")).unwrap();
+                let (with, warnings) = warnings::collect_sync(|| {
+                    markdown_to_adf(&format!("{block}\n{{{base} {attr}}}"))
+                });
+                assert_ne!(with.unwrap(), without, "{block}: {attr}");
+                assert!(warnings.is_empty(), "{block}: {attr}: {warnings:?}");
+            }
+        }
+    }
+
+    /// JFM with every attribute each block image and each block's attribute
+    /// line reads.
+    const EVERY_BLOCK_ATTRIBUTE: &str = r"![a](https://example.com/a.png){type=external layout=wide widthType=pixel mode=wide width=600 localId=m1 imageWidth=800 imageHeight=600.5 link=https://example.com/l annotation-id=c1 annotation-type=inlineComment annotation-id=c2 border-color=#000000 border-size=2 mediaLink=https://example.com/o}
+
+![b](){type=file id=i collection=c occurrenceKey=k width=800 height=600 mediaWidth=50 localId=m2 layout=center}
+
+[![c](https://example.com/c.png)](https://example.com/p){imageWidth=10}
+
+para
+{align=center fontSize=small localId=p1}
+
+# h
+{indent=1}
+
+```
+x
+```
+{breakout=wide breakoutWidth=1200 wrap=true hideLineNumbers=false uniqueId=u localId=cb}
+
+1. a
+{order=1 list=separate}
+
+1. b
+
+- c
+{localId=bl list=separate}
+
+- [ ] d
+{localId=tl}
+
+> q
+{localId=bq}
+
+- e
+  {fontSize=small}
+";
+
+    /// A block image or attribute line with only attributes it reads gives no
+    /// warning (rust-works/jiraiya#411).
+    #[test]
+    fn attributes_a_block_image_or_line_reads_give_no_ignored_attribute_warning() {
+        assert_eq!(
+            conversion_warnings(EVERY_BLOCK_ATTRIBUTE),
+            Vec::<String>::new()
+        );
+    }
+
+    /// ADF to JFM conversion writes each block image and attribute line with
+    /// only attributes it reads, so a round trip gives no warning
+    /// (rust-works/jiraiya#411).
+    #[test]
+    fn a_round_trip_of_every_block_attribute_gives_no_ignored_attribute_warning() {
+        let doc = markdown_to_adf(EVERY_BLOCK_ATTRIBUTE).unwrap();
         let (md, warnings) = warnings::collect_sync(|| adf_to_markdown(&doc));
         let md = md.unwrap();
         assert!(warnings.is_empty(), "{md}: {warnings:?}");
