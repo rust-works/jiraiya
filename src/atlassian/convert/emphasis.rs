@@ -833,7 +833,12 @@ mod tests {
             (&[("a", "es"), (" b", "e")], "***a** b*"),
             (&[("a", "se"), (" b", "s")], "***a* b**"),
             (&[("a", "se")], "***a***"),
-            (&[("a", "es")], "*__a__*"),
+            (&[("a", "es")], "_**a**_"),
+            // Beside a letter an `_` cannot open or close.
+            (&[("x", ""), ("a", "es")], "x*__a__*"),
+            (&[("a", "es"), ("y", "")], "*__a__*y"),
+            // As Confluence stores `**a *b***`, with italic outside bold.
+            (&[("a ", "s"), ("b", "es")], r"**a\ **_**b**_"),
             (&[("x", ""), ("a", "es"), ("y", "")], "x*__a__*y"),
             (&[("indented", ""), (" bold", "s")], r"indented**\ bold**"),
             (&[("Note: ", "s"), ("text", "")], r"**Note:\ **text"),

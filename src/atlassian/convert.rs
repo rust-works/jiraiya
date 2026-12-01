@@ -5813,9 +5813,9 @@ fn without_repeated_emphasis(node: &AdfNode) -> Cow<'_, AdfNode> {
 /// `**a *b***`, which reads back as it was, rather than `**a *****b***`.  Two
 /// texts with the very same marks stay apart.  Bold is `**` and italic `*`,
 /// except that `_` is used by a pair opening where a `*` one has just closed,
-/// so that the two are not one run (`**a**__b__`), and by a bold that fills an
-/// italic exactly (`*__a__*`), since `***a***` is bold italic the other way
-/// round (rust-works/jiraiya#492).
+/// so that the two are not one run (`**a**__b__`).  Italic that a bold fills
+/// exactly is `_**a**_`, or `*__a__*` where a letter beside it stops an `_`,
+/// since `***a***` is bold italic the other way round (rust-works/jiraiya#492).
 fn render_emphasis_level(
     nodes: &[&AdfNode],
     depth: usize,
@@ -5862,12 +5862,17 @@ fn render_emphasis_level(
             end += 1;
         }
         let strong = mark.mark_type == "strong";
+        let word_follows = nodes.get(end).is_some_and(|n| starts_a_word(n, depth));
         let underscores = match buf.just_closed() {
             // An `_` cannot close before a letter.
-            Some(previous) => {
-                previous == b'*' && !nodes.get(end).is_some_and(|n| starts_a_word(n, depth))
+            Some(previous) => previous == b'*' && !word_follows,
+            // Bold filling italic takes the other character.
+            None if strong => around == Some("*") && i == 0 && end == nodes.len(),
+            // Italic that bold fills takes `_`, which cannot be beside a
+            // letter.
+            None => {
+                !word_follows && !buf.ends_in_a_word() && is_filled_by_bold(&nodes[i..end], depth)
             }
-            None => strong && around == Some("em") && i == 0 && end == nodes.len(),
         };
         let delimiter = match (strong, underscores) {
             (true, false) => "**",
@@ -5876,10 +5881,24 @@ fn render_emphasis_level(
             (false, true) => "_",
         };
         buf.emphasis(delimiter, true);
-        render_emphasis_level(&nodes[i..end], depth + 1, Some(&mark.mark_type), buf, opts);
+        // Only italic's delimiter matters to what is inside it.
+        let inside = (!strong).then_some(delimiter);
+        render_emphasis_level(&nodes[i..end], depth + 1, inside, buf, opts);
         buf.emphasis(delimiter, false);
         i = end;
     }
+}
+
+/// Whether all of `nodes`, which share the mark at `depth`, are inside one
+/// bold pair within it.
+fn is_filled_by_bold(nodes: &[&AdfNode], depth: usize) -> bool {
+    nodes.iter().enumerate().all(|(at, node)| {
+        leading_emphasis(node, depth + 1).is_some_and(|mark| mark.mark_type == "strong")
+            // Two texts with the same marks get a pair each.
+            && (at == 0
+                || node.marks != nodes[at - 1].marks
+                || leading_emphasis(node, depth + 2).is_some())
+    })
 }
 
 /// Whether a node is written as a letter or digit when the marks before

@@ -1309,8 +1309,8 @@ reads back as it was, it also:
 - escapes a space or punctuation character at the edge of the text
   (`**Note:\ **text`);
 - writes a pair with `_` instead, where a `*` pair would run into the one
-  before it (`**a**__b__`) or would pair wrongly, and for bold directly inside
-  italic (`*__a__*`);
+  before it (`**a**__b__`) or would pair wrongly, and one of the two for italic
+  holding only bold (`_**a**_`, or `*__a__*` beside a letter);
 - escapes a letter beside an `_` pair that must open or close next to it; and
 - where nothing else will do, writes the empty span `[]{underline}`, which adds
   nothing, beside a delimiter. This takes formatting that changes several times
