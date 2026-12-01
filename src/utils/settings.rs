@@ -15,10 +15,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 
 use crate::utils::env::{EnvSource, SecretKeys, SecretSources, SystemEnv};
@@ -422,6 +423,73 @@ fn describe_parse_error(error: &serde_json::Error) -> String {
     }
 }
 
+/// The text of the settings file at `path`, or `None` when there is no file.
+///
+/// Only "not found" is no file (rust-works/jiraiya#588). A file that cannot be
+/// read, or whose existence cannot be told (a directory that cannot be
+/// searched, a loop of symbolic links), is an error, and so is a symbolic link
+/// on the way that leads nowhere: something was set up there. The error never
+/// quotes the file.
+fn read_settings_file(path: &Path) -> Result<Option<String>> {
+    // One read, with no existence check before it that could disagree.
+    let error = match fs::read_to_string(path) {
+        Ok(content) => return Ok(Some(content)),
+        Err(error) => error,
+    };
+    let error = if error.kind() == io::ErrorKind::NotFound {
+        let Some(link) = dangling_link(path) else {
+            return Ok(None);
+        };
+        anyhow!(
+            "{} is a symbolic link to something that does not exist",
+            link.display()
+        )
+    } else {
+        error.into()
+    };
+    Err(error.context(format!("Failed to read settings file: {}", path.display())))
+}
+
+/// The symbolic link that makes `path`, which was not found, lead nowhere: the
+/// deepest entry on the way to it that exists, when that is a link whose target
+/// does not.
+fn dangling_link(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .find(|entry| entry.symlink_metadata().is_ok())
+        .filter(|entry| entry.is_symlink() && !entry.exists())
+}
+
+/// Whether the text of a settings file that does not parse may configure the
+/// MCP tool selection: it mentions a selection key
+/// ([`MCP_TOOL_SELECTION_KEYS`]) or a likely misspelling of one, in any case
+/// and however it is quoted. The text is not JSON, so it cannot be searched by
+/// key.
+fn may_select_tools(content: &str) -> bool {
+    let folded: String = content
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    [
+        "readonly",
+        "toolset",
+        "enabledtool",
+        "disabledtool",
+        "allowedtool",
+        "allowtool",
+        "deniedtool",
+        "denytool",
+        "blockedtool",
+    ]
+    .iter()
+    .any(|name| folded.contains(name))
+}
+
+/// Why the MCP server does not start over a `settings.json` it cannot read.
+const UNREADABLE_SETTINGS: &str =
+    "settings.json cannot be read, so the MCP tool selection it may configure is unknown and \
+     the server does not start";
+
 /// Whether `key` is a registered secret, so it has a `_FILE` companion.
 fn is_secret_env_var(key: &str) -> bool {
     secret_env::SECRET_ENV_VARS.contains(&key)
@@ -499,65 +567,108 @@ impl Settings {
         }
     }
 
-    /// Loads just the [`mcp`](McpSettings) section, warning and falling back
-    /// to its defaults when the settings file is absent or unreadable — so
-    /// the MCP server always boots even with a malformed `settings.json`
-    /// (issue #620), same warn-then-default contract as
-    /// [`Self::load_or_warn_default`] (issue #1744).
+    /// Loads just the [`mcp`](McpSettings) section, with the same
+    /// warn-then-default contract as [`Self::load_or_warn_default`] (issue
+    /// #1744): for a setting a running server reads again, such as the
+    /// response cap. The server starts through [`Self::load_mcp_checked`].
     pub fn load_mcp() -> McpSettings {
         Self::load_or_warn_default().mcp
     }
 
-    /// Loads the [`mcp`](McpSettings) section for the MCP server: as
-    /// [`Self::load_mcp`] does, except that a `settings.json` that cannot be
-    /// loaded and names a tool-selection key ([`MCP_TOOL_SELECTION_KEYS`]) is
-    /// an error rather than defaults (rust-works/jiraiya#441). The server would
-    /// otherwise start with every tool exposed, the opposite of what the file
-    /// asks for.
+    /// Loads the [`mcp`](McpSettings) section for the MCP server, which must
+    /// not start with more tools exposed than `settings.json` asks for.
     ///
-    /// With the defaults comes why the file was ignored. Nothing is logged
-    /// here, because the server calls this before it installs tracing (the log
-    /// level is in the file): pass the failure to
+    /// A missing file gives the defaults. A file that does not parse also
+    /// does, unless it mentions a tool-selection key
+    /// ([`MCP_TOOL_SELECTION_KEYS`]) or a likely misspelling of one
+    /// (rust-works/jiraiya#441). With those defaults comes why the file was
+    /// ignored. Nothing is logged here, because the server calls this before it
+    /// installs tracing (the log level is in the file): pass the failure to
     /// [`Self::warn_bootstrap_failure`] afterwards (rust-works/jiraiya#522).
     ///
     /// # Errors
     ///
-    /// As described above.
+    /// When what the file selects cannot be known (rust-works/jiraiya#588):
+    /// there is no home directory to find it in; it exists, or may exist, and
+    /// cannot be read; or it is not UTF-8 text. Also when it does not parse and
+    /// may select tools, and when an `env` map sets a `JIRAIYA_MCP_*`
+    /// variable, which the server does not read from the file.
     pub fn load_mcp_checked() -> Result<(McpSettings, Option<String>)> {
         Self::load_mcp_checked_at(Self::get_settings_path())
     }
 
-    /// [`Self::load_mcp_checked`] for the settings path `path` resolved to:
-    /// with no home directory, there is no file to read, so the defaults.
+    /// [`Self::load_mcp_checked`] for the settings path `path` resolved to.
     fn load_mcp_checked_at(path: Result<PathBuf>) -> Result<(McpSettings, Option<String>)> {
-        match path {
-            Ok(path) => Self::load_mcp_checked_from(&path),
-            Err(e) => Ok((McpSettings::default(), Some(format!("{e:#}")))),
-        }
+        let path = path.context(
+            "settings.json cannot be looked for, so the MCP tool selection it may configure is \
+             unknown and the server does not start; set HOME",
+        )?;
+        Self::load_mcp_checked_from(&path)
     }
 
     /// [`Self::load_mcp_checked`] for the settings file at `path`.
     ///
     /// # Errors
     ///
-    /// When the file cannot be loaded and names a tool-selection key.
+    /// As for [`Self::load_mcp_checked`], a missing home directory apart.
     pub fn load_mcp_checked_from(path: &Path) -> Result<(McpSettings, Option<String>)> {
-        match Self::load_from_path(path) {
-            Ok(settings) => Ok((settings.mcp, None)),
-            Err(e) => {
-                let text = fs::read_to_string(path).unwrap_or_default();
-                if MCP_TOOL_SELECTION_KEYS
-                    .iter()
-                    .any(|key| text.contains(&format!("\"{key}\"")))
-                {
-                    return Err(e.context(
-                        "settings.json configures the MCP tool selection but cannot be \
-                         loaded, so the server does not start",
-                    ));
-                }
-                Ok((McpSettings::default(), Some(format!("{e:#}"))))
-            }
+        let Some(content) = read_settings_file(path).context(UNREADABLE_SETTINGS)? else {
+            return Ok((McpSettings::default(), None));
+        };
+        // JSON has no NUL byte. UTF-16 and UTF-32 text does, between the
+        // letters of the key names the search below looks for.
+        if content.contains('\0') {
+            return Err(anyhow!(
+                "{} contains NUL bytes, so it is not UTF-8 text",
+                path.display()
+            )
+            .context(UNREADABLE_SETTINGS));
         }
+        match Self::parse(path, &content) {
+            Ok(settings) => {
+                settings.refuse_mcp_variables_in_env_maps()?;
+                Ok((settings.mcp, None))
+            }
+            Err(e) if may_select_tools(&content) => Err(e.context(
+                "settings.json configures the MCP tool selection but cannot be loaded, so the \
+                 server does not start",
+            )),
+            Err(e) => Ok((McpSettings::default(), Some(format!("{e:#}")))),
+        }
+    }
+
+    /// Refuses a `JIRAIYA_MCP_*` variable set in an `env` map, the base one or
+    /// a profile's. The server reads its tool selection from the `mcp` section
+    /// and its own environment only, so a restriction written there would have
+    /// no effect (rust-works/jiraiya#588). A blank value counts as unset.
+    fn refuse_mcp_variables_in_env_maps(&self) -> Result<()> {
+        let profiles = self.profiles.values().map(|profile| &profile.env);
+        // The least name, so the same file always gives the same error.
+        let Some(found) = std::iter::once(&self.env)
+            .chain(profiles)
+            .flatten()
+            .filter(|(_, value)| !value.trim().is_empty())
+            .map(|(key, _)| key.to_ascii_uppercase())
+            .filter(|key| key.starts_with("JIRAIYA_MCP_"))
+            .min()
+        else {
+            return Ok(());
+        };
+        // Only a selection variable's own name is repeated: it is ours, not
+        // something read from the file.
+        let (variable, setting) = MCP_TOOL_SELECTION_KEYS
+            .iter()
+            .map(|key| (format!("JIRAIYA_MCP_{}", key.to_ascii_uppercase()), *key))
+            .find(|(variable, _)| *variable == found)
+            .map_or_else(
+                || ("a JIRAIYA_MCP_ variable".to_string(), "section".to_string()),
+                |(variable, key)| (variable, format!("{key} setting")),
+            );
+        Err(anyhow!(
+            "settings.json sets {variable} in an env map, where the server does not read it, so \
+             the server does not start; use the mcp {setting} instead, or set the variable in \
+             the MCP client's env block"
+        ))
     }
 
     /// Records a bootstrap settings failure after tracing has been installed.
@@ -570,22 +681,21 @@ impl Settings {
     ///
     /// # Errors
     ///
-    /// When the file exists but cannot be read or parsed. The error names the
-    /// file and where the problem is, never any of its contents, which hold
-    /// credentials.
+    /// When the file exists, or its existence cannot be told, and it cannot be
+    /// read or parsed; a symbolic link that leads nowhere is such a file
+    /// (rust-works/jiraiya#588). The error names the file and where the problem
+    /// is, never any of its contents, which hold credentials.
     pub fn load_from_path<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-
-        // If file doesn't exist, return default settings
-        if !path.exists() {
-            return Ok(Self::default());
+        match read_settings_file(path)? {
+            Some(content) => Self::parse(path, &content),
+            None => Ok(Self::default()),
         }
+    }
 
-        // Read and parse the settings file
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read settings file: {}", path.display()))?;
-
-        serde_json::from_str::<Self>(&content)
+    /// Parses `content`, the text of the settings file at `path`.
+    fn parse(path: &Path, content: &str) -> Result<Self> {
+        serde_json::from_str::<Self>(content)
             .map_err(|e| anyhow::Error::msg(describe_parse_error(&e)))
             .with_context(|| format!("Failed to parse settings file: {}", path.display()))
     }
@@ -805,7 +915,8 @@ impl Settings {
         vars: &[(&str, &str)],
         remove: &[&str],
     ) -> Result<()> {
-        let mut settings_value = read_or_default_settings(path)?;
+        let mut settings_value =
+            read_settings_value(path)?.unwrap_or_else(|| serde_json::json!({}));
 
         let env = ensure_env_object(&mut settings_value, profile)?;
         refuse_secret_commands(env, vars.iter().map(|(key, _)| *key), profile)?;
@@ -858,10 +969,9 @@ impl Settings {
                 );
             }
         }
-        if !path.exists() {
+        let Some(mut settings_value) = read_settings_value(path)? else {
             return Ok(());
-        }
-        let mut settings_value = read_or_default_settings(path)?;
+        };
         match env_object_mut(&mut settings_value, profile) {
             Some(env) => refuse_secret_commands(env, keys.iter().copied(), profile),
             None => Ok(()),
@@ -885,10 +995,9 @@ impl Settings {
     /// exist, the targeted map was absent, or it contained none of the keys
     /// (the file is left untouched).
     pub fn remove_env_vars_in(path: &Path, profile: Option<&str>, keys: &[&str]) -> Result<bool> {
-        if !path.exists() {
+        let Some(mut settings_value) = read_settings_value(path)? else {
             return Ok(false);
-        }
-        let mut settings_value = read_or_default_settings(path)?;
+        };
 
         let mut removed = false;
         if let Some(env) = env_object_mut(&mut settings_value, profile) {
@@ -1006,16 +1115,15 @@ fn object_at_mut<'a>(
 }
 
 /// Reads and parses the settings file at `path` as a generic JSON value
-/// (preserving unknown fields), or returns `{}` when the file does not exist.
-fn read_or_default_settings(path: &Path) -> Result<serde_json::Value> {
-    if path.exists() {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        serde_json::from_str(&content)
-            .with_context(|| format!("Failed to parse {}", path.display()))
-    } else {
-        Ok(serde_json::json!({}))
-    }
+/// (preserving unknown fields), or `None` when there is no file, as
+/// [`read_settings_file`] decides it.
+fn read_settings_value(path: &Path) -> Result<Option<serde_json::Value>> {
+    read_settings_file(path)?
+        .map(|content| {
+            serde_json::from_str(&content)
+                .with_context(|| format!("Failed to parse {}", path.display()))
+        })
+        .transpose()
 }
 
 /// The single hardened write site for the settings file: creates the parent
@@ -2241,11 +2349,302 @@ mod tests {
     }
 
     #[test]
-    fn load_mcp_checked_without_a_home_directory_is_the_defaults() {
-        let (settings, failure) =
-            Settings::load_mcp_checked_at(Err(anyhow::anyhow!("no home directory"))).unwrap();
-        assert!(settings.read_only.is_none() && settings.other.is_empty());
-        assert_eq!(failure.as_deref(), Some("no home directory"));
+    fn load_mcp_checked_without_a_home_directory_is_an_error() {
+        let err =
+            Settings::load_mcp_checked_at(Err(anyhow::anyhow!("no home directory"))).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.starts_with("settings.json cannot be looked for")
+                && message.contains("set HOME")
+                && message.ends_with("no home directory"),
+            "{message}"
+        );
+
+        // With one, the path is read.
+        let (_tmp, path) = temp_settings_path();
+        let (settings, failure) = Settings::load_mcp_checked_at(Ok(path)).unwrap();
+        assert!(settings.read_only.is_none() && failure.is_none());
+    }
+
+    /// rust-works/jiraiya#588: only a path that leads to nothing is a missing
+    /// file, which every reader and writer takes as empty settings.
+    #[test]
+    fn a_settings_file_is_missing_only_when_nothing_is_there() {
+        let tmp = TempDir::new().unwrap();
+        // No home directory on disk, no `.jiraiya`, and an empty one.
+        let nowhere = tmp.path().join("no-home/.jiraiya/settings.json");
+        let no_dir = tmp.path().join(".jiraiya/settings.json");
+        let empty = tmp.path().join("empty/.jiraiya/settings.json");
+        fs::create_dir_all(empty.parent().unwrap()).unwrap();
+        let mut paths = vec![nowhere, no_dir, empty];
+        // A link that leads to a directory with no settings file in it.
+        #[cfg(unix)]
+        {
+            let linked = tmp.path().join("linked");
+            std::os::unix::fs::symlink(tmp.path().join("empty/.jiraiya"), &linked).unwrap();
+            paths.push(linked.join("settings.json"));
+        }
+        for path in paths {
+            assert!(read_settings_file(&path).unwrap().is_none(), "{path:?}");
+            assert!(Settings::load_from_path(&path).unwrap().env.is_empty());
+            let (mcp, failure) = Settings::load_mcp_checked_from(&path).unwrap();
+            assert!(mcp.read_only.is_none() && failure.is_none(), "{path:?}");
+            assert!(!Settings::remove_env_vars(&path, &["ATLASSIAN_API_TOKEN"]).unwrap());
+            Settings::ensure_secrets_replaceable(
+                &path,
+                None,
+                &["ATLASSIAN_API_TOKEN"],
+                &MapEnv::new(),
+            )
+            .unwrap();
+        }
+    }
+
+    /// Takes every permission from a path until dropped, so that the temporary
+    /// directory can still be removed.
+    #[cfg(unix)]
+    struct Locked(std::path::PathBuf, fs::Permissions);
+
+    #[cfg(unix)]
+    impl Locked {
+        /// `None` when the path can still be opened, as it can by root.
+        fn new(path: &Path) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = Self(
+                path.to_path_buf(),
+                fs::metadata(path).unwrap().permissions(),
+            );
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            fs::File::open(path).is_err().then_some(locked)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, self.1.clone());
+        }
+    }
+
+    /// Asserts that every reader and writer of the settings file at `path`
+    /// fails, naming the file and `reason` and quoting nothing in it
+    /// (rust-works/jiraiya#588).
+    #[cfg(unix)]
+    fn assert_unreadable(case: &str, path: &Path, reason: &str) {
+        let token = "ATLASSIAN_API_TOKEN";
+        let errors = [
+            Settings::load_from_path(path).map(drop).unwrap_err(),
+            Settings::load_mcp_checked_from(path).map(drop).unwrap_err(),
+            Settings::upsert_env_vars(path, &[(token, "new")]).unwrap_err(),
+            Settings::remove_env_vars(path, &[token])
+                .map(drop)
+                .unwrap_err(),
+            Settings::ensure_secrets_replaceable(path, None, &[token], &MapEnv::new()).unwrap_err(),
+        ];
+        for error in &errors {
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(&format!("Failed to read settings file: {}", path.display()))
+                    && message.contains(reason),
+                "{case}: {message}"
+            );
+            assert!(!message.contains("sekrit"), "{case}: {message}");
+        }
+        assert!(
+            errors[1].to_string().starts_with(UNREADABLE_SETTINGS),
+            "{case}: {:#}",
+            errors[1]
+        );
+    }
+
+    /// rust-works/jiraiya#588: a settings file that exists, or may exist, and
+    /// cannot be read is never taken for a missing one.
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_an_error() {
+        use std::os::unix::fs::symlink;
+
+        let selection = r#"{ "mcp": { "read_only": true }, "env": { "K": "sekrit" } }"#;
+        // A home directory under a temporary one, holding a settings file.
+        let home = || {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            let path = home.join(".jiraiya/settings.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, selection).unwrap();
+            (tmp, home, path)
+        };
+
+        // The file, its directory and the home directory without permissions.
+        for depth in 0..3 {
+            let (_tmp, _home, path) = home();
+            let target = path.ancestors().nth(depth).unwrap();
+            if let Some(_locked) = Locked::new(target) {
+                assert_unreadable(&format!("locked {depth}"), &path, "Permission denied");
+            }
+        }
+
+        let (_tmp, _home, path) = home();
+        fs::write(
+            &path,
+            b"{\"mcp\":{\"read_only\":true},\"x\":\"sekrit\xff\"}",
+        )
+        .unwrap();
+        assert_unreadable("not UTF-8", &path, "valid UTF-8");
+
+        let (_tmp, _home, path) = home();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_unreadable("a directory", &path, "directory");
+
+        let (_tmp, _home, path) = home();
+        let dir = path.parent().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        fs::write(dir, "sekrit").unwrap();
+        assert_unreadable("a file for a directory", &path, "Not a directory");
+
+        let (_tmp, _home, path) = home();
+        fs::remove_file(&path).unwrap();
+        symlink("settings.json", &path).unwrap();
+        assert_unreadable("a loop", &path, "symbolic links");
+
+        // A link that leads nowhere: the file, its directory, the home
+        // directory, and the end of a chain of links. The error names the
+        // link, and nothing is written through it.
+        for depth in 0..3 {
+            let (tmp, _home, path) = home();
+            let link = path.ancestors().nth(depth).unwrap();
+            let gone = tmp.path().join("gone");
+            fs::rename(link, tmp.path().join("moved")).unwrap();
+            symlink(&gone, link).unwrap();
+            let reason = format!(
+                "{} is a symbolic link to something that does not exist",
+                link.display()
+            );
+            assert_unreadable(&format!("dangling {depth}"), &path, &reason);
+            assert!(!gone.exists(), "{depth}");
+        }
+        let (tmp, _home, path) = home();
+        fs::remove_file(&path).unwrap();
+        let middle = tmp.path().join("middle");
+        symlink(tmp.path().join("gone"), &middle).unwrap();
+        symlink(&middle, &path).unwrap();
+        assert_unreadable("a chain", &path, "does not exist");
+    }
+
+    /// rust-works/jiraiya#588: UTF-16 without a byte order mark is valid UTF-8
+    /// with NUL bytes between the letters, which would hide a key name.
+    #[test]
+    fn load_mcp_checked_refuses_a_file_with_nul_bytes() {
+        let (_tmp, path) = temp_settings_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let utf16: Vec<u8> = r#"{"mcp":{"read_only":true},"x":"sekrit"}"#
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(&path, utf16).unwrap();
+        let message = format!("{:#}", Settings::load_mcp_checked_from(&path).unwrap_err());
+        assert!(
+            message.starts_with(UNREADABLE_SETTINGS)
+                && message.contains(&format!("{} contains NUL bytes", path.display())),
+            "{message}"
+        );
+        assert!(!message.contains("sekrit"), "{message}");
+    }
+
+    /// rust-works/jiraiya#588: in a file that does not parse, a selection key
+    /// stops the server however it is written; without one, the file is
+    /// ignored as before.
+    #[test]
+    fn load_mcp_checked_refuses_a_broken_file_that_may_select_tools() {
+        let (_tmp, path) = temp_settings_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for content in [
+            "{'mcp':{'read_only':true}}",
+            "{mcp: {toolsets: []}}",
+            r#"{"mcp":{"readonly":true,}}"#,
+            r#"{"mcp":{"READ-ONLY":true,}}"#,
+            r#"{"mcp":{"read only":true,}}"#,
+            r#"{"mcp":{"toolset":[],}}"#,
+            r#"{"mcp":{"enabledTools":[],}}"#,
+            r#"{"mcp":{"disabled_tools":[],}}"#,
+            r#"{"mcp":{"allowed_tools":[],}}"#,
+            r#"{"mcp":{"allow_tools":[],}}"#,
+            r#"{"mcp":{"denied_tools":[],}}"#,
+            r#"{"mcp":{"deny_tools":[],}}"#,
+            r#"{"mcp":{"blocked_tools":[],}}"#,
+            r#"{"env":{"JIRAIYA_MCP_READ_ONLY":"1",}}"#,
+        ] {
+            fs::write(&path, content).unwrap();
+            let err = Settings::load_mcp_checked_from(&path).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("settings.json configures the MCP tool selection"),
+                "{content}: {err:#}"
+            );
+        }
+        for content in [
+            "",
+            r#"{"mcp":{"read_on"#,
+            r#"{"mcp":{"log_level":"info",}}"#,
+            r#"{"env":{"ATLASSIAN_API_TOKEN":"sekrit",}}"#,
+        ] {
+            fs::write(&path, content).unwrap();
+            let (settings, failure) = Settings::load_mcp_checked_from(&path).unwrap();
+            assert!(settings.read_only.is_none(), "{content}");
+            let failure = failure.unwrap();
+            assert!(
+                failure.starts_with("Failed to parse settings file: ")
+                    && !failure.contains("sekrit"),
+                "{content}: {failure}"
+            );
+        }
+    }
+
+    /// rust-works/jiraiya#588: the server does not read its selection from an
+    /// `env` map, so one that sets it stops the server, naming no more of the
+    /// file than a variable of ours.
+    #[test]
+    fn load_mcp_checked_refuses_a_selection_variable_in_an_env_map() {
+        let (_tmp, path) = temp_settings_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (content, named) in [
+            (
+                r#"{"env":{"JIRAIYA_MCP_READ_ONLY":"sekrit"}}"#,
+                "sets JIRAIYA_MCP_READ_ONLY in an env map, where the server does not read it, \
+                 so the server does not start; use the mcp read_only setting instead",
+            ),
+            (
+                r#"{"profiles":{"sekrit":{"env":{"jiraiya_mcp_toolsets":"log"}}}}"#,
+                "sets JIRAIYA_MCP_TOOLSETS in an env map",
+            ),
+            (
+                r#"{"env":{"JIRAIYA_MCP_SEKRIT":"1"}}"#,
+                "sets a JIRAIYA_MCP_ variable in an env map, where the server does not read \
+                 it, so the server does not start; use the mcp section instead",
+            ),
+            // Two of them: always the same one is named.
+            (
+                r#"{"env":{"JIRAIYA_MCP_TOOLSETS":"log"},
+                    "profiles":{"a":{"env":{"JIRAIYA_MCP_DISABLED_TOOLS":"x"}}}}"#,
+                "sets JIRAIYA_MCP_DISABLED_TOOLS in an env map",
+            ),
+        ] {
+            fs::write(&path, content).unwrap();
+            let message = format!("{:#}", Settings::load_mcp_checked_from(&path).unwrap_err());
+            assert!(message.contains(named), "{content}: {message}");
+            assert!(!message.to_lowercase().contains("sekrit"), "{message}");
+            // Only the server refuses it: the CLI loads the file as before.
+            Settings::load_from_path(&path).unwrap();
+        }
+        // A blank value counts as unset, and other variables are no selection.
+        fs::write(
+            &path,
+            r#"{"env":{"JIRAIYA_MCP_READ_ONLY":" ","JIRAIYA_PROFILE":"x"}}"#,
+        )
+        .unwrap();
+        let (_, failure) = Settings::load_mcp_checked_from(&path).unwrap();
+        assert_eq!(failure, None);
     }
 
     #[test]
