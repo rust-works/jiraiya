@@ -77,7 +77,8 @@ pub struct WriteCommand {
     /// custom field takes an account ID (a list of them for a multi-user
     /// field), never a display name. A version picker takes a version's
     /// name or ID (sent as `{"id": ...}`); a name its edit screen does not
-    /// list is refused. An empty VALUE clears the field.
+    /// list is refused, and an unlisted numeric ID is sent for JIRA to judge.
+    /// An empty VALUE clears the field.
     /// Overrides values
     /// from the frontmatter `custom_fields:` map for the same name. Setting
     /// the description this way needs `--no-content` (or no FILE), since a

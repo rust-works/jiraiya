@@ -99,8 +99,9 @@ pub struct CreateCommand {
     /// NAME resolves against the project + issue-type create screen: a
     /// `customfield_<digits>` id matches first, otherwise the display name.
     /// The field must be on the create screen or the command errors listing
-    /// the accepted fields; for option fields and version pickers a value
-    /// outside the allowed set is rejected up front. Run `jiraiya jira project create-meta`
+    /// the accepted fields; for option fields a value outside the allowed set
+    /// is rejected up front, and for a version picker a name the screen does
+    /// not list (an unlisted numeric ID is sent for JIRA to judge). Run `jiraiya jira project create-meta`
     /// to list accepted fields, their types, and allowed values. Overrides the
     /// frontmatter `custom_fields:` entry of the same name. Setting the
     /// description this way needs an empty body, since the body is the

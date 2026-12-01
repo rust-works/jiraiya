@@ -427,12 +427,14 @@ fn scalar_to_api_value(
 /// in any case) or an ID names among those the screen lists
 /// ([`EditMetaField::allowed_options`]).
 ///
-/// The value is text, a number, or a mapping with an `id` or a `name` (a read
-/// of the issue gives the whole version, which has both; the `id` decides).
-/// Null or empty text clears the field. A name the screen does not list is
-/// refused, naming the versions it does. An all-digit ID it does not list is
-/// sent as written, for Jira to judge: the meta can leave out archived
-/// versions.
+/// The value is text, a number, or a mapping with an `id` or a `name`. A
+/// read of the issue gives the whole version, which has both: its `name`
+/// decides when the screen lists that name, so an edited name, or a document
+/// read in another project, names the version meant; otherwise its `id` does,
+/// as for a version renamed since the read. Null or empty text clears the
+/// field. A name the screen does not list is refused, naming the versions it
+/// does. An all-digit ID it does not list is sent as written, for Jira to
+/// judge: the meta can leave out archived versions.
 fn version_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
@@ -455,12 +457,20 @@ fn version_value(
     let given = match (&mapping, value) {
         (Some(mapping), _) => {
             let entry = |key: &str| mapping.get(key).and_then(text).filter(|s| !s.is_empty());
-            entry("id").or_else(|| entry("name")).ok_or_else(|| {
-                anyhow!(
-                    "expected a version's name or ID, or a mapping with an `id` or a `name`,                      for version field '{}'",
+            match (entry("id"), entry("name")) {
+                (Some(version), Some(name)) => {
+                    return match pick_option(&name, &field.allowed_options) {
+                        Ok(named) => Ok(serde_json::json!({ "id": named })),
+                        Err(_) => version_id(&version, field, id),
+                    };
+                }
+                (Some(given), None) | (None, Some(given)) => given,
+                (None, None) => bail!(
+                    "expected a version's name or ID, or a mapping with an `id` or a `name`, \
+                     for version field '{}'",
                     field.name
-                )
-            })?
+                ),
+            }
         }
         (None, Y::Null) => return Ok(serde_json::Value::Null),
         (None, other) => text(other).ok_or_else(|| {
@@ -473,6 +483,12 @@ fn version_value(
     if given.is_empty() {
         return Ok(serde_json::Value::Null);
     }
+    version_id(&given, field, id)
+}
+
+/// `{"id": ...}` for the version `given` (a name or an ID) names among those
+/// the screen lists; see [`version_value`].
+fn version_id(given: &str, field: &EditMetaField, id: &str) -> Result<serde_json::Value> {
     let options = &field.allowed_options;
     let digits = given.bytes().all(|b| b.is_ascii_digit());
     let listed = options.iter().any(|o| o.id == given || o.name == given);
@@ -486,7 +502,7 @@ fn version_value(
             field.name
         );
     }
-    let version = pick_option(&given, options)
+    let version = pick_option(given, options)
         .with_context(|| format!("Field '{}' ({id}) takes one of its versions", field.name))?;
     Ok(serde_json::json!({ "id": version }))
 }
@@ -3149,13 +3165,32 @@ content:
         let meta = version_meta(&[("10200", "1.0"), ("10201", "2.0")]);
         let id =
             |yaml: &str| resolve_version(&meta, serde_norway::from_str(yaml).unwrap()).unwrap();
-        // A read gives the whole version; its ID decides.
+        // A read gives the whole version.
         assert_eq!(
             id(
                 "{self: 'https://example.atlassian.net/rest/api/3/version/10201', id: '10201', \
-                name: '1.0', archived: false, released: false}"
+                name: '2.0', archived: false, released: false}"
             ),
             serde_json::json!({"id": "10201"})
+        );
+        // An edited name, or a read from another project whose ID this screen
+        // does not list, names the version meant.
+        assert_eq!(
+            id("{id: '10201', name: '1.0'}"),
+            serde_json::json!({"id": "10200"})
+        );
+        assert_eq!(
+            id("{id: '20007', name: '2.0'}"),
+            serde_json::json!({"id": "10201"})
+        );
+        // A name the screen does not list (renamed since the read) leaves the ID.
+        assert_eq!(
+            id("{id: '10200', name: 'old'}"),
+            serde_json::json!({"id": "10200"})
+        );
+        assert_eq!(
+            id("{id: '20007', name: 'old'}"),
+            serde_json::json!({"id": "20007"})
         );
         assert_eq!(id("{id: 10200}"), serde_json::json!({"id": "10200"}));
         assert_eq!(id("{name: '2.0'}"), serde_json::json!({"id": "10201"}));
@@ -3166,7 +3201,15 @@ content:
         );
         let err = resolve_version(&meta, serde_norway::from_str("{key: x}").unwrap()).unwrap_err();
         assert!(
-            format!("{err:#}").contains("a mapping with an `id` or a `name`"),
+            format!("{err:#}")
+                .contains("a mapping with an `id` or a `name`, for version field 'Target version'"),
+            "{err:#}"
+        );
+        // Neither the name nor the ID names a version the screen lists.
+        let err = resolve_version(&meta, serde_norway::from_str("{id: x, name: y}").unwrap())
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"x\" is not one of its options"),
             "{err:#}"
         );
     }
