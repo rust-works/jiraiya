@@ -14,6 +14,7 @@ use crate::cli::atlassian::helpers::{
     create_client, issue_fields_value, output_text, run_read, run_read_jira_with_fields,
 };
 use crate::cli::atlassian::pasted_url;
+use crate::cli::atlassian::web::{self, WebArgs};
 
 /// Fetches one or more JIRA issues and outputs them as JFM markdown or ADF
 /// JSON.
@@ -40,26 +41,30 @@ pub struct ReadCommand {
     pub keys: Vec<String>,
 
     /// Output file (writes to stdout if omitted).
-    #[arg(long = "out-file", value_name = "PATH")]
+    #[arg(long = "out-file", value_name = "PATH", conflicts_with = "web")]
     pub out_file: Option<String>,
 
     /// Deprecated: use `--out-file` instead.
-    #[arg(long = "output", hide = true)]
+    #[arg(long = "output", hide = true, conflicts_with = "web")]
     pub output: Option<String>,
 
     /// Output format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with = "web")]
     pub format: ContentFormat,
 
     /// Custom fields to include (comma-separated). Each entry may be a
     /// field ID (e.g. `customfield_10088`) or a human name (e.g.
     /// `"Acceptance Criteria"`).
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long, value_delimiter = ',', conflicts_with = "web")]
     pub fields: Vec<String>,
 
     /// Include every custom field populated on the issue.
-    #[arg(long, conflicts_with = "fields")]
+    #[arg(long, conflicts_with_all = ["fields", "web"])]
     pub all_fields: bool,
+
+    /// `--web` and `--print`. Several keys open as one issue search.
+    #[command(flatten)]
+    pub web: WebArgs,
 }
 
 impl ReadCommand {
@@ -76,6 +81,9 @@ impl ReadCommand {
         }
 
         let (client, instance_url) = create_client()?;
+        if self.web.web {
+            return web::open_urls(&[web::issues_url(&instance_url, &keys)?], self.web.print);
+        }
 
         let selection = if self.all_fields {
             Some(FieldSelection::All)
@@ -288,6 +296,7 @@ mod tests {
             format: ContentFormat::Adf,
             fields: vec![],
             all_fields: false,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert_eq!(cmd.keys, ["PROJ-42"]);
         assert_eq!(cmd.out_file.as_deref(), Some("out.md"));
@@ -303,6 +312,7 @@ mod tests {
             format: ContentFormat::default(),
             fields: vec![],
             all_fields: false,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert!(matches!(cmd.format, ContentFormat::Jfm));
         assert!(cmd.out_file.is_none());
@@ -319,6 +329,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: vec!["customfield_10088".to_string(), "Sprint".to_string()],
             all_fields: false,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert_eq!(cmd.fields.len(), 2);
     }
@@ -332,6 +343,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: vec![],
             all_fields: true,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert!(cmd.all_fields);
     }
@@ -350,6 +362,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: vec![],
             all_fields: false,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -572,6 +585,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: vec![],
             all_fields: false,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         let err = cmd.execute().await.unwrap_err();
         assert!(
@@ -596,6 +610,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: vec![],
             all_fields: true,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         cmd.execute().await.unwrap();
 
@@ -656,6 +671,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: strings(&["customfield_10001"]),
             all_fields: false,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         cmd.execute().await.unwrap();
         let text = std::fs::read_to_string(&out).unwrap();

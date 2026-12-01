@@ -9,6 +9,7 @@ use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, render_content_item};
 use crate::cli::atlassian::pasted_url;
+use crate::cli::atlassian::web::{self, WebArgs};
 
 /// Fetches a Confluence page and outputs it as JFM markdown or ADF JSON.
 ///
@@ -21,22 +22,26 @@ pub struct ReadCommand {
     pub id: String,
 
     /// Output file (writes to stdout if omitted).
-    #[arg(long = "out-file", value_name = "PATH")]
+    #[arg(long = "out-file", value_name = "PATH", conflicts_with = "web")]
     pub out_file: Option<String>,
 
     /// Deprecated: use `--out-file` instead.
-    #[arg(long = "output", hide = true)]
+    #[arg(long = "output", hide = true, conflicts_with = "web")]
     pub output: Option<String>,
 
     /// Output format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with = "web")]
     pub format: ContentFormat,
 
     /// Read a specific historical version instead of the current head
     /// (e.g. `--version 3`). Confluence stores each version as an immutable
     /// snapshot; omit for the latest.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "web")]
     pub version: Option<u32>,
+
+    /// `--web` and `--print`: opens the page instead.
+    #[command(flatten)]
+    pub web: WebArgs,
 }
 
 impl ReadCommand {
@@ -48,6 +53,10 @@ impl ReadCommand {
         }
 
         let (client, instance_url) = create_client()?;
+        if self.web.web {
+            let url = web::content_url(&instance_url, client.auth_mode(), &self.id);
+            return web::open_urls(&[url], self.web.print);
+        }
         run_read_content(
             &ConfluenceApi::new(client),
             ConfluenceContentType::Page,
@@ -96,6 +105,7 @@ mod tests {
             output: None,
             format: ContentFormat::Jfm,
             version: None,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert_eq!(cmd.id, "12345");
         assert_eq!(cmd.out_file.as_deref(), Some("page.md"));
@@ -111,6 +121,7 @@ mod tests {
             output: None,
             format: ContentFormat::Adf,
             version: Some(3),
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert_eq!(cmd.id, "99999");
         assert!(cmd.out_file.is_none());
@@ -177,6 +188,7 @@ mod tests {
             output: None,
             format: ContentFormat::Jfm,
             version: None,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -194,6 +206,7 @@ mod tests {
             output: Some("page.md".to_string()),
             format: ContentFormat::Jfm,
             version: None,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -217,6 +230,7 @@ mod tests {
             output: None,
             format: ContentFormat::Jfm,
             version: None,
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         let result = cmd.execute().await;
         clear_atlassian_env();
@@ -245,6 +259,7 @@ mod tests {
             output: None,
             format: ContentFormat::Jfm,
             version: Some(3),
+            web: crate::cli::atlassian::web::WebArgs::default(),
         };
         let result = cmd.execute().await;
         clear_atlassian_env();

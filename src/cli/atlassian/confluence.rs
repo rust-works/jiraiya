@@ -16,6 +16,7 @@ pub(crate) mod history;
 pub(crate) mod label;
 pub(crate) mod long_task;
 pub(crate) mod move_page;
+pub(crate) mod open;
 pub(crate) mod patch;
 pub(crate) mod publish;
 pub(crate) mod read;
@@ -56,6 +57,13 @@ pub enum ConfluenceSubcommands {
     /// nodes. Preserve them verbatim when editing so a later `write` does not
     /// detach those comments.
     Read(read::ReadCommand),
+    /// Opens a Confluence page or blog post in the web browser, or prints its URL.
+    ///
+    /// The URL is built from the instance URL and no request is sent. With
+    /// `--print` (or `--no-browser`), or when there is no display to open it
+    /// on (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux),
+    /// the URL is printed instead.
+    Open(open::OpenCommand),
     /// Pushes content to a Confluence page (mirrors the `confluence_write` MCP tool).
     ///
     /// This fully replaces the page body. Edit the JFM produced by `read`
@@ -128,6 +136,7 @@ impl ConfluenceCommand {
         match self.command {
             ConfluenceSubcommands::Comment(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Read(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Open(cmd) => cmd.execute(),
             ConfluenceSubcommands::Write(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Patch(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Edit(cmd) => cmd.execute().await,
@@ -189,6 +198,7 @@ mod tests {
                 output: None,
                 format: ContentFormat::Jfm,
                 version: None,
+                web: crate::cli::atlassian::web::WebArgs::default(),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
@@ -238,6 +248,7 @@ mod tests {
                 excerpt: crate::atlassian::confluence_types::SearchExcerpt::Highlight,
                 limit: 25,
                 output: OutputFormat::Table,
+                web: crate::cli::atlassian::web::WebArgs::default(),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
@@ -439,6 +450,7 @@ mod tests {
                 output: None,
                 format: ContentFormat::Jfm,
                 version: None,
+                web: crate::cli::atlassian::web::WebArgs::default(),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };

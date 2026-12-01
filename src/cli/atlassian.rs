@@ -9,6 +9,7 @@ pub(crate) mod helpers;
 pub mod jira;
 pub(crate) mod pasted_url;
 pub(crate) mod patch;
+pub(crate) mod web;
 
 use clap::Args;
 
