@@ -16,7 +16,7 @@ use super::{
     parse_image_syntax, parse_numeric_attr, render_caption_content, report_ignored_attrs,
     try_parse_link, unescape_destination, unless_number, AttrsRead, RenderOptions,
 };
-use crate::atlassian::adf::{AdfMark, AdfNode};
+use crate::atlassian::adf::{is_editor_attr, AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, parse_attrs, Attrs};
 use crate::atlassian::warnings;
 
@@ -41,12 +41,6 @@ const EXTERNAL_ATTRS: [(&str, &str); 2] = [("imageWidth", "width"), ("imageHeigh
 /// Whether an attribute of a `media` holds a number.
 fn is_dimension(attr: &str) -> bool {
     matches!(attr, "width" | "height")
-}
-
-/// The attributes the JSON schema does not have, which Atlassian's editors add
-/// for their own use and which JFM does not carry.
-fn is_editor_attr(key: &str) -> bool {
-    key.starts_with("__")
 }
 
 // ── JFM → ADF ───────────────────────────────────────────────────────

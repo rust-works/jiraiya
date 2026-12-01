@@ -810,6 +810,20 @@ fn uuid_placeholder() -> String {
     String::new()
 }
 
+/// Whether `key` names an attribute that Atlassian's editors and Confluence add
+/// for their own use, whose name starts `__`.
+///
+/// Examples are `__confluenceMetadata` on a link and `__fileName`,
+/// `__fileMimeType` and `__fileSize` on a media node. They are not in the ADF
+/// schema and say nothing a reader sees. Confluence adds them to the body it
+/// returns, of an older version in particular, so the same content can come
+/// back with or without them. JFM does not carry them, and `confluence compare`
+/// does not count them as changes.
+#[must_use]
+pub fn is_editor_attr(key: &str) -> bool {
+    key.starts_with("__")
+}
+
 /// An inline mark applied to a text node.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdfMark {
@@ -958,6 +972,21 @@ impl AdfMark {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_attrs_are_those_named_with_two_underscores() {
+        for key in [
+            "__confluenceMetadata",
+            "__fileName",
+            "__fileMimeType",
+            "__fileSize",
+        ] {
+            assert!(is_editor_attr(key), "{key}");
+        }
+        for key in ["href", "id", "width", "_parentId", "_", "localId", "a__b"] {
+            assert!(!is_editor_attr(key), "{key}");
+        }
+    }
 
     #[test]
     fn empty_document_serialization() {

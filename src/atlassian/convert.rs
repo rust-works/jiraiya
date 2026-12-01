@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use anyhow::{bail, Context, Result};
 use tracing::debug;
 
-use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
+use crate::atlassian::adf::{is_editor_attr, AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, format_single_quoted, parse_attrs, Attrs};
 use crate::atlassian::directive::{
     find_closing_bracket, is_container_close, try_parse_container_open, try_parse_inline_directive,
@@ -5051,7 +5051,7 @@ fn has_only_attrs(node: &AdfNode, names: &[&str]) -> bool {
         attrs.as_object().is_some_and(|attrs| {
             attrs
                 .keys()
-                .all(|key| key.starts_with("__") || names.contains(&key.as_str()))
+                .all(|key| is_editor_attr(key) || names.contains(&key.as_str()))
         })
     })
 }
@@ -6078,7 +6078,7 @@ fn is_writable_text_mark(mark: &AdfMark) -> bool {
             .is_none_or(|attrs| {
                 attrs
                     .iter()
-                    .all(|(key, value)| key == "href" || key.starts_with("__") || value.is_null())
+                    .all(|(key, value)| key == "href" || is_editor_attr(key) || value.is_null())
             }),
         _ => false,
     }
@@ -6097,7 +6097,7 @@ fn is_writable_hard_break(node: &AdfNode, opts: &RenderOptions) -> bool {
             attrs.iter().all(|(key, value)| match key.as_str() {
                 "localId" => value.is_string() || value.is_null(),
                 "text" => value.as_str() == Some("\n"),
-                key => key.starts_with("__"),
+                key => is_editor_attr(key),
             })
         })
 }

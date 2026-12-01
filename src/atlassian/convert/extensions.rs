@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use super::escape::{brackets_need_escape, escape_directive_text, unescape_directive_text};
 use super::{maybe_push_local_id, AttrsRead, RenderOptions};
-use crate::atlassian::adf::AdfNode;
+use crate::atlassian::adf::{is_editor_attr, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, format_single_quoted};
 use crate::atlassian::directive::ParsedDirective;
 
@@ -91,7 +91,7 @@ pub(super) fn render_inline_extension(
     let writable = attrs.iter().all(|(key, value)| match key.as_str() {
         "extensionType" | "extensionKey" | "text" | "localId" => value.is_string(),
         "parameters" => value.is_object(),
-        key => key.starts_with("__"),
+        key => is_editor_attr(key),
     });
     let attr_text = attrs.get("text").and_then(Value::as_str);
     // Text beside the attributes, which earlier versions read from the
