@@ -236,7 +236,9 @@ const DEFAULT_BREAKOUT_WIDTH: u64 = 760;
 ///   draft, and a highlight alone holds nothing unpublished;
 /// - the `breakout` mark of the default width, which the editor adds on
 ///   opening a page;
-/// - a macro's `layout` of `default`, and the `placeholder` image of its
+/// - a `layout` of `default` on a table or macro, which the draft spells out;
+/// - the `_referencedContentId` Confluence fills into the `macroParams` of a
+///   macro that shows other content, and the `placeholder` image of a macro's
 ///   `macroMetadata`, whose URL the draft makes absolute;
 /// - the same differences inside the ADF a nested-table macro holds in its
 ///   `parameters`;
@@ -295,12 +297,16 @@ fn is_default_breakout(mark: &Value) -> bool {
 /// The `attrs` of a node or mark of type `node_type`, for
 /// [`without_editor_noise`].
 fn editor_attrs(node_type: Option<&str>, attrs: &Map<String, Value>, content_id: &str) -> Value {
-    let is_macro = node_type.is_some_and(|name| name == "extension" || name.ends_with("Extension"));
+    // Tables and macros have the `default` layout when they name none.
+    let has_default_layout = node_type
+        .is_some_and(|name| name == "table" || name == "extension" || name.ends_with("Extension"));
     let mut out = Map::new();
     for (key, value) in attrs {
         let value = match (key.as_str(), value) {
             ("localId", _) => continue,
-            ("layout", Value::String(layout)) if is_macro && layout == "default" => continue,
+            ("layout", Value::String(layout)) if has_default_layout && layout == "default" => {
+                continue
+            }
             ("href", Value::String(href)) if is_self_link(node_type, attrs) => {
                 Value::String(own_anchor(href, content_id).to_string())
             }
@@ -314,7 +320,8 @@ fn editor_attrs(node_type: Option<&str>, attrs: &Map<String, Value>, content_id:
 }
 
 /// A macro's `parameters`, for [`without_editor_noise`]: as they are, but for
-/// the placeholder image and the ADF a nested-table macro holds.
+/// the ID of the content it shows, its placeholder image and the ADF a
+/// nested-table macro holds.
 fn editor_parameters(parameters: &Value, content_id: &str) -> Value {
     let mut parameters = parameters.clone();
     if let Some(metadata) = parameters
@@ -322,6 +329,12 @@ fn editor_parameters(parameters: &Value, content_id: &str) -> Value {
         .and_then(Value::as_object_mut)
     {
         metadata.remove("placeholder");
+    }
+    if let Some(params) = parameters
+        .get_mut("macroParams")
+        .and_then(Value::as_object_mut)
+    {
+        params.remove("_referencedContentId");
     }
     // The nested ADF, as JSON text and as the nodes the editor shows.
     if let Some(adf) = parameters.get_mut("adf") {
@@ -1050,7 +1063,38 @@ mod draft_tests {
     }
 
     #[test]
-    fn the_layout_of_anything_but_a_macro_counts() {
+    fn the_default_layout_the_draft_spells_out_on_a_table_is_set_aside() {
+        let table = |layout: Option<&str>| {
+            let mut node = json!({"type": "table", "content": []});
+            if let Some(layout) = layout {
+                node["attrs"] = json!({"layout": layout});
+            }
+            doc(json!([node]))
+        };
+        assert!(same_draft(&table(None), &table(Some("default"))));
+        assert!(!same_draft(&table(None), &table(Some("wide"))));
+    }
+
+    #[test]
+    fn the_content_a_macro_shows_is_named_by_its_other_parameters() {
+        let include = |params: Value| {
+            doc(json!([{"type": "extension", "attrs": {
+                "extensionKey": "include", "parameters": {"macroParams": params}
+            }}]))
+        };
+        let published = include(json!({"": {"value": "Source"}}));
+        let draft = include(json!({
+            "": {"value": "Source"}, "_referencedContentId": {"value": "9"}
+        }));
+        assert!(same_draft(&published, &draft));
+        assert!(!same_draft(
+            &published,
+            &include(json!({"": {"value": "Other"}}))
+        ));
+    }
+
+    #[test]
+    fn the_layout_of_anything_but_a_table_or_macro_counts() {
         let image = |layout: &str| {
             doc(json!([{"type": "mediaSingle", "attrs": {"layout": layout}, "content": []}]))
         };
