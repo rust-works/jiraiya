@@ -871,7 +871,8 @@ mod tests {
             let err = result.unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "777 is a folder, not a page: use `confluence folder delete` for a folder"
+                "777 is a folder, not a page: use `confluence folder delete` for a folder, which \
+                 only moves it to the trash"
             );
             assert_eq!(out, "");
             assert!(deletes(&server).await.is_empty());

@@ -186,7 +186,7 @@ pub struct DownloadParams {
     /// The ID is a blog post's, downloaded on its own.
     pub blog: bool,
     /// How the caller says the ID is a blog post's or a page's, named when a
-    /// download is given the other type's ID, or with `blog` a folder's:
+    /// download is given the other type's ID, or one it cannot take:
     /// [`DOWNLOAD_CLI`] or
     /// [`crate::atlassian::confluence_api::DOWNLOAD_MCP`].
     pub content_type_hint: ContentTypeHint,
@@ -3666,25 +3666,43 @@ mod tests {
         }
     }
 
+    /// With `blog`, any folder's ID. Without it, only a trashed or archived
+    /// folder's: a current one is downloaded.
     #[tokio::test]
-    async fn a_folders_id_downloaded_as_a_blog_post_says_to_drop_the_flag() {
+    async fn a_folder_the_download_cannot_take_is_named() {
         use crate::test_support::{assert_content_type_looked_up, mount_read_as_other_content};
-        let server = wiremock::MockServer::start().await;
-        mount_read_as_other_content(&server, "777", "folder").await;
-        let api = build_arc_api(&server);
-        let temp = tempfile::tempdir().unwrap();
-        let params = DownloadParams {
-            id: Some("777".to_string()),
-            blog: true,
-            ..base_params(temp.path(), server.uri())
-        };
-        let err = run_download(&api, &params).await.unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "777 is a folder, not a blog post: drop `--blog` to download what a folder holds"
-        );
-        assert_content_type_looked_up(&server, "777").await;
-        assert!(!temp.path().join("manifest.json").exists());
+        for blog in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            if !blog {
+                wiremock::Mock::given(wiremock::matchers::method("GET"))
+                    .and(wiremock::matchers::path("/wiki/api/v2/folders/777"))
+                    .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"id": "777", "title": "Old", "status": "trashed"}),
+                    ))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            mount_read_as_other_content(&server, "777", "folder").await;
+            let api = build_arc_api(&server);
+            let temp = tempfile::tempdir().unwrap();
+            let params = DownloadParams {
+                id: Some("777".to_string()),
+                blog,
+                ..base_params(temp.path(), server.uri())
+            };
+            let err = run_download(&api, &params).await.unwrap_err();
+            let asked = ConfluenceContentType::from_blog_flag(blog).noun();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "777 is a folder, not a {asked}: only a current folder is downloaded, and \
+                     without `--blog`"
+                )
+            );
+            assert_content_type_looked_up(&server, "777").await;
+            assert!(!temp.path().join("manifest.json").exists());
+        }
     }
 
     // ── cancellation (rust-works/jiraiya#417) ──────────────────────
