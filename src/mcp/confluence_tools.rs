@@ -367,7 +367,7 @@ pub struct ConfluenceRestoreParams {
 /// Parameters for the `confluence_move` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceMoveParams {
-    /// ID of the Confluence page or folder to move.
+    /// ID of the Confluence page or folder to move (e.g. `12345678`).
     pub page_id: String,
     /// Target page or folder ID — new parent for `position: "append"`, or
     /// sibling reference for `"before"`/`"after"`.
@@ -2929,8 +2929,13 @@ impl JiraiyaServer {
                        It goes to the target's space: a target in another space is \
                        refused, and nothing moved, unless `allow_cross_space` is true. \
                        Blog posts, and content in the trash, cannot be moved or be targets. \
+                       Example: `{\"page_id\": \"12345678\", \"target_id\": \"87654321\"}` \
+                       puts the first under the second. \
                        Returns the new position as YAML (id, title, space_key, \
                        previous_space_key when the space changed, parent_id, ancestors). \
+                       A move that happened succeeds even if the new position cannot \
+                       be read back: the result then has a `warning` in place of what \
+                       was not read, so do not repeat the move. \
                        Mirrors `jiraiya confluence move`.",
         annotations(
             title = "Move Confluence page or folder",

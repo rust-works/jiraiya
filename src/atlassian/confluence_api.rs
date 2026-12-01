@@ -2336,8 +2336,11 @@ impl ConfluenceApi {
                 if let Ok(source) = &source {
                     ensure_movable(source, MoveRole::Source, page_id)?;
                 }
-                if let Ok(target) = self.read_move_content(target_id).await {
-                    ensure_movable(&target, MoveRole::Target, target_id)?;
+                // The target is read only for this check, so a failure to
+                // read it leaves the answer to the move itself.
+                match self.read_move_content(target_id).await {
+                    Ok(target) => ensure_movable(&target, MoveRole::Target, target_id)?,
+                    Err(error) => debug!(%error, "The target of the move was not checked"),
                 }
                 Ok(match source {
                     Ok(source) => MoveSource {
@@ -2971,35 +2974,12 @@ impl ConfluenceApi {
 
     /// Returns a page's ancestor IDs, from the root down to its parent.
     ///
-    /// The v2 page endpoint has no way to include them. The ancestors endpoint
-    /// returns the nearest [`ANCESTOR_LIMIT`]; higher ones are read by asking
-    /// again from the topmost one returned.
+    /// The v2 page endpoint has no way to include them, so they are read as
+    /// [`Self::get_container_ancestors`] reads any content's: an ancestor of a
+    /// page can be a folder.
     async fn get_ancestor_ids(&self, page_id: &str) -> Result<Vec<String>> {
-        let mut ancestors: Vec<String> = Vec::new();
-        let mut from = page_id.to_string();
-        loop {
-            let url = format!("{}/ancestors?limit={ANCESTOR_LIMIT}", self.page_url(&from)?);
-            let response = self
-                .client
-                .get_json(&url)
-                .await
-                .context("Failed to fetch Confluence page ancestors")?;
-            let batch: ConfluenceAncestorsResponse = AtlassianClient::parse_json(
-                AtlassianClient::ensure_success(response).await?,
-                "Failed to parse Confluence ancestors response",
-            )
-            .await?;
-
-            let full = batch.results.len() >= ANCESTOR_LIMIT;
-            let mut higher: Vec<String> = batch.results.into_iter().map(|a| a.id).collect();
-            let top = higher.first().cloned();
-            higher.append(&mut ancestors);
-            ancestors = higher;
-            match top {
-                Some(top) if full && top != from => from = top,
-                _ => return Ok(ancestors),
-            }
-        }
+        let ancestors = self.get_container_ancestors("pages", page_id).await?;
+        Ok(ancestors.into_iter().map(|ancestor| ancestor.id).collect())
     }
 
     /// Fails, before anything is sent, when deleting a page or blog post
@@ -5912,8 +5892,8 @@ impl ConfluenceApi {
         }
     }
 
-    /// The ancestors of a folder, whiteboard or other content served by v2
-    /// `collection`, from the top of the space down to its parent.
+    /// The ancestors of a page, folder, whiteboard or other content served by
+    /// v2 `collection`, from the top of the space down to its parent.
     ///
     /// The ancestors endpoint returns the nearest [`ANCESTOR_LIMIT`]; higher
     /// ones are read by asking again from the topmost one returned, through
@@ -9383,6 +9363,41 @@ mod tests {
         assert_eq!(ancestors.len(), 252);
         assert_eq!(ancestors[..3], ["1", "2", "100"]);
         assert_eq!(ancestors.last().map(String::as_str), Some("349"));
+    }
+
+    #[tokio::test]
+    async fn page_ancestors_beyond_one_page_are_read_from_a_folder_through_folders() {
+        let server = wiremock::MockServer::start().await;
+        // The nearest 250 ancestors of page 1000, folder 100 on top of them.
+        let nearest: Vec<serde_json::Value> = (100..350)
+            .map(|n| serde_json::json!({"id": n.to_string(), "type": "folder"}))
+            .collect();
+        for (path, results) in [
+            ("/wiki/api/v2/pages/1000/ancestors", nearest),
+            (
+                "/wiki/api/v2/folders/100/ancestors",
+                vec![serde_json::json!({"id": "1", "type": "page"})],
+            ),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(path))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "results": results })),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let ancestors = ConfluenceApi::new(client)
+            .get_ancestor_ids("1000")
+            .await
+            .unwrap();
+
+        assert_eq!(ancestors.len(), 251);
+        assert_eq!(ancestors[..2], ["1", "100"]);
     }
 
     #[tokio::test]

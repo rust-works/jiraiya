@@ -1795,10 +1795,11 @@ target is a page or a folder too: the new parent with `append`, and a sibling
 with `before` and `after`. What moves goes to the target's space, whatever the
 position. Moving to another space changes permissions, URLs and search scope,
 so a target in another space is refused, and nothing is moved, unless
-`--allow-cross-space` is passed. To move a page or folder to the top of another
-space, give that space's home page as the target. With `before` or `after` and
-a target that has no parent, such as the home page, what moves ends up at the
-top level of the space, beside the target rather than under it.
+`--allow-cross-space` is passed. To move a page or folder into another space
+without choosing a place in it, give that space's home page as the target: with
+`append` it goes under the home page. With `before` or `after` and a target that
+has no parent, such as the home page, what moves ends up at the top level of the
+space, beside the target rather than under it.
 
 The output gives the `id`, `title`, `space_key`, `parent_id` and `ancestors` of
 what moved, and `previous_space_key` when the move changed its space. At the top
