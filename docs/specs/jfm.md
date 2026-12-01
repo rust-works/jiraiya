@@ -498,9 +498,9 @@ and `edit`, and their MCP tools), before any request, since Confluence stores
 such media in a comment the same way. A new comment or reply would hold a broken
 reference: restore the attachment, if it is one of the page commented on, and
 read the body again, or remove the media. An edit would lose the reference the
-comment has: restore the attachment and list the comments again, or remove the
-media. `--unlink-media` (`unlink_media: true` over MCP) sends the body anyway,
-with a warning. `confluence comment resolve` and `reopen` change only the status
+comment has: restore the attachment and read the comment again (`comment list`,
+or `comment replies` for a reply), or remove the media. `--unlink-media`
+(`unlink_media: true` over MCP) sends the body anyway, with a warning. `confluence comment resolve` and `reopen` change only the status
 and send no body, so a comment's media stay as they are.
 
 A raw ADF body (`--format adf`) is checked the same way. Confluence's ADF gives

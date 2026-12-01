@@ -128,6 +128,7 @@ impl CommentWrite<'_> {
                 action: format!("comment on {content_type} {id}"),
                 body: "the comment's body",
                 new: true,
+                warns_before_sending: true,
                 holder: format!("that {content_type}"),
                 remedy: restore(content_type.noun()),
             },
@@ -135,6 +136,7 @@ impl CommentWrite<'_> {
                 action: format!("reply to {kind} comment {id}"),
                 body: "the reply's body",
                 new: true,
+                warns_before_sending: true,
                 holder: format!("the {unnamed} commented on"),
                 remedy: restore(unnamed),
             },
@@ -142,10 +144,10 @@ impl CommentWrite<'_> {
                 action: format!("edit {kind} comment {id}"),
                 body: "the new body",
                 new: false,
+                warns_before_sending: true,
                 holder: format!("the {unnamed} commented on"),
                 remedy: format!(
-                    "Restore {attachment} and list the comments again, or remove {it} from the \
-                     body"
+                    "Restore {attachment} and read the comment again, or remove {it} from the body"
                 ),
             },
         }
@@ -197,6 +199,9 @@ struct Wording {
     /// Whether the content is new, so that it has no reference of its own to
     /// lose.
     new: bool,
+    /// Whether the warning is shown before a request that may yet fail, so
+    /// says what Confluence does rather than what is done.
+    warns_before_sending: bool,
     /// What a file kept by name alone would be an attachment of.
     holder: String,
     /// What to do instead.
@@ -291,6 +296,7 @@ pub fn check_unknown_media(
             action: format!("{} {content_type} {target}", write.verb()),
             body: "its body",
             new: write.creates(),
+            warns_before_sending: write.creates(),
             holder: format!("{holder} {content_type}"),
             remedy: write.remedy(words.attachment, words.it, content_type.noun()),
         }
@@ -335,6 +341,7 @@ fn check(
         action,
         body,
         new,
+        warns_before_sending,
         holder,
         remedy,
     } = wording(words);
@@ -364,13 +371,19 @@ fn check(
                  `{UNKNOWN_ATTACHMENT}`{by_name}, {harm}. {remedy}{hint}"
             )
         }
-        // The request may yet fail, so the warning for new content says what
-        // Confluence does rather than what was done, and it has no link to
-        // lose.
-        OnUnknownMedia::Unlink if new => Ok(vec![format!(
-            "Confluence stores {listed} whose attachment it cannot find as \
-             `{UNKNOWN_ATTACHMENT}`{by_name}, leaving {broken}"
-        )]),
+        // The request may yet fail, so the warning says what Confluence does
+        // rather than what was done. New content has no link to lose.
+        OnUnknownMedia::Unlink if warns_before_sending => {
+            let outcome = if new {
+                format!("leaving {broken}")
+            } else {
+                format!("unlinking {it} for good")
+            };
+            Ok(vec![format!(
+                "Confluence stores {listed} whose attachment it cannot find as \
+                 `{UNKNOWN_ATTACHMENT}`{by_name}, {outcome}"
+            )])
+        }
         OnUnknownMedia::Unlink => Ok(vec![format!(
             "{listed} whose attachment Confluence cannot find {is} stored as \
              `{UNKNOWN_ATTACHMENT}`{by_name}, unlinking {it} for good"
@@ -796,13 +809,15 @@ mod tests {
              store it as `UNKNOWN_ATTACHMENT` (or, where the body gives a file name, by that \
              name alone, as an attachment of the page or blog post commented on), losing its \
              reference, so restoring the attachment would no longer bring it back. Restore the \
-             attachment and list the comments again, or remove it from the body. To unlink it \
+             attachment and read the comment again, or remove it from the body. To unlink it \
              anyway, pass --unlink-media"
         );
     }
 
     #[test]
-    fn unlinking_in_a_comment_warns_as_its_write_does() {
+    fn unlinking_in_a_comment_says_what_confluence_stores() {
+        // The warning comes before a request that may fail, so it does not say
+        // the media were unlinked.
         let body = body(json!([trashed_image()]));
         let warnings =
             |write| check_comment_unknown_media(&body, write, OnUnknownMedia::Unlink).unwrap();
@@ -819,7 +834,7 @@ mod tests {
         assert_eq!(
             warnings(CommentWrite::Edit(CommentKind::Footer, "55")),
             [
-                "an image whose attachment Confluence cannot find is stored as \
+                "Confluence stores an image whose attachment it cannot find as \
               `UNKNOWN_ATTACHMENT`, unlinking it for good"
             ]
         );
