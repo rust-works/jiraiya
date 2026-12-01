@@ -5,6 +5,7 @@ use clap::Parser;
 
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::content_patch::{PatchChecks, PatchProduct};
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_api::JiraApi;
@@ -55,6 +56,7 @@ impl PatchCommand {
         let checks = PatchChecks {
             expected_version: None,
             on_detach: OnDetach::Allow,
+            on_unknown_media: OnUnknownMedia::Refuse(None),
         };
         run_patch(&api, &current, &edit, checks, "issue", &self.args).await
     }

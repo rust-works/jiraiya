@@ -424,6 +424,13 @@ pub struct PatchBlogCommand {
     /// detaching them from the text. Without it such an edit is refused.
     #[arg(long)]
     pub detach_comments: bool,
+
+    /// Makes an edit of a blog post holding media whose attachment
+    /// Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence
+    /// stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an
+    /// edit is refused.
+    #[arg(long)]
+    pub unlink_media: bool,
 }
 
 impl From<PatchBlogCommand> for PatchCommand {
@@ -433,6 +440,7 @@ impl From<PatchBlogCommand> for PatchCommand {
             args: cmd.args,
             version: cmd.version,
             detach_comments: cmd.detach_comments,
+            unlink_media: cmd.unlink_media,
         }
     }
 }
@@ -1118,6 +1126,7 @@ mod tests {
             },
             version: Some(3),
             detach_comments: false,
+            unlink_media: false,
         });
         BlogCommand { command }.execute().await.unwrap();
         let sent = put_bodies(&server).await;

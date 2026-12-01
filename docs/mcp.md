@@ -215,7 +215,7 @@ Every tool is in at least one toolset.
 
 | Toolset                   | Tools | What they do                                                                                   |
 |---------------------------|-------|------------------------------------------------------------------------------------------------|
-| `jira-core`               | 20    | Read, search, create, write, edit, transition, comment on, label and delete issues             |
+| `jira-core`               | 21    | Read, search, create, write, edit, transition, comment on, label and delete issues             |
 | `jira-users`              | 3     | Find Jira users and who can be assigned                                                        |
 | `jira-agile`              | 15    | Boards, sprints, the backlog and ranking                                                       |
 | `jira-links`              | 8     | Issue links, remote links and parents                                                          |
@@ -251,7 +251,7 @@ description ends with a `Mirrors \`jiraiya <subcommand>\`` reference, and each
 corresponding CLI subcommand's `--help` names its tool, following
 [STYLE-0029](STYLE_GUIDE.md#style-0029-mcp-tool--parameter-description-checklist).
 
-### Jira: core (18 tools)
+### Jira: core (19 tools)
 
 | Tool                   | Purpose                                                                                                                                                                                                                                                        |
 |------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -714,7 +714,10 @@ version written, for Confluence) and `diff`, a unified diff of the JFM. With
 A Confluence edit is written only if the page or blog post is still at the
 version it was read at; `version` also refuses one that has moved on from the
 version you read. Dropping the highlight of an open inline comment is refused,
-as `confluence_write` refuses it, unless `detach_comments: true`. Jira cannot
+as `confluence_write` refuses it, unless `detach_comments: true`. So is an edit
+of a page or blog post holding media whose attachment Confluence cannot find,
+such as one in the trash, anywhere in the body, unless `unlink_media: true`:
+the untouched part is written back too. Jira cannot
 make an update conditional, so `jira_patch` reads the description again just
 before the update and refuses the edit if it has changed. A change made between
 that read and the update is still overwritten. Only the description is sent.
