@@ -8,6 +8,7 @@ use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, WRITE_CLI};
 use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
+use crate::atlassian::confluence_media::{check_unknown_media, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
@@ -30,6 +31,11 @@ use crate::cli::atlassian::pasted_url;
 /// A body that drops the `annotation-id` span of an open inline comment would
 /// detach the comment from the text, so it is refused (dry run included)
 /// unless `--detach-comments` is given; `--force` does not skip this check.
+///
+/// A body holding media whose attachment Confluence cannot find (read as
+/// `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash) would make
+/// Confluence store each as `UNKNOWN_ATTACHMENT`, losing the reference, so it
+/// is refused (dry run included) unless `--unlink-media` is given.
 #[derive(Parser)]
 pub struct WriteCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.
@@ -57,6 +63,13 @@ pub struct WriteCommand {
     /// detaching them from the text. Without it such a write is refused.
     #[arg(long)]
     pub detach_comments: bool,
+
+    /// Writes a body holding media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is
+    /// refused.
+    #[arg(long)]
+    pub unlink_media: bool,
 
     /// Skips the confirmation prompt.
     #[arg(long)]
@@ -110,6 +123,14 @@ impl WriteCommand {
             },
         };
         check_target(&content, &self.id, content_type, None, on_mismatch)?;
+        let on_unknown_media = if self.unlink_media {
+            OnUnknownMedia::Unlink
+        } else {
+            OnUnknownMedia::Refuse(Some("pass --unlink-media"))
+        };
+        let media_warnings =
+            check_unknown_media(&content.adf, content_type, &self.id, on_unknown_media)?;
+        print_write_warnings(&media_warnings);
 
         if self.dry_run {
             return self
@@ -265,6 +286,7 @@ mod tests {
             allow_mismatch: false,
             ignore_version: false,
             detach_comments: false,
+            unlink_media: false,
             force: true,
             dry_run: false,
         }
@@ -949,6 +971,109 @@ mod tests {
             comment_listings(&server).await,
             ["/wiki/api/v2/blogposts/777/inline-comments"]
         );
+    }
+
+    /// The page's document with an inline file and an image whose
+    /// attachments Confluence cannot find, as `confluence read` shows them
+    /// once the attachments are in the trash.
+    const UNKNOWN_INLINE: &str = "See :media-inline[]{id=UNKNOWN_MEDIA_ID collection=} here.\n";
+    const UNKNOWN_IMAGE: &str = "![](){type=file id=UNKNOWN_MEDIA_ID collection=}\n";
+
+    #[tokio::test]
+    async fn media_confluence_cannot_find_are_refused_before_any_request() {
+        for media in [UNKNOWN_INLINE, UNKNOWN_IMAGE] {
+            let document = DOCUMENT.replace("Page body\n", media);
+            for dry_run in [false, true] {
+                let server = mock_page("current", 3).await;
+                let temp_dir = tempfile::tempdir().unwrap();
+                let file_path = temp_dir.path().join("page.md");
+                fs::write(&file_path, document.replace("INSTANCE", &server.uri())).unwrap();
+                let mut cmd = command(&file_path);
+                cmd.dry_run = dry_run;
+                let err = cmd
+                    .dispatch(ConfluenceContentType::Page, || {
+                        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                        Ok((client, server.uri()))
+                    })
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.starts_with("Refusing to write page 12345: its body holds an "),
+                    "{err}"
+                );
+                assert!(err.contains("`UNKNOWN_ATTACHMENT`"), "{err}");
+                assert!(
+                    err.ends_with("To unlink it anyway, pass --unlink-media"),
+                    "{err}"
+                );
+                assert!(server.received_requests().await.unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unlink_media_writes_media_confluence_cannot_find() {
+        let document =
+            DOCUMENT.replace("Page body\n", &format!("{UNKNOWN_INLINE}\n{UNKNOWN_IMAGE}"));
+        let (result, sent) = write(&document, |cmd| cmd.unlink_media = true).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        let body: serde_json::Value =
+            serde_json::from_str(sent[0]["body"]["value"].as_str().unwrap()).unwrap();
+        assert_eq!(body["content"][0]["content"][1]["type"], "mediaInline");
+        assert_eq!(
+            body["content"][0]["content"][1]["attrs"]["id"],
+            "UNKNOWN_MEDIA_ID"
+        );
+        assert_eq!(body["content"][1]["type"], "mediaSingle");
+        assert_eq!(
+            body["content"][1]["content"][0]["attrs"]["id"],
+            "UNKNOWN_MEDIA_ID"
+        );
+
+        let (result, sent) = write(&document, |cmd| {
+            cmd.unlink_media = true;
+            cmd.dry_run = true;
+        })
+        .await;
+        result.unwrap();
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn adf_media_confluence_cannot_find_are_refused_by_name() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.json");
+        let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"mediaInline","attrs":{"id":"UNKNOWN_MEDIA_ID","collection":"","__fileName":"notes.txt"}}]}]}"#;
+        fs::write(&file_path, adf_json).unwrap();
+        let mut cmd = command(&file_path);
+        cmd.format = ContentFormat::Adf;
+        cmd.dry_run = true;
+        let err = cmd
+            .dispatch(ConfluenceContentType::Page, || {
+                anyhow::bail!("no credentials")
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("its body holds an inline file named \"notes.txt\" whose attachment"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_with_media_confluence_cannot_find_is_refused() {
+        let document = BLOG_DOCUMENT.replace("Post body\n", UNKNOWN_IMAGE);
+        let (result, sent) = write_blog_post(&document).await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.starts_with("Refusing to write blog post 777: its body holds an image whose"),
+            "{err}"
+        );
+        assert!(err.contains("read the blog post again"), "{err}");
+        assert!(sent.is_empty());
     }
 
     const BLOG_DOCUMENT: &str = "---\ntype: confluence\ncontent_type: blogpost\ninstance: INSTANCE\npage_id: '777'\ntitle: New Title\nspace_key: ENG\nversion: 2\n---\n\nPost body\n";

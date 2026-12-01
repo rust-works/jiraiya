@@ -39,6 +39,7 @@ use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_media::{check_unknown_media, OnUnknownMedia};
 use crate::atlassian::confluence_types::{
     CommentKind, ConfluenceComment, ConfluenceContentType, PageStatus, VersionRestore,
 };
@@ -235,6 +236,9 @@ pub async fn reanchor_inline_comment(
     } = fetch_page_adf(api, content_type, page_id).await?;
     // The write refuses trashed or archived content; so does a dry run.
     PageStatus::of_content(content_type, page_id, status.as_deref())?;
+    // Writing the body back would unlink media whose attachment Confluence
+    // cannot find, which moving a comment is no reason to do.
+    check_unknown_media(&doc, content_type, page_id, OnUnknownMedia::Refuse(None))?;
 
     let previous_runs = collect_annotation_runs(&doc, &marker);
     let previous_anchored_text = if previous_runs.is_empty() {
@@ -2032,6 +2036,61 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains(status), "{err}");
         }
+    }
+
+    #[tokio::test]
+    async fn reanchor_refuses_a_body_with_media_confluence_cannot_find() {
+        let server = wiremock::MockServer::start().await;
+        let mut page = doc(vec![vec![
+            AdfNode::text("Before "),
+            annotated("old", "aaa"),
+            AdfNode::text(" and 200ms here."),
+        ]]);
+        // An image whose attachment is in the trash, as Confluence reads it.
+        page.content.push(
+            serde_json::from_value(serde_json::json!({
+                "type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                    {"type": "media", "attrs": {"type": "file", "id": "UNKNOWN_MEDIA_ID",
+                        "collection": ""}}]
+            }))
+            .unwrap(),
+        );
+        mount_page(&server, "12345", &page).await;
+        mount_inline_comments(
+            &server,
+            "12345",
+            serde_json::json!({
+                "results": [
+                    {"id": "ic1", "version": {"authorId": "a", "createdAt": "t"},
+                     "properties": {"inlineMarkerRef": "aaa", "inlineOriginalSelection": "old"}}
+                ]
+            }),
+        )
+        .await;
+
+        let api = mock_api(&server);
+        for dry_run in [true, false] {
+            let err = reanchor_inline_comment(
+                &api,
+                ConfluenceContentType::Page,
+                "12345",
+                "ic1",
+                "200ms",
+                None,
+                dry_run,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.starts_with("Refusing to write page 12345: its body holds an image whose"),
+                "{err}"
+            );
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests
+            .iter()
+            .any(|r| r.method == wiremock::http::Method::PUT));
     }
 
     #[tokio::test]

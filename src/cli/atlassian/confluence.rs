@@ -197,6 +197,7 @@ mod tests {
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
+                unlink_media: false,
                 force: false,
                 dry_run: false,
             }),

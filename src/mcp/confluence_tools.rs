@@ -27,6 +27,7 @@ use crate::atlassian::confluence_api::{
     WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
+use crate::atlassian::confluence_media::{check_unknown_media, OnUnknownMedia};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
@@ -255,6 +256,13 @@ pub struct ConfluenceWriteParams {
     /// refused, naming the comments. Defaults to `false`.
     #[serde(default)]
     pub detach_comments: bool,
+    /// Writes a body holding media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`, as for an attachment in the trash), which
+    /// Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them for good.
+    /// Without it such a write (and its dry run) is refused. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub unlink_media: bool,
     /// When true, validate, read the page to check the content against it, and
     /// return the would-be request (method, path, body) without updating the
     /// page. Defaults to `false`.
@@ -2628,6 +2636,11 @@ impl JiraiyaServer {
                        the span of an open inline comment would detach it (it stays open but highlights \
                        nothing), so such a write, and its dry run, is refused, naming the comments, \
                        unless `detach_comments: true`. \
+                       A body holding media whose attachment Confluence cannot find (read as \
+                       `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash) is refused, \
+                       dry run included, unless `unlink_media: true`: Confluence would store each \
+                       as `UNKNOWN_ATTACHMENT`, so restoring the attachment would no longer bring \
+                       it back. \
                        JFM is GitHub-style markdown, NOT Confluence wiki markup — see resource \
                        `jiraiya://specs/jfm` for syntax. \
                        Provide the body as `content` (inline) OR `content_path` (a filesystem \
@@ -2676,6 +2689,7 @@ impl JiraiyaServer {
                 allow_mismatch: params.allow_mismatch,
                 ignore_version: params.ignore_version,
                 detach_comments: params.detach_comments,
+                unlink_media: params.unlink_media,
                 dry_run: params.dry_run,
             },
         )
@@ -4791,6 +4805,7 @@ pub(super) struct WriteOptions {
     pub(super) allow_mismatch: bool,
     pub(super) ignore_version: bool,
     pub(super) detach_comments: bool,
+    pub(super) unlink_media: bool,
     pub(super) dry_run: bool,
 }
 
@@ -4806,6 +4821,7 @@ pub(super) async fn write_content(
         allow_mismatch,
         ignore_version,
         detach_comments,
+        unlink_media,
         dry_run,
     } = options;
     let content = parse_page_content(content, format)?;
@@ -4828,6 +4844,12 @@ pub(super) async fn write_content(
     };
     // Refuse what can be refused without a request.
     check_target(&content, id, content_type, None, on_mismatch)?;
+    let on_unknown_media = if unlink_media {
+        OnUnknownMedia::Unlink
+    } else {
+        OnUnknownMedia::Refuse(Some("set `unlink_media: true`"))
+    };
+    let media_warnings = check_unknown_media(&content.adf, content_type, id, on_unknown_media)?;
 
     let (client, instance_url) = match create_client() {
         Ok(client) => client,
@@ -4846,6 +4868,7 @@ pub(super) async fn write_content(
                 "the {content_type} was not read ({err:#}); only the input was checked"
             )];
             warnings.extend(link_warnings(&content.adf, LinkWrite::Update));
+            warnings.extend(media_warnings);
             return Ok(prepend_warnings_key(&warnings, preview));
         }
         Err(err) => return Err(err),
@@ -4856,6 +4879,7 @@ pub(super) async fn write_content(
         .hint_content_type(api.get_content(id).await, content_type, id, WRITE_MCP)
         .await?;
     let mut plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
+    plan.warnings.extend(media_warnings);
     if dry_run {
         // The write checks the new title against the space as it sends it.
         api.check_title_change(id, &current, plan.title.as_deref())
@@ -5328,6 +5352,7 @@ mod tests {
                 allow_mismatch,
                 ignore_version,
                 detach_comments: false,
+                unlink_media: false,
                 dry_run,
             },
         )
@@ -8764,6 +8789,7 @@ mod tests {
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
+                unlink_media: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("New body".to_string()),
@@ -8818,6 +8844,7 @@ mod tests {
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
+                unlink_media: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -8827,6 +8854,151 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    /// Page `12345` at version 3 with an empty body, accepting updates.
+    /// Credentials point at it while the guard lives.
+    async fn mock_empty_page() -> (wiremock::MockServer, EnvGuard) {
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345",
+                "title": "Old",
+                "status": "current",
+                "spaceId": "98765",
+                "version": {"number": 3},
+                "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}}
+            })))
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&srv)
+            .await;
+        let env = EnvGuard::set(&srv.uri());
+        (srv, env)
+    }
+
+    /// An inline file and an image whose attachments Confluence cannot find,
+    /// as `confluence_read` shows them once the attachments are in the trash.
+    const UNKNOWN_MEDIA: [&str; 2] = [
+        "See :media-inline[]{id=UNKNOWN_MEDIA_ID collection=} here.",
+        "![](){type=file id=UNKNOWN_MEDIA_ID collection=}",
+    ];
+
+    fn media_write(content: &str, unlink_media: bool, dry_run: bool) -> ConfluenceWriteParams {
+        ConfluenceWriteParams {
+            allow_mismatch: false,
+            ignore_version: false,
+            detach_comments: false,
+            unlink_media,
+            dry_run,
+            id: "12345".to_string(),
+            content: Some(content.to_string()),
+            content_path: None,
+            format: None,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_refuses_media_confluence_cannot_find_before_any_request() {
+        // Issue rust-works/jiraiya#483: the write stored each as
+        // `UNKNOWN_ATTACHMENT` and said nothing.
+        let _lock = env_lock();
+        for content in UNKNOWN_MEDIA {
+            for dry_run in [false, true] {
+                let (srv, _env) = mock_empty_page().await;
+                let err = make_server()
+                    .confluence_write(Parameters(media_write(content, false, dry_run)))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.message
+                        .starts_with("Refusing to write page 12345: its body holds an "),
+                    "{}",
+                    err.message
+                );
+                assert!(
+                    err.message
+                        .ends_with("To unlink it anyway, set `unlink_media: true`"),
+                    "{}",
+                    err.message
+                );
+                assert!(srv.received_requests().await.unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_unlinks_media_when_asked_and_says_so() {
+        let _lock = env_lock();
+        let content = UNKNOWN_MEDIA.join("\n\n");
+        for dry_run in [false, true] {
+            let (srv, _env) = mock_empty_page().await;
+            let result = make_server()
+                .confluence_write(Parameters(media_write(&content, true, dry_run)))
+                .await
+                .unwrap();
+            let text = &result.content[0].as_text().unwrap().text;
+            let warning = "2 media (an inline file and an image) whose attachment Confluence \
+                           cannot find are stored as `UNKNOWN_ATTACHMENT`, unlinking them for good";
+            let puts: Vec<serde_json::Value> = srv
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == wiremock::http::Method::PUT)
+                .map(|r| r.body_json().unwrap())
+                .collect();
+            if dry_run {
+                let (preview, warnings) = parse_with_warnings(text);
+                assert_eq!(warnings, [warning], "{text}");
+                assert_eq!(preview["method"].as_str(), Some("PUT"), "{text}");
+                assert!(puts.is_empty());
+            } else {
+                assert!(text.starts_with(&format!("warning: {warning}")), "{text}");
+                let body: serde_json::Value =
+                    serde_json::from_str(puts[0]["body"]["value"].as_str().unwrap()).unwrap();
+                assert_eq!(body["content"][0]["content"][1]["type"], "mediaInline");
+                assert_eq!(
+                    body["content"][0]["content"][1]["attrs"]["id"],
+                    "UNKNOWN_MEDIA_ID"
+                );
+                assert_eq!(body["content"][1]["type"], "mediaSingle");
+                assert_eq!(
+                    body["content"][1]["content"][0]["attrs"]["id"],
+                    "UNKNOWN_MEDIA_ID"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_dry_run_without_credentials_warns_of_unlinked_media() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
+        let result = make_server()
+            .confluence_write(Parameters(media_write(UNKNOWN_MEDIA[1], true, true)))
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        let (_, warnings) = parse_with_warnings(text);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("an image whose attachment Confluence cannot find")),
+            "{text}"
+        );
     }
 
     /// Page `12345` at version 3, whose body anchors open inline comment 101
@@ -8887,6 +9059,7 @@ mod tests {
             allow_mismatch: false,
             ignore_version: false,
             detach_comments,
+            unlink_media: false,
             dry_run,
             id: "12345".to_string(),
             content: Some("The rollout plan, rewritten".to_string()),
@@ -9008,6 +9181,7 @@ mod tests {
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
+                unlink_media: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("inline".to_string()),
@@ -9030,6 +9204,7 @@ mod tests {
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
+                unlink_media: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -9051,6 +9226,7 @@ mod tests {
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
+                unlink_media: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
@@ -9072,6 +9248,7 @@ mod tests {
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
+                unlink_media: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
@@ -14911,6 +15088,7 @@ mod tests {
                                 allow_mismatch: false,
                                 ignore_version: false,
                                 detach_comments: false,
+                                unlink_media: false,
                                 dry_run: tool == "write_dry_run",
                             },
                         )

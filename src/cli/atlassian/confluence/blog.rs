@@ -349,6 +349,13 @@ pub struct WriteBlogCommand {
     #[arg(long)]
     pub detach_comments: bool,
 
+    /// Writes a body holding media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is
+    /// refused.
+    #[arg(long)]
+    pub unlink_media: bool,
+
     /// Skips the confirmation prompt.
     #[arg(long)]
     pub force: bool,
@@ -368,6 +375,7 @@ impl From<WriteBlogCommand> for WriteCommand {
             allow_mismatch: cmd.allow_mismatch,
             ignore_version: cmd.ignore_version,
             detach_comments: cmd.detach_comments,
+            unlink_media: cmd.unlink_media,
             force: cmd.force,
             dry_run: cmd.dry_run,
         }
@@ -876,12 +884,13 @@ mod tests {
             allow_mismatch: true,
             ignore_version: true,
             detach_comments: true,
+            unlink_media: true,
             force: true,
             dry_run: true,
         });
         assert_eq!(write.id, "777");
         assert!(write.allow_mismatch && write.ignore_version && write.force && write.dry_run);
-        assert!(write.detach_comments);
+        assert!(write.detach_comments && write.unlink_media);
 
         let create = CreateCommand::from(CreateBlogCommand {
             file: None,
@@ -981,6 +990,7 @@ mod tests {
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
+                unlink_media: false,
                 force: true,
                 dry_run: false,
             }),
