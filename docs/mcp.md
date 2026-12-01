@@ -226,8 +226,8 @@ Every tool is in at least one toolset.
 | `jira-admin`              | 14    | Project versions and components                                                                |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                |
 | `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                           |
-| `confluence-pages`        | 16    | Read, search, create, write, move, copy, publish, restore and delete pages, and their versions |
-| `confluence-blogs`        | 8     | Blog posts                                                                                     |
+| `confluence-pages`        | 17    | Read, search, create, write, move, copy, publish, restore and delete pages, and their versions |
+| `confluence-blogs`        | 9     | Blog posts                                                                                     |
 | `confluence-comments`     | 11    | Footer and inline comments                                                                     |
 | `confluence-labels`       | 3     | Page and blog post labels                                                                      |
 | `confluence-attachments`  | 5     | Page and blog post attachments                                                                 |
