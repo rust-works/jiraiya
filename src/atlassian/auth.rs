@@ -133,7 +133,7 @@ pub fn load_credentials() -> Result<AtlassianCredentials> {
     let credentials = if target.is_empty() && active_profile_from(&SystemEnv).is_none() {
         load_credentials_with_instance(instance_override().as_deref())?
     } else {
-        load_credentials_for_target(&Settings::load_or_warn_default(), &SystemEnv, &target)?
+        with_loaded_settings(|settings| load_credentials_for_target(settings, &SystemEnv, &target))?
     };
     pasted_url::check_pasted_urls(&credentials.instance_url)?;
     Ok(credentials)
@@ -414,7 +414,18 @@ pub fn server_selection_problems(settings: &Settings, raw: &impl EnvSource) -> V
 /// configured one. Returns the selection with the instance its requests go
 /// to; reads no secret.
 pub fn check_call_target(target: &CallTarget) -> Result<CheckedCallTarget> {
-    check_call_target_with(&Settings::load_or_warn_default(), &SystemEnv, target)
+    with_loaded_settings(|settings| check_call_target_with(settings, &SystemEnv, target))
+}
+
+/// Runs `load` over the settings, the defaults when `settings.json` cannot be
+/// loaded. Its error then says so, because the profile, instance or
+/// credentials it misses may be in that file (rust-works/jiraiya#522).
+fn with_loaded_settings<T>(load: impl FnOnce(&Settings) -> Result<T>) -> Result<T> {
+    let (settings, failure) = Settings::load_or_warn_default_with_failure();
+    load(&settings).map_err(|e| match failure {
+        Some(failure) => e.context(format!("settings.json is ignored ({failure})")),
+        None => e,
+    })
 }
 
 /// [`check_call_target`] over injected settings and process environment.
@@ -568,18 +579,20 @@ fn instance_override() -> Option<String> {
 pub fn load_credentials_with_instance(
     instance_override: Option<&str>,
 ) -> Result<AtlassianCredentials> {
-    let settings = Settings::load_or_warn_default();
-    if active_profile_from(&SystemEnv).is_some() {
-        // A profile reads its credentials alone and pairs the instance with
-        // them (rust-works/jiraiya#415); an unknown one is named as such.
-        let target = CallTarget {
-            profile: None,
-            instance: instance_override.map(str::to_owned),
-            ..CallTarget::default()
-        };
-        return load_credentials_for_target(&settings, &SystemEnv, &target);
-    }
-    load_credentials_from(&settings.env_source(), None, instance_override)
+    with_loaded_settings(|settings| {
+        if active_profile_from(&SystemEnv).is_some() {
+            // A profile reads its credentials alone and pairs the instance
+            // with them (rust-works/jiraiya#415); an unknown one is named as
+            // such.
+            let target = CallTarget {
+                profile: None,
+                instance: instance_override.map(str::to_owned),
+                ..CallTarget::default()
+            };
+            return load_credentials_for_target(settings, &SystemEnv, &target);
+        }
+        load_credentials_from(&settings.env_source(), None, instance_override)
+    })
 }
 
 /// Resolves credentials through an injected layered environment source.

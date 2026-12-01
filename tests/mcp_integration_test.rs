@@ -3166,11 +3166,16 @@ async fn mcp_binary_refuses_an_unknown_toolset() -> Result<()> {
 }
 
 /// Runs the `jiraiya-mcp` binary with `settings` as the `settings.json` under
-/// a temporary `HOME`, asks it for `atlassian_auth_status`, and returns that
-/// result and everything it wrote to stderr. Every stdout line must be a
-/// JSON-RPC frame.
+/// a temporary `HOME` and `env` added to its environment, calls each of
+/// `calls` (a tool name and its arguments), and returns their results in order
+/// and everything it wrote to stderr. Every stdout line must be a JSON-RPC
+/// frame.
 #[cfg(unix)]
-async fn run_mcp_with_settings(settings: &str) -> Result<(serde_json::Value, String)> {
+async fn run_mcp_with_settings(
+    settings: &str,
+    env: &[(&str, &str)],
+    calls: &[(&str, serde_json::Value)],
+) -> Result<(Vec<serde_json::Value>, String)> {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::process::Command;
@@ -3189,6 +3194,7 @@ async fn run_mcp_with_settings(settings: &str) -> Result<(serde_json::Value, Str
     let mut child = command
         .env("JIRAIYA_LOG_DISABLE", "1")
         .env("HOME", home.path())
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3199,21 +3205,28 @@ async fn run_mcp_with_settings(settings: &str) -> Result<(serde_json::Value, Str
     let stderr = child.stderr.take().expect("stderr pipe");
 
     let exchange = async {
-        for message in [
+        let mut messages = vec![
             serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "settings-test", "version": "0.0.0"}}}),
             serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                "name": "atlassian_auth_status", "arguments": {}}}),
-        ] {
+        ];
+        // The calls' ids start at 2.
+        messages.extend((2..).zip(calls).map(|(id, (name, arguments))| {
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                "name": name, "arguments": arguments}})
+        }));
+        for message in messages {
             stdin.write_all(format!("{message}\n").as_bytes()).await?;
         }
-        let mut result = serde_json::Value::Null;
-        while let Some(line) = stdout.next_line().await? {
-            if json_rpc_frame_id(&line) == Some(2) {
-                result = serde_json::from_str::<serde_json::Value>(&line)?["result"].take();
+        let mut results = std::collections::BTreeMap::new();
+        while results.len() < calls.len() {
+            let Some(line) = stdout.next_line().await? else {
                 break;
+            };
+            if let Some(id) = json_rpc_frame_id(&line).filter(|id| *id > 1) {
+                let mut frame: serde_json::Value = serde_json::from_str(&line)?;
+                results.insert(id, frame["result"].take());
             }
         }
         // With stdin closed, every line until the server exits.
@@ -3222,7 +3235,7 @@ async fn run_mcp_with_settings(settings: &str) -> Result<(serde_json::Value, Str
             json_rpc_frame_id(&line);
         }
         child.wait().await?;
-        anyhow::Ok(result)
+        anyhow::Ok(results.into_values().collect::<Vec<_>>())
     };
     // Reads stderr while the exchange runs, so that pipe cannot fill.
     let errors = async {
@@ -3253,7 +3266,8 @@ async fn mcp_binary_warns_about_a_malformed_settings_file() -> Result<()> {
             "invalid type at line 1 column",
         ),
     ] {
-        let (result, stderr) = run_mcp_with_settings(settings).await?;
+        let calls = [("atlassian_auth_status", serde_json::json!({}))];
+        let (results, stderr) = run_mcp_with_settings(settings, &[], &calls).await?;
         assert_eq!(
             stderr.matches("Failed to parse settings file: ").count(),
             1,
@@ -3267,7 +3281,7 @@ async fn mcp_binary_warns_about_a_malformed_settings_file() -> Result<()> {
             "{stderr}"
         );
         assert!(!stderr.contains("sekrit"), "{stderr}");
-        let status = result["content"][0]["text"].as_str().unwrap();
+        let status = results[0]["content"][0]["text"].as_str().unwrap();
         let parsed: serde_norway::Value = serde_norway::from_str(status)?;
         let error = parsed["settings_error"].as_str().unwrap();
         assert!(
@@ -3283,13 +3297,65 @@ async fn mcp_binary_warns_about_a_malformed_settings_file() -> Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn mcp_binary_is_silent_about_a_valid_settings_file() -> Result<()> {
-    let (result, stderr) = run_mcp_with_settings(r#"{ "env": {} }"#).await?;
+    let calls = [
+        ("atlassian_auth_status", serde_json::json!({})),
+        (
+            "atlassian_auth_status",
+            serde_json::json!({"profile": "work"}),
+        ),
+    ];
+    let (results, stderr) = run_mcp_with_settings(r#"{ "env": {} }"#, &[], &calls).await?;
     assert!(!stderr.contains("settings"), "{stderr}");
-    let status = result["content"][0]["text"].as_str().unwrap();
+    let status = results[0]["content"][0]["text"].as_str().unwrap();
     assert!(
         status.contains("scopes:") && !status.contains("settings_error"),
         "{status}"
     );
+    let refused = results[1]["content"][0]["text"].as_str().unwrap();
+    assert!(refused.starts_with("unknown profile 'work'"), "{refused}");
+    Ok(())
+}
+
+/// rust-works/jiraiya#522: a call that fails for want of something an ignored
+/// `settings.json` may hold says that the file is ignored.
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_binary_errors_say_that_the_settings_file_is_ignored() -> Result<()> {
+    let settings = r#"{ "profiles": { "work": { "env": {} } }, "env": "sekrit" }"#;
+    let read = serde_json::json!({"key": "PROJ-1"});
+    // No profile, a profile the call names, and the server's own.
+    for (env, arguments, reason) in [
+        (
+            &[][..],
+            read.clone(),
+            "Atlassian credentials not configured",
+        ),
+        (
+            &[],
+            serde_json::json!({"key": "PROJ-1", "profile": "work"}),
+            "unknown profile 'work'",
+        ),
+        (
+            &[("JIRAIYA_PROFILE", "work")],
+            read,
+            "unknown profile 'work'",
+        ),
+    ] {
+        let calls = [("jira_read", arguments)];
+        let (results, stderr) = run_mcp_with_settings(settings, env, &calls).await?;
+        let text = results[0]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(results[0]["isError"], true, "{text}");
+        assert!(
+            text.contains("settings.json is ignored (Failed to parse settings file: ")
+                && text.contains("invalid type at line 1 column")
+                && text.contains(reason),
+            "{text}"
+        );
+        assert!(
+            !text.contains("sekrit") && !stderr.contains("sekrit"),
+            "{text}\n{stderr}"
+        );
+    }
     Ok(())
 }
 
@@ -3326,7 +3392,10 @@ async fn mcp_binary_refuses_a_broken_selection_without_quoting_it() -> Result<()
             && stderr.contains("invalid type at line 1 column"),
         "{stderr}"
     );
-    assert!(!stderr.contains("sekrit"), "{stderr}");
+    assert!(
+        !stderr.contains("sekrit") && !stderr.contains("falling back to default settings"),
+        "{stderr}"
+    );
     assert!(output.stdout.is_empty());
     Ok(())
 }
