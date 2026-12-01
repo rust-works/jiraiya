@@ -168,7 +168,7 @@ pub fn profile_suffix(profile: Option<&str>) -> String {
     profile.map_or_else(String::new, |name| format!(" (profile '{name}')"))
 }
 
-/// An [`EnvSource`](crate::utils::env::EnvSource) with the settings/profile
+/// An [`EnvSource`] with the settings/profile
 /// fallback — the value form of [`get_env_var`].
 ///
 /// Reads the real process environment first, then the active profile's `env`
@@ -662,7 +662,7 @@ impl Settings {
     /// The file is read and written as a generic JSON value, so every other
     /// field (other profiles, unknown keys) is preserved verbatim. Because the
     /// `env` maps hold credentials, the write is hardened: parent directory
-    /// `0700`, file `0600` (see [`write_settings`]).
+    /// `0700`, file `0600` (see `write_settings`).
     pub fn upsert_env_vars_in(
         path: &Path,
         profile: Option<&str>,

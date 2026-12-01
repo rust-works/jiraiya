@@ -143,7 +143,7 @@ impl CatalogueCache {
 
     /// Returns the cached editmeta for an issue, fetching it on miss/expiry.
     ///
-    /// Keyed by issue key and [`cache_scope`]. The write lock on the whole map
+    /// Keyed by issue key and `cache_scope`. The write lock on the whole map
     /// is held during fetch — misses are infrequent and the lock contention
     /// is bounded to a single in-flight fetch per cache.
     pub async fn editmeta(&self, client: &AtlassianClient, key: &str) -> Result<Arc<EditMeta>> {

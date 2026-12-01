@@ -197,7 +197,7 @@ pub struct AdfValidationError {
 impl AdfValidationError {
     /// Builds an error from `violations` with no resolved source context.
     ///
-    /// Use [`Self::enriched`] to attach the offending node/excerpt/location.
+    /// Use `Self::enriched` to attach the offending node/excerpt/location.
     #[must_use]
     pub fn new(violations: Vec<AdfSchemaViolation>) -> Self {
         Self {
