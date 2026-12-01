@@ -145,6 +145,12 @@ pub struct ConfluenceBlogCreateParams {
     /// Ignored for the `document` path (a document is always JFM).
     #[serde(default)]
     pub format: Option<String>,
+    /// Creates from a body holding media whose attachment Confluence cannot
+    /// find (`id=UNKNOWN_MEDIA_ID`, as for an attachment in the trash), which
+    /// Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without
+    /// it such a create (and its dry run) is refused. Defaults to `false`.
+    #[serde(default)]
+    pub unlink_media: bool,
     /// When true, validate and return the would-be request (method, path,
     /// body) without creating the blog post. Defaults to `false`.
     #[serde(default)]
@@ -329,6 +335,7 @@ fn create_params(params: ConfluenceBlogCreateParams) -> ConfluenceCreateParams {
         content_path: params.content_path,
         parent_id: None,
         format: params.format,
+        unlink_media: params.unlink_media,
         dry_run: params.dry_run,
     }
 }
@@ -465,7 +472,11 @@ impl JiraiyaServer {
                        `content_type: blogpost`) is refused, and so is one with a `parent_id`, as \
                        a blog post has no parent page. A `document` whose `instance` names another \
                        site is created with a warning. `content` is the body alone: one that \
-                       opens with frontmatter is refused. The body/document also accept a path form \
+                       opens with frontmatter is refused. A body holding media whose attachment \
+                       Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as when it is in the \
+                       trash) is refused, dry run included, unless `unlink_media: true`, as \
+                       Confluence would store each as `UNKNOWN_ATTACHMENT`, a broken \
+                       reference. The body/document also accept a path form \
                        (`content_path`/`document_path`). The blog post is published unless the \
                        document says `status: draft`. A space holds one blog post per title a \
                        day, so a published blog post's title is looked up among the blog posts \
@@ -822,6 +833,7 @@ mod tests {
             content: document.is_none().then(|| "# Hello".to_string()),
             content_path: None,
             format: None,
+            unlink_media: false,
             dry_run: false,
         }
     }
@@ -1138,6 +1150,53 @@ mod tests {
             .await
             .iter()
             .any(|(r, _)| r.starts_with("POST")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_refuses_media_confluence_cannot_find_unless_asked() {
+        // Issue rust-works/jiraiya#530.
+        let (server, _guard, _home) = mock_site().await;
+        let image = "![](){type=file id=UNKNOWN_MEDIA_ID collection=}";
+        let params = |unlink_media: bool, dry_run: bool| ConfluenceBlogCreateParams {
+            content: Some(image.to_string()),
+            unlink_media,
+            dry_run,
+            ..create(None)
+        };
+        for dry_run in [false, true] {
+            let err = JiraiyaServer::new()
+                .confluence_blog_create(Parameters(params(false, dry_run)))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message.starts_with(
+                    "Refusing to create blog post \"Launch\": its body holds an image whose"
+                ),
+                "{err:?}"
+            );
+            assert!(
+                err.message
+                    .ends_with("To unlink it anyway, set `unlink_media: true`"),
+                "{err:?}"
+            );
+        }
+        assert!(received(&server).await.is_empty());
+
+        let result = JiraiyaServer::new()
+            .confluence_blog_create(Parameters(params(true, false)))
+            .await
+            .unwrap();
+        assert_eq!(text(&result), "888");
+        let sent = received(&server).await;
+        let (request, body) = sent.iter().find(|(r, _)| r.starts_with("POST")).unwrap();
+        assert_eq!(request, "POST /wiki/api/v2/blogposts");
+        let adf: serde_json::Value =
+            serde_json::from_str(body.as_ref().unwrap()["body"]["value"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            adf["content"][0]["content"][0]["attrs"]["id"],
+            "UNKNOWN_MEDIA_ID"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

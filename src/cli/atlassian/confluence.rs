@@ -300,6 +300,7 @@ mod tests {
                 space: Some("ENG".to_string()),
                 title: Some("Test".to_string()),
                 parent: None,
+                unlink_media: false,
                 dry_run: false,
                 template: None,
                 vars: vec![],

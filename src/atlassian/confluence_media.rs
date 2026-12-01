@@ -1,4 +1,5 @@
-//! Guards a write against media whose attachment Confluence cannot find.
+//! Guards a write or a create against media whose attachment Confluence
+//! cannot find.
 //!
 //! When Confluence converts a stored page to ADF and cannot find the
 //! attachment a `media` or `mediaInline` names (it is in the trash, deleted,
@@ -10,8 +11,10 @@
 //! Writing such a node back makes Confluence store it as
 //! `<ri:attachment ri:filename="UNKNOWN_ATTACHMENT">`, so the reference is
 //! lost: restoring the attachment no longer brings the media back
-//! (rust-works/jiraiya#483). [`check_unknown_media`] refuses that write unless
-//! the caller allows it.
+//! (rust-works/jiraiya#483). A create stores it the same way, so the new page
+//! holds a broken reference (rust-works/jiraiya#530).
+//! [`check_unknown_media`] refuses such a write or create unless the caller
+//! allows it.
 
 use anyhow::{bail, Result};
 use serde_json::Value;
@@ -22,17 +25,17 @@ use crate::atlassian::confluence_types::ConfluenceContentType;
 /// The `id` Confluence gives a media node whose attachment it cannot find.
 pub const UNKNOWN_MEDIA_ID: &str = "UNKNOWN_MEDIA_ID";
 
-/// What to do with a write whose body holds media whose attachment Confluence
-/// cannot find.
+/// What to do with a write or create whose body holds media whose attachment
+/// Confluence cannot find.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnUnknownMedia {
     /// Fail. The string, if any, tells the user how to write it regardless.
     Refuse(Option<&'static str>),
-    /// Write, with a warning naming the media Confluence unlinks.
+    /// Send it, with a warning naming the media Confluence unlinks.
     Unlink,
 }
 
-/// What sends a body back to Confluence, which says what to do instead.
+/// What sends a body to Confluence, which says what to do instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyWrite {
     /// A write of a document (`write`, `edit`, the MCP write tools).
@@ -42,6 +45,10 @@ pub enum BodyWrite {
     /// The move of an inline comment, which writes the body back with the
     /// comment's mark moved.
     Reanchor,
+    /// The create of a page or blog post from a body the caller gives.
+    Create,
+    /// The create of a page from a template's body.
+    TemplateCreate,
 }
 
 impl BodyWrite {
@@ -50,7 +57,14 @@ impl BodyWrite {
         match self {
             Self::Publish => "publish",
             Self::Document | Self::Reanchor => "write",
+            Self::Create | Self::TemplateCreate => "create",
         }
+    }
+
+    /// Whether the content is new: it has a title but no ID, and no reference
+    /// or attachment of its own yet.
+    fn creates(self) -> bool {
+        matches!(self, Self::Create | Self::TemplateCreate)
     }
 
     /// What to do instead, given the words for the attachment(s) and the
@@ -64,6 +78,11 @@ impl BodyWrite {
             }
             Self::Publish => format!("Restore {attachment} first, or remove {it} from the draft"),
             Self::Reanchor => format!("Restore {attachment} first, or remove {it} from the {noun}"),
+            Self::Create => format!(
+                "Remove {it} from the body: a file for the {noun} to show can be uploaded to it \
+                 once it is created, and added with a write"
+            ),
+            Self::TemplateCreate => format!("Remove {it} from the template"),
         }
     }
 }
@@ -123,24 +142,26 @@ fn describe(media: &[UnknownMedia]) -> String {
     }
 }
 
-/// Checks `body`, which `write` sends to the page or blog post `id`, for
-/// media whose attachment Confluence cannot find (see the
-/// [module docs](self)).
+/// Checks `body`, which `write` sends to Confluence, for media whose
+/// attachment Confluence cannot find (see the [module docs](self)).
+///
+/// `target` names the page or blog post: its ID, or for a create the title it
+/// is to be given.
 ///
 /// Each such node would be stored as `UNKNOWN_ATTACHMENT`, losing the
-/// reference it holds, so the write is refused unless `on_unknown` allows it,
-/// in which case a warning naming the media is returned. Needs no request, so
-/// callers run it before making any.
+/// reference it holds, so the write or create is refused unless `on_unknown`
+/// allows it, in which case a warning naming the media is returned. Needs no
+/// request, so callers run it before any that writes.
 ///
 /// A node that still carries Confluence's `__fileName` (as in ADF read raw)
 /// is refused too: Confluence would keep only the name, as an attachment of
-/// the page written, which points a reference to another page's attachment at
-/// this one's.
+/// the page written or created, which points a reference to another page's
+/// attachment at this one's.
 pub fn check_unknown_media(
     body: &AdfDocument,
     write: BodyWrite,
     content_type: ConfluenceContentType,
-    id: &str,
+    target: &str,
     on_unknown: OnUnknownMedia,
 ) -> Result<Vec<String>> {
     let mut media = Vec::new();
@@ -149,15 +170,28 @@ pub fn check_unknown_media(
         return Ok(Vec::new());
     }
     let listed = describe(&media);
-    let (it, its, is, attachment) = if media.len() == 1 {
-        ("it", "its reference", "is", "the attachment")
+    let (it, its, is, attachment, broken) = if media.len() == 1 {
+        (
+            "it",
+            "its reference",
+            "is",
+            "the attachment",
+            "a broken reference",
+        )
     } else {
-        ("them", "their references", "are", "the attachments")
+        (
+            "them",
+            "their references",
+            "are",
+            "the attachments",
+            "broken references",
+        )
     };
     let by_name = if media.iter().any(|m| m.name.is_some()) {
+        let holder = if write.creates() { "the new" } else { "this" };
         format!(
             " (or, where the body gives a file name, by that name alone, as an attachment of \
-             this {content_type})"
+             {holder} {content_type})"
         )
     } else {
         String::new()
@@ -167,12 +201,25 @@ pub fn check_unknown_media(
             let hint = hint
                 .map(|hint| format!(". To unlink {it} anyway, {hint}"))
                 .unwrap_or_default();
+            // A create has no reference to lose: it would make a broken one.
+            let (target, harm) = if write.creates() {
+                (
+                    format!("\"{target}\""),
+                    format!("{broken} that restoring {attachment} would not repair"),
+                )
+            } else {
+                (
+                    target.to_string(),
+                    format!(
+                        "losing {its}, so restoring {attachment} would no longer bring {it} back"
+                    ),
+                )
+            };
             bail!(
-                "Refusing to {verb} {content_type} {id}: its body holds {listed} whose attachment \
-                 Confluence cannot find (one in the trash, deleted, or on a page you cannot \
-                 view), read as `id={UNKNOWN_MEDIA_ID}`. Confluence would store {it} as \
-                 `UNKNOWN_ATTACHMENT`{by_name}, losing {its}, so restoring {attachment} would \
-                 no longer bring {it} back. {remedy}{hint}",
+                "Refusing to {verb} {content_type} {target}: its body holds {listed} whose \
+                 attachment Confluence cannot find (one in the trash, deleted, or on a page you \
+                 cannot view), read as `id={UNKNOWN_MEDIA_ID}`. Confluence would store {it} as \
+                 `UNKNOWN_ATTACHMENT`{by_name}, {harm}. {remedy}{hint}",
                 verb = write.verb(),
                 remedy = write.remedy(attachment, it, content_type.noun()),
             )
@@ -402,6 +449,97 @@ mod tests {
         assert!(
             reanchor.ends_with("Restore the attachment first, or remove it from the page"),
             "{reanchor}"
+        );
+    }
+
+    #[test]
+    fn a_create_names_the_title_and_says_the_new_page_would_be_broken() {
+        let message = check_unknown_media(
+            &body(json!([trashed_inline(Some("note.txt"))])),
+            BodyWrite::Create,
+            ConfluenceContentType::Page,
+            "Copied page",
+            OnUnknownMedia::Refuse(Some("pass --unlink-media")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            message,
+            "Refusing to create page \"Copied page\": its body holds an inline file named \
+             \"note.txt\" whose attachment Confluence cannot find (one in the trash, deleted, \
+             or on a page you cannot view), read as `id=UNKNOWN_MEDIA_ID`. Confluence would \
+             store it as `UNKNOWN_ATTACHMENT` (or, where the body gives a file name, by that \
+             name alone, as an attachment of the new page), a broken reference that restoring \
+             the attachment would not repair. Remove it from the body: a file for the page to \
+             show can be uploaded to it once it is created, and added with a write. To unlink \
+             it anyway, pass --unlink-media"
+        );
+    }
+
+    #[test]
+    fn a_create_of_several_media_speaks_of_them_all() {
+        let message = check_unknown_media(
+            &body(json!([trashed_image(), trashed_image()])),
+            BodyWrite::Create,
+            ConfluenceContentType::BlogPost,
+            "News",
+            OnUnknownMedia::Refuse(None),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.starts_with("Refusing to create blog post \"News\": its body holds 2 media"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(
+                "Confluence would store them as `UNKNOWN_ATTACHMENT`, broken references that \
+                 restoring the attachments would not repair. Remove them from the body: a file \
+                 for the blog post to show can be uploaded to it once it is created, and added \
+                 with a write"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_create_from_a_template_says_to_remove_the_media_from_it() {
+        let message = check_unknown_media(
+            &body(json!([trashed_image()])),
+            BodyWrite::TemplateCreate,
+            ConfluenceContentType::Page,
+            "Retro",
+            OnUnknownMedia::Refuse(None),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.starts_with("Refusing to create page \"Retro\":"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("would not repair. Remove it from the template"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unlinking_on_a_create_warns_of_the_new_page() {
+        let warnings = check_unknown_media(
+            &body(json!([trashed_inline(Some("a.txt"))])),
+            BodyWrite::Create,
+            ConfluenceContentType::Page,
+            "Copied page",
+            OnUnknownMedia::Unlink,
+        )
+        .unwrap();
+        assert_eq!(
+            warnings,
+            [
+                "an inline file named \"a.txt\" whose attachment Confluence cannot find is stored \
+              as `UNKNOWN_ATTACHMENT` (or, where the body gives a file name, by that name alone, \
+              as an attachment of the new page), unlinking it for good"
+            ]
         );
     }
 

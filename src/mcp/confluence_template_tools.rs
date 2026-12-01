@@ -14,13 +14,16 @@ use rmcp::{
 use serde::Deserialize;
 
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite};
 use crate::atlassian::confluence_template::{variable_values, TemplateFormat, TemplateKind};
 use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
+use crate::atlassian::warnings;
 use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
 
 use super::confluence_tools::{
-    confluence_create_dry_run_preview, run_confluence_create, ConfluenceCreateParams,
+    confluence_create_dry_run_preview, on_unknown_media, run_confluence_create,
+    ConfluenceCreateParams,
 };
 use super::error::tool_error;
 use super::server::JiraiyaServer;
@@ -103,7 +106,16 @@ async fn create_from_template(
     let (client, _url) = create_client()?;
     let api = ConfluenceApi::new(client);
     let page = api.template_page(template_id, &values).await?;
+    // The body is the template's, so it can only be checked once that is read.
+    let media_warnings = check_unknown_media(
+        &page.adf,
+        BodyWrite::TemplateCreate,
+        ConfluenceContentType::Page,
+        title,
+        on_unknown_media(create.unlink_media),
+    )?;
     if !create.dry_run {
+        media_warnings.into_iter().for_each(warnings::report);
         return api
             .create_from_template(&page, space_key, title, parent_id)
             .await;
@@ -134,8 +146,9 @@ async fn create_from_template(
             .context("Failed to serialize the template's labels")?,
         );
     }
-    let warnings: Vec<String> = check.unchecked.into_iter().collect();
-    Ok(prepend_warnings_key(&warnings, preview))
+    let mut dry_run_warnings = media_warnings;
+    dry_run_warnings.extend(check.unchecked);
+    Ok(prepend_warnings_key(&dry_run_warnings, preview))
 }
 
 /// The labels a dry run says the page would be given.
@@ -280,6 +293,7 @@ mod tests {
 
     use super::*;
     use crate::atlassian::auth::test_util::EnvGuard;
+    use crate::mcp::warnings_yaml::parse_with_warnings;
 
     fn text(result: &CallToolResult) -> String {
         result.content[0].as_text().unwrap().text.clone()
@@ -433,6 +447,7 @@ mod tests {
                 content_path: None,
                 parent_id: None,
                 format: None,
+                unlink_media: false,
                 dry_run: false,
             },
             template_id: Some("77".to_string()),
@@ -449,13 +464,18 @@ mod tests {
     /// `ENG` (ID `98765`), which accepts a page create (`54321`) and a label
     /// add.
     async fn template_site() -> MockServer {
-        let server = MockServer::start().await;
         let body = json!({"version": 1, "type": "doc", "content": [{"type": "paragraph", "content": [
             {"type": "inlineExtension", "attrs": {
                 "extensionType": "com.atlassian.confluence.template", "extensionKey": "variable",
                 "parameters": {"name": "who", "type": "text"}
             }}
         ]}]});
+        template_site_with(body).await
+    }
+
+    /// [`template_site`] with `body` as the template's body.
+    async fn template_site_with(body: serde_json::Value) -> MockServer {
+        let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/wiki/rest/api/template/77"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -537,6 +557,58 @@ mod tests {
             .unwrap()
             .iter()
             .any(|r| r.method.as_str() == "POST"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_tool_refuses_a_template_holding_media_confluence_cannot_find_unless_asked() {
+        // Issue rust-works/jiraiya#530.
+        let body = json!({"version": 1, "type": "doc", "content": [{"type": "mediaSingle", "content": [
+            {"type": "media", "attrs": {"type": "file", "id": "UNKNOWN_MEDIA_ID", "collection": ""}}
+        ]}]});
+        let warning = "an image whose attachment Confluence cannot find is stored as \
+                       `UNKNOWN_ATTACHMENT`, unlinking it for good";
+        for dry_run in [false, true] {
+            let server = template_site_with(body.clone()).await;
+            let guard = EnvGuard::take();
+            let _home = guard.set_credentials(&server.uri());
+            let mut params = template_create(None);
+            params.create.dry_run = dry_run;
+            let err = run_create_tool(&params).await.unwrap_err().to_string();
+            assert!(
+                err.starts_with(
+                    "Refusing to create page \"From a template\": its body holds an image whose"
+                ),
+                "{err}"
+            );
+            assert!(
+                err.ends_with(
+                    "Remove it from the template. To unlink it anyway, set `unlink_media: true`"
+                ),
+                "{err}"
+            );
+            // Only the template was read.
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+            params.create.unlink_media = true;
+            let (result, reported) =
+                crate::atlassian::warnings::collect(run_create_tool(&params)).await;
+            let text = result.unwrap();
+            let created = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.method.as_str() == "POST" && r.url.path() == "/wiki/api/v2/pages");
+            assert_eq!(created, !dry_run);
+            if dry_run {
+                let (_, listed) = parse_with_warnings(&text);
+                assert_eq!(listed, [warning]);
+                assert!(reported.is_empty(), "{reported:?}");
+            } else {
+                assert_eq!(text, "54321");
+                assert_eq!(reported, [warning]);
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -10,6 +10,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, TemplatePage};
 use crate::atlassian::confluence_links::{check_links, LinkWrite};
+use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_template::parse_variables;
 use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
@@ -24,6 +25,10 @@ use crate::cli::atlassian::pasted_url;
 /// The page is published, unless the document's frontmatter says
 /// `status: draft`. With `--template`, the page is created from a template's
 /// body instead of an input file, and given the template's labels.
+///
+/// A body holding media whose attachment Confluence cannot find, as a page
+/// read while its attachment is in the trash, is refused (dry run included)
+/// unless `--unlink-media` is given.
 #[derive(Parser)]
 pub struct CreateCommand {
     /// Input file containing a JFM document, markdown without frontmatter, or ADF
@@ -64,6 +69,13 @@ pub struct CreateCommand {
     #[arg(long, value_parser = pasted_url::page_id)]
     pub parent: Option<String>,
 
+    /// Creates from a body holding media whose attachment Confluence cannot
+    /// find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a create is
+    /// refused.
+    #[arg(long)]
+    pub unlink_media: bool,
+
     /// Shows what would be sent without creating. Makes the create's checks:
     /// reads the space, looks up the title in it, and reads the parent (and
     /// reads the template, with `--template`).
@@ -79,6 +91,7 @@ struct TemplateCreate<'a> {
     title: &'a str,
     parent_id: Option<&'a str>,
     values: BTreeMap<String, String>,
+    on_unknown_media: OnUnknownMedia,
 }
 
 /// Parameters extracted for page or blog post creation.
@@ -157,7 +170,18 @@ impl CreateCommand {
             title,
             parent_id: self.parent.as_deref(),
             values: parse_variables(&self.vars)?,
+            on_unknown_media: self.on_unknown_media(),
         })
+    }
+
+    /// What to do with media whose attachment Confluence cannot find, as
+    /// `--unlink-media` says.
+    fn on_unknown_media(&self) -> OnUnknownMedia {
+        if self.unlink_media {
+            OnUnknownMedia::Unlink
+        } else {
+            OnUnknownMedia::Refuse(Some("pass --unlink-media"))
+        }
     }
 
     /// Resolves page creation parameters from input file and CLI flags.
@@ -177,6 +201,13 @@ impl CreateCommand {
             ContentFormat::Adf => self.resolve_from_adf(content_type),
         }?;
         check_page_title(&params.title)?;
+        report_unknown_media(
+            &params.adf,
+            BodyWrite::Create,
+            content_type,
+            &params.title,
+            self.on_unknown_media(),
+        )?;
         Ok(params)
     }
 
@@ -242,6 +273,22 @@ fn check_site(params: &CreateParams, client: &AtlassianClient) -> Result<()> {
     params.site.check(client.instance_url())
 }
 
+/// Refuses the create of `title` from a body holding media whose attachment
+/// Confluence cannot find, or reports what `on_unknown` lets it unlink (see
+/// [`check_unknown_media`]).
+fn report_unknown_media(
+    adf: &AdfDocument,
+    write: BodyWrite,
+    content_type: ConfluenceContentType,
+    title: &str,
+    on_unknown: OnUnknownMedia,
+) -> Result<()> {
+    for warning in check_unknown_media(adf, write, content_type, title, on_unknown)? {
+        warnings::report(warning);
+    }
+    Ok(())
+}
+
 /// Creates a Confluence page or blog post from resolved parameters.
 async fn run_create(api: &ConfluenceApi, params: &CreateParams) -> Result<()> {
     let page_id = api
@@ -270,6 +317,14 @@ async fn run_template_create(
     let page = api
         .template_page(create.template_id, &create.values)
         .await?;
+    // The body is the template's, so it can only be checked once that is read.
+    report_unknown_media(
+        &page.adf,
+        BodyWrite::TemplateCreate,
+        ConfluenceContentType::Page,
+        create.title,
+        create.on_unknown_media,
+    )?;
     if dry_run {
         let check = api
             .check_new_content(
@@ -390,6 +445,7 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -414,6 +470,7 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -439,6 +496,7 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -462,6 +520,7 @@ mod tests {
             space: Some("NEW".to_string()),
             title: Some("New Title".to_string()),
             parent: Some("99999".to_string()),
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -486,6 +545,7 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -508,6 +568,7 @@ mod tests {
             space: Some("ENG".to_string()),
             title: Some("New Page".to_string()),
             parent: None,
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -534,6 +595,7 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -568,6 +630,7 @@ mod tests {
                 space: Some("ENG".to_string()),
                 title: Some("New Page".to_string()),
                 parent: None,
+                unlink_media: false,
                 dry_run: false,
                 template: None,
                 vars: vec![],
@@ -605,6 +668,7 @@ mod tests {
                 space: Some("ENG".to_string()),
                 title: Some("New Page".to_string()),
                 parent: None,
+                unlink_media: false,
                 dry_run: false,
                 template: None,
                 vars: vec![],
@@ -633,6 +697,7 @@ mod tests {
             space: None,
             title: Some("Title".to_string()),
             parent: None,
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -654,6 +719,7 @@ mod tests {
             space: Some("ENG".to_string()),
             title: None,
             parent: None,
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -678,6 +744,7 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            unlink_media: false,
             dry_run: true,
             template: None,
             vars: vec![],
@@ -701,6 +768,7 @@ mod tests {
             space: Some("ENG".to_string()),
             title: Some("Test".to_string()),
             parent: None,
+            unlink_media: false,
             dry_run: true,
             template: None,
             vars: vec![],
@@ -752,6 +820,7 @@ mod tests {
             space: Some("ENG".to_string()),
             title: Some("Test".to_string()),
             parent: None,
+            unlink_media: false,
             dry_run: true,
             template: None,
             vars: vec![],
@@ -799,6 +868,7 @@ mod tests {
             space: Some("ENG".to_string()),
             title: Some("Test".to_string()),
             parent: None,
+            unlink_media: false,
             dry_run: true,
             template: None,
             vars: vec![],
@@ -934,6 +1004,7 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -1019,6 +1090,7 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -1114,6 +1186,7 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            unlink_media: false,
             dry_run: false,
             template: None,
             vars: vec![],
@@ -1486,15 +1559,23 @@ mod tests {
     /// and space `ENG` (ID `98765`), which accepts a page create (`54321`)
     /// and a label add.
     async fn template_site() -> wiremock::MockServer {
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "By "},
+                {"type": "inlineExtension", "attrs": {
+                    "extensionType": "com.atlassian.confluence.template",
+                    "extensionKey": "variable",
+                    "parameters": {"name": "who", "type": "text"}
+                }}
+            ]}
+        ]});
+        template_site_with(body).await
+    }
+
+    /// [`template_site`] with `body` as the template's body.
+    async fn template_site_with(body: serde_json::Value) -> wiremock::MockServer {
         use serde_json::json;
         let server = wiremock::MockServer::start().await;
-        let body = json!({"version": 1, "type": "doc", "content": [{"type": "paragraph", "content": [
-            {"type": "text", "text": "By "},
-            {"type": "inlineExtension", "attrs": {
-                "extensionType": "com.atlassian.confluence.template", "extensionKey": "variable",
-                "parameters": {"name": "who", "type": "text"}
-            }}
-        ]}]});
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/rest/api/template/77"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
@@ -1627,6 +1708,7 @@ mod tests {
             title: "T",
             parent_id: None,
             values: BTreeMap::new(),
+            on_unknown_media: OnUnknownMedia::Refuse(None),
         };
         let mut unlabelled = page;
         unlabelled.labels.clear();
@@ -1661,6 +1743,226 @@ mod tests {
                 error.to_string().contains("rendered, read-only view"),
                 "{error:#}"
             );
+        }
+    }
+
+    // ── media Confluence cannot find ───────────────────────────────
+
+    /// Markdown holding an inline file and an image as Confluence reads them
+    /// when it cannot find their attachments.
+    const UNKNOWN_MEDIA_MARKDOWN: &str = "See :media-inline[]{id=UNKNOWN_MEDIA_ID collection=} \
+                                          here.\n\n![](){type=file id=UNKNOWN_MEDIA_ID collection=}\n";
+
+    /// The same media as Confluence's ADF gives them, with the editor's name
+    /// for the inline file.
+    fn unknown_media_adf() -> serde_json::Value {
+        serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "mediaInline", "attrs": {
+                "id": "UNKNOWN_MEDIA_ID", "collection": "", "__fileName": "note.txt"
+            }}]},
+            {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                {"type": "media", "attrs": {
+                    "type": "file", "id": "UNKNOWN_MEDIA_ID", "collection": ""
+                }}
+            ]}
+        ]})
+    }
+
+    /// How many times `text` names the ID of media Confluence cannot find.
+    fn unknown_media_in(text: &str) -> usize {
+        text.matches("\"id\":\"UNKNOWN_MEDIA_ID\"").count()
+    }
+
+    /// A create of a page or blog post "New page" in space `ENG` from a file
+    /// of `body` in `format`, with the temporary directory that holds it.
+    fn media_create(body: &str, format: ContentFormat) -> (tempfile::TempDir, CreateCommand) {
+        let (dir, mut cmd) = blog_command(body);
+        cmd.format = format;
+        cmd.space = Some("ENG".to_string());
+        cmd.title = Some("New page".to_string());
+        (dir, cmd)
+    }
+
+    #[tokio::test]
+    async fn media_confluence_cannot_find_are_refused_before_any_request() {
+        let document = format!(
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\n---\n\n{UNKNOWN_MEDIA_MARKDOWN}"
+        );
+        let adf = unknown_media_adf().to_string();
+        for (body, format) in [
+            (document.as_str(), ContentFormat::Jfm),
+            (UNKNOWN_MEDIA_MARKDOWN, ContentFormat::Jfm),
+            (adf.as_str(), ContentFormat::Adf),
+        ] {
+            for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+                for dry_run in [false, true] {
+                    let server = wiremock::MockServer::start().await;
+                    let (_dir, mut cmd) = media_create(body, format.clone());
+                    cmd.dry_run = dry_run;
+                    let client = crate::atlassian::client::AtlassianClient::new(
+                        &server.uri(),
+                        "user@test.com",
+                        "token",
+                    )
+                    .unwrap();
+                    let err = cmd
+                        .dispatch_as(content_type, move || Ok(client))
+                        .await
+                        .unwrap_err()
+                        .to_string();
+                    assert!(
+                        err.starts_with(&format!(
+                            "Refusing to create {content_type} \"New page\": its body holds 2 \
+                             media (an inline file"
+                        )),
+                        "{err}"
+                    );
+                    assert!(
+                        err.ends_with("To unlink them anyway, pass --unlink-media"),
+                        "{err}"
+                    );
+                    assert!(server.received_requests().await.unwrap().is_empty());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unlink_media_creates_with_media_confluence_cannot_find() {
+        for (content_type, collection) in [
+            (ConfluenceContentType::Page, "pages"),
+            (ConfluenceContentType::BlogPost, "blogposts"),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            crate::test_support::mount_blog_title_lookup(&server, "98765", serde_json::json!([]))
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/{collection}"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": "54321"})),
+                )
+                .mount(&server)
+                .await;
+            let (_dir, mut cmd) = media_create(UNKNOWN_MEDIA_MARKDOWN, ContentFormat::Jfm);
+            cmd.unlink_media = true;
+            let client = crate::atlassian::client::AtlassianClient::new(
+                &server.uri(),
+                "user@test.com",
+                "token",
+            )
+            .unwrap();
+            let (result, warnings) = crate::atlassian::warnings::collect(
+                cmd.dispatch_as(content_type, move || Ok(client)),
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(
+                warnings,
+                ["2 media (an inline file and an image) whose attachment Confluence cannot find \
+                  are stored as `UNKNOWN_ATTACHMENT`, unlinking them for good"]
+            );
+            let posted: Vec<serde_json::Value> = sent(&server)
+                .await
+                .into_iter()
+                .filter(|(request, _)| request.starts_with("POST"))
+                .filter_map(|(_, body)| body)
+                .collect();
+            assert_eq!(posted.len(), 1, "{posted:?}");
+            let body = posted[0]["body"]["value"].as_str().unwrap();
+            assert_eq!(unknown_media_in(body), 2, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unlink_media_dry_run_warns_without_credentials() {
+        let (_dir, mut cmd) = media_create(&unknown_media_adf().to_string(), ContentFormat::Adf);
+        cmd.unlink_media = true;
+        cmd.dry_run = true;
+        let (result, warnings) =
+            crate::atlassian::warnings::collect(cmd.dispatch(|| anyhow::bail!("no credentials")))
+                .await;
+        result.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("by that name alone, as an attachment of the new page"),
+            "{warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_template_holding_media_confluence_cannot_find_creates_nothing() {
+        for dry_run in [false, true] {
+            let server = template_site_with(unknown_media_adf()).await;
+            let client = crate::atlassian::client::AtlassianClient::new(
+                &server.uri(),
+                "user@test.com",
+                "token",
+            )
+            .unwrap();
+            let mut cmd = template_command(&["--template", "77", "--space", "ENG", "--title", "T"]);
+            cmd.dry_run = dry_run;
+            let err = cmd
+                .dispatch(move || Ok(client))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with("Refusing to create page \"T\": its body holds 2 media"),
+                "{err}"
+            );
+            assert!(
+                err.ends_with(
+                    "Remove them from the template. To unlink them anyway, pass --unlink-media"
+                ),
+                "{err}"
+            );
+            // Only the template was read.
+            let sent: Vec<String> = sent(&server).await.into_iter().map(|(r, _)| r).collect();
+            assert_eq!(sent, ["GET /wiki/rest/api/template/77"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn unlink_media_creates_from_a_template_holding_media_confluence_cannot_find() {
+        for dry_run in [false, true] {
+            let server = template_site_with(unknown_media_adf()).await;
+            let client = crate::atlassian::client::AtlassianClient::new(
+                &server.uri(),
+                "user@test.com",
+                "token",
+            )
+            .unwrap();
+            let mut cmd = template_command(&[
+                "--template",
+                "77",
+                "--space",
+                "ENG",
+                "--title",
+                "T",
+                "--unlink-media",
+            ]);
+            cmd.dry_run = dry_run;
+            let (result, warnings) =
+                crate::atlassian::warnings::collect(cmd.dispatch(move || Ok(client))).await;
+            result.unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("unlinking them for good"));
+            let posted: Vec<serde_json::Value> = sent(&server)
+                .await
+                .into_iter()
+                .filter(|(request, _)| request == "POST /wiki/api/v2/pages")
+                .filter_map(|(_, body)| body)
+                .collect();
+            if dry_run {
+                assert!(posted.is_empty(), "{posted:?}");
+            } else {
+                let body = posted[0]["body"]["value"].as_str().unwrap();
+                assert_eq!(unknown_media_in(body), 2, "{body}");
+            }
         }
     }
 }
