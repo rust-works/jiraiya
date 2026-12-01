@@ -2415,11 +2415,45 @@ pub(crate) struct ConfluenceLongTaskRef {
     pub id: String,
 }
 
-/// The status of a page, from `GET /wiki/api/v2/pages/{id}`.
+/// The status of a page and where it sits, from
+/// `GET /wiki/api/v2/pages/{id}`.
 #[derive(Deserialize)]
 pub(crate) struct ConfluencePageStatus {
     #[serde(default)]
     pub(crate) status: Option<String>,
+    #[serde(rename = "parentId", default)]
+    pub(crate) parent_id: Option<String>,
+    #[serde(rename = "parentType", default)]
+    pub(crate) parent_type: Option<String>,
+}
+
+impl ConfluencePageStatus {
+    /// The page or folder the content sits under, if it has a parent. A blog
+    /// post has none, and neither does a trashed page.
+    pub(crate) fn parent(self) -> Option<ContentParent> {
+        Some(ContentParent {
+            id: self.parent_id?,
+            content_type: self.parent_type,
+        })
+    }
+}
+
+/// The page or folder a page sits under. It displays as `page 123`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentParent {
+    /// Content ID.
+    pub id: String,
+    /// `page`, `folder`, ..., when Confluence says.
+    pub content_type: Option<String>,
+}
+
+impl std::fmt::Display for ContentParent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.content_type {
+            Some(kind) => write!(f, "{kind} {}", self.id),
+            None => f.write_str(&self.id),
+        }
+    }
 }
 
 #[cfg(test)]

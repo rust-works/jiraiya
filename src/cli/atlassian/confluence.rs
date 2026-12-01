@@ -86,10 +86,27 @@ pub enum ConfluenceSubcommands {
     /// Creates a new Confluence page (mirrors the `confluence_create` MCP tool).
     Create(create::CreateCommand),
     /// Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool).
+    ///
+    /// A page is moved to the space's trash. On Confluence Cloud its child
+    /// pages move up to its parent, and the result names the page or folder it
+    /// was under: a restore from the trash puts it under the space's home page
+    /// instead.
     Delete(delete::DeleteCommand),
     /// Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool).
     Publish(publish::PublishCommand),
     /// Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool).
+    ///
+    /// Without `--version`, a trashed page returns with its old title, body
+    /// and version number, but not to its old place: Confluence puts it under
+    /// the space's home page, and child pages that moved up when it was
+    /// deleted stay where they are. The result names the parent it is under;
+    /// move it with `confluence move`. A page whose title another page has
+    /// taken since is refused. With `--version`, Confluence makes a new
+    /// version holding that version's body, keeping the current title unless
+    /// `--restore-title` is given. A version whose body lacks the highlight of
+    /// an open inline comment would detach the comment from the text, so it is
+    /// refused (dry run included) unless `--detach-comments` is given;
+    /// `--force` does not skip this check.
     Restore(restore::RestoreCommand),
     /// Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool).
     Move(move_page::MoveCommand),

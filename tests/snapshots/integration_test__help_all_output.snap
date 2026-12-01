@@ -832,7 +832,7 @@ Options:
       --dry-run  Prints what the delete would do without doing it: move the page to the trash, purge it or discard it, or refuse. Reads the page to name it and check its status
       --purge    Deletes the page permanently instead of moving it to the trash (requires space admin). A page not yet in the trash is moved there first; a page already there can only be purged
       --draft    Discards a draft that has never been published. Confluence deletes it permanently: it does not go to the trash
-  -h, --help     Print help
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
@@ -1232,7 +1232,7 @@ Options:
       --detach-comments    Restores a version that lacks the highlight of open inline comments, detaching them from the text (with `--version`). Without it such a restore is refused
       --force              Skips the confirmation prompt
       --dry-run            Prints what would be restored without restoring it. Reads the page, and looks up in the space the title a restore from the trash or `--restore-title` brings back. With `--version`, a page with inline-comment highlights also has that version's body read, and its inline comments when the restore changes a highlight
-  -h, --help               Print help
+  -h, --help               Print help (see more with '--help')
 
 
 ================================================================================
