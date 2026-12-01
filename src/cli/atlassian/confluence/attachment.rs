@@ -378,7 +378,8 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without making any API calls.
+    /// Prints what would be deleted without deleting it. Reads the
+    /// attachment to name it.
     #[arg(long)]
     pub dry_run: bool,
 
@@ -408,11 +409,14 @@ impl DeleteCommand {
     ) -> Result<()> {
         path_segment("attachment ID", &self.attachment_id)?;
         if !self.force || self.dry_run {
-            let prompt = format_delete_prompt(&self.attachment_id, self.purge);
+            // Read the attachment first, so the prompt and the dry run name it
+            // and a missing ID fails here (rust-works/jiraiya#490).
+            let target = api.attachment_delete_target(&self.attachment_id).await?;
+            let prompt = format_delete_prompt(&target, self.purge);
             let dry_run_message = if self.purge {
-                format!("Would permanently purge attachment {}.", self.attachment_id)
+                format!("Would permanently purge {target}.")
             } else {
-                format!("Would delete attachment {}.", self.attachment_id)
+                format!("Would delete {target}.")
             };
 
             let outcome = guard_destructive_with_io(
@@ -444,12 +448,13 @@ impl DeleteCommand {
     }
 }
 
-/// Formats the deletion confirmation prompt.
-fn format_delete_prompt(attachment_id: &str, purge: bool) -> String {
+/// Formats the deletion confirmation prompt for `target`, which names the
+/// attachment.
+fn format_delete_prompt(target: &str, purge: bool) -> String {
     if purge {
-        format!("Permanently purge attachment {attachment_id}? [y/N] ")
+        format!("Permanently purge {target}? [y/N] ")
     } else {
-        format!("Delete attachment {attachment_id}? [y/N] ")
+        format!("Delete {target}? [y/N] ")
     }
 }
 
@@ -574,16 +579,16 @@ mod tests {
     #[test]
     fn format_delete_prompt_default() {
         assert_eq!(
-            format_delete_prompt("att-1", false),
-            "Delete attachment att-1? [y/N] "
+            format_delete_prompt("attachment att-1 (a.png on page 1)", false),
+            "Delete attachment att-1 (a.png on page 1)? [y/N] "
         );
     }
 
     #[test]
     fn format_delete_prompt_purge() {
         assert_eq!(
-            format_delete_prompt("att-1", true),
-            "Permanently purge attachment att-1? [y/N] "
+            format_delete_prompt("attachment att-1 (a.png on page 1)", true),
+            "Permanently purge attachment att-1 (a.png on page 1)? [y/N] "
         );
     }
 
@@ -976,6 +981,39 @@ mod tests {
         ConfluenceApi::new(client)
     }
 
+    /// Answers the read of attachment att-1, `a.png` on page 12345, that a
+    /// delete's prompt and dry run make (rust-works/jiraiya#490).
+    async fn mount_attachment(server: &wiremock::MockServer) {
+        crate::test_support::mount_delete_target(
+            server,
+            "/wiki/api/v2/attachments/att-1",
+            serde_json::json!({"id": "att-1", "title": "a.png", "pageId": "12345"}),
+        )
+        .await;
+    }
+
+    /// rust-works/jiraiya#490: a dry run of an attachment that does not exist
+    /// fails, rather than saying it would delete it.
+    #[tokio::test]
+    async fn delete_dry_run_of_a_missing_attachment_fails() {
+        let server = wiremock::MockServer::start().await;
+        let cmd = DeleteCommand {
+            attachment_id: "att-9".to_string(),
+            force: false,
+            dry_run: true,
+            purge: false,
+        };
+        let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"").await;
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Attachment att-9 does not exist"),
+            "{err}"
+        );
+        assert!(out.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
     async fn mount_delete_mock(server: &wiremock::MockServer, attachment_id: &str) {
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(format!(
@@ -1025,6 +1063,7 @@ mod tests {
     async fn delete_execute_with_dry_run_does_not_call_delete() {
         // No DELETE mock — confirms the API is *not* called on dry-run.
         let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
 
         let cmd = DeleteCommand {
             attachment_id: "att-1".to_string(),
@@ -1034,13 +1073,17 @@ mod tests {
         };
         let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"").await;
         assert!(result.is_ok(), "{result:?}");
-        assert!(out.contains("Would delete attachment att-1."));
-        assert!(!out.contains("Deleted attachment"));
+        assert_eq!(
+            out,
+            "Would delete attachment att-1 (a.png on page 12345).\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
     async fn delete_execute_with_dry_run_and_purge_adjusts_wording() {
         let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
 
         let cmd = DeleteCommand {
             attachment_id: "att-1".to_string(),
@@ -1050,13 +1093,17 @@ mod tests {
         };
         let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"").await;
         assert!(result.is_ok(), "{result:?}");
-        assert!(out.contains("Would permanently purge attachment att-1."));
+        assert_eq!(
+            out,
+            "Would permanently purge attachment att-1 (a.png on page 12345).\n"
+        );
     }
 
     #[tokio::test]
     async fn delete_execute_dry_run_wins_over_force() {
         // No DELETE mock — dry-run takes precedence and skips the API.
         let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
 
         let cmd = DeleteCommand {
             attachment_id: "att-1".to_string(),
@@ -1066,13 +1113,17 @@ mod tests {
         };
         let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"").await;
         assert!(result.is_ok(), "{result:?}");
-        assert!(out.contains("Would delete attachment att-1."));
-        assert!(!out.contains("Deleted attachment"));
+        assert_eq!(
+            out,
+            "Would delete attachment att-1 (a.png on page 12345).\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
     async fn delete_execute_with_prompt_yes_calls_delete() {
         let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
         mount_delete_mock(&server, "att-1").await;
 
         let cmd = DeleteCommand {
@@ -1083,7 +1134,7 @@ mod tests {
         };
         let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"y\n").await;
         assert!(result.is_ok(), "{result:?}");
-        assert!(out.contains("Delete attachment att-1? [y/N]"));
+        assert!(out.contains("Delete attachment att-1 (a.png on page 12345)? [y/N]"));
         assert!(out.contains("Deleted attachment att-1"));
     }
 
@@ -1091,6 +1142,7 @@ mod tests {
     async fn delete_execute_with_prompt_no_skips_api() {
         // No DELETE mock — confirms the API is *not* called when declined.
         let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
 
         let cmd = DeleteCommand {
             attachment_id: "att-1".to_string(),
@@ -1100,7 +1152,7 @@ mod tests {
         };
         let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"n\n").await;
         assert!(result.is_ok(), "{result:?}");
-        assert!(out.contains("Permanently purge attachment att-1? [y/N]"));
+        assert!(out.contains("Permanently purge attachment att-1 (a.png on page 12345)? [y/N]"));
         assert!(out.contains("Cancelled."));
         assert!(!out.contains("Deleted attachment"));
     }
@@ -1130,6 +1182,7 @@ mod tests {
     async fn delete_execute_dry_run_propagates_guard_error() {
         use crate::test_support::failing_io::FailingWriter;
         let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
         let cmd = DeleteCommand {
             attachment_id: "att-1".to_string(),
             force: false,

@@ -593,7 +593,8 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without making any API calls.
+    /// Prints what would be deleted without deleting it. Reads the comment
+    /// to name it and check its kind.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -617,8 +618,17 @@ impl DeleteCommand {
     ) -> Result<()> {
         path_segment("comment ID", &self.comment_id)?;
         let kind: CommentKind = self.kind.into();
-        let prompt = format!("Delete {kind} comment {}? [y/N] ", self.comment_id);
-        let dry_run_message = format!("Would delete {kind} comment {}.", self.comment_id);
+        // Read the comment first, so the prompt and the dry run name it, and
+        // a missing ID or a comment of the other kind fails here
+        // (rust-works/jiraiya#490). `--force` alone skips it, as it skips the
+        // prompt.
+        let target = if !self.force || self.dry_run {
+            api.comment_delete_target(&self.comment_id, kind).await?
+        } else {
+            format!("{kind} comment {}", self.comment_id)
+        };
+        let prompt = format!("Delete {target}? [y/N] ");
+        let dry_run_message = format!("Would delete {target}.");
         let outcome = guard_destructive_with_io(
             &GuardOptions {
                 prompt: &prompt,
@@ -1551,10 +1561,56 @@ mod tests {
             .contains("Deleted comment 555."));
     }
 
+    /// Answers the read of `kind` comment 555 on page 12345 that a delete's
+    /// prompt and dry run make (rust-works/jiraiya#490).
+    async fn mount_comment(server: &wiremock::MockServer, kind: &str) {
+        crate::test_support::mount_delete_target(
+            server,
+            &format!("/wiki/api/v2/{kind}-comments/555"),
+            serde_json::json!({"id": "555", "pageId": "12345"}),
+        )
+        .await;
+    }
+
+    /// rust-works/jiraiya#490: the dry run refuses a comment of the other
+    /// kind, and one that does not exist, and deletes nothing.
+    #[tokio::test]
+    async fn delete_comment_dry_run_refuses_the_wrong_kind_or_a_missing_id() {
+        let server = wiremock::MockServer::start().await;
+        mount_comment(&server, "inline").await;
+        let api = mock_api(&server);
+        for (comment_id, wanted) in [
+            (
+                "555",
+                "Comment 555 is an inline comment, not a footer comment, so nothing was \
+                 deleted; give its kind as inline",
+            ),
+            (
+                "999",
+                "Footer comment 999 does not exist, or you cannot see it, so nothing was deleted",
+            ),
+        ] {
+            let mut input = std::io::Cursor::new(Vec::<u8>::new());
+            let mut output = Vec::<u8>::new();
+            let err = DeleteCommand {
+                comment_id: comment_id.to_string(),
+                kind: CommentKindArg::Footer,
+                force: false,
+                dry_run: true,
+            }
+            .execute_with_io(&api, &mut input, &mut output)
+            .await
+            .unwrap_err();
+            assert_eq!(err.to_string(), wanted);
+            assert!(output.is_empty());
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
     #[tokio::test]
     async fn delete_comment_dry_run_makes_no_api_call() {
-        // No mocks mounted: a real DELETE would 404/connect-fail.
         let server = wiremock::MockServer::start().await;
+        mount_comment(&server, "inline").await;
         let api = mock_api(&server);
         let cmd = DeleteCommand {
             comment_id: "555".to_string(),
@@ -1568,8 +1624,8 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would delete inline comment 555."));
-        assert!(!out.contains("Deleted comment"));
+        assert_eq!(out, "Would delete inline comment 555 on page 12345.\n");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
@@ -1711,6 +1767,7 @@ mod tests {
     #[tokio::test]
     async fn delete_comment_prompt_no_makes_no_delete() {
         let server = wiremock::MockServer::start().await;
+        mount_comment(&server, "footer").await;
         let api = mock_api(&server);
         let cmd = DeleteCommand {
             comment_id: "555".to_string(),
@@ -1723,9 +1780,10 @@ mod tests {
         cmd.execute_with_io(&api, &mut input, &mut output)
             .await
             .unwrap();
-        assert!(!String::from_utf8(output)
-            .unwrap()
-            .contains("Deleted comment"));
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Delete footer comment 555 on page 12345? [y/N] Cancelled.\n"
+        );
     }
 
     // ── run_list_comments / run_add_comment ────────────────────────
@@ -2849,6 +2907,7 @@ mod tests {
     #[tokio::test]
     async fn delete_comment_dry_run_propagates_guard_error() {
         let server = wiremock::MockServer::start().await;
+        mount_comment(&server, "inline").await;
         let api = mock_api(&server);
         let cmd = DeleteCommand {
             comment_id: "555".to_string(),

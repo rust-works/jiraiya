@@ -113,7 +113,7 @@ pub struct RevokeCommand {
     pub force: bool,
 
     /// Prints what would be revoked without revoking it. Reads the site to
-    /// look up a group; for a user no API calls are made.
+    /// look up a group, and whether the restriction is in place.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -145,6 +145,24 @@ impl RevokeCommand {
             subject.id,
             restriction.subject.label()
         );
+        if (!self.force || self.dry_run)
+            && !api.restriction_in_place(&subject.id, &restriction).await?
+        {
+            // Not there to revoke: say so rather than ask
+            // (rust-works/jiraiya#490).
+            writeln!(
+                writer,
+                "Page {} has no {op} restriction for {}; nothing {}.",
+                subject.id,
+                restriction.subject.label(),
+                if self.dry_run {
+                    "would be revoked"
+                } else {
+                    "was revoked"
+                }
+            )?;
+            return Ok(());
+        }
         let outcome = guard_destructive_with_io(
             &GuardOptions {
                 prompt: &format!("Revoke {what}? [y/N] "),
@@ -438,6 +456,14 @@ mod tests {
     ) -> (Result<()>, String, Vec<wiremock::Request>) {
         let server = wiremock::MockServer::start().await;
         mount_devs_group(&server).await;
+        // The group holds the restriction (rust-works/jiraiya#490).
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/{DEVS_ID}"
+            )))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .mount(&server)
@@ -508,10 +534,23 @@ mod tests {
         }
     }
 
-    /// A user's revocation is described without reading the site at all.
+    /// A user's revocation reads only whether the user holds the restriction
+    /// (rust-works/jiraiya#490), and sends nothing.
     #[tokio::test]
     async fn revoke_dry_run_for_a_user_sends_nothing() {
         let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/restriction/byOperation/read/user",
+            ))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "0000000000000000000acc01",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
         let client =
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
@@ -528,7 +567,59 @@ mod tests {
             String::from_utf8(writer).unwrap(),
             "Would revoke read restriction on page 12345 from user 0000000000000000000acc01.\n"
         );
-        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// rust-works/jiraiya#490: a restriction the user does not hold is
+    /// reported, with nothing asked or revoked, and a missing page fails.
+    #[tokio::test]
+    async fn revoke_of_a_restriction_that_is_not_there_revokes_nothing() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/pages/12345",
+            serde_json::json!({"id": "12345", "status": "current", "title": "T", "spaceId": "1", "version": {"number": 1}}),
+        )
+        .await;
+        let api = ConfluenceApi::new(
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap(),
+        );
+        for (dry_run, input, outcome) in [
+            (true, &b""[..], "would be revoked"),
+            (false, &b"y\n"[..], "was revoked"),
+        ] {
+            let mut command = revoke_command(false, dry_run);
+            command.subject.group = None;
+            command.subject.account_id = Some("0000000000000000000acc01".to_string());
+            let mut writer = Vec::<u8>::new();
+            command
+                .execute_with_io(&api, &mut io::Cursor::new(input.to_vec()), &mut writer)
+                .await
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(writer).unwrap(),
+                format!(
+                    "Page 12345 has no read restriction for user 0000000000000000000acc01; \
+                     nothing {outcome}.\n"
+                )
+            );
+        }
+        let mut command = revoke_command(false, true);
+        command.subject.id = "99999".to_string();
+        command.subject.group = None;
+        command.subject.account_id = Some("0000000000000000000acc01".to_string());
+        let mut writer = Vec::<u8>::new();
+        let err = command
+            .execute_with_io(&api, &mut io::Cursor::new(Vec::new()), &mut writer)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Page 99999 does not exist, or you cannot see it, so nothing was revoked"
+        );
+        assert!(writer.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
