@@ -11,7 +11,8 @@ use std::ops::Range;
 
 use super::emphasis::{can_open_close, char_flank, pair_runs, Flank, Run};
 use super::escape::{is_escaped, ShortcodeRuns};
-use super::shortcode_reads_as_emoji;
+use super::{shortcode_reads_as_emoji, try_dispatch_inline_directive, MAX_NESTING_DEPTH};
+use crate::atlassian::warnings;
 
 /// The scope of delimiters outside any brackets.
 const ROOT_SCOPE: usize = 0;
@@ -253,7 +254,7 @@ impl Rendered {
                 self.separate_run(run);
             }
         }
-        self.escape_shortcodes();
+        self.escape_colons();
     }
 
     /// Writes [`SEPARATOR`] on a side of `run` where the letter there stops it
@@ -280,23 +281,27 @@ impl Rendered {
         }
     }
 
-    /// Escapes each `:` of the text which now starts an emoji shortcode: an
-    /// underscore can be part of a name, as in `:__:`, and an escape after a
-    /// `:name:` leaves it no longer glued to a word.
-    fn escape_shortcodes(&mut self) {
+    /// Escapes each `:` of the text which now starts an emoji shortcode or a
+    /// directive: an underscore can be part of a shortcode's name, as in
+    /// `:__:`, an escape after a `:name:` leaves it no longer glued to a word,
+    /// and a [`SEPARATOR`] after `:mention` reads as its content.
+    fn escape_colons(&mut self) {
         let mut runs = ShortcodeRuns::default();
         // Right to left, as `ShortcodeRuns` requires.
         for i in (0..self.literal.len()).rev() {
             if self.text.as_bytes()[i] != b':' {
                 continue;
             }
-            let Some((end, named)) = runs.at(&self.text, i) else {
+            let run = runs.at(&self.text, i);
+            if !self.literal[i] || is_escaped(&self.text, i) {
                 continue;
-            };
-            if self.literal[i]
-                && !is_escaped(&self.text, i)
-                && shortcode_reads_as_emoji(&self.text, i, end, named)
-            {
+            }
+            let reads_as_syntax = run
+                .is_some_and(|(end, named)| shortcode_reads_as_emoji(&self.text, i, end, named))
+                || warnings::discard(|| {
+                    try_dispatch_inline_directive(&self.text, i, MAX_NESTING_DEPTH).is_some()
+                });
+            if reads_as_syntax {
                 self.escape_at(i);
             }
         }
@@ -693,6 +698,50 @@ mod tests {
             let doc = paragraph(content);
             let written = adf_to_markdown(&doc).unwrap();
             assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
+        }
+    }
+
+    /// A separator after `:mention` would make a directive of it.
+    #[test]
+    fn a_separator_does_not_make_a_directive() {
+        let doc = paragraph(&[
+            ("x :mention", ""),
+            ("b", "se"),
+            ("nx :mention", "s"),
+            ("[", "se"),
+            (":status", "es"),
+        ]);
+        let written = adf_to_markdown(&doc).unwrap();
+        assert!(
+            written.starts_with(r"x \:mention[]{underline}__*b*n"),
+            "{written}"
+        );
+        assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
+    }
+
+    /// An `_` stays bare only inside a word as the parser sees it, and `Ⓐ`,
+    /// though alphabetic, is a symbol.
+    #[test]
+    fn an_underscore_between_symbols_is_escaped() {
+        check(&[
+            (&[("Ⓐ_b_Ⓐ", "")], r"Ⓐ\_b\_Ⓐ"),
+            (&[("e\u{301}_b", "")], "e\u{301}_b"),
+        ]);
+    }
+
+    /// A mark repeated, which ADF does not allow, is written once, however
+    /// often it is repeated.
+    #[test]
+    fn a_repeated_emphasis_mark_is_written_once() {
+        for (marks, md) in [
+            ("ee".to_string(), "*a*"),
+            ("ss".to_string(), "**a**"),
+            ("sese".to_string(), "***a***"),
+            ("e".repeat(100_000), "*a*"),
+            ("s".repeat(100_000), "**a**"),
+        ] {
+            let doc = paragraph(&[("a", &marks)]);
+            assert_eq!(adf_to_markdown(&doc).unwrap().trim_end(), md);
         }
     }
 

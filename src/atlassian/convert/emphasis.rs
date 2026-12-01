@@ -345,32 +345,77 @@ fn add_marks(marks: &mut Option<Vec<AdfMark>>, emphasis: Vec<AdfMark>) {
     marks.splice(0..0, emphasis);
 }
 
-/// Where a bare URL ends when emphasis was opened before it: ahead of the
-/// first run in it that could close that emphasis, being at its end or as long
-/// as the run that opened it.  Without this, `**https://example.com**` would
-/// link to a URL ending in `**`.  A URL with no such run before it is kept
-/// whole, as one may well end in `_`.
-pub(super) fn bare_url_before_closer<'a>(url: &'a str, delims: &[DelimiterRun]) -> &'a str {
-    let bytes = url.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        let ch = bytes[at];
-        if ch != b'*' && ch != b'_' {
-            at += 1;
-            continue;
+/// How many `*` and how many `_` delimiters are open before a bare URL: a
+/// running count, kept so that however many URLs a text has, each run before
+/// them is looked at once.
+#[derive(Default)]
+pub(super) struct OpenEmphasis {
+    /// How many runs have been counted.
+    seen: usize,
+    /// The delimiters open, `*` first.
+    open: [usize; 2],
+}
+
+impl OpenEmphasis {
+    /// Counts the runs not yet seen, each of which comes before the bare URL
+    /// being read.
+    fn count(&mut self, text: &str, delims: &[DelimiterRun], bounds: &SyntaxBounds) {
+        for run in &delims[self.seen..] {
+            let (before, after) = flanks(text, run.start, run.end, run.ch, bounds);
+            let (can_open, can_close) = can_open_close(run.ch, before, after);
+            let open = &mut self.open[usize::from(run.ch == b'_')];
+            let len = run.end - run.start;
+            if can_close && *open > 0 {
+                *open = open.saturating_sub(len);
+            } else if can_open {
+                *open += len;
+            }
         }
-        let end = at + bytes[at..].iter().take_while(|&&b| b == ch).count();
-        let intraword = ch == b'_' && url[end..].starts_with(char::is_alphanumeric);
-        let closes = !intraword
-            && delims
-                .iter()
-                .any(|d| d.ch == ch && (end == bytes.len() || d.end - d.start == end - at));
-        if closes {
-            return url[..at].trim_end_matches(['.', ',', ';', '!', '?']);
-        }
-        at = end;
+        self.seen = delims.len();
     }
-    url
+
+    /// Where the bare URL `url`, found at byte `start` of `text`, ends: ahead
+    /// of a run in it that closes emphasis still open before it, either the
+    /// run at its end or a `**` within it.  Without this,
+    /// `**https://example.com**` would link to a URL ending in `**`.  A URL
+    /// with no emphasis open before it is kept whole, as one may well end in
+    /// `_` or hold `__`.
+    pub(super) fn bare_url_before_closer<'a>(
+        &mut self,
+        text: &str,
+        start: usize,
+        url: &'a str,
+        delims: &[DelimiterRun],
+        bounds: &SyntaxBounds,
+    ) -> &'a str {
+        self.count(text, delims, bounds);
+        let bytes = url.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            let ch = bytes[at];
+            if ch != b'*' && ch != b'_' {
+                at += 1;
+                continue;
+            }
+            let end = at + bytes[at..].iter().take_while(|&&b| b == ch).count();
+            let needed = if end == bytes.len() {
+                Some(1)
+            } else {
+                (ch == b'*' && end - at >= 2).then_some(2)
+            };
+            let open = self.open[usize::from(ch == b'_')];
+            if needed.is_some_and(|needed| open >= needed) {
+                let flank = |c: Option<char>| c.map_or(Flank::Space, char_flank);
+                let before = flank(url[..at].chars().next_back());
+                let after = flank(text[start + end..].chars().next());
+                if can_open_close(ch, before, after).1 {
+                    return url[..at].trim_end_matches(['.', ',', ';', '!', '?']);
+                }
+            }
+            at = end;
+        }
+        url
+    }
 }
 
 /// Applies emphasis to the nodes read by the first pass: pairs the delimiter
@@ -668,7 +713,7 @@ mod tests {
     }
 
     /// A bare URL under emphasis is the text it is written as, and the
-    /// delimiters after it close the emphasis (issue #553).
+    /// delimiters that close the emphasis are not part of it (issue #553).
     #[test]
     fn bare_url_under_emphasis_is_text() {
         check(&[
@@ -680,8 +725,6 @@ mod tests {
                 "_https://example.com/a_ x",
                 r#""https://example.com/a"[em] " x"[]"#,
             ),
-            // A URL that ends in a delimiter, with none before it, is whole.
-            ("https://example.com/a_", r#""inlineCard"[]"#),
             (
                 "_see https://example.com/a_b_",
                 r#""see https://example.com/a_b"[em]"#,
@@ -690,7 +733,55 @@ mod tests {
                 "**https://example.com/a**b",
                 r#""https://example.com/a"[strong] "b"[]"#,
             ),
+            (
+                "**see https://example.com/a.**",
+                r#""see https://example.com/a."[strong]"#,
+            ),
         ]);
+    }
+
+    /// A URL with no emphasis open before it, or none it could close, is kept
+    /// whole.
+    #[test]
+    fn bare_url_with_nothing_to_close_is_whole() {
+        for (md, url) in [
+            ("https://example.com/a_", "https://example.com/a_"),
+            (
+                "see snake_case and https://youtu.be/abc_",
+                "https://youtu.be/abc_",
+            ),
+            (
+                "my__x https://example.com/pkg/__init__.py",
+                "https://example.com/pkg/__init__.py",
+            ),
+            (
+                "*note* https://web.archive.org/web/*/example.com",
+                "https://web.archive.org/web/*/example.com",
+            ),
+            ("**a** https://example.com/b**", "https://example.com/b**"),
+            // Open, but neither at the URL's end nor `**`.
+            ("*a https://example.com/*/b", "https://example.com/*/b"),
+            // `_` cannot close after punctuation and before a letter.
+            (
+                "__a https://example.com/__init__.py",
+                "https://example.com/__init__.py",
+            ),
+        ] {
+            let doc = markdown_to_adf(md).unwrap();
+            let card = doc.content[0]
+                .content
+                .iter()
+                .flatten()
+                .find(|node| node.node_type == "inlineCard")
+                .unwrap_or_else(|| panic!("no card in {md}: {}", spans(md)));
+            assert_eq!(card.attrs.as_ref().unwrap()["url"], url, "{md}");
+        }
+    }
+
+    /// The `!` of an inline image, which is dropped, is syntax beside a run.
+    #[test]
+    fn a_run_before_an_inline_image_can_open() {
+        check(&[("a**![x](http://u)**", r#""a"[] "x"[strong,link]"#)]);
     }
 
     #[test]

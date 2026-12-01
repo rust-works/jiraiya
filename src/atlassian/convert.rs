@@ -26,7 +26,7 @@ mod escape;
 mod extensions;
 mod media;
 
-use emphasis::{bare_url_before_closer, resolve_emphasis, DelimiterRun, SyntaxBounds};
+use emphasis::{char_flank, resolve_emphasis, DelimiterRun, Flank, OpenEmphasis, SyntaxBounds};
 use escape::{
     append_item_attrs, brackets_need_escape, escape_directive_text, guard_lines, link_destination,
     shield_quoted_values, split_destination, unescape_destination, unescape_directive_text,
@@ -2129,9 +2129,11 @@ fn escape_emphasis_with(text: &str, escape_underscore_always: bool) -> String {
             let escape_run = if escape_underscore_always {
                 true
             } else {
-                let before_alnum = run_start > 0 && chars[run_start - 1].is_alphanumeric();
-                let after_alnum = chars.get(run_end).is_some_and(|c| c.is_alphanumeric());
-                !(before_alnum && after_alnum)
+                // Inside a word as the parser sees it: a symbol which is
+                // alphabetic, such as `Ⓐ`, is punctuation to it.
+                let in_word = |c: Option<&char>| c.is_some_and(|&c| char_flank(c) == Flank::Other);
+                let before = run_start.checked_sub(1).map(|at| &chars[at]);
+                !(in_word(before) && in_word(chars.get(run_end)))
             };
             for _ in run_start..run_end {
                 if escape_run {
@@ -2540,6 +2542,8 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
     let mut bounds = SyntaxBounds::new(text.len());
     // The cards made of bare URLs, which are text where emphasis covers them.
     let mut bare_urls: Vec<usize> = Vec::new();
+    // The emphasis open where a bare URL starts, which it must not run past.
+    let mut open_emphasis = OpenEmphasis::default();
     // The end of the last run of shortcodes found to be text.  The later
     // shortcodes of a run end it at the same place and are glued to the
     // colon before them, so they are text too, and the run is not walked
@@ -2693,6 +2697,8 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 flush_plain(text, plain_start, i, &mut nodes);
                 chars.next(); // consume the '!'
                 plain_start = i + 1;
+                // The `!` is syntax beside a delimiter run before it.
+                bounds.mark(i, i + 1);
                 if let Some((end, "", written)) = try_parse_inline_image(text, i) {
                     let href = unescape_destination(split_destination(written).0);
                     nodes.push(AdfNode::text_with_marks(&href, vec![link_mark(written)]));
@@ -2707,7 +2713,7 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 && (text[i..].starts_with("http://") || text[i..].starts_with("https://")) =>
             {
                 let found = try_parse_bare_url(text, i).and_then(|(_, url)| {
-                    let url = bare_url_before_closer(url, &delims);
+                    let url = open_emphasis.bare_url_before_closer(text, i, url, &delims, &bounds);
                     (url.len() > "https://".len()).then_some((i + url.len(), url))
                 });
                 if let Some((end, url)) = found {
@@ -5772,8 +5778,31 @@ fn render_inline_nodes<'a>(
     buf: &mut InlineBuf,
     opts: &RenderOptions,
 ) {
-    let nodes: Vec<&AdfNode> = nodes.into_iter().collect();
+    let nodes: Vec<Cow<'a, AdfNode>> = nodes.into_iter().map(without_repeated_emphasis).collect();
+    let nodes: Vec<&AdfNode> = nodes.iter().map(AsRef::as_ref).collect();
     render_emphasis_level(&nodes, 0, None, buf, opts);
+}
+
+/// A text node with each bold and italic mark once.  ADF does not repeat a
+/// mark, and a second pair of delimiters would change what the first says:
+/// `*` inside `*` is bold.
+fn without_repeated_emphasis(node: &AdfNode) -> Cow<'_, AdfNode> {
+    let marks = node.marks.as_deref().unwrap_or(&[]);
+    let count = |kind: &str| marks.iter().filter(|m| m.mark_type == kind).count();
+    // A node preserved as JSON keeps the marks it has.
+    if (count("strong") < 2 && count("em") < 2) || !writes_as_text(node) {
+        return Cow::Borrowed(node);
+    }
+    let mut seen = [false; 2];
+    let mut once = node.clone();
+    if let Some(marks) = once.marks.as_mut() {
+        marks.retain(|mark| match mark.mark_type.as_str() {
+            "strong" => !std::mem::replace(&mut seen[0], true),
+            "em" => !std::mem::replace(&mut seen[1], true),
+            _ => true,
+        });
+    }
+    Cow::Owned(once)
 }
 
 /// Renders `nodes`, whose marks before `depth` are written around them
