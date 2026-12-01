@@ -238,6 +238,7 @@ mod tests {
             }
         }
 
+        io::Write::flush(&mut Buffer::default()).unwrap();
         for ansi in [false, true] {
             let buffer = Buffer::default();
             let sink = buffer.clone();
@@ -465,16 +466,15 @@ mod tests {
         found
     }
 
-    /// Text from the site reaches a terminal only through [`line()`] and
-    /// [`block`]. A table or a listing does that itself; anything else prints
-    /// with a `safe_*!` macro.
-    #[test]
-    fn every_print_is_sanitised_or_listed() {
+    /// What the guard finds in `sources`, each a path under `src/` and its
+    /// code: the raw prints `RAW_PRINTS` does not list, and its entries that
+    /// list nothing.
+    fn audit<'a>(
+        sources: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> (Vec<String>, Vec<String>) {
         let mut used = vec![false; RAW_PRINTS.len()];
         let mut offenders = Vec::new();
-        let sources = production_sources();
-        for source in &sources {
-            let rel = source.rel.as_str();
+        for (rel, code) in sources {
             // The tools under `bin/` print the published schema, and the
             // macros themselves are here.
             if rel.starts_with("bin/") || rel == "utils/terminal.rs" {
@@ -486,7 +486,7 @@ mod tests {
                     rel,
                     "main.rs" | "mcp_server.rs" | "mcp/runtime.rs" | "atlassian/warnings.rs"
                 );
-            for args in raw_prints(&source.code, writers) {
+            for args in raw_prints(code, writers) {
                 let allowed = RAW_PRINTS
                     .iter()
                     .position(|(file, part, _)| *file == rel && args.contains(part));
@@ -496,6 +496,26 @@ mod tests {
                 }
             }
         }
+        let stale = RAW_PRINTS
+            .iter()
+            .zip(&used)
+            .filter(|(_, used)| !**used)
+            .map(|((file, part, _), _)| format!("{file}: {part}"))
+            .collect();
+        (offenders, stale)
+    }
+
+    /// Text from the site reaches a terminal only through [`line()`] and
+    /// [`block`]. A table or a listing does that itself; anything else prints
+    /// with a `safe_*!` macro.
+    #[test]
+    fn every_print_is_sanitised_or_listed() {
+        let sources = production_sources();
+        let (offenders, stale) = audit(
+            sources
+                .iter()
+                .map(|source| (source.rel.as_str(), source.code.as_str())),
+        );
         assert!(
             offenders.is_empty(),
             "output that may carry text from the site must go through a `Listing`, or a \
@@ -504,16 +524,34 @@ mod tests {
              RAW_PRINTS with the reason (rust-works/jiraiya#561):\n{}",
             offenders.join("\n")
         );
-        let stale: Vec<_> = RAW_PRINTS
-            .iter()
-            .zip(&used)
-            .filter(|(_, used)| !**used)
-            .map(|((file, part, _), _)| format!("{file}: {part}"))
-            .collect();
         assert!(
             stale.is_empty(),
             "RAW_PRINTS entries nothing uses: {stale:?}"
         );
+    }
+
+    #[test]
+    fn the_guard_names_what_is_not_listed_and_what_lists_nothing() {
+        let (offenders, stale) = audit([
+            (
+                "cli/new.rs",
+                r#"println!("{title}"); writeln!(out, "{title}")?;"#,
+            ),
+            ("atlassian/new.rs", r#"write!(f, "{title}")?;"#),
+            ("cli/resources.rs", r#"print!("{}", r.content);"#),
+            ("bin/tool.rs", r#"println!("{title}");"#),
+        ]);
+        assert_eq!(
+            offenders,
+            ["cli/new.rs: \"{title}\"", "cli/new.rs: out, \"{title}\""]
+        );
+        assert_eq!(stale.len(), RAW_PRINTS.len() - 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "unbalanced call")]
+    fn the_guard_refuses_a_call_that_does_not_close() {
+        arguments("(\"{title}\"");
     }
 
     #[test]
