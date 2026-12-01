@@ -68,8 +68,8 @@ pub enum JiraSubcommands {
     ///
     /// The URL is built from the instance URL and no request is sent. With
     /// `--print` (or `--no-browser`), or when there is no display to open it
-    /// on (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux),
-    /// the URL is printed instead.
+    /// on (an SSH session on macOS or Windows, or neither `DISPLAY` nor
+    /// `WAYLAND_DISPLAY` set on Linux), the URL is printed instead.
     Open(open::OpenCommand),
     /// Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool).
     Write(write::WriteCommand),

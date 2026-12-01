@@ -16,8 +16,8 @@ pub struct OpenCommand {
     pub id: String,
 
     /// Prints the URL instead of opening it. The URL is also printed when
-    /// there is no display (an SSH session, or no `DISPLAY` or
-    /// `WAYLAND_DISPLAY` on Linux).
+    /// there is no display: an SSH session on macOS or Windows, or neither
+    /// `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux.
     #[arg(long, visible_alias = "no-browser")]
     pub print: bool,
 }
@@ -35,8 +35,8 @@ impl OpenCommand {
         client: impl FnOnce() -> Result<(AtlassianClient, String)>,
     ) -> Result<()> {
         let (client, instance_url) = client()?;
-        let url = web::content_url(&instance_url, client.auth_mode(), &self.id);
-        web::open_urls(&[url], self.print)
+        let url = web::content_url(&instance_url, client.auth_mode(), &self.id)?;
+        web::open_url(&url, self.print)
     }
 }
 

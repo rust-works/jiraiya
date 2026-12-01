@@ -411,7 +411,7 @@ Options:
       --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
       --version <VERSION>  Read a specific historical version instead of the current head (e.g. `--version 3`). Confluence stores each version as an immutable snapshot; omit for the latest. `confluence history --blog` lists them
       --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
-      --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
+      --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
   -h, --help               Print help (see more with '--help')
 
 
@@ -1143,7 +1143,7 @@ Arguments:
   <ID>  Confluence page or blog post ID (e.g., 12345678), or its URL
 
 Options:
-      --print  Prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
+      --print  Prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
   -h, --help   Print help (see more with '--help')
 
 
@@ -1210,7 +1210,7 @@ Options:
       --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
       --version <VERSION>  Read a specific historical version instead of the current head (e.g. `--version 3`). Confluence stores each version as an immutable snapshot; omit for the latest
       --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
-      --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
+      --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
   -h, --help               Print help (see more with '--help')
 
 
@@ -1324,7 +1324,7 @@ Options:
       --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
       --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
-      --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
+      --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
   -h, --help               Print help (see more with '--help')
 
 
@@ -3179,7 +3179,7 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123), or the issue's URL
 
 Options:
-      --print  Prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
+      --print  Prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
   -h, --help   Print help (see more with '--help')
 
 
@@ -3370,7 +3370,7 @@ Options:
       --fields <FIELDS>  Custom fields to include (comma-separated). Each entry may be a field ID (e.g. `customfield_10088`) or a human name (e.g. `"Acceptance Criteria"`)
       --all-fields       Include every custom field populated on the issue
       --web              Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
-      --print            With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
+      --print            With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3422,7 +3422,7 @@ Options:
       --count                Prints how many issues match instead of listing them: an estimate on Jira Cloud, which refuses a query with no restriction here, and the exact count on Server and Data Center
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
       --web                  Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
-      --print                With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display (an SSH session, or no `DISPLAY` or `WAYLAND_DISPLAY` on Linux) [alias: --no-browser]
+      --print                With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
   -h, --help                 Print help (see more with '--help')
 
 

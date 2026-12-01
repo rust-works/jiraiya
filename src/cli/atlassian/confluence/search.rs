@@ -41,15 +41,15 @@ pub struct SearchCommand {
 
     /// Excerpt shown with each hit: the text around the match, the start of
     /// the indexed text, or none.
-    #[arg(long, value_enum, default_value_t = SearchExcerpt::Highlight, conflicts_with = "web")]
+    #[arg(long, value_enum, default_value_t = SearchExcerpt::Highlight, conflicts_with_all = ["web", "print"])]
     pub excerpt: SearchExcerpt,
 
     /// Maximum number of results, 0 for unlimited (default: 25).
-    #[arg(long, default_value_t = 25, conflicts_with = "web")]
+    #[arg(long, default_value_t = 25, conflicts_with_all = ["web", "print"])]
     pub limit: u32,
 
     /// Output format.
-    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table, conflicts_with = "web")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table, conflicts_with_all = ["web", "print"])]
     pub output: OutputFormat,
 
     /// `--web` and `--print`: opens the search in Confluence instead.
@@ -64,7 +64,7 @@ impl SearchCommand {
         let (client, instance_url) = create_client()?;
         if self.web.web {
             let url = web::cql_search_url(&instance_url, client.auth_mode(), &cql);
-            return web::open_urls(&[url], self.web.print);
+            return web::open_url(&url, self.web.print);
         }
         run_confluence_search(&client, &cql, self.limit, self.excerpt, &self.output).await
     }

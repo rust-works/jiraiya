@@ -16,8 +16,8 @@ pub struct OpenCommand {
     pub key: String,
 
     /// Prints the URL instead of opening it. The URL is also printed when
-    /// there is no display (an SSH session, or no `DISPLAY` or
-    /// `WAYLAND_DISPLAY` on Linux).
+    /// there is no display: an SSH session on macOS or Windows, or neither
+    /// `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux.
     #[arg(long, visible_alias = "no-browser")]
     pub print: bool,
 }
@@ -36,7 +36,7 @@ impl OpenCommand {
     ) -> Result<()> {
         let (_client, instance_url) = client()?;
         let url = web::issue_url(&instance_url, &self.key)?;
-        web::open_urls(&[url], self.print)
+        web::open_url(&url, self.print)
     }
 }
 

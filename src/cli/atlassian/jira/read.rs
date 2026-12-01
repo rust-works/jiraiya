@@ -41,25 +41,25 @@ pub struct ReadCommand {
     pub keys: Vec<String>,
 
     /// Output file (writes to stdout if omitted).
-    #[arg(long = "out-file", value_name = "PATH", conflicts_with = "web")]
+    #[arg(long = "out-file", value_name = "PATH", conflicts_with_all = ["web", "print"])]
     pub out_file: Option<String>,
 
     /// Deprecated: use `--out-file` instead.
-    #[arg(long = "output", hide = true, conflicts_with = "web")]
+    #[arg(long = "output", hide = true, conflicts_with_all = ["web", "print"])]
     pub output: Option<String>,
 
     /// Output format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with = "web")]
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with_all = ["web", "print"])]
     pub format: ContentFormat,
 
     /// Custom fields to include (comma-separated). Each entry may be a
     /// field ID (e.g. `customfield_10088`) or a human name (e.g.
     /// `"Acceptance Criteria"`).
-    #[arg(long, value_delimiter = ',', conflicts_with = "web")]
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["web", "print"])]
     pub fields: Vec<String>,
 
     /// Include every custom field populated on the issue.
-    #[arg(long, conflicts_with_all = ["fields", "web"])]
+    #[arg(long, conflicts_with_all = ["fields", "web", "print"])]
     pub all_fields: bool,
 
     /// `--web` and `--print`. Several keys open as one issue search.
@@ -82,7 +82,7 @@ impl ReadCommand {
 
         let (client, instance_url) = create_client()?;
         if self.web.web {
-            return web::open_urls(&[web::issues_url(&instance_url, &keys)?], self.web.print);
+            return web::open_url(&web::issues_url(&instance_url, &keys)?, self.web.print);
         }
 
         let selection = if self.all_fields {
