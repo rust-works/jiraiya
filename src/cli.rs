@@ -127,7 +127,13 @@ impl Cli {
             .as_ref()
             .map(|profile| crate::atlassian::auth::CallTarget {
                 profile: Some(profile.clone()),
-                instance: self.command.instance_flag().map(str::to_owned),
+                // A blank `--instance` is ignored, as without `--profile`.
+                instance: self
+                    .command
+                    .instance_flag()
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_owned),
             })
     }
 
@@ -572,6 +578,19 @@ mod tests {
                     url,
                 ],
                 Some(url),
+            ),
+            (
+                &[
+                    "jiraiya",
+                    "--profile",
+                    "work",
+                    "jira",
+                    "--instance",
+                    " ",
+                    "read",
+                    "K-1",
+                ],
+                None,
             ),
         ] {
             assert_eq!(call_target_of(argv), selected(instance), "{argv:?}");

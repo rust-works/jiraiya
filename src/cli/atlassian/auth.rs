@@ -70,8 +70,32 @@ impl LoginCommand {
                 token: prompt_secret("Personal Access Token: ")?.into(),
             },
         };
-        check_login_sources(&path, profile.as_deref(), &credentials, &SystemEnv)?;
+        check_login_sources_for(
+            &path,
+            profile.as_deref(),
+            &credentials,
+            auth::current_call_target().is_some_and(|target| target.profile.is_some()),
+            &SystemEnv,
+        )?;
         save_login_to(&path, profile.as_deref(), &instance_url, credentials)
+    }
+}
+
+/// [`check_login_sources`] for a login whose profile `--profile` selected
+/// (`profile_flag`) or not. Under `--profile` the process environment is not
+/// read for credentials (rust-works/jiraiya#405), so an exported token
+/// shadows nothing the login saves and is not refused.
+fn check_login_sources_for(
+    path: &std::path::Path,
+    profile: Option<&str>,
+    auth: &AtlassianAuth,
+    profile_flag: bool,
+    raw: &impl crate::utils::env::EnvSource,
+) -> Result<()> {
+    if profile_flag {
+        check_login_sources(path, profile, auth, &crate::utils::settings::NoProcessEnv)
+    } else {
+        check_login_sources(path, profile, auth, raw)
     }
 }
 
@@ -676,5 +700,36 @@ mod tests {
             assert!(!path.exists());
         }
         assert!(check_login_sources(&path, None, &credentials, &MapEnv::new()).is_ok());
+    }
+
+    /// rust-works/jiraiya#405: `--profile` ignores an exported token, so its
+    /// login is not refused for one; `JIRAIYA_PROFILE` alone still is. The
+    /// profile's own map is still checked.
+    #[test]
+    fn a_profile_flag_login_ignores_exported_tokens() {
+        use crate::test_support::env::MapEnv;
+        let (_dir, path) = temp_settings();
+        let credentials = AtlassianAuth::Basic {
+            email: "u@example.com".to_string(),
+            api_token: "t".into(),
+        };
+        let exported = MapEnv::new()
+            .with("ATLASSIAN_API_TOKEN_COMMAND", "helper")
+            .with(auth::ATLASSIAN_PAT, "pat");
+        assert!(check_login_sources_for(&path, Some("p"), &credentials, true, &exported).is_ok());
+        let msg = check_login_sources_for(&path, Some("p"), &credentials, false, &exported)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("set in the environment"), "{msg}");
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"profiles": {"p": {"env": {"ATLASSIAN_API_TOKEN_COMMAND": "helper"}}}}"#,
+        )
+        .unwrap();
+        assert!(
+            check_login_sources_for(&path, Some("p"), &credentials, true, &MapEnv::new()).is_err()
+        );
     }
 }

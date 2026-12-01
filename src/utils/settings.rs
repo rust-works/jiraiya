@@ -254,8 +254,9 @@ fn is_profile_only_key(key: &str) -> bool {
         || matches!(key, "JIRAIYA_INSTANCE" | "JIRAIYA_ALLOW_INSECURE_HTTP")
 }
 
-/// The empty raw layer of a [`SettingsEnvRef`] that reads settings only.
-struct NoProcessEnv;
+/// The empty raw layer of a [`SettingsEnvRef`] that reads settings only, and
+/// of any check that must ignore the process environment.
+pub(crate) struct NoProcessEnv;
 
 impl EnvSource for NoProcessEnv {
     fn var(&self, _key: &str) -> Option<String> {
