@@ -1052,6 +1052,7 @@ mod tests {
             "jira_issue_rank",
             "jira_sprint_read",
             "jira_changelog",
+            "jira_changelog_many",
             "jira_delete",
             "jira_field_list",
             "jira_field_options",
@@ -1194,6 +1195,7 @@ mod tests {
         for name in [
             "jira_read",
             "jira_read_to_file",
+            "jira_read_many",
             "jira_search",
             "jira_create",
             "jira_clone",

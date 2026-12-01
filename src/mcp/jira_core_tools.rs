@@ -29,6 +29,7 @@ use crate::atlassian::custom_fields::{
 use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
 use crate::atlassian::jira_bulk::run_bulk_create;
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
+use crate::atlassian::jira_bulk_read::BulkOutcome;
 use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
 use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
@@ -39,6 +40,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
 use crate::cli::atlassian::jira::comment::{check_comment_edited, comment_added_message};
+use crate::cli::atlassian::jira::read::{dedupe_keys, issue_adf_value};
 use crate::cli::atlassian::jira::transition::TransitionComment;
 use crate::cli::atlassian::jira::visibility::Caller;
 
@@ -71,6 +73,26 @@ pub struct JiraReadParams {
     pub fields: Option<Vec<String>>,
     /// Include every field that has a value on the issue. Cannot be combined
     /// with `fields`. Mirrors `jiraiya jira read --all-fields`.
+    #[serde(default)]
+    pub all_fields: Option<bool>,
+}
+
+/// Parameters for the `jira_read_many` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct JiraReadManyParams {
+    /// JIRA issue keys or IDs (e.g. `["PROJ-1", "PROJ-2"]`). Repeats are read
+    /// once. Any number; they are fetched up to 100 per request.
+    pub keys: Vec<String>,
+    /// Output format of each issue's `content`, as for `jira_read`: `jfm`
+    /// (default) or `adf`.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Fields to include beyond the standard ones, by ID or name, as for
+    /// `jira_read`.
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
+    /// Include every field that has a value, as for `jira_read`. Cannot be
+    /// combined with `fields`.
     #[serde(default)]
     pub all_fields: Option<bool>,
 }
@@ -640,6 +662,60 @@ async fn run_jira_read(
         Some(output) => output.write_yaml(&rendered, format.label()),
         None => Ok(rendered),
     }
+}
+
+/// One issue of a `jira_read_many` result.
+#[derive(Serialize)]
+struct ReadManyItem {
+    /// The issue's key, or the key asked for when it could not be read.
+    key: String,
+    /// The issue as `jira_read` returns it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    /// Why the issue could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Reads several issues with one bulk request per 100 keys and returns a YAML
+/// list in the order asked: `{key, content}` for each issue read, `content`
+/// being what `jira_read` returns for it, and `{key, error}` for each key
+/// that could not be read.
+async fn run_jira_read_many(
+    client: &AtlassianClient,
+    instance_url: &str,
+    keys: &[String],
+    format: &ReadFormat,
+    selection: FieldSelection,
+) -> Result<String> {
+    let keys = dedupe_keys(keys);
+    if keys.is_empty() {
+        anyhow::bail!("Give at least one issue key in `keys`");
+    }
+    let selected = !matches!(selection, FieldSelection::Standard);
+    let entries = client.bulk_fetch_issues(&keys, selection).await?;
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (content, error) = match entry.outcome {
+            BulkOutcome::Read(issue) => {
+                let content = match format {
+                    ReadFormat::Jfm => issue_to_jfm_document(&issue, instance_url)?.render()?,
+                    ReadFormat::Adf => {
+                        serde_json::to_string_pretty(&issue_adf_value(&issue, selected))
+                            .context("Failed to serialize ADF JSON")?
+                    }
+                };
+                (Some(content), None)
+            }
+            BulkOutcome::Failed(error) => (None, Some(error)),
+        };
+        items.push(ReadManyItem {
+            key: entry.key,
+            content,
+            error,
+        });
+    }
+    yaml_result(&items)
 }
 
 /// Renders a fetched [`crate::atlassian::jira_types::JiraIssue`] in the requested
@@ -1502,6 +1578,7 @@ impl JiraiyaServer {
                        `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
                        adds every field with a value; with `format = \"adf\"` either returns a \
                        JSON object of the description and each field, keyed by field ID. \
+                       To read several issues in one call, use `jira_read_many`. \
                        Mirrors `jiraiya jira read`.",
         annotations(
             title = "Read Jira issue",
@@ -1516,6 +1593,44 @@ impl JiraiyaServer {
         Parameters(params): Parameters<JiraReadParams>,
     ) -> Result<CallToolResult, McpError> {
         let text = read_issue(&params, None).await.map_err(tool_error)?;
+        Ok(whole_document_result(text))
+    }
+
+    /// Tool: fetch several JIRA issues in bulk.
+    #[tool(
+        description = "Fetch several JIRA issues by key or ID in one call (Jira Cloud's bulk \
+                       read, up to 100 issues per request; any number of `keys`). Returns a \
+                       YAML list in the order asked: `{key, content}` for each issue read, \
+                       `content` being what `jira_read` returns for it (a JFM document whose \
+                       frontmatter has the `key`, or with `format = \"adf\"` the ADF JSON), and \
+                       `{key, error}` for a key that does not exist or that you cannot see, \
+                       which does not fail the others. A key in another case, an issue ID or \
+                       a moved issue's old key comes back under the issue's current key. \
+                       `format`, `fields` and `all_fields` are as for `jira_read` and apply \
+                       to every issue. The whole result is returned inline. Not available \
+                       on Jira Server or Data Center: call `jira_read` per issue there. \
+                       Mirrors `jiraiya jira read KEY1 KEY2`.",
+        annotations(
+            title = "Read Jira issues in bulk",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_read_many(
+        &self,
+        Parameters(params): Parameters<JiraReadManyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = (async {
+            let format = ReadFormat::parse(params.format.as_deref())?;
+            let selection =
+                read_selection(params.fields.as_deref(), params.all_fields.unwrap_or(false))?;
+            let (client, instance_url) = create_client()?;
+            run_jira_read_many(&client, &instance_url, &params.keys, &format, selection).await
+        })
+        .await
+        .map_err(tool_error)?;
         Ok(whole_document_result(text))
     }
 
@@ -2550,6 +2665,153 @@ mod tests {
         assert!(!summary.contains("Hello from JIRA"), "{summary}");
         let written = std::fs::read_to_string(&out_path).unwrap();
         assert_eq!(written, inline.content[0].as_text().unwrap().text);
+    }
+
+    // ── jira_read_many ─────────────────────────────────────────────────────
+
+    async fn mount_bulk_issues(server: &MockServer) {
+        let mut issue = sample_issue_body();
+        issue["id"] = serde_json::json!("10001");
+        issue["fields"]["customfield_10001"] = serde_json::json!(5);
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [issue],
+                "issueErrors": [],
+                "names": {"customfield_10001": "Story Points"}
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn run_jira_read_many_lists_each_issue_or_its_error_in_order() {
+        let server = MockServer::start().await;
+        mount_bulk_issues(&server).await;
+        let client = mock_client(&server.uri());
+
+        let yaml = run_jira_read_many(
+            &client,
+            "https://example.atlassian.net",
+            &[
+                "PROJ-404".to_string(),
+                "PROJ-1".to_string(),
+                "PROJ-1".to_string(),
+            ],
+            &ReadFormat::Jfm,
+            FieldSelection::Standard,
+        )
+        .await
+        .unwrap();
+
+        let items: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(items.as_array().unwrap().len(), 2, "{yaml}");
+        assert_eq!(items[0]["key"], "PROJ-404");
+        assert_eq!(
+            items[0]["error"],
+            crate::atlassian::jira_bulk_read::NOT_RETURNED
+        );
+        assert!(items[0].get("content").is_none(), "{yaml}");
+        assert_eq!(items[1]["key"], "PROJ-1");
+        let content = items[1]["content"].as_str().unwrap();
+        assert!(content.starts_with("---\n"), "{content}");
+        assert!(content.contains("key: PROJ-1"), "{content}");
+        assert!(content.contains("Hello from JIRA"), "{content}");
+        assert!(items[1].get("error").is_none(), "{yaml}");
+        let sent: serde_json::Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(
+            sent["issueIdsOrKeys"],
+            serde_json::json!(["PROJ-404", "PROJ-1"])
+        );
+    }
+
+    #[tokio::test]
+    async fn run_jira_read_many_gives_adf_and_selected_fields() {
+        let server = MockServer::start().await;
+        mount_bulk_issues(&server).await;
+        let client = mock_client(&server.uri());
+        let keys = ["PROJ-1".to_string()];
+
+        let yaml = run_jira_read_many(
+            &client,
+            "https://example.atlassian.net",
+            &keys,
+            &ReadFormat::Adf,
+            FieldSelection::Standard,
+        )
+        .await
+        .unwrap();
+        let items: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        let adf: serde_json::Value =
+            serde_json::from_str(items[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(adf["type"], "doc");
+
+        let yaml = run_jira_read_many(
+            &client,
+            "https://example.atlassian.net",
+            &keys,
+            &ReadFormat::Adf,
+            FieldSelection::All,
+        )
+        .await
+        .unwrap();
+        let items: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        let fields: serde_json::Value =
+            serde_json::from_str(items[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(fields["customfield_10001"], 5);
+        assert_eq!(fields["description"]["type"], "doc");
+    }
+
+    #[tokio::test]
+    async fn run_jira_read_many_needs_a_key() {
+        let client = mock_client("http://127.0.0.1:1");
+        let err = run_jira_read_many(
+            &client,
+            "https://example.atlassian.net",
+            &[" ".to_string()],
+            &ReadFormat::Jfm,
+            FieldSelection::Standard,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Give at least one issue key in `keys`");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn jira_read_many_handler_returns_the_whole_list() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let server = MockServer::start().await;
+        mount_bulk_issues(&server).await;
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+
+        let result = JiraiyaServer::new()
+            .jira_read_many(Parameters(JiraReadManyParams {
+                keys: vec!["PROJ-1".to_string()],
+                format: Some("jfm".to_string()),
+                fields: Some(vec!["customfield_10001".to_string()]),
+                all_fields: None,
+            }))
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(text.starts_with("- key: PROJ-1\n  content: "), "{text}");
+        assert!(text.contains("Story Points: 5"), "{text}");
+
+        let err = JiraiyaServer::new()
+            .jira_read_many(Parameters(JiraReadManyParams {
+                keys: vec!["PROJ-1".to_string()],
+                format: Some("xml".to_string()),
+                fields: None,
+                all_fields: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("unknown format"), "{err:?}");
     }
 
     #[test]

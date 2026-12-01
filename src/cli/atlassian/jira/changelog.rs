@@ -5,8 +5,10 @@ use clap::Parser;
 
 use serde::Serialize;
 
+use crate::atlassian::auth::AuthMode;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::jira_bulk_read::BulkOutcome;
 use crate::atlassian::jira_types::{JiraChangelogEntry, JiraChangelogItem};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
@@ -58,7 +60,12 @@ async fn run_changelog(
     limit: u32,
     output: &OutputFormat,
 ) -> Result<()> {
-    let collected = collect_changelogs(client, keys, limit).await;
+    output_changelogs(collect_changelogs(client, keys, limit).await, output)
+}
+
+/// Outputs the changelogs that were read, then fails if the run stopped or
+/// any key failed.
+fn output_changelogs(collected: CollectedChangelogs, output: &OutputFormat) -> Result<()> {
     let all_changelogs = &collected.changelogs;
 
     if !output_as(all_changelogs, output)? {
@@ -84,18 +91,58 @@ async fn run_changelog(
 }
 
 /// The outcome of reading several changelogs.
-struct CollectedChangelogs {
+pub(crate) struct CollectedChangelogs {
     /// One outcome per key read, in order.
-    changelogs: Vec<IssueChangelog>,
+    pub(crate) changelogs: Vec<IssueChangelog>,
     /// The error that stopped the run, if one did; its key and the keys after
     /// it are not in `changelogs`.
-    stopped: Option<anyhow::Error>,
+    pub(crate) stopped: Option<anyhow::Error>,
 }
 
-/// Reads the changelog of every key in order, keeping each key's outcome
-/// rather than stopping at the first failure. Only an error that is not about
+/// Reads the changelog of every key, keeping each key's outcome rather than
+/// stopping at the first failure.
+///
+/// On Jira Cloud (an API token), two or more keys are read with
+/// [`AtlassianClient::bulk_fetch_changelogs`], and any error from it stops
+/// the run with nothing read. Otherwise the keys are read in turn with
+/// [`AtlassianClient::get_changelog`], and only an error that is not about
 /// the issue itself (see [`stops_the_run`]) stops it.
-async fn collect_changelogs(
+pub(crate) async fn collect_changelogs(
+    client: &AtlassianClient,
+    keys: &[String],
+    limit: u32,
+) -> CollectedChangelogs {
+    if keys.len() > 1 && client.auth_mode() == AuthMode::Basic {
+        return match client.bulk_fetch_changelogs(keys, limit).await {
+            Ok(entries) => CollectedChangelogs {
+                changelogs: entries
+                    .into_iter()
+                    .map(|entry| IssueChangelog {
+                        key: entry.key,
+                        outcome: match entry.outcome {
+                            BulkOutcome::Read(entries) => ChangelogOutcome::Read { entries },
+                            BulkOutcome::Failed(error) => ChangelogOutcome::Failed { error },
+                        },
+                    })
+                    .collect(),
+                stopped: None,
+            },
+            Err(err) => CollectedChangelogs {
+                changelogs: Vec::new(),
+                stopped: Some(err.context(format!(
+                    "Could not read the changelogs of {} issues",
+                    keys.len()
+                ))),
+            },
+        };
+    }
+    collect_each_changelog(client, keys, limit).await
+}
+
+/// Reads the changelog of every key in turn, keeping each key's outcome.
+/// Only an error that is not about the issue itself (see [`stops_the_run`])
+/// stops it.
+async fn collect_each_changelog(
     client: &AtlassianClient,
     keys: &[String],
     limit: u32,
@@ -196,7 +243,7 @@ fn failure_error(changelogs: &[IssueChangelog]) -> Option<anyhow::Error> {
 /// Serializes as `{key, entries}` for an issue that was read and
 /// `{key, error}` for one that could not be.
 #[derive(Serialize)]
-struct IssueChangelog {
+pub(crate) struct IssueChangelog {
     key: String,
     #[serde(flatten)]
     outcome: ChangelogOutcome,
@@ -205,7 +252,7 @@ struct IssueChangelog {
 /// Whether an issue's changelog was read.
 #[derive(Serialize)]
 #[serde(untagged)]
-enum ChangelogOutcome {
+pub(crate) enum ChangelogOutcome {
     /// The changelog entries that were read.
     Read { entries: Vec<JiraChangelogEntry> },
     /// Why the changelog could not be read.
@@ -459,31 +506,107 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_changelog_multiple_keys() {
+    async fn run_changelog_reads_several_keys_in_bulk_on_cloud() {
         let server = wiremock::MockServer::start().await;
-        for key in &["PROJ-1", "PROJ-2"] {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "issueIdsOrKeys": ["PROJ-1", "PROJ-2", "PROJ-404"],
+                "fields": ["summary"]
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [
+                        {"id": "10001", "key": "PROJ-1", "fields": {}},
+                        {"id": "10002", "key": "PROJ-2", "fields": {}}
+                    ]
+                })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/changelog/bulkfetch"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "issueIdsOrKeys": ["10001", "10002"]
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issueChangeLogs": [{"issueId": "10002", "changeHistories": [{
+                        "id": "100",
+                        "author": {"displayName": "Alice", "accountId": ALICE_ID},
+                        "created": 1_775_037_600_000_i64,
+                        "items": [{"field": "status", "fromString": "Open", "toString": "Done"}]
+                    }]}]
+                })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server);
+        let keys = keys(&["PROJ-1", "PROJ-2", "PROJ-404"]);
+        // Read twice: once to look at the outcome, once to output it.
+        let collected = collect_changelogs(&client, &keys, 50).await;
+        assert!(collected.stopped.is_none());
+        let json = serde_json::to_value(&collected.changelogs).unwrap();
+        assert_eq!(json[0]["key"], "PROJ-1");
+        assert_eq!(json[0]["entries"], serde_json::json!([]));
+        assert_eq!(json[1]["key"], "PROJ-2");
+        assert_eq!(json[1]["entries"][0]["author_account_id"], ALICE_ID);
+        assert_eq!(json[1]["entries"][0]["created"], "2026-04-01T10:00:00.000Z");
+        assert_eq!(
+            json[2]["error"],
+            crate::atlassian::jira_bulk_read::NOT_RETURNED
+        );
+
+        let err = run_changelog(&client, &keys, 50, &OutputFormat::Table)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Could not read the changelog of 1 of 3 issues:\n  PROJ-404: {}",
+                crate::atlassian::jira_bulk_read::NOT_RETURNED
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_from_a_bulk_read_stops_the_whole_run() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server);
+        let collected = collect_changelogs(&client, &keys(&["PROJ-1", "PROJ-2"]), 50).await;
+        assert!(collected.changelogs.is_empty());
+        let err = collected.stopped.unwrap();
+        assert_eq!(err.to_string(), "Could not read the changelogs of 2 issues");
+        assert!(format!("{err:#}").contains("500"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn several_keys_are_read_in_turn_under_a_personal_access_token() {
+        let server = wiremock::MockServer::start().await;
+        for key in ["PROJ-1", "PROJ-2"] {
             wiremock::Mock::given(wiremock::matchers::method("GET"))
-                .and(wiremock::matchers::path(format!(
-                    "/rest/api/3/issue/{key}/changelog"
-                )))
+                .and(wiremock::matchers::path(format!("/rest/api/2/issue/{key}")))
+                .and(wiremock::matchers::query_param("expand", "changelog"))
                 .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
-                    serde_json::json!({
-                        "values": [],
-                        "isLast": true
-                    }),
+                    serde_json::json!({"key": key, "fields": {}, "changelog": {"histories": []}}),
                 ))
                 .expect(1)
                 .mount(&server)
                 .await;
         }
-
-        let client =
-            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
-                .unwrap();
-        let keys = vec!["PROJ-1".to_string(), "PROJ-2".to_string()];
-        assert!(run_changelog(&client, &keys, 50, &OutputFormat::Table)
-            .await
-            .is_ok());
+        let client = crate::test_support::pat_client(&server.uri());
+        let collected = collect_changelogs(&client, &keys(&["PROJ-1", "PROJ-2"]), 50).await;
+        assert!(collected.stopped.is_none());
+        assert_eq!(collected.changelogs.len(), 2);
     }
 
     #[tokio::test]
@@ -564,9 +687,8 @@ mod tests {
             mount_changelog(&server, "PROJ-3", 200).await;
             let client = mock_client(&server);
 
-            let err = run_changelog(&client, &keys, 50, &output)
-                .await
-                .unwrap_err();
+            let collected = collect_each_changelog(&client, &keys, 50).await;
+            let err = output_changelogs(collected, &output).unwrap_err();
             let msg = err.to_string();
             assert!(
                 msg.starts_with("Could not read the changelog of 1 of 3 issues:\n  PROJ-404: "),
@@ -586,7 +708,7 @@ mod tests {
         mount_changelog(&server, "PROJ-1", 200).await;
 
         let client = mock_client(&server);
-        let collected = collect_changelogs(&client, &keys(&["PROJ-404", "PROJ-1"]), 50).await;
+        let collected = collect_each_changelog(&client, &keys(&["PROJ-404", "PROJ-1"]), 50).await;
         assert!(collected.stopped.is_none());
         let changelogs = collected.changelogs;
 
@@ -622,7 +744,7 @@ mod tests {
 
         let client = mock_client(&server);
         let keys = keys(&["PROJ-1", "PROJ-2", "PROJ-3"]);
-        let collected = collect_changelogs(&client, &keys, 50).await;
+        let collected = collect_each_changelog(&client, &keys, 50).await;
         assert_eq!(collected.changelogs.len(), 1);
         assert_eq!(collected.changelogs[0].key, "PROJ-1");
         let err = collected.stopped.unwrap();
@@ -640,14 +762,8 @@ mod tests {
         mount_changelog(&server, "PROJ-2", 500).await;
 
         let client = mock_client(&server);
-        let err = run_changelog(
-            &client,
-            &keys(&["PROJ-1", "PROJ-2"]),
-            50,
-            &OutputFormat::Table,
-        )
-        .await
-        .unwrap_err();
+        let collected = collect_each_changelog(&client, &keys(&["PROJ-1", "PROJ-2"]), 50).await;
+        let err = output_changelogs(collected, &OutputFormat::Table).unwrap_err();
         assert_eq!(err.to_string(), "Could not read the changelog of PROJ-2");
         assert!(format!("{err:#}").contains("HTTP 500"), "{err:#}");
     }
@@ -656,7 +772,7 @@ mod tests {
     async fn an_unreachable_site_stops_the_run() {
         // Nothing listens on port 1, so the request gets no response.
         let client = AtlassianClient::new("http://127.0.0.1:1", "u@t.com", "tok").unwrap();
-        let collected = collect_changelogs(&client, &keys(&["PROJ-1", "PROJ-2"]), 50).await;
+        let collected = collect_each_changelog(&client, &keys(&["PROJ-1", "PROJ-2"]), 50).await;
         assert!(collected.changelogs.is_empty());
         let err = collected.stopped.unwrap();
         assert_eq!(
@@ -671,7 +787,7 @@ mod tests {
         mount_changelog(&server, "PROJ-1", 200).await;
 
         let client = mock_client(&server);
-        let collected = collect_changelogs(&client, &keys(&["BAD/1", "PROJ-1"]), 50).await;
+        let collected = collect_each_changelog(&client, &keys(&["BAD/1", "PROJ-1"]), 50).await;
         assert!(collected.stopped.is_none());
         let json = serde_json::to_value(&collected.changelogs).unwrap();
         assert!(json[0]["error"]
