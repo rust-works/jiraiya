@@ -245,9 +245,9 @@ pub struct SettingsEnvRef<'a> {
     settings_only: bool,
 }
 
-/// The variables a profile selected by an MCP tool call reads from its own
-/// `env` map alone: the credentials, the instance and the opt-in that
-/// relaxes its validation. jiraiya's other settings, such as the secret
+/// The variables a profile selected by an MCP tool call or by `--profile`
+/// reads from its own `env` map alone: the credentials, the instance and the
+/// opt-in that relaxes its validation. jiraiya's other settings, such as the secret
 /// helper's timeout, resolve as usual.
 fn is_profile_only_key(key: &str) -> bool {
     key.starts_with("ATLASSIAN_")
@@ -523,10 +523,11 @@ impl Settings {
     /// `JIRAIYA_ALLOW_INSECURE_HTTP`) from that map **alone**, never from the
     /// process environment; other variables resolve as for `--profile`.
     ///
-    /// For a profile an MCP tool call selects (rust-works/jiraiya#176): the
-    /// server's own environment configures its default site, and letting it
-    /// win, as it does for `--profile`, would pair that site's credentials or
-    /// instance with the selected profile's. Secrets still resolve through
+    /// For a profile an MCP tool call selects (rust-works/jiraiya#176) or the
+    /// CLI's `--profile` selects (rust-works/jiraiya#405): the process
+    /// environment configures a default site, and letting it win, as it does
+    /// for `JIRAIYA_PROFILE`, would pair that site's credentials or instance
+    /// with the selected profile's. Secrets still resolve through
     /// [`secret_env`], so the profile's `_FILE` and `_COMMAND` forms work.
     #[must_use]
     pub fn profile_env_source(&self, profile: &str) -> SettingsEnvRef<'_> {

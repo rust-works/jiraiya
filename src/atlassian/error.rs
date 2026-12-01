@@ -17,11 +17,10 @@ pub enum AtlassianError {
     /// The message names the missing variables (never a value), where they
     /// were looked for, and the `auth login` command for the active profile.
     #[error(
-        "Atlassian credentials {}. Missing: {}. Looked in the process environment and {}. \
-         Run `{}`",
+        "Atlassian credentials {}. Missing: {}. Looked in {}. Run `{}`",
         if *nothing_set { "not configured" } else { "are incomplete" },
         missing.join("; "),
-        looked_in(profile.as_deref()),
+        looked_in(profile.as_deref(), *process_env),
         login_command(profile.as_deref())
     )]
     CredentialsNotFound {
@@ -31,6 +30,10 @@ pub enum AtlassianError {
         profile: Option<String>,
         /// Whether no credential value was set at all.
         nothing_set: bool,
+        /// Whether the process environment was read as well: not for a
+        /// profile selected by `--profile` or an MCP tool call, which reads
+        /// its own `env` map alone (rust-works/jiraiya#405).
+        process_env: bool,
     },
 
     /// An Atlassian API request failed.
@@ -196,13 +199,20 @@ const MAX_TITLE_CHARS: usize = 200;
 
 /// The settings `env` map credentials are read from: the active profile's,
 /// which replaces the base map, or the base map.
-fn looked_in(profile: Option<&str>) -> String {
-    match profile {
-        Some(name) => format!(
-            "{} (a profile does not read the base env map)",
+fn looked_in(profile: Option<&str>, process_env: bool) -> String {
+    match (profile, process_env) {
+        (Some(name), true) => format!(
+            "the process environment and {} (a profile does not read the base env map)",
             EnvValueSource::SettingsProfile(name.to_string())
         ),
-        None => EnvValueSource::SettingsEnv.to_string(),
+        (Some(name), false) => format!(
+            "{} only (a selected profile reads its credentials from nothing else)",
+            EnvValueSource::SettingsProfile(name.to_string())
+        ),
+        (None, _) => format!(
+            "the process environment and {}",
+            EnvValueSource::SettingsEnv
+        ),
     }
 }
 
@@ -681,6 +691,7 @@ mod tests {
             missing: vec!["ATLASSIAN_INSTANCE_URL".into(), "ATLASSIAN_EMAIL".into()],
             profile: None,
             nothing_set: true,
+            process_env: true,
         };
         assert_eq!(
             err.to_string(),
@@ -693,12 +704,27 @@ mod tests {
             missing: vec!["ATLASSIAN_EMAIL".into()],
             profile: Some("work".into()),
             nothing_set: false,
+            process_env: true,
         };
         assert_eq!(
             err.to_string(),
             "Atlassian credentials are incomplete. Missing: ATLASSIAN_EMAIL. Looked in the \
              process environment and the profile 'work' env map in \
              $HOME/.jiraiya/settings.json (a profile does not read the base env map). Run \
+             `jiraiya --profile work auth login`"
+        );
+
+        let err = AtlassianError::CredentialsNotFound {
+            missing: vec!["ATLASSIAN_EMAIL".into()],
+            profile: Some("work".into()),
+            nothing_set: false,
+            process_env: false,
+        };
+        assert_eq!(
+            err.to_string(),
+            "Atlassian credentials are incomplete. Missing: ATLASSIAN_EMAIL. Looked in the \
+             profile 'work' env map in $HOME/.jiraiya/settings.json only (a selected \
+             profile reads its credentials from nothing else). Run \
              `jiraiya --profile work auth login`"
         );
     }
