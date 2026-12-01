@@ -806,7 +806,25 @@ fn emphasis_changing_inside_words_survives() {
     // Letters (`n` among them, which has no escape), spaces, punctuation and
     // what reads as syntax beside a delimiter.
     const TEXTS: &[&str] = &[
-        "a", "n", "é", " ", ".", "(", ")", "。", "_", "*", "a_b", ":", ":b:", "\n", "~~", "[",
+        "a",
+        "n",
+        "é",
+        "Ⓐ",
+        " ",
+        ".",
+        "(",
+        ")",
+        "。",
+        "_",
+        "*",
+        "a_b",
+        ":",
+        ":b:",
+        " :mention",
+        "http://x.y/z",
+        "\n",
+        "~~",
+        "[",
     ];
     let mut report = Report::default();
     let mut rng = Rng(0x8546_cd91_0d23_5ab7);
