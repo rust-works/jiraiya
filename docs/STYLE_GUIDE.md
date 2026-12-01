@@ -1620,10 +1620,10 @@ presence-only status flag). Never pass it to `EnvSource::var`, `var_any`,
 `non_empty_var`, `Settings::get_env_var` or `std::env::var`.
 
 ```rust
-// Good: accepts ATLASSIAN_API_TOKEN, _FILE or _COMMAND, returns a Secret.
+// Good: accepts ATLASSIAN_API_TOKEN, _FILE, _COMMAND or _ENV, returns a Secret.
 let api_token = secret_var(env, ATLASSIAN_API_TOKEN)?.ok_or(AtlassianError::CredentialsNotFound)?;
 
-// Bad: no _FILE or _COMMAND support, and a plain String.
+// Bad: no _FILE, _COMMAND or _ENV support, and a plain String.
 let api_token = env.var(ATLASSIAN_API_TOKEN).ok_or(AtlassianError::CredentialsNotFound)?;
 ```
 
@@ -1632,9 +1632,11 @@ The resolver gives every secret a `<NAME>_FILE` companion with one set of rules
 trimmed, two-set is an error per layer) — see
 [ADR-0089](adrs/adr-0089.md) — and a `<NAME>_COMMAND` companion that runs a
 helper program and reads its output ([ADR-0090](adrs/adr-0090.md),
-[secret-commands.md](secret-commands.md)). Only the resolver, the settings
-writers and the secret command runner may spell either companion. Document
-`<NAME>_FILE` and `<NAME>_COMMAND` next to the variable in its operator guide. A secret-shaped name that genuinely must not accept `_FILE`
+[secret-commands.md](secret-commands.md)), and a `<NAME>_ENV` companion naming
+another environment variable that holds it, read from the process environment
+(rust-works/jiraiya#421). Only the resolver, the settings
+writers and the secret command runner may spell these companions. Document
+`<NAME>_FILE`, `<NAME>_COMMAND` and `<NAME>_ENV` next to the variable in its operator guide. A secret-shaped name that genuinely must not accept `_FILE`
 goes in `EXEMPT_SECRET_ENV_VARS` with its reason. Test the call site's `_FILE`
 path with `MapEnv` and `test_support::env::secret_file` (STYLE-0028).
 

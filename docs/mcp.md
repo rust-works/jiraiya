@@ -70,8 +70,8 @@ With `JIRAIYA_PROFILE`, the server's credentials come from that profile's
 `env` map in `settings.json` alone, as with the CLI's `--profile`: an
 `ATLASSIAN_*` variable in the same `env` block is ignored (the server logs a
 warning naming it the first time it loads credentials), so put the token in
-the profile, as a `_FILE` or
-`_COMMAND` form if it must stay out of the file (see
+the profile, as a `_FILE`, `_COMMAND` or `_ENV` form if it must stay out of
+the file (see
 [Keeping a token out of the file](configuration.md#keeping-a-token-out-of-the-file)).
 A `JIRAIYA_INSTANCE` next to it must be a site of that profile's credentials;
 if it is not, the server logs the refusal at startup and every call without a
@@ -87,6 +87,13 @@ if it is not, the server logs the refusal at startup and every call without a
   }
 }
 ```
+
+A client that can only pass the token as an environment variable can still
+feed it to the profile: give the profile
+`"ATLASSIAN_API_TOKEN_ENV": "WORK_ATLASSIAN_TOKEN"` and put
+`WORK_ATLASSIAN_TOKEN` in the `env` block next to `JIRAIYA_PROFILE`. The
+profile reads the token from that variable and keeps its own site (see
+[`_ENV`](secret-commands.md#_env)).
 
 ### MCP Inspector
 
@@ -437,8 +444,9 @@ model chooses the arguments, and content it reads can steer them.
   environment (`ATLASSIAN_*` in the client's `env` block) and
   `JIRAIYA_INSTANCE` are ignored for that call. Otherwise a server started for
   site A would send profile B's token to site A, or A's token to B's site. A
-  profile's secrets still go through `_FILE` and `_COMMAND` as usual (see
-  [secret commands](secret-commands.md)), and its own
+  profile's secrets still go through `_FILE`, `_COMMAND` and `_ENV` as usual
+  (see [secret sources](secret-commands.md)); a variable its `_ENV` names is
+  read from the server's environment. Its own
   `JIRAIYA_ALLOW_INSECURE_HTTP` decides whether `http://` is allowed.
 - **An instance that is not configured, or that belongs to other
   credentials, is refused.** Otherwise a prompt injection such as

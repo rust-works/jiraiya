@@ -58,8 +58,8 @@ A profile is selected by `--profile work` or, without the flag,
 `JIRAIYA_PROFILE=work`. The two select the same way; the flag wins when both
 are given, and an empty or blank `JIRAIYA_PROFILE` selects nothing.
 
-The credential variables are every `ATLASSIAN_*` variable (with the `_FILE`
-and `_COMMAND` forms of the tokens), `JIRAIYA_INSTANCE` and
+The credential variables are every `ATLASSIAN_*` variable (with the `_FILE`,
+`_COMMAND` and `_ENV` forms of the tokens), `JIRAIYA_INSTANCE` and
 `JIRAIYA_ALLOW_INSECURE_HTTP`. Apart from those under a selected profile,
 exported shell or CI variables win over `settings.json`.
 
@@ -100,8 +100,8 @@ go to the `--instance` URL once it passes the
 
 A profile reads its token from its own `env` map, so a token that used to be
 exported next to `JIRAIYA_PROFILE` must move into the profile. To keep the
-secret itself out of `settings.json`, give the profile a `_FILE` or
-`_COMMAND` form (see [secret commands](secret-commands.md)):
+secret itself out of `settings.json`, give the profile a `_FILE`, `_COMMAND`
+or `_ENV` form (see [secret sources](secret-commands.md)):
 
 ```json
 {
@@ -118,11 +118,31 @@ secret itself out of `settings.json`, give the profile a `_FILE` or
 ```
 
 A `_COMMAND` can read the token from wherever the old variable came from,
-for example a secret manager (`op read op://Work/atlassian/api-token`), or,
-where only an environment variable can carry it, a command that prints one:
-`printenv WORK_ATLASSIAN_TOKEN` on macOS and Linux. Windows has no `printenv`;
-use a `_FILE`, or a command such as
-`powershell -NoProfile -Command $env:WORK_ATLASSIAN_TOKEN`.
+for example a secret manager (`op read op://Work/atlassian/api-token`).
+
+Where only an environment variable can carry the token, such as an MCP
+client's `env` block or a CI job, export it under a name of your own and point
+the profile's `_ENV` form at it. It runs nothing and works on every platform:
+
+```json
+{
+  "profiles": {
+    "work": {
+      "env": {
+        "ATLASSIAN_INSTANCE_URL": "https://work.atlassian.net",
+        "ATLASSIAN_EMAIL": "me@work.example",
+        "ATLASSIAN_API_TOKEN_ENV": "WORK_ATLASSIAN_TOKEN"
+      }
+    }
+  }
+}
+```
+
+The profile reads `WORK_ATLASSIAN_TOKEN` from the process environment, while
+the site stays the profile's own. The name must be a variable of your own:
+`_ENV` refuses another `_ENV` and jiraiya's own variables, such as
+`ATLASSIAN_API_TOKEN`, which the profile ignores (see
+[`_ENV`](secret-commands.md#_env)).
 
 ## Profiles
 
@@ -226,15 +246,15 @@ profile), creating the file if needed, and does not contact the site.
   `ATLASSIAN_API_TOKEN`, or with `ATLASSIAN_PAT`.
 - It removes the other mode's keys from the same map (`ATLASSIAN_PAT` after a
   Basic login; the email and API token after a Bearer login), including the
-  secret's `_FILE` and `_COMMAND` forms.
-- It removes a `_FILE` form of the secret it saves.
+  secret's `_FILE`, `_COMMAND` and `_ENV` forms.
+- It removes a `_FILE` or `_ENV` form of the secret it saves.
 - It refuses, saving nothing, if that map fetches the secret it would save with
   a `_COMMAND`, or if `ATLASSIAN_API_TOKEN` or `ATLASSIAN_PAT`, in any of the
-  three forms, is set in the process environment.
+  four forms, is set in the process environment.
 
 `auth logout` removes `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
-`ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE` and `_COMMAND` forms
-of the two secrets, from the active profile's map (or the base map). Other
+`ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`, `_COMMAND` and
+`_ENV` forms of the two secrets, from the active profile's map (or the base map). Other
 settings and maps are kept, exported variables stay set, and nothing is revoked
 at Atlassian.
 
@@ -320,14 +340,16 @@ jiraiya --profile self-hosted auth status
 
 [Troubleshooting](troubleshooting.md) lists the common errors and their causes.
 
-### `_FILE` and `_COMMAND` companions
+### `_FILE`, `_COMMAND` and `_ENV` companions
 
 `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT` also accept a `<NAME>_FILE`
-companion (an absolute path to a file holding the secret) and a
+companion (an absolute path to a file holding the secret), a
 `<NAME>_COMMAND` companion (a command whose output is the secret, such as
-`op read …`). Set only one of the three spellings in each place. See
-[secret-commands.md](secret-commands.md) for the rules, recipes, and these
-two tuning variables:
+`op read …`) and a `<NAME>_ENV` companion (the name of another environment
+variable holding the secret, read from the process environment). The first
+place that sets any of the four spellings is used, and setting two in the
+same place is an error. See [secret-commands.md](secret-commands.md) for the
+rules, recipes, and these two tuning variables:
 
 | Variable                              | Default | Meaning                                                     |
 |---------------------------------------|---------|-------------------------------------------------------------|
