@@ -27,11 +27,14 @@ request. Logs go to stderr.
 Environment:
   ATLASSIAN_INSTANCE_URL, ATLASSIAN_EMAIL, ATLASSIAN_API_TOKEN, ATLASSIAN_PAT
                      Credentials, as for the jiraiya CLI; they override the
-                     ones saved in settings.json. The tokens also accept a
-                     <NAME>_FILE or <NAME>_COMMAND companion
-  JIRAIYA_PROFILE    Named profile from settings.json to read credentials from
+                     ones saved in the base env map of settings.json, and are
+                     ignored when JIRAIYA_PROFILE is set. The tokens also
+                     accept a <NAME>_FILE or <NAME>_COMMAND companion
+  JIRAIYA_PROFILE    Named profile from settings.json to read the credentials
+                     from, alone, as with the CLI's --profile
   JIRAIYA_INSTANCE   Atlassian site to send requests to, overriding the
-                     credentials' instance URL
+                     credentials' instance URL; with JIRAIYA_PROFILE, it must
+                     be a site of that profile's credentials
   RUST_LOG           Tracing filter for the stderr log (default: settings
                      mcp.log_level, otherwise warn)
 
@@ -137,6 +140,19 @@ pub fn log_startup_event() {
     tracing::info!(version, features, "starting jiraiya MCP server");
 }
 
+/// Logs, at startup, what is wrong with the server's own selection.
+///
+/// That is the credential variables its `JIRAIYA_PROFILE` ignores, and a
+/// profile or `JIRAIYA_INSTANCE` that calls without a `profile` would be
+/// refused for (rust-works/jiraiya#415). Logged on stderr, never on the
+/// protocol's stdout; each refused call says the same again.
+pub fn log_server_selection() {
+    let settings = crate::utils::settings::Settings::load_or_warn_default();
+    for problem in crate::atlassian::auth::server_selection_problems(&settings, &SystemEnv) {
+        tracing::warn!("{problem}");
+    }
+}
+
 /// Writes an `anyhow::Error` chain to a writer in the format the binary uses.
 ///
 /// Pulled out as its own function so the formatting can be exercised against
@@ -200,6 +216,15 @@ mod tests {
             flags.contains("mcp"),
             "expected feature flags to include mcp, got {flags:?}"
         );
+    }
+
+    #[test]
+    fn log_server_selection_does_not_panic() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials("https://process.atlassian.net");
+        std::env::set_var(crate::utils::settings::PROFILE_ENV_VAR, "missing");
+        log_server_selection();
+        drop(guard);
     }
 
     #[test]

@@ -704,7 +704,7 @@ mod tests {
             missing: vec!["ATLASSIAN_API_TOKEN".to_string()],
             profile: None,
             nothing_set: false,
-            process_env: true,
+            ignored: Vec::new(),
         }
         .into();
         assert!(stops_the_run(&missing));

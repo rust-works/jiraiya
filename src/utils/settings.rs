@@ -510,12 +510,18 @@ impl Settings {
     /// An [`EnvSource`] over these settings with the process environment in
     /// front and the active profile read from `JIRAIYA_PROFILE` — the
     /// borrowed form of [`SettingsEnv`], for the secret resolver.
+    ///
+    /// When `JIRAIYA_PROFILE` selects a profile, this is
+    /// [`Settings::profile_env_source`] for it: the credential variables come
+    /// from that profile's `env` map alone, as for `--profile`
+    /// (rust-works/jiraiya#415).
     #[must_use]
     pub fn env_source(&self) -> SettingsEnvRef<'_> {
+        let active_profile = active_profile_from(&SystemEnv);
         SettingsEnvRef {
             settings: self,
-            active_profile: active_profile_from(&SystemEnv),
-            settings_only: false,
+            settings_only: active_profile.is_some(),
+            active_profile,
         }
     }
 
@@ -524,11 +530,11 @@ impl Settings {
     /// `JIRAIYA_ALLOW_INSECURE_HTTP`) from that map **alone**, never from the
     /// process environment; other variables resolve as for `--profile`.
     ///
-    /// For a profile an MCP tool call selects (rust-works/jiraiya#176) or the
-    /// CLI's `--profile` selects (rust-works/jiraiya#405): the process
-    /// environment configures a default site, and letting it win, as it does
-    /// for `JIRAIYA_PROFILE`, would pair that site's credentials or instance
-    /// with the selected profile's. Secrets still resolve through
+    /// For a profile an MCP tool call selects (rust-works/jiraiya#176), or
+    /// that `--profile` or `JIRAIYA_PROFILE` selects (rust-works/jiraiya#405,
+    /// rust-works/jiraiya#415): the process environment configures a default
+    /// site, and letting it win would pair that site's credentials or
+    /// instance with the selected profile's. Secrets still resolve through
     /// [`secret_env`], so the profile's `_FILE` and `_COMMAND` forms work.
     #[must_use]
     pub fn profile_env_source(&self, profile: &str) -> SettingsEnvRef<'_> {

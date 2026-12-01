@@ -539,6 +539,60 @@ mod server_tests {
         );
     }
 
+    /// The repro of rust-works/jiraiya#415: the server's process environment
+    /// holds the credentials of its own site, `JIRAIYA_PROFILE` names a
+    /// profile on a self-hosted site (the mock's address is not Atlassian
+    /// Cloud), and a call names that site with `instance` alone.
+    #[tokio::test]
+    async fn the_servers_profile_keeps_its_site_and_credentials_together() {
+        let sites = Sites::start().await;
+        std::env::set_var(crate::utils::settings::PROFILE_ENV_VAR, "a");
+        mount_issue(&sites.a).await;
+        mount_issue(&sites.default).await;
+
+        // The server's `JIRAIYA_INSTANCE` (the default site) is not a site of
+        // profile `a`, so a call relying on it is refused before any request.
+        let result = sites
+            .call("jira_read", serde_json::json!({"key": "PROJ-1"}))
+            .await;
+        let shown = texts(&result);
+        assert_eq!(result.is_error, Some(true), "{shown:?}");
+        assert!(
+            shown[0].contains("is not the site of profile 'a', which JIRAIYA_PROFILE selects"),
+            "{shown:?}"
+        );
+        std::env::remove_var(ATLASSIAN_INSTANCE_OVERRIDE_ENV);
+
+        // The profile's site gets the profile's credentials, and the process
+        // ones go nowhere.
+        for arguments in [
+            serde_json::json!({"key": "PROJ-1", "instance": sites.a.uri()}),
+            serde_json::json!({"key": "PROJ-1"}),
+        ] {
+            let result = sites.call("jira_read", arguments).await;
+            let shown = texts(&result);
+            assert_ne!(result.is_error, Some(true), "{shown:?}");
+            assert!(shown[0].contains("Sample"), "{shown:?}");
+        }
+        let result = sites
+            .call(
+                "jira_read",
+                serde_json::json!({"key": "PROJ-1", "instance": sites.default.uri()}),
+            )
+            .await;
+        let shown = texts(&result);
+        assert_eq!(result.is_error, Some(true), "{shown:?}");
+        assert!(
+            shown[0].contains("is not the site of profile 'a'"),
+            "{shown:?}"
+        );
+
+        let [default, a, b] = sites.auth_headers().await;
+        assert!(default.is_empty() && b.is_empty(), "{default:?} {b:?}");
+        let expected = format!("Basic {}", STANDARD.encode("a@example.com:token-a"));
+        assert_eq!(a, [expected.clone(), expected]);
+    }
+
     #[tokio::test]
     async fn a_refused_selection_sends_no_request() {
         let sites = Sites::start().await;
