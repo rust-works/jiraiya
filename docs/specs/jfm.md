@@ -625,10 +625,12 @@ text. A number field takes a decimal as a number. The other frontmatter keys,
 `labels:` among them, read as written
 ([above](#jira-frontmatter-fields)).
 
-Some other unquoted spellings are not refused, and are still read by value in
-`custom_fields:` and in lists written as text: `0x10`, `0o17`, `0b11` and `+5`
-are the whole numbers 16, 15, 3 and 5, and `True` is `true`. Quote them too. A
-read quotes all of these, so its values write back as they are.
+Some other unquoted spellings are still read by value in `custom_fields:` and
+in lists written as text, so quote them too. `0x10`, `0o17`, `0b11` and `+5`
+are the whole numbers 16, 15, 3 and 5. In options, labels and other lists of
+strings, `True` is `true`; a component or version, or a mapping's `name` or
+`id`, refuses an unquoted `True` or `false`. A read quotes all of these, so its
+values write back as they are.
 
 ### Setting User Fields
 

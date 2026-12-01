@@ -346,9 +346,10 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// picker takes a version's name or ID; see [`version_value`]. A components
 /// or versions list takes one for each element; see [`named_list_value`].
 ///
-/// Where a field takes text or a name, a value may be a whole number, which
-/// reads as its digits, but not a decimal; see [`number_as_text`]. A number
-/// field takes either.
+/// A decimal is refused where a field takes text or a name; see
+/// [`number_as_text`]. There a whole number stands for its digits, except
+/// that a text field is sent the number itself, for JIRA to judge. A number
+/// field takes either kind.
 ///
 /// A value that [`clears`] the field (null, or text that is empty or only
 /// whitespace) sends `null` for an option, issue-link, number, date, version
@@ -1108,7 +1109,8 @@ pub(crate) fn name_or_id_text(value: &serde_norway::Value, field: &str) -> Resul
 ///
 /// # Errors
 ///
-/// For a decimal; see [`number_as_text`].
+/// For a decimal (see [`number_as_text`]) or a boolean, asking for quotes:
+/// passed over, it would leave the mapping's other entry to name another item.
 pub(crate) fn mapping_text(
     mapping: &serde_norway::Mapping,
     key: &str,
@@ -1117,6 +1119,12 @@ pub(crate) fn mapping_text(
     let Some(value) = mapping.get(key) else {
         return Ok(None);
     };
+    if let serde_norway::Value::Bool(read_as) = value {
+        bail!(
+            "the value {read_as} for field '{field}' must be written in quotes: unquoted, it is \
+             read as true or false, not as text"
+        );
+    }
     Ok(name_or_id_text(value, field)?.filter(|text| !text.is_empty()))
 }
 
@@ -3823,6 +3831,26 @@ content:
                 assert_eq!(resolve_one(meta, name, value.clone()), Ok(ids), "{value:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_boolean_in_a_mapping_is_not_passed_over_for_the_other_entry() {
+        let meta = components_meta(&[("20", "True"), ("21", "Backend")]);
+        for yaml in [
+            "[{name: True, id: '21'}]",
+            "[{name: 'True', id: false}]",
+            "[{id: true}]",
+        ] {
+            let err = resolve_one(&meta, "Components", parsed(yaml)).unwrap_err();
+            assert!(
+                err.contains("for field 'Components' must be written in quotes"),
+                "{yaml}: {err}"
+            );
+        }
+        assert_eq!(
+            resolve_one(&meta, "Components", parsed("[{name: 'True', id: '21'}]")),
+            Ok(serde_json::json!([{"id": "20"}]))
+        );
     }
 
     #[test]
