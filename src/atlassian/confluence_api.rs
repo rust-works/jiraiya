@@ -131,6 +131,7 @@ use crate::atlassian::request_url::{
 };
 
 mod delete_target;
+mod rendered;
 mod server_dc;
 mod templates;
 

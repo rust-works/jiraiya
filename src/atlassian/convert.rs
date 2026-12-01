@@ -11,6 +11,7 @@ use tracing::debug;
 
 use crate::atlassian::adf::{is_editor_attr, AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, format_single_quoted, parse_attrs, Attrs};
+use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::directive::{
     find_closing_bracket, is_container_close, try_parse_container_open, try_parse_inline_directive,
     try_parse_leaf_directive, ParsedDirective,
@@ -180,7 +181,14 @@ fn split_item_ids(text: &str) -> (&str, Option<String>, Option<String>) {
 }
 
 /// Converts a markdown string to an ADF document.
+///
+/// # Errors
+///
+/// Fails when the markdown cannot be converted, and when it is a rendered,
+/// read-only view of Confluence content (see
+/// [`crate::atlassian::confluence_rendered`]).
 pub fn markdown_to_adf(markdown: &str) -> Result<AdfDocument> {
+    refuse_rendered(markdown)?;
     debug!(
         "markdown_to_adf: input {} bytes, {} lines",
         markdown.len(),

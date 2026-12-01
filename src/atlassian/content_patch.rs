@@ -14,6 +14,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
+use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::PageStatus;
 use crate::atlassian::confluence_write::PageContent;
 use crate::atlassian::convert::markdown_to_adf;
@@ -37,6 +38,7 @@ pub enum PatchProduct {
 /// Content for Confluence is refused when it carries attributes Confluence
 /// refuses, as a write's body is.
 pub fn parse_fragment(input: &str, adf: bool, product: PatchProduct) -> Result<Vec<AdfNode>> {
+    refuse_rendered(input)?;
     if adf {
         let doc = match product {
             PatchProduct::Confluence => PageContent::from_adf_json(input)?.adf,

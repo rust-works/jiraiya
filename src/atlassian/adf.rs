@@ -39,6 +39,8 @@ impl AdfDocument {
     pub fn from_json_str(input: &str) -> anyhow::Result<Self> {
         use anyhow::Context;
 
+        // Said plainly, rather than as a JSON syntax error.
+        crate::atlassian::confluence_rendered::refuse_rendered(input)?;
         let value: serde_json::Value =
             serde_json::from_str(input).context("Failed to parse ADF JSON input")?;
         if value.is_null() {

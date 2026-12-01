@@ -565,6 +565,15 @@ pub(crate) struct ConfluenceVersion {
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceBody {
     pub(crate) atlas_doc_format: Option<ConfluenceAtlasDoc>,
+    /// The body as Confluence renders it for export, when asked for.
+    #[serde(default)]
+    pub(crate) export_view: Option<ConfluenceExportView>,
+}
+
+/// A body rendered to HTML.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceExportView {
+    pub(crate) value: String,
 }
 
 #[derive(Deserialize)]

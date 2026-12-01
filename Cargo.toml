@@ -37,6 +37,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 dirs = "7.0.0"
 url = "2.5.8"
+# A WHATWG-compliant HTML tokenizer with no required dependencies and no
+# unsafe code. Reads the rendered HTML Confluence returns for
+# `confluence read --rendered`, which is remote, untrusted input
+# (rust-works/jiraiya#448).
+html5gum = "0.9"
 # Already in the tree via `url`; decodes a percent-encoded URL nested in a
 # query value so the request log can redact inside it (rust-works/jiraiya#285).
 percent-encoding = "2.3"

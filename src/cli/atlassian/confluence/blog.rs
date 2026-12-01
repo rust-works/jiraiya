@@ -21,7 +21,7 @@ use super::create::CreateCommand;
 use super::delete::DeleteCommand;
 use super::patch::PatchCommand;
 use super::publish::PublishCommand;
-use super::read::run_read_content;
+use super::read::{run_read_content, run_read_rendered_content};
 use super::restore::RestoreCommand;
 use super::write::WriteCommand;
 use crate::cli::atlassian::pasted_url;
@@ -40,7 +40,7 @@ pub struct BlogCommand {
 pub enum BlogSubcommands {
     /// Lists blog posts in a space or across the site (mirrors the `confluence_blog_list` MCP tool).
     List(ListCommand),
-    /// Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool).
+    /// Fetches a blog post and outputs it as JFM markdown, ADF JSON or, with `--rendered`, as it shows (mirrors the `confluence_blog_read` MCP tool).
     ///
     /// The JFM frontmatter says `content_type: blogpost`, so that the document
     /// cannot be written to a page by mistake. Preserve the `annotation-id`
@@ -217,7 +217,8 @@ fn posts_listing(posts: &BlogPostSummaryPage) -> Listing {
         .maybe_note(next.map(|cursor| format!("Next page: --cursor {cursor}")))
 }
 
-/// Fetches a blog post and outputs it as JFM markdown or ADF JSON.
+/// Fetches a blog post and outputs it as JFM markdown, ADF JSON or, with
+/// `--rendered`, as it shows.
 ///
 /// Any author/version metadata is returned as Atlassian account IDs — resolve
 /// them to display names with `jiraiya confluence user get`.
@@ -244,6 +245,13 @@ pub struct ReadCommand {
     /// `--web` and `--print`: opens the blog post instead.
     #[command(flatten)]
     pub web: WebArgs,
+
+    /// Output the blog post as it shows, with its macros (includes, excerpts,
+    /// the table of contents, Jira issues and so on) expanded by Confluence,
+    /// as readable markdown. The output is read-only: no command writes it
+    /// back.
+    #[arg(long, conflicts_with_all = ["format", "web", "print"])]
+    pub rendered: bool,
 }
 
 impl ReadCommand {
@@ -265,6 +273,17 @@ async fn run_read_blog_post(
     cmd: &ReadCommand,
     instance_url: &str,
 ) -> Result<()> {
+    if cmd.rendered {
+        return run_read_rendered_content(
+            api,
+            ConfluenceContentType::BlogPost,
+            &cmd.id,
+            cmd.version,
+            cmd.out_file.as_deref(),
+            instance_url,
+        )
+        .await;
+    }
     run_read_content(
         api,
         ConfluenceContentType::BlogPost,
@@ -836,6 +855,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_rendered_reads_the_blog_posts_export_view() {
+        use crate::test_support::{assert_rendered_macros, mount_rendered, RENDERED_MACRO_HTML};
+
+        let server = wiremock::MockServer::start().await;
+        mount_rendered(
+            &server,
+            ConfluenceContentType::BlogPost,
+            Some(2),
+            RENDERED_MACRO_HTML,
+        )
+        .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("post.md");
+        let cmd = ReadCommand::try_parse_from([
+            "read",
+            "12345",
+            "--rendered",
+            "--version",
+            "2",
+            "--out-file",
+            out.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        run_read_blog_post(&api, &cmd, &server.uri()).await.unwrap();
+
+        let written = std::fs::read_to_string(&out).unwrap();
+        assert!(written.contains("content_type: blogpost\n"), "{written}");
+        assert_rendered_macros(&written);
+        assert!(
+            ReadCommand::try_parse_from(["read", "1", "--rendered", "--format", "adf"]).is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn read_with_a_version_reads_that_version_of_the_blog_post() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -873,6 +929,7 @@ mod tests {
             format: ContentFormat::Jfm,
             version: Some(1),
             web: crate::cli::atlassian::web::WebArgs::default(),
+            rendered: false,
         };
         run_read_blog_post(&api, &cmd, &server.uri()).await.unwrap();
         let written = std::fs::read_to_string(&out).unwrap();
@@ -951,6 +1008,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 version: None,
                 web: crate::cli::atlassian::web::WebArgs::default(),
+                rendered: false,
             }),
         }
         .execute()
@@ -1133,6 +1191,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 version: Some(1),
                 web: crate::cli::atlassian::web::WebArgs::default(),
+                rendered: false,
             }),
             BlogSubcommands::Edit(EditBlogCommand {
                 id: "777".to_string(),

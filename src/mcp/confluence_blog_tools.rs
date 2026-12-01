@@ -19,9 +19,9 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
 
 use super::confluence_tools::{
-    check_restore_params, create_content, delete_or_discard, parse_format, publish_text,
-    read_content, restore_text, write_content, ConfluenceCreateParams, ConfluenceRestoreParams,
-    DeleteOptions, WriteOptions,
+    check_restore_params, create_content, delete_or_discard, parse_format, parse_read_as,
+    publish_text, read_content, read_result, restore_text, write_content, ConfluenceCreateParams,
+    ConfluenceRestoreParams, DeleteOptions, WriteOptions,
 };
 use super::content_input::require_content_input;
 use super::error::tool_error;
@@ -71,6 +71,13 @@ pub struct ConfluenceBlogReadParams {
     /// latest.
     #[serde(default)]
     pub version: Option<u32>,
+    /// Return the blog post as it shows instead of its source: macros
+    /// (includes, excerpts, the table of contents, Jira issues and so on) are
+    /// expanded by Confluence and the result is readable markdown. Read-only:
+    /// no tool writes it back, so read without it to edit. Cannot be combined
+    /// with `format`. Defaults to false.
+    #[serde(default)]
+    pub rendered: Option<bool>,
 }
 
 /// Parameters for the `confluence_blog_read_to_file` tool: those of
@@ -376,7 +383,10 @@ impl JiraiyaServer {
                        written to a page by mistake. Preserve its `annotation-id` spans and \
                        `localId` attributes when editing: the spans anchor inline comments. Pass format=\"adf\" for the raw ADF \
                        JSON. Pass `version` to read that historical version instead of the latest. \
-                       The whole document is returned inline; for a blog post too large for \
+                       Pass `rendered: true` to see what the blog post shows, with macros \
+                       expanded by Confluence into readable markdown: a read-only document that \
+                       no write accepts, cut off at the response size limit. \
+                       The whole document is otherwise returned inline; for a blog post too large for \
                        that, `confluence_blog_read_to_file` writes it to a file instead. Use \
                        `confluence_read` for a page. Mirrors \
                        `jiraiya confluence blog read`.",
@@ -392,23 +402,24 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceBlogReadParams>,
     ) -> Result<CallToolResult, McpError> {
-        let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
-        let rendered = read_content(
+        let read_as =
+            parse_read_as(params.format.as_deref(), params.rendered).map_err(tool_error)?;
+        let text = read_content(
             ConfluenceContentType::BlogPost,
             &params.id,
-            format,
+            read_as.clone(),
             None,
             params.version,
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(rendered)]))
+        Ok(read_result(&read_as, text))
     }
 
     /// Tool: fetch a blog post into a local file.
     #[tool(
         description = "Fetch a Confluence blog post as `confluence_blog_read` does (same `id`, \
-                       `format` and `version`) and write it to the local file `output_file` \
+                       `format`, `version` and `rendered`) and write it to the local file `output_file` \
                        instead of returning it, for a blog post too large to return inline. \
                        Returns a short YAML summary (path/bytes/format, with the absolute path \
                        written). A leading `~` in `output_file` names the home directory and a \
@@ -428,13 +439,14 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceBlogReadToFileParams>,
     ) -> Result<CallToolResult, McpError> {
-        let format = parse_format(params.read.format.as_deref()).map_err(tool_error)?;
+        let read_as = parse_read_as(params.read.format.as_deref(), params.read.rendered)
+            .map_err(tool_error)?;
         let output_file =
             prepare_output_file(&params.output_file, params.overwrite).map_err(tool_error)?;
         let summary = read_content(
             ConfluenceContentType::BlogPost,
             &params.read.id,
-            format,
+            read_as,
             Some(&output_file),
             params.read.version,
         )
@@ -923,6 +935,7 @@ mod tests {
                 id: "777".to_string(),
                 format: None,
                 version: None,
+                rendered: None,
             }))
             .await
             .unwrap();
@@ -946,6 +959,7 @@ mod tests {
             id: "777".to_string(),
             format: None,
             version: None,
+            rendered: None,
         };
 
         let result = JiraiyaServer::new()
@@ -981,6 +995,7 @@ mod tests {
                     id: "777".to_string(),
                     format: None,
                     version: None,
+                    rendered: None,
                 },
                 output_file: out_path.to_str().unwrap().to_string(),
                 overwrite: None,
@@ -1001,6 +1016,7 @@ mod tests {
                     id: "777".to_string(),
                     format: Some("xml".to_string()),
                     version: None,
+                    rendered: None,
                 },
                 output_file: tmp.path().join("post.md").to_str().unwrap().to_string(),
                 overwrite: None,
@@ -1018,6 +1034,7 @@ mod tests {
                 id: "777".to_string(),
                 format: Some("adf".to_string()),
                 version: Some(1),
+                rendered: None,
             }))
             .await
             .unwrap();
@@ -1952,5 +1969,64 @@ mod tests {
             "{err:?}"
         );
         assert!(received(&server).await.is_empty());
+    }
+
+    /// `confluence_blog_read` and `confluence_blog_read_to_file` with
+    /// `rendered` read the blog post's export view (issue #448).
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_blog_read_rendered_returns_the_macro_output() {
+        use crate::test_support::{assert_rendered_macros, mount_rendered, RENDERED_MACRO_HTML};
+        let server = wiremock::MockServer::start().await;
+        mount_rendered(
+            &server,
+            ConfluenceContentType::BlogPost,
+            None,
+            RENDERED_MACRO_HTML,
+        )
+        .await;
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("post.md");
+        let params = || -> ConfluenceBlogReadParams {
+            serde_json::from_value(serde_json::json!({"id": "12345", "rendered": true})).unwrap()
+        };
+        let tools = JiraiyaServer::new();
+
+        let inline = tools
+            .confluence_blog_read(Parameters(params()))
+            .await
+            .unwrap();
+        tools
+            .confluence_blog_read_to_file(Parameters(ConfluenceBlogReadToFileParams {
+                read: params(),
+                output_file: out.to_str().unwrap().to_string(),
+                overwrite: None,
+            }))
+            .await
+            .unwrap();
+
+        let text = &inline.content[0].as_text().unwrap().text;
+        assert!(text.contains("content_type: blogpost\n"), "{text}");
+        assert_rendered_macros(&std::fs::read_to_string(&out).unwrap());
+
+        let with_format = || -> ConfluenceBlogReadParams {
+            serde_json::from_value(
+                serde_json::json!({"id": "12345", "rendered": true, "format": "adf"}),
+            )
+            .unwrap()
+        };
+        assert!(tools
+            .confluence_blog_read(Parameters(with_format()))
+            .await
+            .is_err());
+        assert!(tools
+            .confluence_blog_read_to_file(Parameters(ConfluenceBlogReadToFileParams {
+                read: with_format(),
+                output_file: out.to_str().unwrap().to_string(),
+                overwrite: Some(true),
+            }))
+            .await
+            .is_err());
     }
 }

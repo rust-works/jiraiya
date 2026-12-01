@@ -50,7 +50,7 @@ pub struct ConfluenceCommand {
 pub enum ConfluenceSubcommands {
     /// Manages comments on a Confluence page or blog post.
     Comment(comment::CommentCommand),
-    /// Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool).
+    /// Fetches a Confluence page and outputs it as JFM markdown, ADF JSON or, with `--rendered`, as it shows (mirrors the `confluence_read` MCP tool).
     ///
     /// The output carries the `annotation-id` spans that anchor inline
     /// comments, and the `localId` attributes of task items and other stateful
@@ -221,6 +221,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 version: None,
                 web: crate::cli::atlassian::web::WebArgs::default(),
+                rendered: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
@@ -474,6 +475,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 version: None,
                 web: crate::cli::atlassian::web::WebArgs::default(),
+                rendered: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
