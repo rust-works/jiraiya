@@ -406,6 +406,14 @@ page tools. A `dry_run` gives the same error. `confluence_compare`'s errors
 name its `from` and `to` parameters, as in
 `` Failed to resolve `from` "previous" `` for a page with one version.
 
+`confluence_restore` without `version` brings a trashed page back under the
+space's home page, not under its former parent, which Confluence's API no longer
+reports. The result names the parent the page is under, and a dry run says where
+it will go, in `outcome`. `confluence_delete` names the page or folder the page
+was under when it moves it to the trash (not on Server or Data Center); pass
+that ID to `confluence_move` as `target_id` after a restore. Child pages that
+moved up when the page was deleted stay where they are.
+
 `confluence_publish` and `confluence_blog_publish` publish only a draft that has
 never been published. The unpublished changes of a published page or blog post
 live in its Confluence editor draft, which the API cannot publish reliably.
