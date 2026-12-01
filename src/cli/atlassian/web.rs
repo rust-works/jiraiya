@@ -185,6 +185,7 @@ pub(crate) trait Opener {
 pub(crate) struct SystemOpener;
 
 /// How long to wait for the opener to fail before leaving it running.
+#[cfg(not(test))]
 const OPENER_PATIENCE: Duration = Duration::from_secs(3);
 
 #[cfg(not(test))]
@@ -202,7 +203,7 @@ impl Opener for SystemOpener {
     fn open(&self, url: &str) -> Result<()> {
         let command = opener_command(Os::current(), url);
         bail!(
-            "test builds do not run {} (they would wait {OPENER_PATIENCE:?})",
+            "test builds do not run {}",
             command.get_program().to_string_lossy()
         )
     }
