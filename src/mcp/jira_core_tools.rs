@@ -9261,6 +9261,26 @@ mod tests {
     /// `jira_write` refuses a rendered Confluence read in either format,
     /// before any request (rust-works/jiraiya#448).
     #[tokio::test]
+    async fn run_jira_write_refuses_adf_that_breaks_the_schema() {
+        let server = MockServer::start().await;
+        let error = run_jira_write(
+            &mock_client(&server.uri()),
+            &CatalogueCache::default(),
+            "PROJ-1",
+            Some(r#"{"version":1,"type":"doc","content":[{"type":"text","text":"x"}]}"#),
+            ReadFormat::Adf,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("ADF"), "{error:#}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn run_jira_write_refuses_a_rendered_read() {
         let server = MockServer::start().await;
         let client = mock_client(&server.uri());
