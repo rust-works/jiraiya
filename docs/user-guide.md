@@ -235,7 +235,10 @@ jiraiya jira write PROJ-123 issue.md --force
 ```
 
 The body becomes the description, and every writable frontmatter field that
-differs from the issue is sent too. A key you remove is left alone. Read-only
+differs from the issue is sent too. The description is sent only when the body
+differs from it in content, so writing back an unchanged read sends nothing and
+the issue's history stays clean; an empty body leaves an issue with no
+description without one. A key you remove is left alone. Read-only
 values such as `status` produce a warning, and unknown keys are rejected, as is
 a document whose `key` names another issue, or an issue on another site. The
 document is compared with the issue as it is now, so writing an old document
