@@ -7,6 +7,7 @@
 pub(crate) mod account_id;
 pub mod adf;
 pub mod adf_attr_schema;
+pub(crate) mod adf_compare;
 pub mod adf_hints;
 pub mod adf_mark_schema;
 pub mod adf_patch;
