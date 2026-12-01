@@ -113,7 +113,18 @@ pub enum ConfluenceSubcommands {
     /// from it, and may hold unpublished changes, is refused the same way
     /// unless `--overwrite-editor-draft` is given.
     Restore(restore::RestoreCommand),
-    /// Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool).
+    /// Moves or reparents a Confluence page or folder (mirrors the `confluence_move` MCP tool).
+    ///
+    /// Everything under what moves goes with it. The target is a page or folder:
+    /// the new parent with `--position append`, a sibling with `before` and
+    /// `after`. What moves goes to the target's space. A target in another space
+    /// is refused unless `--allow-cross-space` is passed, as moving changes
+    /// permissions, URLs and search scope. Blog posts, and content in the
+    /// trash, cannot be moved or be targets.
+    ///
+    /// The output is the new position as YAML: `id`, `title`, `space_key`,
+    /// `parent_id` and `ancestors`, and `previous_space_key` when the space
+    /// changed.
     Move(move_page::MoveCommand),
     /// Copies a Confluence page, alone or with its descendants, under a parent or to the top of a space (mirrors the `confluence_copy` MCP tool).
     Copy(copy::CopyCommand),
@@ -354,6 +365,29 @@ mod tests {
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
         assert!(matches!(cmd.command, ConfluenceSubcommands::Move(_)));
+    }
+
+    /// `confluence move --help` shows what a move of a folder or page does: a
+    /// longer doc comment on `MoveCommand` would not reach it
+    /// (rust-works/jiraiya#495, #553).
+    #[test]
+    #[allow(clippy::unwrap_used)] // A missing subcommand should fail the test.
+    fn move_long_help_reaches_the_command() {
+        use clap::CommandFactory;
+        let mut confluence = ConfluenceCommand::command();
+        let help = confluence
+            .find_subcommand_mut("move")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in [
+            "Moves or reparents a Confluence page or folder",
+            "Everything under what moves goes with it.",
+            "Blog posts, and content in the trash, cannot be moved or be targets.",
+        ] {
+            assert!(help.contains(said), "{help}");
+        }
     }
 
     /// Exercises the `Move` dispatch arm in `ConfluenceCommand::execute` with
