@@ -1204,6 +1204,45 @@ async fn atlassian_convert_returns_conversion_warnings_after_the_document() -> R
 }
 
 #[tokio::test]
+async fn atlassian_convert_warns_of_delimiters_left_as_text() -> Result<()> {
+    // Issue #564: asterisks which look meant as bold, and are left as text,
+    // are a warning the client receives with the document.
+    let (client, server_handle) = spawn_server().await;
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("atlassian_convert").with_arguments(
+                serde_json::json!({
+                    "content": "**Note:**text\n\na * b * c",
+                    "direction": "to-adf",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await?;
+    assert!(!result.is_error.unwrap_or(false), "tool returned error");
+    let texts = block_texts(&result);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    let doc: serde_json::Value = serde_json::from_str(&texts[0])?;
+    assert_eq!(doc["content"][0]["content"][0]["text"], "**Note:**text");
+    let warnings: serde_norway::Value = serde_norway::from_str(&texts[1])?;
+    let warnings = warnings["warnings"].as_sequence().unwrap();
+    assert_eq!(warnings.len(), 1, "{texts:?}");
+    assert!(
+        warnings[0]
+            .as_str()
+            .unwrap()
+            .starts_with("Left `**` as text in `**Note:**text`"),
+        "{texts:?}"
+    );
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn atlassian_convert_returns_ignored_attribute_warnings() -> Result<()> {
     // Issue #395: an attribute a span or a pipe-table cell prefix ignores is a
     // warning the client receives with the document.

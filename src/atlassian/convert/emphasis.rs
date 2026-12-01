@@ -22,6 +22,11 @@
 //! - When bold and italic open and close at the same two runs, as in
 //!   `***a***`, the text is bold then italic (`[strong, em]`), the order the
 //!   writer writes `***` for.
+//!
+//! Delimiters that pair with nothing are text, as in CommonMark.  Where they
+//! look meant as bold, as in `**Note: **`, a conversion warning says so, of the
+//! first such place in each stretch of text ([`meant_as_bold`],
+//! rust-works/jiraiya#564).
 
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -29,6 +34,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::{takes_mark, AdfMark, AdfNode};
+use crate::atlassian::warnings;
 
 /// A run of `*` or `_` in a text, found by the first pass.
 #[derive(Debug)]
@@ -261,6 +267,165 @@ pub(super) fn pair_runs(runs: &[Run]) -> (Vec<Pair>, Vec<usize>) {
     (pairs, remaining)
 }
 
+/// A delimiter run once paired, as [`meant_as_bold`] judges it.
+struct Judged<'a> {
+    run: &'a DelimiterRun,
+    /// How many of its delimiters are left as text.
+    left: usize,
+    /// Whether it is between the two runs of a pair.
+    inside: bool,
+    /// Whether any of its delimiters make bold.
+    bold: bool,
+}
+
+/// Runs which look meant to make bold and left delimiters as text: one, and the
+/// run it looks meant to pair with, if one in particular.
+type Meant<'a> = (&'a Judged<'a>, Option<&'a Judged<'a>>);
+
+/// The first delimiters left as text where they look meant as bold, as in
+/// `**Note: **text` and `**Note:**text`, and in what earlier versions wrote for
+/// bold beside other text, such as `**a****b**` or `**a **_**b**_`.
+///
+/// A run is ordinary text, and never counted, when it touches a `/`, as in the
+/// path `**/*.md`, stands between a letter or digit and a digit, as in `2**10`,
+/// or is an `__` inside a word.  Of the rest, these count:
+///
+/// - two or more delimiters left inside bold or italic;
+/// - two runs of two or more of the same character, one with two or more left,
+///   where the first has more than space after it or the second more than space
+///   before it.  The other has some left too, or makes only italic
+///   (`**b **a* c*`).  So one stray run (`**kwargs`), and runs between spaces
+///   (`a ** b ** c`), do not count;
+/// - two or more left where two single ones of the same character, not both
+///   between spaces, are left too (`*b **b *`);
+/// - two or more left at the start or end of a word, where a run of three or
+///   more of the same character made emphasis (`**a****a***a*`); and
+/// - two `_` left, each touching a run of `*`, as an earlier version wrote
+///   italic around bold (`**a **_**b**_`).
+fn meant_as_bold<'a>(text: &str, runs: &'a [Judged<'a>]) -> Option<Meant<'a>> {
+    // The latest run of `*`, and of `_`, still waiting for another.
+    let mut waiting: [Option<&Judged>; 2] = [None, None];
+    // The first `_` left beside a `*`.
+    let mut beside_asterisk: Option<&Judged> = None;
+    // For each character: the first run with two or more left, the number of
+    // single ones left and whether any of those has text beside it, the first
+    // run left at the start or end of a word, and whether a run of three or more
+    // made emphasis.
+    let mut double: [Option<&Judged>; 2] = [None, None];
+    let mut singles = [(0, false); 2];
+    let mut word_edge: [Option<&Judged>; 2] = [None, None];
+    let mut merged = [false; 2];
+    let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    let in_word = |c: Option<char>| c.is_some_and(|c| char_flank(c) == Flank::Other);
+    for judged in runs {
+        let DelimiterRun { ch, start, end, .. } = *judged.run;
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        if ch == b'_' && judged.left > 0 && (before == Some('*') || after == Some('*')) {
+            if let Some(first) = beside_asterisk {
+                return Some((first, Some(judged)));
+            }
+            beside_asterisk = Some(judged);
+        }
+        if before == Some('/')
+            || after == Some('/')
+            || (in_word(before) && after.is_some_and(|c| c.is_ascii_digit()))
+            || (ch == b'_' && in_word(before) && in_word(after))
+        {
+            continue;
+        }
+        let kind = usize::from(ch == b'_');
+        if end - start < 2 {
+            if judged.left > 0 {
+                singles[kind].0 += 1;
+                singles[kind].1 |= !(space(before) && space(after));
+            }
+            continue;
+        }
+        merged[kind] |= end - start >= 3 && judged.left < end - start;
+        if judged.left >= 2 {
+            if judged.inside {
+                return Some((judged, None));
+            }
+            double[kind].get_or_insert(judged);
+            if space(before) != space(after) {
+                word_edge[kind].get_or_insert(judged);
+            }
+        }
+        // A run with none left which made bold paired as it was meant to; one
+        // used for italic alone may be half of a bold pair.
+        if judged.left == 0 && judged.bold {
+            continue;
+        }
+        let paired = waiting[kind].filter(|first| {
+            first.left.max(judged.left) >= 2
+                && (!space(text[first.run.end..].chars().next()) || !space(before))
+        });
+        if let Some(first) = paired {
+            return Some((first, Some(judged)));
+        }
+        waiting[kind] = Some(judged);
+    }
+    (0..2).find_map(|kind| {
+        let (count, beside_text) = singles[kind];
+        let among_singles = double[kind].filter(|_| count >= 2 && beside_text);
+        let among_merged = word_edge[kind].filter(|_| merged[kind]);
+        among_singles.or(among_merged).map(|first| (first, None))
+    })
+}
+
+/// The warning for the delimiters left of `first`, quoting the text around it
+/// and around `last`, the run it looks meant to pair with.
+fn literal_run_warning(text: &str, first: &Judged, last: Option<&Judged>) -> String {
+    /// How much text is quoted either side of a run.
+    const AROUND: usize = 15;
+    /// The longest text between two runs quoted whole.
+    const BETWEEN: usize = 40;
+
+    let delimiter = char::from(first.run.ch);
+    // The run named is the one with the most delimiters left.
+    let most = last.map_or(first.left, |last| last.left.max(first.left));
+    let named = delimiter.to_string().repeat(most);
+    let escaped = format!("\\{delimiter}").repeat(2);
+    // The byte `count` characters before, or after, byte `at`.
+    let back = |at: usize, count: usize| {
+        let mut chars = text[..at].char_indices().rev();
+        chars.nth(count - 1).map_or(0, |(i, _)| i)
+    };
+    let on = |at: usize, count: usize| {
+        let mut chars = text[at..].char_indices();
+        chars.nth(count).map_or(text.len(), |(i, _)| at + i)
+    };
+    let from = back(first.run.start, AROUND);
+    let last = last.unwrap_or(first).run;
+    let to = on(last.end, AROUND);
+    let mut quoted = String::new();
+    if from > 0 {
+        quoted.push('…');
+    }
+    if text[first.run.start..last.start.max(first.run.start)]
+        .chars()
+        .count()
+        > BETWEEN
+    {
+        quoted.push_str(&text[from..on(first.run.end, AROUND)]);
+        quoted.push('…');
+        quoted.push_str(&text[back(last.start, AROUND)..to]);
+    } else {
+        quoted.push_str(&text[from..to]);
+    }
+    if to < text.len() {
+        quoted.push('…');
+    }
+    // A line break would split the warning.
+    let quoted = quoted.replace(char::is_control, " ");
+    format!(
+        "Left `{named}` as text in `{quoted}`, where it does not make bold: spaces and \
+         punctuation just inside it can stop it pairing, so move them outside; if it is meant \
+         as text, write `{escaped}` or use a code span"
+    )
+}
+
 /// Positions not yet given a mark, so that each is visited once however many
 /// pairs cover it.
 struct Unmarked {
@@ -453,6 +618,23 @@ pub(super) fn resolve_emphasis(
         delims[p.opener].node_index..delims[p.closer].node_index
     });
     let [run_strong, run_em] = outermost(&pairs, delims.len(), |p| p.opener + 1..p.closer);
+    let mut judged: Vec<Judged> = delims
+        .iter()
+        .enumerate()
+        .map(|(d, run)| Judged {
+            run,
+            left: remaining[d],
+            inside: run_strong[d].is_some() || run_em[d].is_some(),
+            bold: false,
+        })
+        .collect();
+    for pair in pairs.iter().filter(|pair| pair.strong) {
+        judged[pair.opener].bold = true;
+        judged[pair.closer].bold = true;
+    }
+    if let Some((first, last)) = meant_as_bold(text, &judged) {
+        warnings::report(literal_run_warning(text, first, last));
+    }
 
     // Write the result.  Text read as such joins its neighbours where the
     // same pairs cover both, but not where each has a pair of its own:
@@ -529,6 +711,7 @@ mod tests {
     use super::*;
     use crate::atlassian::adf::AdfDocument;
     use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
+    use crate::atlassian::warnings;
 
     /// The inline content of the paragraph `md` makes, as `"text"[marks]`.
     fn spans(md: &str) -> String {
@@ -896,6 +1079,133 @@ mod tests {
             let doc = markdown_to_adf(md).unwrap();
             assert_eq!(adf_to_markdown(&doc).unwrap().trim_end(), md);
         }
+    }
+
+    /// The warnings converting `md` gives.
+    fn warned(md: &str) -> Vec<String> {
+        let (doc, warned) = warnings::collect_sync(|| markdown_to_adf(md));
+        doc.unwrap();
+        warned
+    }
+
+    /// Delimiters left as text which look meant as bold: those of
+    /// rust-works/jiraiya#564, what earlier versions wrote for bold beside
+    /// other text, and what CommonMark leaves as text.
+    #[test]
+    fn delimiters_left_as_text_which_look_meant_as_bold_warn() {
+        for (md, named) in [
+            ("**Note: **text", "**"),
+            ("**Note:**text", "**"),
+            ("**Note: **", "**"),
+            ("**Note: ** text", "**"),
+            ("** Note** text", "**"),
+            ("x**Note: **text", "**"),
+            ("a** c**", "**"),
+            ("__Note: __text", "__"),
+            ("**注意：**内容", "**"),
+            ("***Note: ***text", "***"),
+            // Bold beside bold, a link, strikethrough or italic.
+            ("**see ****[docs](https://example.com)**", "**"),
+            ("**a **~~**b**~~", "**"),
+            ("**a ***b*", "**"),
+            ("**b **a* c*", "**"),
+            ("**a****b**", "****"),
+            ("*a**[b](https://example.com)*", "**"),
+            ("*b ** c*", "**"),
+            // Italic beside bold and italic.
+            ("*a**b *c *", "**"),
+            ("**a****a***a*", "**"),
+            ("*a**a***b**", "**"),
+            ("*b **b *", "**"),
+            // Italic around bold.
+            ("**a **_**b**_", "_"),
+            ("x_**a**_y", "_"),
+        ] {
+            let warned = warned(md);
+            let start = format!("Left `{named}` as text in `");
+            assert!(
+                warned.first().is_some_and(|w| w.starts_with(&start)),
+                "{md}: {warned:?} {}",
+                spans(md)
+            );
+        }
+    }
+
+    /// Ordinary asterisks and underscores, escapes, code spans and emphasis
+    /// that pairs.
+    #[test]
+    fn ordinary_delimiters_do_not_warn() {
+        for md in [
+            "a * b * c",
+            "a ** b ** c",
+            "a ** b",
+            "2 ** 8 and 3 ** 4",
+            "2**10",
+            "2**10 and 5 ** 3",
+            "x**2 + y**2",
+            "**kwargs",
+            "pass **kwargs to the **main** function",
+            "see **/*.md and **/*.rs",
+            "snake__case__name and foo__bar__",
+            "__init__ and __name__",
+            "price** and others",
+            "*a* **b** ***c***",
+            "**a *b***",
+            "*a **b***",
+            "*foo**bar**baz*",
+            "**Note:** text",
+            r"\*\*Note: \*\*text",
+            r"**Note:\ **text",
+            "`**Note: **text` and `a ** b`",
+            "```\n**Note: **text\n```",
+            "[**Note:** text](https://example.com/**a)",
+            ":status[**x **]{color=blue}",
+            "https://example.com/**a **b",
+            "a *b c",
+            "foo **_**",
+            "*see _this* one_",
+            "**** **** 1234",
+            "***",
+        ] {
+            assert_eq!(warned(md), Vec::<String>::new(), "{md}");
+        }
+    }
+
+    /// The warning names the run and quotes the text around it, and of a long
+    /// stretch only its ends, on one line.
+    #[test]
+    fn the_warning_quotes_the_text_around_the_runs() {
+        let advice = "where it does not make bold: spaces and punctuation just inside it can \
+                      stop it pairing, so move them outside; if it is meant as text, write";
+        assert_eq!(
+            warned("Some words before the **Note: **text and some words after it"),
+            [format!(
+                "Left `**` as text in `…rds before the **Note: **text and some w…`, {advice} \
+                 `\\*\\*` or use a code span"
+            )]
+        );
+        assert_eq!(
+            warned("é __a long stretch of text which goes on and on and on __b"),
+            [format!(
+                "Left `__` as text in `é __a long stretch … and on and on __b`, {advice} \
+                 `\\_\\_` or use a code span"
+            )]
+        );
+        assert_eq!(
+            warned("**Note:\\\n**text"),
+            [format!(
+                "Left `**` as text in `**Note:\\ **text`, {advice} `\\*\\*` or use a code span"
+            )]
+        );
+    }
+
+    /// Each stretch of text is warned of once.
+    #[test]
+    fn each_stretch_of_text_is_warned_of() {
+        let warned = warned("**a: **b\n\n**c: **d\n\n**a: **b");
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        assert!(warned[0].contains("`**a: **b`"), "{warned:?}");
+        assert!(warned[1].contains("`**c: **d`"), "{warned:?}");
     }
 
     #[test]

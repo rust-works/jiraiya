@@ -13192,6 +13192,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_dry_run_warns_of_delimiters_left_as_text() {
+        // Issue #564: bold which a space inside stops is listed with the dry
+        // run's other warnings.
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
+        let content = "**Note: **text";
+        let (yaml, converted) = crate::atlassian::warnings::collect(run_confluence_write(
+            "12345",
+            content,
+            ContentFormat::Jfm,
+            false,
+            false,
+            true,
+        ))
+        .await;
+        let yaml = yaml.unwrap();
+        let (_, listed) = parse_with_warnings(&yaml);
+        let literal = "Left `**` as text in `**Note: **text`";
+        assert!(
+            converted
+                .iter()
+                .chain(&listed)
+                .any(|warning| warning.starts_with(literal)),
+            "{converted:?} {yaml}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn run_confluence_create_dry_run_from_document_previews_without_credentials() {
         // Document-mode dry-run resolves the JFM frontmatter and previews the
         // create even when the space cannot be looked up.
