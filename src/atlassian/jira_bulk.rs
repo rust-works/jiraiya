@@ -1564,6 +1564,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn selection_refuses_a_query_jira_rejects_before_searching() {
+        use crate::atlassian::jql_check::test_support::{mount_rejected_jql, refuse};
+        // Jira's search returns the whole project for this query, dropping
+        // the unknown clause; the parser names it.
+        const ERROR: &str =
+            "Field 'bogus' does not exist or you do not have permission to view it.";
+        let server = MockServer::start().await;
+        mount_rejected_jql(&server, ERROR).await;
+        refuse(&server, "/rest/api/3/search/jql").await;
+        let client = mock_client(&server.uri());
+        let err = resolve_issue_selection(&client, &[], Some("project = PROJ OR bogus = 1"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("Jira rejected the JQL query: {ERROR}")
+        );
+    }
+
+    #[tokio::test]
     async fn selection_rejects_an_empty_jql_result() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
