@@ -469,6 +469,34 @@ The assignee and reporter are not set this way: use `assignee_account_id`,
 Data Center), which names users by user name, setting a user field is refused
 before anything is sent.
 
+### Setting Version Pickers
+
+A single version picker custom field is set by a version's name or ID, in a
+document written back or created from, and with `--set-field` or the MCP field
+maps. The value is looked up among the versions the screen (edit, create or
+transition) offers: by ID, then by exact name, then by name in any case. It is
+sent as `{"id": ...}`. The value can be:
+
+- a name or an ID: `Target version: '2.0'`, or
+  `--set-field "Target version=10201"`;
+- a mapping with an `id` or a `name`. A read gives the whole version (`self`,
+  `id`, `name`, `released`, ...), and its `id` decides, as a user's `account_id`
+  does, so replace the mapping with the new version's name or ID to change it.
+
+```yaml
+custom_fields:
+  Target version: '2.0'      # quoted, so YAML keeps it as text
+  Found in:
+    id: '10200'
+```
+
+A name the screen does not list is refused before anything is sent, with the
+versions it does list. Two versions of the same name need the ID. An all-digit
+ID the screen does not list is sent as written, for Jira to judge, since the
+screen can leave out archived versions. `null` or an empty value clears the
+field. A multi-version picker (a list of versions) takes names, as the Fix
+versions field does.
+
 ### Writing a JIRA Document Back
 
 `jira write`, `jira edit` and the `jira_write` MCP tool apply a whole document,
