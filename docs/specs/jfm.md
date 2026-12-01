@@ -480,8 +480,10 @@ sent as `{"id": ...}`. The value can be:
 - a name or an ID: `Target version: '2.0'`, or
   `--set-field "Target version=10201"`;
 - a mapping with an `id` or a `name`. A read gives the whole version (`self`,
-  `id`, `name`, `released`, ...), and its `id` decides, as a user's `account_id`
-  does, so replace the mapping with the new version's name or ID to change it.
+  `id`, `name`, `released`, ...). Its `name` decides when the screen lists that
+  name, so editing the name changes the version, and a document read in another
+  project names the version of the same name. Otherwise its `id` decides, as
+  for a version renamed since the read.
 
 ```yaml
 custom_fields:
