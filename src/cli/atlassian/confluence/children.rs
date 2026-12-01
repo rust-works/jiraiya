@@ -484,7 +484,7 @@ mod tests {
     fn children_listing_without_pages() {
         let listing = children_listing(&[]);
         assert_eq!(listing.table_view(), "No pages found.\n");
-        assert_eq!(listing.csv_view(), "ID,STATUS,TITLE\r\n");
+        assert_eq!(listing.csv_view(), "\"ID\",STATUS,TITLE\r\n");
     }
 
     #[test]
@@ -495,7 +495,7 @@ mod tests {
         let listing = children_listing(&entries);
         assert_eq!(
             listing.csv_view(),
-            "ID,STATUS,TITLE\r\n123,current,One\r\n456,current,Two [folder]\r\n"
+            "\"ID\",STATUS,TITLE\r\n123,current,One\r\n456,current,Two [folder]\r\n"
         );
     }
 
@@ -503,7 +503,7 @@ mod tests {
     fn tree_listing_without_pages() {
         let listing = tree_listing(&[]);
         assert_eq!(listing.table_view(), "No pages found.\n");
-        assert_eq!(listing.csv_view(), "ID,STATUS,TITLE,PARENT\r\n");
+        assert_eq!(listing.csv_view(), "\"ID\",STATUS,TITLE,PARENT\r\n");
     }
 
     #[test]

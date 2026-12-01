@@ -706,7 +706,7 @@ mod tests {
         ];
         assert_eq!(
             transitions_listing(&transitions).csv_view(),
-            "ID,NAME,TO STATUS,CATEGORY\r\n21,In Progress,In Progress,indeterminate\r\n\
+            "\"ID\",NAME,TO STATUS,CATEGORY\r\n21,In Progress,In Progress,indeterminate\r\n\
              31,Done,Done,done\r\n"
         );
     }

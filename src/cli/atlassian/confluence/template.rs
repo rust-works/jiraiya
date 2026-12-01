@@ -211,7 +211,7 @@ mod tests {
         };
         assert_eq!(
             templates_listing(&page).csv_view(),
-            "ID,NAME,SPACE,LABELS,DESCRIPTION\r\n1,Template 1,ENG,\"a,b\",About it\r\n\
+            "\"ID\",NAME,SPACE,LABELS,DESCRIPTION\r\n1,Template 1,ENG,\"a,b\",About it\r\n\
              22,Template 22,,,About it\r\n"
         );
         assert_eq!(

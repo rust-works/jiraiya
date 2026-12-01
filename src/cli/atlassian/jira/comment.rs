@@ -446,7 +446,7 @@ mod tests {
         assert_eq!(listing.table_view(), "No comments.\n");
         assert_eq!(
             listing.csv_view(),
-            "ID,AUTHOR,CREATED,RESTRICTED TO,BODY\r\n"
+            "\"ID\",AUTHOR,CREATED,RESTRICTED TO,BODY\r\n"
         );
     }
 
@@ -496,7 +496,7 @@ mod tests {
         let listing = comments_listing(&comments);
         assert_eq!(
             listing.csv_view(),
-            "ID,AUTHOR,CREATED,RESTRICTED TO,BODY\r\n\
+            "\"ID\",AUTHOR,CREATED,RESTRICTED TO,BODY\r\n\
              1,Alice,2026-04-01T10:30:00.000+0000,,\"First, \"\"quoted\"\"\n\nSecond\"\r\n\
              2,Bob,2026-04-01T10:30:00.000+0000,,[empty]\r\n"
         );

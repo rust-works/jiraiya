@@ -235,17 +235,19 @@ fn write_progress(progress: &BulkTaskProgress, writer: &mut (dyn Write + Send)) 
     Ok(())
 }
 
-/// A task's progress as text.
-///
-/// Jira lists no processed issue IDs for a finished watch or unwatch, so a
-/// task that completed without failures but lists none says so, rather than
-/// `0 of N processed`.
-fn progress_text(progress: &BulkTaskProgress) -> String {
-    let total = issue_count(usize::try_from(progress.total_issue_count).unwrap_or(usize::MAX));
-    let counts = if progress.processed_issue_ids.is_empty()
+/// Whether a task completed without failures but lists no processed issues.
+/// Jira lists no processed issue IDs for a finished watch or unwatch, so such
+/// a task is not reported as having processed none.
+fn lists_no_processed_issues(progress: &BulkTaskProgress) -> bool {
+    progress.processed_issue_ids.is_empty()
         && progress.status == "COMPLETE"
         && progress.failure().is_none()
-    {
+}
+
+/// A task's progress as text.
+fn progress_text(progress: &BulkTaskProgress) -> String {
+    let total = issue_count(usize::try_from(progress.total_issue_count).unwrap_or(usize::MAX));
+    let counts = if lists_no_processed_issues(progress) {
         format!("{total}, none failed, none listed as processed")
     } else {
         format!(
@@ -274,15 +276,18 @@ fn progress_text(progress: &BulkTaskProgress) -> String {
 /// A task's progress: [`progress_text`] in `table`, and a row per field and
 /// per failed issue in `csv` and `plain`.
 fn progress_listing(progress: &BulkTaskProgress) -> Listing {
+    // Left empty, not 0, when Jira lists none for a task that did its work.
+    let processed = if lists_no_processed_issues(progress) {
+        String::new()
+    } else {
+        progress.processed_issue_ids.len().to_string()
+    };
     let mut table = Table::fields([
         ("Task", progress.task_id.clone()),
         ("Status", progress.status.clone()),
         ("Progress percent", progress.progress_percent.to_string()),
         ("Total issues", progress.total_issue_count.to_string()),
-        (
-            "Processed issues",
-            progress.processed_issue_ids.len().to_string(),
-        ),
+        ("Processed issues", processed),
         (
             "Invalid or inaccessible issues",
             progress.invalid_or_inaccessible_issue_count.to_string(),
@@ -1849,7 +1854,7 @@ pub(crate) mod tests {
         }];
         assert_eq!(
             fields_listing(&fields).csv_view(),
-            "ID,NAME,OPTIONS\r\ncomponents,Components,\"ADD,REMOVE (unavailable: NOTE: none)\"\r\n"
+            "\"ID\",NAME,OPTIONS\r\ncomponents,Components,\"ADD,REMOVE (unavailable: NOTE: none)\"\r\n"
         );
     }
 

@@ -216,8 +216,14 @@ fn compare_listing(compare: &CompareOutput, yaml: &str) -> Listing {
         .as_ref()
         .map(|title| format!("Title changed from {:?} to {:?}.", title.from, title.to));
     let changes = compare.summary.total_changes;
-    let unlisted = (compare.sections.is_empty() && changes > 0)
-        .then(|| format!("{changes} change(s) with no section listed; -o yaml shows them."));
+    // A summary counts changes without listing sections, and the section
+    // filters can leave none to list.
+    let unlisted = (compare.sections.is_empty() && changes > 0 && !compare.truncated).then(|| {
+        format!(
+            "{changes} change(s) counted, but no section is listed: see --detail, \
+             --filter-section and --min-change-chars."
+        )
+    });
     let truncated = compare
         .truncated
         .then(|| "The output stopped at --budget; raise it to list the rest.".to_string());
@@ -469,6 +475,7 @@ pub async fn run_compare_section(
 mod tests {
     use super::*;
     use crate::atlassian::client::AtlassianClient;
+    use crate::cli::atlassian::format::Columnar;
     use serde_json::json;
 
     async fn setup_api() -> (wiremock::MockServer, ConfluenceApi) {
@@ -1833,9 +1840,77 @@ mod tests {
         mount_space(&server).await;
 
         let mut c = cmd("12");
-        // Force the YAML default-print path (not handled by output_as).
+        // `table` prints the document as YAML.
         c.output = OutputFormat::Table;
         c.run(&api, &server.uri()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn compare_listing_shows_a_row_per_changed_section() {
+        let (server, api) = setup_api().await;
+        mount_versions(
+            &server,
+            "12",
+            json!([
+                {"number": 2, "createdAt": "2026-05-08T10:00:00Z", "authorId": "a", "message": "", "minorEdit": false},
+                {"number": 1, "createdAt": "2026-05-07T10:00:00Z", "authorId": "b", "message": "", "minorEdit": false},
+            ]),
+        )
+        .await;
+        mount_page(&server, "12", 1, "Before", "v1").await;
+        mount_page(&server, "12", 2, "After", "v2").await;
+        mount_space(&server).await;
+        let compared = |detail: DetailArg, budget: usize| {
+            let mut c = cmd("12");
+            c.detail = detail;
+            c.budget = budget;
+            let (api, uri) = (&api, server.uri());
+            async move { run_compare(api, &uri, &c, COMPARE_FLAGS_CLI).await.unwrap() }
+        };
+
+        let outline = compared(DetailArg::Outline, DEFAULT_OUTPUT_BUDGET).await;
+        let listing = compare_listing(&outline, "the: document\n");
+        assert_eq!(listing.table_view(), "the: document\n\n");
+        let (csv, notes) = listing.rendered(Columnar::Csv);
+        let section = &outline.sections[0];
+        assert!(
+            csv.starts_with("PATH,CHANGE,HEADING,SUMMARY,CURSOR\r\n"),
+            "{csv}"
+        );
+        assert!(csv.contains(",modified,"), "{csv}");
+        assert!(csv.ends_with(&format!(",{}\r\n", section.cursor)), "{csv}");
+        assert_eq!(notes, "Title changed from \"Before\" to \"After\".\n");
+
+        // A summary counts the sections without listing them.
+        let summary = compared(DetailArg::Summary, DEFAULT_OUTPUT_BUDGET).await;
+        let (rows, notes) = compare_listing(&summary, "").rendered(Columnar::Plain);
+        assert_eq!(rows, "");
+        assert!(
+            notes.contains("change(s) counted, but no section is listed: see --detail"),
+            "{notes}"
+        );
+
+        let cut = compared(DetailArg::Full, 1).await;
+        assert!(cut.truncated);
+        let (_, notes) = compare_listing(&cut, "").rendered(Columnar::Plain);
+        assert!(notes.contains("stopped at --budget"), "{notes}");
+        assert!(!notes.contains("no section is listed"), "{notes}");
+    }
+
+    #[test]
+    fn change_labels_are_the_serialized_names() {
+        for change in [
+            ChangeKind::Added,
+            ChangeKind::Removed,
+            ChangeKind::Modified,
+            ChangeKind::Unchanged,
+            ChangeKind::Moved,
+        ] {
+            assert_eq!(
+                serde_json::to_value(change).unwrap(),
+                json!(change_label(change))
+            );
+        }
     }
 
     #[tokio::test]

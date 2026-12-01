@@ -564,7 +564,7 @@ mod tests {
         );
         assert_eq!(
             listing.csv_view(),
-            "ID,SHARED WITH\r\n7,project PROJ\r\n20002,\"project PROJ, role Developers\"\r\n"
+            "\"ID\",SHARED WITH\r\n7,project PROJ\r\n20002,\"project PROJ, role Developers\"\r\n"
         );
     }
 
@@ -590,7 +590,7 @@ mod tests {
             listing.table_view(),
             "Filter 10000 is not shared: only its owner and editors can see it.\n"
         );
-        assert_eq!(listing.csv_view(), "ID,SHARED WITH\r\n");
+        assert_eq!(listing.csv_view(), "\"ID\",SHARED WITH\r\n");
     }
 
     #[test]
@@ -1030,7 +1030,7 @@ mod tests {
             listing.table_view(),
             "Only the owner can edit filter 10000.\n"
         );
-        assert_eq!(listing.csv_view(), "ID,EDITABLE BY\r\n");
+        assert_eq!(listing.csv_view(), "\"ID\",EDITABLE BY\r\n");
     }
 
     #[test]

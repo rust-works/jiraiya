@@ -295,30 +295,44 @@ fn field_columns<'a>(
 }
 
 /// The value of field `id` of `issue`, when it has one: standard fields come
-/// from their own slots, the rest from `custom_fields`.
+/// from their own slots, the rest from `custom_fields`. Its spacing and line
+/// breaks are kept (see [`field_cell`]).
 fn field_value(issue: &JiraIssue, id: &str) -> Option<String> {
     let text = match id {
         "issuetype" => issue.issue_type.clone(),
         "priority" => issue.priority.clone(),
         "labels" => (!issue.labels.is_empty()).then(|| issue.labels.join(", ")),
         "description" if issue.description_adf.is_some() => {
-            issue.description_adf.as_ref().map(display_field_value)
+            issue.description_adf.as_ref().map(field_text)
         }
         _ => issue
             .custom_fields
             .iter()
             .find(|field| field.id == id)
-            .map(|field| display_field_value(&field.value)),
+            .map(|field| field_text(&field.value)),
     };
-    text.filter(|t| !t.is_empty())
+    text.filter(|t| !t.trim().is_empty())
 }
 
-/// Shows a raw field value on one line: strings and numbers as they are,
-/// objects by their `displayName`, `name`, `value` or `key`, ADF documents as
-/// plain text, lists joined with `, `, and anything else as compact JSON.
-pub(crate) fn display_field_value(value: &serde_json::Value) -> String {
+/// The cell of field `id` of `issue`: the whole value, which `table` shows on
+/// one line.
+fn field_cell(issue: &JiraIssue, id: &str) -> Cell {
+    match field_value(issue, id) {
+        Some(value) => {
+            let shown = one_line(&value);
+            Cell::new(value).shown_as(shown)
+        }
+        None => Cell::optional(None::<String>),
+    }
+}
+
+/// A raw field value as text, keeping its spacing and line breaks: strings and
+/// numbers as they are, objects by their `displayName`, `name`, `value` or
+/// `key`, ADF documents as plain text, lists joined with `, `, and anything else
+/// as compact JSON.
+fn field_text(value: &serde_json::Value) -> String {
     use serde_json::Value;
-    let text = match value {
+    match value {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
         Value::Number(n) => match n.as_f64() {
@@ -329,14 +343,14 @@ pub(crate) fn display_field_value(value: &serde_json::Value) -> String {
         Value::Bool(_) => value.to_string(),
         Value::Array(items) => items
             .iter()
-            .map(display_field_value)
-            .filter(|s| !s.is_empty())
+            .map(field_text)
+            .filter(|s| !s.trim().is_empty())
             .collect::<Vec<_>>()
             .join(", "),
         Value::Object(map) => {
             if map.get("type").and_then(Value::as_str) == Some("doc") {
                 if let Ok(doc) = serde_json::from_value::<AdfDocument>(value.clone()) {
-                    return one_line(&adf_to_plain_text(&doc));
+                    return adf_to_plain_text(&doc);
                 }
             }
             ["displayName", "name", "value", "key"]
@@ -344,8 +358,7 @@ pub(crate) fn display_field_value(value: &serde_json::Value) -> String {
                 .find_map(|k| map.get(*k).and_then(Value::as_str))
                 .map_or_else(|| value.to_string(), str::to_string)
         }
-    };
-    one_line(&text)
+    }
 }
 
 /// Joins the lines of `text` with spaces so a table row stays one line.
@@ -367,11 +380,7 @@ pub(crate) fn issue_listing(result: &JiraSearchResult, fields: &[SelectedField])
             Cell::optional(issue.status.as_deref()),
             Cell::optional(issue.assignee.as_deref()),
         ];
-        row.extend(
-            columns
-                .iter()
-                .map(|c| Cell::optional(field_value(issue, c.id))),
-        );
+        row.extend(columns.iter().map(|c| field_cell(issue, c.id)));
         row.push(Cell::new(&issue.summary));
         row
     });
@@ -689,8 +698,9 @@ mod tests {
     }
 
     #[test]
-    fn display_field_value_shows_values_on_one_line() {
+    fn field_values_read_as_text_and_show_on_one_line() {
         use serde_json::json;
+        let display_field_value = |value: &serde_json::Value| one_line(&field_text(value));
         assert_eq!(display_field_value(&json!(null)), "");
         assert_eq!(display_field_value(&json!("2027-01-31")), "2027-01-31");
         assert_eq!(display_field_value(&json!(5)), "5");
@@ -725,6 +735,49 @@ mod tests {
             ]
         });
         assert_eq!(display_field_value(&doc), "First Second");
+    }
+
+    #[test]
+    fn selected_fields_keep_line_breaks_in_the_data_formats_only() {
+        let doc = serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "First"}]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "Second"}]}
+            ]
+        });
+        let result = JiraSearchResult {
+            issues: vec![issue_with_fields(
+                "P-1",
+                &[
+                    (
+                        "customfield_1",
+                        "Notes",
+                        serde_json::json!("two  spaces\nand lines"),
+                    ),
+                    ("customfield_2", "Plan", doc),
+                    ("customfield_3", "Blank", serde_json::json!([" "])),
+                ],
+            )],
+            total: 1,
+            has_more: false,
+        };
+        let fields = ["customfield_1", "customfield_2", "customfield_3"].map(|id| SelectedField {
+            id: id.to_string(),
+            entry: id.to_string(),
+        });
+        let listing = issue_listing(&result, &fields);
+        let csv = listing.csv_view();
+        assert!(
+            csv.contains(",\"two  spaces\nand lines\",First Second,,Summary\r\n"),
+            "{csv:?}"
+        );
+        let table = listing.table_view();
+        assert!(
+            table.contains("two spaces and lines  First Second  -"),
+            "{table}"
+        );
     }
 
     #[test]

@@ -1240,7 +1240,7 @@ mod tests {
         assert_eq!(listing.table_view(), "No comments.\n");
         assert_eq!(
             listing.csv_view(),
-            "ID,AUTHOR,CREATED,KIND,RESOLUTION,UPDATED,REPLY TO,BODY\r\n"
+            "\"ID\",AUTHOR,CREATED,KIND,RESOLUTION,UPDATED,REPLY TO,BODY\r\n"
         );
     }
 
@@ -1290,7 +1290,7 @@ mod tests {
         let comments = vec![sample_comment("1", "Alice", Some(adf)), reply];
         assert_eq!(
             comments_listing(&comments).csv_view(),
-            "ID,AUTHOR,CREATED,KIND,RESOLUTION,UPDATED,REPLY TO,BODY\r\n\
+            "\"ID\",AUTHOR,CREATED,KIND,RESOLUTION,UPDATED,REPLY TO,BODY\r\n\
              1,Alice,2026-04-01T10:30:00.000Z,footer,,,,\"First, quoted\n\nSecond\"\r\n\
              2,Bob,2026-04-02T10:30:00.000Z,inline,resolved,2026-04-03T10:30:00.000Z,1,[empty]\r\n"
         );
@@ -2622,7 +2622,7 @@ mod tests {
         let listing = drifts_listing(&drifts);
         assert_eq!(
             listing.csv_view(),
-            "ID,STATUS,RESOLUTION,ORIGINAL,CURRENT,SUGGESTED,MATCHES\r\n\
+            "\"ID\",STATUS,RESOLUTION,ORIGINAL,CURRENT,SUGGESTED,MATCHES\r\n\
              c1,OK,,original text,current text,,\r\n\
              c2,TORN,open,original text,current text,,\r\n\
              c3,MARK LOST,,original text,,original text,2\r\n\

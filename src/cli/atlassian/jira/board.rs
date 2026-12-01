@@ -514,7 +514,7 @@ mod tests {
         };
         let listing = boards_listing(&result);
         assert_eq!(listing.table_view(), "No boards found.\n");
-        assert_eq!(listing.csv_view(), "ID,TYPE,PROJECT,NAME\r\n");
+        assert_eq!(listing.csv_view(), "\"ID\",TYPE,PROJECT,NAME\r\n");
     }
 
     #[test]
@@ -529,7 +529,7 @@ mod tests {
         };
         assert_eq!(
             boards_listing(&result).csv_view(),
-            "ID,TYPE,PROJECT,NAME\r\n1,scrum,PROJ,PROJ Board\r\n2,kanban,,Kanban\r\n"
+            "\"ID\",TYPE,PROJECT,NAME\r\n1,scrum,PROJ,PROJ Board\r\n2,kanban,,Kanban\r\n"
         );
     }
 
@@ -1209,7 +1209,7 @@ mod tests {
         let listing = epics_listing(&list);
         assert_eq!(
             listing.csv_view(),
-            "ID,KEY,DONE,TITLE\r\n7,P-1,yes,Ünïcode\r\n12345,PROJ-10,no,By summary\r\n"
+            "\"ID\",KEY,DONE,TITLE\r\n7,P-1,yes,Ünïcode\r\n12345,PROJ-10,no,By summary\r\n"
         );
         assert_eq!(
             listing.table_view(),

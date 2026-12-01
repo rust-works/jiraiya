@@ -538,7 +538,7 @@ mod tests {
         let listing = attachments_listing(&page);
         assert_eq!(
             listing.csv_view(),
-            "ID,TITLE,MEDIA-TYPE,SIZE\r\na,x.txt,text/plain,42\r\nb,y.bin,,\r\n"
+            "\"ID\",TITLE,MEDIA-TYPE,SIZE\r\na,x.txt,text/plain,42\r\nb,y.bin,,\r\n"
         );
         assert_eq!(
             listing.table_view(),

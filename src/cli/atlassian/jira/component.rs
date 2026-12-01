@@ -267,7 +267,7 @@ mod tests {
         ]);
         assert_eq!(
             listing.csv_view(),
-            "ID,NAME,DESCRIPTION\r\n1,Backend,Server\r\n2,UI,\r\n"
+            "\"ID\",NAME,DESCRIPTION\r\n1,Backend,Server\r\n2,UI,\r\n"
         );
         assert_eq!(
             listing.table_view(),

@@ -245,7 +245,7 @@ mod tests {
         let refs: Vec<&JiraField> = fields.iter().collect();
         assert_eq!(
             fields_listing(&refs).csv_view(),
-            "ID,CUSTOM,TYPE,NAME\r\nsummary,no,string,Summary\r\n\
+            "\"ID\",CUSTOM,TYPE,NAME\r\nsummary,no,string,Summary\r\n\
              customfield_10001,yes,number,Story Points\r\n"
         );
     }
@@ -272,7 +272,7 @@ mod tests {
         ];
         assert_eq!(
             options_listing(&options).csv_view(),
-            "ID,VALUE\r\n1,High\r\n2,Medium\r\n3,Low\r\n"
+            "\"ID\",VALUE\r\n1,High\r\n2,Medium\r\n3,Low\r\n"
         );
     }
 

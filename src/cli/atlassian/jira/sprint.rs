@@ -610,7 +610,7 @@ mod tests {
         let listing = sprints_listing(&result);
         assert_eq!(
             listing.csv_view(),
-            "ID,STATE,START,END,NAME\r\n\
+            "\"ID\",STATE,START,END,NAME\r\n\
              10,closed,2026-03-01T09:00:00.000Z,2026-03-14,Sprint 1\r\n\
              11,active,2026-03-15,,Sprint 2\r\n"
         );
@@ -637,7 +637,7 @@ mod tests {
     // ── sprint issue listings ───────────────────────────────────────
 
     #[test]
-    fn sissues_empty() {
+    fn sprint_issue_listing_empty() {
         let result = JiraSearchResult {
             issues: vec![],
             total: 0,
@@ -650,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn sissues_with_data() {
+    fn sprint_issue_listing_with_data() {
         let result = JiraSearchResult {
             issues: vec![
                 sample_issue("PROJ-1", "Fix login", Some("Open"), Some("Alice")),
@@ -666,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn sissues_with_pagination() {
+    fn sprint_issue_listing_with_pagination() {
         let result = JiraSearchResult {
             issues: vec![sample_issue("PROJ-1", "Issue", Some("Open"), None)],
             total: 100,

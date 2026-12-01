@@ -289,10 +289,17 @@ impl Table {
                     line.push_str("  ");
                 }
                 let cell = cell(i, column, width);
+                // Padded by hand: a formatting width has a limit, which a
+                // long value from the site can pass.
+                let padding = " ".repeat(width.saturating_sub(cell.chars().count()));
                 if column.right {
-                    line.push_str(&format!("{cell:>width$}"));
+                    line.push_str(&padding);
+                    line.push_str(&cell);
                 } else {
-                    line.push_str(&format!("{cell:<width$}"));
+                    line.push_str(&cell);
+                    if position + 1 < shown.len() {
+                        line.push_str(&padding);
+                    }
                 }
             }
             // The last column is not padded, and an empty one leaves no gap.
@@ -324,12 +331,17 @@ impl Table {
     /// The `csv` form (RFC 4180): a header record, then one per row, each
     /// ended by CRLF.
     fn write_csv(&self, out: &mut dyn Write) -> Result<()> {
-        write_record(
-            out,
-            self.columns.iter().map(|c| csv_field(&c.header)),
-            ",",
-            "\r\n",
-        )?;
+        let headers = self.columns.iter().enumerate().map(|(i, column)| {
+            let field = csv_field(&column.header);
+            // Excel takes a file that starts with `ID` for a SYLK file, unless
+            // it is quoted.
+            if i == 0 && field.starts_with("ID") {
+                format!("\"{field}\"")
+            } else {
+                field
+            }
+        });
+        write_record(out, headers, ",", "\r\n")?;
         for row in &self.rows {
             let fields = row.cells.iter().map(|c| csv_field(&c.value));
             write_record(out, fields, ",", "\r\n")?;
@@ -795,6 +807,17 @@ mod tests {
     }
 
     #[test]
+    fn table_lays_out_values_longer_than_a_formatting_width_can_be() {
+        let long = "x".repeat(70_000);
+        let table = Table::new(["A", "B"]).rows([cells(&[&long, &long]), cells(&["1", "2"])]);
+        let text = table.text();
+        let last = text.lines().last().unwrap();
+        assert_eq!(last, format!("1{}  2", " ".repeat(69_999)));
+        // The last column is not padded.
+        assert_eq!(text.lines().next().unwrap().len(), 70_000 + 2 + 1);
+    }
+
+    #[test]
     fn table_leaves_no_gap_after_empty_trailing_cells() {
         let table = Table::new(["ID", "A", "B"]).rows([cells(&["1", "", ""])]);
         assert_eq!(table.text(), "ID  A  B\n--  -  -\n1\n");
@@ -818,7 +841,7 @@ mod tests {
         );
         assert_eq!(
             Listing::new(table).csv_view(),
-            "ID,TITLE,EXCERPT\r\n1,One,a long excerpt\r\n2,Two,\r\n"
+            "\"ID\",TITLE,EXCERPT\r\n1,One,a long excerpt\r\n2,Two,\r\n"
         );
     }
 
@@ -918,6 +941,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn csv_quotes_a_first_header_that_excel_would_take_for_sylk() {
+        for (headers, record) in [
+            (["ID", "ID"], "\"ID\",ID\r\n"),
+            (["IDENTIFIER", "A"], "\"IDENTIFIER\",A\r\n"),
+            (["ISSUE", "ID"], "ISSUE,ID\r\n"),
+            (["id", "A"], "id,A\r\n"),
+        ] {
+            assert_eq!(Listing::new(Table::new(headers)).csv_view(), record);
+        }
+        // Only the header starts the file.
+        let table = Table::new(["N"]).rows([cells(&["ID"])]);
+        assert_eq!(Listing::new(table).csv_view(), "N\r\nID\r\n");
+    }
+
     // ── plain ──────────────────────────────────────────────────────
 
     #[test]
@@ -975,7 +1013,7 @@ mod tests {
             "ID\n--\n1\n\nNext page: --cursor abc\n\n1 of 2 \u{1b}[31mshown\nso far\n"
         );
         assert_eq!(err, "");
-        for (format, data) in [(Columnar::Csv, "ID\r\n1\r\n"), (Columnar::Plain, "1\n")] {
+        for (format, data) in [(Columnar::Csv, "\"ID\"\r\n1\r\n"), (Columnar::Plain, "1\n")] {
             let (out, err) = noted().rendered(format);
             assert_eq!(out, data);
             // One line each, without the control characters.
@@ -989,7 +1027,7 @@ mod tests {
             .empty_text("Nothing found.")
             .note("a note");
         assert_eq!(listing.table_view(), "Nothing found.\n");
-        assert_eq!(listing.csv_view(), "ID\r\n");
+        assert_eq!(listing.csv_view(), "\"ID\"\r\n");
         assert_eq!(listing.plain_view(), "");
         // Without such a line, the headers show.
         assert_eq!(Listing::new(Table::new(["ID"])).table_view(), "ID\n--\n");
