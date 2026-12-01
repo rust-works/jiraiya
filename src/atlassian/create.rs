@@ -196,10 +196,15 @@ impl ResolvedJiraCreate {
     /// What a dry run shows when the site could not be read to check the
     /// create.
     ///
-    /// Names are not resolved, so a `--set-field` replaces only the document
-    /// values it certainly names: a `custom_fields:` entry or a body section of
-    /// the same name (or section ID), and a frontmatter key in any letter case.
-    /// [`plan_create_fields`] also matches a display name with its field ID.
+    /// Names are not resolved, so only the document values an explicit one
+    /// certainly names are replaced: a `custom_fields:` entry or body section
+    /// of a `--set-field`'s name (or section ID), the `summary`, `labels` and
+    /// `parent` keys named in any letter case, and, for an explicit summary,
+    /// a `custom_fields:` entry named for it. [`plan_create_fields`] also
+    /// matches a display name with its field ID.
+    ///
+    /// A `--set-field` cannot set the priority, assignee or reporter, which a
+    /// create refuses, so the document's are not shown as replaced.
     pub fn unchecked(&self) -> UncheckedCreate {
         let sets = |field: &str| {
             self.set_fields
@@ -211,31 +216,20 @@ impl ResolvedJiraCreate {
         if self.summary.is_some() && sets("summary") {
             replaced.push("summary");
         }
-        let labels = if !self.labels.is_empty() && sets("labels") {
+        let mut labels = self.labels.clone();
+        if !labels.is_empty() && sets("labels") {
             replaced.push("labels");
-            Vec::new()
-        } else {
-            self.labels.clone()
-        };
-        let mut keys = BTreeMap::new();
-        for (key, field, value) in [
-            ("priority", "priority", &self.priority),
-            ("parent", "parent", &self.parent),
-            ("assignee", "assignee", &self.assignee),
-            ("assignee_account_id", "assignee", &self.assignee_account_id),
-            ("reporter_account_id", "reporter", &self.reporter_account_id),
-        ] {
-            match value {
-                Some(_) if sets(field) => replaced.push(key),
-                Some(value) => {
-                    keys.insert(key.to_string(), value.clone().into());
-                }
-                None => {}
-            }
+            labels.clear();
+        }
+        let mut parent = self.parent.as_ref();
+        if parent.is_some() && sets("parent") {
+            replaced.push("parent");
+            parent = None;
         }
         let mut values = BTreeMap::new();
         for (name, value) in &self.custom_scalars {
-            if !self.set_fields.contains_key(name) {
+            let summary = self.summary_explicit && name.eq_ignore_ascii_case("summary");
+            if !summary && !self.set_fields.contains_key(name) {
                 values.insert(name.clone(), value.clone());
             } else if !is_empty_value(value) {
                 replaced.push(name);
@@ -251,8 +245,18 @@ impl ResolvedJiraCreate {
                 replaced.push(&section.name);
             }
         }
-        values.extend(keys);
         values.extend(self.set_fields.clone());
+        for (key, value) in [
+            ("priority", self.priority.as_ref()),
+            ("parent", parent),
+            ("assignee", self.assignee.as_ref()),
+            ("assignee_account_id", self.assignee_account_id.as_ref()),
+            ("reporter_account_id", self.reporter_account_id.as_ref()),
+        ] {
+            if let Some(value) = value {
+                values.insert(key.to_string(), value.clone().into());
+            }
+        }
         let warnings = replaced
             .into_iter()
             .filter(|_| self.warn_overrides)
@@ -2451,6 +2455,11 @@ mod tests {
             assert!(plan.fields.is_empty(), "{:?}", plan.fields);
             assert_eq!(plan.warnings, replaced(&["Summary"]), "{frontmatter:?}");
             assert_eq!(create.summary_for(&plan.fields), Some("Mine"));
+
+            // Without the site, the entry is known by its name or ID.
+            let unchecked = create.unchecked();
+            assert_eq!(unchecked.warnings, replaced(&["Summary"]));
+            assert!(unchecked.values.is_empty(), "{:?}", unchecked.values);
         }
     }
 
@@ -2531,55 +2540,48 @@ mod tests {
             let unchecked = full_doc(&[
                 ("Summary", "Mine"),
                 ("Labels", "b"),
-                ("Priority", "Minor"),
-                ("parent", "PROJ-2"),
-                ("Assignee", "x"),
-                ("reporter", "y"),
+                ("Parent", "PROJ-2"),
                 ("Team notes", "mine"),
                 (section, "Mine"),
             ])
             .unchecked();
             assert_eq!(
                 unchecked.warnings,
-                replaced(&[
-                    "summary",
-                    "labels",
-                    "priority",
-                    "parent",
-                    "assignee",
-                    "reporter_account_id",
-                    "Team notes",
-                    "Criteria",
-                ]),
+                replaced(&["summary", "labels", "parent", "Team notes", "Criteria"]),
                 "{section}"
             );
             assert!(unchecked.labels.is_empty(), "{section}");
             assert!(unchecked.sections.is_empty(), "{section}");
             let values = serde_json::to_value(&unchecked.values).unwrap();
             let mut wanted = serde_json::json!({
-                "Assignee": "x",
                 "Labels": "b",
+                "Parent": "PROJ-2",
                 "Points": 1,
-                "Priority": "Minor",
                 "Summary": "Mine",
                 "Team notes": "mine",
-                "parent": "PROJ-2",
-                "reporter": "y"
+                "assignee": "Alice",
+                "priority": "Major",
+                "reporter_account_id": BOB_ID
             });
             wanted[section] = "Mine".into();
             assert_eq!(values, wanted, "{section}");
         }
     }
 
-    #[test]
-    fn an_unchecked_create_replaces_the_assignee_account_id() {
-        let id = BOB_ID;
-        let mut create = resolve(&format!("assignee_account_id: {id}\n")).unwrap();
-        assert_eq!(create.unchecked().values["assignee_account_id"], id);
-        create.set_fields = BTreeMap::from([("assignee".to_string(), "x".into())]);
-        let unchecked = create.unchecked();
-        assert_eq!(unchecked.warnings, replaced(&["assignee_account_id"]));
-        assert!(!unchecked.values.contains_key("assignee_account_id"));
+    #[tokio::test]
+    async fn an_unchecked_create_keeps_what_a_set_field_cannot_replace() {
+        // The create refuses these fields, so no value of theirs is replaced.
+        for (name, key) in [
+            ("priority", "priority: Major"),
+            ("reporter", "reporter_account_id: 0000000000000000000000a1"),
+        ] {
+            let error = plan(&format!("{key}\n"), &[(name, "x")]).await.unwrap_err();
+            assert!(format!("{error:#}").contains("Unsupported"), "{error:#}");
+            let mut create = resolve(&format!("{key}\n")).unwrap();
+            create.set_fields = BTreeMap::from([(name.to_string(), "x".into())]);
+            let unchecked = create.unchecked();
+            assert!(unchecked.warnings.is_empty(), "{:?}", unchecked.warnings);
+        }
     }
 
     #[tokio::test]
