@@ -194,8 +194,13 @@ Delete PROJ-123 (Fix login)? [y/N]
   and leaves out, naming them, those not on the page; `confluence watcher
   remove` and `confluence restriction revoke` read whether the watch or the
   restriction is there, and say so, removing nothing, when it is not.
-  `jira delete` and `confluence delete` also check the sub-tasks or the status.
-  `--force` without `--dry-run` skips these reads, as it skips the question.
+  `jira delete` and `confluence delete` also check the sub-tasks or the status,
+  and `confluence attachment delete` the status.
+  `--force` without `--dry-run` skips these reads, as it skips the question,
+  except the status read that stops a delete of what is already in the trash:
+  `confluence delete` and `blog delete` always make it, and `confluence
+  attachment delete` makes it without `--purge` (on Server and Data Center,
+  with it too).
   Dry runs of `jira write`, `confluence write` and `confluence comment
   reanchor` read from the site where there is something to check. So do dry
   runs of `jira move`, `jira bulk transition`, `jira bulk edit` and
@@ -2343,8 +2348,18 @@ jiraiya confluence attachment delete att98765                  # to the trash
 - `download` writes to the attachment's name in the current directory, or to
   `--out-file` (a directory keeps the name). It replaces a file only with
   `--overwrite`.
-- `delete --purge` permanently removes an attachment that is already in the
-  trash.
+- `delete` moves an attachment to the trash. One that is already there is
+  refused, with nothing deleted, by `--dry-run`, the question and `--force`
+  alike. `delete --purge` permanently removes an attachment that is already in
+  the trash.
+
+A dry run of a trashed attachment:
+
+```text
+$ jiraiya confluence attachment delete att98765 --dry-run
+Error: Deleting attachment att98765 (diagram.png on page 12345678) would be refused
+  Caused by: Attachment att98765 is already in the trash; pass --purge (MCP: `purge`) to delete it permanently
+```
 
 ### Confluence Server and Data Center
 

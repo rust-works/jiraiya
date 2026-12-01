@@ -856,6 +856,10 @@ These behave as the CLI does:
   `warning` instead of those fields.
 - `confluence_attachment_update` keeps the attachment's comment (shown as its
   description) unless `comment` is given; an empty one clears it.
+- `confluence_attachment_delete` moves the attachment to the trash. One that is
+  already there is refused (``Attachment att123 is already in the trash; pass
+  --purge (MCP: `purge`) to delete it permanently``), with nothing deleted,
+  unless `purge: true`, which removes it permanently.
 
 ### `dry_run: true`
 
