@@ -1719,6 +1719,21 @@ mod tests {
             residual(&def),
             json!({"properties": {"marks": {"items": [{"$ref": 7}]}}})
         );
+
+        // A single mark ref (`items: {$ref}`, as on `layoutSection_node`) is
+        // stripped in place rather than dropped from an array.
+        let single = json!({"properties": {"marks": {
+            "type": "array",
+            "items": {"$ref": "#/definitions/breakout_mark"}
+        }}});
+        assert_eq!(
+            allowed_marks(&single).into_iter().collect::<Vec<_>>(),
+            ["breakout_mark"]
+        );
+        assert_eq!(
+            residual(&single),
+            json!({"properties": {"marks": {"type": "array", "items": {}}}})
+        );
     }
 
     #[test]
