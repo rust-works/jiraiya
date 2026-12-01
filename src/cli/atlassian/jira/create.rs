@@ -1668,6 +1668,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_set_field_value_sends_null_for_a_select() {
+        // Issue #414: `Team=` was refused as "expected a scalar string value".
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "customfield_10001": {
+                    "name": "Team",
+                    "schema": {
+                        "type": "option",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"
+                    },
+                    "allowedValues": [{"value": "Red"}]
+                }
+            }),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {"summary": "S", "customfield_10001": null}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100", "key": "PROJ-100", "self": "https://x/rest/api/3/issue/100"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = mock_client(&server.uri());
+        summary_cmd(&dir, Some("S"), &["Team="], false)
+            .dispatch(move || Ok(client))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn without_a_summary_a_set_field_must_be_it() {
         let server = wiremock::MockServer::start().await;
         crate::test_support::mount_create_screen(

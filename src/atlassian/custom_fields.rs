@@ -340,6 +340,10 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// A labels field rejects a label containing whitespace, as JIRA would. A
 /// user-valued custom field takes account IDs; see [`user_value`]. A version
 /// picker takes a version's name or ID; see [`version_value`].
+///
+/// A value that [`clears`] the field (null, or empty text) sends `null` for
+/// an option, issue-link, number, date, version or user field, and `[]` for a
+/// list field; a text field gets the value as written, which clears it too.
 fn scalar_to_api_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
@@ -354,6 +358,9 @@ fn scalar_to_api_value(
     let custom = field.schema.custom.as_deref();
     match (kind, custom) {
         ("option", _) | ("string", Some("com.atlassian.jira.plugin.system.customfieldtypes:radiobuttons")) => {
+            if clears(value) {
+                return Ok(serde_json::Value::Null);
+            }
             let s = yaml_as_string(value).with_context(|| {
                 format!("expected a string for option field '{}'", field.name)
             })?;
@@ -373,7 +380,12 @@ fn scalar_to_api_value(
                 None | Some("option") => |s| serde_json::json!({ "value": s }),
                 Some(other) => return Err(unsupported_array(field, other)),
             };
-            let elements = list_elements(value, &field.name)?;
+            // Null lists nothing, as empty text does: `[]` empties the field.
+            let elements = if value.is_null() {
+                Vec::new()
+            } else {
+                list_elements(value, &field.name)?
+            };
             let labels = is_labels_field(field);
             let items: Vec<serde_json::Value> = elements
                 .into_iter()
@@ -388,6 +400,7 @@ fn scalar_to_api_value(
             Ok(serde_json::Value::Array(items))
         }
         ("issuelink", _) => match value {
+            _ if clears(value) => Ok(serde_json::Value::Null),
             serde_norway::Value::String(s) => match flow_collection(s) {
                 // A pre-shaped payload written as text.
                 Some(serde_norway::Value::Mapping(mapping)) => issue_reference(&mapping, field),
@@ -400,6 +413,7 @@ fn scalar_to_api_value(
             )),
         },
         ("number", _) => match value {
+            _ if clears(value) => Ok(serde_json::Value::Null),
             serde_norway::Value::String(s) => number_from_text(s).ok_or_else(|| {
                 anyhow!("expected a number for number field '{}', got '{s}'", field.name)
             }),
@@ -576,11 +590,10 @@ pub(crate) fn user_without_account_id_warning(name: &str) -> String {
 /// A user picker's value, `{"accountId": ...}`, from an account ID (see
 /// [`account_id_of`]). Null or empty text clears the field.
 fn user_value(value: &serde_norway::Value, field: &EditMetaField) -> Result<serde_json::Value> {
-    match value {
-        serde_norway::Value::Null => Ok(serde_json::Value::Null),
-        serde_norway::Value::String(s) if s.trim().is_empty() => Ok(serde_json::Value::Null),
-        _ => Ok(serde_json::json!({ "accountId": account_id_of(value, &field.name)? })),
+    if clears(value) {
+        return Ok(serde_json::Value::Null);
     }
+    Ok(serde_json::json!({ "accountId": account_id_of(value, &field.name)? }))
 }
 
 /// A multi-user field's value, a list of `{"accountId": ...}`: from a YAML
@@ -814,8 +827,7 @@ fn date_text<'a>(
     expected: &str,
 ) -> Result<Option<&'a str>> {
     match value {
-        serde_norway::Value::Null => Ok(None),
-        serde_norway::Value::String(s) if s.trim().is_empty() => Ok(None),
+        _ if clears(value) => Ok(None),
         serde_norway::Value::String(s) => Ok(Some(s.trim())),
         _ => Err(anyhow!(
             "expected {expected} for {} field '{}', got {}",
@@ -914,6 +926,17 @@ fn validate_option_value(field: &EditMetaField, id: &str, value: &str) -> Result
         value,
         field.allowed_values.join(", ")
     )
+}
+
+/// Whether `value` asks to clear a field: null, or text that is empty or only
+/// whitespace. `--set-field "NAME="` reads as null, and an MCP field map
+/// gives `null` or `""`.
+fn clears(value: &serde_norway::Value) -> bool {
+    match value {
+        serde_norway::Value::Null => true,
+        serde_norway::Value::String(s) => s.trim().is_empty(),
+        _ => false,
+    }
 }
 
 fn yaml_as_string(value: &serde_norway::Value) -> Result<String> {
@@ -3287,6 +3310,124 @@ content:
         assert!(
             format!("{err:#}").contains("expected a version's name or ID for version field"),
             "{err:#}"
+        );
+    }
+
+    // ── clearing a field (issue #414) ─────────────────────────
+
+    /// What an empty value sends for each field type the help says it
+    /// clears: `null`, or `[]` for a list field. The CLI's `NAME=` arrives as
+    /// null; an MCP field map gives `null` or `""`.
+    #[test]
+    fn an_empty_value_clears_every_field_type() {
+        const SELECT: &str = "com.atlassian.jira.plugin.system.customfieldtypes:select";
+        const RADIO: &str = "com.atlassian.jira.plugin.system.customfieldtypes:radiobuttons";
+        const USER: &str = "com.atlassian.jira.plugin.system.customfieldtypes:userpicker";
+        const MULTI_USER: &str =
+            "com.atlassian.jira.plugin.system.customfieldtypes:multiuserpicker";
+        let schema = |kind: &str, items: Option<&str>, custom: Option<&str>| EditMetaSchema {
+            kind: kind.to_string(),
+            items: items.map(str::to_string),
+            custom: custom.map(str::to_string),
+            ..EditMetaSchema::default()
+        };
+        let null = serde_json::Value::Null;
+        let empty = serde_json::json!([]);
+        let cases = [
+            ("Team", schema("option", None, Some(SELECT)), &null),
+            ("Choice", schema("string", None, Some(RADIO)), &null),
+            ("Parent", schema("issuelink", None, None), &null),
+            ("Points", schema("number", None, None), &null),
+            ("Due", schema("date", None, None), &null),
+            ("When", schema("datetime", None, None), &null),
+            ("Target", schema("version", None, None), &null),
+            ("Reviewer", schema("user", None, Some(USER)), &null),
+            (
+                "Reviewers",
+                schema("array", Some("user"), Some(MULTI_USER)),
+                &empty,
+            ),
+            ("Labels", schema("array", Some("string"), None), &empty),
+            ("Flags", schema("array", Some("option"), None), &empty),
+            (
+                "Components",
+                schema("array", Some("component"), None),
+                &empty,
+            ),
+            (
+                "Fix versions",
+                schema("array", Some("version"), None),
+                &empty,
+            ),
+        ];
+        for (name, schema, expected) in cases {
+            let mut meta = meta_with_schema("customfield_1", name, schema);
+            // A listed option list must not refuse the clear.
+            meta.fields.get_mut("customfield_1").unwrap().allowed_values =
+                vec!["Red".to_string(), "Blue".to_string()];
+            for value in [serde_norway::Value::Null, text(""), text("  ")] {
+                let scalars = BTreeMap::from([(name.to_string(), value.clone())]);
+                let out = resolve_custom_fields(&scalars, &[], &meta)
+                    .unwrap_or_else(|e| panic!("{name} = {value:?}: {e:#}"));
+                assert_eq!(&out["customfield_1"], expected, "{name} = {value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn clears_only_null_and_blank_text() {
+        assert!(clears(&serde_norway::Value::Null));
+        assert!(clears(&text("")));
+        assert!(clears(&text(" \t")));
+        assert!(!clears(&text("Red")));
+        assert!(!clears(&serde_norway::Value::Number(0.into())));
+        assert!(!clears(&serde_norway::Value::Bool(false)));
+        assert!(!clears(&serde_norway::from_str("[]").unwrap()));
+    }
+
+    #[test]
+    fn a_text_field_takes_an_empty_value_as_written() {
+        let meta = meta(&[("customfield_1", "Code name", "string", None)]);
+        let resolve = |value| {
+            let scalars = BTreeMap::from([("Code name".to_string(), value)]);
+            resolve_custom_fields(&scalars, &[], &meta).unwrap()["customfield_1"].clone()
+        };
+        assert_eq!(resolve(serde_norway::Value::Null), serde_json::Value::Null);
+        assert_eq!(resolve(text("")), serde_json::json!(""));
+    }
+
+    #[test]
+    fn an_empty_value_does_not_make_an_unsupported_type_settable() {
+        let meta = meta_with_schema(
+            "customfield_1",
+            "Files",
+            EditMetaSchema {
+                kind: "array".to_string(),
+                items: Some("attachment".to_string()),
+                ..EditMetaSchema::default()
+            },
+        );
+        let scalars = BTreeMap::from([("Files".to_string(), serde_norway::Value::Null)]);
+        let err = resolve_custom_fields(&scalars, &[], &meta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Unsupported field type 'array of attachment'"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn an_option_still_checks_a_value_that_does_not_clear() {
+        let meta = meta_with_allowed("customfield_1", "Team", "option", &["Red"]);
+        let scalars = BTreeMap::from([("Team".to_string(), text("Green"))]);
+        let err = resolve_custom_fields(&scalars, &[], &meta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("'Green' is not an allowed option"),
+            "{err:#}"
+        );
+        let scalars = BTreeMap::from([("Team".to_string(), text("Red"))]);
+        assert_eq!(
+            resolve_custom_fields(&scalars, &[], &meta).unwrap()["customfield_1"],
+            serde_json::json!({"value": "Red"})
         );
     }
 }

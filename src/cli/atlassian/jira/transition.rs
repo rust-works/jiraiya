@@ -973,6 +973,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_execute_transition_clears_a_select_with_an_empty_value() {
+        // Issue #414: `Severity=` was refused before the request.
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({
+                "customfield_100": {"name": "Severity", "schema": {"type": "option",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"},
+                    "allowedValues": [{"value": "High"}]}
+            }),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "transition": {"id": "21"},
+                "fields": {"customfield_100": null}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let set_fields = vec!["Severity=".to_string()];
+        run_execute_transition(&client, "PROJ-1", "Resolve", &set_fields, None, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn run_execute_transition_sets_a_user_field_by_account_id() {
         // Issue #374. The account ID is invented.
         let id = "123456:00000000-0000-0000-0000-00000000000d";

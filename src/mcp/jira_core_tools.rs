@@ -202,7 +202,8 @@ pub struct JiraCreateParams {
     /// multi-user field) for user-valued custom fields (sent as
     /// `{"accountId": ...}`; a display name is refused, never looked up), and a
     /// version's name or ID for a version picker (sent as `{"id": ...}`; a
-    /// name the screen does not list is refused). Use this for fields
+    /// name the screen does not list is refused). `null` or `""` gives a field
+    /// no value, as in `jira_edit`. Use this for fields
     /// a project requires at create time — without them JIRA rejects the
     /// create with HTTP 400. To change fields after creation use `jira_edit`.
     /// The description belongs in `description`: a `Description` entry here
@@ -308,9 +309,10 @@ pub struct JiraEditParams {
     /// name is refused, never looked up), version pickers a version's name or
     /// ID (becomes `{"id": ...}`; a name the screen does not list is refused).
     /// Rich-text fields (e.g. Acceptance Criteria) take JFM
-    /// markdown (auto-converted to ADF; the empty string `""` clears the
-    /// field) or a raw ADF document object (`{"type": "doc", ...}`) which is
-    /// validated and forwarded as-is.
+    /// markdown (auto-converted to ADF) or a raw ADF document object
+    /// (`{"type": "doc", ...}`) which is validated and forwarded as-is.
+    /// `null` or the empty string `""` clears a field: it is sent as `null`,
+    /// or `[]` for a list field.
     pub fields: std::collections::BTreeMap<String, serde_json::Value>,
     /// When true, resolve and return the would-be request (method, path,
     /// body) without updating the issue. Defaults to `false`.
@@ -346,7 +348,8 @@ pub struct JiraTransitionParams {
     /// `jira_edit`'s `fields` are (select/option → option string, arrays a
     /// string array, number/date the bare scalar, a user-valued custom field
     /// an account ID, a version picker a version's name or ID). Names resolve
-    /// against the transition's screen fields.
+    /// against the transition's screen fields. `null` or `""` clears a field,
+    /// as in `jira_edit`.
     #[serde(default)]
     pub custom_fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     /// If true, returns the available transitions without applying one.
@@ -1751,9 +1754,10 @@ impl JiraiyaServer {
                        Names are resolved against the issue's edit screen and values coerced to \
                        the API shape, so pass natural values: `{\"Labels\": [\"a\", \"b\"], \
                        \"Story Points\": 8, \"Acceptance Criteria\": \"- one\\n- two\"}`. String \
-                       values for rich-text fields are JFM markdown auto-converted to ADF \
-                       (`\"\"` clears the field); pass a raw ADF object (`{\"type\": \"doc\", \
-                       ...}`) to bypass conversion. Complements `jira_write` (description \
+                       values for rich-text fields are JFM markdown auto-converted to ADF; \
+                       pass a raw ADF object (`{\"type\": \"doc\", ...}`) to bypass \
+                       conversion. `null` or `\"\"` clears a field (a list field is sent as \
+                       `[]`). Complements `jira_write` (description \
                        body, assignee/reporter, raw-id fields); to change workflow status use \
                        `jira_transition`; for hierarchy `jira_link_parent` remains the \
                        canonical surface. Set `dry_run: true` to preview the request (method, \
@@ -3560,6 +3564,64 @@ mod tests {
         };
         let yaml = run_jira_create(&client, &params).await.unwrap();
         assert!(yaml.contains("PROJ-100"));
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_sends_null_for_an_empty_select() {
+        // Issue #414.
+        for empty in [serde_json::Value::Null, serde_json::json!("")] {
+            let server = MockServer::start().await;
+            crate::test_support::mount_create_screen(
+                &server,
+                "PROJ",
+                "Task",
+                serde_json::json!({
+                    "customfield_10001": {
+                        "name": "Team",
+                        "schema": {
+                            "type": "option",
+                            "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"
+                        },
+                        "allowedValues": [{"value": "Red"}]
+                    }
+                }),
+            )
+            .await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue"))
+                .and(body_json(serde_json::json!({
+                    "fields": {
+                        "project": {"key": "PROJ"},
+                        "issuetype": {"name": "Task"},
+                        "summary": "A task",
+                        "customfield_10001": null
+                    }
+                })))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100",
+                    "key": "PROJ-100",
+                    "self": "https://example.atlassian.net/rest/api/3/issue/100"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = mock_client(&server.uri());
+            let params = JiraCreateParams {
+                description_path: None,
+                document_path: None,
+                document: None,
+                project: Some("PROJ".to_string()),
+                summary: Some("A task".to_string()),
+                description: None,
+                issue_type: Some("Task".to_string()),
+                custom_fields: Some(edit_fields(&[("Team", empty.clone())])),
+                dry_run: false,
+            };
+            run_jira_create(&client, &params)
+                .await
+                .unwrap_or_else(|e| panic!("{empty}: {e:#}"));
+        }
     }
 
     #[tokio::test]
@@ -5516,6 +5578,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_jira_edit_null_or_empty_value_clears_each_field() {
+        // Issue #414: a select, list or issue-link field refused `null`, and a
+        // select, number or issue-link field refused or mis-sent `""`.
+        for empty in [serde_json::Value::Null, serde_json::json!("")] {
+            let server = MockServer::start().await;
+            mount_editmeta_edit(&server, "PROJ-1").await;
+            Mock::given(method("PUT"))
+                .and(path("/rest/api/3/issue/PROJ-1"))
+                .and(body_json(serde_json::json!({
+                    "fields": {
+                        "labels": [],
+                        "customfield_10016": null,
+                        "customfield_10001": null,
+                        "parent": null
+                    }
+                })))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = mock_client(&server.uri());
+            let fields = edit_fields(&[
+                ("Labels", empty.clone()),
+                ("Story Points", empty.clone()),
+                ("Severity", empty.clone()),
+                ("Parent", empty.clone()),
+            ]);
+            run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, false)
+                .await
+                .unwrap_or_else(|e| panic!("{empty}: {e:#}"));
+        }
+    }
+
+    #[tokio::test]
     async fn run_jira_edit_dry_run_previews_without_put() {
         // No PUT mock mounted — a PUT would panic as an unmatched request.
         let server = MockServer::start().await;
@@ -6289,6 +6386,50 @@ mod tests {
         .await
         .unwrap();
         assert!(result.contains("Transitioned"));
+    }
+
+    #[tokio::test]
+    async fn run_jira_transition_clears_a_select_with_null_or_empty_text() {
+        // Issue #414.
+        for empty in [serde_json::Value::Null, serde_json::json!("")] {
+            let server = MockServer::start().await;
+            mount_expanded_transitions(
+                &server,
+                serde_json::json!({
+                    "customfield_100": {
+                        "name": "Severity",
+                        "schema": {"type": "option"},
+                        "allowedValues": [{"value": "High"}]
+                    }
+                }),
+            )
+            .await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue/PROJ-1/transitions"))
+                .and(body_json(serde_json::json!({
+                    "transition": {"id": "21"},
+                    "fields": {"customfield_100": null}
+                })))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = mock_client(&server.uri());
+            let custom_fields = edit_fields(&[("Severity", empty.clone())]);
+            run_jira_transition(
+                &client,
+                "PROJ-1",
+                Some("Resolve"),
+                None,
+                None,
+                None,
+                Some(&custom_fields),
+                false,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{empty}: {e:#}"));
+        }
     }
 
     /// A comment on a transition with a screen rides in the transition, with

@@ -550,6 +550,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fields_only_dry_run_takes_an_empty_value_as_a_clear() {
+        // Issue #414: the empty list value was refused before any request.
+        let (result, requests) = fields_only_dry_run("Flagged=").await;
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
     async fn fields_only_dry_run_rejects_what_the_write_would_reject() {
         for (field, wanted) in [
             ("Flagged=Bogus", "'Bogus' is not an allowed option"),
@@ -1257,6 +1265,65 @@ mod tests {
         let mut c = cmd("PROJ-1");
         c.no_content = true;
         c.set_fields = vec!["Acceptance Criteria=".to_string()];
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_set_field_empty_value_clears_each_field_type() {
+        // Issue #414: `NAME=` failed for an option, list or issue-link field.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "fields": {
+                        "customfield_10001": {
+                            "name": "Team",
+                            "schema": {
+                                "type": "option",
+                                "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"
+                            },
+                            "allowedValues": [{"value": "Red"}, {"value": "Blue"}]
+                        },
+                        "customfield_10002": {
+                            "name": "Flagged",
+                            "schema": {"type": "array", "items": "option"},
+                            "allowedValues": [{"value": "Impediment"}]
+                        },
+                        "customfield_10003": {
+                            "name": "Story points",
+                            "schema": {"type": "number"}
+                        },
+                        "parent": {"name": "Parent", "schema": {"type": "issuelink"}}
+                    }
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "fields": {
+                    "customfield_10001": null,
+                    "customfield_10002": [],
+                    "customfield_10003": null,
+                    "parent": null
+                }
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut c = cmd("PROJ-1");
+        c.no_content = true;
+        c.set_fields = ["Team=", "Flagged=", "Story points=", "Parent="]
+            .map(String::from)
+            .to_vec();
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
