@@ -245,7 +245,8 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   name lists the matching IDs.
 - **Value.** Everything after the first `=`, taken as text exactly as written,
   so `'Description=# Heading'` sets a heading and `'Summary=Fix: the bug'` sets
-  that summary. An empty value clears the field. The field's type decides how
+  that summary. An empty value (`'Team='`) clears the field: it is sent as
+  `null`, or as `[]` for a list field. The field's type decides how
   the text is read: a number field takes a number (`Story Points=5`), and the
   forms below cover lists, rich text and issue links. Check with `--dry-run`,
   and use a document for longer text.
