@@ -15,7 +15,7 @@
 //! sub-tasks are copied when asked for. Comments, worklogs, history, watchers,
 //! votes and remote links are never copied.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -265,7 +265,10 @@ async fn plan_issue(
     let parent = match parent {
         Some(parent) => Some(parent.to_string()),
         None => match issue.parent.take() {
-            Some(parent) if project_of(&parent) == project || project == own_project => {
+            Some(parent)
+                if project_of(&parent).eq_ignore_ascii_case(&project)
+                    || project.eq_ignore_ascii_case(&own_project) =>
+            {
                 Some(parent)
             }
             Some(parent) => {
@@ -296,6 +299,16 @@ async fn plan_issue(
     };
 
     keep_copyable_fields(&mut issue, &editable);
+    if !is_top {
+        // A field cleared on the clone is left out of its sub-tasks' clones,
+        // whose create screens the explicit values are not checked against.
+        let cleared = cleared_fields(&options.set_fields);
+        issue.custom_fields.retain(|field| {
+            !cleared.iter().any(|name| {
+                name.eq_ignore_ascii_case(&field.id) || name.eq_ignore_ascii_case(&field.name)
+            })
+        });
+    }
     let mut document = issue_to_jfm_document(&issue, "")?;
     if let JfmFrontmatter::Jira(frontmatter) = &mut document.frontmatter {
         frontmatter.key.clear();
@@ -333,6 +346,20 @@ async fn plan_issue(
     })
 }
 
+/// The names of the fields `set_fields` clears: those given null, or text
+/// that is empty or only whitespace.
+fn cleared_fields(set_fields: &[(String, serde_norway::Value)]) -> Vec<&str> {
+    set_fields
+        .iter()
+        .filter(|(_, value)| match value {
+            serde_norway::Value::Null => true,
+            serde_norway::Value::String(text) => text.trim().is_empty(),
+            _ => false,
+        })
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
 /// The project key of an issue key, the part before its last `-`.
 fn project_of(key: &str) -> &str {
     key.rsplit_once('-').map_or(key, |(project, _)| project)
@@ -353,7 +380,7 @@ fn keep_copyable_fields(issue: &mut JiraIssue, editable: &EditMeta) {
             return false;
         }
         if editable.fields.is_empty() {
-            return !READ_ONLY_SYSTEM_FIELDS.contains(&id);
+            return !READ_ONLY_SYSTEM_FIELDS.contains(&id) && field.name != "Rank";
         }
         editable
             .fields
@@ -483,7 +510,7 @@ fn issue_attachments(issue: &JiraIssue) -> Vec<CopiedAttachment> {
 
 /// A link a clone makes, as `jira link create` takes one: the `inward` issue
 /// is the one the type's outward description is said of.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Hash)]
 pub struct CloneLink {
     /// The link type's name.
     #[serde(rename = "type")]
@@ -494,27 +521,47 @@ pub struct CloneLink {
     pub outward: String,
 }
 
-/// Every link the clone `clone` of `planned` gets: the `Cloners` link to its
-/// original first, then the copied ones.
-fn links_of(planned: &PlannedIssue, clone: &str) -> Vec<CloneLink> {
-    let cloners = CloneLink {
-        link_type: CLONERS_LINK_TYPE.to_string(),
-        inward: clone.to_string(),
-        outward: planned.original.clone(),
-    };
-    let copied = planned.links.iter().map(|link| {
-        let (inward, outward) = if link.original_is_inward {
-            (clone.to_string(), link.other.clone())
-        } else {
-            (link.other.clone(), clone.to_string())
-        };
-        CloneLink {
-            link_type: link.link_type.clone(),
-            inward,
-            outward,
-        }
-    });
-    std::iter::once(cloners).chain(copied).collect()
+/// Every link each issue's clone gets, in the order of `issues`: the
+/// `Cloners` link to its original first, then the copied ones. `clone_of`
+/// gives the key of the clone of an original that has one, so a link between
+/// two issues of the clone (an issue and its sub-task, or two sub-tasks) joins
+/// their clones, and is made once, though both ends list it. An issue with no
+/// clone gets no links.
+fn tree_links(
+    issues: &[PlannedIssue],
+    clone_of: impl Fn(&str) -> Option<String>,
+) -> Vec<Vec<CloneLink>> {
+    let mut made = HashSet::new();
+    issues
+        .iter()
+        .map(|planned| {
+            let Some(clone) = clone_of(&planned.original) else {
+                return Vec::new();
+            };
+            let cloners = CloneLink {
+                link_type: CLONERS_LINK_TYPE.to_string(),
+                inward: clone.clone(),
+                outward: planned.original.clone(),
+            };
+            let copied = planned.links.iter().map(|link| {
+                let other = clone_of(&link.other).unwrap_or_else(|| link.other.clone());
+                let (inward, outward) = if link.original_is_inward {
+                    (clone.clone(), other)
+                } else {
+                    (other, clone.clone())
+                };
+                CloneLink {
+                    link_type: link.link_type.clone(),
+                    inward,
+                    outward,
+                }
+            });
+            std::iter::once(cloners)
+                .chain(copied)
+                .filter(|link| made.insert(link.clone()))
+                .collect()
+        })
+        .collect()
 }
 
 /// A request a dry run shows.
@@ -558,11 +605,15 @@ impl ClonePlan {
     ///
     /// When the preview cannot be serialized.
     pub fn dry_run_yaml(&self) -> Result<String> {
+        let originals: HashSet<&str> = self.issues.iter().map(|i| i.original.as_str()).collect();
+        let links = tree_links(&self.issues, |key| {
+            originals.contains(key).then(|| clone_placeholder(key))
+        });
         let clones = self
             .issues
             .iter()
-            .map(|planned| {
-                let clone = clone_placeholder(&planned.original);
+            .zip(links)
+            .map(|(planned, links)| {
                 Ok(ClonePreview {
                     original: planned.original.clone(),
                     create: RequestPreview {
@@ -570,7 +621,7 @@ impl ClonePlan {
                         path: "/rest/api/3/issue".to_string(),
                         body: create_body(planned)?,
                     },
-                    links: links_of(planned, &clone),
+                    links,
                     attachments: planned
                         .attachments
                         .iter()
@@ -644,12 +695,12 @@ pub struct CloneReport {
     /// What was not copied, one sentence each.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// The issues created: the clone, then its sub-tasks' clones.
-    pub clones: Vec<ClonedIssue>,
     /// What failed after the clone was created, one sentence each. Jira has
     /// no transactions, so what was made stays.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<String>,
+    /// The issues created: the clone, then its sub-tasks' clones.
+    pub clones: Vec<ClonedIssue>,
 }
 
 impl CloneReport {
@@ -671,51 +722,68 @@ impl CloneReport {
 /// # Errors
 ///
 /// When the first clone cannot be created; nothing was created then. Any
-/// later failure (a link, an attachment, a sub-task's clone) is listed in
+/// later failure (a sub-task's clone, a link, an attachment) is listed in
 /// [`CloneReport::failed`], and the rest goes on.
 pub async fn run_clone(client: &AtlassianClient, plan: ClonePlan) -> Result<CloneReport> {
-    let ClonePlan { issues, warnings } = plan;
+    let ClonePlan {
+        mut issues,
+        warnings,
+    } = plan;
     let mut report = CloneReport {
         warnings,
-        clones: Vec::new(),
         failed: Vec::new(),
+        clones: Vec::new(),
     };
-    let mut parent: Option<String> = None;
-    for mut planned in issues {
-        if let Some(parent) = &parent {
+
+    // Every issue first, so that links between them can join their clones.
+    let mut created: Vec<Option<ClonedIssue>> = Vec::with_capacity(issues.len());
+    for planned in &mut issues {
+        if let Some(top) = created.first().and_then(Option::as_ref) {
             if planned.fields.contains_key("parent") {
                 planned
                     .fields
-                    .insert("parent".to_string(), serde_json::json!({ "key": parent }));
+                    .insert("parent".to_string(), serde_json::json!({ "key": top.key }));
             }
         }
-        let created =
-            match create_planned_jira_issue(client, &planned.create, &planned.fields).await {
-                Ok(created) => created,
-                Err(err) if parent.is_none() => {
-                    return Err(err.context(format!("Failed to clone {}", planned.original)));
-                }
-                Err(err) => {
-                    report.failed.push(format!(
-                        "sub-task {} was not cloned: {err:#}",
-                        planned.original
-                    ));
-                    continue;
-                }
-            };
-        let mut cloned = ClonedIssue {
-            original: planned.original.clone(),
-            key: created.key.clone(),
-            self_url: created.self_url,
-            links: Vec::new(),
-            attachments: Vec::new(),
+        match create_planned_jira_issue(client, &planned.create, &planned.fields).await {
+            Ok(issue) => created.push(Some(ClonedIssue {
+                original: planned.original.clone(),
+                key: issue.key,
+                self_url: issue.self_url,
+                links: Vec::new(),
+                attachments: Vec::new(),
+            })),
+            Err(err) if created.is_empty() => {
+                return Err(err.context(format!("Failed to clone {}", planned.original)));
+            }
+            Err(err) => {
+                report.failed.push(format!(
+                    "sub-task {} was not cloned: {err:#}",
+                    planned.original
+                ));
+                created.push(None);
+            }
+        }
+    }
+
+    let clone_of = |key: &str| {
+        issues
+            .iter()
+            .zip(&created)
+            .find(|(planned, _)| planned.original == key)
+            .and_then(|(_, clone)| clone.as_ref().map(|c| c.key.clone()))
+    };
+    let links = tree_links(&issues, clone_of);
+    for ((planned, clone), links) in issues.iter().zip(created).zip(links) {
+        let Some(mut clone) = clone else {
+            continue;
         };
-        for link in links_of(&planned, &created.key) {
+        for link in links {
             match client
                 .create_issue_link(&link.link_type, &link.inward, &link.outward)
                 .await
             {
-                Ok(()) => cloned.links.push(link),
+                Ok(()) => clone.links.push(link),
                 Err(err) => report.failed.push(format!(
                     "link {} {} {} was not made: {err:#}",
                     link.inward, link.link_type, link.outward
@@ -723,47 +791,75 @@ pub async fn run_clone(client: &AtlassianClient, plan: ClonePlan) -> Result<Clon
             }
         }
         if !planned.attachments.is_empty() {
-            match copy_attachments(client, &planned.attachments, &created.key).await {
-                Ok(names) => cloned.attachments = names,
-                Err(err) => report.failed.push(format!(
-                    "the attachments of {} were not copied to {}: {err:#}",
-                    planned.original, created.key
-                )),
-            }
+            let (names, failed) =
+                copy_attachments(client, &planned.attachments, &planned.original, &clone.key).await;
+            clone.attachments = names;
+            report.failed.extend(failed);
         }
-        parent.get_or_insert(created.key);
-        report.clones.push(cloned);
+        report.clones.push(clone);
     }
     Ok(report)
 }
 
 /// Downloads each attachment into a temporary directory, under its own name,
-/// and uploads them all to `key` in one request. Returns the names uploaded.
+/// and uploads those downloaded to `key` in one request. Returns the names
+/// uploaded, and what failed, one sentence each.
 async fn copy_attachments(
     client: &AtlassianClient,
     attachments: &[CopiedAttachment],
+    original: &str,
     key: &str,
-) -> Result<Vec<String>> {
-    let dir = tempfile::tempdir().context("Failed to create a temporary directory")?;
+) -> (Vec<String>, Vec<String>) {
+    let mut failed = Vec::new();
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            failed.push(format!(
+                "the attachments of {original} were not copied to {key}: Failed to create a \
+                 temporary directory: {err}"
+            ));
+            return (Vec::new(), failed);
+        }
+    };
     let mut files: Vec<PathBuf> = Vec::with_capacity(attachments.len());
     for attachment in attachments {
-        let bytes = client
-            .get_bytes(&attachment.content_url)
-            .await
-            .with_context(|| format!("Failed to download {}", attachment.filename))?;
-        // A directory each, so attachments of the same name keep it.
-        let own = dir.path().join(id_component(&attachment.id));
-        std::fs::create_dir(&own).with_context(|| format!("Failed to create {}", own.display()))?;
-        let path = own.join(attachment_filename(&attachment.filename, &attachment.id));
-        std::fs::write(&path, bytes)
-            .with_context(|| format!("Failed to write {}", path.display()))?;
-        files.push(path);
+        match download_attachment(client, attachment, dir.path()).await {
+            Ok(path) => files.push(path),
+            Err(err) => failed.push(format!(
+                "attachment {} of {original} was not copied to {key}: {err:#}",
+                attachment.filename
+            )),
+        }
     }
-    let uploaded = client.upload_attachments(key, &files).await?;
-    Ok(uploaded.into_iter().map(|a| a.filename).collect())
+    if files.is_empty() {
+        return (Vec::new(), failed);
+    }
+    match client.upload_attachments(key, &files).await {
+        Ok(uploaded) => (uploaded.into_iter().map(|a| a.filename).collect(), failed),
+        Err(err) => {
+            failed.push(format!(
+                "the attachments of {original} were not copied to {key}: {err:#}"
+            ));
+            (Vec::new(), failed)
+        }
+    }
 }
 
-/// Mocks for the tests of the surfaces over the clone.
+/// Downloads `attachment` into a directory of its own in `dir`, so
+/// attachments of the same name keep it, and returns the file's path.
+async fn download_attachment(
+    client: &AtlassianClient,
+    attachment: &CopiedAttachment,
+    dir: &std::path::Path,
+) -> Result<PathBuf> {
+    let bytes = client.get_bytes(&attachment.content_url).await?;
+    let own = dir.join(id_component(&attachment.id));
+    std::fs::create_dir(&own).with_context(|| format!("Failed to create {}", own.display()))?;
+    let path = own.join(attachment_filename(&attachment.filename, &attachment.id));
+    std::fs::write(&path, bytes).with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(path)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod test_mocks {
@@ -946,7 +1042,7 @@ mod tests {
             "customfield_101" => "Reviewer",
             "customfield_102" => "Team notes",
             "customfield_103" => "Old rank",
-            "customfield_104" => "Rank",
+            "customfield_104" | "customfield_9" => "Rank",
             "issuerestriction" => "Restrict to",
             "fixVersions" => "Fix versions",
             "components" => "Components",
@@ -1517,7 +1613,7 @@ mod tests {
             "{failed}"
         );
         assert!(
-            failed.contains("the attachments of PROJ-1 were not copied to PROJ-10"),
+            failed.contains("attachment note.txt of PROJ-1 was not copied to PROJ-10"),
             "{failed}"
         );
         assert!(
@@ -1587,6 +1683,280 @@ mod tests {
             err.to_string()
                 .contains("Failed to read the edit screen of PROJ-1"),
             "{err}"
+        );
+    }
+
+    /// Mocks `PROJ-1` with sub-tasks `PROJ-2` and `PROJ-3`, linked among
+    /// themselves, and `PROJ-3` with two attachments, the second of which
+    /// cannot be downloaded.
+    async fn mount_linked_tree(server: &MockServer) {
+        let link = |kind: &str, end: &str, key: &str| json!({"id": "1", "type": {"name": kind}, end: {"key": key}});
+        mount_issue(
+            server,
+            "PROJ-1",
+            json!({
+                "summary": "Top",
+                "issuetype": {"name": "Task"},
+                "issuelinks": [link("Relates", "outwardIssue", "PROJ-2")],
+                "subtasks": [{"key": "PROJ-2"}, {"key": "PROJ-3"}]
+            }),
+            json!({}),
+        )
+        .await;
+        mount_issue(
+            server,
+            "PROJ-2",
+            json!({
+                "summary": "Sub A",
+                "issuetype": {"name": "Sub-task"},
+                "parent": {"key": "PROJ-1"},
+                "issuelinks": [
+                    link("Blocks", "outwardIssue", "PROJ-3"),
+                    link("Relates", "inwardIssue", "PROJ-1")
+                ]
+            }),
+            json!({}),
+        )
+        .await;
+        let attachment = |id: &str, name: &str| {
+            json!({
+                "id": id, "filename": name, "size": 1, "mimeType": "text/plain",
+                "content": format!("{}/rest/api/3/attachment/content/{id}", server.uri())
+            })
+        };
+        mount_issue(
+            server,
+            "PROJ-3",
+            json!({
+                "summary": "Sub B",
+                "issuetype": {"name": "Sub-task"},
+                "parent": {"key": "PROJ-1"},
+                "issuelinks": [link("Blocks", "inwardIssue", "PROJ-2")],
+                "attachment": [attachment("40", "a.txt"), attachment("41", "b.txt")]
+            }),
+            json!({}),
+        )
+        .await;
+        mount_screens(
+            server,
+            "PROJ",
+            &[
+                ("Task", "10001", task_screen()),
+                ("Sub-task", "10002", subtask_screen()),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn links_within_the_clone_join_the_clones_once() {
+        let server = MockServer::start().await;
+        mount_linked_tree(&server).await;
+        mount_create(&server, "CLONE - Top", "PROJ-10").await;
+        mount_create(&server, "Sub A", "PROJ-11").await;
+        mount_create(&server, "Sub B", "PROJ-12").await;
+        mount_links(&server, 201).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/attachment/content/40"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"A".to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/attachment/content/41"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-12/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "id": "50", "filename": "a.txt", "size": 1, "mimeType": "text/plain",
+                "content": "https://example.atlassian.net/rest/api/3/attachment/content/50"
+            }])))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+
+        let plan = plan_clone(&client, "PROJ-1", &everything()).await.unwrap();
+        let preview: Value = serde_norway::from_str(&plan.dry_run_yaml().unwrap()).unwrap();
+        let report = run_clone(&client, plan).await.unwrap();
+
+        let link = |kind: &str, inward: &str, outward: &str| json!({"type": {"name": kind}, "inwardIssue": {"key": inward}, "outwardIssue": {"key": outward}});
+        assert_eq!(
+            json_bodies(&server, "POST", "/rest/api/3/issueLink").await,
+            vec![
+                link("Cloners", "PROJ-10", "PROJ-1"),
+                link("Relates", "PROJ-10", "PROJ-11"),
+                link("Cloners", "PROJ-11", "PROJ-2"),
+                link("Blocks", "PROJ-11", "PROJ-12"),
+                link("Cloners", "PROJ-12", "PROJ-3"),
+            ]
+        );
+        assert_eq!(
+            preview["clones"][1]["links"],
+            json!([
+                {"type": "Cloners", "inward": "<clone of PROJ-2>", "outward": "PROJ-2"},
+                {"type": "Blocks", "inward": "<clone of PROJ-2>", "outward": "<clone of PROJ-3>"}
+            ])
+        );
+        // The attachment that downloaded is copied; the other is reported.
+        let uploads = requests(&server, "POST", "/rest/api/3/issue/PROJ-12/attachments").await;
+        let upload = String::from_utf8_lossy(&uploads[0].body);
+        assert!(upload.contains("filename=\"a.txt\""), "{upload}");
+        assert!(!upload.contains("b.txt"), "{upload}");
+        assert_eq!(report.clones[2].attachments, vec!["a.txt"]);
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+        assert!(
+            report.failed[0].starts_with("attachment b.txt of PROJ-3 was not copied to PROJ-12"),
+            "{:?}",
+            report.failed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_is_reported() {
+        let server = MockServer::start().await;
+        mount_original(&server).await;
+        mount_create(&server, "CLONE - Original", "PROJ-10").await;
+        mount_links(&server, 201).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/attachment/content/30"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-10/attachments"))
+            .respond_with(ResponseTemplate::new(413))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let options = CloneOptions {
+            with_attachments: true,
+            ..CloneOptions::default()
+        };
+
+        let plan = plan_clone(&client, "PROJ-1", &options).await.unwrap();
+        let report = run_clone(&client, plan).await.unwrap();
+
+        assert!(report.clones[0].attachments.is_empty());
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+        assert!(
+            report.failed[0].starts_with("the attachments of PROJ-1 were not copied to PROJ-10"),
+            "{:?}",
+            report.failed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_field_cleared_on_the_clone_is_left_out_of_its_subtasks() {
+        let server = MockServer::start().await;
+        mount_issue(
+            &server,
+            "PROJ-1",
+            json!({
+                "summary": "Top",
+                "issuetype": {"name": "Task"},
+                "customfield_100": 5,
+                "subtasks": [{"key": "PROJ-2"}]
+            }),
+            json!({}),
+        )
+        .await;
+        mount_issue(
+            &server,
+            "PROJ-2",
+            json!({
+                "summary": "Sub",
+                "issuetype": {"name": "Sub-task"},
+                "parent": {"key": "PROJ-1"},
+                "customfield_100": 2
+            }),
+            json!({}),
+        )
+        .await;
+        mount_screens(
+            &server,
+            "PROJ",
+            &[
+                ("Task", "10001", task_screen()),
+                ("Sub-task", "10002", subtask_screen()),
+            ],
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id": "customfield_100", "name": "Story Points", "custom": true}
+            ])))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let mut options = CloneOptions {
+            with_subtasks: true,
+            ..CloneOptions::default()
+        };
+
+        // Without clearing, the sub-task's value is reported as not copied.
+        let plan = plan_clone(&client, "PROJ-1", &options).await.unwrap();
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.starts_with("PROJ-2: ") && w.contains("`Story Points`")),
+            "{:?}",
+            plan.warnings
+        );
+
+        options.set_fields = vec![("Story Points".to_string(), " ".into())];
+        let plan = plan_clone(&client, "PROJ-1", &options).await.unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        let preview: Value = serde_norway::from_str(&plan.dry_run_yaml().unwrap()).unwrap();
+        assert_eq!(
+            preview["clones"][0]["create"]["body"]["fields"]["customfield_100"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn cleared_fields_are_those_given_nothing() {
+        let set = vec![
+            ("A".to_string(), serde_norway::Value::Null),
+            ("B".to_string(), "".into()),
+            ("C".to_string(), "x".into()),
+            ("D".to_string(), 0.into()),
+        ];
+        assert_eq!(cleared_fields(&set), vec!["A", "B"]);
+    }
+
+    #[tokio::test]
+    async fn the_project_is_compared_without_case() {
+        let server = MockServer::start().await;
+        mount_issue(
+            &server,
+            "PROJ-3",
+            json!({
+                "summary": "Story",
+                "issuetype": {"name": "Task"},
+                "parent": {"key": "PROJ-9"},
+                "customfield_9": "0|i0000:"
+            }),
+            json!({}),
+        )
+        .await;
+        mount_screens(&server, "proj", &[("Task", "10001", task_screen())]).await;
+        let client = client(&server);
+        let options = CloneOptions {
+            project: Some("proj".to_string()),
+            ..CloneOptions::default()
+        };
+
+        let plan = plan_clone(&client, "PROJ-3", &options).await.unwrap();
+
+        // The parent is kept, and the rank (named so, with no edit screen to
+        // tell its type) is not reported.
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        let preview: Value = serde_norway::from_str(&plan.dry_run_yaml().unwrap()).unwrap();
+        assert_eq!(
+            preview["clones"][0]["create"]["body"]["fields"]["parent"],
+            json!({"key": "PROJ-9"})
         );
     }
 

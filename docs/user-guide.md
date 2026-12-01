@@ -544,17 +544,21 @@ the like) are not copied and not reported.
   sets a field over the copied value, as on [`jira create`](#--set-field). A
   copied value the target rejects, such as a version another project does not
   have, stops the clone before anything is created and names the field: clear
-  it with `--set-field "Fix versions="` to leave it out.
+  it with `--set-field "Fix versions="` to leave it out (of the sub-tasks'
+  clones too).
 - **Links.** The clone *clones* the original (a `Cloners` link).
   `--with-links` makes each of the original's issue links again with the clone
   in its place, of the same type and in the same direction, except its own
   `Cloners` links: what the original was cloned from or into is not so of the
-  clone.
+  clone. A link between two issues being cloned (the issue and a sub-task, or
+  two sub-tasks) joins their clones instead, and is made once.
 - **Attachments.** `--with-attachments` downloads each attachment to a
-  temporary directory and uploads it to the clone.
+  temporary directory and uploads them to the clone. One that cannot be
+  downloaded is listed under `failed:`; the others are still copied.
 - **Sub-tasks.** `--with-subtasks` clones each sub-task under the clone,
   keeping its summary and type. `--with-links` and `--with-attachments` apply
-  to them too; `--set-field`, `--summary` and `--type` do not.
+  to them too; `--summary`, `--type` and `--set-field` do not, but a field
+  `--set-field` clears is left out of them too.
 
 Comments, worklogs, history, watchers, votes and remote (web) links are never
 copied, and the clone starts in its workflow's first status.
