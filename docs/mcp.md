@@ -809,10 +809,25 @@ needs Jira's global bulk change permission.
   `expected_issue_count`, the dry run's `issue_count`, and deletes nothing when
   the issues and their sub-tasks now come to a different number. With `keys`
   it is optional and checked when given, against the same total, so a count of
-  the keys alone is refused when they have sub-tasks. The confirmed call's
-  `issue_count` is that total too, while the `total_issue_count` in its
-  `progress` (and in `jira_bulk_status`) is Jira's count, which leaves the
-  sub-tasks out.
+  the keys alone is refused when they have sub-tasks. The confirmed call
+  returns that total as `issue_count` too, beside `subtask_count`, while the
+  `total_issue_count` in its `progress` (and in `jira_bulk_status`) is Jira's
+  count of the selected issues, which leaves the sub-tasks out. A complete
+  delete therefore reports it `subtask_count` lower than `issue_count`:
+
+  ```yaml
+  operation: delete
+  issue_count: 5
+  subtask_count: 2
+  task_id: '10000'
+  progress:
+    task_id: '10000'
+    status: COMPLETE
+    progress_percent: 100
+    total_issue_count: 3
+    processed_issue_ids: []
+    invalid_or_inaccessible_issue_count: 0
+  ```
 - **`jira_bulk_watch`** and **`jira_bulk_unwatch`** add or remove the caller's
   watch on each issue. They send no email and need no `confirm`; their dry
   runs return `issue_count` and `outcome` too. Jira's task
@@ -824,7 +839,7 @@ Each of the others requires `confirm: true` unless `dry_run` is set, and
 `send_notification` (default `true`; not on watch and unwatch) controls Jira's
 bulk change email. Jira runs
 the change as a background task: the tool returns `{operation, issue_count,
-task_id}`, and `jira_bulk_status` reports the task's `status`,
+task_id}` (a delete adds `subtask_count`), and `jira_bulk_status` reports the task's `status`,
 `progress_percent`, processed issue IDs and per-issue `failed_issues`. With
 `wait: true` the tool waits up to 60 seconds for the task and adds its
 `progress`, plus a `failure` message when it did not complete on every issue or
