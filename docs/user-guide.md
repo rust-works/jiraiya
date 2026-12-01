@@ -634,6 +634,36 @@ request, the `links` and the `attachments`, with `<clone of PROJ-123>` for the
 key it does not have yet; it reads the original and the create screens and
 creates nothing.
 
+### Assigning issues
+
+```bash
+jiraiya jira assign PROJ-123 me
+jiraiya jira assign PROJ-123 "Alice Example"        # display name, any case
+jiraiya jira assign PROJ-123 alice@example.com
+jiraiya jira assign PROJ-123 123456:00000000-0000-0000-0000-000000000000
+jiraiya jira assign PROJ-123 none                   # unassign
+jiraiya jira assign PROJ-123 default                # the project's default assignee
+jiraiya jira assign PROJ-123 "Alice Example" --dry-run
+```
+
+`jira assign` sets an issue's assignee with Jira's assign call
+(`PUT /rest/api/3/issue/{key}/assignee`), which needs the Assign Issues
+permission. A display name or email is
+looked up among the users who can be assigned the issue, matched in full and
+ignoring case, as a document's `assignee:` is (an app account that can be
+assigned is found too). A name that matches nobody is refused, and one that
+several users match is refused with each of them listed (name, email when Jira
+shows it, and account ID): give their email or account ID instead. A value with
+the [shape of an account ID](#updating-fields-alone) is sent as written. `me`,
+`none` and `default` are keywords in any case; give someone whose name is one
+of them by email or account ID. `default` leaves the choice to Jira, which uses
+the project's default assignee (the project lead, or nobody).
+
+`--dry-run` makes the same lookups and prints the request (`PUT` path and JSON
+body) without sending it. Every form is sent as an account ID, so the command
+is Jira Cloud only. The MCP `jira_assign` tool takes `key`, `user` and
+`dry_run`.
+
 ### Transitions
 
 ```bash
@@ -1299,14 +1329,16 @@ or at the thousandth user.
 
 A document's `assignee:` (a display name or email) is resolved the same way:
 among the users who can be assigned the issue on `jira write`, and among those
-who can be assigned issues in the project on `jira create`. Since that list
+who can be assigned issues in the project on `jira create`.
+[`jira assign`](#assigning-issues) resolves a name the same way. Since that list
 leaves out app accounts, a name that matches no one in it is looked up as
 `user search` does (among its first thousand users), each active account it
 names is checked by account ID, and the one Jira confirms can be assigned is
 used. So an app account Jira accepts as the assignee is found by name, and one
-it would refuse is not. When no single one matches, the error says so, counts
-the accounts of that name Jira refused, and names the `user assignable` command
-that lists the users.
+it would refuse is not. When no single one matches, the error says so, lists
+each user the name matches when there are several (name, email when Jira shows
+it, and account ID), counts the accounts of that name Jira refused, and names
+the `user assignable` command that lists the users.
 
 ### History and development information
 
@@ -1383,9 +1415,9 @@ These are refused until each gets its Server/Data Center form:
   use `--favourite`), `move` and every `bulk` command (the bulk endpoints are
   Cloud-only, even when the issues are picked with `--jql`).
 - **A field only Cloud lets an edit set**: `link parent`.
-- **Account and group IDs**: a user field set on `transition execute`,
-  `notify --user`, and `filter share add --group-id` (groups have only names
-  there).
+- **Account and group IDs**: `assign`, a user field set on `transition
+  execute`, `notify --user`, and `filter share add --group-id` (groups have
+  only names there).
 - **Whole share lists**: shares or editors on `filter create/update`, which
   Server and Data Center set one share at a time (`filter share add/remove`).
 

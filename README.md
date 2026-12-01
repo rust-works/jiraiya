@@ -195,7 +195,7 @@ jiraiya jira comment add PROJ-123 comment.md
 jiraiya jira link create --type Blocks --inward PROJ-1 --outward PROJ-2
 ```
 
-Other `jira` subcommands: `delete`, `dev`, `project`, `priority`,
+Other `jira` subcommands: `assign`, `delete`, `dev`, `project`, `priority`,
 `resolution`, `field`, `board`, `sprint`, `label`, `changelog`, `attachment`,
 `watcher`, `vote`, `notify`, `worklog`, `user`, `version`, `component` and
 `filter`.
