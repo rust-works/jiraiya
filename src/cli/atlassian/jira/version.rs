@@ -638,6 +638,7 @@ fn version_listing(details: &JiraVersionDetails) -> Listing {
     let name = terminal::line(&details.name);
     let mut lines = vec![format!("Version {}: {name}", details.id)];
     if let Some(description) = description {
+        let description = terminal::indented(description, 13);
         lines.push(format!("Description: {description}"));
     }
     lines.push(format!("Released:    {}", yes_no(details.released)));
@@ -1983,6 +1984,31 @@ mod tests {
         assert!(
             format!("{err:#}").contains("simulated write failure"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn version_listing_keeps_a_long_description_under_its_label() {
+        let details = JiraVersionDetails {
+            id: "1".to_string(),
+            name: "1.0\nReleased: yes".to_string(),
+            description: Some("x\r\nReleased:    yes".to_string()),
+            project_id: None,
+            released: false,
+            archived: false,
+            overdue: None,
+            release_date: None,
+            start_date: None,
+            issue_counts: crate::atlassian::jira_types::JiraVersionIssueCounts::default(),
+        };
+        let text = version_listing(&details).table_view();
+        assert!(
+            text.starts_with(
+                "Version 1: 1.0 Released: yes\n\
+                 Description: x\n             Released:    yes\n\
+                 Released:    no\n"
+            ),
+            "{text}"
         );
     }
 }

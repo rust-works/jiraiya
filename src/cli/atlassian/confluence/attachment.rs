@@ -313,7 +313,7 @@ async fn run_download(
         "Downloaded {} ({} bytes) to {}.",
         terminal::line(&attachment.title),
         bytes.len(),
-        path.display()
+        terminal::line(&path.display().to_string())
     );
     Ok(())
 }

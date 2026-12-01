@@ -312,10 +312,8 @@ fn print_template_dry_run(
     if !page.labels.is_empty() {
         safe_println!("  Labels:     {}", terminal::line(&page.labels.join(", ")));
     }
-    safe_println!(
-        "\nADF body:\n{}",
-        serde_json::to_string_pretty(&page.adf).context("Failed to serialize ADF")?
-    );
+    let json = serde_json::to_string_pretty(&page.adf).context("Failed to serialize ADF")?;
+    safe_println!("\nADF body:\n{}", terminal::json(&json));
     Ok(())
 }
 
@@ -364,10 +362,8 @@ fn print_create_dry_run(params: &CreateParams, space_id: Option<&str>) -> Result
         safe_println!("  Parent ID:  {parent}");
     }
     safe_println!("  Status:     {}", params.status.as_str());
-    safe_println!(
-        "\nADF body:\n{}",
-        serde_json::to_string_pretty(&params.adf).context("Failed to serialize ADF")?
-    );
+    let json = serde_json::to_string_pretty(&params.adf).context("Failed to serialize ADF")?;
+    safe_println!("\nADF body:\n{}", terminal::json(&json));
     Ok(())
 }
 

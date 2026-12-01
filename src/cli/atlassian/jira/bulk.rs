@@ -185,10 +185,12 @@ pub(crate) async fn submit_with_io(
     // The summary can name things as the site has them.
     let summary = terminal::line(&submission.summary);
     let prompt = format!("{}? [y/N] ", capitalise(&summary));
+    let body =
+        serde_json::to_string_pretty(&submission.body).context("Failed to render the request")?;
     let dry_run_message = format!(
         "Would {summary}.\n\nPOST {}\n{}",
         submission.operation.path(),
-        serde_json::to_string_pretty(&submission.body).context("Failed to render the request")?
+        terminal::json(&body)
     );
     let outcome = guard_destructive_with_io(
         &GuardOptions {

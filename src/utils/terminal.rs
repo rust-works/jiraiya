@@ -13,8 +13,9 @@
 //!   direction without them.
 //!
 //! Data is not text to read, so it is left as it is: `json`, `yaml` and
-//! `jsonl` output, JFM and ADF, downloaded files and MCP results. `csv`, which
-//! is data too, has the listing renderer's own rule.
+//! `jsonl` output, JFM and ADF, downloaded files and MCP results (but for the
+//! wording they share with the CLI). `csv`, which is data too, has the listing
+//! renderer's own rule.
 //!
 //! The CLI prints through the `safe_*!` macros defined here, which pass the
 //! whole formatted text through [`block`]. A value that belongs on one line
@@ -74,8 +75,34 @@ pub fn block(text: &str) -> String {
         .collect()
 }
 
+/// [`block`] of a value that follows a label, with each later line indented by
+/// `indent` spaces, so that none of them reads as another label.
+pub(crate) fn indented(text: &str, indent: usize) -> String {
+    block(text).replace('\n', &format!("\n{:indent$}", ""))
+}
+
+/// Serialized `json` as a preview shows it: what [`block`] would remove is
+/// written as a `\u` escape instead, so the preview is both safe to print and
+/// the same JSON.
+///
+/// JSON escapes the C0 controls itself, which leaves DEL, C1 and the
+/// bidirectional controls, and those are only ever found inside a string.
+pub(crate) fn json(json: &str) -> String {
+    let mut escaped = String::with_capacity(json.len());
+    for c in json.chars() {
+        if is_removed_from_block(c) {
+            // Each of them is in the basic plane, so one escape names it.
+            escaped.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
 /// How the `tracing` subscribers of both binaries write the fields of an event
-/// or a span: as they would by default, then through [`block`].
+/// or a span: formatted as by default, though without the styling of field
+/// names, then through [`block`].
 ///
 /// A field can hold text from the site, such as a response body, and the
 /// default writes most fields as they are. The colours of the level and the
@@ -244,6 +271,25 @@ mod tests {
                 .collect();
             assert!(unsafe_left.is_empty(), "{unsafe_left:?} in {written:?}");
         }
+    }
+
+    #[test]
+    fn an_indented_value_cannot_start_a_line_of_its_own() {
+        assert_eq!(
+            indented("a\rReleased: yes\r\nb\u{1b}", 2),
+            "a\n  Released: yes\n  b"
+        );
+    }
+
+    #[test]
+    fn a_json_preview_escapes_what_a_terminal_acts_on_and_keeps_the_value() {
+        let value = serde_json::json!({"text": unsafe_characters().iter().collect::<String>()});
+        let shown = json(&serde_json::to_string_pretty(&value).unwrap());
+        assert_eq!(block(&shown), shown);
+        assert!(shown.contains("\\u007f\\u0080"), "{shown}");
+        assert!(shown.contains("\\u202e"), "{shown}");
+        let read: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(read, value);
     }
 
     #[test]

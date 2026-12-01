@@ -517,9 +517,11 @@ fn print_filter(filter: &JiraFilter, out: &mut dyn std::io::Write) -> Result<()>
         if filter.favourite { "yes" } else { "no" }
     )?;
     if let Some(description) = filter.description.as_deref().filter(|d| !d.is_empty()) {
+        let description = terminal::indented(description, 13);
         safe_writeln!(out, "Description: {description}")?;
     }
     if let Some(jql) = &filter.jql {
+        let jql = terminal::indented(jql, 13);
         safe_writeln!(out, "JQL:         {jql}")?;
     }
     if let Some(url) = &filter.view_url {
@@ -1286,5 +1288,25 @@ mod tests {
         .execute_with(client())
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn filter_text_keeps_long_values_under_their_labels() {
+        let filter = JiraFilter {
+            name: "Bugs\nOwner: nobody".to_string(),
+            description: Some("x\rOwner: nobody".to_string()),
+            jql: Some("type = Bug\nORDER BY key".to_string()),
+            ..sample_filter()
+        };
+        let text = filter_text(&filter).unwrap();
+        assert!(text.contains("Name:        Bugs Owner: nobody\n"), "{text}");
+        assert!(
+            text.contains("Description: x\n             Owner: nobody\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("JQL:         type = Bug\n             ORDER BY key\n"),
+            "{text}"
+        );
     }
 }
