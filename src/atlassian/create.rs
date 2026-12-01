@@ -2393,6 +2393,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_priority_or_assignee_the_screen_lets_a_set_field_set_replaces_the_documents() {
+        // Jira describes both with types a `--set-field` cannot set. A screen
+        // that gave them settable ones would be followed.
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "priority": {"name": "Priority", "schema": {"type": "string"}},
+                "assignee": {"name": "Assignee", "schema": {"type": "user",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:userpicker"}},
+            }),
+        )
+        .await;
+        let mut create = resolve("priority: Major\nassignee: Alice\n").unwrap();
+        create.set_fields = [("priority", "Minor"), ("assignee", CAROL_ID)]
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.into()))
+            .collect();
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({
+                "priority": "Minor",
+                "assignee": {"accountId": CAROL_ID}
+            })
+        );
+        assert_eq!(plan.warnings, replaced(&["priority", "assignee"]));
+        // Only the create screen was read: neither document value is looked up.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn a_set_field_replacing_a_body_section_warns() {
         let server = wiremock::MockServer::start().await;
         crate::test_support::mount_create_screen(
