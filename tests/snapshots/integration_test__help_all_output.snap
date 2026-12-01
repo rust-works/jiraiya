@@ -451,6 +451,7 @@ Options:
       --ignore-version   Overwrites the blog post even when it has changed since the version the document was read at
       --detach-comments  Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
       --unlink-media     Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is refused
+      --allow-unchanged  Writes a new version even when the document has the blog post's own title and body. Without it such a write is skipped
       --force            Skips the confirmation prompt
       --dry-run          Shows what would change without writing. Reads the blog post to compare it with the document
   -h, --help             Print help (see more with '--help')
@@ -1674,6 +1675,7 @@ Options:
       --ignore-version   Overwrites the page even when it has changed since the version the document was read at
       --detach-comments  Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
       --unlink-media     Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is refused
+      --allow-unchanged  Writes a new version even when the document has the page's own title and body. Without it such a write is skipped
       --force            Skips the confirmation prompt
       --dry-run          Shows what would change without writing. Reads the page to compare it with the document
   -h, --help             Print help (see more with '--help')
