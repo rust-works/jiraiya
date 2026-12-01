@@ -76,6 +76,10 @@ struct SubmittedReport {
     /// How many issues the request named; for a delete, the selected issues
     /// and the sub-tasks that go with them.
     issue_count: usize,
+    /// How many of those are sub-tasks of the selected issues (delete only).
+    /// Jira's own count, `progress.total_issue_count`, leaves them out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtask_count: Option<usize>,
     /// The task ID, for `jira_bulk_status`.
     task_id: String,
     /// The finished task, when `wait` was set and it finished.
@@ -88,11 +92,13 @@ struct SubmittedReport {
 }
 
 /// Previews (for `dry_run`) or submits `body`, waiting for the task when asked.
+/// `subtask_count` is set only for a delete, whose `issue_count` includes them.
 async fn submit_yaml(
     client: &AtlassianClient,
     operation: BulkOperation,
     body: serde_json::Value,
     issue_count: usize,
+    subtask_count: Option<usize>,
     dry_run: bool,
     wait: Wait,
 ) -> Result<String> {
@@ -122,6 +128,7 @@ async fn submit_yaml(
     let report = SubmittedReport {
         operation: operation.noun(),
         issue_count,
+        subtask_count,
         task_id: task.task_id,
         progress,
         failure,
@@ -403,6 +410,7 @@ pub(crate) async fn move_yaml(
         BulkOperation::Move,
         body,
         keys.len(),
+        None,
         params.dry_run,
         wait,
     )
@@ -425,6 +433,7 @@ pub(crate) async fn bulk_transition_yaml(
         BulkOperation::Transition,
         body,
         keys.len(),
+        None,
         params.dry_run,
         wait,
     )
@@ -488,6 +497,7 @@ pub(crate) async fn bulk_edit_yaml(
         BulkOperation::Edit,
         body,
         keys.len(),
+        None,
         params.dry_run,
         wait,
     )
@@ -571,7 +581,16 @@ pub(crate) async fn bulk_delete_yaml(
             body,
         );
     }
-    submit_yaml(client, BulkOperation::Delete, body, total, false, wait).await
+    submit_yaml(
+        client,
+        BulkOperation::Delete,
+        body,
+        total,
+        Some(subtasks.len()),
+        false,
+        wait,
+    )
+    .await
 }
 
 /// Refuses a bulk delete without `confirm: true`, unless it is a dry run, and
@@ -627,7 +646,7 @@ pub(crate) async fn bulk_watch_yaml(
             body,
         );
     }
-    submit_yaml(client, operation, body, keys.len(), false, wait).await
+    submit_yaml(client, operation, body, keys.len(), None, false, wait).await
 }
 
 pub(crate) async fn bulk_fields_yaml(
@@ -833,9 +852,13 @@ impl JiraiyaServer {
                        With `jql`, the confirmed call also needs `expected_issue_count` (the \
                        dry run's `issue_count`) and refuses when the issues and their \
                        sub-tasks now come to a different number. Returns YAML \
-                       {operation, issue_count, task_id}, plus `progress` and any `failure` \
-                       when `wait: true` (it waits up to 60 s). `send_notification` defaults to \
-                       true. Mirrors `jiraiya jira bulk delete`.",
+                       {operation, issue_count, subtask_count, task_id}, plus `progress` and \
+                       any `failure` when `wait: true` (it waits up to 60 s). `issue_count` \
+                       again counts the issues and their sub-tasks, but Jira's \
+                       `progress.total_issue_count` counts the selected issues only and \
+                       leaves the sub-tasks out, so a complete delete reports it \
+                       `subtask_count` lower. `send_notification` defaults to true. Mirrors \
+                       `jiraiya jira bulk delete`.",
         annotations(
             title = "Bulk-delete Jira issues",
             read_only_hint = false,
@@ -938,7 +961,10 @@ impl JiraiyaServer {
                        (ENQUEUED, RUNNING, COMPLETE, FAILED, CANCELLED, ...), \
                        progress_percent, total_issue_count, processed_issue_ids, \
                        failed_issues, invalid_or_inaccessible_issue_count, created, started, \
-                       updated}. Mirrors `jiraiya jira bulk status`.",
+                       updated}. For a `jira_bulk_delete` task, `total_issue_count` is Jira's \
+                       count of the selected issues only: it leaves out the sub-tasks deleted \
+                       with them, which that call's `issue_count` includes. Mirrors `jiraiya \
+                       jira bulk status`.",
         annotations(
             title = "Show Jira bulk task status",
             read_only_hint = true,
@@ -1744,7 +1770,10 @@ mod tests {
         params.send_notification = None;
         params.expected_issue_count = Some(3);
         let yaml = bulk_delete_yaml(&client, &params, None).await.unwrap();
-        assert_eq!(yaml, "operation: delete\nissue_count: 3\ntask_id: '77'\n");
+        assert_eq!(
+            yaml,
+            "operation: delete\nissue_count: 3\nsubtask_count: 0\ntask_id: '77'\n"
+        );
     }
 
     #[tokio::test]
@@ -1788,7 +1817,10 @@ mod tests {
         mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
         params.expected_issue_count = Some(3);
         let yaml = bulk_delete_yaml(&client, &params, None).await.unwrap();
-        assert_eq!(yaml, "operation: delete\nissue_count: 3\ntask_id: '77'\n");
+        assert_eq!(
+            yaml,
+            "operation: delete\nissue_count: 3\nsubtask_count: 1\ntask_id: '77'\n"
+        );
     }
 
     #[tokio::test]
@@ -1808,6 +1840,9 @@ mod tests {
         assert!(format!("{err:#}").contains("sub-tasks"), "{err:#}");
     }
 
+    /// A confirmed delete reports the sub-tasks that go with the issues, while
+    /// the task Jira reports when waited for counts the selected issues only
+    /// (#397).
     #[tokio::test]
     async fn delete_submits_the_keys_and_waits() {
         let server = MockServer::start().await;
@@ -1823,18 +1858,71 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        mount_subtasks(&server, &["P-1", "P-2"], &[]).await;
-        mount_queue(&server, false).await;
+        mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/queue/77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "taskId": "77", "status": "COMPLETE", "progressPercent": 100,
+                "totalIssueCount": 2, "processedAccessibleIssues": [],
+                "failedAccessibleIssues": {}, "invalidOrInaccessibleIssueCount": 0,
+            })))
+            .mount(&server)
+            .await;
         let client = mock_client(&server.uri());
         let mut params = delete_params(true, false);
         params.wait = true;
         let yaml = bulk_delete_yaml(&client, &params, FAST).await.unwrap();
-        assert!(
-            yaml.starts_with("operation: delete\nissue_count: 2\ntask_id: '77'\n"),
-            "{yaml}"
+        assert_eq!(
+            yaml,
+            "operation: delete\n\
+             issue_count: 3\n\
+             subtask_count: 1\n\
+             task_id: '77'\n\
+             progress:\n  \
+               task_id: '77'\n  \
+               status: COMPLETE\n  \
+               progress_percent: 100\n  \
+               total_issue_count: 2\n  \
+               processed_issue_ids: []\n  \
+               invalid_or_inaccessible_issue_count: 0\n"
         );
-        assert!(yaml.contains("status: COMPLETE"), "{yaml}");
-        assert!(!yaml.contains("failure"), "{yaml}");
+    }
+
+    /// The delete and status descriptions say that Jira's
+    /// `total_issue_count` leaves out the sub-tasks a delete removes, so a
+    /// caller comparing it with `issue_count` does not read a complete delete
+    /// as partial (#397).
+    #[test]
+    fn delete_and_status_descriptions_explain_the_two_counts() {
+        let server = JiraiyaServer::new();
+        let description = |name: &str| {
+            server
+                .tool_router
+                .get(name)
+                .unwrap()
+                .description
+                .as_deref()
+                .unwrap()
+                .to_owned()
+        };
+        let delete = description("jira_bulk_delete");
+        for text in [
+            "Returns YAML {operation, issue_count, subtask_count, task_id}",
+            "`issue_count` again counts the issues and their sub-tasks",
+            "Jira's `progress.total_issue_count` counts the selected issues only and leaves \
+             the sub-tasks out, so a complete delete reports it `subtask_count` lower.",
+        ] {
+            assert!(delete.contains(text), "{text:?} not in {delete:?}");
+        }
+        let status = description("jira_bulk_status");
+        assert!(
+            status.contains(
+                "For a `jira_bulk_delete` task, `total_issue_count` is Jira's count of the \
+                 selected issues only: it leaves out the sub-tasks deleted with them, which \
+                 that call's `issue_count` includes."
+            ),
+            "{status:?}"
+        );
     }
 
     #[tokio::test]

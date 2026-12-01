@@ -45,12 +45,20 @@ pub enum BulkSubcommands {
     /// Lists the fields a set of issues can be bulk edited in (mirrors the `jira_bulk_fields` MCP tool).
     Fields(FieldsCommand),
     /// Deletes many issues at once, permanently (mirrors the `jira_bulk_delete` MCP tool).
+    ///
+    /// The sub-tasks of the selected issues are deleted with them, and the
+    /// prompt and `--dry-run` count them. The result `--wait` prints is Jira's
+    /// task, which counts the selected issues only and leaves the sub-tasks
+    /// out, as `jira bulk status` does.
     Delete(DeleteCommand),
     /// Watches many issues at once (mirrors the `jira_bulk_watch` MCP tool).
     Watch(WatchCommand),
     /// Stops watching many issues at once (mirrors the `jira_bulk_unwatch` MCP tool).
     Unwatch(UnwatchCommand),
     /// Shows the progress or result of a bulk task (mirrors the `jira_bulk_status` MCP tool).
+    ///
+    /// The issue count is Jira's. For a bulk delete it counts the selected
+    /// issues only, and leaves out the sub-tasks deleted with them.
     Status(StatusCommand),
     /// Creates issues and links from a YAML or JSON file (mirrors the `jira_bulk_create` MCP tool).
     Create(CreateCommand),
@@ -989,6 +997,39 @@ pub(crate) mod tests {
         interval: Duration::from_millis(5),
         timeout: Duration::from_secs(5),
     };
+
+    /// `--help` for `jira bulk delete` and `jira bulk status` says that the
+    /// count `--wait` and `status` print is Jira's, which leaves out the
+    /// sub-tasks a delete removes (#397).
+    #[test]
+    fn delete_and_status_help_say_jiras_count_leaves_subtasks_out() {
+        use clap::CommandFactory;
+        let mut bulk = BulkCommand::command();
+        let mut long_help = |name: &str| {
+            let help = bulk
+                .find_subcommand_mut(name)
+                .unwrap()
+                .render_long_help()
+                .to_string();
+            help.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let delete = long_help("delete");
+        assert!(
+            delete.contains(
+                "The result `--wait` prints is Jira's task, which counts the selected issues \
+                 only and leaves the sub-tasks out, as `jira bulk status` does."
+            ),
+            "{delete}"
+        );
+        let status = long_help("status");
+        assert!(
+            status.contains(
+                "For a bulk delete it counts the selected issues only, and leaves out the \
+                 sub-tasks deleted with them."
+            ),
+            "{status}"
+        );
+    }
 
     pub(crate) fn selection(keys: &[&str]) -> IssueSelectionArgs {
         IssueSelectionArgs {

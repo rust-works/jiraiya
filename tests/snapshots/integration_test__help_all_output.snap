@@ -2036,7 +2036,7 @@ Options:
       --wait       Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
       --force      Skips the confirmation prompt
       --dry-run    Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
-  -h, --help       Print help
+  -h, --help       Print help (see more with '--help')
 
 
 ================================================================================
