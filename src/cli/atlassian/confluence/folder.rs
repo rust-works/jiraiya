@@ -115,11 +115,11 @@ fn write_create_dry_run(new: &NewFolder, writer: &mut (dyn Write + Send)) -> Res
         Some(parent) => format!("  Parent ID:  {parent}"),
         None => "  Parent:     the space's home page".to_string(),
     };
-    let body = serde_json::to_string_pretty(&new.body())?;
+    let body = terminal::json(&serde_json::to_string_pretty(&new.body())?);
     let lines = [
         "Dry run — would create folder:".to_string(),
         format!("  Space:      {} (ID {})", new.space_key, new.space_id),
-        format!("  Title:      {}", new.title),
+        format!("  Title:      {}", terminal::line(&new.title)),
         parent,
         String::new(),
         format!("POST {}", NewFolder::PATH),
@@ -287,7 +287,7 @@ impl RestoreFolderCommand {
                 }
             })?;
             let title = terminal::line(&restore.folder.title);
-            let body = serde_json::to_string_pretty(&restore.body())?;
+            let body = terminal::json(&serde_json::to_string_pretty(&restore.body())?);
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
                     prompt: &format!(

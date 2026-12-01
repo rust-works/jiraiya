@@ -302,7 +302,9 @@ fn render_changelog(key: &str, entries: &[JiraChangelogEntry]) -> String {
         text.push_str(&format!("  {timestamp} by {author}\n"));
         for item in &entry.items {
             let field = terminal::line(&item.field);
-            text.push_str(&format!("    {field} {}\n", format_change(item)));
+            // The later lines of a long value stay under their field.
+            let change = terminal::indented(&format_change(item), 6);
+            text.push_str(&format!("    {field} {change}\n"));
         }
     }
     text
@@ -985,5 +987,20 @@ mod tests {
         };
         assert_eq!(cmd.keys, "PROJ-1,PROJ-2");
         assert_eq!(cmd.limit, 50);
+    }
+
+    #[test]
+    fn render_changelog_keeps_a_long_value_under_its_field() {
+        let forged = "x\r\n  2026-01-01T00:00:00 by Admin\u{1b}[2J";
+        let entry = sample_entry(
+            "1",
+            "A\nUser",
+            vec![sample_item("description", Some("old"), Some(forged))],
+        );
+        assert_eq!(
+            render_changelog("PROJ-1", &[entry]),
+            "PROJ-1:\n  2026-04-01T10:00:00 by A User\n    description old → x\n      \
+             \x20 2026-01-01T00:00:00 by Admin[2J\n"
+        );
     }
 }

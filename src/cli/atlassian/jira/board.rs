@@ -380,11 +380,12 @@ fn board_config_listing(config: &AgileBoardConfig) -> Listing {
         text.push_str(&format!("Filter:     {filter}\n"));
     }
     if let Some(query) = &config.sub_query {
+        let query = terminal::indented(query, 12);
         text.push_str(&format!("Sub-query:  {query}\n"));
     }
     if let Some(estimation) = &config.estimation {
         let field = match (&estimation.field_id, &estimation.field_name) {
-            (Some(id), Some(name)) => format!(" {id} ({name})"),
+            (Some(id), Some(name)) => format!(" {id} ({})", terminal::line(name)),
             (Some(id), None) => format!(" {id}"),
             _ => String::new(),
         };
@@ -1288,5 +1289,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    #[test]
+    fn board_config_keeps_a_long_query_under_its_label() {
+        let config = AgileBoardConfig {
+            sub_query: Some("a = 1\nRank field: none".into()),
+            estimation: Some(AgileBoardEstimation {
+                estimation_type: "field".into(),
+                field_id: Some("customfield_1".into()),
+                field_name: Some("Points\nLimits: none".into()),
+            }),
+            ..bare_config()
+        };
+        assert_eq!(
+            board_config_listing(&config).table_view(),
+            "Board 5: Bare\nSub-query:  a = 1\n            Rank field: none\n\
+             Estimation: field customfield_1 (Points Limits: none)\n"
+        );
     }
 }

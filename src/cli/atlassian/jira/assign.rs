@@ -60,6 +60,7 @@ pub(crate) async fn run_assign(
         let path = client.assign_issue_path(key)?;
         let body = serde_json::to_string_pretty(&assignment.body())
             .context("Failed to render the request")?;
+        let body = terminal::json(&body);
         safe_writeln!(
             writer,
             "Would {}.\n\nPUT {path}\n{body}",

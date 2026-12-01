@@ -227,10 +227,9 @@ fn space_text(d: &ConfluenceSpaceDetails) -> String {
     };
     text.push_str(&format!("{:<13}{labels}\n", "Labels:"));
     // A description of several lines keeps them under its first.
-    let description = d
-        .description
-        .as_deref()
-        .unwrap_or("-")
+    // Sanitised first, since that makes a lone CR a line break too.
+    let description = terminal::block(d.description.as_deref().unwrap_or("-"));
+    let description = description
         .lines()
         .collect::<Vec<_>>()
         .join(&format!("\n{:13}", ""));
@@ -1105,5 +1104,19 @@ mod tests {
             output: OutputFormat::Yaml,
         };
         assert!(cmd.execute().await.is_err());
+    }
+
+    #[test]
+    fn space_text_keeps_a_long_value_under_its_label() {
+        let mut details = sample_details();
+        details.space.name = "ENG\nStatus: gone".to_string();
+        details.description = Some("x\rPermitted operations:".to_string());
+        details.operations = None;
+        let text = written(&details);
+        assert!(text.contains("Name:        ENG Status: gone\n"), "{text}");
+        assert!(
+            text.ends_with("Description: x\n             Permitted operations:\n"),
+            "{text}"
+        );
     }
 }

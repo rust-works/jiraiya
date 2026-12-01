@@ -379,6 +379,7 @@ fn sprint_listing(sprint: &AgileSprint) -> Listing {
     text.push_str(&format!("Start: {}\n", start.unwrap_or("-")));
     text.push_str(&format!("End:   {}\n", end.unwrap_or("-")));
     if let Some(goal) = goal {
+        let goal = terminal::indented(goal, 7);
         text.push_str(&format!("Goal:  {goal}\n"));
     }
     let id = sprint.id.to_string();
@@ -1433,5 +1434,17 @@ mod tests {
         add(" PROJ-1, PROJ-2 ,").execute().await.unwrap();
         let err = add(" , ").execute().await.unwrap_err();
         assert!(err.to_string().contains("No issues given"), "{err}");
+    }
+
+    #[test]
+    fn sprint_listing_keeps_a_long_goal_under_its_label() {
+        let goal = Some("x\rState: closed");
+        let sprint = sample_sprint(5, "S\nState: closed", "active", None, None, goal);
+        let text = sprint_listing(&sprint).table_view();
+        assert!(
+            text.starts_with("Sprint 5: S State: closed\nState: active\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("Goal:  x\n       State: closed\n"), "{text}");
     }
 }

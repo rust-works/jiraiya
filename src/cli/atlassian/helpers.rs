@@ -199,10 +199,8 @@ fn print_adf_and_validation(adf: &AdfDocument, source: Option<&str>) -> Result<(
     // (issue rust-works/jiraiya#312).
     let mut adf = adf.clone();
     fill_missing_local_ids(&mut adf);
-    safe_println!(
-        "\nADF output:\n{}",
-        serde_json::to_string_pretty(&adf).context("Failed to serialize ADF")?
-    );
+    let json = serde_json::to_string_pretty(&adf).context("Failed to serialize ADF")?;
+    safe_println!("\nADF output:\n{}", terminal::json(&json));
 
     match validate_with_source(&adf, source) {
         Ok(()) => {
@@ -266,10 +264,9 @@ impl FieldPreview<'_> {
             Self::Resolved(fields) => {
                 if !fields.is_empty() {
                     out.push_str("Fields to send:\n");
-                    out.push_str(
-                        &serde_json::to_string_pretty(fields)
-                            .context("Failed to serialize fields")?,
-                    );
+                    let json = serde_json::to_string_pretty(fields)
+                        .context("Failed to serialize fields")?;
+                    out.push_str(&terminal::json(&json));
                     out.push('\n');
                 }
             }
@@ -324,10 +321,10 @@ pub fn print_create_dry_run(
     }
     fields.print()?;
     match adf {
-        Some(adf) => safe_println!(
-            "\nADF body:\n{}",
-            serde_json::to_string_pretty(adf).context("Failed to serialize ADF")?
-        ),
+        Some(adf) => {
+            let json = serde_json::to_string_pretty(adf).context("Failed to serialize ADF")?;
+            safe_println!("\nADF body:\n{}", terminal::json(&json));
+        }
         None => println!("\nADF body: none (the description is set as a field)"),
     }
     Ok(())

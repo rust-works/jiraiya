@@ -146,7 +146,7 @@ fn project_listing(project: &JiraProjectDetails) -> Listing {
         // and only the description may have them.
         let value = value.unwrap_or("-");
         let value = if label == "Description" {
-            terminal::block(value).replace('\n', &format!("\n{:13}", ""))
+            terminal::indented(value, 13)
         } else {
             terminal::line(value)
         };
