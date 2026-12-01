@@ -2439,6 +2439,13 @@ jiraiya confluence comment reopen 555
   reply or a footer comment is refused.
 - `edit --expected-version N` fails if the comment changed since you read that
   version (shown by `comment list -o yaml`).
+- `add`, `add-inline`, `reply` and `edit` refuse a body holding media whose
+  attachment Confluence cannot find, read as `id=UNKNOWN_MEDIA_ID` (an
+  attachment in the trash, say), before any request: Confluence would store each
+  as `UNKNOWN_ATTACHMENT`. Restore the attachment and read the body again, or
+  remove the media. `--unlink-media` sends the body anyway. `resolve` and
+  `reopen` send no body, so they leave a comment's media as they are. See
+  [media Confluence cannot find](specs/jfm.md#media-confluence-cannot-find).
 
 Edits to a page can leave an inline comment's anchor behind. `audit` reports
 anchors that drifted, and `reanchor` moves one (`--blog` for a blog post's).

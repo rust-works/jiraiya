@@ -505,12 +505,24 @@ page should show can be uploaded to it once it exists, and added with a write.
 warning. A create from a template (`create --template`, `template_id`) checks the
 template body once it is read, before anything is created.
 
+A comment body is checked too (`confluence comment add`, `add-inline`, `reply`
+and `edit`, and their MCP tools), before any request, since Confluence stores
+such media in a comment the same way. A new comment or reply would hold a broken
+reference: restore the attachment, if it is one of the page commented on, and
+read the body again, or remove the media. An edit would lose the reference the
+comment has: restore the attachment and list the comments again, or remove the
+media. `--unlink-media` (`unlink_media: true` over MCP) sends the body anyway,
+with a warning. `confluence comment resolve` and `reopen` change only the status
+and send no body, so a comment's media stay as they are.
+
 A raw ADF body (`--format adf`) is checked the same way. Confluence's ADF gives
 an inline file whose attachment it cannot find a `__fileName`, and Confluence
 keeps that name when the node is written back, but as an attachment of the page
-written or created: the ADF does not say which page the attachment is on, so a
-reference to another page's attachment would point at this page instead. Such a
-node is refused too.
+written or created (for a comment, the page commented on): the ADF does not say
+which page the attachment is on, so a reference to another page's attachment
+would point at this page instead. Such a node is refused too. A `__fileName` of
+`UNKNOWN_ATTACHMENT`, which a comment can read back once the reference is lost,
+names no file, and the refusal does not give it as a name.
 
 #### Inline Comments
 
@@ -1717,7 +1729,7 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
   may be (Jira's is). Without them Confluence stores the media as
   `UNKNOWN_MEDIA_ID` and Jira refuses the write. Media read as
   `id=UNKNOWN_MEDIA_ID` name an attachment Confluence cannot find, and a write
-  or create of a page or blog post holding them is refused (see
+  or create of a page or blog post, or a comment, holding them is refused (see
   [Media Confluence Cannot Find](#media-confluence-cannot-find))
 - A card URL that the brackets cannot hold, one with an unmatched bracket, a
   backslash or a backtick, goes in an attribute: `:card[]{url="..."}`
