@@ -347,6 +347,31 @@ the body is written. A dry run reads the page, and the space's titles when the
 title changes, and reports the same errors as the write; without credentials it
 only checks the input.
 
+#### Media Confluence Cannot Find
+
+When Confluence cannot find the attachment an image or an inline file names
+(the attachment is in the trash, has been deleted, or is on a page the reader
+cannot view), it reads the media as `id=UNKNOWN_MEDIA_ID` with an empty
+`collection`:
+
+```markdown
+See :media-inline[]{id=UNKNOWN_MEDIA_ID collection=} here.
+
+![](){type=file id=UNKNOWN_MEDIA_ID collection=}
+```
+
+Nothing in that says which attachment it was, and writing it back makes
+Confluence store the media as `<ri:attachment ri:filename="UNKNOWN_ATTACHMENT">`:
+the reference is lost, so restoring the attachment no longer brings the media
+back. A write whose body holds such media (as JFM or ADF) is therefore refused,
+dry run included, before any request, naming the media. Restore the
+attachment (from the space's trash) and read the page again, or remove the
+media from the document. `--unlink-media` (`unlink_media: true` over MCP)
+writes it anyway, with a warning. `confluence edit` has no such flag: quit,
+and write the kept document with `confluence write --unlink-media`.
+`confluence comment reanchor` refuses such a page too, as it writes its body
+back.
+
 #### Inline Comments
 
 An inline comment is anchored to the text that bears its `annotation` mark,
@@ -1385,7 +1410,10 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
 - An image (`media`) of type `file` or `link`, and inline media of any type but
   `external`, needs an `id`, which must not be empty, and a `collection`, which
   may be (Jira's is). Without them Confluence stores the media as
-  `UNKNOWN_MEDIA_ID` and Jira refuses the write
+  `UNKNOWN_MEDIA_ID` and Jira refuses the write. Media read as
+  `id=UNKNOWN_MEDIA_ID` name an attachment Confluence cannot find, and a write
+  of them is refused (see
+  [Media Confluence Cannot Find](#media-confluence-cannot-find))
 - A card URL that the brackets cannot hold, one with an unmatched bracket, a
   backslash or a backtick, goes in an attribute: `:card[]{url="..."}`
 
