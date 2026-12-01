@@ -1,8 +1,19 @@
+<!-- The mascot is centred above the title on narrow screens and floated
+     beside the introduction on wide ones. At the other width each copy shows
+     docs/images/blank.svg, an image a fraction of a pixel tall. Renderers
+     that ignore <picture> show only the floated copy. -->
+<p align="center"><picture>
+  <source media="(max-width: 600px)" srcset="docs/images/jiraiya.svg">
+  <img src="docs/images/blank.svg" width="200" alt="">
+</picture></p>
+
 # jiraiya
 
-<img src="docs/images/jiraiya.svg" align="right" width="160" alt="The kanji 油 (abura, oil) brushed on Jiraiya's toad-summoning scroll, with a toad beside it, in ukiyo-e style">
-
 [![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD%203--Clause-blue.svg)](LICENSE)
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/images/blank.svg">
+  <img src="docs/images/jiraiya.svg" align="right" width="160" alt="The kanji 油 (abura, oil) brushed on Jiraiya's toad-summoning scroll, with a toad beside it, in ukiyo-e style">
+</picture>
 
 jiraiya is a command-line tool and an MCP server for Jira and Confluence. It
 reads and writes issues, pages and comments as **JFM** (JIRA-Flavored
