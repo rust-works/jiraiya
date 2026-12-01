@@ -1207,9 +1207,9 @@ impl<'a> MarkdownParser<'a> {
                 continue;
             }
             let line = lines[i];
-            if let Some((col_d, _)) = try_parse_container_open(line) {
+            if let Some((col_d, colons)) = try_parse_container_open(line) {
                 if col_d.name == "column" && depth == 0 {
-                    report_ignored_directive_attrs(&col_d, line.trim(), 3, &COLUMN_READS);
+                    report_ignored_directive_attrs(&col_d, line.trim(), colons, &COLUMN_READS);
                     // Flush previous column
                     if in_column {
                         let col_text = current_column_lines.join("\n");
@@ -1591,6 +1591,7 @@ impl<'a> MarkdownParser<'a> {
                     let (table_attrs, marks) = table_attrs_and_marks(&attrs);
                     let has_attrs = table_attrs != serde_json::json!({});
                     if has_attrs || !marks.is_empty() {
+                        report_ignored_attrs(&attrs, next, &TABLE_READS);
                         table.attrs = has_attrs.then_some(table_attrs);
                         table.marks = (!marks.is_empty()).then_some(marks);
                         self.advance(); // consume the attrs line
@@ -1782,12 +1783,13 @@ fn build_cell_attrs(attrs: &crate::atlassian::attrs::Attrs) -> serde_json::Value
             adf["rowspan"] = n;
         }
     }
+    // The widths are read only if each is a number.
     if let Some(colwidth) = attrs.get("colwidth") {
-        let widths: Vec<serde_json::Value> = colwidth
+        let widths: Option<Vec<serde_json::Value>> = colwidth
             .split(',')
-            .filter_map(|s| parse_numeric_attr(s.trim()))
+            .map(|s| parse_numeric_attr(s.trim()))
             .collect();
-        if !widths.is_empty() {
+        if let Some(widths) = widths {
             adf["colwidth"] = serde_json::Value::Array(widths);
         }
     }
@@ -1803,12 +1805,11 @@ fn build_cell_attrs(attrs: &crate::atlassian::attrs::Attrs) -> serde_json::Value
 fn build_border_marks(attrs: &crate::atlassian::attrs::Attrs) -> Vec<AdfMark> {
     let mut marks = Vec::new();
     let border_color = attrs.get("border-color");
-    let border_size = attrs.get("border-size");
+    // A size that is not a number is not read.
+    let border_size = attrs.get("border-size").and_then(parse_numeric_attr);
     if border_color.is_some() || border_size.is_some() {
         let color = border_color.unwrap_or("#000000");
-        let size = border_size
-            .and_then(parse_numeric_attr)
-            .unwrap_or_else(|| serde_json::json!(1));
+        let size = border_size.unwrap_or_else(|| serde_json::json!(1));
         let mut mark = AdfMark::border(color, 1);
         if let Some(ref mut mark_attrs) = mark.attrs {
             mark_attrs["size"] = size;
@@ -3105,9 +3106,9 @@ struct AttrsRead {
     /// reads, given all its attributes.
     values_read: fn(&Attrs, &str) -> usize,
     /// How it reads the key `name`, one of `names`, when it cannot use the
-    /// value written for it, as in "it reads `name` only as a number"; `None`
-    /// when it can use the value.
-    unusable: fn(&str, &str) -> Option<&'static str>,
+    /// value written for it among all its attributes, as in "it reads `name`
+    /// only as a number"; `None` when it can use the value.
+    unusable: fn(&Attrs, &str, &str) -> Option<&'static str>,
     /// Where the author can write an attribute, given as its name and whether
     /// it is a flag, that this form does not read but another form does.
     elsewhere: fn(&str, bool) -> Option<&'static str>,
@@ -3123,7 +3124,7 @@ impl AttrsRead {
             flags: &[],
             keyed_flags: &[],
             values_read: |_, _| 1,
-            unusable: |_, _| None,
+            unusable: |_, _, _| None,
             elsewhere: |_, _| None,
         }
     }
@@ -3195,7 +3196,7 @@ fn unless_number(value: &str) -> Option<&'static str> {
 /// How a cell reads `name` if it cannot use `value` for it: the spans and
 /// border size are numbers, and the column widths numbers separated by
 /// commas ([`build_cell_attrs`], [`build_border_marks`]).
-fn cell_value_unusable(name: &str, value: &str) -> Option<&'static str> {
+fn cell_value_unusable(_: &Attrs, name: &str, value: &str) -> Option<&'static str> {
     match name {
         "colspan" | "rowspan" | "border-size" => unless_number(value),
         "colwidth" => value
@@ -3238,16 +3239,19 @@ const DIRECTIVE_CELL_READS: AttrsRead = AttrsRead {
 const TABLE_READS: AttrsRead = AttrsRead {
     flags: &["numbered"],
     keyed_flags: &["numbered"],
-    // `numbered` written as a flag is read before `numbered=…`, and a
-    // fragment's name only with its `localId`.
+    // `numbered` written as a flag is read before `numbered=…`.
     values_read: |attrs, name| match name {
         "numbered" if attrs.has_flag("numbered") => 0,
-        "fragmentName" => attrs.get_all("fragmentLocalId").len().min(1),
         _ => 1,
     },
-    unusable: |name, value| match name {
+    unusable: |attrs, name, value| match name {
         "width" => unless_number(value),
         "numbered" => (value != "false").then_some("as a flag or as `numbered=false`"),
+        // A fragment's name is read only with its `localId`.
+        "fragmentName" => attrs
+            .get("fragmentLocalId")
+            .is_none()
+            .then_some("with a `fragmentLocalId`"),
         _ => None,
     },
     ..AttrsRead::keys(
@@ -3283,7 +3287,7 @@ const DECISIONS_READS: AttrsRead = AttrsRead::keys("decision list", &[]);
 
 /// What a `:::column` reads ([`pass_through_column_attrs`]).
 const COLUMN_READS: AttrsRead = AttrsRead {
-    unusable: |name, value| match name {
+    unusable: |_, name, value| match name {
         "width" => unless_number(value),
         _ => None,
     },
@@ -3394,7 +3398,7 @@ fn report_ignored_attrs(attrs: &Attrs, written: &str, read: &AttrsRead) {
         };
         for (i, value) in values.into_iter().enumerate() {
             let unusable = if i < values_read {
-                match (read.unusable)(name, value) {
+                match (read.unusable)(attrs, name, value) {
                     Some(how) => Some(how),
                     None => continue,
                 }
@@ -3429,6 +3433,14 @@ fn report_ignored_attr(
         message.push_str(&format!("reads `{name}` only {how}"));
     } else if read.reads(name, flag) {
         message.push_str(&format!("has more `{name}` values than it reads"));
+    } else if read.reads(name, !flag) {
+        // Written as a flag where it reads a key, or the other way round.
+        let how = if flag {
+            format!("as `{name}=…`")
+        } else {
+            "as a flag".to_string()
+        };
+        message.push_str(&format!("reads `{name}` only {how}"));
     } else if read.names.is_empty() {
         message.push_str("reads no attributes");
     } else {
@@ -7385,11 +7397,13 @@ mod tests {
             .content
             .as_ref()
             .unwrap()[1];
-        // The width that is a number is kept.
+        // A `colwidth` with a width that is not a number, and a border size
+        // that is not one, are not read at all.
         assert_eq!(
             cell.attrs,
-            Some(serde_json::json!({"background": "#ffffff", "colwidth": [100]}))
+            Some(serde_json::json!({"background": "#ffffff"}))
         );
+        assert_eq!(cell.marks, None);
         let reads = "`bg`, `colspan`, `rowspan`, `colwidth`, `localId`, `valign`, \
                      `border-color` and `border-size`";
         assert_eq!(
@@ -7462,7 +7476,9 @@ mod tests {
             warnings,
             [
                 format!("Ignored `foo=1` on the panel `{panel}`, which reads only {panel_reads}"),
-                format!("Ignored `icon` on the panel `{panel}`, which reads only {panel_reads}"),
+                format!(
+                    "Ignored `icon` on the panel `{panel}`, which reads `icon` only as `icon=…`"
+                ),
                 // A key's values are reported together, where it is first written.
                 "Ignored `title=U` on the expand `:::expand{title=T bar=2 title=U}`, which has \
                  more `title` values than it reads"
@@ -7540,9 +7556,36 @@ mod tests {
                         "fragmentName=n",
                         "table",
                         "::::table{numbered numbered=false fragmentName=n}",
-                        "has more `fragmentName` values than it reads",
+                        "reads `fragmentName` only with a `fragmentLocalId`",
                     ),
                 ],
+            ),
+            (
+                "| a |\n|---|\n| b |\n{layout=wide width=wide foo=1}",
+                &[
+                    (
+                        "width=wide",
+                        "table",
+                        "{layout=wide width=wide foo=1}",
+                        "reads `width` only as a number",
+                    ),
+                    (
+                        "foo=1",
+                        "table",
+                        "{layout=wide width=wide foo=1}",
+                        "reads only `layout`, `width`, `numbered`, `displayMode`, `localId`, \
+                         `fragmentLocalId` and `fragmentName`",
+                    ),
+                ],
+            ),
+            (
+                ":span[x]{color=#ff0000 sub=1}",
+                &[(
+                    "sub=1",
+                    "span",
+                    ":span[x]{color=#ff0000 sub=1}",
+                    "reads `sub` only as a flag",
+                )],
             ),
             (
                 "![a](https://example.com/a.png)\n:::caption{bar}\nc\n:::",
