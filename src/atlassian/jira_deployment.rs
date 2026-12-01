@@ -1139,7 +1139,7 @@ mod tests {
     #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn an_mcp_bulk_dry_run_is_refused_with_a_pat() {
-        use crate::mcp::jira_bulk_tools::{bulk_watch_yaml, BulkWatchParams};
+        use crate::mcp::jira_bulk_tools::{bulk_watch_yaml, BulkWatchParams, Wait};
         let s = MockServer::start().await;
         let params = BulkWatchParams {
             keys: vec!["PROJ-1".to_string()],
@@ -1147,14 +1147,14 @@ mod tests {
             wait: false,
             dry_run: true,
         };
-        let err = bulk_watch_yaml(&pat(&s), BulkOperation::Watch, &params, None)
+        let err = bulk_watch_yaml(&pat(&s), BulkOperation::Watch, &params, Wait::default())
             .await
             .unwrap_err();
         assert_eq!(
             err.downcast_ref::<ServerDcUnsupported>().map(|e| e.gap),
             Some(ServerDcGap::CloudOnly)
         );
-        let yaml = bulk_watch_yaml(&cloud(&s), BulkOperation::Watch, &params, None)
+        let yaml = bulk_watch_yaml(&cloud(&s), BulkOperation::Watch, &params, Wait::default())
             .await
             .unwrap();
         assert!(yaml.contains("/rest/api/3/bulk/issues/watch"), "{yaml}");
