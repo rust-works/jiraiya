@@ -539,9 +539,28 @@ body is read only when the current body has an `annotation` mark.
 document, and `--all-fields` adds every field that has a value. Rich-text values
 become sections after the description; the rest go in `custom_fields:`, keyed by
 field name, or by ID when several fields share a name. An option reads as its
-value, a user as their display name and account ID (below), and an issue (an
-issue-link field) as its key. The parent is always read, as the `parent`
-frontmatter key, and never appears in `custom_fields:`.
+value, a user as their display name and account ID (below), an issue (an
+issue-link field) as its key, and each component or version in a list as its
+name (below). The parent is always read, as the `parent` frontmatter key, and
+never appears in `custom_fields:`.
+
+Components, Fix versions, Affects versions and multi-version pickers read as
+lists of names. An archived version keeps its ID beside its name, since the
+screen that is written to may leave it out:
+
+```yaml
+custom_fields:
+  Components:
+  - Backend
+  - API
+  Fix versions:
+  - name: '0.9'              # archived
+    id: '10100'
+  - '1.0'
+```
+
+A document read before these lists gave names holds each whole object (`self`,
+`id`, `name`, ...). It is still taken on a write and a create.
 
 A user picker reads as a mapping of the person's display name (`name`) and
 account ID (`account_id`), and a multi-user picker as a list of them:
@@ -564,7 +583,9 @@ A name is matched against the site's field names, exactly before ignoring case.
 A name that matches several fields, or none, is an error; pass the ID instead.
 
 The document can be written back as it is: values that have not changed are not
-sent, including those of read-only fields such as comments. A user value with an
+sent, including those of read-only fields such as comments. A components or
+versions list is unchanged when it names what the issue holds: in another order,
+by IDs, or as an older read wrote it. A user value with an
 `account_id` is compared by that ID alone, and its `name` is ignored, so a display
 name that changed in Jira since the read is not a change. Text alone (see
 [Setting User Fields](#setting-user-fields)) matches the account ID or the
@@ -640,8 +661,33 @@ A name the screen does not list is refused before anything is sent, with the
 versions it does list. Two versions of the same name need the ID. An all-digit
 ID the screen does not list is sent as written, for Jira to judge, since the
 screen can leave out archived versions. `null` or an empty value clears the
-field. A multi-version picker (a list of versions) takes names, as the Fix
-versions field does.
+field. A multi-version picker takes a list of versions, as the Fix versions
+field does ([below](#setting-components-and-versions)).
+
+### Setting Components and Versions
+
+Components, Fix versions, Affects versions and multi-version pickers are lists,
+in a document written back or created from, and with `--set-field` or the MCP
+field maps. Each element is looked up on its own as a
+[version picker](#setting-version-pickers)'s value is, among the components or
+versions the screen offers, and the list is sent as `[{"id": ...}, ...]`. An
+element can be a name, an ID, or a mapping with an `id` or a `name`, such as an
+archived version as a read gives it, or the whole object from an older read.
+
+```yaml
+custom_fields:
+  Components: [Backend, '10002']
+```
+
+```bash
+jiraiya jira write PROJ-123 --no-content --set-field "Fix versions=1.0,2.0"
+```
+
+The list replaces the field's values; `[]`, `null` or an empty value empties it.
+A name the screen does not list is refused before anything is sent, as is a name
+two of them share and an empty element. When the screen lists none at all, only
+IDs are taken. A document created in another project therefore needs
+components and versions of the same names there; remove the ones it lacks.
 
 ### Writing a JIRA Document Back
 
