@@ -699,12 +699,13 @@ fn flatten_attrs(path: &str, value: &serde_json::Value, out: &mut BTreeMap<Strin
 
 /// Whether the attribute `key` under `path` is one Confluence fills in, and
 /// rewrites on saves that change nothing: `localId`, and the identifiers of a
-/// macro and of the content holding it. The attributes JFM does not carry
-/// either ([`is_editor_attr`]), which Confluence adds to the body it returns
-/// for a stored version, are left out too.
+/// macro and of the content holding it. The attributes of a node or mark
+/// that JFM does not carry either ([`is_editor_attr`]), which Confluence adds
+/// to the body it returns for a stored version, are left out too; a key under
+/// another, such as a macro's `__bodyContent` parameter, is content.
 fn is_assigned_by_confluence(path: &str, key: &str) -> bool {
     key == "localId"
-        || is_editor_attr(key)
+        || (path.is_empty() && is_editor_attr(key))
         || (key == "macroId" && path.ends_with("macroMetadata"))
         || (key == "_parentId" && path.ends_with("macroParams"))
 }
@@ -2299,7 +2300,7 @@ mod tests {
         assert_eq!(diff.sections[0].change, ChangeKind::Unchanged);
     }
 
-    // ── Attributes of a stored version (issue #491) ───────────────
+    // ── Attributes of a stored version (rust-works/jiraiya#491) ───
 
     fn adf(value: serde_json::Value) -> AdfDocument {
         serde_json::from_value(value).unwrap()
@@ -2415,6 +2416,33 @@ mod tests {
                 "{changes:?}"
             );
         }
+    }
+
+    /// A macro's parameters are its content, whatever their names: a
+    /// plain-text macro keeps its body in `__bodyContent`.
+    #[test]
+    fn a_macro_parameter_named_like_an_editor_attribute_is_content() {
+        let html = |body: &str| {
+            node(json!({"type": "extension", "attrs": {
+                "extensionKey": "html",
+                "extensionType": "com.atlassian.confluence.macro.core",
+                "parameters": {"macroParams": {"__bodyContent": {"value": body}}}
+            }}))
+        };
+        let diff = diff_documents(
+            &doc(vec![html("<b>old</b>")]),
+            &doc(vec![html("<b>new</b>")]),
+            &DiffOptions::default(),
+        );
+        assert_eq!(diff.sections[0].change, ChangeKind::Modified);
+        assert_eq!(diff.stats.blocks_reformatted, 1);
+        let NodeDelta::Formatting(f) = &diff.sections[0].deltas[0] else {
+            panic!("{:?}", diff.sections[0].deltas);
+        };
+        assert_eq!(
+            f.changes,
+            ["extension parameters.macroParams.__bodyContent.value: \"<b>old</b>\" → \"<b>new</b>\""]
+        );
     }
 
     #[test]

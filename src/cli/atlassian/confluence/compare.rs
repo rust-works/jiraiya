@@ -822,7 +822,7 @@ mod tests {
         mount_space(server).await;
     }
 
-    /// Issue #491: the attributes Confluence adds to a stored version's body
+    /// Issue rust-works/jiraiya#491: the attributes Confluence adds to a stored version's body
     /// are not reported as formatting changes, here or in a drill-in.
     #[tokio::test]
     async fn run_compare_reports_only_the_edit_since_a_stored_version() {
@@ -856,7 +856,7 @@ mod tests {
         assert!(!text.contains("__"), "{text}");
     }
 
-    /// Issue #491: comparing the title alone does not count the body's changes.
+    /// Issue rust-works/jiraiya#491: comparing the title alone does not count the body's changes.
     #[tokio::test]
     async fn run_compare_of_the_title_alone_counts_no_body_changes() {
         let (server, api) = setup_api().await;

@@ -1162,7 +1162,8 @@ pub struct ConfluenceCompareParams {
     /// Top-level fields to include. Comma-separated. Accepted values:
     /// `"body"`, `"title"`, `"metadata"`. Defaults to
     /// `"body,title,metadata"`. Labels have no history to compare. The
-    /// `summary` counts the body's changes, so without `"body"` they are zero.
+    /// `summary` counts the body's changes, so without `"body"` they are zero;
+    /// a changed title is reported in `title_change`.
     #[serde(default)]
     pub include: Option<String>,
     /// Collapse runs of whitespace before diffing. Defaults to `true`.
@@ -12023,7 +12024,7 @@ mod tests {
         assert!(yaml.contains("number: 2"));
     }
 
-    /// Issue #491: a stored version's body has attributes the current one does
+    /// Issue rust-works/jiraiya#491: a stored version's body has attributes the current one does
     /// not, which are not formatting changes, and `include` without `body`
     /// counts no body changes.
     #[tokio::test]

@@ -324,7 +324,8 @@ pub fn render(
 ) -> Result<CompareOutput> {
     apply_filter(&mut diff, filter);
 
-    let mut sections = if matches!(detail, Detail::Summary) {
+    // Sections are built only for an output that shows them.
+    let mut sections = if matches!(detail, Detail::Summary) || !include.body {
         Vec::new()
     } else {
         build_section_records(&diff, ctx, detail)?
@@ -1336,7 +1337,7 @@ mod tests {
         assert!(out.sections.is_empty());
     }
 
-    /// Issue #491: the counts follow the body out of the output, so a compare of
+    /// Issue rust-works/jiraiya#491: the counts follow the body out of the output, so a compare of
     /// the title alone does not count the body's changes.
     #[test]
     fn counts_follow_the_body_in_and_out_of_the_output() {
