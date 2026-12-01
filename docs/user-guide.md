@@ -404,11 +404,11 @@ Jira's search itself answers such a query with no issues (and a count of 0),
 and a query like `project = PROJ OR bogus = 1` with the unknown clause dropped.
 The check costs one more request per search. A user or label that matches
 nothing is not an error: Jira's check does not report it. If the check itself
-fails, the search runs as before. `jira bulk --jql` and the MCP `jira_search`
-and bulk tools check their query the same way. Server and Data Center have no
-parse endpoint, so there the query is sent as before; their search validates it
-itself (`validateQuery`, on by default), and answers an unknown name with an
-error.
+fails, the search runs as before, with a warning. `jira bulk --jql` and the MCP
+`jira_search` and bulk tools check their query the same way. Server and Data
+Center have no parse endpoint, so there the query is sent as before; their
+search validates it itself (`validateQuery`, on by default), and answers an
+unknown name with an error.
 
 ### Saved filters
 
