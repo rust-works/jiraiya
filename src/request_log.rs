@@ -281,10 +281,10 @@ pub fn current_context() -> RequestLogContext {
 ///
 /// [`CTX`] is task-local, so a task started with `tokio::spawn` does not
 /// inherit it, and the HTTP it sends would not be linked to the MCP tool call
-/// that caused it (rust-works/jiraiya#406). Wrap the spawned future:
-/// `tokio::spawn(request_log::with_current_context(async move { … }))`. This
-/// is a plain function, not `async`, so the context is resolved on the
-/// spawning task, not when the new task first polls the future.
+/// that caused it (rust-works/jiraiya#406). Wrap a future in this before
+/// handing it to `tokio::spawn`. This is a plain function, not `async`, so
+/// the context is resolved on the spawning task, not when the new task first
+/// polls the future.
 pub fn with_current_context<F: std::future::Future>(
     future: F,
 ) -> tokio::task::futures::TaskLocalFuture<RequestLogContext, F> {
