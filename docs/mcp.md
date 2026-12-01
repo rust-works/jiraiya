@@ -834,6 +834,13 @@ parent, and otherwise created with a [warning](#warnings). So is a
 `jira_create` `document` that gives the `parent`, since an issue key names an
 issue only on its own site.
 
+`confluence_create` and `confluence_blog_create` also refuse a body holding
+media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as for one
+in the trash), dry run included, unless `unlink_media: true`: the new page or
+blog post would hold a broken `UNKNOWN_ATTACHMENT` reference. So does a
+`template_id` whose template holds such media, once the template is read (see
+[Media Confluence Cannot Find](specs/jfm.md#media-confluence-cannot-find)).
+
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
 `confluence_attachment_update`) always read from disk. Their `file_paths` and
 `file_path` resolve as the `*_path` parameters do, and a file that cannot be
