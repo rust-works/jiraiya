@@ -1099,8 +1099,7 @@ async fn run_jira_edit(
     }
     client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
     let scalars = json_fields_to_yaml_scalars(fields);
-    let editmeta = cache.editmeta(client, key).await?;
-    let resolved = resolve_custom_fields(&scalars, &[], &editmeta).map_err(on_edit_screen)?;
+    let resolved = resolve_on_edit_screen(client, cache, key, &scalars).await?;
 
     if dry_run {
         // Mirror the wire body built by `update_issue_with_custom_fields`.
@@ -1123,6 +1122,25 @@ async fn run_jira_edit(
         key: key.to_string(),
         updated_fields: resolved.keys().cloned().collect(),
     })
+}
+
+/// Resolves `scalars` against the edit screen of `key`. The screen may be a
+/// cached one, which lacks a component or version created or renamed since it
+/// was read, so values it refuses are tried once more against the screen as it
+/// is now.
+async fn resolve_on_edit_screen(
+    client: &AtlassianClient,
+    cache: &CatalogueCache,
+    key: &str,
+    scalars: &std::collections::BTreeMap<String, serde_norway::Value>,
+) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
+    let cached = cache.editmeta(client, key).await?;
+    if let Ok(resolved) = resolve_custom_fields(scalars, &[], &cached) {
+        return Ok(resolved);
+    }
+    cache.forget_editmeta(key).await;
+    let current = cache.editmeta(client, key).await?;
+    resolve_custom_fields(scalars, &[], &current).map_err(on_edit_screen)
 }
 
 /// Updates a JIRA issue. Any combination of description (`content`),
@@ -6007,6 +6025,56 @@ mod tests {
             format!("{err:#}").contains("\"Frontend\" is not one of its options"),
             "{err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_reads_the_screen_again_for_a_version_created_since() {
+        // The edit screen is cached, so a version created after it was read
+        // would be refused.
+        let server = MockServer::start().await;
+        let screen = |versions: serde_json::Value| {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {"fixVersions": {"name": "Fix versions",
+                    "schema": {"type": "array", "items": "version"},
+                    "allowedValues": versions}}
+            }))
+        };
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(screen(serde_json::json!([{"id": "11", "name": "1.0"}])))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(screen(serde_json::json!([
+                {"id": "11", "name": "1.0"},
+                {"id": "13", "name": "3.0"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for id in ["11", "13"] {
+            Mock::given(method("PUT"))
+                .and(path("/rest/api/3/issue/PROJ-1"))
+                .and(body_json(serde_json::json!({
+                    "fields": {"fixVersions": [{"id": id}]}
+                })))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = mock_client(&server.uri());
+        let cache = mock_cache();
+        // The first reads and caches the screen; the second reads it again.
+        for name in ["1.0", "3.0"] {
+            let fields = edit_fields(&[("Fix versions", serde_json::json!([name]))]);
+            run_jira_edit(&client, &cache, "PROJ-1", &fields, false)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
