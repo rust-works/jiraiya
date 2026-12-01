@@ -1161,7 +1161,8 @@ pub struct ConfluenceCompareParams {
     pub detail: Option<String>,
     /// Top-level fields to include. Comma-separated. Accepted values:
     /// `"body"`, `"title"`, `"metadata"`. Defaults to
-    /// `"body,title,metadata"`. Labels have no history to compare.
+    /// `"body,title,metadata"`. Labels have no history to compare. The
+    /// `summary` counts the body's changes, so without `"body"` they are zero.
     #[serde(default)]
     pub include: Option<String>,
     /// Collapse runs of whitespace before diffing. Defaults to `true`.
@@ -4234,7 +4235,9 @@ impl JiraiyaServer {
                        deltas over a serialization. Changes that leave the text alone (a \
                        link URL, bold, a panel type, a status colour, a task state, macro \
                        parameters, the order of blocks or list items) are reported as \
-                       `formatting` deltas. \
+                       `formatting` deltas. The attributes Confluence adds for its own use \
+                       (named `__...`, added to an older version's body) and the \
+                       identifiers it assigns are not changes. \
                        \n\nVersion refs accept \"latest\", \"previous\", \"v-N\" (e.g. \
                        \"v-2\"), a numeric version, or an ISO 8601 date or timestamp (UTC \
                        unless it has an offset). `previous` is relative to `to`. \
@@ -12018,6 +12021,89 @@ mod tests {
         assert!(yaml.contains("/h2#background"));
         assert!(yaml.contains("number: 1"));
         assert!(yaml.contains("number: 2"));
+    }
+
+    /// Issue #491: a stored version's body has attributes the current one does
+    /// not, which are not formatting changes, and `include` without `body`
+    /// counts no body changes.
+    #[tokio::test]
+    async fn fetch_compare_yaml_of_a_stored_version_counts_only_what_include_shows() {
+        use crate::test_support::{current_version_adf, stored_version_adf};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12/versions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"number": 2}, {"number": 1}]})),
+            )
+            .mount(&server)
+            .await;
+        for (version, title, adf) in [
+            (1, "Old title", stored_version_adf("Some text.")),
+            (2, "New title", current_version_adf("Some revised text.")),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12"))
+                .and(wiremock::matchers::query_param(
+                    "version",
+                    version.to_string(),
+                ))
+                .and(wiremock::matchers::query_param(
+                    "body-format",
+                    "atlas_doc_format",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": "12",
+                        "title": title,
+                        "status": "current",
+                        "spaceId": "98",
+                        "version": {"number": version},
+                        "body": {"atlas_doc_format": {"value": adf.to_string()}}
+                    }),
+                ))
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let params = |include: Option<&str>| ConfluenceCompareParams {
+            id: "12".to_string(),
+            blog: false,
+            from: None,
+            to: None,
+            detail: Some("full".to_string()),
+            include: include.map(str::to_string),
+            ignore_whitespace: None,
+            min_change_chars: None,
+            filter_sections: None,
+            budget: None,
+        };
+
+        let yaml = fetch_compare_yaml(&api, &server.uri(), &params(None))
+            .await
+            .unwrap();
+        assert!(yaml.contains("total_changes: 2"), "{yaml}");
+        assert!(yaml.contains("blocks_reformatted: 0"), "{yaml}");
+        assert!(yaml.contains("paragraphs_modified: 1"), "{yaml}");
+        assert!(!yaml.contains("__"), "{yaml}");
+
+        let yaml = fetch_compare_yaml(&api, &server.uri(), &params(Some("title")))
+            .await
+            .unwrap();
+        assert!(yaml.contains("total_changes: 0"), "{yaml}");
+        assert!(yaml.contains("paragraphs_modified: 0"), "{yaml}");
+        assert!(yaml.contains("chars_added: 0"), "{yaml}");
+        assert!(yaml.contains("title_change:"), "{yaml}");
+        assert!(!yaml.contains("sections:"), "{yaml}");
     }
 
     #[tokio::test]

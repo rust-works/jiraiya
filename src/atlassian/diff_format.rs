@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::diff::{
-    aggregate_stats, ChangeKind, Diff, NodeDelta, NodeSnapshot, ParagraphDelta, SectionDiff,
+    aggregate_stats, ChangeKind, Diff, DiffStats, NodeDelta, NodeSnapshot, ParagraphDelta,
+    SectionDiff,
 };
 
 /// Detail level for the compare output.
@@ -141,7 +142,8 @@ pub struct VersionInfo {
     pub message: String,
 }
 
-/// Aggregate counts across all sections.
+/// Aggregate counts across all sections. They count the body's changes, so
+/// they are all zero when `body` is not included.
 #[derive(Debug, Clone, Serialize)]
 pub struct SummaryBlock {
     /// Sum of all change-kind counters in [`ByKind`].
@@ -595,7 +597,14 @@ fn build_compare_output(
     } else {
         None
     };
-    let stats = &diff.stats;
+    // The counts are of the body's changes, so they follow it out of the
+    // output when it is not included.
+    let body_stats = DiffStats::default();
+    let stats = if include.body {
+        &diff.stats
+    } else {
+        &body_stats
+    };
     let summary = SummaryBlock {
         total_changes: stats.sections_added
             + stats.sections_removed
@@ -1325,6 +1334,72 @@ mod tests {
         )
         .unwrap();
         assert!(out.sections.is_empty());
+    }
+
+    /// Issue #491: the counts follow the body out of the output, so a compare of
+    /// the title alone does not count the body's changes.
+    #[test]
+    fn counts_follow_the_body_in_and_out_of_the_output() {
+        let from = doc(vec![h(2, "A"), p("a"), h(2, "B"), p("b")]);
+        let to = doc(vec![h(2, "A"), p("a edit"), h(2, "C"), p("c")]);
+        let summary = |body: bool, detail: Detail| {
+            let diff = diff_documents(&from, &to, &DiffOptions::default());
+            let include = Includes {
+                body,
+                ..Includes::default()
+            };
+            render(
+                diff,
+                &ctx(),
+                detail,
+                include,
+                &Filter::default(),
+                DEFAULT_OUTPUT_BUDGET,
+            )
+            .unwrap()
+        };
+        for detail in [Detail::Summary, Detail::Outline, Detail::Full] {
+            let with_body = summary(true, detail);
+            assert_eq!(with_body.summary.total_changes, 4, "{detail:?}");
+            assert_eq!(with_body.summary.by_kind.sections_added, 1);
+            assert_eq!(with_body.summary.by_kind.sections_removed, 1);
+            assert_eq!(with_body.summary.by_kind.sections_modified, 1);
+            assert_eq!(with_body.summary.by_kind.paragraphs_modified, 1);
+            assert_eq!(with_body.summary.net.words_added, 2);
+            assert!(with_body.summary.net.chars_added > 0);
+
+            let title_only = summary(false, detail);
+            assert_eq!(title_only.summary.total_changes, 0, "{detail:?}");
+            let by_kind = &title_only.summary.by_kind;
+            assert_eq!(
+                [
+                    by_kind.sections_added,
+                    by_kind.sections_removed,
+                    by_kind.sections_modified,
+                    by_kind.sections_moved,
+                    by_kind.paragraphs_modified,
+                    by_kind.tables_modified,
+                    by_kind.blocks_reformatted,
+                ],
+                [0; 7]
+            );
+            let net = &title_only.summary.net;
+            assert_eq!(
+                [
+                    net.chars_added,
+                    net.chars_removed,
+                    net.words_added,
+                    net.words_removed
+                ],
+                [0; 4]
+            );
+            assert!(title_only.sections.is_empty());
+            let title = title_only.title_change.expect("title change");
+            assert_eq!(
+                (title.from.as_str(), title.to.as_str()),
+                ("Spec v0.9", "Spec v1.0")
+            );
+        }
     }
 
     #[test]

@@ -49,7 +49,8 @@ pub struct CompareCommand {
     pub detail: DetailArg,
 
     /// Top-level fields to include. Comma-separated. Accepted values:
-    /// `body`, `title`, `metadata`. Defaults to `body,title,metadata`.
+    /// `body`, `title`, `metadata`. Defaults to `body,title,metadata`. The
+    /// summary counts the body's changes, so without `body` they are zero.
     #[arg(long, default_value = "body,title,metadata")]
     pub include: String,
 
@@ -772,6 +773,120 @@ mod tests {
             .find(|s| s.path == "/h2#background")
             .expect("background section");
         assert!(!bg.diff.is_empty(), "full mode should embed diff payload");
+    }
+
+    /// Mounts version `version` of page 12, titled `title`, whose body is `adf`.
+    async fn mount_adf(
+        server: &wiremock::MockServer,
+        version: u32,
+        title: &str,
+        adf: &serde_json::Value,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12"))
+            .and(wiremock::matchers::query_param(
+                "version",
+                version.to_string(),
+            ))
+            .and(wiremock::matchers::query_param(
+                "body-format",
+                "atlas_doc_format",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "id": "12",
+                "title": title,
+                "status": "current",
+                "spaceId": "98",
+                "version": {"number": version},
+                "body": {"atlas_doc_format": {"value": adf.to_string()}}
+            })))
+            .expect(1..)
+            .mount(server)
+            .await;
+    }
+
+    /// Page 12 at a stored version 1 and a current version 2, whose bodies
+    /// differ in one paragraph and in the attributes Confluence adds to a
+    /// stored version's.
+    async fn mount_stored_and_current(server: &wiremock::MockServer) {
+        use crate::test_support::{current_version_adf, stored_version_adf};
+        mount_versions(server, "12", json!([{"number": 2}, {"number": 1}])).await;
+        mount_adf(server, 1, "Old title", &stored_version_adf("Some text.")).await;
+        mount_adf(
+            server,
+            2,
+            "New title",
+            &current_version_adf("Some revised text."),
+        )
+        .await;
+        mount_space(server).await;
+    }
+
+    /// Issue #491: the attributes Confluence adds to a stored version's body
+    /// are not reported as formatting changes, here or in a drill-in.
+    #[tokio::test]
+    async fn run_compare_reports_only_the_edit_since_a_stored_version() {
+        let (server, api) = setup_api().await;
+        mount_stored_and_current(&server).await;
+
+        let mut c = cmd("12");
+        c.detail = DetailArg::Full;
+        let out = run_compare(&api, &server.uri(), &c, COMPARE_FLAGS_CLI)
+            .await
+            .unwrap();
+        let by_kind = &out.summary.by_kind;
+        assert_eq!(by_kind.blocks_reformatted, 0);
+        assert_eq!(by_kind.paragraphs_modified, 1);
+        assert_eq!(by_kind.sections_modified, 1);
+        assert_eq!(out.summary.total_changes, 2);
+        let yaml = to_yaml(&out).unwrap();
+        assert!(!yaml.contains("__"), "{yaml}");
+        assert!(!yaml.contains("formatting"), "{yaml}");
+
+        let overview = out
+            .sections
+            .iter()
+            .find(|s| s.path == "/h1#overview")
+            .unwrap();
+        let cursor = Cursor::decode(&overview.cursor).unwrap();
+        let text = run_compare_section(&api, &cursor, SectionFormat::Unified)
+            .await
+            .unwrap();
+        assert!(text.contains("unchanged"), "{text}");
+        assert!(!text.contains("__"), "{text}");
+    }
+
+    /// Issue #491: comparing the title alone does not count the body's changes.
+    #[tokio::test]
+    async fn run_compare_of_the_title_alone_counts_no_body_changes() {
+        let (server, api) = setup_api().await;
+        mount_stored_and_current(&server).await;
+
+        for detail in [DetailArg::Summary, DetailArg::Outline, DetailArg::Full] {
+            let mut c = cmd("12");
+            c.detail = detail;
+            c.include = "title".to_string();
+            let out = run_compare(&api, &server.uri(), &c, COMPARE_FLAGS_CLI)
+                .await
+                .unwrap();
+            let yaml = to_yaml(&out).unwrap();
+            assert_eq!(out.summary.total_changes, 0, "{yaml}");
+            assert_eq!(out.summary.by_kind.paragraphs_modified, 0, "{yaml}");
+            assert_eq!(out.summary.net.chars_added, 0, "{yaml}");
+            assert!(out.sections.is_empty(), "{yaml}");
+            assert!(out.versions.is_none(), "{yaml}");
+            let title = out.title_change.expect("title change");
+            assert_eq!(
+                (title.from.as_str(), title.to.as_str()),
+                ("Old title", "New title")
+            );
+        }
+
+        let out = run_compare(&api, &server.uri(), &cmd("12"), COMPARE_FLAGS_CLI)
+            .await
+            .unwrap();
+        assert_eq!(out.summary.total_changes, 2);
+        assert!(out.title_change.is_some());
     }
 
     #[tokio::test]
