@@ -1691,6 +1691,7 @@ Commands:
   edit        Interactive fetch-edit-push cycle for a JIRA issue
   search      Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
   create      Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
+  clone       Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
   transition  Lists or executes workflow transitions on a JIRA issue
   comment     Manages comments on a JIRA issue
   notify      Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool)
@@ -2187,6 +2188,51 @@ Options:
       --limit <LIMIT>    Maximum number of changelog entries per issue, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira clone - Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
+
+Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
+
+Usage: clone [OPTIONS] <KEY>
+
+Arguments:
+  <KEY>  Key of the issue to clone (e.g., PROJ-123)
+
+Options:
+      --summary <SUMMARY>       The clone's summary, in place of the original's
+      --summary-prefix <TEXT>   What the original's summary is prefixed with (default: "CLONE - "); "" keeps it as it is
+      --project <PROJECT>       The project to clone into (default: the original's). The original's parent is not copied into another project
+      --type <TYPE>             The clone's issue type (default: the original's)
+      --set-field <NAME=VALUE>  Set a field on the clone, over the copied value, as `jira create --set-field` does. Repeatable. An empty VALUE clears the field, which leaves a copied value the target rejects out of the clone
+      --with-subtasks           Clone each sub-task under the clone
+      --with-links              Copy each issue link to the clone
+      --with-attachments        Copy each attachment to the clone
+      --dry-run                 Shows the issues that would be created, the links and the attachments, and creates nothing. Reads the original and the create screens
+  -h, --help                    Print help
+
+WHAT IS COPIED:
+  The fields the target's create screen accepts, as `jira read --all-fields`
+  piped to `jira create` would copy them: the description, labels, priority,
+  assignee, reporter (with the Modify Reporter permission), the parent, and
+  the custom fields. Each field with a value that cannot be copied is named in
+  a warning. The clone is linked to the original with a `Cloners` link (the
+  clone clones the original), and starts in its workflow's first status.
+
+  --with-subtasks clones each sub-task under the clone (keeping its summary),
+  --with-links makes each issue link again with the clone in the original's
+  place (but for the original's own Cloners links), and --with-attachments
+  copies each attachment. They apply to the
+  sub-tasks' clones too. --set-field applies to the clone only.
+
+  Comments, worklogs, history, watchers, votes and remote links are never
+  copied.
+
+  Everything is checked before anything is created. A failure after the clone
+  is created (a link, an attachment, a sub-task) does not stop the rest: it is
+  listed under `failed:` and the command exits non-zero.
 
 
 ================================================================================

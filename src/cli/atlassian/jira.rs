@@ -5,6 +5,7 @@ pub(crate) mod backlog;
 pub(crate) mod board;
 pub(crate) mod bulk;
 pub(crate) mod changelog;
+pub(crate) mod clone;
 pub(crate) mod comment;
 pub(crate) mod component;
 pub(crate) mod create;
@@ -61,6 +62,8 @@ pub enum JiraSubcommands {
     Search(search::SearchCommand),
     /// Creates a new JIRA issue (mirrors the `jira_create` MCP tool).
     Create(create::CreateCommand),
+    /// Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool).
+    Clone(clone::CloneCommand),
     /// Lists or executes workflow transitions on a JIRA issue.
     Transition(transition::TransitionCommand),
     /// Manages comments on a JIRA issue.
@@ -140,6 +143,7 @@ impl JiraCommand {
             JiraSubcommands::Edit(cmd) => cmd.execute().await,
             JiraSubcommands::Search(cmd) => cmd.execute().await,
             JiraSubcommands::Create(cmd) => cmd.execute().await,
+            JiraSubcommands::Clone(cmd) => cmd.execute().await,
             JiraSubcommands::Transition(cmd) => cmd.execute().await,
             JiraSubcommands::Comment(cmd) => cmd.execute().await,
             JiraSubcommands::Notify(cmd) => cmd.execute().await,
