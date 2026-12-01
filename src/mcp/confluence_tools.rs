@@ -61,7 +61,7 @@ use crate::data::yaml::to_yaml;
 use crate::utils::download::{ensure_nothing_overwritten, save_download};
 use crate::utils::path::attachment_filename;
 
-use super::cancel::{stopped_waiting, tool_error_or_cancelled, Cancelled, TaskCall};
+use super::cancel::{tool_error_or_cancelled, Cancelled, TaskCall};
 use super::confluence_template_tools::{run_create_tool, ConfluenceCreateToolParams};
 use super::content_input::{require_content_input, resolve_content_input};
 use super::dry_run::dry_run_request_yaml;
@@ -2073,7 +2073,11 @@ async fn run_confluence_copy(
                 }
                 None => (
                     None,
-                    Some(stopped_waiting("Confluence", "confluence_long_task_status")),
+                    Some(call.stopped_waiting(
+                        "Confluence",
+                        "confluence_long_task_status",
+                        &task_id,
+                    )),
                 ),
                 Some(Err(e)) => (
                     None,

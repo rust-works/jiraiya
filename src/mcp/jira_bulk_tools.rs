@@ -26,7 +26,7 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::cancel::{stopped_waiting, tool_error_or_cancelled, TaskCall};
+use super::cancel::{tool_error_or_cancelled, TaskCall};
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
@@ -139,7 +139,12 @@ async fn submit_yaml(
                         "The task was submitted, but waiting for it failed: {e:#}"
                     )),
                 ),
-                None => (None, Some(stopped_waiting("Jira", "jira_bulk_status"))),
+                None => {
+                    let failure =
+                        wait.call
+                            .stopped_waiting("Jira", "jira_bulk_status", &task.task_id);
+                    (None, Some(failure))
+                }
             }
         }
         None => (None, None),

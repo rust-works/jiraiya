@@ -129,6 +129,7 @@ impl ServerHandler for JiraiyaServer {
         let ctx = request_log::RequestLogContext::mcp(tool.clone());
         let cancelled = context.ct.clone();
         let task_call = cancel::TaskCall::new(&context);
+        let noted = task_call.clone();
         request_log::CTX
             .scope(ctx, async move {
                 let started = std::time::Instant::now();
@@ -167,7 +168,7 @@ impl ServerHandler for JiraiyaServer {
                 let (exit_code, error) = if cancelled.is_cancelled() {
                     (
                         CANCELLED_EXIT_CODE,
-                        Some(cancelled_invocation_error(&result)),
+                        Some(cancelled_invocation_error(&result, noted.note())),
                     )
                 } else {
                     let error = invocation_error(&result);
@@ -336,16 +337,22 @@ fn with_target(
 pub const CANCELLED_EXIT_CODE: i32 = 130;
 
 /// The invocation record's error for a call the client cancelled: the
-/// cancellation error the call ended with, or `request cancelled` and the
-/// result the client did not receive.
-fn cancelled_invocation_error(result: &Result<CallToolResponse, McpError>) -> String {
-    match result {
-        Err(err) if cancel::is_cancelled_error(err) => err.to_string(),
-        Err(err) => format!("request cancelled: {err}"),
-        Ok(CallToolResponse::Complete(result)) => {
-            format!("request cancelled: {}", result_text(result))
+/// cancellation error the call ended with, or `request cancelled` with the
+/// call's error, or else with the `note` of what the cancellation left
+/// running ([`cancel::TaskCall::note`]). A result is not recorded: it can
+/// be large, and is the content the call read.
+fn cancelled_invocation_error(
+    result: &Result<CallToolResponse, McpError>,
+    note: Option<String>,
+) -> String {
+    if let Err(err) = result {
+        if cancel::is_cancelled_error(err) {
+            return err.to_string();
         }
-        Ok(_) => "request cancelled".to_string(),
+    }
+    match invocation_error(result).or(note) {
+        Some(detail) => format!("request cancelled: {detail}"),
+        None => "request cancelled".to_string(),
     }
 }
 
@@ -357,21 +364,16 @@ fn cancelled_invocation_error(result: &Result<CallToolResponse, McpError>) -> St
 fn invocation_error(result: &Result<CallToolResponse, McpError>) -> Option<String> {
     match result {
         Err(err) => Some(err.to_string()),
-        Ok(CallToolResponse::Complete(result)) if result.is_error == Some(true) => {
-            Some(result_text(result))
-        }
+        Ok(CallToolResponse::Complete(result)) if result.is_error == Some(true) => Some(
+            result
+                .content
+                .iter()
+                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
         Ok(_) => None,
     }
-}
-
-/// The text blocks of a tool's result, one per line.
-fn result_text(result: &CallToolResult) -> String {
-    result
-        .content
-        .iter()
-        .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[cfg(test)]
@@ -1057,36 +1059,34 @@ mod tests {
         }
     }
 
-    /// Issue #153: the request log records a refused argument as a failed
-    /// call, whether rmcp or the unknown-argument check refused it.
-    /// rust-works/jiraiya#417: a cancelled call is recorded with what it
-    /// returned, which its client never sees.
+    /// rust-works/jiraiya#417: a cancelled call is recorded with its error,
+    /// or with what the cancellation left running, but not its result.
     #[test]
-    fn a_cancelled_call_is_recorded_with_its_result() {
+    fn a_cancelled_call_is_recorded_with_its_error_or_note() {
+        let note = || Some("stopped waiting for task 7".to_string());
         let cancelled: Result<CallToolResponse, McpError> =
             Err(cancel::cancelled_error_with("3 pages done"));
         assert_eq!(
-            cancelled_invocation_error(&cancelled),
+            cancelled_invocation_error(&cancelled, None),
             "-32603: request cancelled(\"3 pages done\")"
         );
         let failed: Result<CallToolResponse, McpError> =
             Err(McpError::internal_error("boom", None));
         assert_eq!(
-            cancelled_invocation_error(&failed),
+            cancelled_invocation_error(&failed, note()),
             "request cancelled: -32603: boom"
         );
         let done: Result<CallToolResponse, McpError> =
-            Ok(CallToolResult::success(vec![Content::text("task_id: '7'")]).into());
+            Ok(CallToolResult::success(vec![Content::text("a page body")]).into());
         assert_eq!(
-            cancelled_invocation_error(&done),
-            "request cancelled: task_id: '7'"
+            cancelled_invocation_error(&done, note()),
+            "request cancelled: stopped waiting for task 7"
         );
-        let pending = Ok(CallToolResponse::InputRequired(
-            rmcp::model::InputRequiredResult::new(None, Some("state".to_string())),
-        ));
-        assert_eq!(cancelled_invocation_error(&pending), "request cancelled");
+        assert_eq!(cancelled_invocation_error(&done, None), "request cancelled");
     }
 
+    /// Issue #153: the request log records a refused argument as a failed
+    /// call, whether rmcp or the unknown-argument check refused it.
     #[test]
     fn invocation_error_counts_tool_errors_as_failures() {
         let refused: Result<CallToolResponse, McpError> =
