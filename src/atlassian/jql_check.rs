@@ -39,8 +39,9 @@ impl AtlassianClient {
     ///
     /// Sends nothing on Server and Data Center, or for a blank query. When
     /// the check itself fails (the request, or a response it cannot read), it
-    /// is skipped and the search runs as it would without it: only errors Jira
-    /// reports for the query fail it. Warnings are ignored.
+    /// is skipped with a warning and the search runs as it would without it:
+    /// only errors Jira reports for the query fail it. Jira's warnings are
+    /// ignored.
     ///
     /// # Errors
     ///
@@ -53,7 +54,10 @@ impl AtlassianClient {
             Ok(errors) if errors.is_empty() => Ok(()),
             Ok(errors) => bail!("Jira rejected the JQL query: {}", errors.join("; ")),
             Err(err) => {
-                tracing::debug!("Could not check the JQL query, searching anyway: {err:#}");
+                tracing::warn!(
+                    "Could not check the JQL query, so an unknown field, project or value in \
+                     it is not reported: {err:#}"
+                );
                 Ok(())
             }
         }

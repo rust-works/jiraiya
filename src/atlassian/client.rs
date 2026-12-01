@@ -2486,6 +2486,15 @@ mod tests {
     #[tokio::test]
     async fn search_issues_empty_results() {
         let server = wiremock::MockServer::start().await;
+        // A valid query that matches nothing: the check passes.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/jql/parse"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"queries": [{"query": "labels = none", "structure": {}}]}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/search/jql"))
@@ -2499,7 +2508,7 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let result = client
-            .search_issues("project = NOPE", 50, &[])
+            .search_issues("labels = none", 50, &[])
             .await
             .unwrap();
 
@@ -16027,9 +16036,9 @@ impl AtlassianClient {
     /// query is checked ([`Self::validate_jql`]): Jira answers with an
     /// approximate count, 0 for an unknown field, project or value, and
     /// refuses unbounded JQL (a query with no restriction, such as a bare
-    /// `ORDER BY`). Server and Data
-    /// Center have no such endpoint; `POST /rest/api/2/search` with
-    /// `maxResults: 0` returns no issues and the exact `total`.
+    /// `ORDER BY`). Server and Data Center have no such endpoint;
+    /// `POST /rest/api/2/search` with `maxResults: 0` returns no issues and
+    /// the exact `total`.
     pub async fn count_issues(&self, jql: &str) -> Result<JiraIssueCount> {
         if self.auth_mode == AuthMode::Bearer {
             let response = self
