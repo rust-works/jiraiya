@@ -1,0 +1,704 @@
+//! MCP tools that edit one section of a Confluence page or blog post, or of a
+//! JIRA issue's description, in place (#444): `confluence_patch`,
+//! `confluence_blog_patch` and `jira_patch`.
+
+use anyhow::{Context, Result};
+use rmcp::{
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
+    ErrorData as McpError,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
+use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_MCP};
+use crate::atlassian::confluence_types::ConfluenceContentType;
+use crate::atlassian::content_patch::{
+    parse_fragment, plan_patch, send_patch, PatchChecks, PatchPlan, PatchProduct,
+};
+use crate::atlassian::inline_comment::OnDetach;
+use crate::atlassian::jira_api::JiraApi;
+use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::cli::atlassian::format::ContentFormat;
+use crate::cli::atlassian::helpers::create_client;
+
+use super::confluence_tools::parse_format;
+use super::content_input::resolve_content_input;
+use super::error::tool_error;
+use super::server::JiraiyaServer;
+use super::truncate::build_truncated_result;
+use super::warnings_yaml::prepend_warnings_key;
+
+/// Parameters for the `confluence_patch` and `confluence_blog_patch` tools.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ConfluencePatchParams {
+    /// Confluence page ID (a blog post's ID for `confluence_blog_patch`).
+    pub id: String,
+    /// The edit to make.
+    #[serde(flatten)]
+    pub edit: PatchEditParams,
+    /// The version of the page the edit is based on, as the read showed it.
+    /// The edit is refused, with a version conflict, when the page is at
+    /// another version. Whether or not it is given, the edit is written only
+    /// if the page has not changed since the tool read it.
+    #[serde(default)]
+    pub version: Option<u32>,
+    /// Makes an edit that drops the `annotation-id` span of an open inline
+    /// comment, detaching the comment from the text: it stays open but
+    /// highlights nothing. Without it such an edit (and its dry run) is
+    /// refused, naming the comments. Defaults to `false`.
+    #[serde(default)]
+    pub detach_comments: bool,
+}
+
+/// Parameters for the `jira_patch` tool.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct JiraPatchParams {
+    /// JIRA issue key (e.g. `PROJ-123`).
+    pub key: String,
+    /// The edit to make.
+    #[serde(flatten)]
+    pub edit: PatchEditParams,
+}
+
+/// The edit a patch tool makes.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct PatchEditParams {
+    /// The heading of the section to edit, as the read shows it (a leading
+    /// `##` gives its level) or as plain text. The section is the heading and
+    /// what follows it, up to the next heading of its level or higher in the
+    /// same container (the body, a layout column, an expand, a panel or a
+    /// table cell). Its body is replaced and the heading kept. With `find`, it
+    /// limits the search to the section's body. Required without `find`.
+    #[serde(default)]
+    pub section: Option<String>,
+    /// The level of the section's heading, 1 to 6, to choose among headings
+    /// of the same text.
+    #[serde(default)]
+    pub level: Option<u8>,
+    /// Which of the headings that match to take, counting from 1 in document
+    /// order. Without it, more than one match is refused, listing them.
+    #[serde(default)]
+    pub occurrence: Option<usize>,
+    /// Adds `content` at the end of the section, after any subsections,
+    /// instead of replacing its body. Defaults to `false`.
+    #[serde(default)]
+    pub append: bool,
+    /// The section's new body (or the blocks to append), supplied inline:
+    /// JFM markdown without frontmatter, or with `format: "adf"` an ADF
+    /// document whose blocks are the content. A copy of the section's heading
+    /// at its top is dropped. Mutually exclusive with `content_path`; one of
+    /// the two is required with `section` unless `find` is given.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Filesystem path the server reads `content` from instead. A relative
+    /// path resolves against the MCP server's working directory and a leading
+    /// `~` against the home directory.
+    #[serde(default)]
+    pub content_path: Option<String>,
+    /// Format of `content`: `"jfm"` (default) or `"adf"`.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Replaces this text instead of a section's body. The match is literal
+    /// and case-sensitive, in the text of the body (code included; not link
+    /// targets, alt text or macro parameters), and must lie within one run of
+    /// formatting. Requires `replace`.
+    #[serde(default)]
+    pub find: Option<String>,
+    /// The text that replaces `find`, keeping the formatting of the text it
+    /// replaces. An empty string deletes the match.
+    #[serde(default)]
+    pub replace: Option<String>,
+    /// Replaces every match of `find`. Without it or `nth`, more than one
+    /// match is refused, listing them. Defaults to `false`.
+    #[serde(default)]
+    pub all: bool,
+    /// Replaces only match N of `find`, counting from 1 in document order.
+    #[serde(default)]
+    pub nth: Option<usize>,
+    /// When true, read the content, make the edit's checks, and return the
+    /// section or matches it applies to and the change as a diff, without
+    /// writing. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl PatchEditParams {
+    /// The edit asked for, reading `content_path` when given.
+    fn edit(&self, product: PatchProduct) -> Result<PatchEdit> {
+        let section = self.section.as_ref().map(|heading| SectionSelector {
+            heading: heading.clone(),
+            level: self.level,
+            occurrence: self.occurrence,
+        });
+        let content = resolve_content_input(
+            self.content.as_deref(),
+            self.content_path.as_deref(),
+            "content",
+        )?;
+        if let Some(find) = &self.find {
+            if content.is_some() || self.append {
+                anyhow::bail!(
+                    "`find` replaces text; it takes no `content` or `append`. Give `section` and \
+                     `content` to replace a section's body instead"
+                );
+            }
+            let Some(replace) = &self.replace else {
+                anyhow::bail!("`find` needs `replace`, the text to put in its place");
+            };
+            if self.all && self.nth.is_some() {
+                anyhow::bail!("Give `all` or `nth`, not both");
+            }
+            let matches = match (self.all, self.nth) {
+                (true, _) => Matches::All,
+                (false, Some(n)) => Matches::Nth(n),
+                (false, None) => Matches::Only,
+            };
+            return Ok(PatchEdit::FindReplace {
+                section,
+                find: find.clone(),
+                replace: replace.clone(),
+                matches,
+            });
+        }
+        if self.replace.is_some() || self.all || self.nth.is_some() {
+            anyhow::bail!("`replace`, `all` and `nth` go with `find`");
+        }
+        let Some(section) = section else {
+            anyhow::bail!(
+                "Name the section to edit with `section` (and its new `content`), or the text to \
+                 replace with `find` and `replace`"
+            );
+        };
+        let Some(content) = content else {
+            anyhow::bail!("Provide the section's new body as `content` or `content_path`");
+        };
+        let adf = matches!(parse_format(self.format.as_deref())?, ContentFormat::Adf);
+        let content = parse_fragment(&content, adf, product)?;
+        Ok(if self.append {
+            PatchEdit::AppendToSection { section, content }
+        } else {
+            PatchEdit::ReplaceSection { section, content }
+        })
+    }
+}
+
+/// What a patch tool returns.
+#[derive(Debug, Serialize)]
+struct PatchReport<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    dry_run: bool,
+    updated: bool,
+    edit: &'a str,
+    target: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matches: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<u32>,
+    diff: &'a str,
+}
+
+/// Renders `plan`, sent or not, as the tool's YAML reply.
+fn report(plan: &PatchPlan, dry_run: bool) -> Result<String> {
+    let yaml = serde_norway::to_string(&PatchReport {
+        id: &plan.id,
+        dry_run,
+        updated: !dry_run,
+        edit: &plan.summary,
+        target: &plan.target,
+        matches: plan.matches,
+        version: plan.next_version,
+        diff: &plan.diff,
+    })
+    .context("Failed to serialize the edit as YAML")?;
+    Ok(prepend_warnings_key(&plan.warnings, yaml))
+}
+
+/// Plans `edit` of the item `api` reads as `current`, and sends it unless it
+/// is a dry run.
+async fn run(
+    api: &dyn AtlassianApi,
+    current: &crate::atlassian::api::ContentItem,
+    edit: &PatchEdit,
+    checks: PatchChecks,
+    dry_run: bool,
+) -> Result<String> {
+    let plan = plan_patch(api, current, edit, checks).await?;
+    if !dry_run {
+        send_patch(api, &plan).await?;
+    }
+    report(&plan, dry_run)
+}
+
+/// Edits the page or blog post `params.id`.
+pub(super) async fn patch_confluence(
+    content_type: ConfluenceContentType,
+    params: &ConfluencePatchParams,
+) -> Result<String> {
+    let edit = params.edit.edit(PatchProduct::Confluence)?;
+    let checks = PatchChecks {
+        expected_version: params.version,
+        on_detach: if params.detach_comments {
+            OnDetach::Allow
+        } else {
+            OnDetach::Refuse(Some("set `detach_comments: true`"))
+        },
+    };
+    let (client, _) = create_client()?;
+    let confluence = ConfluenceApi::new(client);
+    let api = confluence.content(content_type);
+    let current = confluence
+        .hint_content_type(
+            api.get_content(&params.id).await,
+            content_type,
+            &params.id,
+            PATCH_MCP,
+        )
+        .await?;
+    run(&api, &current, &edit, checks, params.edit.dry_run).await
+}
+
+/// Edits the description of the issue `params.key`.
+pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
+    let edit = params.edit.edit(PatchProduct::Jira)?;
+    let (client, _) = create_client()?;
+    client.require_jira_cloud("Editing a Jira issue's description", ServerDcGap::RichText)?;
+    let api = JiraApi::new(client);
+    let current = api.get_content(&params.key).await?;
+    let checks = PatchChecks {
+        expected_version: None,
+        on_detach: OnDetach::Allow,
+    };
+    run(&api, &current, &edit, checks, params.edit.dry_run).await
+}
+
+#[allow(missing_docs)] // #[tool_router] generates a pub `patch_tool_router` fn.
+#[tool_router(router = patch_tool_router, vis = "pub")]
+impl JiraiyaServer {
+    /// Tool: edit one section of a Confluence page.
+    #[tool(
+        description = "Edit one part of an EXISTING Confluence page (`id`) in place, without \
+                       sending the whole body: replace the body of the section under a heading \
+                       (`section` + `content`), add to its end (`append: true`), or replace \
+                       text (`find` + `replace`, optionally within `section`). Everything \
+                       outside the edited part is written back exactly as it is in ADF: \
+                       inline-comment highlights, macros, `localId`s. The heading itself is \
+                       kept. A heading is matched by its text as `confluence_read` shows it or \
+                       as plain text; an ambiguous or missing one is refused, listing the \
+                       candidates (`level`/`occurrence` choose). `find` must match exactly one \
+                       run of text unless `all: true` or `nth` is given, and is refused when it \
+                       crosses formatting. New content reusing a `localId` or `annotation-id` \
+                       held elsewhere on the page is refused. The edit is written only if the \
+                       page has not changed since it was read (and `version`, if given, is \
+                       refused on mismatch: read again and reapply). Dropping the highlight \
+                       of an open inline comment is refused unless `detach_comments: true`. \
+                       Returns YAML: the edit, its `target` (heading, level, container and \
+                       blocks, or the matches), `matches`, the new `version` and a JFM `diff`. \
+                       Set `dry_run: true` to see that without writing. Use \
+                       `confluence_blog_patch` for a blog post and `confluence_write` to \
+                       replace a whole body. Mirrors `jiraiya confluence patch --force` (and \
+                       `--dry-run`).",
+        annotations(
+            title = "Edit Confluence page section",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_patch(
+        &self,
+        Parameters(params): Parameters<ConfluencePatchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = patch_confluence(ConfluenceContentType::Page, &params)
+            .await
+            .map_err(tool_error)?;
+        Ok(build_truncated_result(text))
+    }
+
+    /// Tool: edit one section of a Confluence blog post.
+    #[tool(
+        description = "Edit one part of an EXISTING Confluence blog post (`id`) in place, as \
+                       `confluence_patch` edits a page: replace the body of the section under \
+                       a heading (`section` + `content`), add to its end (`append: true`), or \
+                       replace text (`find` + `replace`). Everything outside the edited part is \
+                       written back exactly as it is in ADF, inline-comment highlights \
+                       included; the same checks apply (`version`, `detach_comments`, \
+                       `dry_run`). Returns the same YAML. Use `confluence_patch` for a page. \
+                       Mirrors `jiraiya confluence blog patch --force` (and `--dry-run`).",
+        annotations(
+            title = "Edit Confluence blog post section",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_blog_patch(
+        &self,
+        Parameters(params): Parameters<ConfluencePatchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = patch_confluence(ConfluenceContentType::BlogPost, &params)
+            .await
+            .map_err(tool_error)?;
+        Ok(build_truncated_result(text))
+    }
+
+    /// Tool: edit one section of a JIRA issue's description.
+    #[tool(
+        description = "Edit one part of a JIRA issue's description (`key`) in place, without \
+                       sending the whole description: replace the body of the section under a \
+                       heading (`section` + `content`), add to its end (`append: true`), or \
+                       replace text (`find` + `replace`, optionally within `section`), with \
+                       the matching rules of `confluence_patch`. The rest of the description \
+                       is written back exactly as it is in ADF, and only the description is \
+                       sent. JIRA has no version lock, so the description is read again just \
+                       before the update and the edit refused if it changed meanwhile. Returns \
+                       YAML: the edit, its `target`, `matches` and a JFM `diff`. Set \
+                       `dry_run: true` to see that without writing. Use `jira_write` to \
+                       replace the whole description. Mirrors `jiraiya jira patch --force` \
+                       (and `--dry-run`).",
+        annotations(
+            title = "Edit Jira description section",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_patch(
+        &self,
+        Parameters(params): Parameters<JiraPatchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = patch_jira(&params).await.map_err(tool_error)?;
+        Ok(build_truncated_result(text))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::mcp::warnings_yaml::parse_with_warnings;
+    use crate::test_support::atlassian_env::AtlassianEnvGuard;
+    use crate::test_support::{
+        mount_sectioned_content, mount_sectioned_issue, put_bodies, sectioned_body,
+    };
+
+    fn text(result: &CallToolResult) -> String {
+        result.content[0].as_text().unwrap().text.clone()
+    }
+
+    fn section_edit(content: &str) -> PatchEditParams {
+        PatchEditParams {
+            section: Some("Install".to_string()),
+            content: Some(content.to_string()),
+            ..PatchEditParams::default()
+        }
+    }
+
+    fn find(find: &str, replace: &str) -> PatchEditParams {
+        PatchEditParams {
+            find: Some(find.to_string()),
+            replace: Some(replace.to_string()),
+            ..PatchEditParams::default()
+        }
+    }
+
+    #[test]
+    fn the_edit_parameters_must_name_one_edit() {
+        let cases = [
+            (
+                PatchEditParams {
+                    content: Some("x".to_string()),
+                    ..find("a", "b")
+                },
+                "`find` replaces text; it takes no `content` or `append`",
+            ),
+            (
+                PatchEditParams {
+                    replace: None,
+                    ..find("a", "b")
+                },
+                "`find` needs `replace`",
+            ),
+            (
+                PatchEditParams {
+                    all: true,
+                    nth: Some(1),
+                    ..find("a", "b")
+                },
+                "Give `all` or `nth`, not both",
+            ),
+            (
+                PatchEditParams {
+                    all: true,
+                    ..section_edit("x")
+                },
+                "`replace`, `all` and `nth` go with `find`",
+            ),
+            (PatchEditParams::default(), "Name the section to edit"),
+            (
+                PatchEditParams {
+                    content: None,
+                    ..section_edit("x")
+                },
+                "Provide the section's new body",
+            ),
+            (
+                PatchEditParams {
+                    format: Some("html".to_string()),
+                    ..section_edit("x")
+                },
+                "Invalid format",
+            ),
+            (
+                PatchEditParams {
+                    content_path: Some("/nonexistent".to_string()),
+                    ..section_edit("x")
+                },
+                "not both",
+            ),
+        ];
+        for (params, wanted) in cases {
+            let err = params
+                .edit(PatchProduct::Confluence)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(wanted), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_edit_parameters_build_each_edit() {
+        let edit = PatchEditParams {
+            append: true,
+            level: Some(2),
+            occurrence: Some(1),
+            ..section_edit("More.")
+        }
+        .edit(PatchProduct::Jira)
+        .unwrap();
+        let PatchEdit::AppendToSection { section, content } = edit else {
+            panic!("not an append");
+        };
+        assert_eq!(
+            section,
+            SectionSelector {
+                heading: "Install".to_string(),
+                level: Some(2),
+                occurrence: Some(1),
+            }
+        );
+        assert_eq!(content.len(), 1);
+        for (all, nth, matches) in [
+            (true, None, Matches::All),
+            (false, Some(2), Matches::Nth(2)),
+            (false, None, Matches::Only),
+        ] {
+            let edit = PatchEditParams {
+                all,
+                nth,
+                ..find("a", "b")
+            }
+            .edit(PatchProduct::Jira)
+            .unwrap();
+            assert!(
+                matches!(edit, PatchEdit::FindReplace { matches: m, .. } if m == matches),
+                "{matches:?}"
+            );
+        }
+        let edit = PatchEditParams {
+            format: Some("adf".to_string()),
+            ..section_edit("{\"version\":1,\"type\":\"doc\",\"content\":[]}")
+        }
+        .edit(PatchProduct::Confluence)
+        .unwrap();
+        assert!(matches!(edit, PatchEdit::ReplaceSection { content, .. } if content.is_empty()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_patch_replaces_the_section_and_reports_it() {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_content(&server, ConfluenceContentType::Page, "12345").await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let tool = JiraiyaServer::new();
+
+        let dry_run = ConfluencePatchParams {
+            id: "12345".to_string(),
+            edit: PatchEditParams {
+                dry_run: true,
+                ..section_edit("Build it.")
+            },
+            version: Some(3),
+            ..ConfluencePatchParams::default()
+        };
+        let result = tool.confluence_patch(Parameters(dry_run)).await.unwrap();
+        let (yaml, warnings) = parse_with_warnings(&text(&result));
+        assert!(warnings.is_empty());
+        assert_eq!(yaml["dry_run"], true);
+        assert_eq!(yaml["updated"], false);
+        assert_eq!(yaml["version"], 4);
+        assert_eq!(
+            yaml["target"],
+            "section \"Install\" (h2) in the document: heading at block 1, body block 2"
+        );
+        assert!(yaml["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-Run it.\n+Build it.\n"));
+        assert!(put_bodies(&server).await.is_empty());
+
+        let write = ConfluencePatchParams {
+            id: "12345".to_string(),
+            edit: section_edit("Build it."),
+            detach_comments: true,
+            ..ConfluencePatchParams::default()
+        };
+        let result = tool.confluence_patch(Parameters(write)).await.unwrap();
+        let (yaml, _) = parse_with_warnings(&text(&result));
+        assert_eq!(yaml["updated"], true);
+        assert!(yaml.get("dry_run").is_none());
+        assert!(yaml.get("matches").is_none());
+        let sent = put_bodies(&server).await;
+        let written: serde_json::Value =
+            serde_json::from_str(sent[0]["body"]["value"].as_str().unwrap()).unwrap();
+        let mut expected = sectioned_body();
+        expected["content"][1]["content"][0]["text"] = serde_json::json!("Build it.");
+        assert_eq!(written, expected);
+
+        let stale = ConfluencePatchParams {
+            id: "12345".to_string(),
+            edit: section_edit("Build it."),
+            version: Some(2),
+            ..ConfluencePatchParams::default()
+        };
+        let err = tool.confluence_patch(Parameters(stale)).await.unwrap_err();
+        assert!(
+            err.message.starts_with("Version conflict"),
+            "{}",
+            err.message
+        );
+        assert_eq!(put_bodies(&server).await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_blog_patch_edits_the_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_content(&server, ConfluenceContentType::BlogPost, "777").await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let params = ConfluencePatchParams {
+            id: "777".to_string(),
+            edit: find("Call", "Use"),
+            ..ConfluencePatchParams::default()
+        };
+        let result = JiraiyaServer::new()
+            .confluence_blog_patch(Parameters(params))
+            .await
+            .unwrap();
+        let (yaml, _) = parse_with_warnings(&text(&result));
+        assert_eq!(yaml["matches"], 1);
+        assert_eq!(
+            yaml["edit"],
+            "replaced 1 match of \"Call\" with \"Use\" in the document"
+        );
+        assert_eq!(put_bodies(&server).await.len(), 1);
+
+        let err = JiraiyaServer::new()
+            .confluence_blog_patch(Parameters(ConfluencePatchParams {
+                id: "777".to_string(),
+                edit: PatchEditParams::default(),
+                ..ConfluencePatchParams::default()
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.starts_with("Name the section"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_patch_sends_only_the_description() {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_issue(&server).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let params = JiraPatchParams {
+            key: "PROJ-1".to_string(),
+            edit: PatchEditParams {
+                section: Some("Usage".to_string()),
+                append: true,
+                content: Some("Then stop.".to_string()),
+                ..PatchEditParams::default()
+            },
+        };
+        let result = JiraiyaServer::new()
+            .jira_patch(Parameters(params))
+            .await
+            .unwrap();
+        let (yaml, _) = parse_with_warnings(&text(&result));
+        assert_eq!(yaml["edit"], "appended 1 block to section \"Usage\" (h2)");
+        assert!(yaml.get("version").is_none());
+        let mut expected = sectioned_body();
+        expected["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "paragraph", "content": [
+                {"type": "text", "text": "Then stop."}]}));
+        assert_eq!(
+            put_bodies(&server).await,
+            [serde_json::json!({"fields": {"description": expected}})]
+        );
+
+        let err = JiraiyaServer::new()
+            .jira_patch(Parameters(JiraPatchParams::default()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.starts_with("Name the section"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn the_parameters_deserialize_flat() {
+        let params: ConfluencePatchParams = serde_json::from_value(serde_json::json!({
+            "id": "1", "section": "S", "content": "x", "version": 3, "dry_run": true
+        }))
+        .unwrap();
+        assert_eq!(params.edit.section.as_deref(), Some("S"));
+        assert_eq!(params.version, Some(3));
+        assert!(params.edit.dry_run);
+        let params: JiraPatchParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1", "find": "a", "replace": "b", "all": true
+        }))
+        .unwrap();
+        assert!(params.edit.all);
+    }
+
+    #[test]
+    fn the_tools_take_the_flattened_edit_parameters() {
+        let server = JiraiyaServer::new();
+        for name in ["confluence_patch", "confluence_blog_patch", "jira_patch"] {
+            let tool = server.tool_router.get(name).unwrap();
+            let schema = serde_json::to_value(&*tool.input_schema).unwrap();
+            for param in [
+                "section", "content", "find", "replace", "all", "nth", "dry_run",
+            ] {
+                assert!(
+                    schema["properties"].get(param).is_some(),
+                    "{name} lacks {param}: {schema}"
+                );
+            }
+            let confluence = name.starts_with("confluence");
+            assert_eq!(schema["properties"].get("version").is_some(), confluence);
+            assert_eq!(
+                schema["properties"].get("detach_comments").is_some(),
+                confluence
+            );
+        }
+    }
+}
