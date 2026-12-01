@@ -388,7 +388,8 @@ file can be edited and accepted again. After a Confluence version conflict,
 accepting again cannot succeed: quit and start a new edit.
 
 The file is deleted once its content has been applied, when you quit without a
-failed change, and when nothing was edited. It is kept, and its path printed, if
+failed change, and when there is nothing to apply: nothing was edited, or the
+edit only respells the document. It is kept, and its path printed, if
 you leave after a change failed or if input ends while it holds unapplied
 edits; in both cases the command exits with an error. End of input never
 applies anything.

@@ -404,11 +404,10 @@ Confluence stores every update as a new version, even one whose body and title
 are the page's own, and tells the page's watchers about it. So a write of a
 document with the page's (or blog post's) current title and body sends no
 update: `confluence write` and `confluence blog write` print `No changes
-detected` and exit successfully, as `confluence edit` does when the document is
-accepted unedited, and the `confluence_write` and `confluence_blog_write` MCP
-tools return the same message. A dry run reports it in place of the request.
-`--allow-unchanged` (`allow_unchanged: true` over MCP) writes a new version
-anyway.
+detected` and exit successfully, and the `confluence_write` and
+`confluence_blog_write` MCP tools return the same message. A dry run reports it
+in place of the request. `--allow-unchanged` (`allow_unchanged: true` over MCP)
+writes a new version anyway.
 
 The document's frontmatter is checked first, so a document that describes
 another page, or asks for a change a write cannot make, is still refused. The
@@ -421,6 +420,18 @@ an empty `attrs` or `marks`, and the order of a node's marks. Any other
 difference is a change and is written, a real `localId` included; attribute
 values such as a macro's `parameters` are compared exactly, as JFM carries
 them word for word.
+
+`confluence edit` and `blog edit` do the same with an accepted document, and
+print `No changes detected`. A body also counts as unchanged there when it
+converts to the same ADF as the markdown the editor was given, whether or not
+that markdown converts back to the stored body: respelling it writes nothing,
+and with a new title the stored body is sent as it was read. When there is
+nothing to write, none of the checks of a write apply, so the edit is not
+refused for the editor's draft, for media Confluence cannot find or for a
+version published while the editor was open. The frontmatter is still checked.
+An edit has no `--allow-unchanged`: to write an unchanged version, read the
+content and write it with `confluence write --allow-unchanged` (`blog write`
+for a blog post).
 
 #### Older Versions
 
@@ -775,7 +786,9 @@ the confirmation say `Description: (unchanged)`, `(will overwrite)` or
 `(will clear)`, and `jira_write` lists a sent description among its `changes`
 (`description: (rich text) -> (rewritten from the body)`). When neither the
 description nor any field changes, nothing is sent. `jira edit` first checks
-whether the body's text changed, then compares it the same way.
+whether the body's text changed. A changed body is left out too when it
+converts to the same ADF as the markdown the editor was given, even one that
+does not convert back to the description; otherwise it is compared the same way.
 
 The assignee has two keys. When `assignee_account_id` differs from the issue's
 assignee, it decides: the issue is assigned to that account ID, without looking

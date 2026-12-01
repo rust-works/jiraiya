@@ -569,8 +569,9 @@ jiraiya jira edit PROJ-123
 ```
 
 Fetches the issue, opens it in your editor and offers to accept, show, edit or
-quit. Only what you changed is sent. See [editor](configuration.md#editor) for
-the editor variables and what happens to the file when a change fails.
+quit. Only what you changed is sent: respelling the description's markdown is
+not a change. See [editor](configuration.md#editor) for the editor variables and
+what happens to the file when a change fails.
 
 ### Searching
 
@@ -1666,7 +1667,8 @@ the page first:
   Confluence would store it as a new, identical version. The write says
   `No changes detected` and sends nothing; `--allow-unchanged` writes the new
   version anyway (see
-  [Unchanged Writes](specs/jfm.md#unchanged-writes)).
+  [Unchanged Writes](specs/jfm.md#unchanged-writes)). `edit` writes nothing
+  either when you only respell the document, and has no such flag.
 - A body that drops the `annotation-id` span of an open inline comment is
   refused, naming the comments, since Confluence would keep them open but
   attached to no text. `--detach-comments` writes it anyway. A span kept around
