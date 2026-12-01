@@ -142,6 +142,9 @@ impl Cli {
                 .map(str::trim)
                 .filter(|url| !url.is_empty())
                 .map(str::to_owned),
+            // So `auth status` names `--instance`, not a tool call's
+            // parameter (rust-works/jiraiya#421).
+            instance_origin: crate::atlassian::auth::InstanceOrigin::CliFlag,
         })
     }
 
@@ -532,12 +535,13 @@ mod tests {
 
     #[test]
     fn only_profile_makes_a_selection_and_it_carries_the_commands_instance() {
-        use crate::atlassian::auth::CallTarget;
+        use crate::atlassian::auth::{CallTarget, InstanceOrigin};
         let url = "https://x.atlassian.net";
         let selected = |instance: Option<&str>| {
             Some(CallTarget {
                 profile: Some("work".to_string()),
                 instance: instance.map(str::to_owned),
+                instance_origin: InstanceOrigin::CliFlag,
             })
         };
         assert_eq!(call_target_of(&["jiraiya", "help-all"]), None);
@@ -610,7 +614,7 @@ mod tests {
 
     #[test]
     fn jiraiya_profile_selects_as_the_flag_does_and_the_flag_wins() {
-        use crate::atlassian::auth::CallTarget;
+        use crate::atlassian::auth::{CallTarget, InstanceOrigin};
         use crate::test_support::env::MapEnv;
         let target_in =
             |argv: &[&str], env: &MapEnv| Cli::try_parse_from(argv).unwrap().call_target(env);
@@ -621,6 +625,7 @@ mod tests {
             Some(CallTarget {
                 profile: Some("work".to_string()),
                 instance: Some(url.to_string()),
+                instance_origin: InstanceOrigin::CliFlag,
             })
         );
         assert_eq!(
@@ -628,6 +633,7 @@ mod tests {
             Some(CallTarget {
                 profile: Some("oss".to_string()),
                 instance: None,
+                instance_origin: InstanceOrigin::CliFlag,
             })
         );
         // An empty `JIRAIYA_PROFILE` selects nothing.
