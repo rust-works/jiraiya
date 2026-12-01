@@ -796,10 +796,10 @@ pub struct ConfluenceCommentDeleteParams {
     pub comment_id: String,
     /// `"footer"` or `"inline"` — the v2 API uses separate endpoints.
     pub kind: String,
-    /// Delete a comment that has replies, which is otherwise refused.
-    /// Confluence does not delete the replies of a footer comment with it:
-    /// they become top-level comments with a new creation time. Defaults to
-    /// `false`.
+    /// Delete a comment that has replies, which is otherwise refused. Cloud
+    /// makes the replies of a top-level footer comment top-level comments with
+    /// a new creation time; other replies may be deleted with the comment or
+    /// left outside its thread. Defaults to `false`.
     #[serde(default)]
     pub orphan_replies: bool,
     /// Must be `true` to confirm this destructive operation; without it the
@@ -3536,9 +3536,10 @@ impl JiraiyaServer {
         description = "Delete a Confluence comment (by `comment_id` from \
                        `confluence_comment_list`). `kind` must be \"footer\" or \"inline\"; a \
                        comment of the other kind is refused. A comment with replies is refused \
-                       too, naming them, unless `orphan_replies: true`: Confluence does not \
-                       delete the replies of a footer comment with it, but makes them top-level \
-                       comments with a new creation time. Irreversible: pass `confirm: true` to \
+                       too, naming them, unless `orphan_replies: true`: Cloud makes the replies \
+                       of a top-level footer comment top-level comments with a new creation \
+                       time, and other replies may be deleted with the comment or left outside \
+                       its thread. Irreversible: pass `confirm: true` to \
                        authorise — without it the tool refuses and makes no API call. Returns \
                        YAML, with a `warnings` key naming any replies left behind. Mirrors \
                        `jiraiya confluence comment delete`.",

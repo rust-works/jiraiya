@@ -438,7 +438,8 @@ mod tests {
             .comment_delete_target("5", CommentKind::Footer, REFUSE)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("400"), "{err}");
+        assert!(err.to_string().ends_with("so nothing was deleted"), "{err}");
+        assert!(format!("{err:#}").contains("400"), "{err:#}");
     }
 
     #[tokio::test]
