@@ -3165,14 +3165,24 @@ async fn mcp_binary_refuses_an_unknown_toolset() -> Result<()> {
     Ok(())
 }
 
-/// Runs the `jiraiya-mcp` binary with `settings` as the `settings.json` under
-/// a temporary `HOME` and `env` added to its environment, calls each of
-/// `calls` (a tool name and its arguments), and returns their results in order
-/// and everything it wrote to stderr. Every stdout line must be a JSON-RPC
-/// frame.
+/// [`run_mcp`] with `settings` as the `settings.json`.
 #[cfg(unix)]
 async fn run_mcp_with_settings(
     settings: &str,
+    env: &[(&str, &str)],
+    calls: &[(&str, serde_json::Value)],
+) -> Result<(Vec<serde_json::Value>, String)> {
+    run_mcp(Some(settings), env, calls).await
+}
+
+/// Runs the `jiraiya-mcp` binary with `settings`, if any, as the
+/// `settings.json` under a temporary `HOME` and `env` added to its
+/// environment, calls each of `calls` (a tool name and its arguments), and
+/// returns their results in order and everything it wrote to stderr. Every
+/// stdout line must be a JSON-RPC frame.
+#[cfg(unix)]
+async fn run_mcp(
+    settings: Option<&str>,
     env: &[(&str, &str)],
     calls: &[(&str, serde_json::Value)],
 ) -> Result<(Vec<serde_json::Value>, String)> {
@@ -3181,8 +3191,10 @@ async fn run_mcp_with_settings(
     use tokio::process::Command;
 
     let home = tempfile::tempdir()?;
-    std::fs::create_dir_all(home.path().join(".jiraiya"))?;
-    std::fs::write(home.path().join(".jiraiya/settings.json"), settings)?;
+    if let Some(settings) = settings {
+        std::fs::create_dir_all(home.path().join(".jiraiya"))?;
+        std::fs::write(home.path().join(".jiraiya/settings.json"), settings)?;
+    }
     let mut command = Command::new(env!("CARGO_BIN_EXE_jiraiya-mcp"));
     // The developer's credentials, selections and log filter stay out of it.
     for (name, _) in std::env::vars_os() {
@@ -3397,5 +3409,195 @@ async fn mcp_binary_refuses_a_broken_selection_without_quoting_it() -> Result<()
         "{stderr}"
     );
     assert!(output.stdout.is_empty());
+    Ok(())
+}
+
+/// rust-works/jiraiya#588: starts the `jiraiya-mcp` binary under a temporary
+/// `HOME` whose `.jiraiya` directory `arrange` fills, with `env` added to its
+/// environment, and asserts that it refuses to start: exit status 1, nothing on
+/// stdout, and each of `expected` on stderr, which quotes nothing of the
+/// settings. `arrange` returns the path it takes every permission from, if any.
+#[cfg(unix)]
+async fn assert_mcp_binary_refuses_to_start(
+    case: &str,
+    arrange: impl FnOnce(&std::path::Path) -> Result<Option<std::path::PathBuf>>,
+    env: &[(&str, std::ffi::OsString)],
+    expected: &[&str],
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join(".jiraiya");
+    std::fs::create_dir_all(&dir)?;
+    let locked = arrange(&dir)?;
+    let set_mode = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    };
+    if let Some(path) = &locked {
+        set_mode(path, 0o000)?;
+    }
+    // Root opens what has no permissions, so it cannot see these cases.
+    let root_reads = locked
+        .as_ref()
+        .is_some_and(|path| std::fs::File::open(path).is_ok());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_jiraiya-mcp"));
+    // The developer's credentials, selections and log filter stay out of it.
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if text.starts_with("ATLASSIAN_") || text.starts_with("JIRAIYA_") || text == "RUST_LOG" {
+            command.env_remove(&name);
+        }
+    }
+    let child = command
+        .env("JIRAIYA_LOG_DISABLE", "1")
+        .env("HOME", home.path())
+        .envs(env.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let output = match child {
+        Ok(child) => tokio::time::timeout(common::deadline(), child.wait_with_output()).await,
+        Err(e) => Ok(Err(e)),
+    };
+    // Restored before anything can fail, so the directory can be removed.
+    if let Some(path) = &locked {
+        set_mode(path, 0o700)?;
+    }
+    if root_reads {
+        return Ok(());
+    }
+    let output = output??;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{case}: {stderr}");
+    assert!(output.stdout.is_empty(), "{case}");
+    assert!(stderr.contains("Error: "), "{case}: {stderr}");
+    for text in expected {
+        assert!(stderr.contains(text), "{case}: {stderr}");
+    }
+    assert!(
+        !stderr.contains("sekrit") && !stderr.contains("falling back to default settings"),
+        "{case}: {stderr}"
+    );
+    Ok(())
+}
+
+/// rust-works/jiraiya#588: a `settings.json` that selects tools and cannot be
+/// read stops the server.
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_binary_refuses_a_settings_file_it_cannot_read() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    const SELECTION: &str = r#"{ "mcp": { "read_only": true }, "env": { "K": "sekrit" } }"#;
+    let write = |dir: &Path| {
+        let file = dir.join("settings.json");
+        std::fs::write(&file, SELECTION).map(|()| file)
+    };
+    let unreadable = "settings.json cannot be read, so the MCP tool selection";
+
+    assert_mcp_binary_refuses_to_start(
+        "file without permissions",
+        |dir| Ok(Some(write(dir)?)),
+        &[],
+        &[unreadable, "/.jiraiya/settings.json", "Permission denied"],
+    )
+    .await?;
+    assert_mcp_binary_refuses_to_start(
+        "directory without permissions",
+        |dir| {
+            write(dir)?;
+            Ok(Some(dir.to_path_buf()))
+        },
+        &[],
+        &[unreadable, "/.jiraiya/settings.json", "Permission denied"],
+    )
+    .await?;
+    assert_mcp_binary_refuses_to_start(
+        "not UTF-8",
+        |dir| {
+            let bytes = b"{\"mcp\":{\"read_only\":true},\"x\":\"sekrit\xff\"}";
+            std::fs::write(dir.join("settings.json"), bytes)?;
+            Ok(None)
+        },
+        &[],
+        &[unreadable, "valid UTF-8"],
+    )
+    .await?;
+    assert_mcp_binary_refuses_to_start(
+        "dangling link",
+        |dir| {
+            symlink(dir.join("gone"), dir.join("settings.json"))?;
+            Ok(None)
+        },
+        &[],
+        &[
+            unreadable,
+            "is a symbolic link to something that does not exist",
+        ],
+    )
+    .await?;
+    assert_mcp_binary_refuses_to_start(
+        "selection in an env map",
+        |dir| {
+            let settings = r#"{ "env": { "JIRAIYA_MCP_READ_ONLY": "1", "K": "sekrit" } }"#;
+            std::fs::write(dir.join("settings.json"), settings)?;
+            Ok(None)
+        },
+        &[],
+        &["settings.json sets JIRAIYA_MCP_READ_ONLY in an env map"],
+    )
+    .await
+}
+
+/// rust-works/jiraiya#588: a selection variable the server would not read
+/// stops it.
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_binary_refuses_a_selection_variable_it_would_not_read() -> Result<()> {
+    use std::os::unix::ffi::OsStringExt;
+
+    for (name, value, expected) in [
+        (
+            "JIRAIYA_MCP_READONLY",
+            std::ffi::OsString::from("1"),
+            "did you mean JIRAIYA_MCP_READ_ONLY?",
+        ),
+        (
+            "JIRAIYA_MCP_TOOLSETS",
+            std::ffi::OsString::from_vec(b"log\xff".to_vec()),
+            "JIRAIYA_MCP_TOOLSETS is not valid UTF-8",
+        ),
+    ] {
+        assert_mcp_binary_refuses_to_start(
+            name,
+            |_| Ok(None),
+            &[(name, value)],
+            &["Invalid MCP tool selection", expected],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// rust-works/jiraiya#588: with no `settings.json`, the server starts with the
+/// defaults and says nothing about it.
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_binary_takes_a_missing_settings_file_as_the_defaults() -> Result<()> {
+    let calls = [("atlassian_auth_status", serde_json::json!({}))];
+    let (results, stderr) = run_mcp(None, &[], &calls).await?;
+    assert!(!stderr.contains("settings"), "{stderr}");
+    let status = results[0]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        status.contains("scopes:")
+            && !status.contains("settings_error")
+            && !status.contains("mcp_tools"),
+        "{status}"
+    );
     Ok(())
 }

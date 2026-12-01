@@ -13,6 +13,7 @@
 //! [`JiraiyaServer::with_tool_selection`]: super::server::JiraiyaServer::with_tool_selection
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 
 use anyhow::{bail, Result};
 use serde::Serialize;
@@ -28,6 +29,13 @@ pub const TOOLSETS_ENV: &str = "JIRAIYA_MCP_TOOLSETS";
 pub const ENABLED_TOOLS_ENV: &str = "JIRAIYA_MCP_ENABLED_TOOLS";
 /// Comma-separated tools to hide; overrides `mcp.disabled_tools`.
 pub const DISABLED_TOOLS_ENV: &str = "JIRAIYA_MCP_DISABLED_TOOLS";
+/// The variables that choose which tools the server exposes.
+const SELECTION_ENVS: [&str; 4] = [
+    READ_ONLY_ENV,
+    TOOLSETS_ENV,
+    ENABLED_TOOLS_ENV,
+    DISABLED_TOOLS_ENV,
+];
 
 /// A named group of tools that can be exposed together.
 #[derive(Debug, Clone, Copy)]
@@ -574,6 +582,66 @@ fn misspelled_selection_key(key: &str) -> Option<&'static str> {
     }
 }
 
+/// Refuses a variable meant to select tools that would not be read.
+///
+/// `variables` is the server's environment, as `(name, value)` pairs.
+/// [`ToolSelection::resolve`] sees nothing of such a variable, which would
+/// leave exposed a tool it was meant to hide (rust-works/jiraiya#588). A blank
+/// variable counts as unset. Any other `JIRAIYA_MCP_*` variable that does not
+/// look like a selection variable is ignored.
+///
+/// # Errors
+///
+/// When a variable is a misspelling of a selection variable, matched as a
+/// misspelt `mcp` key is; is the `_FILE`, `_COMMAND` or `_ENV` form of one,
+/// which only the credentials have; or is a selection variable whose value is
+/// not UTF-8, which would read as unset.
+pub fn check_selection_variables(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<()> {
+    variables
+        .into_iter()
+        .try_for_each(|(name, value)| check_selection_variable(&name, &value))
+        .map_err(|e| e.context("Invalid MCP tool selection"))
+}
+
+/// [`check_selection_variables`] for one variable. No error repeats a value.
+fn check_selection_variable(name: &OsStr, value: &OsStr) -> Result<()> {
+    // A name that is not UTF-8 is no spelling of a selection variable.
+    let Some(name) = name.to_str() else {
+        return Ok(());
+    };
+    let upper = name.to_ascii_uppercase();
+    let Some(suffix) = upper.strip_prefix("JIRAIYA_MCP_") else {
+        return Ok(());
+    };
+    if value.to_str().is_some_and(|value| value.trim().is_empty()) {
+        return Ok(());
+    }
+    // Windows reads a variable whatever its case.
+    let read = SELECTION_ENVS
+        .iter()
+        .any(|known| *known == name || (cfg!(windows) && known.eq_ignore_ascii_case(name)));
+    if read {
+        if value.to_str().is_none() {
+            bail!("{name} is not valid UTF-8");
+        }
+        return Ok(());
+    }
+    let key = ["_FILE", "_COMMAND", "_ENV"]
+        .iter()
+        .find_map(|companion| suffix.strip_suffix(companion))
+        .unwrap_or(suffix);
+    if let Some(meant) = misspelled_selection_key(key) {
+        bail!(
+            "{name} is not a variable the server reads; did you mean JIRAIYA_MCP_{}? \
+             (rust-works/jiraiya#588)",
+            meant.to_ascii_uppercase()
+        );
+    }
+    Ok(())
+}
+
 /// `key`'s value in `env`, unless it is unset or blank.
 fn non_blank(env: &impl EnvSource, key: &str) -> Option<String> {
     env.var(key).filter(|value| !value.trim().is_empty())
@@ -875,6 +943,72 @@ mod tests {
         assert!(ToolSelection::resolve(&MapEnv::new(), &settings)
             .unwrap()
             .is_default());
+    }
+
+    /// rust-works/jiraiya#588: a variable meant to select tools that the
+    /// server would not read stops it.
+    #[test]
+    fn check_selection_variables_refuses_what_would_not_be_read() {
+        let check = |name: &str, value: &str| {
+            check_selection_variables([(OsString::from(name), OsString::from(value))])
+        };
+        for (name, meant) in [
+            ("JIRAIYA_MCP_READONLY", READ_ONLY_ENV),
+            ("JIRAIYA_MCP_READ_ONLY_MODE", READ_ONLY_ENV),
+            ("JIRAIYA_MCP_TOOLSET", TOOLSETS_ENV),
+            ("JIRAIYA_MCP_TOOLS", ENABLED_TOOLS_ENV),
+            ("JIRAIYA_MCP_ALLOWED_TOOLS", ENABLED_TOOLS_ENV),
+            ("JIRAIYA_MCP_DISABLED_TOOL", DISABLED_TOOLS_ENV),
+            ("JIRAIYA_MCP_READ_ONLY_FILE", READ_ONLY_ENV),
+            ("JIRAIYA_MCP_TOOLSETS_COMMAND", TOOLSETS_ENV),
+            ("JIRAIYA_MCP_ENABLED_TOOLS_ENV", ENABLED_TOOLS_ENV),
+            ("JIRAIYA_MCP_DENY_TOOLS_FILE", DISABLED_TOOLS_ENV),
+        ] {
+            let err = check(name, "sekrit").unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "Invalid MCP tool selection: {name} is not a variable the server reads; \
+                     did you mean {meant}? (rust-works/jiraiya#588)"
+                )
+            );
+            // Blank counts as unset.
+            check(name, " ").unwrap();
+        }
+        // Unix reads a variable by its exact case only.
+        #[cfg(unix)]
+        assert!(check("jiraiya_mcp_read_only", "1").is_err());
+        for name in SELECTION_ENVS {
+            check(name, "anything").unwrap();
+        }
+        for name in [
+            "JIRAIYA_MCP_BIN",
+            "JIRAIYA_MCP_LOG_FILE",
+            "JIRAIYA_PROFILE",
+            "RUST_LOG",
+        ] {
+            check(name, "x").unwrap();
+        }
+    }
+
+    /// rust-works/jiraiya#588: a selection variable that is not UTF-8 reads as
+    /// unset, so it stops the server.
+    #[cfg(unix)]
+    #[test]
+    fn check_selection_variables_refuses_a_value_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bytes = || OsString::from_vec(b"sekrit\xff".to_vec());
+        for name in SELECTION_ENVS {
+            let err = check_selection_variables([(name.into(), bytes())]).unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                format!("Invalid MCP tool selection: {name} is not valid UTF-8")
+            );
+        }
+        // Neither another variable's value nor such a name is a selection.
+        check_selection_variables([("JIRAIYA_MCP_BIN".into(), bytes()), (bytes(), "1".into())])
+            .unwrap();
     }
 
     #[test]
