@@ -128,6 +128,7 @@ jiraiya log --query 'kind:http AND (status:5xx OR method:POST)'
 jiraiya log --query 'service:jira -status:2xx'        # jira requests that did not 2xx
 jiraiya log --query 'elapsed:>1000'                   # requests slower than 1s
 jiraiya log --query 'kind:invocation exit_code:>0'    # failed runs
+jiraiya log --query 'kind:invocation exit_code:130'   # MCP calls the client cancelled
 jiraiya log --query 'source:mcp tool:confluence_write'
 ```
 
