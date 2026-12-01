@@ -1000,7 +1000,7 @@ pub(crate) mod tests {
 
     /// `--help` for `jira bulk delete` and `jira bulk status` says that the
     /// count `--wait` and `status` print is Jira's, which leaves out the
-    /// sub-tasks a delete removes (#397).
+    /// sub-tasks a delete removes (rust-works/jiraiya#397).
     #[test]
     fn delete_and_status_help_say_jiras_count_leaves_subtasks_out() {
         use clap::CommandFactory;

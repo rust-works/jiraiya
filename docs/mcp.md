@@ -810,10 +810,12 @@ needs Jira's global bulk change permission.
   the issues and their sub-tasks now come to a different number. With `keys`
   it is optional and checked when given, against the same total, so a count of
   the keys alone is refused when they have sub-tasks. The confirmed call
-  returns that total as `issue_count` too, beside `subtask_count`, while the
-  `total_issue_count` in its `progress` (and in `jira_bulk_status`) is Jira's
-  count of the selected issues, which leaves the sub-tasks out. A complete
-  delete therefore reports it `subtask_count` lower than `issue_count`:
+  returns that total as `issue_count` too, beside `subtask_count` (both as
+  found when the call was made; Jira also deletes a sub-task added after
+  that), while the `total_issue_count` in its `progress` (and in
+  `jira_bulk_status`) is Jira's count of the selected issues, which leaves the
+  sub-tasks out. A complete delete therefore normally reports it
+  `subtask_count` lower than `issue_count`:
 
   ```yaml
   operation: delete
