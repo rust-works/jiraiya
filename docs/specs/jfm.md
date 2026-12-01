@@ -1473,7 +1473,8 @@ Attributes follow Pandoc-style `{key=value flag}` syntax:
   through.
 - Flags: bare words treated as boolean true
 - Each directive reads only the attributes this specification gives it, and
-  `:::layout` and `:::decisions` read none. An attribute it does not read, a
+  `:::layout` and `:::decisions` read none. An attribute it does not read, one
+  written as a flag where it reads `key=value` or the other way round, a
   second value of one it reads once, or a value it cannot use, such as
   `:::column{width=half}`, is dropped with a
   [warning](#conversion-warnings)
@@ -1541,9 +1542,11 @@ conversion:
   or a second value of a key it reads once (`:::expand{title=A title=B}`);
 - a value that a directive or a pipe-table cell reads but cannot use: a
   `colspan`, `rowspan`, `border-size` or `width` that is not a number, a
-  `colwidth` with a width that is not one, or a table's `numbered` with a value
-  other than `false`. `| {colspan=two} x |` is a cell with `{}` attributes, and
-  the conversion warns that it ignored `colspan=two`.
+  `colwidth` with a width that is not one, a table's `numbered` with a value
+  other than `false`, or a `fragmentName` without a `fragmentLocalId`. Such a
+  value is read as if it were not written: `| {colspan=two} x |` is a cell
+  with `{}` attributes, and the conversion warns that it ignored
+  `colspan=two`.
 
   As for spans, each one gets its own warning, which names the attribute and
   quotes the directive or cell, with the text between its brackets shortened
@@ -1889,9 +1892,10 @@ the `::::table` line, or on the line after a pipe table.
 Cells take `colspan`, `rowspan`, `bg`, `colwidth`, `valign` and `localId`, and
 a directive cell `border-color` and `border-size` too. `colspan`, `rowspan`,
 `border-size` and the table's `width` are numbers, `colwidth` is numbers
-separated by commas, and `numbered` is a flag or `numbered=false`. A value
-that is not, or an attribute a table, row, cell or caption does not take, is
-dropped with a [warning](#conversion-warnings).
+separated by commas, each of which must be one, and `numbered` is a flag or
+`numbered=false`. A value that is not, or an attribute a table, row, cell or
+caption does not take, is dropped with a [warning](#conversion-warnings), on
+the `::::table` line and on the line after a pipe table alike.
 
 A pipe table's first row is its header row, and its separator row gives every
 cell of a column the alignment of its header. A table whose first row is not all
@@ -1983,7 +1987,8 @@ image:
 ```
 
 When parsing, `border-color` defaults to `#000000` and `border-size` defaults
-to `1` when only one is present.
+to `1` when only one is present. A `border-size` that is not a number is read
+as if it were not written.
 
 ## `localId` Preservation
 
