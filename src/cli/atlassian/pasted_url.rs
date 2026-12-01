@@ -308,14 +308,14 @@ mod tests {
         use clap::CommandFactory;
         let mut found = Vec::new();
         arguments(&crate::cli::Cli::command(), "jiraiya", &mut found);
-        let missing: Vec<_> = found
+        let missing: Vec<(&str, &str)> = found
             .iter()
-            .filter(|(_, arg)| NAMES.contains(&arg.get_id().as_str()))
-            .filter(|(path, arg)| !NOT_URL.contains(&(path.as_str(), arg.get_id().as_str())))
-            .filter(|(_, arg)| !takes_urls(arg))
-            .map(|(path, arg)| format!("(\"{path}\", \"{}\")", arg.get_id()))
+            .map(|(path, arg)| (path.as_str(), arg.get_id().as_str(), arg))
+            .filter(|(_, id, _)| NAMES.contains(id))
+            .filter(|(path, id, _)| !NOT_URL.contains(&(path, id)))
+            .filter_map(|(path, id, arg)| (!takes_urls(arg)).then_some((path, id)))
             .collect();
-        assert!(missing.is_empty(), "missing:\n{}", missing.join(",\n"));
+        assert!(missing.is_empty(), "missing: {missing:#?}");
         let listed: Vec<_> = NOT_URL
             .iter()
             .filter(|(path, id)| {
@@ -329,6 +329,8 @@ mod tests {
 
     #[test]
     fn errors_name_the_problem() {
+        assert_eq!(nonempty_issue_key("").unwrap_err(), "a value is required");
+        assert_eq!(nonempty_issue_key("PROJ-1").unwrap(), "PROJ-1");
         let message = board_id("x").unwrap_err();
         assert_eq!(message, "invalid digit found in string");
         let message = sprint_id("https://example.atlassian.net/browse/PROJ-1").unwrap_err();

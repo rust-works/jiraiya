@@ -398,9 +398,11 @@ impl fmt::Display for Origin<'_> {
     }
 }
 
-/// Checks that `url` is on `instance_url`, the site requests go to: the same
-/// origin (scheme, host and port, as the `url` crate normalises them) and,
-/// for a Server/Data Center instance with a context path, a path under it.
+/// Checks that `url` is on `instance_url`, the site requests go to.
+///
+/// That is the same origin (scheme, host and port, as the `url` crate
+/// normalises them) and, for a Server/Data Center instance with a context
+/// path, a path under it.
 ///
 /// # Errors
 ///
@@ -437,8 +439,9 @@ tokio::task_local! {
     static PASTED_URLS: Vec<Url>;
 }
 
-/// Runs `future` with `urls` as the URLs its keys and IDs were taken from,
-/// which [`check_pasted_urls`] checks once the site is known. A task the
+/// Runs `future` with `urls` as the URLs its keys and IDs were taken from.
+///
+/// [`check_pasted_urls`] checks them once the site is known. A task the
 /// future spawns does not inherit them, as with the call's selection, so
 /// credentials must be loaded before work fans out.
 pub async fn with_pasted_urls<F: std::future::Future>(urls: Vec<Url>, future: F) -> F::Output {
