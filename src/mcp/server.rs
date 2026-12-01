@@ -127,6 +127,8 @@ impl ServerHandler for JiraiyaServer {
             Ok(auth::CallTarget::default())
         };
         let ctx = request_log::RequestLogContext::mcp(tool.clone());
+        let cancelled = context.ct.clone();
+        let task_call = cancel::TaskCall::new(&context);
         request_log::CTX
             .scope(ctx, async move {
                 let started = std::time::Instant::now();
@@ -147,7 +149,10 @@ impl ServerHandler for JiraiyaServer {
                         let tcc = rmcp::handler::server::tool::ToolCallContext::new(
                             self, request, context,
                         );
-                        let call = auth::with_call_target(target, self.tool_router.call(tcc));
+                        let call = auth::with_call_target(
+                            target,
+                            cancel::with_task_call(task_call, self.tool_router.call(tcc)),
+                        );
                         let (result, reported) = warnings::collect(call).await;
                         (
                             tool_failure_as_result(result, registered),
@@ -156,8 +161,18 @@ impl ServerHandler for JiraiyaServer {
                         )
                     }
                 };
-                let error = invocation_error(&result);
-                let exit_code = i32::from(error.is_some());
+                // rmcp drops a cancelled call's response, so the record is
+                // where what it did (a task's ID, how far a download got) is
+                // kept (rust-works/jiraiya#417).
+                let (exit_code, error) = if cancelled.is_cancelled() {
+                    (
+                        CANCELLED_EXIT_CODE,
+                        Some(cancelled_invocation_error(&result)),
+                    )
+                } else {
+                    let error = invocation_error(&result);
+                    (i32::from(error.is_some()), error)
+                };
                 request_log::record_invocation(request_log::InvocationOutcome {
                     command: vec![tool],
                     command_line: Vec::new(),
@@ -315,6 +330,25 @@ fn with_target(
     }
 }
 
+/// The exit code an invocation record gives a tool call the client
+/// cancelled: 130, as for a command stopped by Ctrl-C (SIGINT), so that
+/// `exit_code:130` finds cancelled calls and `exit_code:1` real failures.
+pub const CANCELLED_EXIT_CODE: i32 = 130;
+
+/// The invocation record's error for a call the client cancelled: the
+/// cancellation error the call ended with, or `request cancelled` and the
+/// result the client did not receive.
+fn cancelled_invocation_error(result: &Result<CallToolResponse, McpError>) -> String {
+    match result {
+        Err(err) if cancel::is_cancelled_error(err) => err.to_string(),
+        Err(err) => format!("request cancelled: {err}"),
+        Ok(CallToolResponse::Complete(result)) => {
+            format!("request cancelled: {}", result_text(result))
+        }
+        Ok(_) => "request cancelled".to_string(),
+    }
+}
+
 /// The error a tool call is logged with: a protocol error, or a tool error
 /// result (`isError`), as rmcp returns an argument the tool refused,
 /// [`params_check`] an argument it does not take and
@@ -323,16 +357,21 @@ fn with_target(
 fn invocation_error(result: &Result<CallToolResponse, McpError>) -> Option<String> {
     match result {
         Err(err) => Some(err.to_string()),
-        Ok(CallToolResponse::Complete(result)) if result.is_error == Some(true) => Some(
-            result
-                .content
-                .iter()
-                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
+        Ok(CallToolResponse::Complete(result)) if result.is_error == Some(true) => {
+            Some(result_text(result))
+        }
         Ok(_) => None,
     }
+}
+
+/// The text blocks of a tool's result, one per line.
+fn result_text(result: &CallToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -1020,6 +1059,34 @@ mod tests {
 
     /// Issue #153: the request log records a refused argument as a failed
     /// call, whether rmcp or the unknown-argument check refused it.
+    /// rust-works/jiraiya#417: a cancelled call is recorded with what it
+    /// returned, which its client never sees.
+    #[test]
+    fn a_cancelled_call_is_recorded_with_its_result() {
+        let cancelled: Result<CallToolResponse, McpError> =
+            Err(cancel::cancelled_error_with("3 pages done"));
+        assert_eq!(
+            cancelled_invocation_error(&cancelled),
+            "-32603: request cancelled(\"3 pages done\")"
+        );
+        let failed: Result<CallToolResponse, McpError> =
+            Err(McpError::internal_error("boom", None));
+        assert_eq!(
+            cancelled_invocation_error(&failed),
+            "request cancelled: -32603: boom"
+        );
+        let done: Result<CallToolResponse, McpError> =
+            Ok(CallToolResult::success(vec![Content::text("task_id: '7'")]).into());
+        assert_eq!(
+            cancelled_invocation_error(&done),
+            "request cancelled: task_id: '7'"
+        );
+        let pending = Ok(CallToolResponse::InputRequired(
+            rmcp::model::InputRequiredResult::new(None, Some("state".to_string())),
+        ));
+        assert_eq!(cancelled_invocation_error(&pending), "request cancelled");
+    }
+
     #[test]
     fn invocation_error_counts_tool_errors_as_failures() {
         let refused: Result<CallToolResponse, McpError> =

@@ -53,7 +53,7 @@ use crate::cli::atlassian::confluence::comment::{
     replies_left_out, reply_headline, reply_notes, CommentKindFilter,
 };
 use crate::cli::atlassian::confluence::download::{
-    run_download, DownloadParams, ManifestEntry, OnConflict,
+    run_download_until, DownloadCancelled, DownloadParams, ManifestEntry, OnConflict,
 };
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
@@ -61,6 +61,7 @@ use crate::data::yaml::to_yaml;
 use crate::utils::download::{ensure_nothing_overwritten, save_download};
 use crate::utils::path::attachment_filename;
 
+use super::cancel::{stopped_waiting, tool_error_or_cancelled, Cancelled, TaskCall};
 use super::confluence_template_tools::{run_create_tool, ConfluenceCreateToolParams};
 use super::content_input::{require_content_input, resolve_content_input};
 use super::dry_run::dry_run_request_yaml;
@@ -1966,7 +1967,8 @@ async fn copy_result(
 /// the task ID.
 const MCP_LONG_TASK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How a tree copy waits for its task: `None` returns at once.
+/// How a tree copy waits for its task (`None` returns at once): the poll
+/// interval and timeout.
 type LongTaskWait = Option<(std::time::Duration, std::time::Duration)>;
 
 /// Runs the `confluence_copy` tool: a single-page copy, or with `recursive` a
@@ -1978,10 +1980,14 @@ type LongTaskWait = Option<(std::time::Duration, std::time::Duration)>;
 /// copy's task is started. Once it is, the result always carries `task_id`:
 /// a failed task or wait is reported in `failure`, so a retry does not copy
 /// the tree twice.
+///
+/// A copy is not started once `call` is cancelled, and a wait stops when it
+/// is, with a `failure` that says the task continues (rust-works/jiraiya#417).
 async fn run_confluence_copy(
     api: &ConfluenceApi,
     params: &ConfluenceCopyParams,
     wait: LongTaskWait,
+    call: &TaskCall,
 ) -> Result<String> {
     /// The result of a page hierarchy copy.
     #[derive(Serialize)]
@@ -2021,6 +2027,7 @@ async fn run_confluence_copy(
         let Some(title) = params.title.as_deref() else {
             anyhow::bail!("Give the new page's `title`. Nothing was copied.");
         };
+        call.check_not_cancelled()?;
         return copy_result(api, &params.page_id, &destination, title, options).await;
     }
 
@@ -2047,17 +2054,28 @@ async fn run_confluence_copy(
         prefix: params.title_prefix.clone(),
         replace,
     };
+    call.check_not_cancelled()?;
     let task_id = api
         .copy_page_hierarchy(&params.page_id, parent, options, &titles)
         .await?;
     let (task, failure) = match wait {
         Some((interval, timeout)) => {
-            match api.wait_for_long_task(&task_id, interval, timeout).await {
-                Ok(task) => {
+            call.announce(format!(
+                "Confluence copy task {task_id} started; waiting for it. Cancelling stops the \
+                 wait, not the copy: `confluence_long_task_status` reads it."
+            ))
+            .await;
+            let waited = api.wait_for_long_task(&task_id, interval, timeout);
+            match call.unless_cancelled(waited).await {
+                Some(Ok(task)) => {
                     let failure = task.failure();
                     (Some(task), failure)
                 }
-                Err(e) => (
+                None => (
+                    None,
+                    Some(stopped_waiting("Confluence", "confluence_long_task_status")),
+                ),
+                Some(Err(e)) => (
                     None,
                     Some(format!(
                         "The copy was started, but waiting for it failed: {e:#}. It may still \
@@ -2828,10 +2846,10 @@ impl JiraiyaServer {
                 .wait
                 .unwrap_or(true)
                 .then_some((LONG_TASK_WAIT_INTERVAL, MCP_LONG_TASK_WAIT_TIMEOUT));
-            run_confluence_copy(&api, &params, wait).await
+            run_confluence_copy(&api, &params, wait, &TaskCall::current()).await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -3094,7 +3112,9 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceDownloadParams>,
     ) -> Result<CallToolResult, McpError> {
-        let summary = run_confluence_download(params).await.map_err(tool_error)?;
+        let summary = run_confluence_download(params, &TaskCall::current())
+            .await
+            .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(summary))
     }
 
@@ -5216,7 +5236,13 @@ async fn run_confluence_move(params: &ConfluenceMoveParams) -> Result<String> {
     to_yaml(&moved)
 }
 
-async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<String> {
+///
+/// Cancelling `call` stops the download ([`run_download_until`]); it then
+/// fails with [`Cancelled`], saying how many pages finished.
+async fn run_confluence_download(
+    params: ConfluenceDownloadParams,
+    call: &TaskCall,
+) -> Result<String> {
     if params.id.is_none() && params.space.is_none() {
         anyhow::bail!("confluence_download requires either `id` or `space`");
     }
@@ -5248,7 +5274,12 @@ async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<Str
         instance_url,
     };
 
-    let downloaded = run_download(&api, &download_params).await?;
+    let downloaded = run_download_until(&api, &download_params, call.token())
+        .await
+        .map_err(|e| match e.downcast::<DownloadCancelled>() {
+            Ok(cancelled) => Cancelled(cancelled.to_string()).into(),
+            Err(e) => e,
+        })?;
     build_download_summary(&output_dir, downloaded)
 }
 
@@ -6725,7 +6756,9 @@ mod tests {
             include_attachments: None,
             on_conflict: None,
         };
-        let err = run_confluence_download(params).await.unwrap_err();
+        let err = run_confluence_download(params, &TaskCall::default())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("`id` or `space`"));
     }
 
@@ -6782,7 +6815,9 @@ mod tests {
             on_conflict: None,
         };
 
-        let summary = run_confluence_download(params).await.unwrap();
+        let summary = run_confluence_download(params, &TaskCall::default())
+            .await
+            .unwrap();
         assert!(summary.contains("page_count: 1"));
         assert!(summary.contains("Root Page"));
     }
@@ -11104,9 +11139,14 @@ mod tests {
             include: Some(vec![CopyItem::Permissions]),
             ..copy_params()
         };
-        let yaml = run_confluence_copy(&phase2d_mock_api(&server), &params, None)
-            .await
-            .unwrap();
+        let yaml = run_confluence_copy(
+            &phase2d_mock_api(&server),
+            &params,
+            None,
+            &TaskCall::default(),
+        )
+        .await
+        .unwrap();
         let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         assert_eq!(value["id"].as_str(), Some("99"), "{yaml}");
         assert_eq!(value["title"].as_str(), Some("Top"), "{yaml}");
@@ -11195,9 +11235,14 @@ mod tests {
             ),
         ];
         for (params, expected) in cases {
-            let error = run_confluence_copy(&phase2d_mock_api(&server), &params, None)
-                .await
-                .unwrap_err();
+            let error = run_confluence_copy(
+                &phase2d_mock_api(&server),
+                &params,
+                None,
+                &TaskCall::default(),
+            )
+            .await
+            .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
             assert!(error.to_string().contains("Nothing was copied"), "{error}");
         }
@@ -11265,9 +11310,14 @@ mod tests {
         )
         .await;
 
-        let yaml = run_confluence_copy(&phase2d_mock_api(&server), &tree_params(), FAST_WAIT)
-            .await
-            .unwrap();
+        let yaml = run_confluence_copy(
+            &phase2d_mock_api(&server),
+            &tree_params(),
+            FAST_WAIT,
+            &TaskCall::default(),
+        )
+        .await
+        .unwrap();
         let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         assert_eq!(value["task_id"].as_str(), Some("777"), "{yaml}");
         assert_eq!(
@@ -11280,6 +11330,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancelled_tree_copy_wait_returns_the_task_and_says_it_continues() {
+        let server = wiremock::MockServer::start().await;
+        mount_tree_copy(
+            &server,
+            serde_json::json!({"prefix": "Copy ", "search": "Draft", "replace": ""}),
+            Some(serde_json::json!({
+                "id": "777", "finished": false, "successful": false, "percentageComplete": 10
+            })),
+        )
+        .await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let call = TaskCall::with_token(cancel.clone());
+        let api = phase2d_mock_api(&server);
+        let params = tree_params();
+        let wait = Some((
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_secs(30),
+        ));
+        let started = std::time::Instant::now();
+        let (yaml, ()) = tokio::join!(run_confluence_copy(&api, &params, wait, &call), async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let yaml = yaml.unwrap();
+        let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(value["task_id"].as_str(), Some("777"), "{yaml}");
+        assert!(value.get("task").is_none(), "{yaml}");
+        assert_eq!(
+            value["failure"].as_str(),
+            Some(
+                "The request was cancelled, so jiraiya stopped waiting for the task. The task \
+                 continues on Confluence: check it with `confluence_long_task_status` and the \
+                 `task_id`."
+            ),
+            "{yaml}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_copy_copies_nothing() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let call = TaskCall::with_token(cancel);
+        let single = ConfluenceCopyParams {
+            space_key: Some("ENG".to_string()),
+            title: Some("Top".to_string()),
+            ..copy_params()
+        };
+        for params in [single, tree_params()] {
+            let err = run_confluence_copy(&phase2d_mock_api(&server), &params, FAST_WAIT, &call)
+                .await
+                .unwrap_err();
+            let err = tool_error_or_cancelled(err);
+            assert!(crate::mcp::cancel::is_cancelled_error(&err), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn run_confluence_copy_without_wait_returns_only_the_task() {
         let server = wiremock::MockServer::start().await;
         mount_tree_copy(&server, serde_json::json!({"prefix": "Copy "}), None).await;
@@ -11289,9 +11404,14 @@ mod tests {
             ..tree_params()
         };
 
-        let yaml = run_confluence_copy(&phase2d_mock_api(&server), &params, None)
-            .await
-            .unwrap();
+        let yaml = run_confluence_copy(
+            &phase2d_mock_api(&server),
+            &params,
+            None,
+            &TaskCall::default(),
+        )
+        .await
+        .unwrap();
         let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         assert_eq!(value["task_id"].as_str(), Some("777"), "{yaml}");
         assert!(value.get("task").is_none(), "{yaml}");
@@ -11310,9 +11430,14 @@ mod tests {
             })),
         )
         .await;
-        let yaml = run_confluence_copy(&phase2d_mock_api(&server), &tree_params(), FAST_WAIT)
-            .await
-            .unwrap();
+        let yaml = run_confluence_copy(
+            &phase2d_mock_api(&server),
+            &tree_params(),
+            FAST_WAIT,
+            &TaskCall::default(),
+        )
+        .await
+        .unwrap();
         let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         assert_eq!(value["task_id"].as_str(), Some("777"), "{yaml}");
         assert_eq!(
@@ -11329,9 +11454,14 @@ mod tests {
             None,
         )
         .await;
-        let yaml = run_confluence_copy(&phase2d_mock_api(&server), &tree_params(), FAST_WAIT)
-            .await
-            .unwrap();
+        let yaml = run_confluence_copy(
+            &phase2d_mock_api(&server),
+            &tree_params(),
+            FAST_WAIT,
+            &TaskCall::default(),
+        )
+        .await
+        .unwrap();
         let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         assert_eq!(value["task_id"].as_str(), Some("777"), "{yaml}");
         assert!(value.get("task").is_none(), "{yaml}");

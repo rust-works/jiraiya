@@ -26,6 +26,7 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::cancel::{stopped_waiting, tool_error_or_cancelled, TaskCall};
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
@@ -41,19 +42,25 @@ use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edit
 use crate::atlassian::jira_bulk_move::{resolve_move_mappings, status_pair};
 use crate::cli::atlassian::helpers::create_client;
 
-/// How a write waits for its task: `None` returns at once.
-type Wait = Option<(Duration, Duration)>;
+/// How a write waits for its task, and the tool call it belongs to.
+#[derive(Clone, Default)]
+pub(crate) struct Wait {
+    /// The poll interval and timeout; `None` returns at once.
+    poll: Option<(Duration, Duration)>,
+    /// The call's cancellation, which stops the wait, and its progress token,
+    /// which hears the task's ID before the wait (rust-works/jiraiya#417).
+    call: TaskCall,
+}
 
 /// How long a tool waits for its task: shorter than the CLI's ten minutes,
 /// since an MCP client gives up on a slow call and would lose the task ID.
 const MCP_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The wait a tool's `wait` flag asks for.
-const fn wait_policy(wait: bool) -> Wait {
-    if wait {
-        Some((WAIT_INTERVAL, MCP_WAIT_TIMEOUT))
-    } else {
-        None
+/// The wait a tool's `wait` flag asks for, in the tool call in progress.
+fn wait_policy(wait: bool) -> Wait {
+    Wait {
+        poll: wait.then_some((WAIT_INTERVAL, MCP_WAIT_TIMEOUT)),
+        call: TaskCall::current(),
     }
 }
 
@@ -106,22 +113,33 @@ async fn submit_yaml(
     if dry_run {
         return dry_run_request_yaml("POST", operation.path().to_string(), Some(body));
     }
+    wait.call.check_not_cancelled()?;
     let task = client.submit_bulk_operation(operation, &body).await?;
     // Once submitted, the task ID must reach the caller whatever happens while
     // waiting, or a retry would apply the change twice.
-    let (progress, failure) = match wait {
+    let (progress, failure) = match wait.poll {
         Some((interval, timeout)) => {
-            match wait_for_bulk_task(client, &task.task_id, interval, timeout).await {
-                Ok(progress) => {
+            wait.call
+                .announce(format!(
+                    "Jira bulk {} task {} submitted; waiting for it. Cancelling stops the \
+                     wait, not the task: `jira_bulk_status` reads it.",
+                    operation.noun(),
+                    task.task_id
+                ))
+                .await;
+            let waited = wait_for_bulk_task(client, &task.task_id, interval, timeout);
+            match wait.call.unless_cancelled(waited).await {
+                Some(Ok(progress)) => {
                     let failure = progress.failure();
                     (Some(progress), failure)
                 }
-                Err(e) => (
+                Some(Err(e)) => (
                     None,
                     Some(format!(
                         "The task was submitted, but waiting for it failed: {e:#}"
                     )),
                 ),
+                None => (None, Some(stopped_waiting("Jira", "jira_bulk_status"))),
             }
         }
         None => (None, None),
@@ -712,7 +730,7 @@ impl JiraiyaServer {
             move_yaml(&client, &params, wait_policy(params.wait)).await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         ok_text(yaml)
     }
 
@@ -744,7 +762,7 @@ impl JiraiyaServer {
             bulk_transition_yaml(&client, &params, wait_policy(params.wait)).await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         ok_text(yaml)
     }
 
@@ -811,7 +829,7 @@ impl JiraiyaServer {
             bulk_edit_yaml(&client, &params, wait_policy(params.wait)).await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         ok_text(yaml)
     }
 
@@ -878,7 +896,7 @@ impl JiraiyaServer {
             bulk_delete_yaml(&client, &params, wait_policy(params.wait)).await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         ok_text(yaml)
     }
 
@@ -914,7 +932,7 @@ impl JiraiyaServer {
             .await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         ok_text(yaml)
     }
 
@@ -950,7 +968,7 @@ impl JiraiyaServer {
             .await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         ok_text(yaml)
     }
 
@@ -999,7 +1017,13 @@ mod tests {
         AtlassianClient::new(base_url, "u@t.com", "tok").unwrap()
     }
 
-    const FAST: Wait = Some((Duration::from_millis(5), Duration::from_secs(5)));
+    /// A quick wait, outside any tool call.
+    fn fast() -> Wait {
+        Wait {
+            poll: Some((Duration::from_millis(5), Duration::from_secs(5))),
+            call: TaskCall::default(),
+        }
+    }
 
     fn keys(list: &[&str]) -> Vec<String> {
         list.iter().map(|k| (*k).to_string()).collect()
@@ -1052,7 +1076,7 @@ mod tests {
     #[tokio::test]
     async fn move_refuses_without_confirm_before_any_request() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = move_yaml(&client, &move_params(false, false), None)
+        let err = move_yaml(&client, &move_params(false, false), Wait::default())
             .await
             .unwrap_err()
             .to_string();
@@ -1065,7 +1089,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_project(&server).await;
         let client = mock_client(&server.uri());
-        let yaml = move_yaml(&client, &move_params(false, true), None)
+        let yaml = move_yaml(&client, &move_params(false, true), Wait::default())
             .await
             .unwrap();
         assert!(yaml.contains("dry_run: true"), "{yaml}");
@@ -1090,7 +1114,7 @@ mod tests {
             ("Description".to_string(), "# Why".to_string()),
             ("team".to_string(), "RED".to_string()),
         ]);
-        let yaml = move_yaml(&client, &params, None).await.unwrap();
+        let yaml = move_yaml(&client, &params, Wait::default()).await.unwrap();
         assert!(
             yaml.contains("customfield_10100:\n            retain: true\n            type: raw\n            value:\n            - '10200'"),
             "{yaml}"
@@ -1105,7 +1129,9 @@ mod tests {
         assert!(yaml.contains("type: heading"), "{yaml}");
 
         params.status_map = BTreeMap::from([("Review".to_string(), " ".to_string())]);
-        let err = move_yaml(&client, &params, None).await.unwrap_err();
+        let err = move_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err();
         assert!(
             err.to_string().contains("needs a status on both sides"),
             "{err}"
@@ -1113,7 +1139,9 @@ mod tests {
 
         params.status_map = BTreeMap::new();
         params.fields = BTreeMap::from([("Description".to_string(), String::new())]);
-        let err = move_yaml(&client, &params, None).await.unwrap_err();
+        let err = move_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("Give a value for field \"Description\""),
@@ -1145,7 +1173,7 @@ mod tests {
             .await;
         mount_queue(&server, false).await;
         let client = mock_client(&server.uri());
-        let yaml = move_yaml(&client, &move_params(true, false), FAST)
+        let yaml = move_yaml(&client, &move_params(true, false), fast())
             .await
             .unwrap();
         assert!(yaml.contains("operation: move"), "{yaml}");
@@ -1190,7 +1218,9 @@ mod tests {
             dry_run: false,
             confirm: true,
         };
-        let yaml = bulk_transition_yaml(&client, &params, FAST).await.unwrap();
+        let yaml = bulk_transition_yaml(&client, &params, fast())
+            .await
+            .unwrap();
         assert!(yaml.contains("No permission"), "{yaml}");
         assert!(
             yaml.contains("failure: Bulk task 77 completed, but failed on 1 issue"),
@@ -1226,7 +1256,9 @@ mod tests {
             dry_run: false,
             confirm: true,
         };
-        let yaml = bulk_transition_yaml(&client, &params, None).await.unwrap();
+        let yaml = bulk_transition_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap();
         assert!(yaml.contains("operation: transition"), "{yaml}");
         assert!(!yaml.contains("progress"), "{yaml}");
         let list = bulk_transition_list_yaml(
@@ -1272,18 +1304,24 @@ mod tests {
             dry_run: false,
             confirm: true,
         };
-        let yaml = bulk_edit_yaml(&client, &params, None).await.unwrap();
+        let yaml = bulk_edit_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap();
         assert!(yaml.contains("operation: edit"), "{yaml}");
 
         params.actions = Some(keys(&["customfield_1"]));
         params.dry_run = true;
         params.confirm = false;
-        let preview = bulk_edit_yaml(&client, &params, None).await.unwrap();
+        let preview = bulk_edit_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap();
         assert!(preview.contains("- customfield_1"), "{preview}");
 
         params.confirm = false;
         params.dry_run = false;
-        let err = bulk_edit_yaml(&client, &params, None).await.unwrap_err();
+        let err = bulk_edit_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("Refusing to edit issues"), "{err}");
     }
 
@@ -1345,13 +1383,17 @@ mod tests {
         let client = mock_client(&server.uri());
         let mut params = field_edit_params(&[("story points", "3")], &[]);
         params.remove_fields = BTreeMap::from([("Labels".to_string(), "stale".to_string())]);
-        let yaml = bulk_edit_yaml(&client, &params, None).await.unwrap();
+        let yaml = bulk_edit_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap();
         assert!(yaml.contains("task_id: '77'"), "{yaml}");
 
         // A dry run reads the fields too, and shows the request.
         params.dry_run = true;
         params.confirm = false;
-        let preview = bulk_edit_yaml(&client, &params, None).await.unwrap();
+        let preview = bulk_edit_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap();
         assert!(preview.contains("clearableNumberFields"), "{preview}");
     }
 
@@ -1417,7 +1459,9 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let params = field_edit_params(&[("Components", "api")], &[("Fix versions", "V1")]);
-        let yaml = bulk_edit_yaml(&client, &params, None).await.unwrap();
+        let yaml = bulk_edit_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap();
         assert!(yaml.contains("task_id: '77'"), "{yaml}");
     }
 
@@ -1435,7 +1479,9 @@ mod tests {
         let params = field_edit_params(&[("Assignee", "Alice Smith")], &[]);
         let err = format!(
             "{:#}",
-            bulk_edit_yaml(&client, &params, None).await.unwrap_err()
+            bulk_edit_yaml(&client, &params, Wait::default())
+                .await
+                .unwrap_err()
         );
         assert!(
             err.contains("user field 'Assignee': \"Alice Smith\" is not an account ID: "),
@@ -1450,16 +1496,22 @@ mod tests {
         let client = mock_client("http://127.0.0.1:1");
         let mut params = field_edit_params(&[("Labels", "a")], &[]);
         params.edits = Some(serde_json::json!({"priority": {"priorityId": "2"}}));
-        let err = bulk_edit_yaml(&client, &params, None).await.unwrap_err();
+        let err = bulk_edit_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("not both"), "{err}");
 
         let params = field_edit_params(&[], &[]);
-        let err = bulk_edit_yaml(&client, &params, None).await.unwrap_err();
+        let err = bulk_edit_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("Name the change"), "{err}");
 
         let mut params = field_edit_params(&[], &[("Labels", "a")]);
         params.actions = Some(keys(&["labels"]));
-        let err = bulk_edit_yaml(&client, &params, None).await.unwrap_err();
+        let err = bulk_edit_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err();
         assert!(
             err.to_string().contains("`actions` goes with `edits`"),
             "{err}"
@@ -1516,7 +1568,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = move_yaml(&client, &move_params(true, false), FAST)
+        let yaml = move_yaml(&client, &move_params(true, false), fast())
             .await
             .unwrap();
         assert!(yaml.contains("task_id: '77'"), "{yaml}");
@@ -1548,7 +1600,7 @@ mod tests {
             dry_run: true,
             confirm: false,
         };
-        let err = bulk_transition_yaml(&client, &params, None)
+        let err = bulk_transition_yaml(&client, &params, Wait::default())
             .await
             .unwrap_err()
             .to_string();
@@ -1622,7 +1674,7 @@ mod tests {
     #[tokio::test]
     async fn delete_refuses_without_confirm_before_any_request() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = bulk_delete_yaml(&client, &delete_params(false, false), None)
+        let err = bulk_delete_yaml(&client, &delete_params(false, false), Wait::default())
             .await
             .unwrap_err()
             .to_string();
@@ -1657,7 +1709,9 @@ mod tests {
         params.keys = vec![];
         params.jql = Some("project = P".to_string());
         params.send_notification = None;
-        let yaml = bulk_delete_yaml(&client, &params, None).await.unwrap();
+        let yaml = bulk_delete_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap();
         assert_eq!(
             yaml,
             "dry_run: true\n\
@@ -1679,12 +1733,16 @@ mod tests {
         let client = mock_client(&server.uri());
         let mut params = delete_params(true, false);
         params.keys = keys(&[" ", ""]);
-        let err = bulk_delete_yaml(&client, &params, None).await.unwrap_err();
+        let err = bulk_delete_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("Name the issues"), "{err}");
         params.keys = keys(&["P-1"]);
         params.jql = Some("project = P".to_string());
         params.expected_issue_count = Some(1);
-        let err = bulk_delete_yaml(&client, &params, None).await.unwrap_err();
+        let err = bulk_delete_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("not both"), "{err}");
     }
 
@@ -1708,7 +1766,7 @@ mod tests {
         let mut params = delete_params(true, false);
         params.keys = vec![];
         params.jql = Some("project = P".to_string());
-        let err = bulk_delete_yaml(&client, &params, None)
+        let err = bulk_delete_yaml(&client, &params, Wait::default())
             .await
             .unwrap_err()
             .to_string();
@@ -1733,7 +1791,7 @@ mod tests {
         params.keys = vec![];
         params.jql = Some("project = P".to_string());
         params.expected_issue_count = Some(3);
-        let err = bulk_delete_yaml(&client, &params, None)
+        let err = bulk_delete_yaml(&client, &params, Wait::default())
             .await
             .unwrap_err()
             .to_string();
@@ -1744,7 +1802,9 @@ mod tests {
         // A key list is checked too when a count is given.
         params.jql = None;
         params.keys = keys(&["P-1", "P-2"]);
-        let err = bulk_delete_yaml(&client, &params, None).await.unwrap_err();
+        let err = bulk_delete_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("not the 3 expected"), "{err}");
     }
 
@@ -1770,7 +1830,9 @@ mod tests {
         params.jql = Some("project = P".to_string());
         params.send_notification = None;
         params.expected_issue_count = Some(3);
-        let yaml = bulk_delete_yaml(&client, &params, None).await.unwrap();
+        let yaml = bulk_delete_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap();
         assert_eq!(
             yaml,
             "operation: delete\nissue_count: 3\nsubtask_count: 0\ntask_id: '77'\n"
@@ -1798,7 +1860,7 @@ mod tests {
         // deletes nothing.
         params.expected_issue_count = Some(2);
         mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
-        let err = bulk_delete_yaml(&client, &params, None)
+        let err = bulk_delete_yaml(&client, &params, Wait::default())
             .await
             .unwrap_err()
             .to_string();
@@ -1817,7 +1879,9 @@ mod tests {
             .await;
         mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
         params.expected_issue_count = Some(3);
-        let yaml = bulk_delete_yaml(&client, &params, None).await.unwrap();
+        let yaml = bulk_delete_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap();
         assert_eq!(
             yaml,
             "operation: delete\nissue_count: 3\nsubtask_count: 1\ntask_id: '77'\n"
@@ -1835,7 +1899,7 @@ mod tests {
             .await;
         refuse_deletes(&server).await;
         let client = mock_client(&server.uri());
-        let err = bulk_delete_yaml(&client, &delete_params(true, false), None)
+        let err = bulk_delete_yaml(&client, &delete_params(true, false), Wait::default())
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("sub-tasks"), "{err:#}");
@@ -1872,7 +1936,7 @@ mod tests {
         let client = mock_client(&server.uri());
         let mut params = delete_params(true, false);
         params.wait = true;
-        let yaml = bulk_delete_yaml(&client, &params, FAST).await.unwrap();
+        let yaml = bulk_delete_yaml(&client, &params, fast()).await.unwrap();
         assert_eq!(
             yaml,
             "operation: delete\n\
@@ -1948,7 +2012,7 @@ mod tests {
             &client,
             BulkOperation::Watch,
             &watch_params(false, false),
-            None,
+            Wait::default(),
         )
         .await
         .unwrap();
@@ -1957,7 +2021,7 @@ mod tests {
             &client,
             BulkOperation::Unwatch,
             &watch_params(false, true),
-            FAST,
+            fast(),
         )
         .await
         .unwrap();
@@ -1968,6 +2032,85 @@ mod tests {
         );
     }
 
+    /// A watch request answered with task 77, and the task forever running.
+    async fn mount_running_watch(server: &MockServer, submits: u64) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/watch"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(submits)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/queue/77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "taskId": "77", "status": "RUNNING", "progressPercent": 10,
+                "totalIssueCount": 2, "processedAccessibleIssues": [],
+                "failedAccessibleIssues": {}, "invalidOrInaccessibleIssueCount": 0,
+                "created": 1_795_993_223_295_i64,
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_wait_returns_the_task_and_says_it_continues() {
+        let server = MockServer::start().await;
+        mount_running_watch(&server, 1).await;
+        let client = mock_client(&server.uri());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let wait = Wait {
+            poll: Some((Duration::from_millis(5), Duration::from_secs(30))),
+            call: TaskCall::with_token(cancel.clone()),
+        };
+        let params = watch_params(false, true);
+        let started = std::time::Instant::now();
+        let (yaml, ()) = tokio::join!(
+            bulk_watch_yaml(&client, BulkOperation::Watch, &params, wait),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancel.cancel();
+            }
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            yaml.unwrap(),
+            "operation: watch\nissue_count: 2\ntask_id: '77'\nfailure: 'The request was \
+             cancelled, so jiraiya stopped waiting for the task. The task continues on Jira: \
+             check it with `jira_bulk_status` and the `task_id`.'\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_cancelled_before_it_submits_submits_nothing() {
+        let server = MockServer::start().await;
+        mount_running_watch(&server, 0).await;
+        let client = mock_client(&server.uri());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let wait = Wait {
+            poll: None,
+            call: TaskCall::with_token(cancel),
+        };
+        let err = bulk_watch_yaml(
+            &client,
+            BulkOperation::Watch,
+            &watch_params(false, false),
+            wait,
+        )
+        .await
+        .unwrap_err();
+        let err = tool_error_or_cancelled(err);
+        assert!(crate::mcp::cancel::is_cancelled_error(&err), "{err:?}");
+        assert_eq!(
+            err.data,
+            Some(serde_json::json!(
+                "The request was cancelled before anything was submitted"
+            ))
+        );
+    }
+
     #[tokio::test]
     async fn watch_dry_run_returns_the_request() {
         let client = mock_client("http://127.0.0.1:1");
@@ -1975,7 +2118,7 @@ mod tests {
             &client,
             BulkOperation::Unwatch,
             &watch_params(true, false),
-            None,
+            Wait::default(),
         )
         .await
         .unwrap();
@@ -1989,7 +2132,7 @@ mod tests {
             &client,
             BulkOperation::Watch,
             &watch_params(true, false),
-            None,
+            Wait::default(),
         )
         .await
         .unwrap();
@@ -2023,8 +2166,11 @@ mod tests {
 
     #[test]
     fn wait_policy_maps_the_flag() {
-        assert_eq!(wait_policy(false), None);
-        assert_eq!(wait_policy(true), Some((WAIT_INTERVAL, MCP_WAIT_TIMEOUT)));
+        assert_eq!(wait_policy(false).poll, None);
+        assert_eq!(
+            wait_policy(true).poll,
+            Some((WAIT_INTERVAL, MCP_WAIT_TIMEOUT))
+        );
     }
 
     #[tokio::test]
