@@ -111,7 +111,8 @@ pub struct AtlassianCredentials {
 /// [`load_credentials_with_instance`] directly.
 ///
 /// Inside [`with_call_target`] (an MCP tool call that chose a `profile` or
-/// `instance`, issue rust-works/jiraiya#176), that selection is used instead; see
+/// `instance`, issue rust-works/jiraiya#176, or a CLI invocation with
+/// `--profile`, rust-works/jiraiya#405), that selection is used instead; see
 /// `load_credentials_for_target`.
 pub fn load_credentials() -> Result<AtlassianCredentials> {
     match current_call_target() {
@@ -124,6 +125,9 @@ pub fn load_credentials() -> Result<AtlassianCredentials> {
 
 /// The site and credentials one MCP tool call selects with its `profile` and
 /// `instance` parameters (issue rust-works/jiraiya#176). Neither is a secret.
+///
+/// A CLI invocation with `--profile` makes one too, with its `--instance`
+/// (rust-works/jiraiya#405).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallTarget {
     /// A profile in `settings.json` to take the credentials from.
@@ -155,7 +159,8 @@ pub struct CheckedCallTarget {
 }
 
 tokio::task_local! {
-    /// The selection of the MCP tool call running on this task.
+    /// The selection of the MCP tool call (or `--profile` CLI invocation)
+    /// running on this task.
     static CALL_TARGET: CallTarget;
 }
 
@@ -166,13 +171,17 @@ pub async fn with_call_target<F: std::future::Future>(target: CallTarget, future
     CALL_TARGET.scope(target, future).await
 }
 
-/// The selection of the current MCP tool call, if this task runs one.
+/// The selection of the current MCP tool call or `--profile` CLI invocation,
+/// if this task runs one.
 #[must_use]
 pub fn current_call_target() -> Option<CallTarget> {
     CALL_TARGET.try_with(Clone::clone).ok()
 }
 
-/// Loads the credentials a tool call's `target` selects.
+/// Loads the credentials a tool call's `target` selects, or a CLI
+/// invocation's `--profile` (whose `--instance` is exported as
+/// `JIRAIYA_INSTANCE`, so it counts as configured and only the pairing rule
+/// of [`check_call_target`] applies to it).
 ///
 /// A `profile` reads the credentials from that profile's `env` map alone
 /// ([`Settings::profile_env_source`]): not from the process environment,
@@ -194,6 +203,14 @@ pub(crate) fn load_credentials_for_target(
             Some(profile),
             instance,
         )
+        .map_err(|mut e| {
+            // The profile's own map is all that was read; say so.
+            if let Some(AtlassianError::CredentialsNotFound { process_env, .. }) = e.downcast_mut()
+            {
+                *process_env = false;
+            }
+            e
+        })
     } else {
         let env = settings.env_source();
         load_credentials_from(&env, env.active_profile(), instance)
@@ -407,6 +424,7 @@ pub(crate) fn load_credentials_from(
                 && instance_override.is_none(),
             missing,
             profile: profile.map(str::to_owned),
+            process_env: true,
         }
         .into());
     };

@@ -24,7 +24,9 @@ pub struct InstanceArg {
     /// Takes precedence over `ATLASSIAN_INSTANCE_URL` / settings.json (email
     /// and API token still come from the environment/settings). Lets a
     /// multi-site user target a specific tenant per invocation. Equivalent to
-    /// setting `JIRAIYA_INSTANCE`.
+    /// setting `JIRAIYA_INSTANCE`, except with `--profile`: then
+    /// `JIRAIYA_INSTANCE` is ignored, and this URL must be the profile's own
+    /// site (or, for a Cloud API token, another Atlassian Cloud site).
     #[arg(long, global = true, value_name = "URL")]
     pub instance: Option<String>,
 }
