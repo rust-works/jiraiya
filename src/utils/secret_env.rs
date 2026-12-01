@@ -326,8 +326,8 @@ pub enum SecretEnvError {
 ///
 /// The name is shown only when it looks like a variable name rather than a
 /// secret pasted into `NAME_ENV` by mistake: capitals, digits and `_`, not
-/// starting with a digit, at most [`MAX_SHOWN_NAME`] characters, and with an
-/// `_` unless it is at most [`SHORT_NAME`] characters (`PATH`, `HOME`). An
+/// starting with a digit, at most 64 characters, and with an `_` unless it
+/// is at most 12 characters (`PATH`, `HOME`). An
 /// all-capitals token is long and has no `_`, so it is never echoed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvTarget(Option<String>);
