@@ -742,6 +742,29 @@ mod tests {
     }
 
     #[test]
+    fn an_unquoted_decimal_is_never_taken_for_an_allowed_value() {
+        // Issue #575.
+        let screen = vec![with_allowed(
+            screen_field("fixVersions", "Fix versions", "array", None),
+            &[(Some("21"), Some("2.1")), (Some("210"), Some("2.10"))],
+        )];
+        let e = plan_field_mappings(&[text("Fix versions", "[2.10]")], &screen).unwrap_err();
+        assert!(
+            format!("{e:#}")
+                .contains("the number 2.1 for field 'Fix versions' must be written in quotes"),
+            "{e:#}"
+        );
+        for value in ["2.10", "['2.10']"] {
+            let planned = plan_field_mappings(&[text("Fix versions", value)], &screen).unwrap();
+            assert_eq!(
+                planned["fixVersions"]["value"],
+                serde_json::json!(["210"]),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn values_name_allowed_values_and_are_sent_as_their_ids() {
         let screen = vec![
             with_allowed(

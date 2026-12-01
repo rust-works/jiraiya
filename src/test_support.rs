@@ -907,6 +907,101 @@ pub(crate) async fn mount_issue_with_named_lists(server: &wiremock::MockServer) 
         .await;
 }
 
+/// Mocks the read of issue `PROJ-1`, whose component, version, option, text
+/// and label values are all text that YAML would read as a number or a boolean
+/// if it were not quoted (issue #575).
+pub(crate) async fn mount_issue_with_number_like_names(server: &wiremock::MockServer) {
+    let item = |kind: &str, id: &str, name: &str| {
+        serde_json::json!({
+            "self": format!("{}/rest/api/3/{kind}/{id}", server.uri()),
+            "id": id,
+            "name": name
+        })
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "1",
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "2.10",
+                    "issuetype": {"name": "Task"},
+                    "labels": ["2.10", "0x10"],
+                    "components": [
+                        item("component", "30", "1.0"),
+                        item("component", "31", "1e5")
+                    ],
+                    "fixVersions": [item("version", "210", "2.10")],
+                    "customfield_30": item("version", "210", "2.10"),
+                    "customfield_31": [{"value": "1.50"}, {"value": "True"}],
+                    "customfield_32": "0o17",
+                    "customfield_33": [".5", "+5", "null"]
+                },
+                "names": {
+                    "components": "Components",
+                    "fixVersions": "Fix versions",
+                    "customfield_30": "Target version",
+                    "customfield_31": "Flags",
+                    "customfield_32": "Code",
+                    "customfield_33": "Tags"
+                }
+            })),
+        )
+        .mount(server)
+        .await;
+}
+
+/// The custom fields of [`mount_issue_with_number_like_names`] on a screen.
+/// Beside each value it offers the one an unquoted spelling would turn it
+/// into, such as `2.1` beside `2.10`.
+pub(crate) fn number_like_names_screen() -> serde_json::Value {
+    let custom = "com.atlassian.jira.plugin.system.customfieldtypes";
+    let named = |options: &[(&str, &str)]| -> serde_json::Value {
+        options
+            .iter()
+            .map(|(id, name)| serde_json::json!({"id": id, "name": name}))
+            .collect()
+    };
+    let versions = named(&[("21", "2.1"), ("210", "2.10")]);
+    serde_json::json!({
+        "components": {"name": "Components",
+            "schema": {"type": "array", "items": "component"},
+            "allowedValues": named(&[("30", "1.0"), ("31", "1e5"), ("32", "100000.0")])},
+        "fixVersions": {"name": "Fix versions",
+            "schema": {"type": "array", "items": "version"},
+            "allowedValues": &versions},
+        "customfield_30": {"name": "Target version",
+            "schema": {"type": "version", "custom": format!("{custom}:version")},
+            "allowedValues": versions},
+        "customfield_31": {"name": "Flags",
+            "schema": {"type": "array", "items": "option",
+                "custom": format!("{custom}:multicheckboxes")},
+            "allowedValues": [
+                {"value": "1.5"}, {"value": "1.50"}, {"value": "True"}, {"value": "true"}
+            ]},
+        "customfield_32": {"name": "Code",
+            "schema": {"type": "string", "custom": format!("{custom}:textfield")}},
+        "customfield_33": {"name": "Tags",
+            "schema": {"type": "array", "items": "string",
+                "custom": format!("{custom}:labels")}}
+    })
+}
+
+/// The `fields` a write or create sends for the custom values of
+/// [`mount_issue_with_number_like_names`], resolved on
+/// [`number_like_names_screen`].
+pub(crate) fn number_like_names_payload() -> serde_json::Value {
+    serde_json::json!({
+        "components": [{"id": "30"}, {"id": "31"}],
+        "fixVersions": [{"id": "210"}],
+        "customfield_30": {"id": "210"},
+        "customfield_31": [{"value": "1.50"}, {"value": "True"}],
+        "customfield_32": "0o17",
+        "customfield_33": [".5", "+5", "null"]
+    })
+}
+
 /// The Components, Fix versions and Affects versions fields of a screen, with
 /// the values of [`mount_issue_with_named_lists`] and one more of each. The
 /// archived version is left out, as Jira may.
