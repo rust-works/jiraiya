@@ -26,6 +26,7 @@ pub mod log_tools;
 pub mod output_file;
 pub mod params_check;
 pub mod pasted_url;
+pub mod patch_tools;
 pub mod resources;
 pub mod runtime;
 pub mod server;

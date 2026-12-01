@@ -59,6 +59,7 @@ impl JiraiyaServer {
             + Self::confluence_tool_router()
             + Self::confluence_blog_tool_router()
             + Self::confluence_template_tool_router()
+            + Self::patch_tool_router()
             + Self::atlassian_tool_router()
             + Self::config_tool_router()
             + Self::log_tool_router();
@@ -1133,6 +1134,7 @@ mod tests {
             "confluence_search",
             "confluence_create",
             "confluence_write",
+            "confluence_patch",
             "confluence_delete",
             "confluence_publish",
             "confluence_restore",
@@ -1143,6 +1145,7 @@ mod tests {
             "confluence_blog_read_to_file",
             "confluence_blog_create",
             "confluence_blog_write",
+            "confluence_blog_patch",
             "confluence_blog_delete",
             "confluence_blog_publish",
             "confluence_blog_restore",
@@ -1204,6 +1207,7 @@ mod tests {
             "jira_create",
             "jira_clone",
             "jira_write",
+            "jira_patch",
             "jira_edit",
             "jira_transition",
             "jira_transition_list",
