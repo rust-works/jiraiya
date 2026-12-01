@@ -180,6 +180,10 @@ jiraiya jira edit PROJ-123
 jiraiya jira search --project PROJ --status Open
 jiraiya jira search --jql 'project = PROJ AND assignee = currentUser()' -o json
 
+# Open an issue or a search in the browser (--print prints the URL instead)
+jiraiya jira open PROJ-123
+jiraiya jira search --project PROJ --status Open --web
+
 # Create an issue from a JFM file
 jiraiya jira create issue.md --project PROJ --type Task --summary "Fix bug"
 
@@ -212,6 +216,9 @@ jiraiya confluence read 12345678 --version 3
 jiraiya confluence search --space ENG --title auth
 jiraiya confluence create page.md --space ENG --title "New Page"
 jiraiya confluence write 12345678 page.md   # refuses a stale or mismatched document
+
+# Open a page or blog post in the browser
+jiraiya confluence open 12345678
 
 # Download a page or folder tree, or a whole space, as JFM files. Pages inside
 # folders are included, and the command fails if anything could not be fetched
