@@ -904,6 +904,15 @@ pub fn subtask_count(n: usize) -> String {
     }
 }
 
+/// Whether `err` is Jira's 404 for an issue that does not exist or that the
+/// caller cannot see.
+fn is_missing(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<crate::atlassian::error::AtlassianError>(),
+        Some(crate::atlassian::error::AtlassianError::ApiRequestFailed { status: 404, .. })
+    )
+}
+
 /// Describes what a bulk delete removes, naming up to ten of each kind.
 ///
 /// `2 issues (PROJ-1, PROJ-2) and their 3 sub-tasks (PROJ-3, PROJ-4, PROJ-5)`,
@@ -991,9 +1000,10 @@ impl AtlassianClient {
     /// Jira's search leaves a key that names no issue out of `key in (…)`
     /// rather than failing, so the keys are looked up, one search per 100,
     /// and what came back is compared with what was asked for. Only a search
-    /// that returns fewer issues than it was asked for is compared, so an
-    /// issue that moved project, which comes back under its new key, is not
-    /// called missing on its own.
+    /// that returns fewer issues than it was asked for is compared, and each
+    /// key it left unmatched is then read on its own: an issue that moved
+    /// project comes back from the search under its new key, and its old key
+    /// still reads.
     ///
     /// # Errors
     ///
@@ -1032,12 +1042,18 @@ impl AtlassianClient {
                 .iter()
                 .flat_map(|i| [i.key.to_ascii_uppercase(), i.id.clone()])
                 .collect();
-            let unmatched: Vec<String> = chunk
+            for key in chunk
                 .iter()
                 .filter(|k| !found.contains(&k.to_ascii_uppercase()))
-                .cloned()
-                .collect();
-            missing.extend(unmatched);
+            {
+                match self.get_issue_id(key).await {
+                    Ok(_) => {}
+                    Err(err) if is_missing(&err) => missing.push(key.clone()),
+                    Err(err) => {
+                        return Err(err.context(format!("Failed to look up issue {key} to delete")))
+                    }
+                }
+            }
         }
         if missing.is_empty() {
             return Ok(());

@@ -545,13 +545,13 @@ mod tests {
     async fn other_failures_are_not_called_missing() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("boom"))
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
         let err = client.version_delete_target("1").await.unwrap_err();
         assert!(!err.to_string().contains("does not exist"), "{err}");
-        assert!(err.to_string().contains("500"), "{err}");
+        assert!(err.to_string().contains("400"), "{err}");
     }
 
     #[test]

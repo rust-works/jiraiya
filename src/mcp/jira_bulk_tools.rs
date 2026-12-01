@@ -1783,6 +1783,45 @@ mod tests {
             .unwrap();
     }
 
+    /// A key left unmatched by a short search is read on its own, so an
+    /// issue that moved project is not called missing alongside one that is,
+    /// and a read that fails otherwise is reported.
+    #[tokio::test]
+    async fn the_key_check_reads_each_unmatched_key() {
+        let server = MockServer::start().await;
+        mount_bulk_delete_keys(&server, &["OLD-1", "P-404"], &["NEW-1"]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/OLD-1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "10000"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = client
+            .check_bulk_delete_keys(&keys(&["OLD-1", "P-404"]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "P-404 does not exist, or you cannot see it, so nothing was deleted"
+        );
+
+        let server = MockServer::start().await;
+        mount_bulk_delete_keys(&server, &["P-1"], &[]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-1"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let err = mock_client(&server.uri())
+            .check_bulk_delete_keys(&keys(&["P-1"]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Failed to look up issue P-1 to delete");
+    }
+
     #[tokio::test]
     async fn delete_refuses_an_empty_selection_even_when_confirmed() {
         let server = MockServer::start().await;
