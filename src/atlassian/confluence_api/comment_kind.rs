@@ -61,6 +61,17 @@ fn is_bad_request(error: &anyhow::Error) -> bool {
     )
 }
 
+/// `err`, a failed read of comment `comment_id` as the other kind, after
+/// `kind` had none of that ID: which kind it is, if any, is not known.
+fn unchecked(err: anyhow::Error, comment_id: &str, kind: CommentKind, done: &str) -> anyhow::Error {
+    err.context(format!(
+        "Comment {comment_id} was not found as {} comment, and reading it as {} comment failed, \
+         so nothing was {done}",
+        article(kind),
+        article(other_kind(kind))
+    ))
+}
+
 impl ConfluenceApi {
     /// Reads comment `comment_id` on `kind`'s v2 endpoint, as JSON.
     pub(super) async fn read_comment(&self, comment_id: &str, kind: CommentKind) -> Result<Value> {
@@ -78,7 +89,7 @@ impl ConfluenceApi {
     /// The error for comment `comment_id`, which `not_found` (a 404) says is
     /// no `kind` comment: it is of the other kind, or it does not exist. `done`
     /// completes "nothing was ...". A read as the other kind that fails other
-    /// than with a 404 is the error instead.
+    /// than with a 404 is the cause instead.
     pub(super) async fn comment_not_of_kind(
         &self,
         not_found: anyhow::Error,
@@ -97,7 +108,7 @@ impl ConfluenceApi {
             Err(err) if is_not_found(&err) => {
                 missing_target_of(not_found, &format!("{kind} comment {comment_id}"), done)
             }
-            Err(err) => err,
+            Err(err) => unchecked(err, comment_id, kind, done),
         }
     }
 
@@ -120,7 +131,7 @@ impl ConfluenceApi {
                 &format!("inline comment {comment_id}"),
                 "changed",
             ),
-            Err(err) => err,
+            Err(err) => unchecked(err, comment_id, CommentKind::Inline, "changed"),
         }
     }
 
@@ -137,13 +148,15 @@ impl ConfluenceApi {
         let unlisted = || anyhow!("inline comment {comment_id} not found on {content_type} {id}");
         match self.read_comment(comment_id, CommentKind::Inline).await {
             Ok(comment) => {
+                let held = holder(&comment);
                 if let Some(parent) = comment["parentCommentId"].as_str() {
+                    // What it is on is named, since that may not be `id`.
                     return anyhow!(
-                        "Comment {comment_id} is a reply, and only the comment that starts a \
-                         thread has an anchor to move, so nothing was changed. Use comment {parent}"
+                        "Comment {comment_id} is a reply{held}, and only the comment that starts \
+                         a thread has an anchor to move, so nothing was changed. Use comment \
+                         {parent}"
                     );
                 }
-                let held = holder(&comment);
                 if held.is_empty() || held == format!(" on {content_type} {id}") {
                     unlisted()
                 } else {
@@ -318,7 +331,12 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("403"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Comment 5 was not found as a footer comment, and reading it as an inline comment \
+             failed, so nothing was changed"
+        );
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
     }
 
     #[tokio::test]
@@ -389,7 +407,12 @@ mod tests {
             .set_inline_comment_resolved("5", true)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("403"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Comment 5 was not found as an inline comment, and reading it as a footer comment \
+             failed, so nothing was changed"
+        );
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
     }
 
     #[tokio::test]
@@ -531,8 +554,8 @@ mod tests {
         .await;
         assert_eq!(
             unlisted(&server).await,
-            "Comment 5 is a reply, and only the comment that starts a thread has an anchor to \
-             move, so nothing was changed. Use comment 4"
+            "Comment 5 is a reply on page 456, and only the comment that starts a thread has an \
+             anchor to move, so nothing was changed. Use comment 4"
         );
     }
 

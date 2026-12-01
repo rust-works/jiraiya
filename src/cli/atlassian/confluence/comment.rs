@@ -613,9 +613,9 @@ pub struct DeleteCommand {
     pub kind: CommentKindArg,
 
     /// Deletes a comment that has replies, which is otherwise refused (dry run
-    /// included, and with `--force`). Confluence does not delete the replies of
-    /// a footer comment with it: they become top-level comments with a new
-    /// creation time.
+    /// included, and with `--force`). Cloud makes the replies of a top-level
+    /// footer comment top-level comments with a new creation time; other replies
+    /// may be deleted with the comment or left outside its thread.
     #[arg(long)]
     pub orphan_replies: bool,
 

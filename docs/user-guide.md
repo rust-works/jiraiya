@@ -2249,13 +2249,13 @@ jiraiya confluence comment reopen 555
   unknown.
 - `delete` is permanent: comments do not go to the trash. It refuses a comment
   that has replies, naming them, unless `--orphan-replies` is given; `--force`
-  and `--dry-run` do not lift this. Confluence does not delete the replies of a
-  footer comment with it: they become top-level comments, with a new creation
-  time. What happens to the replies of an inline comment, of a footer reply, or
-  on Server and Data Center is less certain: they may be deleted too, or left
-  outside the thread. With `--orphan-replies` the question and `--dry-run` say
-  so, and a `--force` delete warns of it. A reply posted while the command runs
-  can be missed.
+  and `--dry-run` do not lift this. Cloud does not delete the replies of a
+  top-level footer comment with it: they become top-level comments, with a new
+  creation time. What happens to the replies of an inline comment or of a footer
+  reply, and to any replies on Server and Data Center, is less certain: they may
+  be deleted too, or left outside the thread. With `--orphan-replies` the
+  question and `--dry-run` say which applies, and a `--force` delete warns of
+  it. A reply posted while the command runs can be missed.
 - `add-inline` anchors to exact text on the page. If the text appears more than
   once, choose with `--match-index` (counting from 1). Text in code blocks does
   not count.
