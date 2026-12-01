@@ -257,6 +257,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 |------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `jira_read`            | Fetch an issue as JFM or ADF. `fields` (IDs or names) or `all_fields` add custom and other fields. The assignee, the reporter and user-valued fields come with their account IDs.                                                                              |
 | `jira_read_to_file`    | `jira_read` into a local file (`output_file`, with `overwrite`); returns a summary. See [`*_to_file` tools](#_to_file-tools).                                                                                                                                  |
+| `jira_read_many`       | Fetch several issues by key or ID in one call (Jira Cloud's bulk read): `{key, content}` each, `content` as `jira_read` returns it, or `{key, error}` for a key not found or not visible. Takes `jira_read`'s `format`, `fields` and `all_fields`.             |
 | `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both, or a saved filter's `filter_id` on its own. `has_more` says the limit cut the results. `fields` adds fields to each issue; `count: true` returns a count.     |
 | `jira_create`          | Create an issue. `custom_fields` takes a `{name-or-id: value}` map resolved against the create screen.                                                                                                                                                         |
 | `jira_clone`           | Clone an issue: the fields its create screen accepts (each one not copied is named under `warnings`) and a `Cloners` link; `with_subtasks`, `with_links`, `with_attachments` copy those too.                                                                   |
@@ -273,7 +274,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                                                                          |
 | `jira_user_assignable` | List the users who can be assigned an issue (`key`) or new issues in `projects`; `query` narrows it, `account_id` checks one.                                                                                                                                  |
 
-### Jira: everything else (85 tools)
+### Jira: everything else (86 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                 |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -287,7 +288,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                                            |
 | Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`                                                                        |
 | Labels      | `jira_label_add`, `jira_label_remove` (incremental; report what changed and what was already so)                                                                                                                                                      |
-| History     | `jira_changelog` (one issue per call)                                                                                                                                                                                                                 |
+| History     | `jira_changelog` (one issue), `jira_changelog_many` (several: `{key, entries}` or `{key, error}` each; Jira Cloud's bulk changelog read, times in UTC)                                                                                                |
 | Attachments | `jira_attachment_list`, `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                                      |
 | Watchers    | `jira_watcher_list`, `jira_watcher_add`, `jira_watcher_remove`                                                                                                                                                                                        |
 | Votes       | `jira_vote_list` (count, `has_voted`, the voters you may see), `jira_vote_add`, `jira_vote_remove` (your own vote; report whether it changed)                                                                                                         |
@@ -329,12 +330,14 @@ custom fields as well as fix and affected versions; that needs Jira Cloud.
 With a Server or Data Center personal access token, the Jira tools call REST
 API v2 where it serves the same call as Cloud's v3, and a tool that needs
 rich text (ADF), a Cloud-only endpoint or account IDs fails with `... is not
-supported on Jira Server/Data Center yet` before sending anything. A
+supported on Jira Server/Data Center yet` before sending anything;
+`jira_read_many` is one of them. A
 `dry_run` preview shows the v2 path, and refuses as the call would.
 `jira_search` (and its `count`), `jira_project_list`, `jira_resolution_list`
 and `jira_priority_list` without `project` use their v2 forms there; the count
 is exact, and priorities and resolutions have no `is_default`.
-`jira_changelog`, `jira_project_issue_types`, `jira_project_create_meta` and
+`jira_changelog`, `jira_changelog_many` (one issue at a time there),
+`jira_project_issue_types`, `jira_project_create_meta` and
 `jira_filter_favourite` also use their Server/Data Center forms; changelog
 authors have no account ID there. So do `jira_user_search`, `jira_user_get`,
 `jira_user_assignable`, `jira_watcher_list/add/remove`,
