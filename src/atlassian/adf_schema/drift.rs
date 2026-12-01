@@ -2501,10 +2501,18 @@ mod tests {
             }
         });
         let url = format!("http://127.0.0.1:{port}/latest");
-        let err = fetch_drift_report_from_url(&url, FIXTURE_VENDORED)
-            .await
-            .unwrap_err();
-        let _ = accept_task.await;
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fetch_drift_report_from_url(&url, FIXTURE_VENDORED),
+        )
+        .await
+        .expect("the fetch timed out")
+        .unwrap_err();
+        // Stop the accept task rather than await it: a client that never
+        // reached the listener (as when the machine runs out of local ports)
+        // would leave it waiting forever for an accept that never comes
+        // (rust-works/jiraiya#435).
+        accept_task.abort();
         assert!(
             err.to_string().contains("fetching npm registry"),
             "unexpected error: {err}"
