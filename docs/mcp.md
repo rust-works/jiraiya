@@ -486,6 +486,36 @@ a site of its credentials. Resource reads
 `atlassian_convert` and `log_search`, do not take the parameters and refuse them
 as unknown.
 
+### Keys and IDs as URLs
+
+Every parameter that holds a Jira issue key, or a Confluence page, folder,
+blog post, space, board or sprint ID, also takes the address a browser shows
+for it: `key`, `keys`, `issue_keys`, `parent`, `child`, `inward`, `outward`,
+`board_id` and `sprint_id` on the `jira_*` tools; `id`, `page_id`,
+`parent_id`, `target_id`, `content_id`, `blog_post_id`, `space`, `space_key`
+(and `keys` on `confluence_space_list`) on the `confluence_*` tools. Their
+descriptions say so, and `board_id` and `sprint_id` accept a string as well
+as an integer. The URL forms are those of the CLI, listed in the
+[user guide](user-guide.md#keys-ids-and-urls): `/browse/PROJ-123`,
+`?selectedIssue=`, `/wiki/spaces/SPACE/pages/123456/Title`, blog post and
+folder URLs, `?pageId=`, tiny links (`/wiki/x/AbCd`), `/wiki/spaces/SPACE`,
+`/boards/42` and `?sprint=17`.
+
+```json
+{"name": "jira_read", "arguments": {"key": "https://example.atlassian.net/browse/PROJ-123"}}
+```
+
+The server replaces each URL with the key or ID it names before the tool's
+own parameters are read, so the call makes the request the bare value makes.
+Nothing is requested from the URL: a tiny link is decoded, not followed. The
+URL must be on the site the call uses (the server's, or the one `profile` and
+`instance` select), compared as `instance` is, by its whole origin. A URL for
+another site, even another configured one, fails the call before any request
+is sent, with a tool error that names both sites. A URL that names no key or
+ID of the parameter's kind fails it as an invalid parameter
+(`invalid parameter "id": ...`). A value that does not start with `http://`
+or `https://` is used as given.
+
 ### Unknown parameters
 
 Every tool refuses an argument it does not take, before it does anything, and

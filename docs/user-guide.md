@@ -29,6 +29,43 @@ format), the [MCP server](mcp.md), [troubleshooting](troubleshooting.md) and
   same.
 - `--profile <NAME>` selects a [credential profile](configuration.md#profiles).
 
+### Keys, IDs and URLs
+
+Wherever a command takes a Jira issue key, or a Confluence page, folder, blog
+post, space, board or sprint ID, it also takes the address a browser shows for
+it, so a link can be pasted as it is:
+
+| Argument                     | URL forms taken                                                                                                                                        |
+|------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Issue key                    | `https://example.atlassian.net/browse/PROJ-123`; a board or search URL with `?selectedIssue=PROJ-123`; `.../issues/PROJ-123`                           |
+| Page or folder ID            | `https://example.atlassian.net/wiki/spaces/SPACE/pages/123456/Title`; `.../pages/edit-v2/123456`; `.../folder/123456`; `viewpage.action?pageId=123456` |
+| Blog post ID                 | `https://example.atlassian.net/wiki/spaces/SPACE/blog/2026/01/31/123456/Title`; `.../blog/edit-v2/123456`; `viewpage.action?pageId=123456`             |
+| Page, folder or blog post ID | a tiny link, `https://example.atlassian.net/wiki/x/AbCd` (`/x/AbCd` on Server/Data Center)                                                             |
+| Space key                    | `https://example.atlassian.net/wiki/spaces/SPACE`, or any page or blog post URL in it; `/display/SPACE/...`; `?spaceKey=SPACE`                         |
+| Board ID                     | `https://example.atlassian.net/jira/software/projects/PROJ/boards/42` (and its `/backlog` and other views); `RapidBoard.jspa?rapidView=42`             |
+| Sprint ID                    | a board or sprint report URL with `?sprint=17`                                                                                                         |
+
+A comma-separated list of issue keys (`--issues`) may mix keys and URLs. A
+command that takes a page or a blog post ID with `--blog` takes either kind of
+URL; one that takes only a page refuses a blog post's URL, and the reverse.
+
+The key or ID is read from the URL on your machine. A tiny link is decoded
+rather than followed, and no request goes to the URL's host. The URL must be
+on the site the command uses (`--instance`, the profile or the configured
+instance), compared by scheme, host and port, and for Server/Data Center by
+the context path too. A URL for another site is refused before any request is
+sent, so a key from one site is never used on another:
+
+```text
+Error: `https://other.atlassian.net/browse/PROJ-1` is on https://other.atlassian.net, not on https://example.atlassian.net, the site this request goes to; nothing was sent. ...
+```
+
+A URL that names no key or ID of the kind wanted, such as a space's overview
+given for a page, or a Server/Data Center `/display/SPACE/Title` link (which
+names the page only by its title), is refused with the forms taken. Only text
+that starts with `http://` or `https://` is read as a URL; anything else is
+used as given, as before.
+
 ### Limits
 
 Commands fetch as many pages of results as `--limit` needs. `--limit 0` fetches
