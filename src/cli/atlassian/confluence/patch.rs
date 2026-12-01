@@ -10,6 +10,7 @@ use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::content_patch::{PatchChecks, PatchProduct};
 use crate::atlassian::inline_comment::OnDetach;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::patch::{run_patch, PatchArgs};
 
 /// Edits one section of a Confluence page in place.
@@ -26,7 +27,8 @@ use crate::cli::atlassian::patch::{run_patch, PatchArgs};
 /// `--detach-comments` is given; `--force` does not skip this check.
 #[derive(Parser)]
 pub struct PatchCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678). Also takes its URL.
+    #[arg(value_parser = pasted_url::page_id)]
     pub id: String,
 
     /// What to edit.

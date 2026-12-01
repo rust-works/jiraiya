@@ -356,7 +356,7 @@ Edits one section of a blog post in place (mirrors the `confluence_blog_patch` M
 Usage: patch [OPTIONS] <ID> [FILE]
 
 Arguments:
-  <ID>    Confluence blog post ID (e.g., 12345678)
+  <ID>    Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL
   [FILE]  File holding the section's new content, JFM without frontmatter (reads from stdin if omitted or "-"). Not read with `--find`
 
 Options:
@@ -1135,7 +1135,7 @@ Edits one section of a Confluence page in place (mirrors the `confluence_patch` 
 Usage: patch [OPTIONS] <ID> [FILE]
 
 Arguments:
-  <ID>    Confluence page ID (e.g., 12345678)
+  <ID>    Confluence page ID (e.g., 12345678). Also takes its URL
   [FILE]  File holding the section's new content, JFM without frontmatter (reads from stdin if omitted or "-"). Not read with `--find`
 
 Options:
@@ -3148,7 +3148,7 @@ Edits one section of a JIRA issue's description in place (mirrors the `jira_patc
 Usage: patch [OPTIONS] <KEY> [FILE]
 
 Arguments:
-  <KEY>   JIRA issue key (e.g., PROJ-123)
+  <KEY>   JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
   [FILE]  File holding the section's new content, JFM without frontmatter (reads from stdin if omitted or "-"). Not read with `--find`
 
 Options:

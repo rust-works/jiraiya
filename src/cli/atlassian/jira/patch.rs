@@ -10,6 +10,7 @@ use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::patch::{run_patch, PatchArgs};
 
 /// Edits one section of a JIRA issue's description in place.
@@ -24,7 +25,8 @@ use crate::cli::atlassian::patch::{run_patch, PatchArgs};
 /// overwritten.
 #[derive(Parser)]
 pub struct PatchCommand {
-    /// JIRA issue key (e.g., PROJ-123).
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// What to edit.

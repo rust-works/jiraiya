@@ -407,7 +407,8 @@ impl From<WriteBlogCommand> for WriteCommand {
 /// this check.
 #[derive(Parser)]
 pub struct PatchBlogCommand {
-    /// Confluence blog post ID (e.g., 12345678).
+    /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
+    #[arg(value_parser = pasted_url::blog_post_id)]
     pub id: String,
 
     /// What to edit.
