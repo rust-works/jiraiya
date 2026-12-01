@@ -18,6 +18,7 @@ use crate::atlassian::adf_validated::{
     body_to_validated_adf, markdown_to_validated_adf, ValidatedAdfDocument,
 };
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::create::{
     create_planned_jira_issue, plan_create_fields, resolve_create_custom_fields,
     resolve_jira_create, summary_field,
@@ -1158,9 +1159,12 @@ async fn run_jira_write(
                         markdown_to_validated_adf(strip_bom(c))?
                     }
                 }
-                ReadFormat::Adf => ValidatedAdfDocument::try_new(
-                    serde_json::from_str(c).context("Failed to parse ADF JSON")?,
-                )?,
+                ReadFormat::Adf => {
+                    refuse_rendered(c)?;
+                    ValidatedAdfDocument::try_new(
+                        serde_json::from_str(c).context("Failed to parse ADF JSON")?,
+                    )?
+                }
             };
             Some(validated)
         }
@@ -9252,5 +9256,33 @@ mod tests {
             preview.contains("description: (rich text) -> (none)"),
             "{preview}"
         );
+    }
+
+    /// `jira_write` refuses a rendered Confluence read in either format,
+    /// before any request (rust-works/jiraiya#448).
+    #[tokio::test]
+    async fn run_jira_write_refuses_a_rendered_read() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        for format in [ReadFormat::Jfm, ReadFormat::Adf] {
+            let error = run_jira_write(
+                &client,
+                &CatalogueCache::default(),
+                "PROJ-1",
+                Some("---\ntype: confluence-rendered\nread_only: true\n---\n\ntext\n"),
+                format,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("rendered, read-only view"),
+                "{error:#}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

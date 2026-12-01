@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityChange};
 use crate::atlassian::request_url::path_segment;
@@ -238,6 +239,7 @@ fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<Vali
     let validated: ValidatedAdfDocument = match format {
         ContentFormat::Jfm => body_to_validated_adf(&input)?,
         ContentFormat::Adf => {
+            refuse_rendered(&input)?;
             let adf: AdfDocument =
                 serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
             ValidatedAdfDocument::try_new(adf)?
@@ -1777,5 +1779,26 @@ mod tests {
             ..VisibilityEditArgs::default()
         })
         .await;
+    }
+
+    /// A rendered read is refused in either format, and the refusal says what
+    /// it is rather than that it is not JSON (rust-works/jiraiya#448).
+    #[test]
+    fn a_rendered_read_is_not_a_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rendered.md");
+        std::fs::write(
+            &file,
+            "---\ntype: confluence-rendered\nread_only: true\n---\n\ntext\n",
+        )
+        .unwrap();
+
+        for format in [ContentFormat::Jfm, ContentFormat::Adf] {
+            let error = parse_comment_input(file.to_str(), format).unwrap_err();
+            assert!(
+                error.to_string().contains("rendered, read-only view"),
+                "{error:#}"
+            );
+        }
     }
 }
