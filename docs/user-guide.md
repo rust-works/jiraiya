@@ -131,14 +131,26 @@ Delete PROJ-123 (Fix login)? [y/N]
   read its document from standard input, must pass `--force`.
 - `--force` skips the question.
 - `--dry-run` shows what would happen and changes nothing. It wins over
-  `--force`. A dry run of `jira delete` or `confluence delete` reads the item to
-  name it (and `confluence delete` to check its status), and dry runs of
-  `jira write`, `confluence write` and `confluence comment reanchor` read from
-  the site where there is something to check. So do dry runs of `jira move`,
-  `jira bulk transition`, `jira bulk edit` and `jira bulk delete`, which run
-  `--jql` and read the
-  issue types, transitions, fields, statuses, components or versions they
-  resolve names against, and
+  `--force`. Every command that deletes, removes or revokes something reads it
+  first, for the question and for `--dry-run` alike, names it
+  (`Delete version 10001 (1.0)? [y/N]`, `Would delete comment 10001 on PROJ-123
+  (by A User, 2026-11-01).`), and stops with an error, nothing deleted, when it
+  does not exist or you cannot see it. So `jira version`, `component`,
+  `comment`, `worklog`, `attachment`, `filter` and `sprint delete`,
+  `jira link remove` and `link remote delete`, and `confluence comment` and
+  `attachment delete` read the item; `confluence comment delete` also refuses
+  a comment of the other `--kind`. `jira bulk delete` with keys looks them up
+  and names any that do not exist. `confluence label remove` reads the labels
+  and leaves out, naming them, those not on the page; `confluence watcher
+  remove` and `confluence restriction revoke` read whether the watch or the
+  restriction is there, and say so, removing nothing, when it is not.
+  `jira delete` and `confluence delete` also check the sub-tasks or the status.
+  `--force` without `--dry-run` skips these reads, as it skips the question.
+  Dry runs of `jira write`, `confluence write` and `confluence comment
+  reanchor` read from the site where there is something to check. So do dry
+  runs of `jira move`, `jira bulk transition`, `jira bulk edit` and
+  `jira bulk delete`, which run `--jql` and read the issue types, transitions,
+  fields, statuses, components or versions they resolve names against, and
   a dry run of `confluence restriction revoke` for a group, which looks the
   group up. The other commands in the table preview without calling the API.
 
@@ -817,9 +829,11 @@ jiraiya jira bulk create batch.yaml
   PROJ-3) and their 2 sub-tasks (PROJ-4, PROJ-5)? [y/N]`, or `…, which have no
   sub-tasks?`). The sub-tasks are those a `parent in (…) AND issuetype in
   subTaskIssueTypes()` search finds; one you cannot browse is not counted, and
-  one the selection names itself is counted once. The issues it asks about are
+  one the selection names itself is counted once. Keys are looked up first,
+  and a key that names no issue you can see stops the command, naming it. The
+  issues it asks about are
   the ones it deletes: the query is not run again after the question.
-  `--force` skips the question (and the sub-task search), and `--dry-run`
+  `--force` skips the question (and the look-ups), and `--dry-run`
   shows the same counts and the request without deleting anything. `--wait`
   and `jira bulk status` report Jira's count, which leaves the sub-tasks out.
   `--no-notify` sends no bulk change email.
