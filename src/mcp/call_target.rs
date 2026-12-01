@@ -474,6 +474,88 @@ mod server_tests {
         assert!(b.iter().all(|auth| *auth == expected), "{b:?}");
     }
 
+    /// A key or ID given as a URL (rust-works/jiraiya#440) makes the request
+    /// the bare value makes, on the call's site; a URL for another site, even
+    /// a configured one, is refused before anything is sent.
+    #[tokio::test]
+    async fn a_url_names_its_key_on_the_calls_site_and_no_other() {
+        let sites = Sites::start().await;
+        mount_issue(&sites.a).await;
+        mount_issue(&sites.default).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/sprint/17"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": 17, "name": "Sprint 17", "state": "active"}),
+            ))
+            .mount(&sites.default)
+            .await;
+
+        for arguments in [
+            serde_json::json!({"key": format!("{}/browse/PROJ-1", sites.a.uri()), "profile": "a"}),
+            serde_json::json!({
+                "key": format!("{}/browse/PROJ-1?focusedCommentId=5", sites.default.uri())
+            }),
+            serde_json::json!({"key": "PROJ-1"}),
+        ] {
+            let result = sites.call("jira_read", arguments).await;
+            let texts = texts(&result);
+            assert_ne!(result.is_error, Some(true), "{texts:?}");
+            assert!(texts[0].contains("Sample"), "{texts:?}");
+        }
+        // An integer parameter takes a URL as a string.
+        let sprint = format!(
+            "{}/jira/software/projects/PROJ/boards/4?sprint=17",
+            sites.default.uri()
+        );
+        let result = sites
+            .call("jira_sprint_read", serde_json::json!({"sprint_id": sprint}))
+            .await;
+        assert_ne!(result.is_error, Some(true), "{:?}", texts(&result));
+
+        let refusals = [
+            // Profile a's site, but the call goes to the server's own.
+            (
+                "jira_read",
+                serde_json::json!({"key": format!("{}/browse/PROJ-1", sites.a.uri())}),
+                "nothing was sent",
+            ),
+            (
+                "jira_read",
+                serde_json::json!({"key": "https://other.atlassian.net/browse/PROJ-1"}),
+                "is on https://other.atlassian.net, not on",
+            ),
+            (
+                "confluence_read",
+                serde_json::json!({"id": format!("{}/wiki/spaces/S/overview", sites.default.uri())}),
+                "invalid parameter \"id\"",
+            ),
+        ];
+        for (tool, arguments, expected) in refusals {
+            let result = sites.call(tool, arguments).await;
+            let texts = texts(&result);
+            assert_eq!(result.is_error, Some(true), "{texts:?}");
+            assert!(texts[0].contains(expected), "{texts:?}");
+        }
+
+        async fn paths(server: &MockServer) -> Vec<String> {
+            let requests = server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .map(|request| request.url.path().to_string())
+                .collect()
+        }
+        assert_eq!(paths(&sites.a).await, ["/rest/api/3/issue/PROJ-1"]);
+        assert_eq!(
+            paths(&sites.default).await,
+            [
+                "/rest/api/3/issue/PROJ-1",
+                "/rest/api/3/issue/PROJ-1",
+                "/rest/agile/1.0/sprint/17"
+            ]
+        );
+        assert!(paths(&sites.b).await.is_empty());
+    }
+
     #[tokio::test]
     async fn an_instance_goes_with_the_credentials_of_its_own_site() {
         let sites = Sites::start().await;
