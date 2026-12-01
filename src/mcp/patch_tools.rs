@@ -501,18 +501,16 @@ mod tests {
         }
         .edit(PatchProduct::Jira)
         .unwrap();
-        let PatchEdit::AppendToSection { section, content } = edit else {
-            panic!("not an append");
+        let wanted = SectionSelector {
+            heading: "Install".to_string(),
+            level: Some(2),
+            occurrence: Some(1),
         };
-        assert_eq!(
-            section,
-            SectionSelector {
-                heading: "Install".to_string(),
-                level: Some(2),
-                occurrence: Some(1),
-            }
+        assert!(
+            matches!(&edit, PatchEdit::AppendToSection { section, content }
+                if *section == wanted && content.len() == 1),
+            "{edit:?}"
         );
-        assert_eq!(content.len(), 1);
         for (all, nth, matches) in [
             (true, None, Matches::All),
             (false, Some(2), Matches::Nth(2)),
