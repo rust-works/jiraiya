@@ -14,6 +14,7 @@ use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, EDIT_CLI};
+use crate::atlassian::confluence_media::{check_unknown_media, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -701,15 +702,29 @@ async fn apply_page_edit(
         )?,
         _ => ValidatedAdfDocument::try_new_with_source(content.adf, content.source.as_deref())?,
     };
-    // An edit has no flag to detach comments: the document is kept, and can be
-    // written with one.
-    let hint = match &original.metadata {
+    // An edit has no flag to detach comments or unlink media: the document is
+    // kept, and can be written with one.
+    let (content_type, hint, media_hint) = match &original.metadata {
         ContentMetadata::Confluence {
             content_type: ConfluenceContentType::BlogPost,
             ..
-        } => "quit and write the kept document with `jiraiya confluence blog write <ID> <FILE> --detach-comments`",
-        _ => "quit and write the kept document with `jiraiya confluence write <ID> <FILE> --detach-comments`",
+        } => (
+            ConfluenceContentType::BlogPost,
+            "quit and write the kept document with `jiraiya confluence blog write <ID> <FILE> --detach-comments`",
+            "quit and write the kept document with `jiraiya confluence blog write <ID> <FILE> --unlink-media`",
+        ),
+        _ => (
+            ConfluenceContentType::Page,
+            "quit and write the kept document with `jiraiya confluence write <ID> <FILE> --detach-comments`",
+            "quit and write the kept document with `jiraiya confluence write <ID> <FILE> --unlink-media`",
+        ),
     };
+    check_unknown_media(
+        &validated,
+        content_type,
+        id,
+        OnUnknownMedia::Refuse(Some(media_hint)),
+    )?;
     plan.warnings.extend(
         check_write_anchors(api, id, original, &validated, OnDetach::Refuse(Some(hint))).await?,
     );
@@ -2340,6 +2355,68 @@ mod tests {
                 .await
                 .unwrap();
             assert!(api.was_update_called());
+        }
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_refuses_to_unlink_media_confluence_cannot_find() {
+        const SITE: &str = "https://example.atlassian.net";
+        // An inline file and an image whose attachments are in the trash, as
+        // Confluence reads them.
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "See "},
+                {"type": "mediaInline", "attrs": {"id": "UNKNOWN_MEDIA_ID", "collection": "",
+                    "__fileName": "notes.txt"}}]},
+            {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                {"type": "media", "attrs": {"type": "file", "id": "UNKNOWN_MEDIA_ID",
+                    "collection": "", "__fileMimeType": "image/png"}}]}]});
+        for (content_type, command) in [
+            (
+                ConfluenceContentType::Page,
+                "`jiraiya confluence write <ID> <FILE> --unlink-media`",
+            ),
+            (
+                ConfluenceContentType::BlogPost,
+                "`jiraiya confluence blog write <ID> <FILE> --unlink-media`",
+            ),
+        ] {
+            let mut api = MockApi::confluence_page(Some(body.clone()));
+            api.content.metadata = ContentMetadata::Confluence {
+                content_type,
+                space_key: "ENG".to_string(),
+                status: Some("current".to_string()),
+                version: Some(1),
+                parent_id: None,
+            };
+            let original = content_item_to_document(&api.content, SITE)
+                .unwrap()
+                .render()
+                .unwrap();
+            // Untouched, the body goes back as read, which still unlinks the
+            // image; edited, it is converted, which unlinks both.
+            for edited in [
+                original.replace("title: Test Page", "title: Renamed"),
+                original.replace("See ", "Look at "),
+            ] {
+                let err = apply_page_edit("12345", &api, SITE, &api.content, &edited)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.starts_with(&format!(
+                        "Refusing to write {content_type} 12345: its body holds 2 media"
+                    )),
+                    "{err}"
+                );
+                assert!(
+                    err.ends_with(&format!(
+                        "To unlink them anyway, quit and write the kept document with {command}"
+                    )),
+                    "{err}"
+                );
+                assert!(!api.was_update_called());
+            }
         }
     }
 

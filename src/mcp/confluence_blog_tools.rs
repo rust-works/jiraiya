@@ -182,6 +182,13 @@ pub struct ConfluenceBlogWriteParams {
     /// refused, naming the comments. Defaults to `false`.
     #[serde(default)]
     pub detach_comments: bool,
+    /// Writes a body holding media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`, as for an attachment in the trash), which
+    /// Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them for good.
+    /// Without it such a write (and its dry run) is refused. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub unlink_media: bool,
     /// When true, validate, read the blog post to check the content against
     /// it, and return the would-be request without updating it. Defaults to
     /// `false`.
@@ -457,7 +464,10 @@ impl JiraiyaServer {
                        JFM markdown (default) or raw ADF JSON. This fully replaces the body. \
                        DATA LOSS: keep the `annotation-id` spans from `confluence_blog_read`: a \
                        body that drops the span of an open inline comment would detach it, so it \
-                       is refused unless `detach_comments: true`. Provide the body as \
+                       is refused unless `detach_comments: true`. A body holding media whose \
+                       attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as when it is in \
+                       the trash) is refused, dry run included, unless `unlink_media: true`, as \
+                       Confluence would store each as `UNKNOWN_ATTACHMENT`. Provide the body as \
                        `content` OR `content_path`, not both. JFM content that opens with a `---` \
                        line is a document whose frontmatter is checked against the blog post: a \
                        page's document (one with a `page_id` and no `content_type: blogpost`), or \
@@ -495,6 +505,7 @@ impl JiraiyaServer {
                 allow_mismatch: params.allow_mismatch,
                 ignore_version: params.ignore_version,
                 detach_comments: params.detach_comments,
+                unlink_media: params.unlink_media,
                 dry_run: params.dry_run,
             },
         )
@@ -777,6 +788,7 @@ mod tests {
             allow_mismatch: false,
             ignore_version: false,
             detach_comments: false,
+            unlink_media: false,
             dry_run: false,
         }
     }
@@ -1088,6 +1100,52 @@ mod tests {
         let body = body.as_ref().unwrap();
         assert_eq!(body["version"]["number"], 3);
         assert_eq!(body["title"], "Release notes");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_refuses_media_confluence_cannot_find_unless_asked() {
+        // Issue rust-works/jiraiya#483.
+        let (server, _guard, _home) = mock_site().await;
+        let image = "![](){type=file id=UNKNOWN_MEDIA_ID collection=}";
+        let err = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(write(image)))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message
+                .starts_with("Refusing to write blog post 777: its body holds an image whose"),
+            "{err:?}"
+        );
+        assert!(
+            err.message
+                .ends_with("To unlink it anyway, set `unlink_media: true`"),
+            "{err:?}"
+        );
+        assert!(received(&server).await.is_empty());
+
+        let mut params = write(image);
+        params.unlink_media = true;
+        let result = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(params))
+            .await
+            .unwrap();
+        let text = text(&result);
+        assert!(
+            text.starts_with(
+                "warning: an image whose attachment Confluence cannot find is stored as \
+                 `UNKNOWN_ATTACHMENT`, unlinking it for good"
+            ),
+            "{text}"
+        );
+        let sent = received(&server).await;
+        let (_, body) = sent.iter().find(|(r, _)| r.starts_with("PUT")).unwrap();
+        let adf: serde_json::Value =
+            serde_json::from_str(body.as_ref().unwrap()["body"]["value"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            adf["content"][0]["content"][0]["attrs"]["id"],
+            "UNKNOWN_MEDIA_ID"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
