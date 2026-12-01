@@ -485,12 +485,9 @@ mod tests {
     async fn reads_before_a_submit_are_not_started_once_cancelled() {
         let ct = CancellationToken::new();
         ct.cancel();
+        // A read that was polled at all would answer, as it is ready.
         let err = TaskCall::with_token(ct)
-            .read_before_submitting(async {
-                panic!("read after the cancel");
-                #[allow(unreachable_code)]
-                Ok(())
-            })
+            .read_before_submitting(std::future::ready(Ok(())))
             .await
             .unwrap_err();
         assert_eq!(
@@ -521,7 +518,6 @@ mod tests {
     clippy::await_holding_lock // the env lock is held across the test's awaits
 )]
 mod server_tests {
-    use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -844,14 +840,11 @@ mod server_tests {
     /// sends a request to `url`.
     fn next_invocation<'a>(tool: &'a str, url: &'a str) -> impl Fn() -> Option<LogRecord> + 'a {
         // Calls an earlier test made to a site on the same port.
-        let earlier: HashSet<String> = invocations_of(tool, url)
-            .into_iter()
-            .map(|r| r.invocation_id)
-            .collect();
+        let earlier = invocations_of(tool, url);
         move || {
             invocations_of(tool, url)
                 .into_iter()
-                .find(|r| !earlier.contains(&r.invocation_id))
+                .find(|r| earlier.iter().all(|e| e.invocation_id != r.invocation_id))
         }
     }
 
@@ -870,12 +863,11 @@ mod server_tests {
         let url = format!("{}/", site.uri());
         let this_call = next_invocation(tool, &url);
         let (client, _server) = Box::pin(connect(ProgressClient::default())).await;
-        tokio::select! {
-            result = client.call_tool(call(tool, arguments)) => {
-                panic!("{tool} finished first: {result:?}")
-            }
-            () = asked(site, endpoint, count) => {}
-        }
+        let finished = tokio::select! {
+            result = client.call_tool(call(tool, arguments)) => Some(result),
+            () = asked(site, endpoint, count) => None,
+        };
+        assert!(finished.is_none(), "{tool} finished first: {finished:?}");
         until("the invocation record", || this_call().is_some()).await;
         let record = this_call().unwrap();
 
