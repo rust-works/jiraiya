@@ -215,7 +215,7 @@ Every tool is in at least one toolset.
 
 | Toolset                   | Tools | What they do                                                                                   |
 |---------------------------|-------|------------------------------------------------------------------------------------------------|
-| `jira-core`               | 21    | Read, search, create, write, edit, transition, comment on, label and delete issues             |
+| `jira-core`               | 22    | Read, search, create, write, edit, assign, transition, comment on, label and delete issues     |
 | `jira-users`              | 3     | Find Jira users and who can be assigned                                                        |
 | `jira-agile`              | 15    | Boards, sprints, the backlog and ranking                                                       |
 | `jira-links`              | 8     | Issue links, remote links and parents                                                          |
@@ -251,7 +251,7 @@ description ends with a `Mirrors \`jiraiya <subcommand>\`` reference, and each
 corresponding CLI subcommand's `--help` names its tool, following
 [STYLE-0029](STYLE_GUIDE.md#style-0029-mcp-tool--parameter-description-checklist).
 
-### Jira: core (19 tools)
+### Jira: core (20 tools)
 
 | Tool                   | Purpose                                                                                                                                                                                                                                                        |
 |------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -265,6 +265,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_write`           | Update an issue's description, `assignee`, `reporter`, or raw-id `fields`; a JFM document also applies edited frontmatter.                                                                                                                                     |
 | `jira_patch`           | Edit one part of the description in place: replace the body under a heading (`section`), append to it, or replace text (`find`/`replace`), keeping the rest identical in ADF. See [Section edits](#section-edits-_patch-tools).                                |
 | `jira_edit`            | Set fields by display name or id (labels, selects, story points, rich-text fields, parent, user pickers by account ID, version pickers by name or ID), coercing values to the API shape; `null` or `""` clears it. Mirrors `jiraiya jira write --set-field`.   |
+| `jira_assign`          | Assign an issue (`user`: a display name or email, looked up among the users who can be assigned it; an account ID; `me`; `none` to unassign; `default`). An ambiguous name is refused with the candidates listed. `dry_run`.                                   |
 | `jira_transition`      | Execute a transition, with optional `resolution`, `custom_fields` and `comment` for screens that need input, checked against the screen. `visibility` (as in `jira_comment`) restricts the `comment`. `list: true` lists transitions instead.                  |
 | `jira_transition_list` | List the transitions available from the issue's current status.                                                                                                                                                                                                |
 | `jira_comment`         | List or add comments (`action: list` / `add`); listed comments carry `author_account_id`. `add` takes an optional `visibility` (`{type: "role"\|"group", value: <name>}`, or `identifier: <group id>`) to restrict the new comment.                            |
