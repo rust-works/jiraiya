@@ -1105,6 +1105,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_refuses_an_unknown_field_before_searching_or_counting() {
+        use crate::atlassian::jql_check::test_support::{mount_rejected_jql, refuse};
+        const ERROR: &str =
+            "Field 'bogus' does not exist or you do not have permission to view it.";
+        for count in [None, Some("--count")] {
+            let server = wiremock::MockServer::start().await;
+            mount_rejected_jql(&server, ERROR).await;
+            refuse(&server, "/rest/api/3/search/jql").await;
+            refuse(&server, "/rest/api/3/search/approximate-count").await;
+            let uri = server.uri();
+            let mut args = vec!["search", "--jql", "project = PROJ AND bogus = 1"];
+            args.extend(count);
+            let err = SearchCommand::try_parse_from(args)
+                .unwrap()
+                .execute_with(|| Ok((mock_client(&uri), uri.clone())))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Jira rejected the JQL query: {ERROR}")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn execute_checks_the_flags_before_the_client() {
         let cmd = SearchCommand::try_parse_from(["search"]).unwrap();
         let err = cmd.execute_with(|| unreachable!()).await.unwrap_err();

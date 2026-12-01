@@ -1691,7 +1691,9 @@ impl JiraiyaServer {
                        fields to each issue by ID or name (e.g. `[\"duedate\", \"parent\", \
                        \"Story Points\"]`), returned under its `custom_fields`. `count: true` \
                        returns only the number of matches (`count:`): on Jira Cloud an estimate, \
-                       which needs a restricted query. To list issues on a board or sprint instead, use \
+                       which needs a restricted query. On Jira Cloud the query is checked first: an \
+                       unknown field, project or value is an error naming it, not an empty result. \
+                       To list issues on a board or sprint instead, use \
                        `jira_board_issues` / `jira_sprint_issues`. Mirrors `jiraiya jira search`.",
         annotations(
             title = "Search Jira issues",
@@ -3061,6 +3063,33 @@ mod tests {
         let client = mock_client(&server.uri());
         let yaml = run_jira_count(&client, "project = PROJ").await.unwrap();
         assert_eq!(yaml, "count: 40\n");
+    }
+
+    #[tokio::test]
+    async fn run_jira_search_and_count_refuse_an_unknown_field_before_searching() {
+        use crate::atlassian::jql_check::test_support::{mount_rejected_jql, refuse};
+        const ERROR: &str =
+            "Field 'bogus' does not exist or you do not have permission to view it.";
+        for count in [false, true] {
+            let server = MockServer::start().await;
+            mount_rejected_jql(&server, ERROR).await;
+            refuse(&server, "/rest/api/3/search/jql").await;
+            refuse(&server, "/rest/api/3/search/approximate-count").await;
+            let client = mock_client(&server.uri());
+            let err = run_jira_search_query(
+                &client,
+                SearchQuery::Jql("project = PROJ AND bogus = 1".into()),
+                20,
+                &[],
+                count,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Jira rejected the JQL query: {ERROR}")
+            );
+        }
     }
 
     #[tokio::test]

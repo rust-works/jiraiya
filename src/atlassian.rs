@@ -54,6 +54,7 @@ pub mod jira_label;
 pub mod jira_notify;
 pub mod jira_types;
 pub mod jira_write;
+pub mod jql_check;
 pub mod pasted_url;
 pub(crate) mod query_literal;
 pub(crate) mod request_url;

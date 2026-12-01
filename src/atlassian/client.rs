@@ -6652,6 +6652,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_issues_checks_the_query_once_even_when_it_counts() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/jql/parse"))
+            .and(wiremock::matchers::query_param("validation", "strict"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"queries": ["project = PROJ"]}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"queries": [{"query": "project = PROJ", "structure": {}}]}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [{"key": "PROJ-1", "fields": {"summary": "A"}}],
+                    "nextPageToken": "more"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/search/approximate-count",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"count": 7})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client
+            .search_issues("project = PROJ", 1, &[])
+            .await
+            .unwrap();
+        assert!(result.has_more);
+        assert_eq!(result.total, 7);
+    }
+
+    #[tokio::test]
     async fn search_issues_that_ends_on_the_limit_has_no_more() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -15789,7 +15834,9 @@ impl AtlassianClient {
     /// listing fields; they come back in each issue's `custom_fields`.
     ///
     /// Jira Cloud pages `POST /rest/api/3/search/jql` by token; Server and
-    /// Data Center page `GET /rest/api/2/search` by offset.
+    /// Data Center page `GET /rest/api/2/search` by offset. On Jira Cloud the
+    /// query is checked first ([`Self::validate_jql`]), since its search
+    /// answers an unknown field, project or value with no issues.
     pub async fn search_issues(
         &self,
         jql: &str,
@@ -15797,7 +15844,10 @@ impl AtlassianClient {
         fields: &[String],
     ) -> Result<JiraSearchResult> {
         match self.auth_mode {
-            AuthMode::Basic => self.search_issues_by_token(jql, limit, fields).await,
+            AuthMode::Basic => {
+                self.validate_jql(jql).await?;
+                self.search_issues_by_token(jql, limit, fields).await
+            }
             AuthMode::Bearer => self.search_issues_by_offset(jql, limit, fields).await,
         }
     }
@@ -15951,7 +16001,7 @@ impl AtlassianClient {
         let returned = all_issues.len() as u32;
         let has_more = next_token.is_some();
         let total = if has_more {
-            match self.count_issues(jql).await {
+            match self.approximate_count(jql).await {
                 Ok(counted) => u32::try_from(counted.count)
                     .unwrap_or(u32::MAX)
                     .max(returned),
@@ -15973,9 +16023,11 @@ impl AtlassianClient {
     /// Counts how many issues a JQL query matches, without fetching them: an
     /// estimate on Jira Cloud, the exact count on Server and Data Center.
     ///
-    /// On Jira Cloud, `POST /rest/api/3/search/approximate-count`: Jira
-    /// answers with an approximate count and refuses unbounded JQL (a query
-    /// with no restriction, such as a bare `ORDER BY`). Server and Data
+    /// On Jira Cloud, `POST /rest/api/3/search/approximate-count`, once the
+    /// query is checked ([`Self::validate_jql`]): Jira answers with an
+    /// approximate count, 0 for an unknown field, project or value, and
+    /// refuses unbounded JQL (a query with no restriction, such as a bare
+    /// `ORDER BY`). Server and Data
     /// Center have no such endpoint; `POST /rest/api/2/search` with
     /// `maxResults: 0` returns no issues and the exact `total`.
     pub async fn count_issues(&self, jql: &str) -> Result<JiraIssueCount> {
@@ -15999,6 +16051,14 @@ impl AtlassianClient {
                 count: u64::from(count),
             });
         }
+        self.validate_jql(jql).await?;
+        self.approximate_count(jql).await
+    }
+
+    /// `POST /rest/api/3/search/approximate-count` on Jira Cloud, without
+    /// checking the query: [`Self::count_issues`] checks it first, and a
+    /// search that already checked it counts with this.
+    async fn approximate_count(&self, jql: &str) -> Result<JiraIssueCount> {
         let url = format!("{}/rest/api/3/search/approximate-count", self.instance_url);
         let response = self
             .post_json(&url, &serde_json::json!({ "jql": jql }))
