@@ -225,6 +225,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_draft_body_that_is_not_adf_is_published_unchecked() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_space_title_holders(&server, "1", serde_json::json!([])).await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Plan", "status": "draft", "spaceId": "1",
+                "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": "not ADF"}}
+            })))
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let (result, out) = run(&api, command(true, true), b"").await;
+        result.unwrap();
+        assert!(
+            out.contains("Would publish page 12345 (Plan) as version 1."),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
     async fn publishes_the_draft_when_forced() {
         let (server, api) = setup("draft").await;
         Mock::given(method("PUT"))
