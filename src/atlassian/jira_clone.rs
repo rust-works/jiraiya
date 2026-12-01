@@ -400,15 +400,17 @@ fn is_unrestricted(id: &str, value: &serde_json::Value) -> bool {
             .is_some_and(serde_json::Map::is_empty)
 }
 
-/// Gives lists of components or versions by name alone, for a clone in another
-/// project. A document keeps an archived version's ID beside its name, but that
-/// ID is the original project's: the clone's create screen must have a version
-/// of that name, or the plan refuses it before anything is created.
+/// Gives components and versions, listed or single, as `{name}` alone, for a
+/// clone in another project. Their IDs are the original project's: the clone's
+/// create screen must have one of that name, or the plan refuses it before
+/// anything is created.
 fn give_by_name_alone(issue: &mut JiraIssue) {
+    let by_name = |item: NamedItem<'_>| serde_json::json!({ "name": item.name });
     for field in &mut issue.custom_fields {
         if let Some(items) = NamedItem::list(&field.value) {
-            let names: Vec<_> = items.iter().map(|item| item.name).collect();
-            field.value = serde_json::json!(names);
+            field.value = items.into_iter().map(by_name).collect();
+        } else if let Some(item) = NamedItem::from_json(&field.value) {
+            field.value = by_name(item);
         }
     }
 }
@@ -909,6 +911,7 @@ pub(crate) mod test_mocks {
 mod tests {
     use super::*;
     use crate::atlassian::jira_deployment::ServerDcUnsupported;
+    use crate::atlassian::jira_types::JiraCustomField;
     use serde_json::{json, Value};
     use wiremock::matchers::{body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -1629,6 +1632,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_clone_in_another_project_gives_components_and_versions_by_name_alone() {
+        let item = |kind: &str, id: &str, name: &str| {
+            json!({
+                "self": format!("https://example.atlassian.net/rest/api/3/{kind}/{id}"),
+                "id": id, "name": name
+            })
+        };
+        let field = |id: &str, value: Value| JiraCustomField {
+            id: id.to_string(),
+            name: id.to_string(),
+            value,
+        };
+        let mut issue = JiraIssue {
+            key: "PROJ-1".to_string(),
+            summary: String::new(),
+            description_adf: None,
+            status: None,
+            issue_type: None,
+            parent: None,
+            assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
+            priority: None,
+            labels: Vec::new(),
+            custom_fields: vec![
+                field("fixVersions", json!([item("version", "10", "2024")])),
+                // A single version picker.
+                field("customfield_30", item("version", "11", "1.0")),
+                field("customfield_31", json!({"id": "1", "value": "Red"})),
+            ],
+        };
+
+        give_by_name_alone(&mut issue);
+
+        let values: Vec<_> = issue.custom_fields.iter().map(|f| &f.value).collect();
+        assert_eq!(
+            values,
+            [
+                &json!([{"name": "2024"}]),
+                &json!({"name": "1.0"}),
+                &json!({"id": "1", "value": "Red"}),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn failures_after_the_clone_is_created_are_reported_and_the_rest_goes_on() {
         let server = MockServer::start().await;
@@ -2134,7 +2184,7 @@ mod tests {
             priority: None,
             labels: Vec::new(),
             parent: None,
-            custom_fields: vec![crate::atlassian::jira_types::JiraCustomField {
+            custom_fields: vec![JiraCustomField {
                 id: "issuelinks".to_string(),
                 name: "Linked Issues".to_string(),
                 value: json!([{"id": "1", "type": {"name": "Blocks"}}]),

@@ -712,6 +712,16 @@ pub(crate) fn pick_option(value: &str, options: &[BulkFieldOption]) -> Result<St
     if let Some(option) = options.iter().find(|o| o.id == value) {
         return Ok(option.id.clone());
     }
+    pick_option_by_name(value, options)
+}
+
+/// The ID of the option among `options` that is called `value`: by exact name,
+/// or name in any case. `value` is never taken for an ID.
+///
+/// # Errors
+///
+/// When no option has the name, or more than one does.
+pub(crate) fn pick_option_by_name(value: &str, options: &[BulkFieldOption]) -> Result<String> {
     let exact: Vec<_> = options.iter().filter(|o| o.name == value).collect();
     let matches = if exact.is_empty() {
         options
