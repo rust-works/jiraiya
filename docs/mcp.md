@@ -215,7 +215,7 @@ Every tool is in at least one toolset.
 
 | Toolset                   | Tools | What they do                                                                                   |
 |---------------------------|-------|------------------------------------------------------------------------------------------------|
-| `jira-core`               | 17    | Read, search, create, write, edit, transition, comment on, label and delete issues             |
+| `jira-core`               | 18    | Read, search, create, write, edit, transition, comment on, label and delete issues             |
 | `jira-users`              | 3     | Find Jira users and who can be assigned                                                        |
 | `jira-agile`              | 15    | Boards, sprints, the backlog and ranking                                                       |
 | `jira-links`              | 8     | Issue links, remote links and parents                                                          |

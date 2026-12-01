@@ -54,6 +54,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_read_to_file",
             "jira_search",
             "jira_create",
+            "jira_clone",
             "jira_write",
             "jira_edit",
             "jira_transition",

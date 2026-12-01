@@ -7,6 +7,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::jira_clone::{plan_clone, run_clone, CloneOptions};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// `--help` epilogue saying what a clone copies and what it does not.
 const CLONE_AFTER_HELP: &str = "\
@@ -41,6 +42,7 @@ WHAT IS COPIED:
 #[command(after_help = CLONE_AFTER_HELP)]
 pub struct CloneCommand {
     /// Key of the issue to clone (e.g., PROJ-123).
+    #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
     /// The clone's summary, in place of the original's.
