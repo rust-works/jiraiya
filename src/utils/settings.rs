@@ -238,11 +238,14 @@ impl EnvSource for SettingsEnv {
 ///
 /// Built by [`Settings::env_source`] over the process environment, or by
 /// [`Settings::env_source_with`] over an injected one.
-pub struct SettingsEnvRef<'a> {
+///
+/// `E` is the raw layer's type: [`SystemEnv`] unless the source was built
+/// over an injected environment.
+pub struct SettingsEnvRef<'a, E: EnvSource = SystemEnv> {
     settings: &'a Settings,
     /// The raw layer in front of the settings: the process environment in
     /// production, an injected one in a seam (rust-works/jiraiya#429).
-    raw: &'a dyn EnvSource,
+    raw: &'a E,
     active_profile: Option<String>,
     /// Whether the process environment is left out for the credential
     /// variables, so only the settings layer answers them (see
@@ -269,19 +272,17 @@ impl EnvSource for NoProcessEnv {
     }
 }
 
-impl std::fmt::Debug for SettingsEnvRef<'_> {
-    /// The raw layer is left out: it is an environment, not a value of this
-    /// source.
+impl<E: EnvSource> std::fmt::Debug for SettingsEnvRef<'_, E> {
+    /// Names the profile only: the settings and the raw layer hold secrets.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SettingsEnvRef")
-            .field("settings", self.settings)
             .field("active_profile", &self.active_profile)
             .field("settings_only", &self.settings_only)
             .finish_non_exhaustive()
     }
 }
 
-impl SettingsEnvRef<'_> {
+impl<E: EnvSource> SettingsEnvRef<'_, E> {
     /// The profile whose `env` map this source reads instead of the base
     /// one, or `None` when no profile is active.
     #[must_use]
@@ -290,13 +291,13 @@ impl SettingsEnvRef<'_> {
     }
 }
 
-impl EnvSource for SettingsEnvRef<'_> {
+impl<E: EnvSource> EnvSource for SettingsEnvRef<'_, E> {
     fn var(&self, key: &str) -> Option<String> {
         let profile = self.active_profile.as_deref();
         if self.settings_only && is_profile_only_key(key) {
             self.settings.resolve_with(&NoProcessEnv, profile, key)
         } else {
-            self.settings.resolve_with(&self.raw, profile, key)
+            self.settings.resolve_with(self.raw, profile, key)
         }
     }
 
@@ -306,7 +307,7 @@ impl EnvSource for SettingsEnvRef<'_> {
             self.settings
                 .resolve_sources_with(&NoProcessEnv, profile, keys)
         } else {
-            self.settings.resolve_sources_with(&self.raw, profile, keys)
+            self.settings.resolve_sources_with(self.raw, profile, keys)
         }
     }
 
@@ -544,8 +545,8 @@ impl Settings {
     /// their environment as a parameter, so they read no process state
     /// (rust-works/jiraiya#429).
     #[must_use]
-    pub fn env_source_with<'a>(&'a self, raw: &'a dyn EnvSource) -> SettingsEnvRef<'a> {
-        let active_profile = active_profile_from(&raw);
+    pub fn env_source_with<'a, E: EnvSource>(&'a self, raw: &'a E) -> SettingsEnvRef<'a, E> {
+        let active_profile = active_profile_from(raw);
         SettingsEnvRef {
             settings: self,
             raw,
@@ -575,11 +576,11 @@ impl Settings {
     /// in place of the process one, for the variables the profile does not
     /// answer alone (rust-works/jiraiya#429).
     #[must_use]
-    pub fn profile_env_source_with<'a>(
+    pub fn profile_env_source_with<'a, E: EnvSource>(
         &'a self,
-        raw: &'a dyn EnvSource,
+        raw: &'a E,
         profile: &str,
-    ) -> SettingsEnvRef<'a> {
+    ) -> SettingsEnvRef<'a, E> {
         SettingsEnvRef {
             settings: self,
             raw,
@@ -1841,14 +1842,25 @@ mod tests {
     }
 
     #[test]
-    fn a_settings_env_ref_debug_names_its_profile_but_not_its_raw_layer() {
-        let settings = settings_with_env(&[], &[]);
-        let raw = MapEnv::new().with("JIRAIYA_I429_RAW_ONLY", "raw-value");
+    fn a_settings_env_ref_debug_names_its_profile_but_no_value() {
+        let settings = settings_with_env(
+            &[("ATLASSIAN_API_TOKEN", "base-secret")],
+            &[("ATLASSIAN_PAT", "work-secret")],
+        );
+        let raw = MapEnv::new().with("ATLASSIAN_PAT", "raw-secret");
         let debug = format!("{:?}", settings.profile_env_source_with(&raw, "work"));
-        assert!(debug.starts_with("SettingsEnvRef {"), "{debug}");
-        assert!(debug.contains(r#"active_profile: Some("work")"#), "{debug}");
-        assert!(debug.contains("settings_only: true"), "{debug}");
-        assert!(!debug.contains("raw-value"), "{debug}");
+        assert_eq!(
+            debug,
+            r#"SettingsEnvRef { active_profile: Some("work"), settings_only: true, .. }"#
+        );
+    }
+
+    /// The source built over the process environment can still be held
+    /// across an `.await` in a spawned task, as before it took a raw layer.
+    #[test]
+    fn a_settings_env_ref_over_the_process_environment_is_send_and_sync() {
+        fn send_and_sync<T: Send + Sync>(_: &T) {}
+        send_and_sync(&Settings::default().env_source());
     }
 
     #[test]
