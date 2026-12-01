@@ -6916,8 +6916,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn confluence_create_unlinks_media_when_asked_and_says_so() {
         let _lock = env_lock();
-        let warning = "an image whose attachment Confluence cannot find is stored as \
-                       `UNKNOWN_ATTACHMENT`, unlinking it for good";
+        let warning = "Confluence stores an image whose attachment it cannot find as \
+                       `UNKNOWN_ATTACHMENT`, leaving a broken reference";
         for dry_run in [false, true] {
             for mut params in unknown_media_creates() {
                 let server = wiremock::MockServer::start().await;

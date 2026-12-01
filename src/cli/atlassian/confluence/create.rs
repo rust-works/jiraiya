@@ -69,10 +69,10 @@ pub struct CreateCommand {
     #[arg(long, value_parser = pasted_url::page_id)]
     pub parent: Option<String>,
 
-    /// Creates from a body holding media whose attachment Confluence cannot
-    /// find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
-    /// `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a create is
-    /// refused.
+    /// Creates from a body, or a template, holding media whose attachment
+    /// Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence
+    /// stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a
+    /// create is refused.
     #[arg(long)]
     pub unlink_media: bool,
 
@@ -1862,8 +1862,10 @@ mod tests {
             result.unwrap();
             assert_eq!(
                 warnings,
-                ["2 media (an inline file and an image) whose attachment Confluence cannot find \
-                  are stored as `UNKNOWN_ATTACHMENT`, unlinking them for good"]
+                [
+                    "Confluence stores 2 media (an inline file and an image) whose attachment it \
+                  cannot find as `UNKNOWN_ATTACHMENT`, leaving broken references"
+                ]
             );
             let posted: Vec<serde_json::Value> = sent(&server)
                 .await
@@ -1950,7 +1952,7 @@ mod tests {
                 crate::atlassian::warnings::collect(cmd.dispatch(move || Ok(client))).await;
             result.unwrap();
             assert_eq!(warnings.len(), 1, "{warnings:?}");
-            assert!(warnings[0].contains("unlinking them for good"));
+            assert!(warnings[0].contains("leaving broken references"));
             let posted: Vec<serde_json::Value> = sent(&server)
                 .await
                 .into_iter()

@@ -31,7 +31,7 @@ pub const UNKNOWN_MEDIA_ID: &str = "UNKNOWN_MEDIA_ID";
 pub enum OnUnknownMedia {
     /// Fail. The string, if any, tells the user how to write it regardless.
     Refuse(Option<&'static str>),
-    /// Send it, with a warning naming the media Confluence unlinks.
+    /// Send it, with a warning naming the media Confluence cannot link.
     Unlink,
 }
 
@@ -224,6 +224,12 @@ pub fn check_unknown_media(
                 remedy = write.remedy(attachment, it, content_type.noun()),
             )
         }
+        // The create may yet fail, so its warning says what Confluence does
+        // rather than what was done, and it has no link to lose.
+        OnUnknownMedia::Unlink if write.creates() => Ok(vec![format!(
+            "Confluence stores {listed} whose attachment it cannot find as \
+             `UNKNOWN_ATTACHMENT`{by_name}, leaving {broken}"
+        )]),
         OnUnknownMedia::Unlink => Ok(vec![format!(
             "{listed} whose attachment Confluence cannot find {is} stored as \
              `UNKNOWN_ATTACHMENT`{by_name}, unlinking {it} for good"
@@ -524,22 +530,35 @@ mod tests {
     }
 
     #[test]
-    fn unlinking_on_a_create_warns_of_the_new_page() {
-        let warnings = check_unknown_media(
-            &body(json!([trashed_inline(Some("a.txt"))])),
-            BodyWrite::Create,
-            ConfluenceContentType::Page,
-            "Copied page",
-            OnUnknownMedia::Unlink,
-        )
-        .unwrap();
+    fn unlinking_on_a_create_warns_of_a_broken_reference() {
+        let warnings = |body, write| {
+            check_unknown_media(
+                &body,
+                write,
+                ConfluenceContentType::Page,
+                "Copied page",
+                OnUnknownMedia::Unlink,
+            )
+            .unwrap()
+        };
         assert_eq!(
-            warnings,
+            warnings(
+                body(json!([trashed_inline(Some("a.txt"))])),
+                BodyWrite::Create
+            ),
             [
-                "an inline file named \"a.txt\" whose attachment Confluence cannot find is stored \
+                "Confluence stores an inline file named \"a.txt\" whose attachment it cannot find \
               as `UNKNOWN_ATTACHMENT` (or, where the body gives a file name, by that name alone, \
-              as an attachment of the new page), unlinking it for good"
+              as an attachment of the new page), leaving a broken reference"
             ]
+        );
+        assert_eq!(
+            warnings(
+                body(json!([trashed_image(), trashed_image()])),
+                BodyWrite::TemplateCreate
+            ),
+            ["Confluence stores 2 media (an image and an image) whose attachment it cannot find \
+              as `UNKNOWN_ATTACHMENT`, leaving broken references"]
         );
     }
 

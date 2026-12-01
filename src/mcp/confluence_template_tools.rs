@@ -565,8 +565,8 @@ mod tests {
         let body = json!({"version": 1, "type": "doc", "content": [{"type": "mediaSingle", "content": [
             {"type": "media", "attrs": {"type": "file", "id": "UNKNOWN_MEDIA_ID", "collection": ""}}
         ]}]});
-        let warning = "an image whose attachment Confluence cannot find is stored as \
-                       `UNKNOWN_ATTACHMENT`, unlinking it for good";
+        let warning = "Confluence stores an image whose attachment it cannot find as \
+                       `UNKNOWN_ATTACHMENT`, leaving a broken reference";
         for dry_run in [false, true] {
             let server = template_site_with(body.clone()).await;
             let guard = EnvGuard::take();
