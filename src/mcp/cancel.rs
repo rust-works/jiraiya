@@ -471,7 +471,7 @@ mod server_tests {
             .mount(&site)
             .await;
         let heard = ProgressClient::default();
-        let (client, _server) = connect(heard.clone()).await;
+        let (client, _server) = Box::pin(connect(heard.clone())).await;
 
         let mut params = call(
             "jira_bulk_watch",
@@ -551,7 +551,7 @@ mod server_tests {
             )
             .mount(&site)
             .await;
-        let (client, _server) = connect(ProgressClient::default()).await;
+        let (client, _server) = Box::pin(connect(ProgressClient::default())).await;
         let out = tempfile::tempdir().unwrap();
 
         let params = call(
