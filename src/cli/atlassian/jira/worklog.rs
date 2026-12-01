@@ -492,9 +492,9 @@ impl DeleteCommand {
             let target = client
                 .worklog_delete_target(&self.key, &self.worklog_id)
                 .await?;
-            let effects = delete_effects(&options);
-            let prompt = format!("Delete {target}{effects}? [y/N] ");
-            let dry_run_message = format!("Would delete {target}{effects}.");
+            let target = with_effects(&target, &delete_effects(&options));
+            let prompt = format!("Delete {target}? [y/N] ");
+            let dry_run_message = format!("Would delete {target}.");
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -523,6 +523,16 @@ impl DeleteCommand {
         )?;
 
         Ok(())
+    }
+}
+
+/// `target` followed by `effects` (` (…)` or empty), in one pair of
+/// parentheses when `target` already ends in one:
+/// `worklog 100 on PROJ-1 (2h, by A User; watchers not emailed)`.
+fn with_effects(target: &str, effects: &str) -> String {
+    match (target.strip_suffix(')'), effects.strip_prefix(" (")) {
+        (Some(open), Some(more)) => format!("{open}; {more}"),
+        _ => format!("{target}{effects}"),
     }
 }
 
@@ -2121,6 +2131,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn with_effects_shares_the_targets_parentheses() {
+        assert_eq!(
+            with_effects("worklog 1 on P-1 (2h)", " (watchers not emailed)"),
+            "worklog 1 on P-1 (2h; watchers not emailed)"
+        );
+        assert_eq!(
+            with_effects("worklog 1 on P-1", " (watchers not emailed)"),
+            "worklog 1 on P-1 (watchers not emailed)"
+        );
+        assert_eq!(
+            with_effects("worklog 1 on P-1 (2h)", ""),
+            "worklog 1 on P-1 (2h)"
+        );
+    }
+
     /// The dry run (and the prompt) say what the options will do.
     #[tokio::test]
     async fn delete_dry_run_names_the_options() {
@@ -2144,7 +2170,7 @@ mod tests {
             .await
             .unwrap();
         assert!(String::from_utf8(output).unwrap().contains(
-            "Would delete worklog 100 on PROJ-1 (2h, by A User, started 2026-11-02) (remaining \
+            "Would delete worklog 100 on PROJ-1 (2h, by A User, started 2026-11-02; remaining \
              estimate set to 0m; watchers not emailed)."
         ));
     }
