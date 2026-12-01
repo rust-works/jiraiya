@@ -3,7 +3,8 @@
 //! Covers `_FILE` and `_COMMAND` (issues #2006 and #2011,
 //! [ADR-0089](../../docs/adrs/adr-0089.md),
 //! [ADR-0090](../../docs/adrs/adr-0090.md),
-//! [STYLE-0030](../../docs/STYLE_GUIDE.md)).
+//! [STYLE-0030](../../docs/STYLE_GUIDE.md)), and `_ENV`
+//! (rust-works/jiraiya#421).
 //!
 //! Every secret jiraiya reads from the environment (or the settings.json
 //! `env` fallback) is registered in [`SECRET_ENV_VARS`] and read only through
@@ -14,16 +15,21 @@
 //! Each also accepts a `<NAME>_COMMAND` companion naming a helper program
 //! whose output is the secret, fetched on demand from a store that does not
 //! keep it as plaintext on disk — see the `command` submodule for its rules.
+//! And each accepts a `<NAME>_ENV` companion naming another environment
+//! variable that holds the secret, so a profile in settings.json can take its
+//! token from a variable an MCP client injects, without running anything.
 //!
 //! The rules, each pinned by a test below:
 //!
 //! - Empty values (`NAME=`, `NAME_FILE=`) count as unset, so an exported
 //!   variable can still be neutralised for one invocation.
-//! - Two of `NAME`, `NAME_FILE` and `NAME_COMMAND` set **in the same layer**
-//!   is an error naming them. Layers (process env, then the active profile's
-//!   or base settings `env`) are resolved as triples through
-//!   [`EnvSource::var_triple`], so a `NAME_FILE` in the process env overrides
-//!   a `NAME` in settings.json.
+//! - Two of `NAME`, `NAME_FILE`, `NAME_COMMAND` and `NAME_ENV` set **in the
+//!   same layer** is an error naming them: within a layer none takes
+//!   precedence. Layers (process env, then the active profile's or base
+//!   settings `env`) are resolved four spellings at a time through
+//!   [`EnvSource::var_sources`], so the first layer that sets any of them
+//!   wins: a `NAME_FILE` in the process env overrides a `NAME` in
+//!   settings.json.
 //! - Aliases keep their existing precedence: the first name whose triple is
 //!   set wins, and a conflict is only ever within one name's triple.
 //! - The path must be absolute; symlinks are followed and the **target** must
@@ -34,6 +40,13 @@
 //! - Exactly one trailing `\n` or `\r\n` is trimmed; an empty result is an
 //!   error, not "unset".
 //! - Errors name variables, paths, modes and uids — never the file's bytes.
+//! - `NAME_ENV`'s variable is read from the **process environment** alone,
+//!   whichever layer `NAME_ENV` came from ([`EnvSource::process_var`]). It
+//!   must be a plain variable name that does not end in `_ENV` and is not a
+//!   registered secret or companion (so there are no chains), and it must be
+//!   set; empty is an error, not "unset". The name is shown in errors only
+//!   when it is written in capitals, so a secret pasted into `NAME_ENV` by
+//!   mistake is never echoed.
 
 use std::fmt;
 use std::io::Read;
@@ -41,7 +54,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::utils::env::EnvSource;
+use crate::utils::env::{EnvSource, SecretKeys};
 use crate::utils::secret::Secret;
 
 mod command;
@@ -54,6 +67,10 @@ pub const FILE_SUFFIX: &str = "_FILE";
 /// Suffix of the companion variable naming a helper command whose output is
 /// the secret (ADR-0090).
 pub const COMMAND_SUFFIX: &str = "_COMMAND";
+
+/// Suffix of the companion variable naming another environment variable that
+/// holds the secret (rust-works/jiraiya#421).
+pub const ENV_SUFFIX: &str = "_ENV";
 
 /// Every secret environment variable jiraiya reads. Each is read only
 /// through this module and so always accepts a `<NAME>_FILE` companion.
@@ -85,13 +102,47 @@ pub enum SecretEnvError {
         file_var: String,
     },
 
-    /// Two or more of `NAME`, `NAME_FILE` and `NAME_COMMAND` are set in the
-    /// same layer, at least one of them the command.
+    /// Two or more of `NAME`, `NAME_FILE`, `NAME_COMMAND` and `NAME_ENV`
+    /// are set in the same layer, at least one of them the command or the
+    /// `_ENV`.
     #[error("{} are set; set only one of them", join_names(set))]
-    CommandConflict {
-        /// The variables that are set, in `NAME`, `NAME_FILE`, `NAME_COMMAND`
-        /// order.
+    SourcesConflict {
+        /// The variables that are set, in `NAME`, `NAME_FILE`, `NAME_COMMAND`,
+        /// `NAME_ENV` order.
         set: Vec<String>,
+    },
+
+    /// The `_ENV` value is not a variable name. It is not shown: it may be
+    /// the secret itself, pasted into the wrong variable.
+    #[error(
+        "{env_var} must hold the name of an environment variable (letters, digits and _, \
+         not starting with a digit); its value is not shown, in case it is the secret itself"
+    )]
+    EnvNameInvalid {
+        /// The variable naming the other variable.
+        env_var: String,
+    },
+
+    /// The `_ENV` value names a variable that may not hold the secret: an
+    /// `_ENV` (itself or another), or a registered secret or companion.
+    #[error("{env_var} names {target}, {reason}")]
+    EnvNameRefused {
+        /// The variable naming the other variable.
+        env_var: String,
+        /// The variable it names, as [`EnvTarget`] shows it.
+        target: EnvTarget,
+        /// Why that variable may not be used.
+        reason: &'static str,
+    },
+
+    /// The variable `_ENV` names is unset or empty in the process
+    /// environment.
+    #[error("{env_var} names {target}, which is not set in the process environment")]
+    EnvNameUnset {
+        /// The variable naming the other variable.
+        env_var: String,
+        /// The variable it names, as [`EnvTarget`] shows it.
+        target: EnvTarget,
     },
 
     /// The `_COMMAND` value cannot be split into a program and arguments.
@@ -271,6 +322,33 @@ pub enum SecretEnvError {
     },
 }
 
+/// The variable a `NAME_ENV` companion names, as an error message shows it.
+///
+/// The name is shown when it is written like an environment variable in
+/// capitals (`[A-Z_][A-Z0-9_]*`), and otherwise not at all, so a secret
+/// pasted into `NAME_ENV` by mistake is never echoed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvTarget(Option<String>);
+
+impl EnvTarget {
+    fn of(name: &str) -> Self {
+        let capitals = name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && name.bytes().next().is_some_and(|b| !b.is_ascii_digit());
+        Self(capitals.then(|| name.to_string()))
+    }
+}
+
+impl fmt::Display for EnvTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(name) => f.write_str(name),
+            None => f.write_str("a variable whose name is not shown (it is not in capitals)"),
+        }
+    }
+}
+
 /// `a, b and c` / `a and b`, for a conflict message.
 fn join_names(names: &[String]) -> String {
     match names {
@@ -301,37 +379,82 @@ pub fn command_var_name(name: &str) -> String {
     format!("{name}{COMMAND_SUFFIX}")
 }
 
-/// Resolves the secret `name`, from `name` itself, from the file its
-/// `name_FILE` companion points at, or from the output of the helper its
-/// `name_COMMAND` companion names. `Ok(None)` means none is set.
+/// Returns `<name>_ENV`.
+#[must_use]
+pub fn env_var_name(name: &str) -> String {
+    format!("{name}{ENV_SUFFIX}")
+}
+
+/// The companions of a secret's name, as owned strings: `NAME_FILE`,
+/// `NAME_COMMAND` and `NAME_ENV`.
+struct Companions {
+    file: String,
+    command: String,
+    env: String,
+}
+
+impl Companions {
+    fn of(name: &str) -> Self {
+        Self {
+            file: file_var_name(name),
+            command: command_var_name(name),
+            env: env_var_name(name),
+        }
+    }
+
+    fn keys<'a>(&'a self, name: &'a str) -> SecretKeys<'a> {
+        SecretKeys {
+            value: name,
+            file: &self.file,
+            command: &self.command,
+            env: &self.env,
+        }
+    }
+}
+
+/// Resolves the secret `name` from whichever one of its four spellings is
+/// set. `Ok(None)` means none is.
+///
+/// The spellings are `name` itself, the file its `name_FILE` companion points
+/// at, the output of the helper its `name_COMMAND` companion names, and the
+/// process environment variable its `name_ENV` companion names.
 ///
 /// # Errors
 ///
 /// See [`SecretEnvError`]: two set in one layer; a `_FILE` that is relative,
 /// unreadable, not a regular file, empty, not UTF-8, or neither the current
-/// user's and owner-only nor root's and read-only to others; or a `_COMMAND`
-/// that cannot be split or run, fails, times out, or prints nothing usable.
+/// user's and owner-only nor root's and read-only to others; a `_COMMAND`
+/// that cannot be split or run, fails, times out, or prints nothing usable;
+/// or an `_ENV` that names no usable variable, or one that is not set.
 pub fn secret_var(env: &impl EnvSource, name: &str) -> Result<Option<Secret>, SecretEnvError> {
     debug_assert!(
         SECRET_ENV_VARS.contains(&name),
         "{name} must be registered in SECRET_ENV_VARS"
     );
-    let file_var = file_var_name(name);
-    let command_var = command_var_name(name);
-    let (value, file, command) = env.var_triple(name, &file_var, &command_var);
-    let value = value.filter(|v| !v.is_empty());
-    let file = file.filter(|v| !v.is_empty());
-    let command = command.filter(|v| !v.is_empty());
-    match (value.as_deref(), file.as_deref(), command.as_deref()) {
-        (value, file, None) => resolve_secret_pair(name, value, &file_var, file),
-        (None, None, Some(command)) => {
-            command::resolve(&command_var, command, command::Limits::from_env(env)).map(Some)
+    let names = Companions::of(name);
+    let sources = env.var_sources(&names.keys(name));
+    let set = |v: Option<String>| v.filter(|v| !v.is_empty());
+    let value = set(sources.value);
+    let file = set(sources.file);
+    let command = set(sources.command);
+    let target = set(sources.env);
+    match (
+        value.as_deref(),
+        file.as_deref(),
+        command.as_deref(),
+        target.as_deref(),
+    ) {
+        (value, file, None, None) => resolve_secret_pair(name, value, &names.file, file),
+        (None, None, Some(command), None) => {
+            command::resolve(&names.command, command, command::Limits::from_env(env)).map(Some)
         }
-        (value, file, Some(_)) => Err(SecretEnvError::CommandConflict {
+        (None, None, None, Some(target)) => read_env_target(env, &names.env, target).map(Some),
+        (value, file, command, target) => Err(SecretEnvError::SourcesConflict {
             set: [
                 value.map(|_| name),
-                file.map(|_| file_var.as_str()),
-                Some(command_var.as_str()),
+                file.map(|_| names.file.as_str()),
+                command.map(|_| names.command.as_str()),
+                target.map(|_| names.env.as_str()),
             ]
             .into_iter()
             .flatten()
@@ -339,6 +462,64 @@ pub fn secret_var(env: &impl EnvSource, name: &str) -> Result<Option<Secret>, Se
             .collect(),
         }),
     }
+}
+
+/// Reads the secret from the process environment variable `target`, which
+/// the companion `env_var` named, after refusing a name that would chain or
+/// that is not a variable name at all.
+fn read_env_target(
+    env: &impl EnvSource,
+    env_var: &str,
+    target: &str,
+) -> Result<Secret, SecretEnvError> {
+    check_env_target(env_var, target)?;
+    env.process_var(target)
+        .filter(|v| !v.is_empty())
+        .map(Secret::new)
+        .ok_or_else(|| SecretEnvError::EnvNameUnset {
+            env_var: env_var.to_string(),
+            target: EnvTarget::of(target),
+        })
+}
+
+/// Refuses a `NAME_ENV` value that is not a portable variable name, that
+/// names an `_ENV` (itself or another, so there are no chains), or that
+/// names a registered secret or one of its companions, which the resolver
+/// reads itself. Compared without regard to case, as Windows looks variables
+/// up.
+fn check_env_target(env_var: &str, target: &str) -> Result<(), SecretEnvError> {
+    let valid = target
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && target.bytes().next().is_some_and(|b| !b.is_ascii_digit());
+    if !valid {
+        return Err(SecretEnvError::EnvNameInvalid {
+            env_var: env_var.to_string(),
+        });
+    }
+    let refused = |reason| SecretEnvError::EnvNameRefused {
+        env_var: env_var.to_string(),
+        target: EnvTarget::of(target),
+        reason,
+    };
+    let upper = target.to_ascii_uppercase();
+    if upper.ends_with(ENV_SUFFIX) {
+        return Err(refused(
+            "which is an _ENV variable itself; name the variable that holds the secret, not \
+             another _ENV",
+        ));
+    }
+    let jiraiyas = SECRET_ENV_VARS.iter().any(|name| {
+        let names = Companions::of(name);
+        [*name, &names.file, &names.command].contains(&upper.as_str())
+    });
+    if jiraiyas {
+        return Err(refused(
+            "which is one of jiraiya's own secret variables; name a variable of your own that \
+             holds the secret",
+        ));
+    }
+    Ok(())
 }
 
 /// Resolves one already-read secret pair: the secret held directly
@@ -392,24 +573,27 @@ pub fn secret_var_any(
     Ok(None)
 }
 
-/// Whether any of `name`, `name_FILE` or `name_COMMAND` is set (non-empty).
+/// Whether any of `name`, `name_FILE`, `name_COMMAND` or `name_ENV` is set
+/// (non-empty).
 ///
-/// Reads no file and runs no command — a status report must never prompt. For
-/// presence-only reports such as `auth status`.
+/// Reads no file, runs no command and reads no variable an `_ENV` names — a
+/// status report must never prompt. For presence-only reports such as
+/// `auth status`.
 #[must_use]
 pub fn secret_var_is_set(env: &impl EnvSource, name: &str) -> bool {
     debug_assert!(
         SECRET_ENV_VARS.contains(&name),
         "{name} must be registered in SECRET_ENV_VARS"
     );
-    let (value, file, command) =
-        env.var_triple(name, &file_var_name(name), &command_var_name(name));
+    let names = Companions::of(name);
+    let sources = env.var_sources(&names.keys(name));
     let set = |v: Option<String>| v.is_some_and(|v| !v.is_empty());
-    set(value) || set(file) || set(command)
+    set(sources.value) || set(sources.file) || set(sources.command) || set(sources.env)
 }
 
-/// The names of `name`, `name_FILE` and `name_COMMAND` that `env` sets
-/// (non-empty), in that order. Reads no file and runs no command.
+/// The names of `name`, `name_FILE`, `name_COMMAND` and `name_ENV` that `env`
+/// sets (non-empty), in that order. Reads no file, runs no command and reads
+/// no variable an `_ENV` names.
 ///
 /// For naming a variable that is set but ignored, such as an exported token
 /// while a profile is selected (rust-works/jiraiya#415).
@@ -419,14 +603,11 @@ pub fn secret_vars_set(env: &impl EnvSource, name: &str) -> Vec<String> {
         SECRET_ENV_VARS.contains(&name),
         "{name} must be registered in SECRET_ENV_VARS"
     );
-    [
-        name.to_string(),
-        file_var_name(name),
-        command_var_name(name),
-    ]
-    .into_iter()
-    .filter(|key| env.var(key).is_some_and(|v| !v.is_empty()))
-    .collect()
+    let names = Companions::of(name);
+    [name.to_string(), names.file, names.command, names.env]
+        .into_iter()
+        .filter(|key| env.var(key).is_some_and(|v| !v.is_empty()))
+        .collect()
 }
 
 /// Reads a secret from `path`, which the variable `file_var` named.
@@ -967,7 +1148,7 @@ pub(crate) mod tests {
         for (env, expected) in cases {
             let err = resolve(&env).unwrap_err();
             assert!(
-                matches!(err, SecretEnvError::CommandConflict { .. }),
+                matches!(err, SecretEnvError::SourcesConflict { .. }),
                 "{err}"
             );
             assert!(err.to_string().starts_with(expected), "{err}");
@@ -1036,6 +1217,215 @@ pub(crate) mod tests {
         );
     }
 
+    // ── `_ENV` (rust-works/jiraiya#421) ──
+
+    const ENV_VAR: &str = "ATLASSIAN_PAT_ENV";
+
+    /// A process environment holding `WORK_PAT` and a layer naming it, the
+    /// same `MapEnv` standing in for both.
+    fn env_env(target: &str) -> MapEnv {
+        MapEnv::new()
+            .with(ENV_VAR, target)
+            .with("WORK_PAT", "from-work-pat")
+    }
+
+    #[test]
+    fn only_the_env_companion_reads_the_variable_it_names() {
+        for name in SECRET_ENV_VARS {
+            let env = MapEnv::new()
+                .with(&env_var_name(name), "WORK_SECRET")
+                .with("WORK_SECRET", "s3cret");
+            let got = secret_var(&env, name).unwrap().unwrap();
+            assert_eq!(got.expose_secret(), "s3cret", "{name}");
+        }
+        assert_eq!(
+            resolve(&env_env("WORK_PAT")).unwrap().unwrap(),
+            "from-work-pat"
+        );
+    }
+
+    #[test]
+    fn the_env_target_is_read_verbatim() {
+        // No newline is trimmed: the variable holds the secret as it is.
+        let env = MapEnv::new()
+            .with(ENV_VAR, "WORK_PAT")
+            .with("WORK_PAT", " spaced\n");
+        assert_eq!(resolve(&env).unwrap().unwrap(), " spaced\n");
+    }
+
+    #[test]
+    fn the_env_target_comes_from_the_process_environment_alone() {
+        // A source whose settings layer sets the target, while the process
+        // environment does not: the target is not found.
+        struct SettingsOnlyTarget;
+        impl EnvSource for SettingsOnlyTarget {
+            fn var(&self, key: &str) -> Option<String> {
+                match key {
+                    ENV_VAR => Some("WORK_PAT".to_string()),
+                    "WORK_PAT" => Some("from-settings".to_string()),
+                    _ => None,
+                }
+            }
+            fn process_var(&self, _key: &str) -> Option<String> {
+                None
+            }
+        }
+        let err = secret_var(&SettingsOnlyTarget, NAME).unwrap_err();
+        assert!(matches!(err, SecretEnvError::EnvNameUnset { .. }), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "ATLASSIAN_PAT_ENV names WORK_PAT, which is not set in the process environment"
+        );
+    }
+
+    #[test]
+    fn an_unset_or_empty_target_is_an_error_not_unset() {
+        for env in [
+            MapEnv::new().with(ENV_VAR, "WORK_PAT"),
+            MapEnv::new().with(ENV_VAR, "WORK_PAT").with("WORK_PAT", ""),
+        ] {
+            let err = resolve(&env).unwrap_err();
+            assert!(matches!(err, SecretEnvError::EnvNameUnset { .. }), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_empty_env_companion_counts_as_unset() {
+        let env = MapEnv::new().with(ENV_VAR, "").with(NAME, "v");
+        assert_eq!(resolve(&env).unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn an_env_with_any_other_source_is_a_conflict_naming_every_one_set() {
+        let (_dir, path) = secret_file(b"from-file", 0o600);
+        let file = path.to_str().unwrap();
+        let cases: [(MapEnv, &str); 4] = [
+            (
+                env_env("WORK_PAT").with(NAME, "v"),
+                "ATLASSIAN_PAT and ATLASSIAN_PAT_ENV are set",
+            ),
+            (
+                env_env("WORK_PAT").with(FILE_VAR, file),
+                "ATLASSIAN_PAT_FILE and ATLASSIAN_PAT_ENV are set",
+            ),
+            (
+                env_env("WORK_PAT").with(COMMAND_VAR, "/bin/true"),
+                "ATLASSIAN_PAT_COMMAND and ATLASSIAN_PAT_ENV are set",
+            ),
+            (
+                env_env("WORK_PAT")
+                    .with(NAME, "v")
+                    .with(FILE_VAR, file)
+                    .with(COMMAND_VAR, "/bin/true"),
+                "ATLASSIAN_PAT, ATLASSIAN_PAT_FILE, ATLASSIAN_PAT_COMMAND and ATLASSIAN_PAT_ENV \
+                 are set",
+            ),
+        ];
+        for (env, expected) in cases {
+            let err = resolve(&env).unwrap_err();
+            assert!(
+                matches!(err, SecretEnvError::SourcesConflict { .. }),
+                "{err}"
+            );
+            assert!(err.to_string().starts_with(expected), "{err}");
+            assert!(!err.to_string().contains("from-work-pat"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_env_naming_an_env_or_a_jiraiya_secret_is_refused() {
+        let chains = [
+            ("ATLASSIAN_PAT_ENV", "is an _ENV variable itself"),
+            ("WORK_PAT_ENV", "is an _ENV variable itself"),
+            ("work_pat_env", "is an _ENV variable itself"),
+            ("ATLASSIAN_API_TOKEN_ENV", "is an _ENV variable itself"),
+            ("ATLASSIAN_PAT", "one of jiraiya's own secret variables"),
+            (
+                "ATLASSIAN_PAT_FILE",
+                "one of jiraiya's own secret variables",
+            ),
+            (
+                "ATLASSIAN_PAT_COMMAND",
+                "one of jiraiya's own secret variables",
+            ),
+            (
+                "ATLASSIAN_API_TOKEN",
+                "one of jiraiya's own secret variables",
+            ),
+            (
+                "atlassian_api_token",
+                "one of jiraiya's own secret variables",
+            ),
+        ];
+        for (target, reason) in chains {
+            // A settings layer naming the variable, and a process environment
+            // where every variable is set, so only the refusal can stop it.
+            struct Chain<'a>(&'a str);
+            impl EnvSource for Chain<'_> {
+                fn var(&self, key: &str) -> Option<String> {
+                    (key == ENV_VAR).then(|| self.0.to_string())
+                }
+                fn process_var(&self, _key: &str) -> Option<String> {
+                    Some("chained".to_string())
+                }
+            }
+            let err = secret_var(&Chain(target), NAME).unwrap_err();
+            assert!(
+                matches!(err, SecretEnvError::EnvNameRefused { .. }),
+                "{target}: {err}"
+            );
+            let text = err.to_string();
+            assert!(text.starts_with("ATLASSIAN_PAT_ENV names "), "{text}");
+            assert!(text.contains(reason), "{target}: {text}");
+            assert!(!text.contains("chained"), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_env_that_is_not_a_variable_name_is_refused_without_echoing_it() {
+        for value in ["ATATT3x-pasted=token", "9LIVES", "has space", "a.b", "é"] {
+            let env = MapEnv::new().with(ENV_VAR, value).with(value, "x");
+            let err = resolve(&env).unwrap_err();
+            assert!(
+                matches!(err, SecretEnvError::EnvNameInvalid { .. }),
+                "{err}"
+            );
+            let text = err.to_string();
+            assert!(
+                text.starts_with("ATLASSIAN_PAT_ENV must hold the name"),
+                "{text}"
+            );
+            assert!(!text.contains(value), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_target_not_in_capitals_is_never_shown() {
+        // A secret that happens to look like a variable name, pasted into
+        // `_ENV` by mistake, is not echoed back.
+        let env = MapEnv::new().with(ENV_VAR, "pAsTeDsEcReT0123");
+        let text = resolve(&env).unwrap_err().to_string();
+        assert!(!text.contains("pAsTeDsEcReT0123"), "{text}");
+        assert!(
+            text.contains("a variable whose name is not shown"),
+            "{text}"
+        );
+        assert_eq!(EnvTarget::of("WORK_PAT").to_string(), "WORK_PAT");
+        assert_eq!(EnvTarget::of("_X1").to_string(), "_X1");
+        assert_eq!(EnvTarget::of("Work_Pat"), EnvTarget(None));
+        assert_eq!(EnvTarget::of("1X"), EnvTarget(None));
+        assert_eq!(EnvTarget::of(""), EnvTarget(None));
+    }
+
+    #[test]
+    fn is_set_and_vars_set_count_an_env_without_reading_its_target() {
+        // The target is unset, so reading it would fail; presence still counts.
+        let env = MapEnv::new().with(ENV_VAR, "WORK_PAT");
+        assert!(secret_var_is_set(&env, NAME));
+        assert_eq!(secret_vars_set(&env, NAME), [ENV_VAR]);
+        assert!(!secret_var_is_set(&MapEnv::new().with(ENV_VAR, ""), NAME));
+    }
+
     #[test]
     fn join_names_handles_every_arity() {
         let names = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
@@ -1055,6 +1445,7 @@ pub(crate) mod tests {
             assert!(seen.insert(*name), "{name} is listed twice");
             assert!(!name.ends_with(FILE_SUFFIX), "{name}");
             assert!(!name.ends_with(COMMAND_SUFFIX), "{name}");
+            assert!(!name.ends_with(ENV_SUFFIX), "{name}");
         }
     }
 
@@ -1332,7 +1723,7 @@ pub(crate) mod tests {
         after_paren
     }
 
-    /// (c) No registered `<NAME>_FILE` or `<NAME>_COMMAND` collides with a
+    /// (c) No registered `<NAME>_FILE`, `<NAME>_COMMAND` or `<NAME>_ENV` collides with a
     /// variable that already means something else: the companion names must
     /// not appear as literals anywhere in production code (they are only ever
     /// built by [`file_var_name`] and [`command_var_name`]).
@@ -1340,7 +1731,7 @@ pub(crate) mod tests {
     fn no_registered_file_companion_collides_with_an_existing_variable() {
         let companions: Vec<String> = SECRET_ENV_VARS
             .iter()
-            .flat_map(|n| [file_var_name(n), command_var_name(n)])
+            .flat_map(|n| [file_var_name(n), command_var_name(n), env_var_name(n)])
             .collect();
         let mut collisions = Vec::new();
         for source in production_sources() {

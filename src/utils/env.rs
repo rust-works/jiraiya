@@ -16,9 +16,54 @@
 //! settings.json fallback layer composes on top of it — see
 //! [`crate::utils::settings`].
 
-/// The `NAME`, `NAME_FILE` and `NAME_COMMAND` values of one secret, read from a
-/// single layer by [`EnvSource::var_triple`].
-pub type SecretTriple = (Option<String>, Option<String>, Option<String>);
+/// The names of one secret's four spellings: `NAME`, `NAME_FILE`,
+/// `NAME_COMMAND` and `NAME_ENV` ([`crate::utils::secret_env`] builds them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecretKeys<'a> {
+    /// The variable holding the secret itself.
+    pub value: &'a str,
+    /// The variable naming a file that holds it.
+    pub file: &'a str,
+    /// The variable naming a command that prints it.
+    pub command: &'a str,
+    /// The variable naming another environment variable that holds it.
+    pub env: &'a str,
+}
+
+impl SecretKeys<'_> {
+    /// Looks each of the four names up with `get`.
+    pub fn read(&self, mut get: impl FnMut(&str) -> Option<String>) -> SecretSources {
+        SecretSources {
+            value: get(self.value),
+            file: get(self.file),
+            command: get(self.command),
+            env: get(self.env),
+        }
+    }
+}
+
+/// The values of one secret's four spellings ([`SecretKeys`]), read from a
+/// single layer by [`EnvSource::var_sources`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretSources {
+    /// `NAME`: the secret itself.
+    pub value: Option<String>,
+    /// `NAME_FILE`: a path to a file holding it.
+    pub file: Option<String>,
+    /// `NAME_COMMAND`: a command that prints it.
+    pub command: Option<String>,
+    /// `NAME_ENV`: the name of another environment variable holding it.
+    pub env: Option<String>,
+}
+
+impl SecretSources {
+    /// Whether any member is present, even as an empty value (which still
+    /// claims its layer, so an exported `NAME=` neutralises the ones below).
+    #[must_use]
+    pub fn any_present(&self) -> bool {
+        self.value.is_some() || self.file.is_some() || self.command.is_some() || self.env.is_some()
+    }
+}
 
 /// A read-only view of environment variables.
 ///
@@ -35,17 +80,26 @@ pub trait EnvSource {
         keys.iter().find_map(|k| self.var(k))
     }
 
-    /// Returns `key`, `file_key` and `command_key` **from the same layer**,
-    /// for the secret resolver's `NAME`/`NAME_FILE`/`NAME_COMMAND` triples
-    /// ([`crate::utils::secret_env`]).
+    /// Returns the four spellings of one secret **from the same layer**, for
+    /// the secret resolver ([`crate::utils::secret_env`]).
     ///
-    /// A single-layer source returns all three lookups. A layered source
+    /// A single-layer source returns all four lookups. A layered source
     /// (settings.json's [`SettingsEnv`](crate::utils::settings::SettingsEnv))
-    /// overrides this to return the triple from the highest-precedence layer
-    /// that sets any member, so a conflict is only ever detected within one
-    /// layer.
-    fn var_triple(&self, key: &str, file_key: &str, command_key: &str) -> SecretTriple {
-        (self.var(key), self.var(file_key), self.var(command_key))
+    /// overrides this to return them from the highest-precedence layer that
+    /// sets any member, so a conflict is only ever detected within one layer.
+    fn var_sources(&self, keys: &SecretKeys<'_>) -> SecretSources {
+        keys.read(|key| self.var(key))
+    }
+
+    /// Returns `key` from the **process environment** alone, skipping any
+    /// settings.json layer: where a `NAME_ENV` companion's named variable is
+    /// read (rust-works/jiraiya#421).
+    ///
+    /// A single-layer source is the process environment (or a test's stand-in
+    /// for it), so the default is [`var`](Self::var). The settings-backed
+    /// sources override it.
+    fn process_var(&self, key: &str) -> Option<String> {
+        self.var(key)
     }
 }
 
@@ -69,8 +123,12 @@ impl<T: EnvSource + ?Sized> EnvSource for &T {
         (**self).var(key)
     }
 
-    fn var_triple(&self, key: &str, file_key: &str, command_key: &str) -> SecretTriple {
-        (**self).var_triple(key, file_key, command_key)
+    fn var_sources(&self, keys: &SecretKeys<'_>) -> SecretSources {
+        (**self).var_sources(keys)
+    }
+
+    fn process_var(&self, key: &str) -> Option<String> {
+        (**self).process_var(key)
     }
 }
 
@@ -141,23 +199,35 @@ mod tests {
     }
 
     #[test]
-    fn reference_forwards_var_triple_to_inner_source() {
+    fn reference_forwards_var_sources_and_process_var_to_inner_source() {
         let env = MapEnv::new()
             .with("K", "v")
             .with("K_FILE", "f")
-            .with("K_COMMAND", "c");
-        fn read_triple(src: &impl EnvSource) -> SecretTriple {
-            src.var_triple("K", "K_FILE", "K_COMMAND")
+            .with("K_COMMAND", "c")
+            .with("K_ENV", "e");
+        let keys = SecretKeys {
+            value: "K",
+            file: "K_FILE",
+            command: "K_COMMAND",
+            env: "K_ENV",
+        };
+        fn read(src: &impl EnvSource, keys: &SecretKeys<'_>) -> (SecretSources, Option<String>) {
+            (src.var_sources(keys), src.process_var("K"))
         }
-        // &MapEnv's var_triple must also forward, not just var.
+        // &MapEnv's var_sources and process_var must also forward, not just var.
+        let (sources, process) = read(&&env, &keys);
         assert_eq!(
-            read_triple(&&env),
-            (
-                Some("v".to_string()),
-                Some("f".to_string()),
-                Some("c".to_string())
-            )
+            sources,
+            SecretSources {
+                value: Some("v".to_string()),
+                file: Some("f".to_string()),
+                command: Some("c".to_string()),
+                env: Some("e".to_string()),
+            }
         );
+        assert!(sources.any_present());
+        assert!(!SecretSources::default().any_present());
+        assert_eq!(process.as_deref(), Some("v"));
     }
 
     #[test]

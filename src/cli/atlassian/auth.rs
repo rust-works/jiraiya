@@ -686,9 +686,11 @@ mod tests {
             auth::ATLASSIAN_PAT,
             "ATLASSIAN_PAT_FILE",
             "ATLASSIAN_PAT_COMMAND",
+            "ATLASSIAN_PAT_ENV",
             auth::ATLASSIAN_API_TOKEN,
             "ATLASSIAN_API_TOKEN_FILE",
             "ATLASSIAN_API_TOKEN_COMMAND",
+            "ATLASSIAN_API_TOKEN_ENV",
         ] {
             assert!(check_login_sources(
                 &path,
