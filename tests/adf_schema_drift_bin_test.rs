@@ -101,16 +101,72 @@ async fn binary_fetches_via_env_url_and_writes_outputs() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    // Version 99.0.0 != local SCHEMA_VERSION → drift=true.
+    // The fixture differs from the compiled-in vendored full.json → the
+    // schema content changed, so drift=true.
     assert!(stdout.contains("drift=true"), "stdout={stdout}");
     assert!(stdout.contains("version_changed=true"), "stdout={stdout}");
+    assert!(stdout.contains("schema_changed=true"), "stdout={stdout}");
 
     assert!(workdir.path().join("drift-report.md").exists());
     assert!(workdir.path().join("drift-report.json").exists());
+    let md = std::fs::read_to_string(workdir.path().join("drift-report.md")).unwrap();
+    assert!(md.contains("**Schema content changed.**"), "{md}");
+    assert!(md.contains("## Attribute and mark constraints"), "{md}");
+    // Every vendored definition is missing from the two-definition fixture.
+    assert!(
+        md.contains("### Removed definitions (vendored only)"),
+        "{md}"
+    );
 
     let go = std::fs::read_to_string(&github_output).unwrap();
     assert!(go.contains("drift=true"));
     assert!(go.contains("version_changed=true"));
+    assert!(go.contains("schema_changed=true"));
+}
+
+/// Issue #427: a new version whose `full.json` is byte-identical to the
+/// vendored copy is a version-only bump, which is not drift.
+#[tokio::test]
+async fn binary_reports_version_only_bump_as_no_drift() {
+    let server = wiremock::MockServer::start().await;
+    let vendored = include_bytes!("../assets/adf-schema/full.json");
+    let tarball = build_synthetic_tarball(&[("package/dist/json-schema/v1/full.json", vendored)]);
+    let tarball_url = format!("{}/-/adf-schema-fixture.tgz", server.uri());
+    wiremock::Mock::given(wiremock::matchers::path("/latest"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "version": "99.0.0",
+            "dist": {"tarball": tarball_url}
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::path("/-/adf-schema-fixture.tgz"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(tarball))
+        .mount(&server)
+        .await;
+
+    let workdir = tempfile::tempdir().unwrap();
+    let exe = env!("CARGO_BIN_EXE_adf-schema-drift");
+    let output = Command::new(exe)
+        .args(["--output-dir", workdir.path().to_str().unwrap()])
+        .env(NPM_LATEST_URL_ENV, format!("{}/latest", server.uri()))
+        .env_remove("GITHUB_OUTPUT")
+        .output()
+        .expect("spawn binary");
+
+    assert!(
+        output.status.success(),
+        "binary failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("drift=false"), "stdout={stdout}");
+    assert!(stdout.contains("version_changed=true"), "stdout={stdout}");
+    assert!(stdout.contains("schema_changed=false"), "stdout={stdout}");
+    let md = std::fs::read_to_string(workdir.path().join("drift-report.md")).unwrap();
+    assert!(
+        md.contains("**Version-only change: schema content unchanged.**"),
+        "{md}"
+    );
 }
 
 #[tokio::test]

@@ -7,6 +7,12 @@
 //! consumed by `bin/adf-schema-drift` and the `.github/workflows/
 //! adf-schema-drift.yml` workflow.
 //!
+//! Issue #427 (jiraiya): the report also hashes the upstream `full.json` and
+//! compares it with the vendored `assets/adf-schema/full.json` (whose SHA-256
+//! `provenance.json` records), so a version-only bump is told apart from a
+//! schema-content change. When the content changed, the two JSON schemas are
+//! diffed per definition for attribute and allowed-mark constraints.
+//!
 //! The parser is intentionally narrow: it understands only the subset of
 //! JSON-schema patterns the upstream artefact actually uses (`anyOf` of
 //! `$ref` items, with optional alias definitions whose own subtree contains
@@ -23,6 +29,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::generated::UPSTREAM_FULL_JSON_SHA256;
 use super::{local_schema_map, SCHEMA_VERSION, UPSTREAM_TARBALL_SHA256};
 
 /// npm registry endpoint that resolves the `latest` dist-tag for the package.
@@ -46,27 +53,96 @@ pub struct ParentDrift {
     pub removed_children: BTreeSet<String>,
 }
 
+/// One attribute's constraint before and after: `None` on a side means the
+/// attribute is absent there.
+///
+/// A constraint is `{"required": <bool>, "schema": <JSON schema>}`, or an
+/// array of those when the attribute appears with different constraints in
+/// several `anyOf` variants of the definition's `attrs`.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ValueChange {
+    /// The constraint in the vendored `full.json`.
+    pub before: Option<Value>,
+    /// The constraint in the upstream `full.json`.
+    pub after: Option<Value>,
+}
+
+/// Allowed-mark drift for one definition: mark definitions (`link_mark`, …)
+/// referenced from its `marks` property.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct MarkDrift {
+    /// Marks upstream allows that the vendored schema does not.
+    pub added_marks: BTreeSet<String>,
+    /// Marks the vendored schema allows that upstream no longer does.
+    pub removed_marks: BTreeSet<String>,
+}
+
+/// Per-definition differences between the vendored and the upstream
+/// `full.json`, keyed by definition name (`heading_node`, `link_mark`, …).
+///
+/// Every definition whose JSON differs shows up at least once: under
+/// `attrs` or `marks` for those constraints, and under
+/// `other_changed_definitions` for anything else (content, `required`,
+/// `additionalProperties`, …).
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ConstraintDrift {
+    /// Definitions upstream has that the vendored schema does not.
+    pub added_definitions: BTreeSet<String>,
+    /// Definitions the vendored schema has that upstream no longer does.
+    pub removed_definitions: BTreeSet<String>,
+    /// Attribute changes, by definition and then by attribute name.
+    pub attrs: BTreeMap<String, BTreeMap<String, ValueChange>>,
+    /// Allowed-mark changes, by definition.
+    pub marks: BTreeMap<String, MarkDrift>,
+    /// Definitions that changed outside attribute schemas and allowed marks.
+    pub other_changed_definitions: BTreeSet<String>,
+}
+
+impl ConstraintDrift {
+    /// True iff no definition-level difference was found.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added_definitions.is_empty()
+            && self.removed_definitions.is_empty()
+            && self.attrs.is_empty()
+            && self.marks.is_empty()
+            && self.other_changed_definitions.is_empty()
+    }
+}
+
 /// Result of a drift comparison between upstream and the locally-encoded
 /// schema.
 ///
 /// `version_changed` is true if the upstream npm version differs from the
 /// version embedded in [`SCHEMA_VERSION`] (after stripping the
-/// `-YYYY-MM-DD` transcription-date suffix). `per_parent` lists only parents
-/// that have content-model drift; parents in sync are omitted to keep the
-/// rendered report tight.
+/// `-YYYY-MM-DD` transcription-date suffix). `schema_content_changed` is true
+/// if the upstream `full.json` bytes differ from the vendored copy's.
+/// `per_parent` lists only parents that have content-model drift; parents in
+/// sync are omitted to keep the rendered report tight.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DriftReport {
     /// `version` field from the latest upstream `package.json` (npm).
     pub upstream_version: String,
     /// SHA-256 of the upstream tarball bytes we downloaded.
     pub upstream_tarball_sha256: String,
+    /// SHA-256 of the upstream `full.json` bytes.
+    pub upstream_full_json_sha256: String,
     /// Local `SCHEMA_VERSION` (npm version + transcription date).
     pub local_version: String,
     /// Local `UPSTREAM_TARBALL_SHA256`.
     pub local_tarball_sha256: String,
+    /// SHA-256 of the vendored `full.json` bytes (`provenance.json`'s
+    /// `full_json_sha256`).
+    pub local_full_json_sha256: String,
     /// True iff `upstream_version` differs from the npm-version prefix of
     /// `local_version`.
     pub version_changed: bool,
+    /// True iff `upstream_full_json_sha256` differs from
+    /// `local_full_json_sha256`.
+    pub schema_content_changed: bool,
+    /// Attribute, mark and other definition changes between the vendored and
+    /// the upstream `full.json`. Empty when the content is unchanged.
+    pub constraints: ConstraintDrift,
     /// Parents present on both sides whose allowed-children sets differ.
     /// Parents fully in sync are omitted.
     pub per_parent: BTreeMap<String, ParentDrift>,
@@ -85,12 +161,22 @@ impl DriftReport {
             || !self.removed_parents.is_empty()
     }
 
-    /// True iff the upstream version differs OR any content-model drift was
-    /// found. The CI workflow uses this to decide whether to open or update
-    /// a tracking issue.
+    /// True iff any attribute, mark or other definition change was found
+    /// between the vendored and the upstream `full.json`.
+    #[must_use]
+    pub fn has_constraint_drift(&self) -> bool {
+        !self.constraints.is_empty()
+    }
+
+    /// True iff the upstream schema content changed OR any content-model
+    /// drift was found. The CI workflow uses this to decide whether to open
+    /// or update a tracking issue.
+    ///
+    /// A version-only bump (byte-identical `full.json`) is not drift: no
+    /// schema rule changed, so only the provenance is out of date.
     #[must_use]
     pub fn has_any_drift(&self) -> bool {
-        self.version_changed || self.has_content_drift()
+        self.schema_content_changed || self.has_content_drift()
     }
 
     /// Render a markdown body suitable for `gh issue create --body-file`.
@@ -98,6 +184,27 @@ impl DriftReport {
     pub fn render_markdown(&self) -> String {
         let mut out = String::new();
         out.push_str("# ADF schema drift report\n\n");
+
+        out.push_str("## Summary\n\n");
+        if self.schema_content_changed {
+            out.push_str(
+                "**Schema content changed.** The upstream `full.json` differs from the \
+                 vendored copy; the differences found are listed below.\n\n",
+            );
+        } else if self.version_changed {
+            out.push_str(&format!(
+                "**Version-only change: schema content unchanged.** Upstream `{}` ships a \
+                 `full.json` byte-identical to the vendored copy, so no schema rule changed. \
+                 Only the provenance (`provenance.json`, the generated constants, \
+                 `SCHEMA_VERSION` and `UPSTREAM_TARBALL_SHA256`) is out of date.\n\n",
+                self.upstream_version
+            ));
+        } else {
+            out.push_str(
+                "**No change.** The upstream version and `full.json` match the vendored \
+                 snapshot.\n\n",
+            );
+        }
 
         out.push_str("## Version\n\n");
         out.push_str(&format!(
@@ -117,15 +224,27 @@ impl DriftReport {
             self.local_tarball_sha256
         ));
         out.push_str(&format!(
-            "- Version changed: **{}**\n\n",
+            "- Upstream `full.json` SHA-256: `{}`\n",
+            self.upstream_full_json_sha256
+        ));
+        out.push_str(&format!(
+            "- Vendored `full.json` SHA-256 (`provenance.json`): `{}`\n",
+            self.local_full_json_sha256
+        ));
+        out.push_str(&format!(
+            "- Version changed: **{}**\n",
             self.version_changed
+        ));
+        out.push_str(&format!(
+            "- Schema content changed: **{}**\n\n",
+            self.schema_content_changed
         ));
 
         out.push_str("## Content-model drift\n\n");
         if !self.has_content_drift() {
             out.push_str(
-                "No content-model changes detected (parent/child atoms only). \
-                 Attribute and mark constraints are not compared.\n\n",
+                "No content-model changes detected (parent/child atoms against \
+                 `CONTENT_ENTRIES`).\n\n",
             );
         } else {
             if !self.added_parents.is_empty() {
@@ -164,6 +283,20 @@ impl DriftReport {
             }
         }
 
+        out.push_str("## Attribute and mark constraints\n\n");
+        if !self.schema_content_changed {
+            out.push_str(
+                "Not compared: the upstream `full.json` is identical to the vendored copy.\n\n",
+            );
+        } else if !self.has_constraint_drift() {
+            out.push_str(
+                "No definition-level differences found: the change is outside \
+                 `definitions` or only in formatting. Diff the JSON to confirm.\n\n",
+            );
+        } else {
+            render_constraint_drift(&self.constraints, &mut out);
+        }
+
         out.push_str("---\n");
         out.push_str(
             "_Generated by the `adf-schema-drift` job. To refresh the snapshot, \
@@ -171,7 +304,8 @@ impl DriftReport {
              regenerate `src/atlassian/adf_schema/generated.rs` with `adf-schema-codegen`, \
              and update `SCHEMA_VERSION` and `UPSTREAM_TARBALL_SHA256` in \
              `src/atlassian/adf_schema.rs` together. Review `CONTENT_ENTRIES` if content \
-             models changed._\n",
+             models changed, and `src/atlassian/adf_attr_schema.rs` and \
+             `src/atlassian/adf_mark_schema.rs` if attribute or mark constraints changed._\n",
         );
         out
     }
@@ -183,21 +317,48 @@ impl DriftReport {
     }
 }
 
-/// Fetch the latest upstream tarball, parse its `full.json`, and compute a
-/// drift report against the locally-encoded schema.
+/// Fetch the latest upstream tarball and compute its drift report.
+///
+/// The report compares the upstream `full.json` with the locally-encoded
+/// schema and with `vendored_full_json`, the bytes of
+/// `assets/adf-schema/full.json`.
+///
+/// Fails before fetching if `vendored_full_json` does not hash to the SHA-256
+/// `provenance.json` records (see [`verify_vendored_full_json`]).
 ///
 /// Honours the [`NPM_LATEST_URL_ENV`] environment variable as an override
 /// for the registry URL — useful for integration tests and for teams behind
 /// an npm mirror.
-pub async fn fetch_latest_drift_report() -> Result<DriftReport> {
+pub async fn fetch_latest_drift_report(vendored_full_json: &[u8]) -> Result<DriftReport> {
+    verify_vendored_full_json(vendored_full_json)?;
     let url = std::env::var(NPM_LATEST_URL_ENV).unwrap_or_else(|_| NPM_LATEST_URL.to_string());
-    fetch_drift_report_from_url(&url).await
+    fetch_drift_report_from_url(&url, vendored_full_json).await
+}
+
+/// Check that `vendored_full_json` is the `full.json` `provenance.json` describes.
+///
+/// The SHA-256 is compared with the generated `UPSTREAM_FULL_JSON_SHA256`, so
+/// the attribute and mark comparison runs against the snapshot jiraiya was
+/// actually refreshed from.
+pub fn verify_vendored_full_json(vendored_full_json: &[u8]) -> Result<()> {
+    let sha = hex_encode(&Sha256::digest(vendored_full_json));
+    if sha != UPSTREAM_FULL_JSON_SHA256 {
+        return Err(anyhow!(
+            "vendored assets/adf-schema/full.json has SHA-256 {sha}, but provenance.json \
+             records {UPSTREAM_FULL_JSON_SHA256}; refresh them together \
+             (assets/adf-schema/README.md)"
+        ));
+    }
+    Ok(())
 }
 
 /// Variant of [`fetch_latest_drift_report`] that takes a configurable
-/// `latest`-dist-tag URL. Tests use this with a `wiremock` server; production
-/// always uses [`NPM_LATEST_URL`].
-async fn fetch_drift_report_from_url(latest_url: &str) -> Result<DriftReport> {
+/// `latest`-dist-tag URL and skips the provenance check. Tests use this with
+/// a `wiremock` server; production always uses [`NPM_LATEST_URL`].
+async fn fetch_drift_report_from_url(
+    latest_url: &str,
+    vendored_full_json: &[u8],
+) -> Result<DriftReport> {
     let client = reqwest::Client::builder()
         .user_agent(concat!(
             "jiraiya-adf-schema-drift/",
@@ -244,16 +405,33 @@ async fn fetch_drift_report_from_url(latest_url: &str) -> Result<DriftReport> {
     let full_json = extract_full_json_from_tarball(&tarball_bytes)
         .context("extracting dist/json-schema/v1/full.json from tarball")?;
 
-    diff_against_upstream_json_schema(&full_json, &upstream_version, &upstream_sha)
+    diff_against_upstream_json_schema(
+        &full_json,
+        vendored_full_json,
+        &upstream_version,
+        &upstream_sha,
+    )
 }
 
-/// Parse the upstream `full.json` and diff against the local snapshot.
+/// Parse the upstream `full.json` bytes and diff them against the local snapshot.
+///
+/// Content models are compared with `CONTENT_ENTRIES`; the content hash and
+/// the attribute and mark constraints with `vendored_full_json`.
 pub fn diff_against_upstream_json_schema(
-    full: &Value,
+    upstream_full_json: &[u8],
+    vendored_full_json: &[u8],
     upstream_version: &str,
     upstream_sha256: &str,
 ) -> Result<DriftReport> {
-    let upstream = parse_upstream_full_json(full)?;
+    let full: Value =
+        serde_json::from_slice(upstream_full_json).context("parsing upstream full.json")?;
+    let vendored: Value =
+        serde_json::from_slice(vendored_full_json).context("parsing vendored full.json")?;
+    let upstream = parse_upstream_full_json(&full)?;
+    let constraints = diff_constraints(&vendored, &full)?;
+    let upstream_full_json_sha256 = hex_encode(&Sha256::digest(upstream_full_json));
+    let local_full_json_sha256 = hex_encode(&Sha256::digest(vendored_full_json));
+    let schema_content_changed = upstream_full_json_sha256 != local_full_json_sha256;
     let local = local_schema_map();
 
     let local_version_npm = strip_transcription_date(SCHEMA_VERSION);
@@ -303,13 +481,283 @@ pub fn diff_against_upstream_json_schema(
     Ok(DriftReport {
         upstream_version: upstream_version.to_string(),
         upstream_tarball_sha256: upstream_sha256.to_string(),
+        upstream_full_json_sha256,
         local_version: SCHEMA_VERSION.to_string(),
         local_tarball_sha256: UPSTREAM_TARBALL_SHA256.to_string(),
+        local_full_json_sha256,
         version_changed,
+        schema_content_changed,
+        constraints,
         per_parent,
         added_parents,
         removed_parents,
     })
+}
+
+// -----------------------------------------------------------------------------
+// Attribute and mark constraint diff
+// -----------------------------------------------------------------------------
+
+/// Diff two `full.json` schemas definition by definition: attribute
+/// constraints, allowed marks, added/removed definitions, and any other
+/// change.
+pub fn diff_constraints(vendored: &Value, upstream: &Value) -> Result<ConstraintDrift> {
+    let before = definitions_of(vendored)?;
+    let after = definitions_of(upstream)?;
+    let mut drift = ConstraintDrift {
+        added_definitions: after
+            .keys()
+            .filter(|k| !before.contains_key(*k))
+            .cloned()
+            .collect(),
+        removed_definitions: before
+            .keys()
+            .filter(|k| !after.contains_key(*k))
+            .cloned()
+            .collect(),
+        ..ConstraintDrift::default()
+    };
+
+    for (name, new_def) in after {
+        let Some(old_def) = before.get(name) else {
+            continue;
+        };
+        if old_def == new_def {
+            continue;
+        }
+
+        let old_attrs = attr_constraints(old_def);
+        let new_attrs = attr_constraints(new_def);
+        let mut attr_changes = BTreeMap::new();
+        for attr in old_attrs.keys().chain(new_attrs.keys()) {
+            let change = ValueChange {
+                before: old_attrs.get(attr).cloned(),
+                after: new_attrs.get(attr).cloned(),
+            };
+            if change.before != change.after {
+                attr_changes.insert(attr.clone(), change);
+            }
+        }
+        if !attr_changes.is_empty() {
+            drift.attrs.insert(name.clone(), attr_changes);
+        }
+
+        let old_marks = allowed_marks(old_def);
+        let new_marks = allowed_marks(new_def);
+        let marks = MarkDrift {
+            added_marks: new_marks.difference(&old_marks).cloned().collect(),
+            removed_marks: old_marks.difference(&new_marks).cloned().collect(),
+        };
+        if marks != MarkDrift::default() {
+            drift.marks.insert(name.clone(), marks);
+        }
+
+        if residual(old_def) != residual(new_def) {
+            drift.other_changed_definitions.insert(name.clone());
+        }
+    }
+    Ok(drift)
+}
+
+/// The `definitions` object of a `full.json` schema.
+fn definitions_of(full: &Value) -> Result<&Map<String, Value>> {
+    full.get("definitions")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow!("upstream JSON has no `definitions` object"))
+}
+
+/// Per-attribute constraints of a definition, from every `properties.attrs`
+/// on it (see [`ValueChange`] for the shape).
+fn attr_constraints(def: &Value) -> BTreeMap<String, Value> {
+    let mut subtrees = Vec::new();
+    find_property_subtrees(def, "attrs", &mut subtrees);
+    let mut variants: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for subtree in subtrees {
+        collect_attr_variants(subtree, &mut variants);
+    }
+    variants
+        .into_iter()
+        .map(|(name, mut constraints)| {
+            let constraint = if constraints.len() == 1 {
+                constraints.remove(0)
+            } else {
+                Value::Array(constraints)
+            };
+            (name, constraint)
+        })
+        .collect()
+}
+
+/// Record each attribute of every object variant under an `attrs` schema
+/// (the object itself, or the members of its `allOf`/`anyOf`/`oneOf`),
+/// keeping each distinct constraint once.
+fn collect_attr_variants(attrs: &Value, out: &mut BTreeMap<String, Vec<Value>>) {
+    let Value::Object(obj) = attrs else { return };
+    if let Some(Value::Object(props)) = obj.get("properties") {
+        let required: BTreeSet<&str> = obj
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        for (name, schema) in props {
+            let constraint = serde_json::json!({
+                "required": required.contains(name.as_str()),
+                "schema": schema,
+            });
+            let seen = out.entry(name.clone()).or_default();
+            if !seen.contains(&constraint) {
+                seen.push(constraint);
+            }
+        }
+    }
+    for key in ["allOf", "anyOf", "oneOf"] {
+        if let Some(Value::Array(arr)) = obj.get(key) {
+            for item in arr {
+                collect_attr_variants(item, out);
+            }
+        }
+    }
+}
+
+/// The mark definitions a definition's `marks` property references.
+fn allowed_marks(def: &Value) -> BTreeSet<String> {
+    let mut subtrees = Vec::new();
+    find_property_subtrees(def, "marks", &mut subtrees);
+    let mut refs = Vec::new();
+    for subtree in subtrees {
+        collect_refs(subtree, &mut refs);
+    }
+    refs.into_iter().collect()
+}
+
+/// A definition with what [`attr_constraints`] and [`allowed_marks`] compare
+/// taken out: attribute schemas and `required` lists, and mark `$ref`s.
+/// Anything still different between two definitions is an "other" change.
+fn residual(def: &Value) -> Value {
+    fn strip_definition(v: &mut Value) {
+        let Value::Object(obj) = v else { return };
+        if let Some(Value::Object(props)) = obj.get_mut("properties") {
+            if let Some(attrs) = props.get_mut("attrs") {
+                strip_attr_variants(attrs);
+            }
+            if let Some(marks) = props.get_mut("marks") {
+                strip_refs(marks);
+            }
+        }
+        for key in ["allOf", "anyOf", "oneOf"] {
+            if let Some(Value::Array(arr)) = obj.get_mut(key) {
+                arr.iter_mut().for_each(strip_definition);
+            }
+        }
+    }
+    fn strip_attr_variants(v: &mut Value) {
+        let Value::Object(obj) = v else { return };
+        if obj.remove("properties").is_some() {
+            obj.remove("required");
+        }
+        for key in ["allOf", "anyOf", "oneOf"] {
+            if let Some(Value::Array(arr)) = obj.get_mut(key) {
+                arr.iter_mut().for_each(strip_attr_variants);
+            }
+        }
+    }
+    fn strip_refs(v: &mut Value) {
+        match v {
+            Value::Object(obj) => {
+                obj.remove("$ref");
+                obj.values_mut().for_each(strip_refs);
+            }
+            Value::Array(arr) => {
+                arr.retain(|item| !matches!(item, Value::Object(o) if o.len() == 1 && o.contains_key("$ref")));
+                arr.iter_mut().for_each(strip_refs);
+            }
+            _ => {}
+        }
+    }
+    let mut out = def.clone();
+    strip_definition(&mut out);
+    out
+}
+
+/// Append the markdown for a non-empty [`ConstraintDrift`].
+fn render_constraint_drift(drift: &ConstraintDrift, out: &mut String) {
+    if !drift.added_definitions.is_empty() {
+        out.push_str("### New definitions (upstream only)\n\n");
+        for d in &drift.added_definitions {
+            out.push_str(&format!("- `{d}`\n"));
+        }
+        out.push('\n');
+    }
+    if !drift.removed_definitions.is_empty() {
+        out.push_str("### Removed definitions (vendored only)\n\n");
+        for d in &drift.removed_definitions {
+            out.push_str(&format!("- `{d}`\n"));
+        }
+        out.push('\n');
+    }
+    if !drift.attrs.is_empty() {
+        out.push_str("### Attribute changes\n\n");
+        for (def, changes) in &drift.attrs {
+            out.push_str(&format!("#### `{def}`\n\n"));
+            for (attr, change) in changes {
+                let line = match (&change.before, &change.after) {
+                    (Some(before), Some(after)) => format!(
+                        "- Changed `{attr}`: {} → {}\n",
+                        describe_attr(before),
+                        describe_attr(after)
+                    ),
+                    (Some(before), None) => {
+                        format!("- Removed `{attr}`: {}\n", describe_attr(before))
+                    }
+                    (None, after) => format!(
+                        "- Added `{attr}`: {}\n",
+                        describe_attr(after.as_ref().unwrap_or(&Value::Null))
+                    ),
+                };
+                out.push_str(&line);
+            }
+            out.push('\n');
+        }
+    }
+    if !drift.marks.is_empty() {
+        out.push_str("### Allowed-mark changes\n\n");
+        for (def, marks) in &drift.marks {
+            out.push_str(&format!("#### `{def}`\n\n"));
+            for m in &marks.added_marks {
+                out.push_str(&format!("- Added `{m}`\n"));
+            }
+            for m in &marks.removed_marks {
+                out.push_str(&format!("- Removed `{m}`\n"));
+            }
+            out.push('\n');
+        }
+    }
+    if !drift.other_changed_definitions.is_empty() {
+        out.push_str(
+            "### Other changes\n\nThese definitions also changed outside attribute schemas \
+             and allowed marks (content, `required`, `additionalProperties`, …). Review \
+             their JSON:\n\n",
+        );
+        for d in &drift.other_changed_definitions {
+            out.push_str(&format!("- `{d}`\n"));
+        }
+        out.push('\n');
+    }
+}
+
+/// `required `{schema}`` / `optional `{schema}``, or the variants array.
+fn describe_attr(constraint: &Value) -> String {
+    if constraint.is_array() {
+        return format!("variants `{constraint}`");
+    }
+    let presence = if constraint["required"] == true {
+        "required"
+    } else {
+        "optional"
+    };
+    format!("{presence} `{}`", constraint["schema"])
 }
 
 // -----------------------------------------------------------------------------
@@ -335,10 +783,7 @@ pub fn diff_against_upstream_json_schema(
 /// the vendored `assets/adf-schema/full.json` without copy-pasting this
 /// logic.
 pub fn parse_upstream_full_json(full: &Value) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let definitions = full
-        .get("definitions")
-        .and_then(Value::as_object)
-        .ok_or_else(|| anyhow!("upstream JSON has no `definitions` object"))?;
+    let definitions = definitions_of(full)?;
 
     // Pass 1: direct bare types (anything with `properties.type.const|enum`
     // readable without crossing a `$ref`).
@@ -454,7 +899,7 @@ fn definition_content_children(
     def_to_bare: &BTreeMap<String, Option<String>>,
 ) -> BTreeSet<String> {
     let mut subtrees: Vec<&Value> = Vec::new();
-    find_content_subtrees(def, &mut subtrees);
+    find_property_subtrees(def, "content", &mut subtrees);
 
     let mut refs = Vec::new();
     for subtree in subtrees {
@@ -470,23 +915,24 @@ fn definition_content_children(
     out
 }
 
-/// Walk a definition tree gathering every `properties.content` subtree.
+/// Walk a definition tree gathering every `properties.<property>` subtree
+/// (`content`, `attrs` or `marks`).
 ///
 /// Descends through `allOf` / `oneOf` / `anyOf` siblings (so a marks-overlay
 /// def whose content lives inside an `allOf` extension is still picked up)
 /// but does NOT descend into the values of `properties.*` itself, which
-/// keeps marks/attrs subtrees out of the content-ref search.
-fn find_content_subtrees<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+/// keeps, for example, marks/attrs subtrees out of the content-ref search.
+fn find_property_subtrees<'a>(value: &'a Value, property: &str, out: &mut Vec<&'a Value>) {
     let Value::Object(obj) = value else { return };
     if let Some(Value::Object(props)) = obj.get("properties") {
-        if let Some(content) = props.get("content") {
-            out.push(content);
+        if let Some(subtree) = props.get(property) {
+            out.push(subtree);
         }
     }
     for key in ["allOf", "oneOf", "anyOf"] {
         if let Some(Value::Array(arr)) = obj.get(key) {
             for item in arr {
-                find_content_subtrees(item, out);
+                find_property_subtrees(item, property, out);
             }
         }
     }
@@ -556,7 +1002,9 @@ fn collect_refs(node: &Value, out: &mut Vec<String>) {
 // Tarball extraction
 // -----------------------------------------------------------------------------
 
-fn extract_full_json_from_tarball(bytes: &[u8]) -> Result<Value> {
+/// The raw bytes of `package/dist/json-schema/v1/full.json` in an npm
+/// tarball. Kept as bytes so the report can hash them.
+fn extract_full_json_from_tarball(bytes: &[u8]) -> Result<Vec<u8>> {
     let gz = flate2::read::GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(gz);
     for entry in archive.entries().context("opening tarball entries")? {
@@ -566,11 +1014,9 @@ fn extract_full_json_from_tarball(bytes: &[u8]) -> Result<Value> {
             .context("decoding tarball entry path")?
             .into_owned();
         if path_buf == std::path::Path::new("package/dist/json-schema/v1/full.json") {
-            let mut buf = String::new();
-            entry
-                .read_to_string(&mut buf)
-                .context("reading full.json")?;
-            return serde_json::from_str(&buf).context("parsing full.json");
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).context("reading full.json")?;
+            return Ok(buf);
         }
     }
     Err(anyhow!(
@@ -626,6 +1072,19 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A minimal vendored `full.json` for tests that never reach the diff.
+    const FIXTURE_VENDORED: &[u8] = br#"{"definitions": {}}"#;
+
+    /// The real vendored `full.json`.
+    const VENDORED: &[u8] = include_bytes!("../../../assets/adf-schema/full.json");
+
+    /// Diff `full` against itself as the vendored copy: content unchanged,
+    /// so only the version and the content model can drift.
+    fn diff(full: &Value, upstream_version: &str) -> DriftReport {
+        let bytes = serde_json::to_vec(full).unwrap();
+        diff_against_upstream_json_schema(&bytes, &bytes, upstream_version, "fixture").unwrap()
+    }
 
     fn synthesise_full_json_from_local() -> Value {
         let local = local_schema_map();
@@ -741,12 +1200,7 @@ mod tests {
         // version of the existing `blockquote_allowed_children_match_upstream_
         // json_schema` test: it covers every parent in the table at once.
         let full = synthesise_full_json_from_local();
-        let report = diff_against_upstream_json_schema(
-            &full,
-            strip_transcription_date(SCHEMA_VERSION),
-            "fixture",
-        )
-        .unwrap();
+        let report = diff(&full, strip_transcription_date(SCHEMA_VERSION));
         assert!(
             !report.has_content_drift(),
             "synthesised-from-local fixture should produce no content drift, got: {report:#?}"
@@ -785,8 +1239,7 @@ mod tests {
             v.get("$ref").and_then(Value::as_str) != Some("#/definitions/paragraph_node")
         });
 
-        let report =
-            diff_against_upstream_json_schema(&full, "fixture-version", "fixture").unwrap();
+        let report = diff(&full, "fixture-version");
         assert!(report.has_content_drift());
 
         let bq = report
@@ -838,7 +1291,7 @@ mod tests {
                 }),
             );
 
-        let report = diff_against_upstream_json_schema(&full, "fixture", "fixture").unwrap();
+        let report = diff(&full, "fixture");
         assert!(report.added_parents.contains("futureBlock"));
         assert!(report.removed_parents.contains("expand"));
     }
@@ -847,16 +1300,11 @@ mod tests {
     fn version_changed_distinguishes_npm_version_from_transcription_date() {
         let full = synthesise_full_json_from_local();
         // Same as local: not changed.
-        let r = diff_against_upstream_json_schema(
-            &full,
-            strip_transcription_date(SCHEMA_VERSION),
-            "fixture",
-        )
-        .unwrap();
+        let r = diff(&full, strip_transcription_date(SCHEMA_VERSION));
         assert!(!r.version_changed);
 
         // Different: changed.
-        let r = diff_against_upstream_json_schema(&full, "999.0.0", "fixture").unwrap();
+        let r = diff(&full, "999.0.0");
         assert!(r.version_changed);
     }
 
@@ -887,17 +1335,14 @@ mod tests {
     #[test]
     fn render_markdown_is_terse_when_no_drift() {
         let full = synthesise_full_json_from_local();
-        let report = diff_against_upstream_json_schema(
-            &full,
-            strip_transcription_date(SCHEMA_VERSION),
-            "fixture",
-        )
-        .unwrap();
+        let report = diff(&full, strip_transcription_date(SCHEMA_VERSION));
         let md = report.render_markdown();
         assert!(md.contains("No content-model changes"));
         assert!(!md.contains("Per-parent diffs"));
         assert!(!md.contains("version bump only"));
-        assert!(md.contains("Attribute and mark constraints are not compared"));
+        assert!(md.contains("**No change.**"));
+        assert!(md.contains("Not compared: the upstream `full.json` is identical"));
+        assert!(!md.contains("Attribute and mark constraints are not compared"));
         assert!(md.contains("assets/adf-schema/README.md"));
         assert!(md.contains("vendored JSON and provenance"));
         assert!(md.contains("adf-schema-codegen"));
@@ -914,7 +1359,7 @@ mod tests {
             .as_array_mut()
             .unwrap();
         bq_items.push(json!({"$ref": "#/definitions/text_node"}));
-        let report = diff_against_upstream_json_schema(&full, "fixture", "fixture").unwrap();
+        let report = diff(&full, "fixture");
         let md = report.render_markdown();
         assert!(md.contains("Per-parent diffs"));
         assert!(md.contains("`blockquote`"));
@@ -924,11 +1369,386 @@ mod tests {
     #[test]
     fn render_json_is_serializable() {
         let full = synthesise_full_json_from_local();
-        let report = diff_against_upstream_json_schema(&full, "fixture", "fixture").unwrap();
+        let report = diff(&full, "fixture");
         let v = report.render_json();
         assert!(v.is_object());
         assert!(v.get("upstream_version").is_some());
         assert!(v.get("per_parent").is_some());
+        assert_eq!(v["schema_content_changed"], false);
+        assert!(v["constraints"].is_object());
+        assert!(v.get("upstream_full_json_sha256").is_some());
+    }
+
+    // ---- schema content and constraint drift (issue #427) -----------------
+
+    /// The vendored side of a constraint-drift fixture pair.
+    fn constraint_fixture_vendored() -> Value {
+        json!({
+            "definitions": {
+                "heading_node": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"enum": ["heading"]},
+                        "marks": {"type": "array"},
+                        "attrs": {
+                            "type": "object",
+                            "properties": {
+                                "level": {"type": "number", "minimum": 1, "maximum": 6},
+                                "localId": {"type": "string"},
+                                "oldAttr": {"type": "string"}
+                            },
+                            "required": ["level"],
+                            "additionalProperties": false
+                        },
+                        "content": {
+                            "type": "array",
+                            "items": {"$ref": "#/definitions/text_node"}
+                        }
+                    },
+                    "additionalProperties": false,
+                    "required": ["type", "attrs"]
+                },
+                "paragraph_with_marks_node": {
+                    "allOf": [
+                        {"$ref": "#/definitions/text_node"},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "marks": {
+                                    "type": "array",
+                                    "items": {"anyOf": [
+                                        {"$ref": "#/definitions/fontSize_mark"},
+                                        {"$ref": "#/definitions/alignment_mark"}
+                                    ]}
+                                }
+                            }
+                        }
+                    ]
+                },
+                "media_node": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"enum": ["media"]},
+                        "attrs": {"anyOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "type": {"enum": ["link", "file"]},
+                                    "id": {"type": "string"}
+                                },
+                                "required": ["type", "id"]
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "type": {"enum": ["external"]},
+                                    "url": {"type": "string"}
+                                },
+                                "required": ["type", "url"]
+                            }
+                        ]}
+                    }
+                },
+                "panel_node": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"enum": ["panel"]},
+                        "content": {
+                            "type": "array",
+                            "items": {"$ref": "#/definitions/text_node"}
+                        }
+                    },
+                    "required": ["type"]
+                },
+                "link_mark": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"enum": ["link"]},
+                        "attrs": {
+                            "type": "object",
+                            "properties": {"href": {"type": "string"}},
+                            "required": ["href"]
+                        }
+                    }
+                },
+                "old_mark": {"type": "object", "properties": {"type": {"enum": ["old"]}}},
+                "text_node": {"type": "object", "properties": {"type": {"enum": ["text"]}}}
+            }
+        })
+    }
+
+    /// The upstream side: one change of every kind the report lists.
+    fn constraint_fixture_upstream() -> Value {
+        let mut full = constraint_fixture_vendored();
+        let defs = full["definitions"].as_object_mut().unwrap();
+
+        // heading_node: `level` changed, `oldAttr` removed, `newAttr` added.
+        let heading = &mut defs["heading_node"]["properties"]["attrs"]["properties"];
+        heading["level"]["maximum"] = json!(7);
+        heading.as_object_mut().unwrap().remove("oldAttr");
+        heading["newAttr"] = json!({"type": "boolean"});
+
+        // paragraph_with_marks_node: fontSize swapped for indentation.
+        defs["paragraph_with_marks_node"]["allOf"][1]["properties"]["marks"]["items"]["anyOf"][0] =
+            json!({"$ref": "#/definitions/indentation_mark"});
+
+        // media_node: `id` now also appears, optional and numeric, in the
+        // second variant, so it becomes a variants array.
+        defs["media_node"]["properties"]["attrs"]["anyOf"][1]["properties"]["id"] =
+            json!({"type": "number"});
+
+        // panel_node: a content change only.
+        defs["panel_node"]["properties"]["content"]["minItems"] = json!(1);
+
+        // link_mark: `href` no longer required, and attrs closed.
+        let link_attrs = &mut defs["link_mark"]["properties"]["attrs"];
+        link_attrs.as_object_mut().unwrap().remove("required");
+        link_attrs["additionalProperties"] = json!(false);
+
+        defs.remove("old_mark");
+        defs.insert(
+            "new_mark".to_string(),
+            json!({"type": "object", "properties": {"type": {"enum": ["new"]}}}),
+        );
+        full
+    }
+
+    #[test]
+    fn diff_constraints_lists_attribute_mark_and_definition_changes() {
+        let drift = diff_constraints(
+            &constraint_fixture_vendored(),
+            &constraint_fixture_upstream(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            drift.added_definitions,
+            std::iter::once("new_mark".to_string()).collect()
+        );
+        assert_eq!(
+            drift.removed_definitions,
+            std::iter::once("old_mark".to_string()).collect()
+        );
+
+        let heading = &drift.attrs["heading_node"];
+        assert_eq!(
+            heading.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["level", "newAttr", "oldAttr"]
+        );
+        assert_eq!(
+            heading["level"],
+            ValueChange {
+                before: Some(json!({
+                    "required": true,
+                    "schema": {"type": "number", "minimum": 1, "maximum": 6}
+                })),
+                after: Some(json!({
+                    "required": true,
+                    "schema": {"type": "number", "minimum": 1, "maximum": 7}
+                })),
+            }
+        );
+        assert_eq!(heading["oldAttr"].after, None);
+        assert_eq!(heading["newAttr"].before, None);
+
+        // Only `id` changed in media_node; `type` (two variants) did not.
+        let media = &drift.attrs["media_node"];
+        assert_eq!(media.keys().map(String::as_str).collect::<Vec<_>>(), ["id"]);
+        assert_eq!(
+            media["id"].after,
+            Some(json!([
+                {"required": true, "schema": {"type": "string"}},
+                {"required": false, "schema": {"type": "number"}}
+            ]))
+        );
+
+        let link = &drift.attrs["link_mark"]["href"];
+        assert_eq!(link.before.as_ref().unwrap()["required"], true);
+        assert_eq!(link.after.as_ref().unwrap()["required"], false);
+
+        assert_eq!(
+            drift.marks["paragraph_with_marks_node"],
+            MarkDrift {
+                added_marks: std::iter::once("indentation_mark".to_string()).collect(),
+                removed_marks: std::iter::once("fontSize_mark".to_string()).collect(),
+            }
+        );
+        assert_eq!(drift.marks.len(), 1);
+
+        // panel_node changed content only; link_mark also closed its attrs.
+        // The mark swap and attribute changes alone are not "other".
+        assert_eq!(
+            drift
+                .other_changed_definitions
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["link_mark", "panel_node"]
+        );
+        assert!(!drift.attrs.contains_key("text_node"));
+        assert!(!drift.is_empty());
+    }
+
+    #[test]
+    fn diff_constraints_is_empty_for_identical_schemas() {
+        let full = constraint_fixture_vendored();
+        let drift = diff_constraints(&full, &full).unwrap();
+        assert!(drift.is_empty());
+        assert_eq!(drift, ConstraintDrift::default());
+    }
+
+    #[test]
+    fn report_flags_schema_content_change_and_renders_constraints() {
+        let vendored = serde_json::to_vec(&constraint_fixture_vendored()).unwrap();
+        let upstream = serde_json::to_vec(&constraint_fixture_upstream()).unwrap();
+        let report = diff_against_upstream_json_schema(
+            &upstream,
+            &vendored,
+            strip_transcription_date(SCHEMA_VERSION),
+            "fixture",
+        )
+        .unwrap();
+        assert!(report.schema_content_changed);
+        assert!(!report.version_changed);
+        assert!(report.has_constraint_drift());
+        assert!(report.has_any_drift());
+        assert_eq!(
+            report.local_full_json_sha256,
+            hex_encode(&Sha256::digest(&vendored))
+        );
+        assert_eq!(
+            report.upstream_full_json_sha256,
+            hex_encode(&Sha256::digest(&upstream))
+        );
+
+        let md = report.render_markdown();
+        assert!(md.contains("**Schema content changed.**"), "{md}");
+        assert!(md.contains("- Schema content changed: **true**"));
+        assert!(md.contains("### New definitions (upstream only)\n\n- `new_mark`"));
+        assert!(md.contains("### Removed definitions (vendored only)\n\n- `old_mark`"));
+        assert!(md.contains("### Attribute changes"));
+        assert!(md.contains("#### `heading_node`"));
+        assert!(md.contains(
+            "- Changed `level`: required `{\"maximum\":6,\"minimum\":1,\"type\":\"number\"}` \
+             → required `{\"maximum\":7,\"minimum\":1,\"type\":\"number\"}`"
+        ));
+        assert!(md.contains("- Added `newAttr`: optional `{\"type\":\"boolean\"}`"));
+        assert!(md.contains("- Removed `oldAttr`: optional `{\"type\":\"string\"}`"));
+        assert!(md.contains("- Changed `id`: required `{\"type\":\"string\"}` → variants `["));
+        assert!(md.contains(
+            "### Allowed-mark changes\n\n#### `paragraph_with_marks_node`\n\n\
+             - Added `indentation_mark`\n- Removed `fontSize_mark`\n"
+        ));
+        assert!(md.contains("### Other changes"));
+        assert!(md.contains("- `panel_node`"));
+        assert!(!md.contains("Not compared"));
+    }
+
+    #[test]
+    fn report_says_schema_content_unchanged_for_a_version_only_bump() {
+        let full = synthesise_full_json_from_local();
+        let report = diff(&full, "999.0.0");
+        assert!(report.version_changed);
+        assert!(!report.schema_content_changed);
+        assert_eq!(
+            report.upstream_full_json_sha256,
+            report.local_full_json_sha256
+        );
+        assert!(!report.has_constraint_drift());
+        // No schema rule changed, so no tracking issue.
+        assert!(!report.has_any_drift());
+
+        let md = report.render_markdown();
+        assert!(md.contains("**Version-only change: schema content unchanged.**"));
+        assert!(md.contains("Upstream `999.0.0` ships a `full.json` byte-identical"));
+        assert!(md.contains("- Version changed: **true**"));
+        assert!(md.contains("- Schema content changed: **false**"));
+        assert!(md.contains("Not compared: the upstream `full.json` is identical"));
+        assert!(!md.contains("### Attribute changes"));
+    }
+
+    #[test]
+    fn report_says_so_when_changed_bytes_hold_no_definition_changes() {
+        let full = synthesise_full_json_from_local();
+        let vendored = serde_json::to_vec(&full).unwrap();
+        let upstream = serde_json::to_vec_pretty(&full).unwrap();
+        let report = diff_against_upstream_json_schema(
+            &upstream,
+            &vendored,
+            strip_transcription_date(SCHEMA_VERSION),
+            "fixture",
+        )
+        .unwrap();
+        assert!(report.schema_content_changed);
+        assert!(!report.has_constraint_drift());
+        assert!(report.has_any_drift());
+        let md = report.render_markdown();
+        assert!(md.contains("No definition-level differences found"));
+    }
+
+    #[test]
+    fn verify_vendored_full_json_accepts_the_vendored_file_only() {
+        verify_vendored_full_json(VENDORED).unwrap();
+        let err = verify_vendored_full_json(b"{}").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("provenance.json records"), "{msg}");
+        assert!(msg.contains(UPSTREAM_FULL_JSON_SHA256), "{msg}");
+    }
+
+    #[test]
+    fn vendored_full_json_diffs_clean_against_itself() {
+        let report = diff_against_upstream_json_schema(
+            VENDORED,
+            VENDORED,
+            strip_transcription_date(SCHEMA_VERSION),
+            "fixture",
+        )
+        .unwrap();
+        assert!(!report.schema_content_changed);
+        assert!(!report.has_constraint_drift());
+        assert!(!report.has_any_drift(), "{report:#?}");
+    }
+
+    #[test]
+    fn constraint_helpers_tolerate_non_object_nodes() {
+        // A definition, an `attrs` variant and a `marks` item that are not
+        // objects are skipped rather than crashing the walk.
+        let def = json!({
+            "properties": {
+                "attrs": {"anyOf": [true, {"properties": {"a": {}}}]},
+                "marks": {"items": [true, {"$ref": "#/definitions/x_mark"}]}
+            }
+        });
+        assert_eq!(
+            attr_constraints(&def)
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert_eq!(
+            allowed_marks(&def).into_iter().collect::<Vec<_>>(),
+            ["x_mark"]
+        );
+        assert_eq!(
+            residual(&def),
+            json!({"properties": {"attrs": {"anyOf": [true, {}]}, "marks": {"items": [true]}}})
+        );
+        assert_eq!(residual(&json!(null)), json!(null));
+    }
+
+    #[test]
+    fn render_markdown_describes_added_attribute_without_after_as_null() {
+        // A `ValueChange` with neither side never comes out of
+        // `diff_constraints`; it still renders rather than panicking.
+        let mut drift = ConstraintDrift::default();
+        drift.attrs.insert(
+            "x_node".to_string(),
+            std::iter::once(("a".to_string(), ValueChange::default())).collect(),
+        );
+        let mut out = String::new();
+        render_constraint_drift(&drift, &mut out);
+        assert!(out.contains("- Added `a`: optional `null`"), "{out}");
     }
 
     // ---- find_bare_type variants -----------------------------------------
@@ -1114,11 +1934,27 @@ mod tests {
 
     #[test]
     fn diff_propagates_parse_error_when_definitions_missing() {
-        let err = diff_against_upstream_json_schema(&json!({}), "1.0.0", "sha").unwrap_err();
+        let err = diff_against_upstream_json_schema(b"{}", b"{}", "1.0.0", "sha").unwrap_err();
         assert!(err.to_string().contains("definitions"));
     }
 
-    // ---- collect_refs / find_content_subtrees corner cases ---------------
+    #[test]
+    fn diff_errors_when_upstream_or_vendored_is_not_json() {
+        let ok = serde_json::to_vec(&json!({"definitions": {}})).unwrap();
+        let err = diff_against_upstream_json_schema(b"not json{", &ok, "1.0.0", "sha").unwrap_err();
+        assert!(err.to_string().contains("parsing upstream full.json"));
+        let err = diff_against_upstream_json_schema(&ok, b"not json{", "1.0.0", "sha").unwrap_err();
+        assert!(err.to_string().contains("parsing vendored full.json"));
+    }
+
+    #[test]
+    fn diff_errors_when_vendored_has_no_definitions() {
+        let ok = serde_json::to_vec(&json!({"definitions": {}})).unwrap();
+        let err = diff_against_upstream_json_schema(&ok, b"{}", "1.0.0", "sha").unwrap_err();
+        assert!(err.to_string().contains("definitions"));
+    }
+
+    // ---- collect_refs / find_property_subtrees corner cases ---------------
 
     #[test]
     fn collect_refs_skips_marks_and_attrs_subtrees() {
@@ -1149,20 +1985,20 @@ mod tests {
     }
 
     #[test]
-    fn find_content_subtrees_returns_nothing_for_non_object_input() {
+    fn find_property_subtrees_returns_nothing_for_non_object_input() {
         // Defensive `let Value::Object(obj) = value else { return }`.
         let null = json!(null);
         let array = json!([]);
         let string = json!("string");
         let mut subtrees = Vec::new();
-        find_content_subtrees(&null, &mut subtrees);
-        find_content_subtrees(&array, &mut subtrees);
-        find_content_subtrees(&string, &mut subtrees);
+        find_property_subtrees(&null, "content", &mut subtrees);
+        find_property_subtrees(&array, "content", &mut subtrees);
+        find_property_subtrees(&string, "content", &mut subtrees);
         assert!(subtrees.is_empty());
     }
 
     #[test]
-    fn find_content_subtrees_picks_up_content_nested_in_allof() {
+    fn find_property_subtrees_picks_up_content_nested_in_allof() {
         // mediaSingle_caption_node-style: bare type comes via $ref, content
         // sits inside an `allOf` extension.
         let def = json!({
@@ -1182,7 +2018,7 @@ mod tests {
             ]
         });
         let mut subtrees = Vec::new();
-        find_content_subtrees(&def, &mut subtrees);
+        find_property_subtrees(&def, "content", &mut subtrees);
         assert_eq!(subtrees.len(), 1);
     }
 
@@ -1238,9 +2074,13 @@ mod tests {
         DriftReport {
             upstream_version: "9.9.9".to_string(),
             upstream_tarball_sha256: "up-sha".to_string(),
+            upstream_full_json_sha256: "up-json-sha".to_string(),
             local_version: "1.0.0-2026-01-01".to_string(),
             local_tarball_sha256: "local-sha".to_string(),
+            local_full_json_sha256: "up-json-sha".to_string(),
             version_changed,
+            schema_content_changed: false,
+            constraints: ConstraintDrift::default(),
             per_parent,
             added_parents,
             removed_parents,
@@ -1304,9 +2144,19 @@ mod tests {
     // ---- has_any_drift / has_content_drift -------------------------------
 
     #[test]
-    fn has_any_drift_true_when_only_version_changed() {
+    fn has_any_drift_false_when_only_version_changed() {
+        // A version-only bump changes no schema rule (issue #427).
         let report = report_with(BTreeSet::new(), BTreeSet::new(), BTreeMap::new(), true);
         assert!(!report.has_content_drift());
+        assert!(!report.has_any_drift());
+    }
+
+    #[test]
+    fn has_any_drift_true_when_only_schema_content_changed() {
+        let mut report = report_with(BTreeSet::new(), BTreeSet::new(), BTreeMap::new(), false);
+        report.schema_content_changed = true;
+        assert!(!report.has_content_drift());
+        assert!(!report.has_constraint_drift());
         assert!(report.has_any_drift());
     }
 
@@ -1350,8 +2200,8 @@ mod tests {
         let body = serde_json::to_vec(&json!({"definitions": {}})).unwrap();
         let bytes =
             build_synthetic_tarball(&[("package/dist/json-schema/v1/full.json", body.as_slice())]);
-        let parsed = extract_full_json_from_tarball(&bytes).unwrap();
-        assert!(parsed.get("definitions").is_some());
+        let extracted = extract_full_json_from_tarball(&bytes).unwrap();
+        assert_eq!(extracted, body);
     }
 
     #[test]
@@ -1368,14 +2218,6 @@ mod tests {
         // Some error from flate2/tar surfaces as the cause; we only assert
         // an error is returned.
         let _ = err;
-    }
-
-    #[test]
-    fn extract_full_json_errors_when_payload_is_not_json() {
-        let bytes =
-            build_synthetic_tarball(&[("package/dist/json-schema/v1/full.json", b"not json{")]);
-        let err = extract_full_json_from_tarball(&bytes).unwrap_err();
-        assert!(err.to_string().contains("parsing full.json"));
     }
 
     // ---- end-to-end fetch via wiremock -----------------------------------
@@ -1402,10 +2244,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let report = fetch_drift_report_from_url(&format!("{}/latest", server.uri()))
+        let vendored = serde_json::to_vec(&full).unwrap();
+        let report = fetch_drift_report_from_url(&format!("{}/latest", server.uri()), &vendored)
             .await
             .unwrap();
         assert!(!report.version_changed);
+        assert!(!report.schema_content_changed);
         assert!(!report.has_content_drift());
     }
 
@@ -1419,9 +2263,10 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let err = fetch_drift_report_from_url(&format!("{}/latest", server.uri()))
-            .await
-            .unwrap_err();
+        let err =
+            fetch_drift_report_from_url(&format!("{}/latest", server.uri()), FIXTURE_VENDORED)
+                .await
+                .unwrap_err();
         assert!(err.to_string().contains("`version` field"));
     }
 
@@ -1434,9 +2279,10 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let err = fetch_drift_report_from_url(&format!("{}/latest", server.uri()))
-            .await
-            .unwrap_err();
+        let err =
+            fetch_drift_report_from_url(&format!("{}/latest", server.uri()), FIXTURE_VENDORED)
+                .await
+                .unwrap_err();
         assert!(err.to_string().contains("`dist.tarball` field"));
     }
 
@@ -1451,9 +2297,10 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let err = fetch_drift_report_from_url(&format!("{}/latest", server.uri()))
-            .await
-            .unwrap_err();
+        let err =
+            fetch_drift_report_from_url(&format!("{}/latest", server.uri()), FIXTURE_VENDORED)
+                .await
+                .unwrap_err();
         assert!(err.to_string().contains("parsing npm latest dist-tag JSON"));
     }
 
@@ -1473,7 +2320,9 @@ mod tests {
             }
         });
         let url = format!("http://127.0.0.1:{port}/latest");
-        let err = fetch_drift_report_from_url(&url).await.unwrap_err();
+        let err = fetch_drift_report_from_url(&url, FIXTURE_VENDORED)
+            .await
+            .unwrap_err();
         let _ = accept_task.await;
         assert!(
             err.to_string().contains("fetching npm registry"),
@@ -1488,9 +2337,10 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(503))
             .mount(&server)
             .await;
-        let err = fetch_drift_report_from_url(&format!("{}/latest", server.uri()))
-            .await
-            .unwrap_err();
+        let err =
+            fetch_drift_report_from_url(&format!("{}/latest", server.uri()), FIXTURE_VENDORED)
+                .await
+                .unwrap_err();
         assert!(err
             .to_string()
             .contains("non-2xx status for latest dist-tag"));
@@ -1511,9 +2361,10 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(503))
             .mount(&server)
             .await;
-        let err = fetch_drift_report_from_url(&format!("{}/latest", server.uri()))
-            .await
-            .unwrap_err();
+        let err =
+            fetch_drift_report_from_url(&format!("{}/latest", server.uri()), FIXTURE_VENDORED)
+                .await
+                .unwrap_err();
         assert!(err.to_string().contains("non-2xx status"));
     }
 }
