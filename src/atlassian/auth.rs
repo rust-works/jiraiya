@@ -8,7 +8,9 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::atlassian::error::AtlassianError;
-use crate::atlassian::instance_url::{allow_insecure_http, is_cloud_url, validate_instance_url};
+use crate::atlassian::instance_url::{
+    allow_insecure_http, is_cloud_url, validate_instance_url, ALLOW_INSECURE_HTTP_ENV,
+};
 use crate::utils::env::{EnvSource, SystemEnv};
 use crate::utils::secret::Secret;
 use crate::utils::secret_env::{secret_var, secret_var_is_set, secret_vars_set};
@@ -215,61 +217,94 @@ pub fn profile_selected() -> bool {
 }
 
 /// Loads the credentials a tool call's `target` selects, or a CLI
-/// invocation's `--profile` (whose `--instance` is exported as
-/// `JIRAIYA_INSTANCE`, so it counts as configured and only the pairing rule
-/// of [`check_call_target`] applies to it), or the server's own
+/// invocation's `--profile` or `JIRAIYA_PROFILE` (whose `--instance` is
+/// exported as `JIRAIYA_INSTANCE`, so it counts as configured and only the
+/// pairing rule of [`check_call_target`] applies to it), or the server's own
 /// `JIRAIYA_PROFILE` (see [`CallTarget::effective`]).
 ///
 /// A profile reads the credentials from that profile's `env` map alone
-/// ([`Settings::profile_env_source`]): not from the process environment,
-/// and not with `JIRAIYA_INSTANCE`. The server's environment configures its
-/// default site, and mixing it in would send one site's credentials to
-/// another. Without a profile, the server's own credentials are used, as
-/// `--instance` uses them. Either way an `instance` must pass
-/// [`check_call_target`] first.
+/// ([`Settings::profile_env_source`]), not from the process environment. A
+/// selection naming the profile ignores the process `JIRAIYA_INSTANCE` too;
+/// only the server's own `JIRAIYA_PROFILE` takes it, checked like an
+/// `instance`. The server's environment configures its default site, and
+/// mixing it in would send one site's credentials to another. Without a
+/// profile, the server's own credentials are used, as `--instance` uses
+/// them. Either way an `instance` must pass [`check_call_target`] first.
+///
+/// When the profile is the one the whole process selects (`--profile` or
+/// `JIRAIYA_PROFILE`), the credential variables the process environment sets
+/// and the profile ignores are named: in the error when one would have
+/// supplied a missing value, and otherwise in a warning, logged once. A
+/// tool call's own `profile` names none, since there the server's
+/// environment rightly holds another site's credentials.
 pub(crate) fn load_credentials_for_target(
     settings: &Settings,
     raw: &impl EnvSource,
-    target: &CallTarget,
+    call: &CallTarget,
 ) -> Result<AtlassianCredentials> {
-    check_call_target_with(settings, raw, target)?;
-    let target = target.effective(raw);
+    check_call_target_with(settings, raw, call)?;
+    let target = call.effective(raw);
     let instance = target.instance.as_deref();
-    if let Some(profile) = target.profile.as_deref() {
-        load_credentials_from(
-            &settings.profile_env_source(profile),
-            Some(profile),
-            instance,
-        )
-        .map_err(|mut e| {
+    let Some(profile) = target.profile.as_deref() else {
+        let env = settings.env_source();
+        return load_credentials_from(&env, None, instance);
+    };
+    let process_wide = active_profile_from(raw).as_deref() == Some(profile);
+    let ignored = if process_wide {
+        // The process `JIRAIYA_INSTANCE` is ignored when the selection
+        // names the profile and no instance of its own.
+        let instance_ignored = call.profile.is_some() && call.instance.is_none();
+        ignored_process_credentials(raw, instance_ignored)
+    } else {
+        Vec::new()
+    };
+    let loaded = load_credentials_from(
+        &settings.profile_env_source(profile),
+        Some(profile),
+        instance,
+    );
+    match loaded {
+        Ok(credentials) => {
+            if let Some(warning) = ignored_credentials_warning(&ignored, profile) {
+                warn_once(&IGNORED_WARNINGS, warning);
+            }
+            Ok(credentials)
+        }
+        Err(mut e) => {
             // Name what the process environment sets for a missing value:
             // the profile ignored it.
             if let Some(AtlassianError::CredentialsNotFound {
-                missing, ignored, ..
+                missing,
+                ignored: named,
+                ..
             }) = e.downcast_mut()
             {
-                *ignored = ignored_process_credentials(raw)
+                *named = ignored
                     .into_iter()
                     .filter(|(base, _)| missing.iter().any(|m| m.contains(base)))
                     .map(|(_, name)| name)
                     .collect();
             }
-            e
-        })
-    } else {
-        let env = settings.env_source();
-        load_credentials_from(&env, None, instance)
+            Err(e)
+        }
     }
 }
 
 /// The credential variables the process environment `raw` sets (non-empty)
 /// that a selected profile ignores, each with the variable it supplies: the
-/// instance URL, the email, and each token with its `_FILE` and `_COMMAND`
-/// forms. Names only; nothing is read or run.
-fn ignored_process_credentials(raw: &impl EnvSource) -> Vec<(&'static str, String)> {
+/// instance URL, the email, each token with its `_FILE` and `_COMMAND`
+/// forms, the `http://` opt-in, and, when `instance_ignored`,
+/// `JIRAIYA_INSTANCE`. Names only; nothing is read or run.
+fn ignored_process_credentials(
+    raw: &impl EnvSource,
+    instance_ignored: bool,
+) -> Vec<(&'static str, String)> {
+    let instance = instance_ignored.then_some(ATLASSIAN_INSTANCE_OVERRIDE_ENV);
     let plain = [ATLASSIAN_INSTANCE_URL, ATLASSIAN_EMAIL]
         .into_iter()
-        .filter(|key| raw.var(key).is_some_and(|v| !v.is_empty()))
+        .chain(instance)
+        .chain([ALLOW_INSECURE_HTTP_ENV])
+        .filter(|key| raw.var(key).is_some_and(|v| !v.trim().is_empty()))
         .map(|key| (key, key.to_string()));
     let secrets = [ATLASSIAN_API_TOKEN, ATLASSIAN_PAT]
         .into_iter()
@@ -281,23 +316,19 @@ fn ignored_process_credentials(raw: &impl EnvSource) -> Vec<(&'static str, Strin
     plain.chain(secrets).collect()
 }
 
-/// A warning naming the credential variables the process environment `raw`
-/// sets that `profile`, being selected, ignores; `None` when it sets none.
+/// A warning naming the `ignored` process-environment variables of the
+/// selected `profile`; `None` when there are none.
 ///
-/// Logged once, where a profile is selected for the whole process (the CLI's
-/// `--profile` or `JIRAIYA_PROFILE`, the MCP server's `JIRAIYA_PROFILE`), so
-/// an exported token that was meant to override the profile is not silently
-/// dropped (rust-works/jiraiya#415). A missing value is also named in the
-/// missing-credentials error.
-#[must_use]
-pub fn ignored_credentials_warning(raw: &impl EnvSource, profile: &str) -> Option<String> {
-    let names: Vec<String> = ignored_process_credentials(raw)
-        .into_iter()
-        .map(|(_, name)| name)
-        .collect();
-    if names.is_empty() {
+/// So an exported token that was meant to override the profile is not
+/// silently dropped (rust-works/jiraiya#415).
+fn ignored_credentials_warning(
+    ignored: &[(&'static str, String)],
+    profile: &str,
+) -> Option<String> {
+    if ignored.is_empty() {
         return None;
     }
+    let names: Vec<&str> = ignored.iter().map(|(_, name)| name.as_str()).collect();
     Some(format!(
         "profile '{profile}' is selected, so it reads its credentials from its own env map \
          in $HOME/.jiraiya/settings.json alone; ignoring {} set in the process environment",
@@ -305,26 +336,39 @@ pub fn ignored_credentials_warning(raw: &impl EnvSource, profile: &str) -> Optio
     ))
 }
 
+/// The ignored-credential warnings already logged by this process.
+static IGNORED_WARNINGS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Logs `warning` unless `seen` already holds it; returns whether it did.
+/// A process that loads credentials many times (the MCP server, a command
+/// that fans out) says it once.
+fn warn_once(seen: &std::sync::Mutex<std::collections::BTreeSet<String>>, warning: String) -> bool {
+    let fresh = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(warning.clone());
+    if fresh {
+        tracing::warn!("{warning}");
+    }
+    fresh
+}
+
 /// Problems with the MCP server's own selection, for logging at startup.
 ///
-/// They are the credential variables its `JIRAIYA_PROFILE` ignores, and the
-/// refusal of a profile or a `JIRAIYA_INSTANCE` that every call without a
+/// That is the refusal of a `JIRAIYA_PROFILE` or of a `JIRAIYA_INSTANCE`
+/// that is not a site of its credentials, which every call without a
 /// `profile` would otherwise only report when it runs
-/// (rust-works/jiraiya#415).
+/// (rust-works/jiraiya#415). The credential variables the profile ignores
+/// are named when credentials are first loaded.
 #[must_use]
 pub fn server_selection_problems(settings: &Settings, raw: &impl EnvSource) -> Vec<String> {
-    let Some(profile) = active_profile_from(raw) else {
-        return Vec::new();
-    };
-    let mut problems: Vec<String> = ignored_credentials_warning(raw, &profile)
-        .into_iter()
-        .collect();
-    if let Err(e) = check_call_target_with(settings, raw, &CallTarget::default()) {
-        problems.push(format!(
+    match check_call_target_with(settings, raw, &CallTarget::default()) {
+        Ok(_) => Vec::new(),
+        Err(e) => vec![format!(
             "every call that does not select a profile will be refused: {e:#}"
-        ));
+        )],
     }
-    problems
 }
 
 /// Checks a tool call's `target` before anything runs: the profile must
@@ -415,7 +459,7 @@ pub(crate) fn check_call_target_with(
         None => own_instance,
     };
     Ok(CheckedCallTarget {
-        profile: call.profile.clone(),
+        profile: target.profile.clone(),
         instance_url,
     })
 }
@@ -913,11 +957,21 @@ pub(crate) fn check_instance_url_to_save(
     instance_url: &str,
 ) -> Result<String> {
     let settings = Settings::load_from_path(settings_path)?;
-    let allow = match profile {
-        Some(profile) => allow_insecure_http(&settings.profile_env_source(profile)),
-        None => allow_insecure_http(&SettingsEnv::from_settings(settings, None)),
+    let Some(profile) = profile else {
+        let env = SettingsEnv::from_settings(settings, None);
+        return validate_instance_url(instance_url, allow_insecure_http(&env));
     };
-    validate_instance_url(instance_url, allow)
+    let allow = allow_insecure_http(&settings.profile_env_source(profile));
+    validate_instance_url(instance_url, allow).map_err(|e| {
+        if allow_insecure_http(&SystemEnv) {
+            e.context(format!(
+                "{ALLOW_INSECURE_HTTP_ENV} is set in the process environment but ignored, \
+                 because profile '{profile}' is selected: set it in that profile's env map"
+            ))
+        } else {
+            e
+        }
+    })
 }
 
 /// Removes Atlassian credential keys from `~/.jiraiya/settings.json` — from
@@ -2570,43 +2624,56 @@ mod tests {
     }
 
     #[test]
-    fn the_ignored_process_variables_are_named_once_per_selection() {
+    fn the_ignored_process_variables_are_named_once() {
         let raw = MapEnv::new()
             .with(ATLASSIAN_INSTANCE_URL, "https://cloud.atlassian.net")
             .with(ATLASSIAN_EMAIL, "")
+            .with(
+                ATLASSIAN_INSTANCE_OVERRIDE_ENV,
+                "https://cloud.atlassian.net",
+            )
+            .with(ALLOW_INSECURE_HTTP_ENV, "1")
             .with("ATLASSIAN_API_TOKEN_FILE", "/definitely/not/there")
             .with(ATLASSIAN_PAT, "pat");
+        let warning = |instance_ignored| {
+            ignored_credentials_warning(&ignored_process_credentials(&raw, instance_ignored), "dc")
+        };
         assert_eq!(
-            ignored_credentials_warning(&raw, "dc").as_deref(),
+            warning(true).as_deref(),
             Some(
                 "profile 'dc' is selected, so it reads its credentials from its own env map \
                  in $HOME/.jiraiya/settings.json alone; ignoring ATLASSIAN_INSTANCE_URL, \
-                 ATLASSIAN_API_TOKEN_FILE, ATLASSIAN_PAT set in the process environment"
+                 JIRAIYA_INSTANCE, JIRAIYA_ALLOW_INSECURE_HTTP, ATLASSIAN_API_TOKEN_FILE, \
+                 ATLASSIAN_PAT set in the process environment"
             )
         );
-        assert_eq!(ignored_credentials_warning(&MapEnv::new(), "dc"), None);
+        assert!(!warning(false).unwrap().contains("JIRAIYA_INSTANCE"));
+        assert_eq!(ignored_credentials_warning(&[], "dc"), None);
 
-        // The server's own selection: nothing without `JIRAIYA_PROFILE`; the
-        // ignored variables and a refused `JIRAIYA_INSTANCE` with it.
+        let seen = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        assert!(warn_once(&seen, "w".to_string()));
+        assert!(!warn_once(&seen, "w".to_string()));
+        assert!(warn_once(&seen, "other".to_string()));
+    }
+
+    #[test]
+    fn the_servers_selection_is_checked_at_startup() {
         let settings = settings(DC_PROFILE);
-        assert!(server_selection_problems(&settings, &raw).is_empty());
-        let raw = raw.with(PROFILE_ENV_VAR, "dc").with(
+        let raw = MapEnv::new().with(
             ATLASSIAN_INSTANCE_OVERRIDE_ENV,
             "https://cloud.atlassian.net",
         );
-        let problems = server_selection_problems(&settings, &raw);
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert!(
-            problems[0].starts_with("profile 'dc' is selected"),
-            "{problems:?}"
-        );
-        assert!(
-            problems[1].starts_with(
+        assert!(server_selection_problems(&settings, &raw).is_empty());
+        let raw = raw.with(PROFILE_ENV_VAR, "dc");
+        assert_eq!(
+            server_selection_problems(&settings, &raw),
+            [
                 "every call that does not select a profile will be refused: instance \
-                 `https://cloud.atlassian.net` is not the site of profile 'dc', which \
-                 JIRAIYA_PROFILE selects"
-            ),
-            "{problems:?}"
+              `https://cloud.atlassian.net` is not the site of profile 'dc', which \
+              JIRAIYA_PROFILE selects, so those credentials are not sent there (only Cloud \
+              API-token credentials may go to another Cloud site); select the profile \
+              configured for that site instead"
+            ]
         );
         let unknown = MapEnv::new().with(PROFILE_ENV_VAR, "nope");
         assert_eq!(
@@ -2616,6 +2683,66 @@ mod tests {
               'nope'; known profiles: dc"
             ]
         );
+        // A blank `JIRAIYA_PROFILE` selects nothing.
+        let blank = MapEnv::new().with(PROFILE_ENV_VAR, "  ");
+        assert!(server_selection_problems(&settings, &blank).is_empty());
+    }
+
+    #[test]
+    fn a_calls_own_profile_does_not_name_the_servers_credentials() {
+        // The server's environment holds its own site's credentials; a call
+        // selecting another, incomplete profile must not be told to copy them
+        // there.
+        let settings = settings(
+            r#"{"profiles": {"dc": {"env": {"ATLASSIAN_INSTANCE_URL": "https://jira.dc.example"}}}}"#,
+        );
+        let raw = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, "https://cloud.atlassian.net")
+            .with(ATLASSIAN_EMAIL, "me@example.com")
+            .with(ATLASSIAN_API_TOKEN, "cloud-token");
+        let msg = format!(
+            "{:#}",
+            load_credentials_for_target(&settings, &raw, &target(Some("dc"), None)).unwrap_err()
+        );
+        assert!(msg.contains("profile 'dc'"), "{msg}");
+        assert!(!msg.contains("ignored"), "{msg}");
+        // The same profile selected for the whole process does name them.
+        let raw = raw.with(PROFILE_ENV_VAR, "dc");
+        let msg = format!(
+            "{:#}",
+            load_credentials_for_target(&settings, &raw, &target(Some("dc"), None)).unwrap_err()
+        );
+        assert!(
+            msg.contains("ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN are set in the process"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn saving_to_a_profile_names_an_ignored_insecure_http_opt_in() {
+        let guard = EnvGuard::take();
+        std::env::set_var(ALLOW_INSECURE_HTTP_ENV, "1");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"profiles":{"dc":{"env":{}}}}"#).unwrap();
+        let msg = format!(
+            "{:#}",
+            check_instance_url_to_save(&path, Some("dc"), "http://jira.internal").unwrap_err()
+        );
+        assert!(
+            msg.starts_with(
+                "JIRAIYA_ALLOW_INSECURE_HTTP is set in the process environment but ignored, \
+                 because profile 'dc' is selected: set it in that profile's env map: "
+            ),
+            "{msg}"
+        );
+        std::env::remove_var(ALLOW_INSECURE_HTTP_ENV);
+        let msg = format!(
+            "{:#}",
+            check_instance_url_to_save(&path, Some("dc"), "http://jira.internal").unwrap_err()
+        );
+        assert!(!msg.contains("ignored"), "{msg}");
+        drop(guard);
     }
 
     #[test]
@@ -2626,6 +2753,7 @@ mod tests {
                 "ATLASSIAN_EMAIL": "p@example.com"}}}}"#,
         );
         let raw = MapEnv::new()
+            .with(PROFILE_ENV_VAR, "p")
             .with(ATLASSIAN_INSTANCE_URL, "https://cloud.atlassian.net")
             .with(ATLASSIAN_EMAIL, "me@example.com")
             .with("ATLASSIAN_API_TOKEN_COMMAND", "/definitely/not/there");

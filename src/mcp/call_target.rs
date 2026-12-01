@@ -564,15 +564,25 @@ mod server_tests {
         std::env::remove_var(ATLASSIAN_INSTANCE_OVERRIDE_ENV);
 
         // The profile's site gets the profile's credentials, and the process
-        // ones go nowhere.
-        for arguments in [
-            serde_json::json!({"key": "PROJ-1", "instance": sites.a.uri()}),
-            serde_json::json!({"key": "PROJ-1"}),
+        // ones go nowhere. The selection names the profile that supplied them.
+        for (arguments, target) in [
+            (
+                serde_json::json!({"key": "PROJ-1", "instance": sites.a.uri()}),
+                Some(format!(
+                    "target:\n  profile: a\n  instance_url: {}\n",
+                    sites.a.uri()
+                )),
+            ),
+            (serde_json::json!({"key": "PROJ-1"}), None),
         ] {
             let result = sites.call("jira_read", arguments).await;
             let shown = texts(&result);
             assert_ne!(result.is_error, Some(true), "{shown:?}");
             assert!(shown[0].contains("Sample"), "{shown:?}");
+            assert_eq!(shown.len(), 1 + usize::from(target.is_some()), "{shown:?}");
+            if let Some(target) = target {
+                assert_eq!(shown.last(), Some(&target), "{shown:?}");
+            }
         }
         let result = sites
             .call(
