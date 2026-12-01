@@ -544,9 +544,28 @@ failed call with exit code 1 and the error.
 
 ### Cancellation
 
-A client cancels a call with `notifications/cancelled`. The long-running tools
-stop at the next safe point:
+A client cancels a call with `notifications/cancelled`.
 
+A call that changes nothing on the site stops at once. It sends no further
+request, however many pages of a listing were left:
+
+- every tool whose [`readOnlyHint`](#annotations) is `true`, such as
+  `jira_search`, `jira_changelog`, `jira_read_many` and the Confluence
+  listings and searches;
+- the [`*_to_file` tools](#_to_file-tools), which then write no file, and the
+  attachment download tools, which keep the files already saved and write no
+  more;
+- any call with `dry_run: true`;
+- a [resource](#resources) read.
+
+The request in flight when the cancel arrives is abandoned. The
+[request log](log.md) records a request once its response arrives, so it lists
+the requests answered before the cancel and none after it.
+
+Other long-running tools stop at the next safe point:
+
+- `jira_move` and the `jira_bulk_*` changes stop reading what they are to
+  change, such as the pages of a `jql` selection, and submit nothing.
 - `confluence_download` sends no more requests and writes no more pages. Once
   it has found its root, the pages it finished stay in place, `manifest.json`
   lists them and `download.log` ends with `cancelled`, so a later download can
@@ -556,12 +575,15 @@ stop at the next safe point:
   Jira or Confluence: `jira_bulk_status` or `confluence_long_task_status`
   reads it. A call cancelled before the change was submitted submits nothing.
 
+Any other change to the site runs to its end, so that it is not left half made.
+
 The MCP server library drops the response to a cancelled call, so the client
 never sees what it returned. When the client sends a `progressToken`, a call
 that waits for a task first sends a progress notification naming the task's
 ID, so the client still has it after cancelling. The
 [request log](log.md) records a cancelled call with exit code 130 and what it
-left: for a wait, the task's ID; for a download, how many pages finished.
+left: for a wait, the task's ID; for a download, how many pages finished; for
+a read, that it stopped.
 
 ### `profile` and `instance`
 
