@@ -80,10 +80,10 @@ field and expose a formula.
 
 **`plain`** writes one line for each row, its values separated by tabs, with no
 header, colour or truncation; an empty listing prints nothing. A tab or line
-break inside a value becomes a space, and other control characters are removed,
-so text from the site cannot break a row or send escape sequences to your
-terminal. Formulas are not neutralised, so open `csv`, not `plain`, in a
-spreadsheet. Split lines on single tabs, as `cut` and `awk -F'\t'` do: the shell's
+break inside a value becomes a space, and other control characters and the
+[bidirectional controls](#text-from-the-site-in-your-terminal) are removed, so
+text from the site cannot break a row or send escape sequences to your terminal.
+Formulas are not neutralised, so open `csv`, not `plain`, in a spreadsheet. Split lines on single tabs, as `cut` and `awk -F'\t'` do: the shell's
 `read` merges the tabs around an empty field.
 
 Where the table view is not one table, the rows are as below. A single item is
@@ -106,6 +106,51 @@ show`, `jira bulk status`, `confluence space get`, `confluence folder get`,
 | `confluence compare run`                                             | `PATH`, `CHANGE`, `HEADING`, `SUMMARY`, `CURSOR`: a row for each changed section (`--detail summary` lists none) |
 
 `jiraiya log` has [formats of its own](log.md).
+
+### Text from the site in your terminal
+
+Titles, names, comments and error messages are often written by other people, and
+a terminal acts on the control characters in them: an escape sequence in a summary
+could clear the screen, retitle the window or rewrite a question you are about to
+answer. Text that jiraiya prints for you to read has these removed:
+
+- every control character (C0, DEL and C1), except the tabs and line breaks of
+  text that has several lines, such as a comment body or a diff. A carriage
+  return becomes a line break;
+- the Unicode bidirectional controls (`Bidi_Control`: U+061C, U+200E, U+200F,
+  U+202A to U+202E and U+2066 to U+2069), which can show text in another order
+  than it has. Hebrew, Arabic and other right-to-left text still reads in its own
+  direction; only the extra direction hints are lost, and only on screen.
+
+In a table cell, and in a title or name shown on a line of its own, a tab or line
+break becomes a space. Other invisible characters, such as the joiners inside an
+emoji, and letters that look like other letters are left as they are.
+
+This covers `-o table` and the other views read on screen, `-o plain`,
+confirmation questions, dry runs, progress, warning and error messages, logs on
+stderr and `jiraiya log --format oneline`.
+
+Data is left as it is, so that what you save or pipe is what the site holds:
+
+| Output                                                   | Control characters                                                    |
+|----------------------------------------------------------|-----------------------------------------------------------------------|
+| `-o json` and `jsonl`                                    | C0 escaped as JSON requires; DEL, C1 and bidirectional controls as-is |
+| `-o yaml` and `yamls`, and the YAML that writes report   | Escaped by YAML, except the bidirectional controls                    |
+| `-o csv`                                                 | Removed, except tab, CR and LF; bidirectional controls kept           |
+| JFM and ADF from `read`, `template read` and `convert`   | As-is, on screen as in a file                                         |
+| Downloaded files and their names, `manifest.json`        | As-is                                                                 |
+| `download.log` and the request log file                  | As-is                                                                 |
+| `jiraiya log --format json` and `full`                   | As `-o json`                                                          |
+| MCP tool results and resources                           | As-is: they go to a program, not a terminal                           |
+
+The one exception to the last row is the short name a delete or removal gives its
+target, such as `version 10001 (1.0)`, which MCP dry runs share with the command
+line: it is kept to one line there too.
+
+`jiraiya jira read` and `jiraiya confluence read` therefore print a document with
+whatever it holds. For content you do not trust, save it with `--out-file` and
+open it in an editor, or read a page [as it shows](#reading-a-page-as-it-shows),
+which has them removed.
 
 ### Keys, IDs and URLs
 
