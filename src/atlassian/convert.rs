@@ -7722,6 +7722,34 @@ mod tests {
         }
     }
 
+    /// A leaf directive JFM does not have is a paragraph's text, so its
+    /// attributes are kept as written and give no warning
+    /// (rust-works/jiraiya#402).
+    #[test]
+    fn an_unknown_leaf_directive_is_text_and_gives_no_warning() {
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf("::foo{bar=1}"));
+        let doc = doc.unwrap();
+        assert_eq!(doc.content[0].node_type, "paragraph");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// A form made with `AttrsRead::keys` reads one value of each of its
+    /// keys, as `key=value`, and can use any value (rust-works/jiraiya#402).
+    #[test]
+    fn a_form_of_keys_reads_one_usable_value_of_each() {
+        // Made at run time, not in a constant, so that its body is run.
+        let keys = std::hint::black_box(AttrsRead::keys);
+        let read = keys("form", &["a"]);
+        let (_, attrs) = parse_attrs("{a=1 a=2}", 0).unwrap();
+        assert_eq!(read.form, "form");
+        assert!(read.reads("a", false));
+        assert!(!read.reads("a", true));
+        assert!(!read.reads("b", false));
+        assert_eq!((read.values_read)(&attrs, "a"), 1);
+        assert_eq!((read.unusable)(&attrs, "a", "1"), None);
+        assert_eq!((read.elsewhere)("a", false), None);
+    }
+
     /// JFM with every attribute each directive reads, as the renderer writes
     /// them, and some it reads in other ways.
     const EVERY_DIRECTIVE_ATTRIBUTE: &str = r##":::panel{type=custom icon=":smile:" iconId=1f600 iconText=x color="#ffffff"}
