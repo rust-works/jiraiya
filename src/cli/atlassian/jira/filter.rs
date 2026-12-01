@@ -315,7 +315,8 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without making any API calls.
+    /// Prints what would be deleted without deleting it. Reads the filter
+    /// to name it.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -345,8 +346,11 @@ impl DeleteCommand {
     ) -> Result<()> {
         path_segment("filter ID", &self.filter_id)?;
         if !self.force || self.dry_run {
-            let prompt = format!("Delete filter {}? [y/N] ", self.filter_id);
-            let dry_run_message = format!("Would delete filter {}.", self.filter_id);
+            // Read the filter first, so the prompt and the dry run name it and
+            // a missing ID fails here (rust-works/jiraiya#490).
+            let target = client.filter_delete_target(&self.filter_id).await?;
+            let prompt = format!("Delete {target}? [y/N] ");
+            let dry_run_message = format!("Would delete {target}.");
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
                     prompt: &prompt,
@@ -1060,6 +1064,38 @@ mod tests {
             .unwrap();
     }
 
+    /// A server whose filter 10000 is "My bugs", for the read a delete's
+    /// prompt and dry run make (rust-works/jiraiya#490).
+    async fn server_with_filter() -> MockServer {
+        let server = MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/3/filter/10000",
+            serde_json::json!({"id": "10000", "name": "My bugs"}),
+        )
+        .await;
+        server
+    }
+
+    /// rust-works/jiraiya#490: a dry run of a filter that does not exist
+    /// fails, rather than saying it would delete it.
+    #[tokio::test]
+    async fn delete_dry_run_of_a_missing_filter_fails() {
+        let server = MockServer::start().await;
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let err = delete_command(false, true)
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut output)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("Filter 10000 does not exist"),
+            "{err}"
+        );
+        assert!(output.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
     fn delete_command(force: bool, dry_run: bool) -> DeleteCommand {
         DeleteCommand {
             filter_id: "10000".to_string(),
@@ -1070,7 +1106,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_prompt_yes_deletes() {
-        let server = MockServer::start().await;
+        let server = server_with_filter().await;
         Mock::given(method("DELETE"))
             .and(path("/rest/api/3/filter/10000"))
             .respond_with(ResponseTemplate::new(204))
@@ -1084,16 +1120,17 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Delete filter 10000? [y/N]"));
+        assert!(out.contains("Delete filter 10000 (My bugs)? [y/N]"));
         assert!(out.contains("Deleted filter 10000."));
     }
 
     #[tokio::test]
     async fn delete_prompt_no_cancels_without_a_request() {
+        let server = server_with_filter().await;
         let mut input = std::io::Cursor::new(b"n\n".to_vec());
         let mut output = Vec::<u8>::new();
         delete_command(false, false)
-            .execute_with_io(&mock_client("http://127.0.0.1:1"), &mut input, &mut output)
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut output)
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
@@ -1102,16 +1139,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_dry_run_makes_no_request_even_with_force() {
+    async fn delete_dry_run_deletes_nothing_even_with_force() {
+        let server = server_with_filter().await;
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
         delete_command(true, true)
-            .execute_with_io(&mock_client("http://127.0.0.1:1"), &mut input, &mut output)
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut output)
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would delete filter 10000."));
-        assert!(!out.contains("Deleted filter"));
+        assert_eq!(out, "Would delete filter 10000 (My bugs).\n");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
@@ -1132,13 +1170,10 @@ mod tests {
     #[tokio::test]
     async fn delete_dry_run_propagates_a_write_error() {
         use crate::test_support::failing_io::FailingWriter;
+        let server = server_with_filter().await;
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let err = delete_command(false, true)
-            .execute_with_io(
-                &mock_client("http://127.0.0.1:1"),
-                &mut input,
-                &mut FailingWriter,
-            )
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut FailingWriter)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("simulated write failure"));

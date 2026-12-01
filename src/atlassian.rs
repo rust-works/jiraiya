@@ -33,6 +33,7 @@ pub mod content_patch;
 pub mod convert;
 pub mod create;
 pub mod custom_fields;
+pub mod delete_target;
 pub mod diff;
 pub mod diff_format;
 pub mod directive;

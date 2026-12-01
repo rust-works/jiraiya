@@ -125,7 +125,8 @@ pub struct RemoveLinkCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be removed without making any API calls.
+    /// Prints what would be removed without removing it. Reads the link to
+    /// name it.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -148,8 +149,16 @@ impl RemoveLinkCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         path_segment("link ID", &self.link_id)?;
-        let prompt = format!("Remove link {}? [y/N] ", self.link_id);
-        let dry_run_message = format!("Would remove link {}.", self.link_id);
+        // Read the link first, so the prompt and the dry run name it and a
+        // missing ID fails here (rust-works/jiraiya#490). `--force` alone
+        // skips it, as it skips the prompt.
+        let target = if !self.force || self.dry_run {
+            client.issue_link_delete_target(&self.link_id).await?
+        } else {
+            format!("link {}", self.link_id)
+        };
+        let prompt = format!("Remove {target}? [y/N] ");
+        let dry_run_message = format!("Would remove {target}.");
 
         let outcome = guard_destructive_with_io(
             &GuardOptions {
@@ -339,7 +348,8 @@ pub struct DeleteRemoteLinkCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without making any API calls.
+    /// Prints what would be deleted without deleting it. Reads the remote
+    /// link to name it.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -363,11 +373,18 @@ impl DeleteRemoteLinkCommand {
     ) -> Result<()> {
         path_segment("issue key", &self.key)?;
         path_segment("remote link ID", &self.link_id)?;
-        let prompt = format!(
-            "Delete remote link {} on {}? [y/N] ",
-            self.link_id, self.key
-        );
-        let dry_run_message = format!("Would delete remote link {} on {}.", self.link_id, self.key);
+        // Read the link first, so the prompt and the dry run name it and a
+        // missing ID fails here (rust-works/jiraiya#490). `--force` alone
+        // skips it, as it skips the prompt.
+        let target = if !self.force || self.dry_run {
+            client
+                .remote_link_delete_target(&self.key, &self.link_id)
+                .await?
+        } else {
+            format!("remote link {} on {}", self.link_id, self.key)
+        };
+        let prompt = format!("Delete {target}? [y/N] ");
+        let dry_run_message = format!("Would delete {target}.");
 
         let outcome = guard_destructive_with_io(
             &GuardOptions {
@@ -945,9 +962,78 @@ mod tests {
         assert!(out.contains("Removed link 12345."));
     }
 
+    /// Answers the read of link 12345 (PROJ-1 blocks PROJ-2) that a
+    /// removal's prompt and dry run make (rust-works/jiraiya#490).
+    async fn mount_issue_link(server: &wiremock::MockServer) {
+        crate::test_support::mount_delete_target(
+            server,
+            "/rest/api/3/issueLink/12345",
+            serde_json::json!({
+                "id": "12345",
+                "type": {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"},
+                "inwardIssue": {"key": "PROJ-1"},
+                "outwardIssue": {"key": "PROJ-2"}
+            }),
+        )
+        .await;
+    }
+
+    /// Answers the read of remote link 10010 on PROJ-1 that a delete's prompt
+    /// and dry run make (rust-works/jiraiya#490).
+    async fn mount_remote_link(server: &wiremock::MockServer) {
+        crate::test_support::mount_delete_target(
+            server,
+            "/rest/api/3/issue/PROJ-1/remotelink/10010",
+            serde_json::json!({
+                "id": 10010,
+                "object": {"url": "https://example.com/doc", "title": "Design doc"}
+            }),
+        )
+        .await;
+    }
+
+    /// rust-works/jiraiya#490: a dry run of a link, or a remote link, that
+    /// does not exist fails, rather than saying it would remove it.
+    #[tokio::test]
+    async fn dry_runs_of_missing_links_fail() {
+        let server = wiremock::MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let err = RemoveLinkCommand {
+            link_id: "99999".to_string(),
+            force: false,
+            dry_run: true,
+        }
+        .execute_with_io(&client, &mut input, &mut output)
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().starts_with("Link 99999 does not exist"),
+            "{err}"
+        );
+        let err = DeleteRemoteLinkCommand {
+            key: "PROJ-1".to_string(),
+            link_id: "99999".to_string(),
+            force: false,
+            dry_run: true,
+        }
+        .execute_with_io(&client, &mut input, &mut output)
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Remote link 99999 on PROJ-1 does not exist"),
+            "{err}"
+        );
+        assert!(output.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
     #[tokio::test]
     async fn remove_link_execute_dry_run_skips_api() {
         let server = wiremock::MockServer::start().await;
+        mount_issue_link(&server).await;
 
         let client = mock_client(&server.uri());
         let cmd = RemoveLinkCommand {
@@ -961,13 +1047,14 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would remove link 12345."));
-        assert!(!out.contains("Removed link"));
+        assert_eq!(out, "Would remove link 12345 (PROJ-1 blocks PROJ-2).\n");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
     async fn remove_link_execute_prompt_yes_calls_api() {
         let server = wiremock::MockServer::start().await;
+        mount_issue_link(&server).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/rest/api/3/issueLink/12345"))
             .respond_with(wiremock::ResponseTemplate::new(204))
@@ -987,13 +1074,14 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Remove link 12345?"));
+        assert!(out.contains("Remove link 12345 (PROJ-1 blocks PROJ-2)? [y/N] "));
         assert!(out.contains("Removed link 12345."));
     }
 
     #[tokio::test]
     async fn remove_link_execute_prompt_no_skips_api() {
         let server = wiremock::MockServer::start().await;
+        mount_issue_link(&server).await;
 
         let client = mock_client(&server.uri());
         let cmd = RemoveLinkCommand {
@@ -1169,6 +1257,7 @@ mod tests {
     async fn remove_link_execute_dry_run_propagates_guard_error() {
         use crate::test_support::failing_io::FailingWriter;
         let server = wiremock::MockServer::start().await;
+        mount_issue_link(&server).await;
         let client = mock_client(&server.uri());
         let cmd = RemoveLinkCommand {
             link_id: "12345".to_string(),
@@ -1527,7 +1616,9 @@ mod tests {
     #[tokio::test]
     async fn remote_delete_dry_run_propagates_guard_error() {
         use crate::test_support::failing_io::FailingWriter;
-        let client = mock_client("http://127.0.0.1:1");
+        let server = wiremock::MockServer::start().await;
+        mount_remote_link(&server).await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteRemoteLinkCommand {
             key: "PROJ-1".to_string(),
             link_id: "10010".to_string(),
@@ -1573,7 +1664,9 @@ mod tests {
 
     #[tokio::test]
     async fn remote_delete_dry_run_makes_no_api_call() {
-        let client = mock_client("http://127.0.0.1:1");
+        let server = wiremock::MockServer::start().await;
+        mount_remote_link(&server).await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteRemoteLinkCommand {
             key: "PROJ-1".to_string(),
             link_id: "10010".to_string(),
@@ -1586,8 +1679,11 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would delete remote link 10010 on PROJ-1."));
-        assert!(!out.contains("Deleted remote link"));
+        assert_eq!(
+            out,
+            "Would delete remote link 10010 on PROJ-1 (Design doc).\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]

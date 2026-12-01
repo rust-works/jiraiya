@@ -293,7 +293,8 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without making any API calls.
+    /// Prints what would be deleted without deleting it. Reads the sprint
+    /// to name it.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -316,8 +317,11 @@ impl DeleteCommand {
         writer: &mut (dyn std::io::Write + Send),
     ) -> Result<()> {
         if !self.force || self.dry_run {
-            let prompt = format!("Delete sprint {}? [y/N] ", self.sprint_id);
-            let dry_run_message = format!("Would delete sprint {}.", self.sprint_id);
+            // Read the sprint first, so the prompt and the dry run name it and
+            // a missing ID fails here (rust-works/jiraiya#490).
+            let target = client.sprint_delete_target(self.sprint_id).await?;
+            let prompt = format!("Delete {target}? [y/N] ");
+            let dry_run_message = format!("Would delete {target}.");
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
                     prompt: &prompt,
@@ -787,9 +791,23 @@ mod tests {
             .contains("Deleted sprint 42."));
     }
 
+    /// A server whose sprint 42 is "Sprint 42", closed, for the read a
+    /// delete's prompt and dry run make (rust-works/jiraiya#490).
+    async fn server_with_sprint() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/agile/1.0/sprint/42",
+            serde_json::json!({"id": 42, "name": "Sprint 42", "state": "closed"}),
+        )
+        .await;
+        server
+    }
+
     #[tokio::test]
-    async fn delete_sprint_dry_run_makes_no_api_call() {
-        let client = mock_client("http://127.0.0.1:1");
+    async fn delete_sprint_dry_run_names_the_sprint_and_deletes_nothing() {
+        let server = server_with_sprint().await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteCommand {
             sprint_id: 42,
             force: false,
@@ -801,8 +819,33 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would delete sprint 42."));
-        assert!(!out.contains("Deleted sprint"));
+        assert_eq!(out, "Would delete sprint 42 (Sprint 42, closed).\n");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// rust-works/jiraiya#490: a dry run of a sprint that does not exist
+    /// fails, rather than saying it would delete it.
+    #[tokio::test]
+    async fn delete_sprint_dry_run_of_a_missing_sprint_fails() {
+        let server = wiremock::MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let cmd = DeleteCommand {
+            sprint_id: 99999,
+            force: false,
+            dry_run: true,
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let err = cmd
+            .execute_with_io(&client, &mut input, &mut output)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("Sprint 99999 does not exist"),
+            "{err}"
+        );
+        assert!(output.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[test]
@@ -1286,7 +1329,7 @@ mod tests {
     /// Answering "y" takes the `GuardOutcome::Proceed` arm.
     #[tokio::test]
     async fn delete_sprint_prompt_yes_calls_delete() {
-        let server = wiremock::MockServer::start().await;
+        let server = server_with_sprint().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
             .respond_with(wiremock::ResponseTemplate::new(204))
@@ -1305,16 +1348,17 @@ mod tests {
         cmd.execute_with_io(&client, &mut input, &mut output)
             .await
             .unwrap();
-        assert!(String::from_utf8(output)
-            .unwrap()
-            .contains("Deleted sprint"));
+        let out = String::from_utf8(output).unwrap();
+        assert!(out.contains("Delete sprint 42 (Sprint 42, closed)? [y/N] "));
+        assert!(out.contains("Deleted sprint 42."));
     }
 
     /// Dry-run with a failing writer covers the `?` on the guard call.
     #[tokio::test]
     async fn delete_sprint_dry_run_propagates_guard_error() {
         use crate::test_support::failing_io::FailingWriter;
-        let client = mock_client("http://127.0.0.1:1");
+        let server = server_with_sprint().await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteCommand {
             sprint_id: 42,
             force: false,

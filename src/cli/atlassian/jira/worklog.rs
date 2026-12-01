@@ -451,7 +451,8 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without making any API calls.
+    /// Prints what would be deleted without deleting it. Reads the worklog
+    /// to name it.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -486,15 +487,14 @@ impl DeleteCommand {
             visibility: None,
         };
         if !self.force || self.dry_run {
+            // Read the worklog first, so the prompt and the dry run name it
+            // and a missing ID fails here (rust-works/jiraiya#490).
+            let target = client
+                .worklog_delete_target(&self.key, &self.worklog_id)
+                .await?;
             let effects = delete_effects(&options);
-            let prompt = format!(
-                "Delete worklog {} on {}{effects}? [y/N] ",
-                self.worklog_id, self.key
-            );
-            let dry_run_message = format!(
-                "Would delete worklog {} on {}{effects}.",
-                self.worklog_id, self.key
-            );
+            let prompt = format!("Delete {target}{effects}? [y/N] ");
+            let dry_run_message = format!("Would delete {target}{effects}.");
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -1540,9 +1540,59 @@ mod tests {
             .contains("Deleted worklog 100 on PROJ-1."));
     }
 
+    /// A server holding worklog 100 on PROJ-1, for the read a delete's
+    /// prompt and dry run make (rust-works/jiraiya#490).
+    async fn server_with_worklog() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/3/issue/PROJ-1/worklog/100",
+            serde_json::json!({
+                "id": "100",
+                "timeSpent": "2h",
+                "author": {"displayName": "A User"},
+                "started": "2026-11-02T09:00:00.000+0000"
+            }),
+        )
+        .await;
+        server
+    }
+
+    /// rust-works/jiraiya#490: a dry run of a worklog that does not exist
+    /// fails, rather than saying it would delete it.
     #[tokio::test]
-    async fn delete_worklog_dry_run_makes_no_api_call() {
-        let client = mock_client("http://127.0.0.1:1");
+    async fn delete_worklog_dry_run_of_a_missing_worklog_fails() {
+        let server = wiremock::MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let cmd = DeleteCommand {
+            key: "PROJ-1".to_string(),
+            worklog_id: "99999".to_string(),
+            force: false,
+            dry_run: true,
+            adjust_estimate: None,
+            new_estimate: None,
+            increase_by: None,
+            no_notify: false,
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let err = cmd
+            .execute_with_io(&client, &mut input, &mut output)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Worklog 99999 on PROJ-1 does not exist"),
+            "{err}"
+        );
+        assert!(output.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_worklog_dry_run_names_the_worklog_and_deletes_nothing() {
+        let server = server_with_worklog().await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteCommand {
             key: "PROJ-1".to_string(),
             worklog_id: "100".to_string(),
@@ -1559,8 +1609,11 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would delete worklog 100 on PROJ-1."));
-        assert!(!out.contains("Deleted worklog"));
+        assert_eq!(
+            out,
+            "Would delete worklog 100 on PROJ-1 (2h, by A User, started 2026-11-02).\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
@@ -1594,7 +1647,7 @@ mod tests {
     /// Answering "y" takes the `GuardOutcome::Proceed` arm.
     #[tokio::test]
     async fn delete_worklog_prompt_yes_calls_delete() {
-        let server = wiremock::MockServer::start().await;
+        let server = server_with_worklog().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/worklog/100",
@@ -1621,7 +1674,8 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Delete worklog 100 on PROJ-1?"));
+        assert!(out
+            .contains("Delete worklog 100 on PROJ-1 (2h, by A User, started 2026-11-02)? [y/N] "));
         assert!(out.contains("Deleted worklog 100 on PROJ-1."));
     }
 
@@ -1629,7 +1683,8 @@ mod tests {
     #[tokio::test]
     async fn delete_worklog_dry_run_propagates_guard_error() {
         use crate::test_support::failing_io::FailingWriter;
-        let client = mock_client("http://127.0.0.1:1");
+        let server = server_with_worklog().await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteCommand {
             key: "PROJ-1".to_string(),
             worklog_id: "100".to_string(),
@@ -1683,7 +1738,8 @@ mod tests {
 
     #[tokio::test]
     async fn delete_worklog_prompt_no_makes_no_delete() {
-        let client = mock_client("http://127.0.0.1:1");
+        let server = server_with_worklog().await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteCommand {
             key: "PROJ-1".to_string(),
             worklog_id: "100".to_string(),
@@ -2080,15 +2136,16 @@ mod tests {
             "--no-notify",
         ])
         .unwrap();
+        let server = server_with_worklog().await;
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
         delete
-            .execute_with_io(&mock_client("http://127.0.0.1:1"), &mut input, &mut output)
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut output)
             .await
             .unwrap();
         assert!(String::from_utf8(output).unwrap().contains(
-            "Would delete worklog 100 on PROJ-1 (remaining estimate set to 0m; watchers not \
-             emailed)."
+            "Would delete worklog 100 on PROJ-1 (2h, by A User, started 2026-11-02) (remaining \
+             estimate set to 0m; watchers not emailed)."
         ));
     }
 

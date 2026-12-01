@@ -451,6 +451,66 @@ pub(crate) async fn mount_page_status(server: &wiremock::MockServer, id: &str, s
         .await;
 }
 
+/// Answers `GET route` with `body`: the read of a delete's target that its
+/// prompt and dry run make to name it (rust-works/jiraiya#490).
+pub(crate) async fn mount_delete_target(
+    server: &wiremock::MockServer,
+    route: &str,
+    body: serde_json::Value,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(route))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+/// Answers the bulk delete's look-up of `keys` (`key in (…)`) with the
+/// issues `found`, once (rust-works/jiraiya#490).
+pub(crate) async fn mount_bulk_delete_keys(
+    server: &wiremock::MockServer,
+    keys: &[&str],
+    found: &[&str],
+) {
+    let listed = keys
+        .iter()
+        .map(|k| format!("\"{k}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let issues: Vec<serde_json::Value> = found
+        .iter()
+        .enumerate()
+        .map(|(n, k)| serde_json::json!({"id": format!("{}", 10000 + n), "key": k}))
+        .collect();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "jql": format!("key in ({listed})"),
+            "maxResults": 100,
+            "fields": ["key"],
+        })))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"issues": issues})),
+        )
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+/// The methods and paths of every request `server` received other than a
+/// `GET`: what a dry run must never send.
+pub(crate) async fn writes_sent(server: &wiremock::MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.method.as_str() != "GET")
+        .map(|r| format!("{} {}", r.method, r.url.path()))
+        .collect()
+}
+
 /// A site holding `content_type` content 777 in `status`.
 pub(crate) async fn mount_content_in(
     server: &wiremock::MockServer,

@@ -148,7 +148,8 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without making any API calls.
+    /// Prints what would be deleted without deleting it. Reads the
+    /// component to name it.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -172,8 +173,11 @@ impl DeleteCommand {
     ) -> Result<()> {
         path_segment("component ID", &self.component_id)?;
         if !self.force || self.dry_run {
-            let prompt = format!("Delete component {}? [y/N] ", self.component_id);
-            let dry_run_message = format!("Would delete component {}.", self.component_id);
+            // Read the component first, so the prompt and the dry run name it
+            // and a missing ID fails here (rust-works/jiraiya#490).
+            let target = client.component_delete_target(&self.component_id).await?;
+            let prompt = format!("Delete {target}? [y/N] ");
+            let dry_run_message = format!("Would delete {target}.");
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
                     prompt: &prompt,
@@ -296,9 +300,23 @@ mod tests {
             .contains("Deleted component 10000."));
     }
 
+    /// A server whose component 10000 is "Backend" in PROJ, for the read a
+    /// delete's prompt and dry run make (rust-works/jiraiya#490).
+    async fn server_with_component() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/3/component/10000",
+            serde_json::json!({"id": "10000", "name": "Backend", "project": "PROJ"}),
+        )
+        .await;
+        server
+    }
+
     #[tokio::test]
-    async fn delete_component_dry_run_makes_no_api_call() {
-        let client = mock_client("http://127.0.0.1:1");
+    async fn delete_component_dry_run_names_the_component_and_deletes_nothing() {
+        let server = server_with_component().await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteCommand {
             component_id: "10000".to_string(),
             move_issues_to: None,
@@ -311,8 +329,35 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would delete component 10000."));
-        assert!(!out.contains("Deleted component"));
+        assert_eq!(out, "Would delete component 10000 (Backend in PROJ).\n");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// rust-works/jiraiya#490: a component that does not exist fails before
+    /// the prompt.
+    #[tokio::test]
+    async fn delete_component_of_a_missing_id_fails_before_asking() {
+        let server = wiremock::MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let cmd = DeleteCommand {
+            component_id: "99999".to_string(),
+            move_issues_to: None,
+            force: false,
+            dry_run: false,
+        };
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        let err = cmd
+            .execute_with_io(&client, &mut input, &mut output)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Component 99999 does not exist"),
+            "{err}"
+        );
+        assert!(output.is_empty(), "asked anyway");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     // ── execute() end-to-end (drives create_client + the API call) ──
@@ -426,7 +471,7 @@ mod tests {
     /// `--force` tests skip the guard block entirely.
     #[tokio::test]
     async fn delete_component_prompt_yes_calls_delete() {
-        let server = wiremock::MockServer::start().await;
+        let server = server_with_component().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/rest/api/3/component/10000"))
             .respond_with(wiremock::ResponseTemplate::new(204))
@@ -447,7 +492,7 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Delete component 10000?"));
+        assert!(out.contains("Delete component 10000 (Backend in PROJ)? [y/N] "));
         assert!(out.contains("Deleted component 10000."));
     }
 
@@ -456,7 +501,8 @@ mod tests {
     #[tokio::test]
     async fn delete_component_dry_run_propagates_guard_error() {
         use crate::test_support::failing_io::FailingWriter;
-        let client = mock_client("http://127.0.0.1:1");
+        let server = server_with_component().await;
+        let client = mock_client(&server.uri());
         let cmd = DeleteCommand {
             component_id: "10000".to_string(),
             move_issues_to: None,

@@ -689,6 +689,11 @@ impl DeleteCommand {
         let summary = if self.write.force && !self.write.dry_run {
             format!("permanently delete {selected} ({})", describe_keys(&keys))
         } else {
+            // Keys Jira does not know would be named as if they were to go
+            // (rust-works/jiraiya#490); a query only returns issues that exist.
+            if !self.selection.keys.is_empty() {
+                client.check_bulk_delete_keys(&keys).await?;
+            }
             let subtasks = client.bulk_delete_subtasks(&keys).await?;
             format!(
                 "permanently delete {}",
@@ -986,6 +991,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::atlassian::jira_bulk::BulkTransitionOption;
     use crate::test_support::failing_io::{assert_every_write_failure_propagates, FailingWriter};
+    use crate::test_support::mount_bulk_delete_keys;
     use std::io::Cursor;
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2148,6 +2154,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn delete_prompt_counts_and_names_the_issues_and_their_subtasks_and_cancels() {
         let server = MockServer::start().await;
+        mount_bulk_delete_keys(&server, &["P-1", "Q-1"], &["P-1", "Q-1"]).await;
         mount_subtasks(&server, &["P-1", "Q-1"], &["P-2", "P-3", "Q-2"]).await;
         refuse_writes(&server).await;
         let client = mock_client(&server.uri());
@@ -2164,6 +2171,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn delete_stops_before_the_prompt_when_the_subtask_search_fails() {
         let server = MockServer::start().await;
+        mount_bulk_delete_keys(&server, &["P-1", "Q-1"], &["P-1", "Q-1"]).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/search/jql"))
             .respond_with(ResponseTemplate::new(400))
@@ -2184,6 +2192,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn delete_without_an_answer_fails_and_sends_nothing() {
         let server = MockServer::start().await;
+        mount_bulk_delete_keys(&server, &["P-1", "Q-1"], &["P-1", "Q-1"]).await;
         mount_subtasks(&server, &["P-1", "Q-1"], &[]).await;
         refuse_writes(&server).await;
         let client = mock_client(&server.uri());
@@ -2193,6 +2202,50 @@ pub(crate) mod tests {
             result.unwrap_err().to_string().contains("Not confirmed"),
             "an unanswered prompt must not delete"
         );
+    }
+
+    /// rust-works/jiraiya#490: a key Jira does not know is refused, named,
+    /// before the prompt and in a dry run, and nothing is sent.
+    #[tokio::test]
+    async fn delete_refuses_keys_that_name_no_issue() {
+        for dry_run in [false, true] {
+            let server = MockServer::start().await;
+            mount_bulk_delete_keys(&server, &["P-1", "Q-1"], &["P-1"]).await;
+            refuse_writes(&server).await;
+            let client = mock_client(&server.uri());
+            let cmd = delete_cmd(BulkWriteArgs {
+                dry_run,
+                ..BulkWriteArgs::default()
+            });
+            let (result, out) = run_with_input(&cmd, &client, b"y\n").await;
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Q-1 does not exist, or you cannot see it, so nothing was deleted"
+            );
+            assert!(out.is_empty(), "{out}");
+        }
+    }
+
+    /// `--force` alone skips the look-up, as it skips the sub-task search.
+    #[tokio::test]
+    async fn a_forced_delete_does_not_look_the_keys_up() {
+        let server = MockServer::start().await;
+        refuse_searches(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = delete_cmd(BulkWriteArgs {
+            force: true,
+            ..BulkWriteArgs::default()
+        });
+        let (result, _) = run_with_input(&cmd, &client, b"").await;
+        result.unwrap();
     }
 
     #[tokio::test]
@@ -2210,6 +2263,7 @@ pub(crate) mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        mount_bulk_delete_keys(&server, &["P-1", "Q-1"], &["P-1", "Q-1"]).await;
         mount_subtasks(&server, &["P-1", "Q-1"], &[]).await;
         let client = mock_client(&server.uri());
         let cmd = delete_cmd(BulkWriteArgs::default());
