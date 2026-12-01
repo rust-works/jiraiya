@@ -143,9 +143,14 @@ Data is left as it is, so that what you save or pipe is what the site holds:
 | `jiraiya log --format json` and `full`                   | As `-o json`                                                          |
 | MCP tool results and resources                           | As-is: they go to a program, not a terminal                           |
 
-The one exception to the last row is the short name a delete or removal gives its
-target, such as `version 10001 (1.0)`, which MCP dry runs share with the command
-line: it is kept to one line there too.
+Two MCP results share their wording with the command line, so they are sanitised
+too: the short name a dry run gives the target of a delete or removal, such as
+`version 10001 (1.0)`, and `log_search` in its `oneline` format.
+
+In a dry run, the JSON of a request or document shows DEL, C1 and bidirectional
+characters as `\u` escapes rather than leaving them out, so it is still the JSON
+that would be sent. In a view of labelled lines, such as `jira version show`, the
+later lines of a long value are indented under it.
 
 `jiraiya jira read` and `jiraiya confluence read` therefore print a document with
 whatever it holds. For content you do not trust, save it with `--out-file` and
