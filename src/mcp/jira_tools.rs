@@ -22,12 +22,13 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use super::catalogue_cache::CatalogueCache;
-use super::dry_run::dry_run_request_yaml;
+use super::dry_run::{dry_run_outcome_yaml, dry_run_request_yaml};
 use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::server::JiraiyaServer;
 use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::{board_types, AtlassianClient};
+use crate::atlassian::delete_target::capitalised;
 use crate::atlassian::error::with_subtask_delete_hint;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_label::{
@@ -1446,11 +1447,16 @@ pub(crate) async fn link_remove_yaml(
     dry_run: bool,
 ) -> Result<String> {
     if dry_run {
-        // A dry-run only previews the request, so it neither mutates nor
-        // requires the destructive `confirm` guard.
-        return dry_run_request_yaml(
+        // A dry run previews the request, so it neither mutates nor needs
+        // the destructive `confirm` guard. It reads the link to name it, and
+        // fails on one that does not exist (rust-works/jiraiya#490).
+        let path =
+            client.jira_api_path(&format!("issueLink/{}", path_segment("link ID", link_id)?));
+        let target = client.issue_link_delete_target(link_id).await?;
+        return dry_run_outcome_yaml(
+            format!("{} would be removed.", capitalised(&target)),
             "DELETE",
-            client.jira_api_path(&format!("issueLink/{}", path_segment("link ID", link_id)?)),
+            path,
             None,
         );
     }
@@ -1576,13 +1582,18 @@ pub(crate) async fn link_remote_delete_yaml(
     dry_run: bool,
 ) -> Result<String> {
     if dry_run {
-        return dry_run_request_yaml(
+        // The dry run reads the link to name it, and fails on one that does
+        // not exist (rust-works/jiraiya#490).
+        let path = client.jira_api_path(&format!(
+            "issue/{}/remotelink/{}",
+            path_segment("issue key", key)?,
+            path_segment("remote link ID", link_id)?
+        ));
+        let target = client.remote_link_delete_target(key, link_id).await?;
+        return dry_run_outcome_yaml(
+            format!("{} would be deleted.", capitalised(&target)),
             "DELETE",
-            client.jira_api_path(&format!(
-                "issue/{}/remotelink/{}",
-                path_segment("issue key", key)?,
-                path_segment("remote link ID", link_id)?
-            )),
+            path,
             None,
         );
     }
@@ -3760,9 +3771,10 @@ impl JiraiyaServer {
                        `jira_read` to discover IDs). Destructive operation: callers \
                        must explicitly pass `confirm: true` for the removal to proceed; \
                        otherwise the tool refuses with an error. Returns YAML \
-                       `{status: ok}`. Set `dry_run: true` to preview the request that would be \
-                       sent (method, path) without removing the link — no `confirm` needed for a \
-                       dry-run. Mirrors `jiraiya jira link remove`.",
+                       `{status: ok}`. Set `dry_run: true` to read the link and preview the \
+                       request that would be sent (`outcome` naming the link, method, path) \
+                       without removing it; a link that does not exist fails the dry run. No \
+                       `confirm` needed for a dry-run. Mirrors `jiraiya jira link remove`.",
         annotations(
             title = "Remove Jira issue link",
             read_only_hint = false,
@@ -3858,9 +3870,10 @@ impl JiraiyaServer {
         description = "Delete a remote (external URL) link from a JIRA issue (by `key` + \
                        `link_id` from `jira_link_remote_list`). Irreversible: pass \
                        `confirm: true` to authorise — without it the tool refuses and makes no \
-                       API call. Set `dry_run: true` to preview the request without deleting \
-                       (and without requiring `confirm`). Returns YAML `{status: ok}`. Mirrors \
-                       `jiraiya jira link remote delete`.",
+                       API call. Set `dry_run: true` to read the link and preview the request \
+                       (`outcome` naming the link, method, path) without deleting it, and without \
+                       requiring `confirm`; a link that does not exist fails the dry run. Returns \
+                       YAML `{status: ok}`. Mirrors `jiraiya jira link remote delete`.",
         annotations(
             title = "Delete Jira remote link",
             read_only_hint = false,
@@ -7205,13 +7218,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn link_remote_delete_yaml_dry_run_previews_without_confirm_or_api() {
-        let client = mock_client("http://127.0.0.1:1");
+    async fn link_remote_delete_yaml_dry_run_names_the_link_without_confirm() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/3/issue/PROJ-1/remotelink/10010",
+            serde_json::json!({"id": 10010, "object": {"url": "https://example.com", "title": "Design doc"}}),
+        )
+        .await;
+        let client = mock_client(&server.uri());
         let yaml = link_remote_delete_yaml(&client, "PROJ-1", "10010", false, true)
             .await
             .unwrap();
-        assert!(yaml.contains("DELETE"));
-        assert!(yaml.contains("/rest/api/3/issue/PROJ-1/remotelink/10010"));
+        assert_eq!(
+            yaml,
+            "dry_run: true\n\
+             outcome: Remote link 10010 on PROJ-1 (Design doc) would be deleted.\n\
+             method: DELETE\n\
+             path: /rest/api/3/issue/PROJ-1/remotelink/10010\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// rust-works/jiraiya#490: the dry runs of both link removals fail on a
+    /// link that does not exist, with a refusal that does not ask for
+    /// `confirm`, and send nothing but the read.
+    #[tokio::test]
+    async fn link_dry_runs_refuse_a_missing_link() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let err = link_remote_delete_yaml(&client, "PROJ-1", "99999", false, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Remote link 99999 on PROJ-1 does not exist"),
+            "{err}"
+        );
+        let err = link_remove_yaml(&client, "99999", false, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("Link 99999 does not exist"), "{err}");
+        assert!(!err.contains("confirm"), "{err}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
@@ -7412,15 +7462,32 @@ mod tests {
 
     #[tokio::test]
     async fn link_remove_yaml_dry_run_previews_without_confirm_or_api() {
-        let client = mock_client("http://127.0.0.1:1");
+        let server = MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/3/issueLink/12345",
+            serde_json::json!({
+                "id": "12345",
+                "type": {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"},
+                "inwardIssue": {"key": "PROJ-1"},
+                "outwardIssue": {"key": "PROJ-2"}
+            }),
+        )
+        .await;
+        let client = mock_client(&server.uri());
         // `confirm = false`: a dry-run neither requires the destructive guard
-        // nor performs the DELETE.
+        // nor performs the DELETE; it reads the link to name it.
         let yaml = link_remove_yaml(&client, "12345", false, true)
             .await
             .unwrap();
-        assert!(yaml.contains("dry_run: true"));
-        assert!(yaml.contains("method: DELETE"));
-        assert!(yaml.contains("path: /rest/api/3/issueLink/12345"));
+        assert_eq!(
+            yaml,
+            "dry_run: true\n\
+             outcome: Link 12345 (PROJ-1 blocks PROJ-2) would be removed.\n\
+             method: DELETE\n\
+             path: /rest/api/3/issueLink/12345\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
