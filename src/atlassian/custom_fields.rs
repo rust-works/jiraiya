@@ -16,7 +16,8 @@ use crate::atlassian::account_id::{is_account_id, not_an_account_id, ACCOUNT_ID_
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::document::CustomFieldSection;
-use crate::atlassian::jira_bulk_edit::pick_option;
+use crate::atlassian::jira_bulk::BulkFieldOption;
+use crate::atlassian::jira_bulk_edit::{pick_option, pick_option_by_name};
 use crate::atlassian::jira_label::check_label;
 use crate::atlassian::jira_types::{EditMeta, EditMetaField};
 
@@ -525,10 +526,11 @@ fn named_list_value(
 /// mapping with both is what a read gives (an older read: the whole object):
 /// its `name` decides when the screen lists that name, so an edited name, or a
 /// document read in another project, names the one meant; otherwise its `id`
-/// does, as for one renamed since the read. A name the screen does not list is
-/// refused, naming those it does, as is a name two of them share. An all-digit
-/// ID it does not list is sent as written, for Jira to judge: the meta can
-/// leave out archived versions.
+/// does, as for one renamed since the read. A mapping with a `name` alone is
+/// looked up by name only. A name the screen does not list is refused, naming
+/// those it does, as is a name two of them share. Text, a number or an `id`
+/// that is all digits and not listed is sent as an ID, for Jira to judge: the
+/// meta can leave out archived versions.
 fn named_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
@@ -545,20 +547,21 @@ fn named_value(
     let given = match value {
         Y::Mapping(mapping) => {
             let entry = |key: &str| mapping.get(key).and_then(text).filter(|s| !s.is_empty());
-            match (entry("id"), entry("name")) {
+            return match (entry("id"), entry("name")) {
                 (Some(by_id), Some(name)) => {
-                    return match pick_option(&name, &field.allowed_options) {
+                    match pick_option_by_name(&name, &field.allowed_options) {
                         Ok(found) => Ok(serde_json::json!({ "id": found })),
                         Err(_) => listed_id(&by_id, field, id, named),
-                    };
+                    }
                 }
-                (Some(given), None) | (None, Some(given)) => given,
+                (Some(by_id), None) => listed_id(&by_id, field, id, named),
+                (None, Some(name)) => looked_up(&name, field, id, named, pick_option_by_name),
                 (None, None) => bail!(
                     "expected a {noun}'s name or ID, or a mapping with an `id` or a `name`, \
                      for {noun} field '{}'",
                     field.name
                 ),
-            }
+            };
         }
         other => text(other).ok_or_else(|| {
             anyhow!(
@@ -578,13 +581,28 @@ fn listed_id(
     id: &str,
     named: Named,
 ) -> Result<serde_json::Value> {
-    let noun = named.noun();
-    let options = &field.allowed_options;
     let digits = given.bytes().all(|b| b.is_ascii_digit());
-    let listed = options.iter().any(|o| o.id == given || o.name == given);
+    let listed = field
+        .allowed_options
+        .iter()
+        .any(|o| o.id == given || o.name == given);
     if digits && !listed {
         return Ok(serde_json::json!({ "id": given }));
     }
+    looked_up(given, field, id, named, pick_option)
+}
+
+/// `{"id": ...}` for the component or version `pick` finds for `given` among
+/// those the screen lists.
+fn looked_up(
+    given: &str,
+    field: &EditMetaField,
+    id: &str,
+    named: Named,
+    pick: fn(&str, &[BulkFieldOption]) -> Result<String>,
+) -> Result<serde_json::Value> {
+    let noun = named.noun();
+    let options = &field.allowed_options;
     if options.is_empty() {
         bail!(
             "Field '{}' ({id}): the screen lists no {noun}s for it, so give the {noun}'s \
@@ -592,7 +610,7 @@ fn listed_id(
             field.name
         );
     }
-    let found = pick_option(given, options)
+    let found = pick(given, options)
         .with_context(|| format!("Field '{}' ({id}) takes one of its {noun}s", field.name))?;
     Ok(serde_json::json!({ "id": found }))
 }
@@ -1178,7 +1196,6 @@ pub fn merge_set_field_overrides(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::atlassian::jira_bulk::BulkFieldOption;
     use crate::atlassian::jira_types::{EditMetaField, EditMetaSchema};
 
     fn meta(entries: &[(&str, &str, &str, Option<&str>)]) -> EditMeta {
@@ -3526,6 +3543,35 @@ content:
                 "the screen lists no components for it, so give the component's numeric ID in \
                  place of \"Backend\""
             ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_mapping_s_name_is_never_taken_for_an_id() {
+        let meta = components_meta(&[("20", "Backend"), ("21", "2024")]);
+        let ids = |yaml: &str| resolve_components(&meta, yaml).unwrap();
+        // A name of digits only is looked up as a name.
+        assert_eq!(ids("[{name: '2024'}]"), serde_json::json!([{"id": "21"}]));
+        // Neither an unlisted one nor one that is another's ID is sent as an
+        // ID, as text of that shape would be.
+        for name in ["2025", "20"] {
+            let err = resolve_components(&meta, &format!("[{{name: '{name}'}}]")).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(&format!("\"{name}\" is not one of its options")),
+                "{err:#}"
+            );
+        }
+        assert_eq!(ids("['2025']"), serde_json::json!([{"id": "2025"}]));
+        // Beside an ID, an unlisted name leaves the ID.
+        assert_eq!(
+            ids("[{name: '20', id: '9000'}]"),
+            serde_json::json!([{"id": "9000"}])
+        );
+        // A screen that lists nothing cannot look a name up.
+        let err = resolve_components(&components_meta(&[]), "[{name: '2024'}]").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the screen lists no components for it"),
             "{err:#}"
         );
     }

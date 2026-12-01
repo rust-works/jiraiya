@@ -1009,8 +1009,9 @@ pub(crate) fn is_adf_document(value: &serde_json::Value) -> bool {
 /// - Issue objects (a parent or another issue-link value) collapse to their
 ///   `key`, the form a write takes.
 /// - Arrays recurse per element, dropping null/unknown entries.
-/// - A component or version in an array collapses to its name, or, when it is
-///   an archived version, to `{name, id}`; see [`NamedItem`].
+/// - A component or version in an array collapses to its name, or to
+///   `{name, id}` for an archived version and `{name}` for a name of digits
+///   only; see [`NamedItem`].
 /// - Primitives (bool/number/string) pass through unchanged.
 /// - Unknown objects pass through as a structured YAML mapping.
 /// - Null returns `None`.
@@ -1100,14 +1101,18 @@ impl<'a> NamedItem<'a> {
 
     /// The item as a document lists it: its name. An archived version keeps
     /// its ID beside the name, since a screen that leaves it out of those it
-    /// offers cannot look the name up.
+    /// offers cannot look the name up. A name of digits only is written as
+    /// `{name}`, since text of that shape is taken for an ID.
     fn to_document(self) -> serde_norway::Value {
-        if !self.archived {
+        let digits = self.name.bytes().all(|b| b.is_ascii_digit());
+        if !self.archived && !digits {
             return self.name.into();
         }
         let mut item = serde_norway::Mapping::new();
         item.insert("name".into(), self.name.into());
-        item.insert("id".into(), self.id.into());
+        if self.archived {
+            item.insert("id".into(), self.id.into());
+        }
         serde_norway::Value::Mapping(item)
     }
 }
@@ -2227,6 +2232,21 @@ mod tests {
         assert_eq!(
             yaml_of(&extract_custom_field_scalar(&value).unwrap()),
             "- name: '0.9'\n  id: '10100'\n- '1.0'\n"
+        );
+    }
+
+    #[test]
+    fn extract_scalar_writes_a_name_of_digits_only_as_a_name() {
+        // As text, `2024` would be taken for an ID where it is not listed.
+        let value = serde_json::json!([
+            {"self": "https://example.atlassian.net/rest/api/3/version/10100", "id": "10100",
+             "name": "2024", "archived": false},
+            {"self": "https://example.atlassian.net/rest/api/3/version/10200", "id": "10200",
+             "name": "2023", "archived": true}
+        ]);
+        assert_eq!(
+            yaml_of(&extract_custom_field_scalar(&value).unwrap()),
+            "- name: '2024'\n- name: '2023'\n  id: '10200'\n"
         );
     }
 
