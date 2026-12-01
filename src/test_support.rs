@@ -787,6 +787,83 @@ pub(crate) async fn assert_other_type_probed(
     );
 }
 
+/// Mocks Confluence's lookup of what content `id` is: `content_type`, or the
+/// 404 for no content.
+pub(crate) async fn mount_content_type(
+    server: &wiremock::MockServer,
+    id: &str,
+    content_type: Option<&str>,
+) {
+    let response = match content_type {
+        Some(content_type) => {
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": id, "type": content_type, "status": "current", "title": "Some content"
+            }))
+        }
+        None => wiremock::ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "statusCode": 404, "message": format!("No content found with id : {id}")
+        })),
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/rest/api/content/{id}"
+        )))
+        .and(wiremock::matchers::query_param("status", "any"))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+/// Mocks Confluence's answers when `id`, content that is neither a page nor a
+/// blog post, is asked for as either, as a test site gave them for a folder:
+/// every read of it 404, and the lookup of its type `content_type`.
+pub(crate) async fn mount_read_as_other_content(
+    server: &wiremock::MockServer,
+    id: &str,
+    content_type: &str,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(format!(
+            r"^/wiki/api/v2/(pages|blogposts|custom-content)/{id}(/.*)?$"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "errors": [{
+                    "status": 404,
+                    "code": "NOT_FOUND",
+                    "title": format!("Cannot find a page with id [{id}]"),
+                    "detail": null
+                }]
+            })),
+        )
+        .mount(server)
+        .await;
+    mount_content_type(server, id, Some(content_type)).await;
+}
+
+/// Asserts that `server` was asked what content `id` is once, last, and that
+/// nothing but reads was sent.
+pub(crate) async fn assert_content_type_looked_up(server: &wiremock::MockServer, id: &str) {
+    let requests: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.url.path()))
+        .collect();
+    let lookup = format!("GET /wiki/rest/api/content/{id}");
+    assert_eq!(requests.last(), Some(&lookup), "{requests:?}");
+    assert_eq!(
+        requests.iter().filter(|r| **r == lookup).count(),
+        1,
+        "{requests:?}"
+    );
+    assert!(
+        requests.iter().all(|r| r.starts_with("GET ")),
+        "{requests:?}"
+    );
+}
+
 /// The issue type ID that [`mount_create_screen`] gives its issue type.
 pub(crate) const CREATE_SCREEN_ISSUE_TYPE_ID: &str = "10001";
 

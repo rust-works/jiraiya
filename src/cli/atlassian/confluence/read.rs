@@ -445,4 +445,40 @@ mod tests {
             assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
     }
+
+    #[tokio::test]
+    async fn a_folders_id_names_the_commands_for_it() {
+        use crate::atlassian::client::AtlassianClient;
+        use crate::test_support::{assert_content_type_looked_up, mount_read_as_other_content};
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            for version in [None, Some(2)] {
+                let server = wiremock::MockServer::start().await;
+                mount_read_as_other_content(&server, "777", "folder").await;
+                let api = ConfluenceApi::new(
+                    AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap(),
+                );
+                let err = run_read_content(
+                    &api,
+                    asked,
+                    "777",
+                    version,
+                    None,
+                    &ContentFormat::Jfm,
+                    &server.uri(),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "777 is a folder, not a {}: use `confluence folder get` for a folder, \
+                         or `confluence children` to list what it holds",
+                        asked.noun()
+                    )
+                );
+                assert!(format!("{err:#}").contains("HTTP 404"), "{err:#}");
+                assert_content_type_looked_up(&server, "777").await;
+            }
+        }
+    }
 }

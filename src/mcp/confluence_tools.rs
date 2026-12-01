@@ -23,8 +23,9 @@ use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{
     former_parent_note, version_restore_path, ConfluenceApi, ContentRemoval, OnReplies,
-    RestrictionSubject, BLOG_FLAG_MCP, DELETE_MCP, LONG_TASK_WAIT_INTERVAL, PUBLISH_MCP, READ_MCP,
-    READ_TO_FILE_MCP, RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
+    RestrictionSubject, ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP,
+    LONG_TASK_WAIT_INTERVAL, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP, RESTORED_PAGE_PLACE,
+    RESTORE_MCP, WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
@@ -2242,8 +2243,11 @@ pub async fn upload_attachment_result(
     minor_edit: bool,
 ) -> Result<String> {
     let path = resolve_local_path(file_path, "file_path")?;
-    let attachment = api
+    let uploaded = api
         .upload_attachment(page_id, &path, filename, comment, minor_edit)
+        .await;
+    let attachment = api
+        .hint_page_or_blog_post(uploaded, page_id, ATTACHMENTS_MCP)
         .await?;
     to_yaml(&attachment)
 }
@@ -2275,7 +2279,10 @@ pub async fn list_attachments_yaml(
     cursor: Option<&str>,
     limit: u32,
 ) -> Result<String> {
-    let page: ConfluenceAttachmentPage = api.list_attachments(page_id, cursor, limit).await?;
+    let listed = api.list_attachments(page_id, cursor, limit).await;
+    let page: ConfluenceAttachmentPage = api
+        .hint_page_or_blog_post(listed, page_id, ATTACHMENTS_MCP)
+        .await?;
     to_yaml(&page)
 }
 
@@ -5526,7 +5533,7 @@ async fn run_confluence_download(
     let download_params = DownloadParams {
         id: params.id,
         blog: params.blog,
-        content_type_hint: BLOG_FLAG_MCP,
+        content_type_hint: DOWNLOAD_MCP,
         space: params.space,
         output_dir: output_dir.clone(),
         format,
@@ -15255,7 +15262,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().starts_with("Page 12345 not found"), "{err}");
-        // The 404 is kept beneath it, and no blog post has the ID either.
+        // The 404 is kept beneath it: no blog post has the ID either, and
+        // the lookup of what it is gets no answer here.
         assert!(format!("{err:#}").contains("HTTP 404"), "{err:#}");
         let requests: Vec<String> = server
             .received_requests()
@@ -15266,7 +15274,11 @@ mod tests {
             .collect();
         assert_eq!(
             requests,
-            ["/wiki/api/v2/pages/12345", "/wiki/api/v2/blogposts/12345"]
+            [
+                "/wiki/api/v2/pages/12345",
+                "/wiki/api/v2/blogposts/12345",
+                "/wiki/rest/api/content/12345"
+            ]
         );
     }
 
@@ -16123,6 +16135,49 @@ mod tests {
                 assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
                 assert_other_type_probed(&server, "777", asked).await;
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_given_a_folders_id_name_the_tools_for_it() {
+        use crate::test_support::{assert_content_type_looked_up, mount_read_as_other_content};
+        let _lock = env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("hello.txt");
+        std::fs::write(&file, "hi").unwrap();
+        let file = file.to_str().unwrap();
+        let page = ConfluenceContentType::Page;
+        let read = "777 is a folder, not a page: use `confluence_folder_get` for a folder, or \
+                    `confluence_children` to list what it holds";
+        let delete = "777 is a folder, not a page: use `confluence_folder_delete` for a folder";
+        let either = "777 is a folder, not a page: use `confluence_folder_get` or \
+                      `confluence_children` for a folder";
+        let attachments = "777 is a folder, not a page or blog post: a folder holds no \
+                           attachments (`confluence_folder_get` shows it)";
+        for (tool, expected) in [
+            ("read", read),
+            ("delete_dry_run", delete),
+            ("delete", delete),
+            ("history", either),
+            ("attachment_list", attachments),
+            ("attachment_upload", attachments),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_read_as_other_content(&server, "777", "folder").await;
+            let _env = EnvGuard::set(&server.uri());
+            let api = phase2d_mock_api(&server);
+            let result = match tool {
+                "read" => read_content(page, "777", ContentFormat::Jfm, None, None).await,
+                "delete_dry_run" => {
+                    delete_or_discard_with(&api, page, "777", false, false, true).await
+                }
+                "delete" => delete_or_discard_with(&api, page, "777", false, false, false).await,
+                "history" => fetch_history_yaml(&api, page, "777", None, 20).await,
+                "attachment_list" => list_attachments_yaml(&api, "777", None, 25).await,
+                _ => upload_attachment_result(&api, "777", file, None, None, false).await,
+            };
+            assert_eq!(result.unwrap_err().to_string(), expected, "{tool}");
+            assert_content_type_looked_up(&server, "777").await;
         }
     }
 

@@ -7,7 +7,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::confluence_api::{
-    ensure_attachment_deletable, AttachmentDeleteTarget, ConfluenceApi,
+    ensure_attachment_deletable, AttachmentDeleteTarget, ConfluenceApi, ATTACHMENTS_CLI,
 };
 use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceAttachmentPage};
 use crate::atlassian::request_url::path_segment;
@@ -159,8 +159,11 @@ async fn run_upload(
     comment: Option<&str>,
     minor_edit: bool,
 ) -> Result<()> {
-    let attachment = api
+    let uploaded = api
         .upload_attachment(page_id, file, filename, comment, minor_edit)
+        .await;
+    let attachment = api
+        .hint_page_or_blog_post(uploaded, page_id, ATTACHMENTS_CLI)
         .await?;
     print_upload_confirmation(&attachment, page_id);
     Ok(())
@@ -219,7 +222,10 @@ async fn run_list(
     limit: u32,
     output: &OutputFormat,
 ) -> Result<()> {
-    let page = api.list_attachments(page_id, cursor, limit).await?;
+    let listed = api.list_attachments(page_id, cursor, limit).await;
+    let page = api
+        .hint_page_or_blog_post(listed, page_id, ATTACHMENTS_CLI)
+        .await?;
     display_attachments(&page, output)
 }
 
@@ -604,6 +610,36 @@ mod tests {
     }
 
     // ── run_upload (wiremock) ─────────────────────────────────
+
+    #[tokio::test]
+    async fn list_and_upload_of_a_folders_id_say_it_holds_no_attachments() {
+        use crate::test_support::{assert_content_type_looked_up, mount_read_as_other_content};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hello.txt");
+        tokio::fs::write(&file, b"hi").await.unwrap();
+        for upload in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            mount_read_as_other_content(&server, "777", "folder").await;
+            let api = ConfluenceApi::new(
+                crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                    .unwrap(),
+            );
+            let result = if upload {
+                run_upload(&api, "777", &file, None, None, false).await
+            } else {
+                run_list(&api, "777", None, 25, &OutputFormat::Table).await
+            };
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "777 is a folder, not a page or blog post: a folder holds no attachments \
+                 (`confluence folder get` shows it)"
+            );
+            // Nothing is uploaded, and neither type is asked for twice.
+            assert_content_type_looked_up(&server, "777").await;
+            assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        }
+    }
 
     #[tokio::test]
     async fn run_upload_success() {

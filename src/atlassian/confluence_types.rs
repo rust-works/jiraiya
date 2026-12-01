@@ -863,6 +863,14 @@ pub(crate) struct ConfluenceSystemInfo {
     pub(crate) default_time_zone: Option<String>,
 }
 
+/// `GET /wiki/rest/api/content/{id}?status=any`, read for what the content is.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceContentTypeResponse {
+    /// `page`, `folder`, `blogpost`, `whiteboard`, ...
+    #[serde(rename = "type")]
+    pub(crate) content_type: String,
+}
+
 /// An entry of a v2 blog post listing.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceBlogPostEntry {
