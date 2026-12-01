@@ -804,7 +804,7 @@ level or an occurrence (counted from 1 in document order) picks one.
 
 | Edit             | What changes                                                                                                                                                                |
 |------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Replace          | The section's body. The heading node is kept, so its anchor and links to it stay valid. A copy of the heading at the top of the new content is dropped.                     |
+| Replace          | The section's body. The heading node is kept, so its anchor and links to it stay valid.                                                                                     |
 | Append           | Blocks added at the end of the section, after any subsections.                                                                                                              |
 | Find and replace | Literal, case-sensitive text in text nodes (code included; link targets, alt text, macro parameters, mentions and emoji excluded), in the whole body or one section's body. |
 
@@ -813,15 +813,18 @@ asked for, and a match must lie within one text node: one that runs across a
 change of formatting (bold, a link, an inline-comment highlight) refuses the
 edit. The new text keeps the marks of the text it replaces, so an inline comment
 on it stays attached, highlighting the new words. A match replaced with nothing
-removes a text node left empty.
+removes a text node left empty. Text replaced in a heading renames the heading,
+which changes its anchor, so the edit warns of it.
 
 The new content of a replace or append is Markdown without frontmatter, or an
-ADF document whose blocks are the content. It is converted alone, which loses
+ADF document whose blocks are the content. A copy of the section's heading at
+its top is dropped, and content that is then empty is refused rather than taken
+as a wish to delete the section's body. It is converted alone, which loses
 nothing: JFM has no reference-style links or footnotes that would need the rest
 of the page. It is refused when it carries a `localId` or `annotation-id` that
-the rest of the body still holds, since two nodes with one id confuse the
-editors, and one comment would highlight two runs of text. The ids of the
-blocks being replaced may come back.
+the rest of the body still holds, or holds twice, since two nodes with one id
+confuse the editors, and one comment would highlight two runs of text. The ids
+of the blocks being replaced may come back.
 
 The edited body is validated and checked as a write's body is: on Confluence,
 for the links Confluence would change and for open inline comments whose

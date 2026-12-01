@@ -685,9 +685,10 @@ and writes it back, so everything outside the edited part keeps its exact ADF:
 inline-comment highlights, macros, `localId`s, and nodes JFM cannot spell.
 
 - `section` and `content` replace the body of the section under a heading. The
-  heading is kept, so links to its anchor still work. A copy of the heading at
-  the top of `content` is dropped. `append: true` adds `content` at the end of
-  the section, after any subsections. A section ends at the next heading of its
+  heading is kept, so links to its anchor still work. `append: true` adds
+  `content` at the end of the section, after any subsections. Either way, a
+  copy of the heading at the top of `content` is dropped, and empty `content`
+  is refused. A section ends at the next heading of its
   level or higher *in the same container*: the body, a layout column, an expand,
   a panel or a table cell.
 - `find` and `replace` replace literal, case-sensitive text in the text of the
@@ -696,12 +697,14 @@ inline-comment highlights, macros, `localId`s, and nodes JFM cannot spell.
   refused, listing each with the heading it is under, unless `all: true` or
   `nth` names the matches to replace. A match that crosses a change of
   formatting (bold, a link, an inline-comment highlight) refuses the whole edit.
+  A replacement in a heading's text renames it, with a warning, since links to
+  its anchor stop working.
 - A heading matches by its text as `confluence_read` or `jira_read` shows it (a
   leading `##` gives the level) or as plain text. A missing heading is refused,
   listing the headings. So is one that matches several headings, listing each;
   `level` or `occurrence` picks one.
 - New content that reuses a `localId` or `annotation-id` the rest of the body
-  holds is refused.
+  holds, or holds one twice, is refused.
 
 The reply is YAML: `edit` (what was done), `target` (the heading, its level,
 its container and the blocks, or the matches), `matches`, `version` (the

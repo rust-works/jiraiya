@@ -1432,18 +1432,21 @@ jiraiya confluence patch 12345678 install.md --section Install --version 7
   its level or higher in the same container: the page, a layout column, an
   expand, a panel or a table cell. Subsections are part of it.
 - The file replaces the section's body; the heading itself is kept, so links to
-  it keep working. A copy of the heading at the top of the file is dropped.
-  `--append` adds the file at the end of the section instead. The file is
-  markdown without frontmatter, or an ADF document with `--format adf`.
+  it keep working. `--append` adds the file at the end of the section instead.
+  The file is markdown without frontmatter, or an ADF document with
+  `--format adf`. A copy of the heading at its top is dropped, and an empty
+  file is refused.
 - A heading that is missing, or that matches more than one heading, is refused,
   listing the candidates. `--level` or `--occurrence` picks one.
 - `--find` and `--replace` replace literal, case-sensitive text, in the text of
   the body (code included; not link targets or macro parameters). More than one
   match is refused, listing them, unless `--all` or `--nth N` is given. A match
   that crosses a change of formatting (bold, a link, an inline-comment
-  highlight) is refused. The new text keeps the formatting of the old.
+  highlight) is refused. The new text keeps the formatting of the old. Text
+  replaced in a heading renames it, with a warning that links to its anchor
+  stop working.
 - New content that reuses a `localId` or `annotation-id` held elsewhere on the
-  page is refused.
+  page, or holds one twice, is refused.
 - The edit is written only if nobody changed the page since it was read.
   `--version N` also refuses a page that has moved on from the version you read.
 - Dropping the highlight of an open inline comment is refused, as `write`
