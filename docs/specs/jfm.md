@@ -775,6 +775,64 @@ The `jira_write` and `confluence_write` MCP tools are stricter: JFM `content`
 that opens with a `---` line is a whole document and is checked as one (see
 below). To write Markdown that starts with a horizontal rule, use `***`.
 
+The content of a section edit (below) takes Markdown alone too, but refuses a
+whole document rather than drop its frontmatter, since a document is a whole
+body, not a section's.
+
+### Section Edits
+
+`confluence patch`, `confluence blog patch` and `jira patch` (the
+`confluence_patch`, `confluence_blog_patch` and `jira_patch` MCP tools) change
+one part of a body in place. The edit is made on the ADF the page or issue has
+now: only the new content is converted from JFM, and every node outside the
+edited part is written back as it was read. Inline-comment `annotation` marks,
+extensions and macros, `localId`s, and nodes JFM cannot hold keep their exact
+ADF, which a read, edit and write of the whole document cannot promise.
+
+A **section** is a heading and the blocks that follow it in the same container,
+up to the next heading of the same or a higher level there, or the end of the
+container. The container is the body itself, a layout column, an expand, a
+panel or a table cell; a section never runs out of the one it starts in.
+Subsections belong to the section.
+
+A heading is named by its text as `read` renders it, without the `#`s, or as
+plain text: marks dropped, and the text of inline code, emoji, mentions and
+statuses kept. Whitespace is collapsed and case matters. A leading `##` and a
+space give the level, so a heading line copied from `read` works. A name that
+matches no heading, or more than one, is refused, listing the candidates; a
+level or an occurrence (counted from 1 in document order) picks one.
+
+| Edit             | What changes                                                                                                                                                                |
+|------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Replace          | The section's body. The heading node is kept, so its anchor and links to it stay valid. A copy of the heading at the top of the new content is dropped.                     |
+| Append           | Blocks added at the end of the section, after any subsections.                                                                                                              |
+| Find and replace | Literal, case-sensitive text in text nodes (code included; link targets, alt text, macro parameters, mentions and emoji excluded), in the whole body or one section's body. |
+
+A find must match exactly once, unless every match or one numbered match is
+asked for, and a match must lie within one text node: one that runs across a
+change of formatting (bold, a link, an inline-comment highlight) refuses the
+edit. The new text keeps the marks of the text it replaces, so an inline comment
+on it stays attached, highlighting the new words. A match replaced with nothing
+removes a text node left empty.
+
+The new content of a replace or append is Markdown without frontmatter, or an
+ADF document whose blocks are the content. It is converted alone, which loses
+nothing: JFM has no reference-style links or footnotes that would need the rest
+of the page. It is refused when it carries a `localId` or `annotation-id` that
+the rest of the body still holds, since two nodes with one id confuse the
+editors, and one comment would highlight two runs of text. The ids of the
+blocks being replaced may come back.
+
+The edited body is validated and checked as a write's body is: on Confluence,
+for the links Confluence would change and for open inline comments whose
+highlight it drops (refused unless detaching is allowed; see
+[Inline Comments](#inline-comments)). As every write does, it gives a task or
+decision whose `localId` is null the id `""`. A Confluence edit is sent on
+condition that the page is still at the version it was read at (see
+[Version Conflicts](#version-conflicts)). Jira has no such condition, so the
+description is read again just before the update and the edit refused if it
+has changed. Only the description is sent.
+
 ## Atlassian Document Format (ADF)
 
 ADF is JIRA's native rich-text format. JFM converts between markdown and
