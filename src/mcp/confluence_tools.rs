@@ -44,6 +44,7 @@ use crate::atlassian::create::{
 use crate::atlassian::document::{
     content_item_to_document, declares_jfm_frontmatter, opens_frontmatter, strip_bom,
 };
+use crate::atlassian::editor_draft::{check_restore_draft, check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{
     audit_inline_comments, check_restore_anchors, check_write_anchors, reanchor_inline_comment,
     OnDetach,
@@ -268,6 +269,12 @@ pub struct ConfluenceWriteParams {
     /// an identical version, and the result says so. Defaults to `false`.
     #[serde(default)]
     pub allow_unchanged: bool,
+    /// Writes even though the page's draft in the Confluence editor differs
+    /// from the page, discarding unpublished changes it may hold. Without it a
+    /// write (and its dry run) to a published page with such a draft is
+    /// refused. Defaults to `false`.
+    #[serde(default)]
+    pub overwrite_editor_draft: bool,
     /// When true, validate, read the page to check the content against it, and
     /// return the would-be request (method, path, body) without updating the
     /// page. Defaults to `false`.
@@ -336,6 +343,12 @@ pub struct ConfluenceRestoreParams {
     /// included. Defaults to `false`.
     #[serde(default)]
     pub detach_comments: bool,
+    /// Restores a `version` even though the page's draft in the Confluence
+    /// editor differs from the page, discarding unpublished changes it may
+    /// hold. Without it such a restore is refused, dry run included. Defaults
+    /// to `false`.
+    #[serde(default)]
+    pub overwrite_editor_draft: bool,
     /// return the would-be request (method, path, body) without restoring
     /// anything, after the checks the restore makes, inline comments
     /// included. Defaults to `false`.
@@ -731,6 +744,12 @@ pub struct ConfluenceCommentReanchorParams {
     /// if out of range.
     #[serde(default)]
     pub match_index: Option<usize>,
+    /// Re-anchors even though the draft in the Confluence editor differs from
+    /// the page or blog post, discarding unpublished changes it may hold.
+    /// Without it such a re-anchor (and its dry run) is refused. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub overwrite_editor_draft: bool,
     /// When true, validate and return what would change without writing the
     /// page or blog post. Defaults to `false`.
     #[serde(default)]
@@ -1864,6 +1883,7 @@ pub async fn set_comment_resolved_result(
 ///
 /// With `dry_run`, the move is computed and validated but the page or blog
 /// post is not written.
+#[allow(clippy::too_many_arguments)]
 pub async fn reanchor_comment_result(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
@@ -1871,6 +1891,7 @@ pub async fn reanchor_comment_result(
     comment_id: &str,
     anchor_text: &str,
     match_index: Option<usize>,
+    overwrite_editor_draft: bool,
     dry_run: bool,
 ) -> Result<String> {
     let outcome = reanchor_inline_comment(
@@ -1880,6 +1901,7 @@ pub async fn reanchor_comment_result(
         comment_id,
         anchor_text,
         match_index,
+        on_editor_draft(overwrite_editor_draft),
         dry_run,
     )
     .await;
@@ -2648,6 +2670,10 @@ impl JiraiyaServer {
                        dry run included, unless `unlink_media: true`: Confluence would store each \
                        as `UNKNOWN_ATTACHMENT`, so restoring the attachment would no longer bring \
                        it back. \
+                       Confluence overwrites the page's draft in its editor with what is written: \
+                       a write to a published page whose draft differs from it, and may hold \
+                       unpublished changes, is refused, dry run included, unless \
+                       `overwrite_editor_draft: true`. Ask the user before setting that. \
                        JFM is GitHub-style markdown, NOT Confluence wiki markup — see resource \
                        `jiraiya://specs/jfm` for syntax. \
                        Provide the body as `content` (inline) OR `content_path` (a filesystem \
@@ -2701,6 +2727,7 @@ impl JiraiyaServer {
                 detach_comments: params.detach_comments,
                 unlink_media: params.unlink_media,
                 allow_unchanged: params.allow_unchanged,
+                overwrite_editor_draft: params.overwrite_editor_draft,
                 dry_run: params.dry_run,
             },
         )
@@ -2802,7 +2829,10 @@ impl JiraiyaServer {
                        detach the comment (it stays open but highlights nothing), so it is \
                        refused, dry run included, unless `detach_comments: true`; the result \
                        then names them, in `warning:` lines (a dry run lists them under its \
-                       YAML's `warnings`). Find \
+                       YAML's `warnings`). Restoring a `version` replaces the body of the page's \
+                       draft in the Confluence editor, so it is also refused, dry run included, \
+                       when that draft differs from the page and may hold unpublished changes, \
+                       unless `overwrite_editor_draft: true` (ask the user first). Find \
                        version numbers with `confluence_history`. Prefer this to reading an old \
                        version and writing it back. Set `dry_run: true` to read the page and \
                        return the request that would be sent (method, path, body) without \
@@ -3632,7 +3662,10 @@ impl JiraiyaServer {
                        block boundary. Operates entirely on ADF — it never round-trips through JFM, \
                        which would discard the annotation marks. A body holding media whose \
                        attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) is refused, as \
-                       writing it back would unlink them. Set `dry_run: true` to validate \
+                       writing it back would unlink them. A published page or blog post whose \
+                       draft in the Confluence editor differs from it, and may hold unpublished \
+                       changes, is refused too unless `overwrite_editor_draft: true` (ask the \
+                       user first). Set `dry_run: true` to validate \
                        and preview the move without writing. Mirrors \
                        `jiraiya confluence comment reanchor`.",
         annotations(
@@ -3656,6 +3689,7 @@ impl JiraiyaServer {
             &params.comment_id,
             &params.anchor_text,
             params.match_index,
+            params.overwrite_editor_draft,
             params.dry_run,
         )
         .await
@@ -4823,6 +4857,16 @@ pub(super) fn confluence_create_dry_run_preview(
     )
 }
 
+/// What a tool does with an editor draft that differs from the content it
+/// changes, as its `overwrite_editor_draft` says.
+pub(super) fn on_editor_draft(overwrite: bool) -> OnEditorDraft {
+    if overwrite {
+        OnEditorDraft::Overwrite
+    } else {
+        OnEditorDraft::Refuse(Some("set `overwrite_editor_draft: true`"))
+    }
+}
+
 /// The switches of a `confluence_write` or `confluence_blog_write` call.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WriteOptions {
@@ -4831,6 +4875,7 @@ pub(super) struct WriteOptions {
     pub(super) detach_comments: bool,
     pub(super) unlink_media: bool,
     pub(super) allow_unchanged: bool,
+    pub(super) overwrite_editor_draft: bool,
     pub(super) dry_run: bool,
 }
 
@@ -4848,6 +4893,7 @@ pub(super) async fn write_content(
         detach_comments,
         unlink_media,
         allow_unchanged,
+        overwrite_editor_draft,
         dry_run,
     } = options;
     let content = parse_page_content(content, format)?;
@@ -4928,6 +4974,9 @@ pub(super) async fn write_content(
     }
     plan.warnings
         .extend(check_write_anchors(&api, id, &current, &adf, on_detach).await?);
+    plan.warnings.extend(
+        check_write_draft(&api, id, &current, on_editor_draft(overwrite_editor_draft)).await?,
+    );
 
     if dry_run {
         let preview = confluence_write_dry_run_preview(
@@ -5197,11 +5246,15 @@ pub(super) fn check_restore_params(
     params: &ConfluenceRestoreParams,
 ) -> Result<()> {
     if params.version.is_none()
-        && (params.message.is_some() || params.restore_title || params.detach_comments)
+        && (params.message.is_some()
+            || params.restore_title
+            || params.detach_comments
+            || params.overwrite_editor_draft)
     {
         anyhow::bail!(
-            "`message`, `restore_title` and `detach_comments` apply only to restoring a \
-             `version`; without one, the {content_type} is restored from the trash"
+            "`message`, `restore_title`, `detach_comments` and `overwrite_editor_draft` apply \
+             only to restoring a `version`; without one, the {content_type} is restored from the \
+             trash"
         );
     }
     Ok(())
@@ -5272,6 +5325,8 @@ pub(super) async fn restore_text(
     };
     let mut warnings: Vec<String> = restore.unchecked.iter().cloned().collect();
     warnings.extend(check_restore_anchors(api, &restore, on_detach).await?);
+    let on_draft = on_editor_draft(params.overwrite_editor_draft);
+    warnings.extend(check_restore_draft(api, &restore, on_draft).await?);
     if params.dry_run {
         // The request names only the version, not the title it brings back.
         // A JSON string is a YAML double-quoted scalar.
@@ -5416,6 +5471,7 @@ mod tests {
                 detach_comments: false,
                 unlink_media: false,
                 allow_unchanged: false,
+                overwrite_editor_draft: false,
                 dry_run,
             },
         )
@@ -8854,6 +8910,7 @@ mod tests {
                 detach_comments: false,
                 unlink_media: false,
                 allow_unchanged: false,
+                overwrite_editor_draft: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("New body".to_string()),
@@ -8910,6 +8967,7 @@ mod tests {
                 detach_comments: false,
                 unlink_media: false,
                 allow_unchanged: false,
+                overwrite_editor_draft: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -8968,6 +9026,7 @@ mod tests {
             detach_comments: false,
             unlink_media,
             allow_unchanged: false,
+            overwrite_editor_draft: false,
             dry_run,
             id: "12345".to_string(),
             content: Some(content.to_string()),
@@ -9113,6 +9172,7 @@ mod tests {
             detach_comments: false,
             unlink_media: false,
             allow_unchanged,
+            overwrite_editor_draft: false,
             dry_run,
             id: "12345".to_string(),
             content: Some(
@@ -9247,6 +9307,7 @@ mod tests {
             detach_comments,
             unlink_media: false,
             allow_unchanged: false,
+            overwrite_editor_draft: false,
             dry_run,
             id: "12345".to_string(),
             content: Some("The rollout plan, rewritten".to_string()),
@@ -9265,6 +9326,62 @@ mod tests {
             .map(|r| format!("{} {}", r.method, r.url.path()))
             .filter(|r| r != "GET /wiki/api/v2/pages/12345" && !r.contains("/spaces/"))
             .collect()
+    }
+
+    /// [`mock_commented_page`], whose draft in the Confluence editor holds an
+    /// unpublished paragraph.
+    async fn mock_edited_page() -> (wiremock::MockServer, EnvGuard) {
+        let (srv, env) = mock_commented_page().await;
+        crate::test_support::mount_editor_draft(
+            &srv,
+            "pages",
+            "12345",
+            "Old",
+            &crate::test_support::paragraph_body("Unpublished."),
+        )
+        .await;
+        (srv, env)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_refuses_unpublished_editor_changes_unless_asked() {
+        // Issue #485.
+        let _lock = env_lock();
+        for dry_run in [false, true] {
+            let (srv, _env) = mock_edited_page().await;
+            let err = make_server()
+                .confluence_write(Parameters(commented_write(true, dry_run)))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message.starts_with(
+                    "Refusing to write page 12345: its draft in the Confluence editor differs"
+                ),
+                "dry run {dry_run}: {err:?}"
+            );
+            assert!(
+                err.message
+                    .ends_with("To write it anyway, set `overwrite_editor_draft: true`"),
+                "{err:?}"
+            );
+            assert!(crate::test_support::put_bodies(&srv).await.is_empty());
+
+            let mut params = commented_write(true, dry_run);
+            params.overwrite_editor_draft = true;
+            let result = make_server()
+                .confluence_write(Parameters(params))
+                .await
+                .unwrap();
+            let text = &result.content[0].as_text().unwrap().text;
+            assert!(
+                text.contains("the draft of page 12345 in the Confluence editor differs"),
+                "dry run {dry_run}: {text}"
+            );
+            assert_eq!(
+                crate::test_support::put_bodies(&srv).await.len(),
+                usize::from(!dry_run)
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9370,6 +9487,7 @@ mod tests {
                 detach_comments: false,
                 unlink_media: false,
                 allow_unchanged: false,
+                overwrite_editor_draft: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("inline".to_string()),
@@ -9394,6 +9512,7 @@ mod tests {
                 detach_comments: false,
                 unlink_media: false,
                 allow_unchanged: false,
+                overwrite_editor_draft: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -9417,6 +9536,7 @@ mod tests {
                 detach_comments: false,
                 unlink_media: false,
                 allow_unchanged: false,
+                overwrite_editor_draft: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
@@ -9440,6 +9560,7 @@ mod tests {
                 detach_comments: false,
                 unlink_media: false,
                 allow_unchanged: false,
+                overwrite_editor_draft: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
@@ -12702,12 +12823,68 @@ mod tests {
             "ic1",
             "fresh anchor",
             None,
+            false,
             true,
         )
         .await
         .unwrap();
         assert!(yaml.contains("dry_run: true"), "got: {yaml}");
         assert!(yaml.contains("fresh anchor"), "got: {yaml}");
+    }
+
+    #[tokio::test]
+    async fn reanchor_comment_result_refuses_unpublished_editor_changes_unless_asked() {
+        // Issue #485.
+        for dry_run in [true, false] {
+            let server = wiremock::MockServer::start().await;
+            mock_page_with_anchor(&server, "12345", "fresh anchor").await;
+            mock_inline_comment_ic1(&server, "12345").await;
+            crate::test_support::mount_editor_draft(
+                &server,
+                "pages",
+                "12345",
+                "Unpublished title",
+                &crate::test_support::paragraph_body("fresh anchor"),
+            )
+            .await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+                )
+                .mount(&server)
+                .await;
+            let reanchor = |overwrite| {
+                let api = phase2d_mock_api(&server);
+                async move {
+                    reanchor_comment_result(
+                        &api,
+                        ConfluenceContentType::Page,
+                        "12345",
+                        "ic1",
+                        "fresh anchor",
+                        None,
+                        overwrite,
+                        dry_run,
+                    )
+                    .await
+                }
+            };
+            let error = reanchor(false).await.unwrap_err().to_string();
+            assert!(
+                error.ends_with("To write it anyway, set `overwrite_editor_draft: true`"),
+                "dry run {dry_run}: {error}"
+            );
+            assert!(crate::test_support::put_bodies(&server).await.is_empty());
+
+            let yaml = reanchor(true).await.unwrap();
+            assert!(yaml.contains("warnings:"), "{yaml}");
+            assert!(yaml.contains("Unpublished title"), "{yaml}");
+            assert_eq!(
+                crate::test_support::put_bodies(&server).await.len(),
+                usize::from(!dry_run)
+            );
+        }
     }
 
     #[tokio::test]
@@ -12729,6 +12906,7 @@ mod tests {
             "ic1",
             "fresh anchor",
             None,
+            false,
             false,
         )
         .await
@@ -12841,6 +13019,7 @@ mod tests {
                 comment_id: "ic1".to_string(),
                 anchor_text: "fresh anchor".to_string(),
                 match_index: None,
+                overwrite_editor_draft: false,
                 dry_run: false,
             }))
             .await
@@ -12881,6 +13060,7 @@ mod tests {
                 comment_id: "ic1".to_string(),
                 anchor_text: "fresh anchor".to_string(),
                 match_index: None,
+                overwrite_editor_draft: false,
                 dry_run: true,
             }))
             .await
@@ -12900,6 +13080,7 @@ mod tests {
                 comment_id: "ic1".to_string(),
                 anchor_text: "fresh anchor".to_string(),
                 match_index: None,
+                overwrite_editor_draft: false,
                 dry_run: true,
             }))
             .await;
@@ -13838,6 +14019,7 @@ mod tests {
             message: None,
             restore_title: false,
             detach_comments: false,
+            overwrite_editor_draft: false,
             dry_run,
         }
     }
@@ -14327,6 +14509,63 @@ mod tests {
             gets.contains(&"/wiki/api/v2/pages/12345/inline-comments".to_string()),
             "{gets:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn restore_text_refuses_a_version_over_unpublished_editor_changes() {
+        // Issue #485.
+        let server = lifecycle_server("current").await;
+        crate::test_support::mount_editor_draft(
+            &server,
+            "pages",
+            "12345",
+            "Plan",
+            &crate::test_support::paragraph_body("Unpublished."),
+        )
+        .await;
+        let api = phase2d_mock_api(&server);
+        for dry_run in [true, false] {
+            let error = restore_text(
+                &api,
+                ConfluenceContentType::Page,
+                &restore_params(Some(2), dry_run),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.starts_with("Refusing to restore version 2 of page 12345: its draft"),
+                "{error}"
+            );
+            assert!(
+                error.ends_with("To restore it anyway, set `overwrite_editor_draft: true`"),
+                "{error}"
+            );
+
+            let mut params = restore_params(Some(2), dry_run);
+            params.overwrite_editor_draft = true;
+            let text = restore_text(&api, ConfluenceContentType::Page, &params)
+                .await
+                .unwrap();
+            assert!(
+                text.contains("the restore can discard unpublished changes"),
+                "dry run {dry_run}: {text}"
+            );
+        }
+        // Only the forced restore that was not a dry run was sent.
+        assert_eq!(received_with(&server, "POST").await.len(), 1);
+    }
+
+    #[test]
+    fn overwrite_editor_draft_applies_only_to_restoring_a_version() {
+        let mut params = restore_params(None, true);
+        params.overwrite_editor_draft = true;
+        let error = check_restore_params(ConfluenceContentType::Page, &params)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`overwrite_editor_draft` apply"), "{error}");
+        params.version = Some(2);
+        check_restore_params(ConfluenceContentType::Page, &params).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -15492,8 +15731,10 @@ mod tests {
                     "audit" => audit_comments_yaml(&api, asked, "777").await,
                     _ => {
                         let dry_run = tool == "reanchor_dry_run";
-                        reanchor_comment_result(&api, asked, "777", "ic1", "text", None, dry_run)
-                            .await
+                        reanchor_comment_result(
+                            &api, asked, "777", "ic1", "text", None, false, dry_run,
+                        )
+                        .await
                     }
                 };
                 assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
@@ -15547,6 +15788,7 @@ mod tests {
                                 detach_comments: false,
                                 unlink_media: false,
                                 allow_unchanged: false,
+                                overwrite_editor_draft: false,
                                 dry_run: tool == "write_dry_run",
                             },
                         )

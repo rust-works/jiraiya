@@ -1,0 +1,650 @@
+//! Guards a change to a published page or blog post against losing what its
+//! draft in the Confluence editor holds (rust-works/jiraiya#485).
+//!
+//! Confluence overwrites that draft with content written through the API. A
+//! version restore replaces its body at once. A write replaces its title, and
+//! merges or replaces its body: the first write after an edit in the editor
+//! was seen to merge it, and the next one to replace it, losing the edit. As
+//! the API does not say which a write will do, any change to a published page
+//! or blog post whose draft says something else is refused unless the caller
+//! allows it.
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+
+use crate::atlassian::adf_compare::same_draft_body;
+use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
+use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, VersionRestore};
+
+/// The draft of a published page or blog post in the Confluence editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorDraft {
+    /// Its title.
+    pub title: String,
+    /// Its body, ADF JSON as Confluence sends it; `None` when it has none.
+    pub body: Option<String>,
+}
+
+/// What to do with a change to a page or blog post whose editor draft differs
+/// from it, or cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnEditorDraft {
+    /// Fail. The string, if any, tells the user how to make the change
+    /// regardless.
+    Refuse(Option<&'static str>),
+    /// Make the change, with a warning.
+    Overwrite,
+}
+
+/// The change an editor draft is checked against.
+#[derive(Debug, Clone, Copy)]
+enum DraftChange {
+    /// A write of a new body, title or both.
+    Write,
+    /// A restore of this earlier version.
+    Restore(u32),
+}
+
+impl DraftChange {
+    /// The change as the subject of a sentence.
+    fn subject(self) -> &'static str {
+        match self {
+            Self::Write => "the write",
+            Self::Restore(_) => "the restore",
+        }
+    }
+
+    /// The change as what is refused, for `target`.
+    fn refused(self, target: &str) -> String {
+        match self {
+            Self::Write => format!("Refusing to write {target}"),
+            Self::Restore(version) => {
+                format!("Refusing to restore version {version} of {target}")
+            }
+        }
+    }
+
+    /// What did not happen when the change is refused.
+    fn nothing_done(self) -> &'static str {
+        match self {
+            Self::Write => "Nothing was written",
+            Self::Restore(_) => "Nothing was restored",
+        }
+    }
+
+    /// `. To … anyway, <hint>` for a refusal that can be overridden.
+    fn anyway(self, hint: Option<&str>) -> String {
+        let verb = match self {
+            Self::Write => "write",
+            Self::Restore(_) => "restore",
+        };
+        hint.map(|hint| format!(". To {verb} it anyway, {hint}"))
+            .unwrap_or_default()
+    }
+}
+
+/// The published content a change is about to be made to.
+struct Published<'a> {
+    noun: &'static str,
+    id: &'a str,
+    title: &'a str,
+    body: Option<&'a Value>,
+}
+
+/// Checks a write to `current`, the page or blog post `id` as it was read,
+/// against its draft in the Confluence editor.
+///
+/// A draft page or blog post has no separate editor draft to lose (a write
+/// updates it), so it is not checked, and neither is content without a draft.
+/// Otherwise, when the editor's draft differs from `current` in its title or
+/// its body, apart from what Confluence changes in a draft by itself, the
+/// write is refused unless `on_draft` allows it, in which case the same is
+/// returned as a warning. A draft that cannot be read is treated alike.
+///
+/// Returns the warnings to show with the write.
+pub async fn check_write_draft(
+    api: &dyn AtlassianApi,
+    id: &str,
+    current: &ContentItem,
+    on_draft: OnEditorDraft,
+) -> Result<Vec<String>> {
+    let ContentMetadata::Confluence {
+        content_type,
+        status,
+        ..
+    } = &current.metadata
+    else {
+        return Ok(Vec::new());
+    };
+    if status.as_deref() == Some(PageStatus::Draft.as_str()) {
+        return Ok(Vec::new());
+    }
+    let published = Published {
+        noun: content_type.noun(),
+        id,
+        title: &current.title,
+        body: current.body_adf.as_ref(),
+    };
+    let draft = api.get_editor_draft(id).await;
+    report_draft(&published, draft, DraftChange::Write, on_draft)
+}
+
+/// Checks a planned restore of an earlier version of a page or blog post
+/// against its draft in the Confluence editor, as [`check_write_draft`]
+/// checks a write.
+///
+/// Returns the warnings to show with the restore.
+pub async fn check_restore_draft(
+    api: &ConfluenceApi,
+    restore: &VersionRestore,
+    on_draft: OnEditorDraft,
+) -> Result<Vec<String>> {
+    let content_type: ConfluenceContentType = restore.content_type;
+    let id = restore.page_id.as_str();
+    // A body that is not JSON is left as text, which no draft's body matches.
+    let body = restore
+        .current_body
+        .as_deref()
+        .map(|body| serde_json::from_str(body).unwrap_or_else(|_| Value::from(body)));
+    let published = Published {
+        noun: content_type.noun(),
+        id,
+        title: &restore.title,
+        body: body.as_ref(),
+    };
+    let draft = api.editor_draft_of(content_type, id).await;
+    report_draft(
+        &published,
+        draft,
+        DraftChange::Restore(restore.version),
+        on_draft,
+    )
+}
+
+/// Refuses `change` to `published`, or warns of it, as `on_draft` says, when
+/// `draft`, its editor draft as read, differs from it or was not read.
+fn report_draft(
+    published: &Published<'_>,
+    draft: Result<Option<EditorDraft>>,
+    change: DraftChange,
+    on_draft: OnEditorDraft,
+) -> Result<Vec<String>> {
+    let target = format!("{} {}", published.noun, published.id);
+    let difference = draft.and_then(|draft| match draft {
+        Some(draft) => difference(published, &draft),
+        None => Ok(None),
+    });
+    let difference = match difference {
+        Ok(None) => return Ok(Vec::new()),
+        Ok(Some(difference)) => difference,
+        Err(err) => {
+            return match on_draft {
+                OnEditorDraft::Overwrite => Ok(vec![format!(
+                    "the draft of {target} in the Confluence editor could not be read \
+                     ({err:#}), so {} was not checked for unpublished changes it discards",
+                    change.subject()
+                )]),
+                OnEditorDraft::Refuse(hint) => Err(err.context(format!(
+                    "The draft of {target} in the Confluence editor could not be read to see \
+                     whether it holds unpublished changes. {}{}",
+                    change.nothing_done(),
+                    change.anyway(hint)
+                ))),
+            };
+        }
+    };
+    let differs = format!(
+        "differs from the published {} in {difference}",
+        published.noun
+    );
+    match on_draft {
+        OnEditorDraft::Overwrite => Ok(vec![format!(
+            "the draft of {target} in the Confluence editor {differs}; {} can discard \
+             unpublished changes it holds",
+            change.subject()
+        )]),
+        OnEditorDraft::Refuse(hint) => anyhow::bail!(
+            "{}: its draft in the Confluence editor {differs}, so it may hold unpublished \
+             changes, which {} can discard. {}: publish or discard them in the Confluence \
+             editor first{}",
+            change.refused(&target),
+            change.subject(),
+            change.nothing_done(),
+            change.anyway(hint)
+        ),
+    }
+}
+
+/// How `draft` differs from `published`, as a phrase; `None` when it does not.
+fn difference(published: &Published<'_>, draft: &EditorDraft) -> Result<Option<String>> {
+    let empty = json!({"version": 1, "type": "doc", "content": []});
+    let draft_body = match draft.body.as_deref() {
+        Some(body) => serde_json::from_str(body).context("Failed to parse the draft's ADF")?,
+        None => empty.clone(),
+    };
+    let body_differs = !same_draft_body(
+        published
+            .body
+            .filter(|body| !body.is_null())
+            .unwrap_or(&empty),
+        &draft_body,
+        published.id,
+    );
+    let title = (draft.title != published.title).then(|| format!("its title ({:?})", draft.title));
+    Ok(match (title, body_differs) {
+        (Some(title), true) => Some(format!("{title} and its body")),
+        (Some(title), false) => Some(title),
+        (None, true) => Some("its body".to_string()),
+        (None, false) => None,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::atlassian::client::AtlassianClient;
+    use crate::atlassian::confluence_types::{
+        ConfluenceVersionRestoreParams, ConfluenceVersionRestoreRequest,
+    };
+    use crate::atlassian::jira_api::JiraApi;
+    use crate::test_support::{mount_editor_draft, paragraph_body};
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const REFUSE: OnEditorDraft = OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"));
+
+    fn confluence(server: &MockServer) -> ConfluenceApi {
+        ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "token").unwrap())
+    }
+
+    fn page(status: &str, content_type: ConfluenceContentType) -> ContentItem {
+        ContentItem {
+            id: "12345".to_string(),
+            title: "Plan".to_string(),
+            body_adf: Some(paragraph_body("Published.")),
+            metadata: ContentMetadata::Confluence {
+                content_type,
+                space_key: "ENG".to_string(),
+                status: Some(status.to_string()),
+                version: Some(4),
+                parent_id: None,
+            },
+        }
+    }
+
+    /// Checks a write to published page 12345, whose draft is titled `title`
+    /// and holds the paragraph `text`.
+    async fn check(title: &str, text: &str, on_draft: OnEditorDraft) -> Result<Vec<String>> {
+        let server = MockServer::start().await;
+        mount_editor_draft(&server, "pages", "12345", title, &paragraph_body(text)).await;
+        let confluence = confluence(&server);
+        let api = confluence.content(ConfluenceContentType::Page);
+        check_write_draft(
+            &api,
+            "12345",
+            &page("current", ConfluenceContentType::Page),
+            on_draft,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_draft_that_says_the_same_passes() {
+        let warnings = check("Plan", "Published.", REFUSE).await.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn a_draft_that_differs_is_refused_naming_what_differs() {
+        for (title, text, differs) in [
+            ("Plan", "Pending.", "in its body, so"),
+            ("Plan B", "Published.", "in its title (\"Plan B\"), so"),
+            (
+                "Plan B",
+                "Pending.",
+                "in its title (\"Plan B\") and its body, so",
+            ),
+        ] {
+            let err = check(title, text, REFUSE).await.unwrap_err().to_string();
+            assert!(
+                err.starts_with(
+                    "Refusing to write page 12345: its draft in the Confluence editor differs \
+                     from the published page"
+                ),
+                "{err}"
+            );
+            assert!(err.contains(differs), "{err}");
+            assert!(
+                err.ends_with(
+                    "Nothing was written: publish or discard them in the Confluence editor \
+                     first. To write it anyway, pass --overwrite-editor-draft"
+                ),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_a_hint_offers_no_way_around() {
+        let err = check("Plan", "Pending.", OnEditorDraft::Refuse(None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.ends_with("in the Confluence editor first"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_allowed_difference_is_a_warning() {
+        let warnings = check("Plan", "Pending.", OnEditorDraft::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(
+            warnings,
+            [
+                "the draft of page 12345 in the Confluence editor differs from the published \
+                 page in its body; the write can discard unpublished changes it holds"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_draft_page_is_not_checked_and_sends_no_request() {
+        let server = MockServer::start().await;
+        let confluence = confluence(&server);
+        let api = confluence.content(ConfluenceContentType::Page);
+        let warnings = check_write_draft(
+            &api,
+            "12345",
+            &page("draft", ConfluenceContentType::Page),
+            REFUSE,
+        )
+        .await
+        .unwrap();
+        assert!(warnings.is_empty());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn content_without_a_draft_passes() {
+        // A page published from a draft has none: Confluence answers 404.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("get-draft", "true"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let confluence = confluence(&server);
+        let api = confluence.content(ConfluenceContentType::Page);
+        let warnings = check_write_draft(
+            &api,
+            "12345",
+            &page("current", ConfluenceContentType::Page),
+            REFUSE,
+        )
+        .await
+        .unwrap();
+        assert!(warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_a_draft_passes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "12345", "title": "Other", "status": "current", "spaceId": "1"
+            })))
+            .mount(&server)
+            .await;
+        let confluence = confluence(&server);
+        let api = confluence.content(ConfluenceContentType::Page);
+        let warnings = check_write_draft(
+            &api,
+            "12345",
+            &page("current", ConfluenceContentType::Page),
+            REFUSE,
+        )
+        .await
+        .unwrap();
+        assert!(warnings.is_empty());
+    }
+
+    /// Checks a write to page 12345 whose draft read answers `response`.
+    async fn check_answered(
+        response: ResponseTemplate,
+        on_draft: OnEditorDraft,
+    ) -> Result<Vec<String>> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("get-draft", "true"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let confluence = confluence(&server);
+        let api = confluence.content(ConfluenceContentType::Page);
+        check_write_draft(
+            &api,
+            "12345",
+            &page("current", ConfluenceContentType::Page),
+            on_draft,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_draft_that_cannot_be_read_is_refused_unless_allowed() {
+        let unparsable = ResponseTemplate::new(200).set_body_json(json!({
+            "id": "12345", "title": "Plan", "status": "draft", "spaceId": "1",
+            "body": {"atlas_doc_format": {"value": "not ADF"}}
+        }));
+        for response in [ResponseTemplate::new(403), unparsable] {
+            let err = check_answered(response.clone(), REFUSE).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.starts_with(
+                    "The draft of page 12345 in the Confluence editor could not be read to see \
+                     whether it holds unpublished changes. Nothing was written. To write it \
+                     anyway, pass --overwrite-editor-draft: "
+                ),
+                "{err}"
+            );
+
+            let warnings = check_answered(response, OnEditorDraft::Overwrite)
+                .await
+                .unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert!(
+                warnings[0].contains("so the write was not checked for unpublished changes"),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_draft_with_no_body_matches_an_empty_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/blogposts/12345"))
+            .and(query_param("get-draft", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "12345", "title": "Plan", "status": "draft", "spaceId": "1"
+            })))
+            .mount(&server)
+            .await;
+        let confluence = confluence(&server);
+        let api = confluence.content(ConfluenceContentType::BlogPost);
+        let mut empty = page("current", ConfluenceContentType::BlogPost);
+        empty.body_adf = Some(Value::Null);
+        let warnings = check_write_draft(&api, "12345", &empty, REFUSE)
+            .await
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // The blog post is named as one.
+        let err = check_write_draft(
+            &api,
+            "12345",
+            &page("current", ConfluenceContentType::BlogPost),
+            REFUSE,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with("Refusing to write blog post 12345:"),
+            "{err}"
+        );
+    }
+
+    /// A restore of version 2 of page 12345, titled Plan, whose current body
+    /// is `current_body`.
+    fn restore(current_body: &str) -> VersionRestore {
+        VersionRestore {
+            content_type: ConfluenceContentType::Page,
+            page_id: "12345".to_string(),
+            title: "Plan".to_string(),
+            restored_title: None,
+            current_version: 4,
+            version: 2,
+            unchecked: None,
+            current_body: Some(current_body.to_string()),
+            request: ConfluenceVersionRestoreRequest {
+                operation_key: "restore",
+                params: ConfluenceVersionRestoreParams {
+                    version_number: 2,
+                    message: None,
+                    restore_title: false,
+                },
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restore_over_a_draft_that_differs_is_refused_unless_allowed() {
+        let server = MockServer::start().await;
+        mount_editor_draft(
+            &server,
+            "pages",
+            "12345",
+            "Plan",
+            &paragraph_body("Pending."),
+        )
+        .await;
+        let api = confluence(&server);
+        let restore = restore(&paragraph_body("Published.").to_string());
+
+        let err = check_restore_draft(&api, &restore, REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Refusing to restore version 2 of page 12345: its draft"),
+            "{err}"
+        );
+        assert!(err.contains("which the restore can discard"), "{err}");
+        assert!(
+            err.ends_with("To restore it anyway, pass --overwrite-editor-draft"),
+            "{err}"
+        );
+
+        let warnings = check_restore_draft(&api, &restore, OnEditorDraft::Overwrite)
+            .await
+            .unwrap();
+        assert!(
+            warnings[0].contains("the restore can discard"),
+            "{warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restore_over_a_draft_that_says_the_same_passes() {
+        let server = MockServer::start().await;
+        mount_editor_draft(
+            &server,
+            "pages",
+            "12345",
+            "Plan",
+            &paragraph_body("Published."),
+        )
+        .await;
+        let api = confluence(&server);
+        let published = paragraph_body("Published.").to_string();
+        let warnings = check_restore_draft(&api, &restore(&published), REFUSE)
+            .await
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // A published body that is not ADF matches no draft.
+        let err = check_restore_draft(&api, &restore("not ADF"), REFUSE)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("in its body"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_page_api_reads_the_pages_draft() {
+        let server = MockServer::start().await;
+        mount_editor_draft(
+            &server,
+            "pages",
+            "12345",
+            "Plan",
+            &paragraph_body("Pending."),
+        )
+        .await;
+        let err = check_write_draft(
+            &confluence(&server),
+            "12345",
+            &page("current", ConfluenceContentType::Page),
+            REFUSE,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("in its body"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn jira_content_has_no_editor_draft() {
+        let server = MockServer::start().await;
+        let api = JiraApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "token").unwrap());
+        assert!(api.get_editor_draft("PROJ-1").await.unwrap().is_none());
+        let issue = ContentItem {
+            id: "PROJ-1".to_string(),
+            title: "S".to_string(),
+            body_adf: None,
+            metadata: ContentMetadata::Jira {
+                status: None,
+                issue_type: None,
+                assignee: None,
+                assignee_account_id: None,
+                reporter: None,
+                reporter_account_id: None,
+                priority: None,
+                labels: Vec::new(),
+                parent: None,
+            },
+        };
+        let warnings = check_write_draft(&api, "PROJ-1", &issue, REFUSE)
+            .await
+            .unwrap();
+        assert!(warnings.is_empty());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn server_data_center_is_left_to_refuse_the_write_itself() {
+        let server = MockServer::start().await;
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+        let draft = api
+            .editor_draft_of(ConfluenceContentType::Page, "12345")
+            .await
+            .unwrap();
+        assert!(draft.is_none());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+}

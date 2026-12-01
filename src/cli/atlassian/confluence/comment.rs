@@ -13,12 +13,13 @@ use crate::atlassian::confluence_types::{
     CommentKind, CommentReply, ConfluenceComment, ConfluenceContentType, InlineAnchor,
 };
 use crate::atlassian::convert::adf_to_markdown;
+use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::{
     audit_inline_comments, reanchor_inline_comment, CommentDrift, DriftStatus, ReanchorOutcome,
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
-use crate::cli::atlassian::helpers::{create_client, read_input};
+use crate::cli::atlassian::helpers::{create_client, print_write_warnings, read_input};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::cli::format::write_output;
@@ -402,6 +403,11 @@ async fn run_audit(
 /// Operates entirely on ADF (it never round-trips through JFM, which would
 /// discard the annotation marks the anchor depends on). Destructive — the page
 /// or blog post is updated — so it prompts for confirmation unless `--force`.
+///
+/// A published page or blog post whose draft in the Confluence editor differs
+/// from it, and may hold unpublished changes, is not updated (dry run
+/// included) unless `--overwrite-editor-draft` is given; `--force` does not
+/// skip this check.
 #[derive(Parser)]
 pub struct ReanchorCommand {
     /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
@@ -426,6 +432,12 @@ pub struct ReanchorCommand {
     /// if out of range.
     #[arg(long)]
     pub match_index: Option<usize>,
+
+    /// Re-anchors even though the draft in the Confluence editor differs from
+    /// the page or blog post, discarding unpublished changes it may hold.
+    /// Without it such a re-anchor is refused.
+    #[arg(long)]
+    pub overwrite_editor_draft: bool,
 
     /// Skips the confirmation prompt.
     #[arg(long)]
@@ -455,6 +467,11 @@ impl ReanchorCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         let content_type = ConfluenceContentType::from_blog_flag(self.blog);
+        let on_editor_draft = if self.overwrite_editor_draft {
+            OnEditorDraft::Overwrite
+        } else {
+            OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"))
+        };
         let prompt = format!(
             "Re-anchor inline comment {} on {content_type} {} to {:?}? [y/N] ",
             self.comment, self.id, self.anchor_text
@@ -469,12 +486,14 @@ impl ReanchorCommand {
                 &self.comment,
                 &self.anchor_text,
                 self.match_index,
+                on_editor_draft,
                 true,
             )
             .await;
             let preview = api
                 .hint_content_type(preview, content_type, &self.id, BLOG_FLAG_CLI)
                 .await?;
+            print_write_warnings(&preview.warnings);
             describe_reanchor_preview(content_type, &self.id, &preview)
         } else {
             String::new()
@@ -501,12 +520,14 @@ impl ReanchorCommand {
             &self.comment,
             &self.anchor_text,
             self.match_index,
+            on_editor_draft,
             false,
         )
         .await;
         let outcome = api
             .hint_content_type(outcome, content_type, &self.id, BLOG_FLAG_CLI)
             .await?;
+        print_write_warnings(&outcome.warnings);
         writeln!(
             writer,
             "Re-anchored inline comment {} to {:?}.",
@@ -2643,6 +2664,7 @@ mod tests {
             comment: "ic1".to_string(),
             anchor_text: "the anchor".to_string(),
             match_index: None,
+            overwrite_editor_draft: false,
             force,
             dry_run,
         }
@@ -2724,6 +2746,58 @@ mod tests {
             );
             assert!(!requests.is_empty());
             assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        }
+    }
+
+    /// Runs `command` against the re-anchor fixture with an editor draft that
+    /// holds an unpublished paragraph, returning its result, its output and the
+    /// number of updates it sent.
+    async fn reanchor_over_editor_draft(command: ReanchorCommand) -> (Result<()>, String, usize) {
+        let server = wiremock::MockServer::start().await;
+        mount_reanchor_fixture(&server).await;
+        crate::test_support::mount_editor_draft(
+            &server,
+            "pages",
+            "12345",
+            "Mock",
+            &crate::test_support::paragraph_body("Unpublished."),
+        )
+        .await;
+        let api = mock_api(&server);
+        let mut reader = io::Cursor::new(Vec::new());
+        let mut writer: Vec<u8> = Vec::new();
+        let result = command
+            .execute_with_io(&api, &mut reader, &mut writer)
+            .await;
+        let puts = crate::test_support::put_bodies(&server).await.len();
+        (result, String::from_utf8(writer).unwrap(), puts)
+    }
+
+    #[tokio::test]
+    async fn reanchor_over_unpublished_editor_changes_is_refused_even_with_force() {
+        for dry_run in [false, true] {
+            let (result, out, puts) =
+                reanchor_over_editor_draft(reanchor_command(true, dry_run)).await;
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.ends_with("To write it anyway, pass --overwrite-editor-draft"),
+                "dry run {dry_run}: {error}"
+            );
+            assert!(out.is_empty(), "{out}");
+            assert_eq!(puts, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn reanchor_overwrites_the_editor_draft_when_asked() {
+        for dry_run in [false, true] {
+            let command = ReanchorCommand {
+                overwrite_editor_draft: true,
+                ..reanchor_command(true, dry_run)
+            };
+            let (result, _, puts) = reanchor_over_editor_draft(command).await;
+            result.unwrap();
+            assert_eq!(puts, usize::from(!dry_run), "dry run {dry_run}");
         }
     }
 

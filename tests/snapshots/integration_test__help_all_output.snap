@@ -361,21 +361,22 @@ Arguments:
   [FILE]  File holding the section's new content, JFM without frontmatter (reads from stdin if omitted or "-"). Not read with `--find`
 
 Options:
-      --section <HEADING>  The heading of the section to edit, as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container (the body, a layout column, an expand, a panel or a table cell). Its body is replaced, and the heading kept; with `--find`, only the section's body is searched
-      --level <LEVEL>      The level of the section's heading (1 to 6), to choose among headings of the same text
-      --occurrence <N>     Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
-      --append             Adds the content at the end of the section, after any subsections, instead of replacing its body
-      --find <TEXT>        Replaces this text instead of a section's body. The match is literal and case-sensitive, in the text of the body (code included, but not link targets or macro parameters), and must lie within one run of formatting. The replacement keeps that formatting
-      --replace <TEXT>     The text that replaces `--find`. An empty one deletes the match
-      --all                Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
-      --nth <N>            Replaces only match N of `--find`, counting from 1 in document order
-      --format <FORMAT>    Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
-      --force              Skips the confirmation prompt
-      --dry-run            Shows the section or matches the edit applies to and the change as a diff, without writing
-      --version <N>        The version of the blog post the edit is based on, as `blog read` shows it. The edit is refused when the blog post is at another version
-      --detach-comments    Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
-      --unlink-media       Makes an edit of a blog post holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
-  -h, --help               Print help (see more with '--help')
+      --section <HEADING>       The heading of the section to edit, as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container (the body, a layout column, an expand, a panel or a table cell). Its body is replaced, and the heading kept; with `--find`, only the section's body is searched
+      --level <LEVEL>           The level of the section's heading (1 to 6), to choose among headings of the same text
+      --occurrence <N>          Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
+      --append                  Adds the content at the end of the section, after any subsections, instead of replacing its body
+      --find <TEXT>             Replaces this text instead of a section's body. The match is literal and case-sensitive, in the text of the body (code included, but not link targets or macro parameters), and must lie within one run of formatting. The replacement keeps that formatting
+      --replace <TEXT>          The text that replaces `--find`. An empty one deletes the match
+      --all                     Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
+      --nth <N>                 Replaces only match N of `--find`, counting from 1 in document order
+      --format <FORMAT>         Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
+      --force                   Skips the confirmation prompt
+      --dry-run                 Shows the section or matches the edit applies to and the change as a diff, without writing
+      --version <N>             The version of the blog post the edit is based on, as `blog read` shows it. The edit is refused when the blog post is at another version
+      --detach-comments         Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
+      --unlink-media            Makes an edit of a blog post holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
+      --overwrite-editor-draft  Makes an edit even though the blog post's draft in the Confluence editor differs from it, discarding unpublished changes it may hold. Without it such an edit is refused
+  -h, --help                    Print help (see more with '--help')
 
 
 ================================================================================
@@ -427,13 +428,14 @@ Arguments:
   <ID>  Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL
 
 Options:
-      --version <VERSION>  Restores this earlier version of a published blog post, as a new version, instead of restoring the blog post from the trash
-      --message <MESSAGE>  The message of the new version that `--version` makes
-      --restore-title      Also restores the title the version had (with `--version`). Refused when another blog post of the space published on the same date holds that title now
-      --detach-comments    Restores a version that lacks the highlight of open inline comments, detaching them from the text (with `--version`). Without it such a restore is refused
-      --force              Skips the confirmation prompt
-      --dry-run            Prints what would be restored without restoring it. Reads the blog post, and looks up among the blog posts of its date the title a restore from the trash or `--restore-title` brings back. With `--version`, a blog post with inline-comment highlights also has that version's body read, and its inline comments when the restore changes a highlight
-  -h, --help               Print help (see more with '--help')
+      --version <VERSION>       Restores this earlier version of a published blog post, as a new version, instead of restoring the blog post from the trash
+      --message <MESSAGE>       The message of the new version that `--version` makes
+      --restore-title           Also restores the title the version had (with `--version`). Refused when another blog post of the space published on the same date holds that title now
+      --detach-comments         Restores a version that lacks the highlight of open inline comments, detaching them from the text (with `--version`). Without it such a restore is refused
+      --overwrite-editor-draft  Restores even though the blog post's draft in the Confluence editor differs from it, discarding unpublished changes it may hold (with `--version`). Without it such a restore is refused
+      --force                   Skips the confirmation prompt
+      --dry-run                 Prints what would be restored without restoring it. Reads the blog post, and looks up among the blog posts of its date the title a restore from the trash or `--restore-title` brings back. With `--version`, a blog post with inline-comment highlights also has that version's body read, and its inline comments when the restore changes a highlight
+  -h, --help                    Print help (see more with '--help')
 
 
 ================================================================================
@@ -449,15 +451,16 @@ Arguments:
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
-      --allow-mismatch   Writes a document that describes a page, another blog post or another site, applying only its title and body
-      --ignore-version   Overwrites the blog post even when it has changed since the version the document was read at
-      --detach-comments  Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
-      --unlink-media     Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is refused
-      --allow-unchanged  Writes a new version even when the document has the blog post's own title and body. Without it such a write is skipped
-      --force            Skips the confirmation prompt
-      --dry-run          Shows what would change without writing. Reads the blog post to compare it with the document
-  -h, --help             Print help (see more with '--help')
+      --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
+      --allow-mismatch          Writes a document that describes a page, another blog post or another site, applying only its title and body
+      --ignore-version          Overwrites the blog post even when it has changed since the version the document was read at
+      --detach-comments         Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
+      --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is refused
+      --allow-unchanged         Writes a new version even when the document has the blog post's own title and body. Without it such a write is skipped
+      --overwrite-editor-draft  Writes even though the blog post's draft in the Confluence editor differs from it, discarding unpublished changes it may hold. Without it such a write is refused
+      --force                   Skips the confirmation prompt
+      --dry-run                 Shows what would change without writing. Reads the blog post to compare it with the document
+  -h, --help                    Print help (see more with '--help')
 
 
 ================================================================================
@@ -632,6 +635,7 @@ Options:
       --comment <COMMENT>          The inline comment ID to re-anchor
       --anchor-text <ANCHOR_TEXT>  Exact text on the current page or blog post to move the comment's anchor to
       --match-index <MATCH_INDEX>  1-based occurrence to anchor to when `--anchor-text` appears more than once on the page or blog post. Required for ambiguous anchors; rejected if out of range
+      --overwrite-editor-draft     Re-anchors even though the draft in the Confluence editor differs from the page or blog post, discarding unpublished changes it may hold. Without it such a re-anchor is refused
       --force                      Skips the confirmation prompt
       --dry-run                    Prints what would change without writing the page or blog post. Reads it and its comments and makes every check the re-anchor makes
   -h, --help                       Print help
@@ -1160,21 +1164,22 @@ Arguments:
   [FILE]  File holding the section's new content, JFM without frontmatter (reads from stdin if omitted or "-"). Not read with `--find`
 
 Options:
-      --section <HEADING>  The heading of the section to edit, as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container (the body, a layout column, an expand, a panel or a table cell). Its body is replaced, and the heading kept; with `--find`, only the section's body is searched
-      --level <LEVEL>      The level of the section's heading (1 to 6), to choose among headings of the same text
-      --occurrence <N>     Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
-      --append             Adds the content at the end of the section, after any subsections, instead of replacing its body
-      --find <TEXT>        Replaces this text instead of a section's body. The match is literal and case-sensitive, in the text of the body (code included, but not link targets or macro parameters), and must lie within one run of formatting. The replacement keeps that formatting
-      --replace <TEXT>     The text that replaces `--find`. An empty one deletes the match
-      --all                Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
-      --nth <N>            Replaces only match N of `--find`, counting from 1 in document order
-      --format <FORMAT>    Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
-      --force              Skips the confirmation prompt
-      --dry-run            Shows the section or matches the edit applies to and the change as a diff, without writing
-      --version <N>        The version of the page the edit is based on, as `read` shows it. The edit is refused when the page is at another version
-      --detach-comments    Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
-      --unlink-media       Makes an edit of a page holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
-  -h, --help               Print help (see more with '--help')
+      --section <HEADING>       The heading of the section to edit, as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container (the body, a layout column, an expand, a panel or a table cell). Its body is replaced, and the heading kept; with `--find`, only the section's body is searched
+      --level <LEVEL>           The level of the section's heading (1 to 6), to choose among headings of the same text
+      --occurrence <N>          Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
+      --append                  Adds the content at the end of the section, after any subsections, instead of replacing its body
+      --find <TEXT>             Replaces this text instead of a section's body. The match is literal and case-sensitive, in the text of the body (code included, but not link targets or macro parameters), and must lie within one run of formatting. The replacement keeps that formatting
+      --replace <TEXT>          The text that replaces `--find`. An empty one deletes the match
+      --all                     Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
+      --nth <N>                 Replaces only match N of `--find`, counting from 1 in document order
+      --format <FORMAT>         Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
+      --force                   Skips the confirmation prompt
+      --dry-run                 Shows the section or matches the edit applies to and the change as a diff, without writing
+      --version <N>             The version of the page the edit is based on, as `read` shows it. The edit is refused when the page is at another version
+      --detach-comments         Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
+      --unlink-media            Makes an edit of a page holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
+      --overwrite-editor-draft  Makes an edit even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such an edit is refused
+  -h, --help                    Print help (see more with '--help')
 
 
 ================================================================================
@@ -1226,13 +1231,14 @@ Arguments:
   <ID>  Confluence page ID (e.g., 12345678). Also takes its URL
 
 Options:
-      --version <VERSION>  Restores this earlier version of a published page, as a new version, instead of restoring the page from the trash
-      --message <MESSAGE>  The message of the new version that `--version` makes
-      --restore-title      Also restores the title the version had (with `--version`). Refused when another page of the space holds that title now
-      --detach-comments    Restores a version that lacks the highlight of open inline comments, detaching them from the text (with `--version`). Without it such a restore is refused
-      --force              Skips the confirmation prompt
-      --dry-run            Prints what would be restored without restoring it. Reads the page, and looks up in the space the title a restore from the trash or `--restore-title` brings back. With `--version`, a page with inline-comment highlights also has that version's body read, and its inline comments when the restore changes a highlight
-  -h, --help               Print help (see more with '--help')
+      --version <VERSION>       Restores this earlier version of a published page, as a new version, instead of restoring the page from the trash
+      --message <MESSAGE>       The message of the new version that `--version` makes
+      --restore-title           Also restores the title the version had (with `--version`). Refused when another page of the space holds that title now
+      --detach-comments         Restores a version that lacks the highlight of open inline comments, detaching them from the text (with `--version`). Without it such a restore is refused
+      --overwrite-editor-draft  Restores even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold (with `--version`). Without it such a restore is refused
+      --force                   Skips the confirmation prompt
+      --dry-run                 Prints what would be restored without restoring it. Reads the page, and looks up in the space the title a restore from the trash or `--restore-title` brings back. With `--version`, a page with inline-comment highlights also has that version's body read, and its inline comments when the restore changes a highlight
+  -h, --help                    Print help (see more with '--help')
 
 
 ================================================================================
@@ -1693,15 +1699,16 @@ Arguments:
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
-      --allow-mismatch   Writes a document that describes another page, site or content type, applying only its title and body
-      --ignore-version   Overwrites the page even when it has changed since the version the document was read at
-      --detach-comments  Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
-      --unlink-media     Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is refused
-      --allow-unchanged  Writes a new version even when the document has the page's own title and body. Without it such a write is skipped
-      --force            Skips the confirmation prompt
-      --dry-run          Shows what would change without writing. Reads the page to compare it with the document
-  -h, --help             Print help (see more with '--help')
+      --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
+      --allow-mismatch          Writes a document that describes another page, site or content type, applying only its title and body
+      --ignore-version          Overwrites the page even when it has changed since the version the document was read at
+      --detach-comments         Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
+      --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is refused
+      --allow-unchanged         Writes a new version even when the document has the page's own title and body. Without it such a write is skipped
+      --overwrite-editor-draft  Writes even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such a write is refused
+      --force                   Skips the confirmation prompt
+      --dry-run                 Shows what would change without writing. Reads the page to compare it with the document
+  -h, --help                    Print help (see more with '--help')
 
 
 ================================================================================

@@ -55,7 +55,9 @@ pub enum BlogSubcommands {
     /// This fully replaces the body. Keep the `annotation-id` spans that `blog
     /// read` emits: a body that drops the span of an open inline comment would
     /// detach it, so such a write is refused unless `--detach-comments` is
-    /// given.
+    /// given. So is a write to a published blog post whose draft in the
+    /// Confluence editor differs from it, and may hold unpublished changes,
+    /// unless `--overwrite-editor-draft` is given.
     Write(WriteBlogCommand),
     /// Edits one section of a blog post in place (mirrors the `confluence_blog_patch` MCP tool).
     ///
@@ -88,7 +90,10 @@ pub enum BlogSubcommands {
     /// current title unless `--restore-title` is given. A version whose body
     /// lacks the highlight of an open inline comment would detach the comment
     /// from the text, so it is refused (dry run included) unless
-    /// `--detach-comments` is given; `--force` does not skip this check.
+    /// `--detach-comments` is given; `--force` does not skip this check. A
+    /// `--version` restore of a blog post whose draft in the Confluence editor
+    /// differs from it is refused the same way unless
+    /// `--overwrite-editor-draft` is given.
     Restore(RestoreBlogCommand),
 }
 
@@ -346,6 +351,11 @@ impl EditBlogCommand {
 /// A document with the blog post's own title and body is not written, since
 /// it would only add an identical version, unless `--allow-unchanged` is
 /// given.
+///
+/// Confluence overwrites the blog post's draft in its editor with what is
+/// written, so a write to a published blog post whose draft differs from it,
+/// and may hold unpublished changes, is refused (dry run included) unless
+/// `--overwrite-editor-draft` is given; `--force` does not skip this check.
 #[derive(Parser)]
 pub struct WriteBlogCommand {
     /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
@@ -385,6 +395,12 @@ pub struct WriteBlogCommand {
     #[arg(long)]
     pub allow_unchanged: bool,
 
+    /// Writes even though the blog post's draft in the Confluence editor
+    /// differs from it, discarding unpublished changes it may hold. Without it
+    /// such a write is refused.
+    #[arg(long)]
+    pub overwrite_editor_draft: bool,
+
     /// Skips the confirmation prompt.
     #[arg(long)]
     pub force: bool,
@@ -406,6 +422,7 @@ impl From<WriteBlogCommand> for WriteCommand {
             detach_comments: cmd.detach_comments,
             unlink_media: cmd.unlink_media,
             allow_unchanged: cmd.allow_unchanged,
+            overwrite_editor_draft: cmd.overwrite_editor_draft,
             force: cmd.force,
             dry_run: cmd.dry_run,
         }
@@ -422,7 +439,9 @@ impl From<WriteBlogCommand> for WriteCommand {
 ///
 /// An edit that drops the highlight of an open inline comment is refused (dry
 /// run included) unless `--detach-comments` is given; `--force` does not skip
-/// this check.
+/// this check. An edit of a published blog post whose draft in the Confluence
+/// editor differs from it, and may hold unpublished changes, is refused the
+/// same way unless `--overwrite-editor-draft` is given.
 #[derive(Parser)]
 pub struct PatchBlogCommand {
     /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
@@ -449,6 +468,12 @@ pub struct PatchBlogCommand {
     /// edit is refused.
     #[arg(long)]
     pub unlink_media: bool,
+
+    /// Makes an edit even though the blog post's draft in the Confluence
+    /// editor differs from it, discarding unpublished changes it may hold.
+    /// Without it such an edit is refused.
+    #[arg(long)]
+    pub overwrite_editor_draft: bool,
 }
 
 impl From<PatchBlogCommand> for PatchCommand {
@@ -459,6 +484,7 @@ impl From<PatchBlogCommand> for PatchCommand {
             version: cmd.version,
             detach_comments: cmd.detach_comments,
             unlink_media: cmd.unlink_media,
+            overwrite_editor_draft: cmd.overwrite_editor_draft,
         }
     }
 }
@@ -610,6 +636,12 @@ pub struct RestoreBlogCommand {
     #[arg(long, requires = "version")]
     pub detach_comments: bool,
 
+    /// Restores even though the blog post's draft in the Confluence editor
+    /// differs from it, discarding unpublished changes it may hold (with
+    /// `--version`). Without it such a restore is refused.
+    #[arg(long, requires = "version")]
+    pub overwrite_editor_draft: bool,
+
     /// Skips the confirmation prompt.
     #[arg(long)]
     pub force: bool,
@@ -632,6 +664,7 @@ impl From<RestoreBlogCommand> for RestoreCommand {
             message: cmd.message,
             restore_title: cmd.restore_title,
             detach_comments: cmd.detach_comments,
+            overwrite_editor_draft: cmd.overwrite_editor_draft,
             force: cmd.force,
             dry_run: cmd.dry_run,
         }
@@ -969,12 +1002,14 @@ mod tests {
             detach_comments: true,
             unlink_media: true,
             allow_unchanged: true,
+            overwrite_editor_draft: true,
             force: true,
             dry_run: true,
         });
         assert_eq!(write.id, "777");
         assert!(write.allow_mismatch && write.ignore_version && write.force && write.dry_run);
         assert!(write.detach_comments && write.unlink_media && write.allow_unchanged);
+        assert!(write.overwrite_editor_draft);
 
         let create = CreateCommand::from(CreateBlogCommand {
             file: None,
@@ -985,6 +1020,29 @@ mod tests {
         });
         assert!(create.parent.is_none());
         assert_eq!(create.space.as_deref(), Some("ENG"));
+
+        let patch = PatchCommand::from(PatchBlogCommand {
+            id: "777".to_string(),
+            args: crate::cli::atlassian::patch::PatchArgs {
+                file: None,
+                section: None,
+                level: None,
+                occurrence: None,
+                append: false,
+                find: None,
+                replace: None,
+                all: false,
+                nth: None,
+                format: ContentFormat::Jfm,
+                force: true,
+                dry_run: false,
+            },
+            version: Some(2),
+            detach_comments: true,
+            unlink_media: true,
+            overwrite_editor_draft: true,
+        });
+        assert!(patch.detach_comments && patch.unlink_media && patch.overwrite_editor_draft);
 
         let delete = DeleteCommand::from(DeleteBlogCommand {
             id: "777".to_string(),
@@ -1018,6 +1076,7 @@ mod tests {
             message: Some("back".to_string()),
             restore_title: true,
             detach_comments: true,
+            overwrite_editor_draft: true,
             force: true,
             dry_run: true,
         });
@@ -1025,13 +1084,19 @@ mod tests {
         assert_eq!(restore.version, Some(2));
         assert_eq!(restore.message.as_deref(), Some("back"));
         assert!(restore.restore_title && restore.detach_comments);
+        assert!(restore.overwrite_editor_draft);
         assert!(restore.force && restore.dry_run);
     }
 
     #[test]
     fn blog_restore_options_need_a_version() {
         use clap::CommandFactory;
-        for flag in ["--message=x", "--restore-title", "--detach-comments"] {
+        for flag in [
+            "--message=x",
+            "--restore-title",
+            "--detach-comments",
+            "--overwrite-editor-draft",
+        ] {
             let err = RestoreBlogCommand::command()
                 .try_get_matches_from(["restore", "777", flag])
                 .unwrap_err();
@@ -1076,6 +1141,7 @@ mod tests {
                 detach_comments: false,
                 unlink_media: false,
                 allow_unchanged: false,
+                overwrite_editor_draft: false,
                 force: true,
                 dry_run: false,
             }),
@@ -1115,6 +1181,7 @@ mod tests {
                 message: None,
                 restore_title: false,
                 detach_comments: false,
+                overwrite_editor_draft: false,
                 force: true,
                 dry_run: false,
             }),
@@ -1132,6 +1199,7 @@ mod tests {
         mount_sectioned_content(&server, ConfluenceContentType::BlogPost, "777").await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         let command = BlogSubcommands::Patch(PatchBlogCommand {
+            overwrite_editor_draft: false,
             id: "777".to_string(),
             args: crate::cli::atlassian::patch::PatchArgs {
                 file: None,

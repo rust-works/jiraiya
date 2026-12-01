@@ -43,6 +43,7 @@ use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnkno
 use crate::atlassian::confluence_types::{
     CommentKind, ConfluenceComment, ConfluenceContentType, PageStatus, VersionRestore,
 };
+use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 
 // ── Drift classification ────────────────────────────────────────────
 
@@ -117,6 +118,10 @@ pub struct ReanchorOutcome {
     /// True when this was a dry run — the page was validated and the move
     /// computed, but no write was performed.
     pub dry_run: bool,
+    /// What to show with the move, such as the editor draft it overwrites
+    /// when that was allowed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 // ── Orchestration ───────────────────────────────────────────────────
@@ -191,10 +196,13 @@ pub async fn audit_inline_comments(
 /// When `dry_run` is true, the page is fetched, the move is computed, and the
 /// resulting ADF is validated, but no write is performed — so callers can
 /// preview (and surface anchor/validation errors) without mutating the page.
-/// A trashed or archived page is refused either way.
+/// A trashed or archived page is refused either way, and so is a published one
+/// whose draft in the Confluence editor differs from it, unless `on_draft`
+/// allows that (see [`check_write_draft`]).
 ///
 /// Operates entirely on ADF (`atlas_doc_format`); it never round-trips through
 /// JFM, which would discard the annotation marks the anchor depends on.
+#[allow(clippy::too_many_arguments)]
 pub async fn reanchor_inline_comment(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
@@ -202,6 +210,7 @@ pub async fn reanchor_inline_comment(
     comment_id: &str,
     anchor_text: &str,
     match_index: Option<usize>,
+    on_draft: OnEditorDraft,
     dry_run: bool,
 ) -> Result<ReanchorOutcome> {
     let comments = api
@@ -233,6 +242,7 @@ pub async fn reanchor_inline_comment(
         mut doc,
         version,
         status,
+        item,
     } = fetch_page_adf(api, content_type, page_id).await?;
     // The write refuses trashed or archived content; so does a dry run.
     PageStatus::of_content(content_type, page_id, status.as_deref())?;
@@ -258,10 +268,12 @@ pub async fn reanchor_inline_comment(
 
     let validated =
         ValidatedAdfDocument::try_new(doc).context("re-anchored ADF failed schema validation")?;
+    let content = api.content(content_type);
+    let warnings = check_write_draft(&content, page_id, &item, on_draft).await?;
     if !dry_run {
         // The new ADF is the old page with a mark moved: writing it over a newer
         // version would undo that version's changes.
-        api.content(content_type)
+        content
             .update_content(page_id, &validated, None, version)
             .await?;
     }
@@ -273,6 +285,7 @@ pub async fn reanchor_inline_comment(
         previous_anchored_text,
         original_selection,
         dry_run,
+        warnings,
     })
 }
 
@@ -302,6 +315,8 @@ struct FetchedPage {
     version: Option<u32>,
     /// The status Confluence reports, such as `current` or `trashed`.
     status: Option<String>,
+    /// The page or blog post as read.
+    item: ContentItem,
 }
 
 /// Fetches the current-version ADF of the page or blog post `page_id` as a
@@ -311,17 +326,18 @@ async fn fetch_page_adf(
     content_type: ConfluenceContentType,
     page_id: &str,
 ) -> Result<FetchedPage> {
-    let page = api.content(content_type).get_content(page_id).await?;
-    let (version, status) = match page.metadata {
+    let item = api.content(content_type).get_content(page_id).await?;
+    let (version, status) = match &item.metadata {
         ContentMetadata::Confluence {
             version, status, ..
-        } => (version, status),
+        } => (*version, status.clone()),
         ContentMetadata::Jira { .. } => (None, None),
     };
     Ok(FetchedPage {
-        doc: page_adf(page.body_adf)?,
+        doc: page_adf(item.body_adf.clone())?,
         version,
         status,
+        item,
     })
 }
 
@@ -1871,6 +1887,7 @@ mod tests {
             "ic1",
             "200ms",
             None,
+            OnEditorDraft::Refuse(None),
             false,
         )
         .await
@@ -1943,6 +1960,7 @@ mod tests {
             "ic1",
             "200ms",
             None,
+            OnEditorDraft::Refuse(None),
             false,
         )
         .await
@@ -1980,6 +1998,7 @@ mod tests {
             "ic1",
             "200ms",
             None,
+            OnEditorDraft::Refuse(None),
             true,
         )
         .await
@@ -2036,6 +2055,7 @@ mod tests {
                 "ic1",
                 "200ms",
                 None,
+                OnEditorDraft::Refuse(None),
                 true,
             )
             .await
@@ -2083,6 +2103,7 @@ mod tests {
                 "ic1",
                 "200ms",
                 None,
+                OnEditorDraft::Refuse(None),
                 dry_run,
             )
             .await
@@ -2111,6 +2132,7 @@ mod tests {
             "nope",
             "x",
             None,
+            OnEditorDraft::Refuse(None),
             false,
         )
         .await
@@ -2139,6 +2161,7 @@ mod tests {
             "ic1",
             "x",
             None,
+            OnEditorDraft::Refuse(None),
             false,
         )
         .await
@@ -2178,6 +2201,7 @@ mod tests {
             "ic1",
             "200ms",
             None,
+            OnEditorDraft::Refuse(None),
             false,
         )
         .await
@@ -3305,6 +3329,7 @@ mod tests {
             "ic1",
             "200ms",
             None,
+            OnEditorDraft::Refuse(None),
             false,
         )
         .await
@@ -3339,6 +3364,7 @@ mod tests {
             "ic1",
             "200ms",
             None,
+            OnEditorDraft::Refuse(None),
             true,
         )
         .await
@@ -3368,6 +3394,7 @@ mod tests {
             "nope",
             "old",
             None,
+            OnEditorDraft::Refuse(None),
             true,
         )
         .await

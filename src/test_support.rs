@@ -419,6 +419,44 @@ pub(crate) async fn mount_sectioned_content(
         .await;
 }
 
+/// A body holding one paragraph of `text`.
+pub(crate) fn paragraph_body(text: &str) -> serde_json::Value {
+    serde_json::json!({"version": 1, "type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": text}]}
+    ]})
+}
+
+/// Serves the Confluence editor's draft of content `id` of `collection`
+/// (`pages` or `blogposts`), titled `title` and holding `body`, ahead of any
+/// mock of the content itself (issue rust-works/jiraiya#485).
+pub(crate) async fn mount_editor_draft(
+    server: &wiremock::MockServer,
+    collection: &str,
+    id: &str,
+    title: &str,
+    body: &serde_json::Value,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/{collection}/{id}"
+        )))
+        .and(wiremock::matchers::query_param("get-draft", "true"))
+        .and(wiremock::matchers::query_param(
+            "body-format",
+            "atlas_doc_format",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": id, "title": title, "status": "draft", "spaceId": "1",
+                "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": body.to_string()}}
+            })),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
 /// Serves issue PROJ-1 with [`sectioned_body`] as its description, and
 /// accepts its update.
 pub(crate) async fn mount_sectioned_issue(server: &wiremock::MockServer) {

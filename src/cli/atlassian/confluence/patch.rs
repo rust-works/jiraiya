@@ -9,6 +9,7 @@ use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_CLI};
 use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::content_patch::{PatchChecks, PatchProduct};
+use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
@@ -26,6 +27,10 @@ use crate::cli::atlassian::patch::{run_patch, PatchArgs};
 /// An edit that drops the highlight of an open inline comment would detach
 /// the comment from the text, so it is refused (dry run included) unless
 /// `--detach-comments` is given; `--force` does not skip this check.
+///
+/// An edit of a published page whose draft in the Confluence editor differs
+/// from it, and may hold unpublished changes, is refused the same way unless
+/// `--overwrite-editor-draft` is given.
 #[derive(Parser)]
 pub struct PatchCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.
@@ -52,6 +57,12 @@ pub struct PatchCommand {
     /// refused.
     #[arg(long)]
     pub unlink_media: bool,
+
+    /// Makes an edit even though the page's draft in the Confluence editor
+    /// differs from the page, discarding unpublished changes it may hold.
+    /// Without it such an edit is refused.
+    #[arg(long)]
+    pub overwrite_editor_draft: bool,
 }
 
 impl PatchCommand {
@@ -83,6 +94,11 @@ impl PatchCommand {
                 OnUnknownMedia::Unlink
             } else {
                 OnUnknownMedia::Refuse(Some("pass --unlink-media"))
+            },
+            on_editor_draft: if self.overwrite_editor_draft {
+                OnEditorDraft::Overwrite
+            } else {
+                OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"))
             },
         };
         let (client, _) = make_client()?;
@@ -135,6 +151,7 @@ mod tests {
             version: None,
             detach_comments: false,
             unlink_media: false,
+            overwrite_editor_draft: false,
         }
     }
 
@@ -175,6 +192,41 @@ mod tests {
         let (result, sent) = patch(|cmd| cmd.args.dry_run = true).await;
         result.unwrap();
         assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_edit_over_unpublished_editor_changes_needs_overwrite_editor_draft() {
+        for overwrite in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            mount_sectioned_content(&server, ConfluenceContentType::Page, "12345").await;
+            crate::test_support::mount_editor_draft(
+                &server,
+                "pages",
+                "12345",
+                "Plan",
+                &crate::test_support::paragraph_body("Unpublished."),
+            )
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("section.md");
+            std::fs::write(&file, "Build it.\n").unwrap();
+            let mut cmd = command("12345", &file);
+            cmd.overwrite_editor_draft = overwrite;
+            let result = cmd
+                .dispatch(ConfluenceContentType::Page, || {
+                    let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
+                    Ok((client, server.uri()))
+                })
+                .await;
+            assert_eq!(result.is_ok(), overwrite, "{result:?}");
+            if let Err(err) = result {
+                assert!(
+                    err.to_string().ends_with("pass --overwrite-editor-draft"),
+                    "{err}"
+                );
+            }
+            assert_eq!(put_bodies(&server).await.len(), usize::from(overwrite));
+        }
     }
 
     #[tokio::test]

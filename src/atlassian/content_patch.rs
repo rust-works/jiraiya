@@ -18,6 +18,7 @@ use crate::atlassian::confluence_types::PageStatus;
 use crate::atlassian::confluence_write::PageContent;
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::declares_jfm_frontmatter;
+use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 
@@ -71,6 +72,9 @@ pub struct PatchChecks {
     /// Confluence cannot find, which writing the body back would unlink.
     /// Jira issues ignore it.
     pub on_unknown_media: OnUnknownMedia,
+    /// What to do when the draft of a published page or blog post in the
+    /// Confluence editor differs from it. Jira issues ignore it.
+    pub on_editor_draft: OnEditorDraft,
 }
 
 /// An edit checked against the item as it stands, ready to send.
@@ -106,7 +110,9 @@ pub struct PatchPlan {
 /// drops the highlight of an open inline comment and `checks.on_detach`
 /// refuses that, or when a page or blog post holds media whose attachment
 /// Confluence cannot find and `checks.on_unknown_media` refuses unlinking
-/// them (rust-works/jiraiya#483).
+/// them (rust-works/jiraiya#483), or is published and has a draft in the
+/// Confluence editor that differs from it and `checks.on_editor_draft`
+/// refuses that (rust-works/jiraiya#485).
 pub async fn plan_patch(
     api: &dyn AtlassianApi,
     current: &ContentItem,
@@ -171,6 +177,7 @@ pub async fn plan_patch(
             warnings.extend(link_warnings(&inserted, LinkWrite::Update));
         }
         warnings.extend(check_write_anchors(api, &id, current, &body, checks.on_detach).await?);
+        warnings.extend(check_write_draft(api, &id, current, checks.on_editor_draft).await?);
     }
 
     Ok(PatchPlan {
@@ -325,6 +332,7 @@ mod tests {
         expected_version: None,
         on_detach: OnDetach::Refuse(Some("pass --detach-comments")),
         on_unknown_media: OnUnknownMedia::Refuse(Some("pass --unlink-media")),
+        on_editor_draft: OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft")),
     };
 
     /// The bodies of the updates `server` received, as ADF.
@@ -412,6 +420,42 @@ mod tests {
             plan.warnings
                 .iter()
                 .any(|w| w.contains("UNKNOWN_ATTACHMENT")),
+            "{:?}",
+            plan.warnings
+        );
+        assert_eq!(sent(&server).await.len(), 1);
+    }
+
+    /// An edit of a page whose draft in the Confluence editor holds changes
+    /// is refused unless overwriting it is allowed (rust-works/jiraiya#485).
+    #[tokio::test]
+    async fn an_edit_over_unpublished_editor_changes_is_refused_unless_allowed() {
+        let server = mock_page(3, "current").await;
+        crate::test_support::mount_editor_draft(
+            &server,
+            "pages",
+            "12345",
+            "Old",
+            &crate::test_support::paragraph_body("Unpublished."),
+        )
+        .await;
+        let err = patch_page(&server, &replace("Install", "Build it."), REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pass --overwrite-editor-draft"), "{err}");
+        assert!(sent(&server).await.is_empty());
+        let allowed = PatchChecks {
+            on_editor_draft: OnEditorDraft::Overwrite,
+            ..REFUSE
+        };
+        let plan = patch_page(&server, &replace("Install", "Build it."), allowed)
+            .await
+            .unwrap();
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("in the Confluence editor differs")),
             "{:?}",
             plan.warnings
         );

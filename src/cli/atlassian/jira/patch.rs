@@ -7,6 +7,7 @@ use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::content_patch::{PatchChecks, PatchProduct};
+use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_deployment::ServerDcGap;
@@ -57,6 +58,7 @@ impl PatchCommand {
             expected_version: None,
             on_detach: OnDetach::Allow,
             on_unknown_media: OnUnknownMedia::Refuse(None),
+            on_editor_draft: OnEditorDraft::Refuse(None),
         };
         run_patch(&api, &current, &edit, checks, "issue", &self.args).await
     }

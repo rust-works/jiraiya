@@ -14,6 +14,7 @@ use crate::atlassian::confluence_write::{
     check_target, plan_page_write, unchanged_message, OnMismatch, OnStaleVersion, PageContent,
     PageWritePlan,
 };
+use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
@@ -39,6 +40,11 @@ use crate::cli::atlassian::pasted_url;
 /// is refused (dry run included) unless `--unlink-media` is given.
 /// A document with the page's own title and body is not written, since it
 /// would only add an identical version, unless `--allow-unchanged` is given.
+///
+/// Confluence overwrites the page's draft in its editor with what is written,
+/// so a write to a published page whose draft differs from it, and may hold
+/// unpublished changes, is refused (dry run included) unless
+/// `--overwrite-editor-draft` is given; `--force` does not skip this check.
 #[derive(Parser)]
 pub struct WriteCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.
@@ -77,6 +83,12 @@ pub struct WriteCommand {
     /// and body. Without it such a write is skipped.
     #[arg(long)]
     pub allow_unchanged: bool,
+
+    /// Writes even though the page's draft in the Confluence editor differs
+    /// from the page, discarding unpublished changes it may hold. Without it
+    /// such a write is refused.
+    #[arg(long)]
+    pub overwrite_editor_draft: bool,
 
     /// Skips the confirmation prompt.
     #[arg(long)]
@@ -127,6 +139,11 @@ impl WriteCommand {
                 OnDetach::Allow
             } else {
                 OnDetach::Refuse(Some("pass --detach-comments"))
+            },
+            on_editor_draft: if self.overwrite_editor_draft {
+                OnEditorDraft::Overwrite
+            } else {
+                OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"))
             },
         };
         check_target(&content, &self.id, content_type, None, on_mismatch)?;
@@ -185,6 +202,8 @@ impl WriteCommand {
         plan.warnings.extend(
             check_write_anchors(&api, &self.id, &current, &validated, checks.on_detach).await?,
         );
+        plan.warnings
+            .extend(check_write_draft(&api, &self.id, &current, checks.on_editor_draft).await?);
 
         run_write(&self.id, &validated, &plan, self.force, &api).await
     }
@@ -232,6 +251,9 @@ impl WriteCommand {
                 print_write_warnings(
                     &check_write_anchors(&api, &self.id, &current, &content.adf, checks.on_detach)
                         .await?,
+                );
+                print_write_warnings(
+                    &check_write_draft(&api, &self.id, &current, checks.on_editor_draft).await?,
                 );
                 (plan.describe_title(), Some(plan.status))
             }
@@ -281,6 +303,7 @@ struct WriteChecks {
     on_mismatch: OnMismatch,
     on_stale: OnStaleVersion,
     on_detach: OnDetach,
+    on_editor_draft: OnEditorDraft,
 }
 
 /// Confirms and sends a planned page write.
@@ -326,6 +349,7 @@ mod tests {
             detach_comments: false,
             unlink_media: false,
             allow_unchanged: false,
+            overwrite_editor_draft: false,
             force: true,
             dry_run: false,
         }
@@ -506,6 +530,79 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Page body, edited"));
+    }
+
+    /// [`mock_page`] at version 3 whose draft in the Confluence editor holds
+    /// an unpublished paragraph.
+    async fn mock_edited_page() -> wiremock::MockServer {
+        let server = mock_page("current", 3).await;
+        crate::test_support::mount_editor_draft(
+            &server,
+            "pages",
+            "12345",
+            "Old",
+            &crate::test_support::paragraph_body("Unpublished."),
+        )
+        .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_write_over_unpublished_editor_changes_is_refused_even_with_force() {
+        // Issue #485: the write discarded the changes without a word.
+        for dry_run in [false, true] {
+            let (result, sent) = write_to(mock_edited_page().await, DOCUMENT, |cmd| {
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.starts_with(
+                    "Refusing to write page 12345: its draft in the Confluence editor differs"
+                ),
+                "dry run {dry_run}: {message}"
+            );
+            assert!(
+                message.ends_with("To write it anyway, pass --overwrite-editor-draft"),
+                "{message}"
+            );
+            assert!(sent.is_empty(), "dry run {dry_run}: {sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn overwrite_editor_draft_writes_over_the_unpublished_changes() {
+        for dry_run in [false, true] {
+            let (result, sent) = write_to(mock_edited_page().await, DOCUMENT, |cmd| {
+                cmd.overwrite_editor_draft = true;
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            result.unwrap();
+            assert_eq!(sent.len(), usize::from(!dry_run), "dry run {dry_run}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_with_unpublished_editor_changes_is_not_written() {
+        for dry_run in [false, true] {
+            let server = mock_blog_post_among(serde_json::json!([])).await;
+            crate::test_support::mount_editor_draft(
+                &server,
+                "blogposts",
+                "777",
+                "Old",
+                &crate::test_support::paragraph_body("Unpublished."),
+            )
+            .await;
+            let (result, sent) = write_to_blog_post(server, BLOG_DOCUMENT, dry_run).await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.starts_with("Refusing to write blog post 777: its draft"),
+                "dry run {dry_run}: {message}"
+            );
+            assert!(sent.is_empty(), "dry run {dry_run}: {sent:?}");
+        }
     }
 
     #[tokio::test]
@@ -912,7 +1009,15 @@ mod tests {
         holders: serde_json::Value,
         dry_run: bool,
     ) -> (Result<()>, Vec<(String, serde_json::Value)>) {
-        let server = mock_blog_post_among(holders).await;
+        write_to_blog_post(mock_blog_post_among(holders).await, document, dry_run).await
+    }
+
+    /// Writes `document` to blog post `777` of `server`.
+    async fn write_to_blog_post(
+        server: wiremock::MockServer,
+        document: &str,
+        dry_run: bool,
+    ) -> (Result<()>, Vec<(String, serde_json::Value)>) {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("post.md");
         fs::write(&file_path, document.replace("INSTANCE", &server.uri())).unwrap();
