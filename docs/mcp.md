@@ -564,7 +564,8 @@ the requests answered before the cancel and none after it.
 
 Other long-running tools stop at the next safe point:
 
-- `jira_move` and the `jira_bulk_*` changes stop reading what they are to
+- `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`,
+  `jira_bulk_watch` and `jira_bulk_unwatch` stop reading what they are to
   change, such as the pages of a `jql` selection, and submit nothing.
 - `confluence_download` sends no more requests and writes no more pages. Once
   it has found its root, the pages it finished stay in place, `manifest.json`
@@ -575,7 +576,8 @@ Other long-running tools stop at the next safe point:
   Jira or Confluence: `jira_bulk_status` or `confluence_long_task_status`
   reads it. A call cancelled before the change was submitted submits nothing.
 
-Any other change to the site runs to its end, so that it is not left half made.
+Any other change to the site, `jira_bulk_create` among them, runs to its end,
+so that it is not left half made.
 
 The MCP server library drops the response to a cancelled call, so the client
 never sees what it returned. When the client sends a `progressToken`, a call
