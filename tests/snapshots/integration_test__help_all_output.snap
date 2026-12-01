@@ -1760,6 +1760,7 @@ Commands:
   create      Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
   clone       Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
   transition  Lists or executes workflow transitions on a JIRA issue
+  assign      Assigns a JIRA issue, unassigns it, or gives it the project's default assignee (mirrors the `jira_assign` MCP tool)
   comment     Manages comments on a JIRA issue
   notify      Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool)
   delete      Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
@@ -1790,6 +1791,23 @@ Commands:
 Options:
       --instance <URL>  Overrides the Atlassian instance URL (e.g. `https://org.atlassian.net`) for this JIRA/Confluence command
   -h, --help            Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira assign - Assigns a JIRA issue, unassigns it, or gives it the project's default assignee (mirrors the `jira_assign` MCP tool)
+
+Assigns a JIRA issue, unassigns it, or gives it the project's default assignee (mirrors the `jira_assign` MCP tool)
+
+Usage: assign [OPTIONS] <KEY> <USER>
+
+Arguments:
+  <KEY>   Issue key (e.g., "PROJ-123"). Also takes the issue's URL
+  <USER>  The assignee: a display name or email (looked up among the users who can be assigned the issue), an account ID, `me`, `none` (unassign) or `default` (the project's default assignee)
+
+Options:
+      --dry-run  Looks the assignee up and shows the request without sending it
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================

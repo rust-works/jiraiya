@@ -1,5 +1,6 @@
 //! JIRA CLI subcommands.
 
+pub(crate) mod assign;
 pub(crate) mod attachment;
 pub(crate) mod backlog;
 pub(crate) mod board;
@@ -81,6 +82,15 @@ pub enum JiraSubcommands {
     Clone(clone::CloneCommand),
     /// Lists or executes workflow transitions on a JIRA issue.
     Transition(transition::TransitionCommand),
+    /// Assigns a JIRA issue, unassigns it, or gives it the project's default assignee (mirrors the `jira_assign` MCP tool).
+    ///
+    /// USER is a display name or email, looked up among the users who can be
+    /// assigned the issue (an app account is found too); an account ID, sent
+    /// as written; `me`; `none`, which unassigns the issue; or `default`, the
+    /// project's default assignee. A name or email that several users match
+    /// is refused, with each of them listed. `--dry-run` looks the user up
+    /// and shows the request without sending it. Jira Cloud only.
+    Assign(assign::AssignCommand),
     /// Manages comments on a JIRA issue.
     Comment(comment::CommentCommand),
     /// Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool).
@@ -165,6 +175,7 @@ impl JiraCommand {
             JiraSubcommands::Create(cmd) => cmd.execute().await,
             JiraSubcommands::Clone(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command reads real credentials and opens a real network connection; run_clone_command is the tested seam"
             JiraSubcommands::Transition(cmd) => cmd.execute().await,
+            JiraSubcommands::Assign(cmd) => cmd.execute().await,
             JiraSubcommands::Comment(cmd) => cmd.execute().await,
             JiraSubcommands::Notify(cmd) => cmd.execute().await,
             JiraSubcommands::Delete(cmd) => cmd.execute().await,
@@ -587,6 +598,38 @@ mod tests {
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
         cmd.execute().await.unwrap();
+    }
+
+    /// The `Assign` arm, through `AssignCommand::execute`.
+    #[tokio::test]
+    async fn jira_command_execute_assign_arm() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/assignee",
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"accountId": "-1"}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+
+        let cmd = JiraCommand {
+            command: JiraSubcommands::Assign(assign::AssignCommand {
+                key: "PROJ-1".to_string(),
+                user: "default".to_string(),
+                dry_run: false,
+            }),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        assert!(cmd.execute().await.is_ok());
     }
 
     /// The `Vote` arm, through `VoteCommand`'s own dispatch.

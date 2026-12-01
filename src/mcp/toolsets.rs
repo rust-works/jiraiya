@@ -48,7 +48,7 @@ pub struct Toolset {
 pub const TOOLSETS: &[Toolset] = &[
     Toolset {
         name: "jira-core",
-        description: "Read, search, create, write, edit, transition, comment on, label and delete issues",
+        description: "Read, search, create, write, edit, assign, transition, comment on, label and delete issues",
         tools: &[
             "jira_read",
             "jira_read_to_file",
@@ -71,6 +71,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_label_add",
             "jira_label_remove",
             "jira_notify",
+            "jira_assign",
         ],
     },
     Toolset {
