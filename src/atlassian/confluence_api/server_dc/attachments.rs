@@ -152,8 +152,24 @@ impl ConfluenceApi {
         &self,
         id: &str,
     ) -> Result<ConfluenceAttachmentEntry> {
+        self.v1_attachment_with(id, "").await
+    }
+
+    /// [`Self::v1_attachment`] that also finds one in the trash
+    /// (`?status=any`), as [`Self::v1_delete_attachment`] reads it: what a
+    /// delete's dry run reads, since a trashed attachment can be purged
+    /// (rust-works/jiraiya#490).
+    pub(in crate::atlassian::confluence_api) async fn v1_attachment_any(
+        &self,
+        id: &str,
+    ) -> Result<ConfluenceAttachmentEntry> {
+        self.v1_attachment_with(id, "&status=any").await
+    }
+
+    /// Reads attachment `id` with `extra` appended to the query.
+    async fn v1_attachment_with(&self, id: &str, extra: &str) -> Result<ConfluenceAttachmentEntry> {
         let Some(found) = self
-            .v1_content::<V1Attachment>(id, &format!("?{EXPAND}"))
+            .v1_content::<V1Attachment>(id, &format!("?{EXPAND}{extra}"))
             .await?
         else {
             anyhow::bail!("No Confluence attachment has ID {id}");
