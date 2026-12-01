@@ -463,7 +463,7 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   forms below cover lists, rich text and issue links. Check with `--dry-run`,
   and use a document for longer text.
 - **Shape.** The value is sent in the form the field's type takes: option fields
-  as `{"value": …}`, components and versions as `{"name": …}`, a parent or
+  as `{"value": …}`, components and versions as `{"id": …}`, a parent or
   issue link as `{"key": …}`, a number as a number. A date field takes
   `YYYY-MM-DD`; a date-time field takes a date and time with a UTC offset
   (`2026-12-24T10:00+11:00`, or `Z`), sent as `2026-12-24T10:00:00.000+1100`.
@@ -492,6 +492,10 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   offers, exactly and then in any case, and the version is sent as
   `{"id": …}`. A name the screen does not list is refused before the request.
   See [setting version pickers](specs/jfm.md#setting-version-pickers).
+- **Components and versions.** Components, Fix versions, Affects versions and
+  multi-version pickers take a list of names or IDs, each looked up the same way
+  (`'Fix versions=1.0,2.0'`). See
+  [setting components and versions](specs/jfm.md#setting-components-and-versions).
 - **Users.** A user-valued custom field takes an account ID:
   `Reviewer=123456:00000000-0000-0000-0000-00000000000a`. A multi-user field
   takes several, comma-separated or as a list, and replaces the field's users.
@@ -739,7 +743,9 @@ the like) are not copied and not reported.
   copied value the target rejects, such as a version another project does not
   have, stops the clone before anything is created and names the field: clear
   it with `--set-field "Fix versions="` to leave it out (of the sub-tasks'
-  clones too).
+  clones too). Components and versions are matched by name. An archived version
+  the create screen leaves out is sent by its ID, for Jira to judge, when the
+  clone stays in the original's project.
 - **Links.** The clone *clones* the original (a `Cloners` link).
   `--with-links` makes each of the original's issue links again with the clone
   in its place, of the same type and in the same direction, except its own
