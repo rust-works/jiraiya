@@ -27,7 +27,7 @@ pub struct AuthCommand {
 pub enum AuthSubcommands {
     /// Configures Atlassian credentials interactively.
     Login(LoginCommand),
-    /// Removes Atlassian credentials from settings.json.
+    /// Removes Atlassian credentials (API token, PAT or OAuth) from settings.json.
     Logout(LogoutCommand),
     /// Shows the current authentication status (mirrors the `atlassian_auth_status` MCP tool).
     Status(StatusCommand),
@@ -38,7 +38,7 @@ impl AuthCommand {
     pub async fn execute(self) -> Result<()> {
         match self.command {
             AuthSubcommands::Login(cmd) => cmd.execute(),
-            AuthSubcommands::Logout(cmd) => cmd.execute(),
+            AuthSubcommands::Logout(cmd) => cmd.run().await,
             AuthSubcommands::Status(cmd) => cmd.execute().await,
         }
     }
@@ -70,6 +70,8 @@ impl LoginCommand {
             AuthMode::Bearer => AtlassianAuth::Bearer {
                 token: prompt_secret("Personal Access Token: ")?.into(),
             },
+            // Hidden from `--auth-mode`; `jiraiya login` is the way in.
+            AuthMode::OAuth => anyhow::bail!("Sign in with OAuth using `jiraiya login`"),
         };
         check_login_sources_for(
             &path,
@@ -110,6 +112,10 @@ fn check_login_sources(
     let (selected, opposite) = match auth {
         AtlassianAuth::Basic { .. } => (auth::ATLASSIAN_API_TOKEN, auth::ATLASSIAN_PAT),
         AtlassianAuth::Bearer { .. } => (auth::ATLASSIAN_PAT, auth::ATLASSIAN_API_TOKEN),
+        AtlassianAuth::OAuth(_) => (
+            crate::atlassian::oauth::ATLASSIAN_OAUTH_ACCESS_TOKEN,
+            auth::ATLASSIAN_API_TOKEN,
+        ),
     };
     Settings::ensure_secrets_replaceable(path, profile, &[selected], raw)?;
     for key in [selected, opposite] {
@@ -147,18 +153,40 @@ fn save_login_to(
     Ok(())
 }
 
-/// Removes Atlassian credentials.
+/// Removes Atlassian credentials: an API token or PAT, or the OAuth tokens
+/// of `jiraiya login`, which it also asks Atlassian to revoke.
 #[derive(Parser)]
 pub struct LogoutCommand;
 
 impl LogoutCommand {
     /// Removes Atlassian credential keys from settings.json — from the active
-    /// profile's `env` map when a profile is selected (issue #1116).
+    /// profile's `env` map when a profile is selected (issue #1116). OAuth
+    /// tokens are removed with them; [`Self::run`] also revokes those.
     pub fn execute(self) -> Result<()> {
         run_logout(
             &Settings::get_settings_path()?,
             active_profile_from(&SystemEnv).as_deref(),
         )
+    }
+
+    /// [`Self::execute`], then, when OAuth tokens were removed, asks Atlassian
+    /// to revoke them, best effort (rust-works/jiraiya#606).
+    pub async fn run(self) -> Result<()> {
+        let path = Settings::get_settings_path()?;
+        let profile = active_profile_from(&SystemEnv);
+        let held = super::login::hold_tokens(&path, profile.as_deref(), &SystemEnv)?;
+        self.execute()?;
+        match held {
+            Some(held) => {
+                super::login::revoke_held(
+                    held,
+                    &crate::atlassian::oauth::OAuthEndpoints::default(),
+                    &mut io::stdout(),
+                )
+                .await
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -196,6 +224,11 @@ impl StatusCommand {
         let credentials = auth::load_credentials()?;
         let client = AtlassianClient::from_credentials(&credentials)?;
         safe_println!("Authentication: {:?}", credentials.auth.mode());
+        if let AtlassianAuth::OAuth(oauth) = &credentials.auth {
+            for line in super::login::status_lines(oauth, crate::atlassian::oauth::unix_now()) {
+                safe_println!("{line}");
+            }
+        }
         run_auth_status(&client, &credentials.instance_url, self.service).await
     }
 }

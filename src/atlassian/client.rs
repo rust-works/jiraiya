@@ -65,6 +65,9 @@ use crate::atlassian::jira_types::{
     SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{JiraProfileTimeZone, WorklogWrite, WorklogWriteOptions};
+use crate::atlassian::oauth::gateway::Gateway;
+use crate::atlassian::oauth::session::Session;
+use crate::atlassian::oauth::OAuthCredentials;
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value,
@@ -507,11 +510,48 @@ pub struct AtlassianClient {
     client: Client,
     instance_url: String,
     auth_header: HeaderValue,
+    /// How the client authenticates, which also says the deployment (see
+    /// [`Self::auth_mode`]). OAuth credentials are Cloud's, so they count as
+    /// [`AuthMode::Basic`] here.
     auth_mode: AuthMode,
     /// Who the credentials are, never the secret: the email for Basic auth,
-    /// `pat` for a bearer token. Recorded as the request log's
-    /// `auth_principal`.
+    /// `pat` for a bearer token, `oauth` for an OAuth session. Recorded as the
+    /// request log's `auth_principal`.
     principal: String,
+    /// The token session and gateway routing of OAuth credentials; `None`
+    /// for Basic and Bearer, whose requests are sent as they always were.
+    oauth: Option<Box<OAuthLink>>,
+}
+
+/// What an OAuth client sends requests through: the session that keeps the
+/// access token fresh and the table that maps site URLs to the gateway.
+struct OAuthLink {
+    session: Session,
+    gateway: Gateway,
+}
+
+/// Where one request goes and what it carries, as the credentials decide.
+struct Target {
+    /// The address sent to: the URL given for Basic and Bearer, the gateway's
+    /// for OAuth.
+    url: String,
+    /// The `Authorization` header.
+    auth: HeaderValue,
+    /// For OAuth, the generation of the tokens `auth` carries.
+    generation: Option<u64>,
+}
+
+/// The HTTP client every Atlassian request, and the sign-in's, is sent with
+/// (the one place a client is built): connection and read timeouts, and
+/// `redirect` when a policy is given instead of reqwest's default.
+pub(crate) fn http_client(redirect: Option<reqwest::redirect::Policy>) -> Result<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(connect_timeout())
+        .read_timeout(read_timeout());
+    if let Some(policy) = redirect {
+        builder = builder.redirect(policy);
+    }
+    builder.build().context("Failed to build HTTP client")
 }
 
 /// The multipart form uploading `files` as JIRA attachments, streaming each.
@@ -14133,14 +14173,10 @@ impl AtlassianClient {
         )
     }
 
-    /// Creates a client using Basic or Bearer credentials.
+    /// Creates a client using Basic, Bearer or OAuth credentials.
     pub fn with_auth(instance_url: &str, auth: &AtlassianAuth) -> Result<Self> {
         auth.validate()?;
-        let client = Client::builder()
-            .connect_timeout(connect_timeout())
-            .read_timeout(read_timeout())
-            .build()
-            .context("Failed to build HTTP client")?;
+        let instance_url = instance_url.trim_end_matches('/').to_string();
         let header = match auth {
             AtlassianAuth::Basic { email, api_token } => {
                 let encoded = base64::engine::general_purpose::STANDARD
@@ -14148,20 +14184,51 @@ impl AtlassianClient {
                 format!("Basic {encoded}")
             }
             AtlassianAuth::Bearer { token } => format!("Bearer {}", token.expose_secret()),
+            AtlassianAuth::OAuth(credentials) => {
+                return Self::with_oauth(instance_url, credentials)
+            }
         };
+        let client = http_client(None)?;
         let principal = match auth {
             AtlassianAuth::Basic { email, .. } => email.clone(),
-            AtlassianAuth::Bearer { .. } => "pat".to_string(),
+            _ => "pat".to_string(),
         };
         let mut auth_header =
             HeaderValue::from_str(&header).context("Invalid Atlassian authorization header")?;
         auth_header.set_sensitive(true);
         Ok(Self {
             client,
-            instance_url: instance_url.trim_end_matches('/').to_string(),
+            instance_url,
             auth_header,
             auth_mode: auth.mode(),
             principal,
+            oauth: None,
+        })
+    }
+
+    /// Creates a client for OAuth credentials: requests go to the gateway
+    /// with the session's access token.
+    ///
+    /// A redirect is followed as reqwest does for any client: to another host
+    /// (the media service an attachment download redirects to) without the
+    /// `Authorization` header, which reqwest removes when the host or port
+    /// changes. A test pins that no token reaches such a host.
+    fn with_oauth(instance_url: String, credentials: &OAuthCredentials) -> Result<Self> {
+        let gateway = Gateway::new(
+            &credentials.endpoints.gateway,
+            &instance_url,
+            &credentials.cloud_id,
+        )?;
+        Ok(Self {
+            client: http_client(None)?,
+            instance_url,
+            auth_header: HeaderValue::from_static(""),
+            auth_mode: AuthMode::Basic,
+            principal: "oauth".to_string(),
+            oauth: Some(Box::new(OAuthLink {
+                session: Session::new(credentials)?,
+                gateway,
+            })),
         })
     }
 
@@ -14192,14 +14259,15 @@ impl AtlassianClient {
     }
 
     /// Appends a best-effort HTTP record for one request attempt, tagged
-    /// with [`request_service`].
-    fn log_request(&self, method: &str, url: &str, attempt: &Attempt<'_>) {
+    /// with [`request_service`] of the URL the caller gave, and showing the
+    /// address it was sent to.
+    fn log_request(&self, method: &str, url: &str, target: &Target, attempt: &Attempt<'_>) {
         let service = request_service(url);
         let error = attempt.error.map(|error| error.to_string());
         request_log::record_http_with(
             service,
             method,
-            url,
+            &target.url,
             attempt.started,
             attempt.status,
             error.as_deref(),
@@ -14239,12 +14307,59 @@ impl AtlassianClient {
         }
     }
 
-    /// A request for `url` carrying the credentials, for the transport methods
-    /// below to send.
-    fn request(&self, method: Method, url: &str) -> RequestBuilder {
+    /// A request to `url` carrying `auth`, for the transport methods below to
+    /// send.
+    fn request(&self, method: Method, url: &str, auth: &HeaderValue) -> RequestBuilder {
         self.client
             .request(method, url)
-            .header("Authorization", &self.auth_header)
+            .header("Authorization", auth)
+    }
+
+    /// Where a request for `url` goes and what it carries.
+    ///
+    /// Basic and Bearer credentials send to `url` itself. OAuth credentials
+    /// send to the gateway's address of it, with an access token the session
+    /// has refreshed if it was about to expire, and refuse a URL the gateway
+    /// cannot serve rather than send the token to the site.
+    async fn target(&self, url: &str) -> Result<Target> {
+        let Some(oauth) = &self.oauth else {
+            return Ok(Target {
+                url: url.to_string(),
+                auth: self.auth_header.clone(),
+                generation: None,
+            });
+        };
+        let routed = oauth.gateway.route(url)?;
+        // Boxed with the refresh behind it: a request that needs none should
+        // not carry the space of one.
+        let authorization = Box::pin(oauth.session.authorization()).await?;
+        Ok(Target {
+            url: routed,
+            auth: authorization.header,
+            generation: Some(authorization.generation),
+        })
+    }
+
+    /// Sends a request with `send`, and, for OAuth credentials, sends it once
+    /// more with refreshed tokens if the answer is 401.
+    async fn send_authenticated<F, Fut>(&self, url: &str, send: F) -> Result<reqwest::Response>
+    where
+        F: Fn(Target) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<reqwest::Response>> + Send,
+    {
+        let target = self.target(url).await?;
+        let generation = target.generation;
+        // Boxed, so that the (large) future of a request is not also held in
+        // the future of every caller.
+        let response = Box::pin(send(target)).await?;
+        let (Some(oauth), Some(generation)) = (&self.oauth, generation) else {
+            return Ok(response);
+        };
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        Box::pin(oauth.session.recover(generation)).await?;
+        Box::pin(send(self.target(url).await?)).await
     }
 
     /// Sends an authenticated GET request and returns the raw response.
@@ -14252,16 +14367,7 @@ impl AtlassianClient {
     /// Shared transport method used by both JIRA and Confluence API
     /// implementations.
     pub async fn get_json(&self, url: &str) -> Result<reqwest::Response> {
-        send_with_retry(
-            || {
-                self.request(Method::GET, url)
-                    .header("Accept", "application/json")
-            },
-            Self::log_capture(),
-            |attempt| self.log_request("GET", url, attempt),
-        )
-        .await
-        .map_err(|error| transport_error(error, "GET"))
+        self.get_json_raw_accept(url, "application/json").await
     }
 
     /// Sends an authenticated PUT request with a JSON body and returns the raw response.
@@ -14273,17 +14379,20 @@ impl AtlassianClient {
         url: &str,
         body: &T,
     ) -> Result<reqwest::Response> {
-        send_with_retry(
-            || {
-                self.request(Method::PUT, url)
-                    .header("Content-Type", "application/json")
-                    .json(body)
-            },
-            Self::log_capture(),
-            |attempt| self.log_request("PUT", url, attempt),
-        )
+        self.send_authenticated(url, |target| async move {
+            send_with_retry(
+                || {
+                    self.request(Method::PUT, &target.url, &target.auth)
+                        .header("Content-Type", "application/json")
+                        .json(body)
+                },
+                Self::log_capture(),
+                |attempt| self.log_request("PUT", url, &target, attempt),
+            )
+            .await
+            .map_err(|error| transport_error(error, "PUT"))
+        })
         .await
-        .map_err(|error| transport_error(error, "PUT"))
     }
 
     /// Sends an authenticated POST request with a JSON body and returns the raw response.
@@ -14292,17 +14401,20 @@ impl AtlassianClient {
         url: &str,
         body: &T,
     ) -> Result<reqwest::Response> {
-        send_with_retry(
-            || {
-                self.request(Method::POST, url)
-                    .header("Content-Type", "application/json")
-                    .json(body)
-            },
-            Self::log_capture(),
-            |attempt| self.log_request("POST", url, attempt),
-        )
+        self.send_authenticated(url, |target| async move {
+            send_with_retry(
+                || {
+                    self.request(Method::POST, &target.url, &target.auth)
+                        .header("Content-Type", "application/json")
+                        .json(body)
+                },
+                Self::log_capture(),
+                |attempt| self.log_request("POST", url, &target, attempt),
+            )
+            .await
+            .map_err(|error| transport_error(error, "POST"))
+        })
         .await
-        .map_err(|error| transport_error(error, "POST"))
     }
 
     /// Sends an authenticated GET request and returns raw bytes.
@@ -14320,13 +14432,16 @@ impl AtlassianClient {
 
     /// Sends an authenticated DELETE request and returns the raw response.
     pub async fn delete(&self, url: &str) -> Result<reqwest::Response> {
-        send_with_retry(
-            || self.request(Method::DELETE, url),
-            Self::log_capture(),
-            |attempt| self.log_request("DELETE", url, attempt),
-        )
+        self.send_authenticated(url, |target| async move {
+            send_with_retry(
+                || self.request(Method::DELETE, &target.url, &target.auth),
+                Self::log_capture(),
+                |attempt| self.log_request("DELETE", url, &target, attempt),
+            )
+            .await
+            .map_err(|error| transport_error(error, "DELETE"))
+        })
         .await
-        .map_err(|error| transport_error(error, "DELETE"))
     }
 
     /// Sends an authenticated PUT (with an empty JSON object) or DELETE
@@ -14342,22 +14457,26 @@ impl AtlassianClient {
         } else {
             (Method::DELETE, "DELETE")
         };
-        send_with_retry(
-            || {
-                let request = self
-                    .request(method.clone(), url)
-                    .header("X-Atlassian-Token", "no-check");
-                if put {
-                    request.json(&serde_json::json!({}))
-                } else {
-                    request
-                }
-            },
-            Self::log_capture(),
-            |attempt| self.log_request(name, url, attempt),
-        )
+        let method = &method;
+        self.send_authenticated(url, |target| async move {
+            send_with_retry(
+                || {
+                    let request = self
+                        .request(method.clone(), &target.url, &target.auth)
+                        .header("X-Atlassian-Token", "no-check");
+                    if put {
+                        request.json(&serde_json::json!({}))
+                    } else {
+                        request
+                    }
+                },
+                Self::log_capture(),
+                |attempt| self.log_request(name, url, &target, attempt),
+            )
+            .await
+            .map_err(|error| transport_error(error, name))
+        })
         .await
-        .map_err(|error| transport_error(error, name))
     }
 
     /// Sends an authenticated POST request with a multipart body and returns the raw response.
@@ -14375,32 +14494,41 @@ impl AtlassianClient {
         Fut: Future<Output = Result<reqwest::multipart::Form>> + Send,
     {
         let build_form = &build_form;
-        send_with_retry_rebuilt(
-            move || async move {
-                let mut request = self
-                    .request(Method::POST, url)
-                    .multipart(build_form().await?);
-                for (name, value) in extra_headers {
-                    request = request.header(*name, *value);
-                }
-                Ok(request)
-            },
-            Self::log_capture(),
-            |attempt| self.log_request("POST", url, attempt),
-        )
+        self.send_authenticated(url, |target| async move {
+            send_with_retry_rebuilt(
+                || async {
+                    let mut request = self
+                        .request(Method::POST, &target.url, &target.auth)
+                        .multipart(build_form().await?);
+                    for (name, value) in extra_headers {
+                        request = request.header(*name, *value);
+                    }
+                    Ok(request)
+                },
+                Self::log_capture(),
+                |attempt| self.log_request("POST", url, &target, attempt),
+            )
+            .await
+            .map_err(|error| transport_error(error, "multipart POST"))
+        })
         .await
-        .map_err(|error| transport_error(error, "multipart POST"))
     }
 
     /// Internal: GET with custom Accept header, retried like the others.
     async fn get_json_raw_accept(&self, url: &str, accept: &str) -> Result<reqwest::Response> {
-        send_with_retry(
-            || self.request(Method::GET, url).header("Accept", accept),
-            Self::log_capture(),
-            |attempt| self.log_request("GET", url, attempt),
-        )
+        self.send_authenticated(url, |target| async move {
+            send_with_retry(
+                || {
+                    self.request(Method::GET, &target.url, &target.auth)
+                        .header("Accept", accept)
+                },
+                Self::log_capture(),
+                |attempt| self.log_request("GET", url, &target, attempt),
+            )
+            .await
+            .map_err(|error| transport_error(error, "GET"))
+        })
         .await
-        .map_err(|error| transport_error(error, "GET"))
     }
 
     /// Fails with [`AtlassianError::CredentialsRejected`] when Jira says it did
@@ -15050,7 +15178,7 @@ impl AtlassianClient {
     /// (`is_default` is `None`).
     pub async fn get_priorities(&self, project_key: Option<&str>) -> Result<Vec<JiraPriority>> {
         let values = match (self.auth_mode, project_key) {
-            (AuthMode::Basic, _) => {
+            (AuthMode::Basic | AuthMode::OAuth, _) => {
                 let mut base = format!("{}/rest/api/3/priority/search", self.instance_url);
                 if let Some(key) = project_key {
                     let project = self.get_project(key).await?;
@@ -15084,7 +15212,7 @@ impl AtlassianClient {
     pub async fn get_resolutions(&self) -> Result<Vec<JiraResolution>> {
         let context = "Failed to parse JIRA resolutions response";
         let values = match self.auth_mode {
-            AuthMode::Basic => {
+            AuthMode::Basic | AuthMode::OAuth => {
                 let base = format!("{}/rest/api/3/resolution/search", self.instance_url);
                 self.get_list_values(&base, context).await?
             }
@@ -15853,7 +15981,7 @@ impl AtlassianClient {
         fields: &[String],
     ) -> Result<JiraSearchResult> {
         match self.auth_mode {
-            AuthMode::Basic => {
+            AuthMode::Basic | AuthMode::OAuth => {
                 self.validate_jql(jql).await?;
                 self.search_issues_by_token(jql, limit, fields).await
             }
@@ -16840,7 +16968,9 @@ impl AtlassianClient {
         // The count the agile API reports; the software API sends none.
         let mut total: u32 = 0;
         let base = match self.auth_mode {
-            AuthMode::Basic => format!("{}/rest/software/1.0/{path}", self.instance_url),
+            AuthMode::Basic | AuthMode::OAuth => {
+                format!("{}/rest/software/1.0/{path}", self.instance_url)
+            }
             AuthMode::Bearer => format!("{}/rest/agile/1.0/{path}", self.instance_url),
         };
 
@@ -16856,7 +16986,7 @@ impl AtlassianClient {
             let mut params: Vec<(&str, &str)> =
                 vec![("maxResults", &page_size), ("fields", &requested)];
             match self.auth_mode {
-                AuthMode::Basic => {
+                AuthMode::Basic | AuthMode::OAuth => {
                     if let Some(token) = &page_token {
                         params.push(("nextPageToken", token));
                     }
@@ -16876,7 +17006,7 @@ impl AtlassianClient {
             let parse_context = || format!("Failed to parse {what} response");
 
             let (issues, names, done) = match self.auth_mode {
-                AuthMode::Basic => {
+                AuthMode::Basic | AuthMode::OAuth => {
                     let page: SoftwareIssuePage =
                         response.json().await.with_context(parse_context)?;
                     page_token = page.next_page_token;
@@ -17939,7 +18069,7 @@ impl AtlassianClient {
             move_custom_fields,
         )?;
         let response = match self.auth_mode {
-            AuthMode::Basic => {
+            AuthMode::Basic | AuthMode::OAuth => {
                 let mut body = serde_json::Map::new();
                 if let Some(v) = moves.fix {
                     body.insert("moveFixIssuesTo".to_string(), v.into());
@@ -19233,9 +19363,11 @@ impl AtlassianClient {
     /// Verifies credentials against the selected service's current-user API.
     pub async fn auth_identity(&self, service: AuthService) -> Result<AuthIdentity> {
         let path = match (self.auth_mode, service) {
-            (AuthMode::Basic, AuthService::Jira) => "/rest/api/3/myself",
+            (AuthMode::Basic | AuthMode::OAuth, AuthService::Jira) => "/rest/api/3/myself",
             (AuthMode::Bearer, AuthService::Jira) => "/rest/api/2/myself",
-            (AuthMode::Basic, AuthService::Confluence) => "/wiki/rest/api/user/current",
+            (AuthMode::Basic | AuthMode::OAuth, AuthService::Confluence) => {
+                "/wiki/rest/api/user/current"
+            }
             (AuthMode::Bearer, AuthService::Confluence) => "/rest/api/user/current",
         };
         let url = format!("{}{path}", self.instance_url);
@@ -21643,5 +21775,510 @@ mod request_log_tests {
         );
         assert!(streamed.response_headers.is_empty());
         assert!(streamed.response_body.is_none());
+    }
+}
+
+/// A client signed in with OAuth: requests go to the gateway with the access
+/// token, which is refreshed, and never to the site (rust-works/jiraiya#606).
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod oauth_tests {
+    use super::*;
+    use crate::atlassian::oauth::fixtures::{
+        credentials, endpoints, settings_store, token_body, CLIENT_ID, CLIENT_SECRET, CLOUD_ID,
+        SITE,
+    };
+    use crate::atlassian::oauth::{TokenSet, TokenStore};
+    use crate::request_log::{test_sink, RequestLogContext, CTX};
+    use serde_json::json;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A time far enough ahead that tokens saved by [`settings_store`] are
+    /// fresh for a client reading the real clock.
+    fn far_future() -> i64 {
+        crate::atlassian::oauth::unix_now() + 100_000
+    }
+
+    fn oauth_client(
+        server: &MockServer,
+        store: TokenStore,
+        expires_at: Option<i64>,
+    ) -> AtlassianClient {
+        let credentials = credentials(store, endpoints(server), expires_at);
+        AtlassianClient::with_auth(SITE, &AtlassianAuth::OAuth(Box::new(credentials))).unwrap()
+    }
+
+    fn fresh_client(server: &MockServer) -> (AtlassianClient, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = settings_store(dir.path(), far_future());
+        (oauth_client(server, store, Some(far_future())), dir)
+    }
+
+    fn jira(p: &str) -> String {
+        format!("/ex/jira/{CLOUD_ID}{p}")
+    }
+
+    fn confluence(p: &str) -> String {
+        format!("/ex/confluence/{CLOUD_ID}{p}")
+    }
+
+    #[tokio::test]
+    async fn the_site_stays_the_instance_and_the_deployment_is_cloud() {
+        let server = MockServer::start().await;
+        let (client, _dir) = fresh_client(&server);
+        assert_eq!(client.instance_url(), SITE);
+        assert_eq!(client.auth_mode(), AuthMode::Basic);
+        assert_eq!(client.principal, "oauth");
+        assert!(client
+            .require_jira_cloud("x", ServerDcGap::RichText)
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn jira_and_confluence_requests_reach_their_gateway_paths_with_the_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(jira("/rest/api/3/myself")))
+            .and(header("Authorization", "Bearer access-1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"displayName": "Ada", "accountId": "acc"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(confluence("/wiki/rest/api/user/current")))
+            .and(header("Authorization", "Bearer access-1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"displayName": "Ada", "accountId": "acc"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (client, _dir) = fresh_client(&server);
+        assert_eq!(
+            client
+                .auth_identity(AuthService::Jira)
+                .await
+                .unwrap()
+                .display_name,
+            "Ada"
+        );
+        assert_eq!(
+            client
+                .auth_identity(AuthService::Confluence)
+                .await
+                .unwrap()
+                .display_name,
+            "Ada"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_request_is_routed_and_authenticated() {
+        let server = MockServer::start().await;
+        Mock::given(path(jira("/rest/api/3/thing")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
+        let (client, _dir) = fresh_client(&server);
+        let url = format!("{SITE}/rest/api/3/thing?a=b%20c");
+
+        assert_eq!(client.get_bytes(&url).await.unwrap(), b"ok");
+        assert!(client.get_json(&url).await.unwrap().status().is_success());
+        assert!(client
+            .post_json(&url, &json!({}))
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert!(client
+            .put_json(&url, &json!({}))
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert!(client.delete(&url).await.unwrap().status().is_success());
+        assert!(client
+            .put_or_delete_no_check(false, &url)
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert!(client
+            .put_or_delete_no_check(true, &url)
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+
+        let received = server.received_requests().await.unwrap();
+        let verbs: Vec<&str> = received.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(
+            verbs,
+            ["GET", "GET", "POST", "PUT", "DELETE", "DELETE", "PUT"]
+        );
+        for request in &received {
+            assert_eq!(request.url.path(), jira("/rest/api/3/thing"));
+            assert_eq!(request.url.query(), Some("a=b%20c"));
+            assert_eq!(request.headers["authorization"], "Bearer access-1");
+        }
+        assert!(received[5].headers.contains_key("x-atlassian-token"));
+        assert!(received[6].headers.contains_key("x-atlassian-token"));
+        assert!(!received[4].headers.contains_key("x-atlassian-token"));
+    }
+
+    #[tokio::test]
+    async fn uploads_are_routed_with_their_headers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(jira("/rest/api/3/issue/PROJ-1/attachments")))
+            .and(header("Authorization", "Bearer access-1"))
+            .and(header("X-Atlassian-Token", "no-check"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (client, dir) = fresh_client(&server);
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "hello").unwrap();
+        client.upload_attachments("PROJ-1", &[file]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_401_refreshes_the_tokens_and_replays_the_request_with_its_body() {
+        let server = MockServer::start().await;
+        let body = json!({"fields": {"summary": "hello"}});
+        Mock::given(method("POST"))
+            .and(path(jira("/rest/api/3/issue")))
+            .and(header("Authorization", "Bearer access-1"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(jira("/rest/api/3/issue")))
+            .and(header("Authorization", "Bearer access-2"))
+            .and(body_json(&body))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(body_json(json!({
+                "grant_type": "refresh_token",
+                "client_id": CLIENT_ID,
+                "client_secret": CLIENT_SECRET,
+                "refresh_token": "refresh-1",
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(token_body("access-2", "refresh-2")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = settings_store(dir.path(), far_future());
+        let TokenStore::Settings { path: settings, .. } = store.clone() else {
+            unreachable!()
+        };
+        let client = oauth_client(&server, store, Some(far_future()));
+
+        let response = client
+            .post_json(&format!("{SITE}/rest/api/3/issue"), &body)
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 201);
+        let saved = crate::atlassian::oauth::store::read_tokens(&settings, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.refresh_token.unwrap().expose_secret(), "refresh-2");
+        assert_eq!(saved.access_token.expose_secret(), "access-2");
+        // The next request uses the new token with no more refreshing.
+        Mock::given(method("GET"))
+            .and(path(jira("/rest/api/3/myself")))
+            .and(header("Authorization", "Bearer access-2"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        client
+            .get_json(&format!("{SITE}/rest/api/3/myself"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_token_about_to_expire_is_refreshed_before_the_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(token_body("access-2", "refresh-2")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(jira("/rest/api/3/myself")))
+            .and(header("Authorization", "Bearer access-2"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let soon = crate::atlassian::oauth::unix_now() + 10;
+        let client = oauth_client(&server, settings_store(dir.path(), soon), Some(soon));
+        client
+            .get_json(&format!("{SITE}/rest/api/3/myself"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_401_is_the_answer_and_nothing_loops() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(token_body("access-2", "refresh-2")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (client, _dir) = fresh_client(&server);
+        let response = client
+            .get_json(&format!("{SITE}/rest/api/3/myself"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn a_401_that_cannot_be_refreshed_says_why() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = oauth_client(
+            &server,
+            TokenStore::ReadOnly("it comes from ATLASSIAN_OAUTH_ACCESS_TOKEN".into()),
+            Some(far_future()),
+        );
+        let error = client
+            .get_json(&format!("{SITE}/rest/api/3/myself"))
+            .await
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("cannot be refreshed"), "{text}");
+        assert!(text.contains("ATLASSIAN_OAUTH_ACCESS_TOKEN"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn what_the_gateway_cannot_serve_is_refused_and_nothing_is_sent() {
+        let server = MockServer::start().await;
+        let (client, _dir) = fresh_client(&server);
+        for url in [
+            format!("{SITE}/wiki/download/attachments/123456/file.png"),
+            format!("{SITE}/secure/attachment/10001/file.png"),
+            "https://evil.example/rest/api/3/myself".to_string(),
+            "https://api.media.atlassian.com/file/1/binary".to_string(),
+        ] {
+            let error = client.get_bytes(&url).await.unwrap_err().to_string();
+            assert!(
+                error.contains("cannot be reached with OAuth")
+                    || error.contains("Refusing to send"),
+                "{url}: {error}"
+            );
+            assert!(client.post_json(&url, &json!({})).await.is_err());
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_redirect_off_the_gateway_is_followed_without_the_token() {
+        let server = MockServer::start().await;
+        let elsewhere = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/steal"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&elsewhere)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(jira("/rest/api/3/leaving")))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/steal", elsewhere.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(jira("/rest/api/3/moved")))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", jira("/rest/api/3/there")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(jira("/rest/api/3/there")))
+            .and(header("Authorization", "Bearer access-1"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (client, _dir) = fresh_client(&server);
+
+        let left = client
+            .get_json(&format!("{SITE}/rest/api/3/leaving"))
+            .await
+            .unwrap();
+        assert_eq!(left.status(), 200, "the other host's answer");
+        let landed = elsewhere.received_requests().await.unwrap();
+        assert_eq!(landed.len(), 1);
+        assert!(
+            !landed[0].headers.contains_key("authorization"),
+            "no token reaches another host: {:?}",
+            landed[0].headers
+        );
+
+        // Within the gateway it is followed, with the token.
+        let moved = client
+            .get_json(&format!("{SITE}/rest/api/3/moved"))
+            .await
+            .unwrap();
+        assert_eq!(moved.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn the_request_log_shows_the_gateway_address_and_no_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let (client, _dir) = fresh_client(&server);
+        let ctx = RequestLogContext::cli();
+        let id = ctx.invocation_id.clone();
+        CTX.scope(ctx, async {
+            client
+                .get_json(&format!("{SITE}/wiki/rest/api/user/current"))
+                .await
+                .unwrap();
+        })
+        .await;
+        let records = test_sink::records_for(&id);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].service.as_deref(), Some("confluence"));
+        assert_eq!(
+            records[0].url.as_deref(),
+            Some(
+                format!(
+                    "{}{}",
+                    server.uri(),
+                    confluence("/wiki/rest/api/user/current")
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(records[0].auth_principal.as_deref(), Some("oauth"));
+        let line = serde_json::to_string(&records[0]).unwrap();
+        assert!(
+            !line.contains("access-1") && !line.contains("refresh-1"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_client_never_shows_a_token() {
+        let credentials = credentials(
+            TokenStore::ReadOnly("x".into()),
+            crate::atlassian::oauth::OAuthEndpoints::default(),
+            None,
+        );
+        let auth = AtlassianAuth::OAuth(Box::new(credentials));
+        assert!(!format!("{auth:?}").contains("access-1"));
+        let client = AtlassianClient::with_auth(SITE, &auth).unwrap();
+        assert!(client.auth_header.is_sensitive() || client.auth_header.is_empty());
+        assert_eq!(auth.mode(), AuthMode::OAuth);
+    }
+
+    #[test]
+    fn a_blank_token_or_a_bad_cloud_id_is_refused_when_the_client_is_built() {
+        let mut credentials = credentials(
+            TokenStore::ReadOnly("x".into()),
+            crate::atlassian::oauth::OAuthEndpoints::default(),
+            None,
+        );
+        credentials.cloud_id = "a/b".to_string();
+        assert!(AtlassianClient::with_auth(
+            SITE,
+            &AtlassianAuth::OAuth(Box::new(credentials.clone()))
+        )
+        .is_err());
+        credentials.cloud_id = CLOUD_ID.to_string();
+        credentials.access_token = " ".into();
+        assert!(
+            AtlassianClient::with_auth(SITE, &AtlassianAuth::OAuth(Box::new(credentials))).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn another_sessions_rotation_is_adopted_by_a_client_that_gets_a_401() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header("Authorization", "Bearer access-1"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(header("Authorization", "Bearer access-other"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // The token endpoint must not be asked: the other process spent it.
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_json(json!({"error": "invalid_grant"})),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = settings_store(dir.path(), far_future());
+        let TokenStore::Settings { path: settings, .. } = store.clone() else {
+            unreachable!()
+        };
+        let client = oauth_client(&server, store, Some(far_future()));
+        crate::atlassian::oauth::store::write_tokens(
+            &settings,
+            None,
+            &TokenSet {
+                access_token: "access-other".into(),
+                refresh_token: Some("refresh-other".into()),
+                expires_at: far_future(),
+                scopes: Vec::new(),
+            },
+        )
+        .unwrap();
+        let response = client
+            .get_json(&format!("{SITE}/rest/api/3/myself"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
     }
 }

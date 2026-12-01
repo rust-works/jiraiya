@@ -61,6 +61,10 @@ pub enum Commands {
     Confluence(atlassian::confluence::ConfluenceCommand),
     /// Converts between JFM markdown and ADF JSON.
     Convert(atlassian::convert::ConvertCommand),
+    /// Signs in to Atlassian Cloud with OAuth 2.0 in the browser.
+    Login(atlassian::login::OAuthLoginCommand),
+    /// Removes the saved Atlassian credentials (API token, PAT or OAuth).
+    Logout(atlassian::auth::LogoutCommand),
     /// Manages Atlassian Cloud credentials.
     Auth(atlassian::auth::AuthCommand),
     /// Search the local invocation + HTTP request log.
@@ -205,6 +209,8 @@ impl Commands {
             Self::Jira(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Confluence(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Convert(cmd) => cmd.execute(),
+            Self::Login(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Logout(cmd) => cmd.run().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Auth(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Log(log_cmd) => log_cmd.execute(),
             Self::Resources(resources_cmd) => resources_cmd.execute(),

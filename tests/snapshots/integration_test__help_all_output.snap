@@ -12,6 +12,8 @@ Commands:
   jira        JIRA issue management, search, agile boards, and more
   confluence  Confluence page management, search, and more
   convert     Converts between JFM markdown and ADF JSON
+  login       Signs in to Atlassian Cloud with OAuth 2.0 in the browser
+  logout      Removes the saved Atlassian credentials (API token, PAT or OAuth)
   auth        Manages Atlassian Cloud credentials
   log         Search the local invocation + HTTP request log
   resources   Embedded reference resources (specs, etc.)
@@ -34,7 +36,7 @@ Usage: auth <COMMAND>
 
 Commands:
   login   Configures Atlassian credentials interactively
-  logout  Removes Atlassian credentials from settings.json
+  logout  Removes Atlassian credentials (API token, PAT or OAuth) from settings.json
   status  Shows the current authentication status (mirrors the `atlassian_auth_status` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
@@ -57,9 +59,9 @@ Options:
 
 ================================================================================
 
-jiraiya auth logout - Removes Atlassian credentials from settings.json
+jiraiya auth logout - Removes Atlassian credentials (API token, PAT or OAuth) from settings.json
 
-Removes Atlassian credentials from settings.json
+Removes Atlassian credentials (API token, PAT or OAuth) from settings.json
 
 Usage: logout
 
@@ -4261,6 +4263,36 @@ Options:
       --max-size <SIZE>   Trim the oldest records until the file is at most this size (e.g. `10mb`, `512kb`, `1048576`); applied after `--older-than`
       --dry-run           Report what would be removed without modifying the log
   -h, --help              Print help
+
+
+================================================================================
+
+jiraiya login - Signs in to Atlassian Cloud with OAuth 2.0 in the browser
+
+Signs in to Atlassian Cloud with OAuth 2.0 in the browser
+
+Usage: login [OPTIONS]
+
+Options:
+      --site <URL_OR_NAME>  The site to sign in to when the sign-in covers several: its URL or its name. Without it, a prompt on a terminal, and an error otherwise
+      --scope <SCOPE>       A scope to request, instead of the Jira and Confluence scopes jiraiya asks for by default; repeat it, or separate scopes with spaces or commas. `offline_access`, which makes Atlassian issue a refresh token, is always added. Each scope must also be added to the app in the developer console
+      --port <PORT>         The loopback port the redirect is received on; the callback URL registered in the app must be `http://localhost:<port>/callback`. Defaults to `JIRAIYA_OAUTH_REDIRECT_PORT`, then to 8976
+      --timeout <SECONDS>   Seconds to wait for the browser to return from Atlassian [default: 300]
+      --no-browser          Print the sign-in URL and open nothing, for a machine without a browser (open the URL on one that has, which must reach this machine's loopback port, such as through `ssh -L`)
+      --pkce                Send a PKCE challenge with the sign-in. Atlassian's documentation does not mention PKCE, so it is off unless asked for
+  -h, --help                Print help
+
+
+================================================================================
+
+jiraiya logout - Removes the saved Atlassian credentials (API token, PAT or OAuth)
+
+Removes the saved Atlassian credentials (API token, PAT or OAuth)
+
+Usage: logout
+
+Options:
+  -h, --help  Print help
 
 
 ================================================================================

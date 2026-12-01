@@ -24,8 +24,11 @@ impl JiraiyaServer {
     /// Boolean presence flags only — never returns secret values.
     #[tool(
         description = "Report which Atlassian credential scopes have credentials configured. \
-                       Returns credential presence flags, auth_mode (basic or bearer), and configuration_state only — NEVER includes the email, API \
-                       token, PAT, or any other secret. The instance URL (non-secret) is the one \
+                       Returns credential presence flags, auth_mode (basic, bearer or oauth), and configuration_state only — NEVER includes the email, API \
+                       token, PAT, OAuth tokens, or any other secret. For an OAuth login \
+                       (`jiraiya login`) `oauth` gives its scopes, when the access token expires and \
+                       whether it has, and, when the tokens cannot be refreshed, why \
+                       (refresh_unavailable). The instance URL (non-secret) is the one \
                        requests go to, and instance_source says whether `JIRAIYA_INSTANCE` or \
                        `ATLASSIAN_INSTANCE_URL` supplied it; instance_url_error, when present, says why \
                        that URL would be refused (no scheme, a path on a Cloud site, or http://); \
@@ -112,6 +115,29 @@ mod tests {
             assert!(!text.contains("mcp_tools"));
             assert!(!text.contains("settings_error"));
         }
+    }
+
+    /// rust-works/jiraiya#606: an OAuth login is reported without its tokens.
+    #[test]
+    fn auth_status_reports_an_oauth_login_without_its_tokens() {
+        use crate::atlassian::auth::{status_from, ATLASSIAN_INSTANCE_URL};
+        use crate::test_support::env::MapEnv;
+        let env = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, "https://example.atlassian.net")
+            .with("ATLASSIAN_OAUTH_ACCESS_TOKEN", "never-return-access")
+            .with("ATLASSIAN_OAUTH_REFRESH_TOKEN", "never-return-refresh")
+            .with("ATLASSIAN_OAUTH_CLOUD_ID", "cloud-1")
+            .with("ATLASSIAN_OAUTH_SCOPES", "read:jira-work")
+            .with("JIRAIYA_OAUTH_CLIENT_SECRET", "never-return-secret");
+        let result = auth_status_result(&status_from(&env), None).unwrap();
+        let text = result.content[0].as_text().unwrap().text.clone();
+        let parsed: serde_norway::Value = serde_norway::from_str(&text).unwrap();
+        let scope = &parsed["scopes"][0];
+        assert_eq!(scope["auth_mode"].as_str(), Some("oauth"));
+        assert_eq!(scope["configuration_state"].as_str(), Some("configured"));
+        assert_eq!(scope["oauth"]["has_refresh_token"].as_bool(), Some(true));
+        assert_eq!(scope["oauth"]["scopes"][0].as_str(), Some("read:jira-work"));
+        assert!(!text.contains("never-return"), "{text}");
     }
 
     /// rust-works/jiraiya#441: a configured tool selection follows the

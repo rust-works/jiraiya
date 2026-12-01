@@ -206,7 +206,9 @@ mod tests {
     /// skip their site check. Each file below spawns only after the client
     /// is built (`confluence/download.rs` hands its tasks the API), outside a
     /// tool call (the CLI, the server runtime), to run a secret helper whose
-    /// credentials are already chosen (`secret_env/command.rs`), or in tests.
+    /// credentials are already chosen (`secret_env/command.rs`), to wait for a
+    /// settings lock or serve a loopback redirect, neither of which loads
+    /// credentials (`oauth/store.rs`, `oauth/listener.rs`), or in tests.
     /// A new file that spawns must be checked the same way, then added here.
     #[test]
     fn work_that_spawns_does_not_load_credentials_itself() {
@@ -218,10 +220,14 @@ mod tests {
             "task::spawn(",
             ".spawn(async",
         ];
-        const CHECKED: [&str; 8] = [
+        const CHECKED: [&str; 12] = [
             "src/atlassian/adf_schema/drift.rs",
+            "src/atlassian/oauth/flow.rs",
+            "src/atlassian/oauth/listener.rs",
+            "src/atlassian/oauth/store.rs",
             "src/cli/atlassian/auth/hidden_input.rs",
             "src/cli/atlassian/confluence/download.rs",
+            "src/cli/atlassian/login.rs",
             "src/mcp/cancel.rs",
             "src/mcp/catalogue_cache.rs",
             "src/mcp/runtime.rs",

@@ -132,6 +132,49 @@ impl<T: EnvSource + ?Sized> EnvSource for &T {
     }
 }
 
+/// An owned copy of some variables, read from another [`EnvSource`] at one
+/// moment and answering the same four-spelling and `_ENV` lookups later.
+///
+/// For a secret that is resolved long after the source it came from is gone,
+/// such as an OAuth client secret a refresh needs mid-session: the spellings
+/// are copied (not resolved, so no helper runs) and the secret resolver reads
+/// them from here. Its `Debug` names the keys and never a value.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SnapshotEnv(std::collections::BTreeMap<String, String>);
+
+impl SnapshotEnv {
+    /// Copies each of `keys` that `source` sets.
+    pub fn of(source: &impl EnvSource, keys: &[&str]) -> Self {
+        Self(
+            keys.iter()
+                .filter_map(|key| source.var(key).map(|value| ((*key).to_string(), value)))
+                .collect(),
+        )
+    }
+
+    /// Adds `key` as `value`.
+    pub fn insert(&mut self, key: &str, value: &str) {
+        self.0.insert(key.to_string(), value.to_string());
+    }
+
+    /// The keys held, sorted.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+}
+
+impl std::fmt::Debug for SnapshotEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.keys()).finish()
+    }
+}
+
+impl EnvSource for SnapshotEnv {
+    fn var(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+}
+
 /// Returns `var`'s value when it is set and non-empty.
 ///
 /// The docs promise resolution "stopping at the first non-empty value", and

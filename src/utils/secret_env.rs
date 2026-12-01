@@ -82,6 +82,11 @@ pub const SECRET_ENV_VARS: &[&str] = &[
     // Atlassian
     "ATLASSIAN_API_TOKEN",
     "ATLASSIAN_PAT",
+    // OAuth 2.0 (3LO): the tokens `jiraiya login` stores and the client
+    // secret of the user's own app (rust-works/jiraiya#606).
+    "ATLASSIAN_OAUTH_ACCESS_TOKEN",
+    "ATLASSIAN_OAUTH_REFRESH_TOKEN",
+    "JIRAIYA_OAUTH_CLIENT_SECRET",
 ];
 
 /// Secret-shaped names that are deliberately **not** read through this
@@ -395,6 +400,19 @@ pub fn command_var_name(name: &str) -> String {
 #[must_use]
 pub fn env_var_name(name: &str) -> String {
     format!("{name}{ENV_SUFFIX}")
+}
+
+/// The four spellings of the secret `name`, in the order the resolver reads
+/// them: `NAME`, `NAME_FILE`, `NAME_COMMAND` and `NAME_ENV`. For code that
+/// copies or removes a secret's configuration without resolving it.
+#[must_use]
+pub fn spellings(name: &str) -> [String; 4] {
+    [
+        name.to_string(),
+        file_var_name(name),
+        command_var_name(name),
+        env_var_name(name),
+    ]
 }
 
 /// The companions of a secret's name, as owned strings: `NAME_FILE`,
