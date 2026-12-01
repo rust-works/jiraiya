@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use reqwest::header::HeaderMap;
 use reqwest::{Method, RequestBuilder, Response, ResponseBuilderExt as _};
 
+use crate::utils::terminal::safe_eprintln;
+
 /// Default timeout for just the connect phase (TCP + TLS handshake) of a
 /// REST client request. Overridable via
 /// [`CONNECT_TIMEOUT_ENV_VAR`].
@@ -447,7 +449,7 @@ where
             );
             match wait {
                 Ok(delay) => {
-                    eprintln!("{}", retry_notice(status, delay, attempt));
+                    safe_eprintln!("{}", retry_notice(status, delay, attempt));
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                     continue;

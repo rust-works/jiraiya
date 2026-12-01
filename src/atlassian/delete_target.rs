@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::request_url::path_segment;
+use crate::utils::terminal;
 
 /// Explains a failed read of a delete's target. A 404 means the target does
 /// not exist, or the caller may not see it: Jira and Confluence answer both
@@ -63,11 +64,12 @@ fn date(timestamp: &str) -> &str {
 }
 
 /// `target (details)`, leaving out blank details, or `target` alone when
-/// there are none.
+/// there are none. The details come from the site and the result is shown in a
+/// prompt, so each is put on one line ([`terminal::line()`]).
 fn named(target: &str, details: &[String]) -> String {
-    let details: Vec<&str> = details
+    let details: Vec<String> = details
         .iter()
-        .map(|d| d.trim())
+        .map(|d| terminal::line(d).trim().to_string())
         .filter(|d| !d.is_empty())
         .collect();
     if details.is_empty() {

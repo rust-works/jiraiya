@@ -12,6 +12,7 @@ use crate::cli::atlassian::format::{write_listing, Cell, Listing, OutputFormat, 
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::safe_writeln;
 
 /// Reads, adds and withdraws your vote on a JIRA issue.
 #[derive(Parser)]
@@ -97,9 +98,9 @@ async fn run_add(
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
     if client.add_vote_if_absent(key).await? {
-        writeln!(writer, "Added your vote to {key}.")?;
+        safe_writeln!(writer, "Added your vote to {key}.")?;
     } else {
-        writeln!(
+        safe_writeln!(
             writer,
             "You have already voted for {key}; nothing was added."
         )?;
@@ -158,9 +159,9 @@ impl RemoveCommand {
         match outcome {
             GuardOutcome::Proceed => {
                 if client.remove_vote_if_present(&self.key).await? {
-                    writeln!(writer, "Withdrew your vote from {}.", self.key)?;
+                    safe_writeln!(writer, "Withdrew your vote from {}.", self.key)?;
                 } else {
-                    writeln!(
+                    safe_writeln!(
                         writer,
                         "You have not voted for {}; nothing was withdrawn.",
                         self.key

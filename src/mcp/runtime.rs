@@ -18,6 +18,7 @@ use super::toolsets::ToolSelection;
 use super::JiraiyaServer;
 use crate::utils::env::{EnvSource, SystemEnv};
 use crate::utils::settings::McpSettings;
+use crate::utils::terminal::{safe_writeln, LogFields};
 
 /// Text shown after the options in `jiraiya-mcp --help`: what the server
 /// reads instead of command-line arguments.
@@ -112,6 +113,7 @@ pub fn try_init_tracing(settings_log_level: Option<&str>) -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
+        .fmt_fields(LogFields)
         .with_env_filter(EnvFilter::new(directive))
         .try_init()
         .map_err(|e| anyhow::anyhow!("tracing subscriber already set: {e}"))?;
@@ -203,10 +205,10 @@ pub fn log_server_selection() {
 /// Pulled out as its own function so the formatting can be exercised against
 /// an in-memory buffer without spawning a subprocess.
 pub fn write_error_chain<W: Write>(writer: &mut W, err: &anyhow::Error) -> std::io::Result<()> {
-    writeln!(writer, "Error: {err}")?;
+    safe_writeln!(writer, "Error: {err}")?;
     let mut source = err.source();
     while let Some(inner) = source {
-        writeln!(writer, "  Caused by: {inner}")?;
+        safe_writeln!(writer, "  Caused by: {inner}")?;
         source = inner.source();
     }
     Ok(())
@@ -239,6 +241,17 @@ mod tests {
         assert!(out.starts_with("Error: outermost\n"), "got: {out:?}");
         assert!(out.contains("  Caused by: middle\n"));
         assert!(out.contains("  Caused by: root\n"));
+    }
+
+    #[test]
+    fn write_error_chain_removes_control_characters() {
+        let err = anyhow!("answered \u{1b}[2J\u{9b}\u{202e}no").context("Failed");
+        let mut buf = Vec::new();
+        write_error_chain(&mut buf, &err).unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "Error: Failed\n  Caused by: answered [2Jno\n"
+        );
     }
 
     #[tokio::test]

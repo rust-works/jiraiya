@@ -17,6 +17,7 @@ use crate::cli::atlassian::format::{
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal;
 
 /// Lists version history (metadata only) for a Confluence page or blog post.
 ///
@@ -207,7 +208,7 @@ fn table_heading(page: &PageInfo) -> String {
     };
     format!(
         "{kind}: {} ({}){}",
-        page.title,
+        terminal::line(&page.title),
         page.id,
         match page.current_version {
             Some(v) => format!(" — current version {v}"),

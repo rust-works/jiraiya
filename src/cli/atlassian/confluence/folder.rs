@@ -15,6 +15,7 @@ use crate::cli::atlassian::format::{write_listing, Cell, Listing, OutputFormat, 
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_writeln};
 
 /// Creates, reads, deletes and restores Confluence folders.
 #[derive(Parser)]
@@ -103,7 +104,7 @@ impl CreateFolderCommand {
             return write_create_dry_run(&new, writer);
         }
         let folder = api.create_folder(&new).await?;
-        writeln!(writer, "{}", folder.id)?;
+        safe_writeln!(writer, "{}", folder.id)?;
         Ok(())
     }
 }
@@ -124,7 +125,7 @@ fn write_create_dry_run(new: &NewFolder, writer: &mut (dyn Write + Send)) -> Res
         format!("POST {}", NewFolder::PATH),
         body,
     ];
-    writeln!(writer, "{}", lines.join("\n"))?;
+    safe_writeln!(writer, "{}", lines.join("\n"))?;
     Ok(())
 }
 
@@ -209,8 +210,8 @@ impl DeleteFolderCommand {
                     e
                 }
             })?;
-            let title = &folder.title;
-            let to = folder.children_destination();
+            let title = terminal::line(&folder.title);
+            let to = terminal::line(&folder.children_destination());
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
                     prompt: &format!(
@@ -236,12 +237,12 @@ impl DeleteFolderCommand {
         // while the question waited is not sent a second delete.
         let folder = api.delete_folder(id).await?;
         let to = folder.children_destination();
-        let title = &folder.title;
+        let title = terminal::line(&folder.title);
         let message = format!(
             "Moved folder {id} ({title}) to the trash on {instance_url}. Its pages and folders \
              moved up to {to}."
         );
-        writeln!(writer, "{message}")?;
+        safe_writeln!(writer, "{message}")?;
         Ok(())
     }
 }
@@ -285,7 +286,7 @@ impl RestoreFolderCommand {
                     e
                 }
             })?;
-            let title = &restore.folder.title;
+            let title = terminal::line(&restore.folder.title);
             let body = serde_json::to_string_pretty(&restore.body())?;
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -315,10 +316,10 @@ impl RestoreFolderCommand {
         let message = format!(
             "Restored folder {id} ({}) from the trash on {instance_url}. It is under {}. \
              {RESTORE_LEAVES}",
-            folder.title,
+            terminal::line(&folder.title),
             folder.location()
         );
-        writeln!(writer, "{message}")?;
+        safe_writeln!(writer, "{message}")?;
         Ok(())
     }
 }

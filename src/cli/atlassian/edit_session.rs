@@ -14,6 +14,7 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::atlassian::error::AtlassianError;
 use crate::utils::fs::ensure_dir_0700;
+use crate::utils::terminal::{safe_eprintln, safe_println};
 
 /// Reads one menu answer, returning the number of bytes read, `0` at end of
 /// input.
@@ -66,7 +67,7 @@ impl EditSession {
         let file = dir.join(format!("{id}.md"));
         fs::write(&file, &original)
             .with_context(|| format!("Failed to write {}", file.display()))?;
-        println!("Saved to: {}", file.display());
+        safe_println!("Saved to: {}", file.display());
         Ok(Self {
             dir,
             file,
@@ -98,15 +99,15 @@ impl EditSession {
                         return Ok(Choice::Leave(Departure::Unchanged));
                     }
                     Ok(content) => return Ok(Choice::Accept(content)),
-                    Err(err) => eprintln!("Error: {err:#}"),
+                    Err(err) => safe_eprintln!("Error: {err:#}"),
                 },
                 "s" | "show" => match self.read() {
-                    Ok(content) => println!("\n{content}"),
-                    Err(err) => eprintln!("Error: {err:#}"),
+                    Ok(content) => safe_println!("\n{content}"),
+                    Err(err) => safe_eprintln!("Error: {err:#}"),
                 },
                 "e" | "edit" => {
                     if let Err(err) = open_editor(&self.file) {
-                        eprintln!("Error: {err:#}");
+                        safe_eprintln!("Error: {err:#}");
                     }
                 }
                 "q" | "quit" => return Ok(Choice::Leave(Departure::Quit)),
@@ -128,19 +129,19 @@ impl EditSession {
     /// done about it.
     fn reject(&mut self, error: &anyhow::Error) {
         self.rejected = true;
-        eprintln!("Error: {error:#}");
+        safe_eprintln!("Error: {error:#}");
         let file = self.file.display();
         if matches!(
             error.downcast_ref::<AtlassianError>(),
             Some(AtlassianError::VersionConflict { .. })
         ) {
             // The session is tied to the version it started from.
-            println!(
+            safe_println!(
                 "\nAccepting again cannot succeed. Quit, run `edit` again, and copy your changes \
                  from {file}"
             );
         } else {
-            println!(
+            safe_println!(
                 "\nYour changes were not applied. They are still in {file}: edit and accept \
                  again, or quit."
             );

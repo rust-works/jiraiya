@@ -21,6 +21,7 @@ use crate::cli::atlassian::helpers::{
     confirm_apply, create_client, print_dry_run, print_write_warnings, read_input,
 };
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal::{self, safe_eprintln, safe_println};
 
 /// Pushes content to a Confluence page.
 ///
@@ -260,7 +261,7 @@ impl WriteCommand {
             // A dry run stays usable as an offline check of the document; it
             // just cannot say how the page would change.
             Err(err) => {
-                eprintln!(
+                safe_eprintln!(
                     "warning: the {content_type} was not read ({err:#}); checking the input alone"
                 );
                 print_write_warnings(&link_warnings(&content.adf, LinkWrite::Update));
@@ -289,7 +290,7 @@ impl WriteCommand {
             return false;
         }
         print_write_warnings(&plan.warnings);
-        println!(
+        safe_println!(
             "{}",
             unchanged_message(content_type, &self.id, "pass --allow-unchanged")
         );
@@ -316,9 +317,9 @@ async fn run_write(
 ) -> Result<()> {
     print_write_warnings(&plan.warnings);
     if !force {
-        println!("About to update {id}:");
-        println!("  Title: {}", plan.describe_title());
-        println!("  Status: {}", plan.status.as_str());
+        safe_println!("About to update {id}:");
+        safe_println!("  Title: {}", terminal::line(&plan.describe_title()));
+        safe_println!("  Status: {}", plan.status.as_str());
         if !confirm_apply()? {
             return Ok(());
         }
@@ -326,7 +327,7 @@ async fn run_write(
 
     api.update_content(id, adf, plan.title.as_deref(), plan.base_version)
         .await?;
-    println!("Updated {id} successfully.");
+    safe_println!("Updated {id} successfully.");
 
     Ok(())
 }

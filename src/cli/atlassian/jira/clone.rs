@@ -8,6 +8,7 @@ use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::jira_clone::{plan_clone, run_clone, CloneOptions};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal::safe_eprintln;
 
 /// `--help` epilogue saying what a clone copies and what it does not.
 const CLONE_AFTER_HELP: &str = "\
@@ -135,7 +136,7 @@ async fn run_clone_command(
     let mut plan = plan_clone(client, key, options).await?;
     // Said once, on standard error, not in the YAML too.
     for warning in std::mem::take(&mut plan.warnings) {
-        eprintln!("warning: {warning}");
+        safe_eprintln!("warning: {warning}");
     }
     if dry_run {
         return plan.dry_run_yaml();

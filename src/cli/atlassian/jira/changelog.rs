@@ -13,6 +13,7 @@ use crate::atlassian::jira_types::{JiraChangelogEntry, JiraChangelogItem};
 use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal;
 
 /// Shows change history for one or more JIRA issues.
 ///
@@ -297,9 +298,11 @@ fn render_changelog(key: &str, entries: &[JiraChangelogEntry]) -> String {
     let mut text = format!("{key}:\n");
     for entry in entries {
         let timestamp = format_timestamp(&entry.created);
-        text.push_str(&format!("  {timestamp} by {}\n", entry.author));
+        let author = terminal::line(&entry.author);
+        text.push_str(&format!("  {timestamp} by {author}\n"));
         for item in &entry.items {
-            text.push_str(&format!("    {} {}\n", item.field, format_change(item)));
+            let field = terminal::line(&item.field);
+            text.push_str(&format!("    {field} {}\n", format_change(item)));
         }
     }
     text

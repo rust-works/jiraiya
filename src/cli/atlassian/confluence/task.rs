@@ -12,6 +12,7 @@ use crate::atlassian::confluence_task::{
 use crate::cli::atlassian::format::{write_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal::{self, safe_writeln};
 
 /// Lists, completes and reopens Confluence tasks.
 #[derive(Parser)]
@@ -242,7 +243,7 @@ fn task_listing(task: &ConfluenceTask) -> Listing {
             .filter_map(|(name, value)| value.map(|value| (*name, value)))
     };
     let lines: Vec<String> = present()
-        .map(|(name, value)| format!("{name}: {value}\n"))
+        .map(|(name, value)| format!("{name}: {}\n", terminal::line(value)))
         .collect();
     let text = lines.concat();
     Listing::new(Table::fields(present())).text(text)
@@ -272,7 +273,7 @@ async fn run_set_status(
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let change = api.set_task_status(id, status).await?;
-    writeln!(out, "{}", status_message(&change, status))?;
+    safe_writeln!(out, "{}", status_message(&change, status))?;
     Ok(())
 }
 

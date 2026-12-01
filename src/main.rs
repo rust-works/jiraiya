@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use clap::{CommandFactory, Parser};
 use jiraiya::request_log::{self, InvocationOutcome, RequestLogContext, Source};
+use jiraiya::utils::terminal::{self, LogFields};
 use jiraiya::Cli;
 
 fn main() {
@@ -140,6 +141,7 @@ fn init_tracing() {
     let (filter, rejected) = resolve_filter(env_filter.as_deref());
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        .fmt_fields(LogFields)
         .with_env_filter(filter)
         .init();
     if rejected {
@@ -162,13 +164,20 @@ fn resolve_filter(environment: Option<&str>) -> (tracing_subscriber::EnvFilter, 
 
 /// Prints an error and its source chain to stderr, then exits non-zero.
 fn die(e: &anyhow::Error) -> ! {
-    eprintln!("Error: {e}");
+    eprint!("{}", error_report(e));
+    process::exit(1);
+}
+
+/// An error and its source chain, as [`die`] prints them. An error can quote
+/// what the site answered, so it passes through [`terminal::block`].
+fn error_report(e: &anyhow::Error) -> String {
+    let mut report = format!("Error: {e}\n");
     let mut source = e.source();
     while let Some(err) = source {
-        eprintln!("  Caused by: {err}");
+        report.push_str(&format!("  Caused by: {err}\n"));
         source = err.source();
     }
-    process::exit(1);
+    terminal::block(&report)
 }
 
 #[cfg(test)]
@@ -216,6 +225,15 @@ mod tests {
         assert!(until_output_closes(|| Ok(())).unwrap().is_ok());
         let failure = until_output_closes(|| Err(io::Error::other("disk full").into()));
         assert_eq!(failure.unwrap().unwrap_err().to_string(), "disk full");
+    }
+
+    #[test]
+    fn an_error_report_names_the_chain_without_control_characters() {
+        let e = anyhow::anyhow!("HTTP 400: \u{1b}]0;x\u{7}no\r\u{9b}2J").context("Failed");
+        assert_eq!(
+            error_report(&e),
+            "Error: Failed\n  Caused by: HTTP 400: ]0;xno\n2J\n"
+        );
     }
 
     #[test]

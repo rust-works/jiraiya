@@ -19,6 +19,7 @@ use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     create_client, print_create_dry_run, read_input, FieldPreview,
 };
+use crate::utils::terminal::{safe_eprintln, safe_println};
 
 /// `--help` epilogue documenting the fields accepted only via JFM frontmatter,
 /// so they are discoverable without first triggering a runtime error.
@@ -232,7 +233,7 @@ impl CreateCommand {
 /// Prints each warning to standard error as a `warning: …` line.
 fn print_warnings(warnings: &[String]) {
     for warning in warnings {
-        eprintln!("warning: {warning}");
+        safe_eprintln!("warning: {warning}");
     }
 }
 
@@ -262,7 +263,7 @@ where
                 }
                 (false, _) => "the document's `instance` was",
             };
-            eprintln!("warning: the site was not read ({err:#}); {unchecked} not validated");
+            safe_eprintln!("warning: the site was not read ({err:#}); {unchecked} not validated");
             None
         }
         None => None,
@@ -340,7 +341,7 @@ async fn run_create(client: &AtlassianClient, params: &ResolvedJiraCreate) -> Re
     print_warnings(&plan.warnings);
     let result = create_planned_jira_issue(client, params, &plan.fields).await?;
 
-    println!("{}", result.key);
+    safe_println!("{}", result.key);
     Ok(())
 }
 

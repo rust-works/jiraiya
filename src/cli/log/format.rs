@@ -2,15 +2,18 @@
 
 use super::Format;
 use crate::request_log::{LogRecord, RecordKind, Source};
+use crate::utils::terminal;
 
 /// Renders one record for display.
 ///
 /// `raw` is the verbatim on-disk JSON line; the `json` format returns it
 /// unchanged so output is byte-identical to the file (composes with `jq`).
+/// `oneline` is for reading, and a record can hold text from the site (a URL,
+/// an error), so it passes through [`terminal::line()`].
 pub fn render(rec: &LogRecord, raw: &str, format: Format) -> String {
     match format {
         Format::Json => raw.to_string(),
-        Format::Oneline => oneline(rec),
+        Format::Oneline => terminal::line(&oneline(rec)),
         Format::Full => full(rec),
     }
 }
@@ -136,6 +139,22 @@ mod tests {
         let line = render(&rec, "", Format::Oneline);
         assert!(line.contains("ERR"));
         assert!(line.contains("error=timeout"));
+    }
+
+    #[test]
+    fn oneline_removes_control_characters_and_keeps_json_verbatim() {
+        let rec = LogRecord {
+            kind: RecordKind::Http,
+            error: Some("HTTP 400: \u{1b}[2J\nsecond\u{9b}\u{202e} line".to_string()),
+            ..LogRecord::default()
+        };
+        let line = render(&rec, "", Format::Oneline);
+        assert!(
+            line.ends_with("error=HTTP 400: [2J second line"),
+            "{line:?}"
+        );
+        let raw = "{\"error\":\"\u{9b}\u{202e}\"}";
+        assert_eq!(render(&rec, raw, Format::Json), raw);
     }
 
     #[test]

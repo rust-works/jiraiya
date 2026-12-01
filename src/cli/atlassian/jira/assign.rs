@@ -9,6 +9,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_assign::{AssigneeKind, JiraAssignment};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal::{self, safe_writeln};
 
 /// Assigns an issue to a user, unassigns it, or gives it the project's
 /// default assignee. The help text is on `JiraSubcommands::Assign`.
@@ -59,15 +60,16 @@ pub(crate) async fn run_assign(
         let path = client.assign_issue_path(key)?;
         let body = serde_json::to_string_pretty(&assignment.body())
             .context("Failed to render the request")?;
-        writeln!(
+        safe_writeln!(
             writer,
             "Would {}.\n\nPUT {path}\n{body}",
-            action("assign", "unassign", &assignment)
+            terminal::line(&action("assign", "unassign", &assignment))
         )?;
         return Ok(());
     }
     client.assign_issue(&assignment).await?;
-    writeln!(writer, "{}.", action("Assigned", "Unassigned", &assignment))?;
+    let done = action("Assigned", "Unassigned", &assignment);
+    safe_writeln!(writer, "{}.", terminal::line(&done))?;
     Ok(())
 }
 

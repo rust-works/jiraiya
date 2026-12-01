@@ -12,6 +12,7 @@ use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, 
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{safe_println, safe_writeln};
 
 /// Manages labels on Confluence pages and blog posts.
 #[derive(Parser)]
@@ -141,7 +142,7 @@ async fn run_add(
     labels: &[String],
 ) -> Result<()> {
     let added = api.add_labels(id, labels).await?;
-    println!("{}", add_confirmation(&added, content_type, id));
+    safe_println!("{}", add_confirmation(&added, content_type, id));
     Ok(())
 }
 
@@ -213,7 +214,7 @@ impl RemoveCommand {
                     on.iter().any(|label| label.to_lowercase() == name)
                 });
             if !absent.is_empty() {
-                writeln!(
+                safe_writeln!(
                     writer,
                     "Not on {content_type} {}: {}.",
                     self.id,
@@ -226,7 +227,7 @@ impl RemoveCommand {
                 } else {
                     "Removed"
                 };
-                writeln!(writer, "{none} no labels from {content_type} {}.", self.id)?;
+                safe_writeln!(writer, "{none} no labels from {content_type} {}.", self.id)?;
                 return Ok(());
             }
             names = present;
@@ -258,7 +259,7 @@ impl RemoveCommand {
                 let removed = api
                     .remove_labels_from(content_type, &self.id, &names)
                     .await?;
-                writeln!(
+                safe_writeln!(
                     writer,
                     "Removed {} label(s) from {content_type} {}: {}.",
                     removed.len(),

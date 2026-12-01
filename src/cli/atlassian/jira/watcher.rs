@@ -12,6 +12,7 @@ use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, Output
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::safe_writeln;
 
 /// Manages watchers on a JIRA issue.
 #[derive(Parser)]
@@ -98,9 +99,9 @@ async fn run_add(
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
     if client.add_watcher_if_absent(key, user).await? {
-        writeln!(writer, "Added watcher {user} to {key}.")?;
+        safe_writeln!(writer, "Added watcher {user} to {key}.")?;
     } else {
-        writeln!(
+        safe_writeln!(
             writer,
             "{user} is already watching {key}; nothing was added."
         )?;
@@ -167,12 +168,13 @@ impl RemoveCommand {
                     .remove_watcher_if_present(&self.key, &self.user)
                     .await?
                 {
-                    writeln!(writer, "Removed watcher {} from {}.", self.user, self.key)?;
+                    safe_writeln!(writer, "Removed watcher {} from {}.", self.user, self.key)?;
                 } else {
-                    writeln!(
+                    safe_writeln!(
                         writer,
                         "{} is not watching {}; nothing was removed.",
-                        self.user, self.key
+                        self.user,
+                        self.key
                     )?;
                 }
                 Ok(())

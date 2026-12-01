@@ -35,6 +35,7 @@ use crate::cli::confirm::ask;
 
 use super::edit_session::{edit_and_apply, OpenEditor, ReadLine};
 use super::format::ContentFormat;
+use crate::utils::terminal::{self, safe_eprintln, safe_print, safe_println};
 
 /// Fetches content and outputs it in the specified format.
 pub async fn run_read(
@@ -74,7 +75,7 @@ pub fn render_content_item(
             output_text(&rendered, output)?;
 
             if let Some(path) = output {
-                eprintln!("Saved to: {path}");
+                safe_eprintln!("Saved to: {path}");
             }
         }
     }
@@ -108,7 +109,7 @@ pub async fn run_read_jira_with_fields(
             output_text(&rendered, output)?;
 
             if let Some(path) = output {
-                eprintln!("Saved to: {path}");
+                safe_eprintln!("Saved to: {path}");
             }
         }
     }
@@ -181,12 +182,12 @@ pub fn print_dry_run(
     status: Option<&str>,
     source: Option<&str>,
 ) -> Result<()> {
-    println!("Dry run for {id}:");
+    safe_println!("Dry run for {id}:");
     if !title.is_empty() {
-        println!("  Title: {title}");
+        safe_println!("  Title: {}", terminal::line(title));
     }
     if let Some(status) = status {
-        println!("  Status: {status}");
+        safe_println!("  Status: {status}");
     }
     print_adf_and_validation(adf, source)
 }
@@ -198,7 +199,7 @@ fn print_adf_and_validation(adf: &AdfDocument, source: Option<&str>) -> Result<(
     // (issue rust-works/jiraiya#312).
     let mut adf = adf.clone();
     fill_missing_local_ids(&mut adf);
-    println!(
+    safe_println!(
         "\nADF output:\n{}",
         serde_json::to_string_pretty(&adf).context("Failed to serialize ADF")?
     );
@@ -215,11 +216,11 @@ fn print_adf_and_validation(adf: &AdfDocument, source: Option<&str>) -> Result<(
             } else {
                 "violations"
             };
-            println!("\nValidation: {count} {noun}");
+            safe_println!("\nValidation: {count} {noun}");
             // The enriched error carries per-violation ADF path, hint, and —
             // when `source` is `Some` — the offending run's line:column and a
             // text excerpt (issue #1087).
-            println!("{err}");
+            safe_println!("{err}");
             Err(anyhow!("ADF validation failed: {count} {noun}"))
         }
     }
@@ -296,7 +297,7 @@ impl FieldPreview<'_> {
     fn print(&self) -> Result<()> {
         let description = self.describe()?;
         if !description.is_empty() {
-            print!("\n{description}");
+            safe_print!("\n{description}");
         }
         Ok(())
     }
@@ -312,18 +313,18 @@ pub fn print_create_dry_run(
     fields: FieldPreview<'_>,
 ) -> Result<()> {
     println!("Dry run — would create issue:");
-    println!("  Project:    {project}");
-    println!("  Type:       {issue_type}");
+    safe_println!("  Project:    {project}");
+    safe_println!("  Type:       {issue_type}");
     match summary {
-        Some(summary) => println!("  Summary:    {summary}"),
+        Some(summary) => safe_println!("  Summary:    {}", terminal::line(summary)),
         None => println!("  Summary:    (set as a field)"),
     }
     if !labels.is_empty() {
-        println!("  Labels:     {}", labels.join(", "));
+        safe_println!("  Labels:     {}", terminal::line(&labels.join(", ")));
     }
     fields.print()?;
     match adf {
-        Some(adf) => println!(
+        Some(adf) => safe_println!(
             "\nADF body:\n{}",
             serde_json::to_string_pretty(adf).context("Failed to serialize ADF")?
         ),
@@ -351,9 +352,9 @@ pub async fn run_write(
     api: &dyn AtlassianApi,
 ) -> Result<()> {
     if !force {
-        println!("About to update {id}:");
+        safe_println!("About to update {id}:");
         if !title.is_empty() {
-            println!("  Title: {title}");
+            safe_println!("  Title: {}", terminal::line(title));
         }
         if !confirm_apply()? {
             return Ok(());
@@ -363,7 +364,7 @@ pub async fn run_write(
     let title_ref = if title.is_empty() { None } else { Some(title) };
 
     api.update_content(id, adf, title_ref, None).await?;
-    println!("Updated {id} successfully.");
+    safe_println!("Updated {id} successfully.");
 
     Ok(())
 }
@@ -384,7 +385,7 @@ pub async fn run_write_jira_with_resolved_fields(
     client: &AtlassianClient,
 ) -> Result<()> {
     if !force {
-        print!(
+        safe_print!(
             "{}",
             describe_jira_fields_write(key, title, description_adf.is_some(), custom_fields)
         );
@@ -398,7 +399,7 @@ pub async fn run_write_jira_with_resolved_fields(
     client
         .update_issue_with_custom_fields(key, description_adf, title_ref, custom_fields)
         .await?;
-    println!("Updated {key} successfully.");
+    safe_println!("Updated {key} successfully.");
 
     Ok(())
 }
@@ -424,7 +425,7 @@ fn describe_jira_fields_write(
 ) -> String {
     let mut out = format!("About to update {key}:\n");
     if !title.is_empty() {
-        out.push_str(&format!("  Title: {title}\n"));
+        out.push_str(&format!("  Title: {}\n", terminal::line(title)));
     }
     let field_description = custom_fields.get("description");
     if has_body {
@@ -456,7 +457,7 @@ pub fn print_jira_fields_dry_run(
     reporter: Option<&str>,
     fields: FieldPreview<'_>,
 ) -> Result<()> {
-    print!(
+    safe_print!(
         "{}",
         describe_jira_fields_dry_run(key, adf.is_some(), assignee, reporter, fields)?
     );
@@ -514,7 +515,7 @@ fn describe_jira_plan(plan: &FieldPlan) -> String {
     } else {
         out.push_str("Field changes:\n");
         for change in changes {
-            out.push_str(&format!("  {change}\n"));
+            out.push_str(&format!("  {}\n", terminal::line(&change.to_string())));
         }
     }
     out.push_str(&format!("Description: ({})\n", plan.description.label()));
@@ -524,7 +525,7 @@ fn describe_jira_plan(plan: &FieldPlan) -> String {
 /// Reports what a document asked for that will not be written.
 pub fn print_write_warnings(warnings: &[String]) {
     for warning in warnings {
-        eprintln!("warning: {warning}");
+        safe_eprintln!("warning: {warning}");
     }
 }
 
@@ -537,8 +538,8 @@ pub fn print_jira_document_dry_run(
     adf: &AdfDocument,
     source: &str,
 ) -> Result<()> {
-    println!("Dry run for {key}:\n");
-    print!("{}", describe_jira_plan(plan));
+    safe_println!("Dry run for {key}:\n");
+    safe_print!("{}", describe_jira_plan(plan));
     print_write_warnings(&plan.warnings);
     print_adf_and_validation(adf, Some(source))
 }
@@ -556,13 +557,13 @@ pub async fn run_write_jira_document(
 ) -> Result<()> {
     print_write_warnings(&plan.warnings);
     if description_adf.is_none() && plan.fields.is_empty() {
-        println!("No writable changes for {key}; nothing was sent.");
+        safe_println!("No writable changes for {key}; nothing was sent.");
         return Ok(());
     }
 
     if !force {
-        println!("About to update {key}:");
-        print!("{}", describe_jira_plan(plan));
+        safe_println!("About to update {key}:");
+        safe_print!("{}", describe_jira_plan(plan));
         if !confirm_apply()? {
             return Ok(());
         }
@@ -571,9 +572,9 @@ pub async fn run_write_jira_document(
     client
         .update_issue_with_custom_fields(key, description_adf, None, &plan.fields)
         .await?;
-    println!("Updated {key} successfully.");
+    safe_println!("Updated {key} successfully.");
     for change in plan.changes.values() {
-        println!("  {change}");
+        safe_println!("  {}", terminal::line(&change.to_string()));
     }
 
     Ok(())
@@ -590,22 +591,22 @@ pub fn print_jira_offline_dry_run(
     reporter: Option<&str>,
     overrides: &std::collections::BTreeMap<String, serde_norway::Value>,
 ) -> Result<()> {
-    println!("Dry run for {key}:");
+    safe_println!("Dry run for {key}:");
     let frontmatter = serde_norway::to_string(&JfmFrontmatter::Jira(document.frontmatter.clone()))
         .context("Failed to serialize frontmatter")?;
-    println!("\nDocument frontmatter:\n{frontmatter}");
+    safe_println!("\nDocument frontmatter:\n{frontmatter}");
     for section in &document.sections {
-        println!("Custom field section: {} ({})", section.name, section.id);
+        safe_println!("Custom field section: {} ({})", section.name, section.id);
     }
     for (flag, value) in [("--assignee", assignee), ("--reporter", reporter)] {
         if let Some(value) = value {
-            println!("{flag}: {value:?}");
+            safe_println!("{flag}: {value:?}");
         }
     }
     for (name, value) in overrides {
         let rendered =
             serde_norway::to_string(value).context("Failed to serialize scalar as YAML")?;
-        println!("--set-field {name}: {}", rendered.trim());
+        safe_println!("--set-field {name}: {}", rendered.trim());
     }
     print_adf_and_validation(adf, Some(&document.body))
 }
@@ -620,7 +621,7 @@ pub async fn run_edit(
     id: &str,
     instance_url: &str,
 ) -> Result<()> {
-    println!("Fetching {id}...");
+    safe_println!("Fetching {id}...");
     let api = confluence.content(content_type);
     let item = confluence
         .hint_content_type(api.get_content(id).await, content_type, id, EDIT_CLI)
@@ -763,14 +764,14 @@ async fn apply_page_edit(
     print_write_warnings(&plan.warnings);
     api.update_content(id, &validated, plan.title.as_deref(), plan.base_version)
         .await?;
-    println!("Updated {id} successfully.");
+    safe_println!("Updated {id} successfully.");
     Ok(())
 }
 
 /// Interactive fetch-edit-push cycle for a JIRA issue. Applies every writable
 /// frontmatter field the user changed, and the description if the body changed.
 pub async fn run_jira_edit(key: &str, client: &AtlassianClient, instance_url: &str) -> Result<()> {
-    println!("Fetching {key}...");
+    safe_println!("Fetching {key}...");
     let issue = client.get_issue(key).await?;
     let original_content = issue_to_jfm_document(&issue, instance_url)?.render()?;
 
@@ -925,11 +926,11 @@ fn open_editor(file: &std::path::Path) -> Result<()> {
             if status.success() {
                 println!("Editor session completed.");
             } else {
-                println!("Editor exited with non-zero status: {:?}", status.code());
+                safe_println!("Editor exited with non-zero status: {:?}", status.code());
             }
         }
         Err(e) => {
-            println!("Failed to execute editor '{editor}': {e}");
+            safe_println!("Failed to execute editor '{editor}': {e}");
         }
     }
 

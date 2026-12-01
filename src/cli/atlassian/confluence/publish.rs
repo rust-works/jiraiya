@@ -10,6 +10,7 @@ use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_writeln};
 
 /// Publishes a Confluence draft that has never been published, as version 1.
 ///
@@ -61,9 +62,10 @@ impl PublishCommand {
             .plan_publish_of(content_type, &self.id, Some(PUBLISH_CLI))
             .await?;
         print_write_warnings(update.unchecked.as_slice());
+        let title = terminal::line(&update.title);
         let what = format!(
-            "{content_type} {} ({}) as version {}",
-            self.id, update.title, update.version
+            "{content_type} {} ({title}) as version {}",
+            self.id, update.version
         );
 
         let outcome = guard_destructive_with_io(
@@ -81,7 +83,7 @@ impl PublishCommand {
         }
 
         api.send_page_update(&update).await?;
-        writeln!(writer, "Published {what}.")?;
+        safe_writeln!(writer, "Published {what}.")?;
         Ok(())
     }
 }

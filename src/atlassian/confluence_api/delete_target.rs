@@ -14,6 +14,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 use crate::atlassian::delete_target::{capitalised, missing_target, missing_target_of};
 use crate::atlassian::request_url::path_segment;
+use crate::utils::terminal;
 
 /// How many reply IDs a refusal or a notice names before it counts the rest.
 const NAMED_REPLIES: usize = 10;
@@ -224,7 +225,7 @@ impl ConfluenceApi {
             None => String::new(),
         };
         Ok(AttachmentDeleteTarget {
-            name: format!("{target} ({}{on})", entry.title),
+            name: format!("{target} ({}{on})", terminal::line(&entry.title)),
             status: entry.status,
         })
     }

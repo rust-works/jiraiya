@@ -15,6 +15,7 @@ use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results};
 use crate::cli::atlassian::jira::search::{issue_listing, resolve_selected_fields, selected_ids};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_println, safe_writeln};
 
 /// Manages JIRA agile sprints.
 #[derive(Parser)]
@@ -338,7 +339,7 @@ impl DeleteCommand {
         }
 
         client.delete_sprint(self.sprint_id).await?;
-        writeln!(writer, "Deleted sprint {}.", self.sprint_id)?;
+        safe_writeln!(writer, "Deleted sprint {}.", self.sprint_id)?;
         Ok(())
     }
 }
@@ -372,7 +373,8 @@ fn sprint_listing(sprint: &AgileSprint) -> Listing {
     let start = sprint.start_date.as_deref();
     let end = sprint.end_date.as_deref();
     let goal = sprint.goal.as_deref().filter(|g| !g.is_empty());
-    let mut text = format!("Sprint {}: {}\n", sprint.id, sprint.name);
+    let name = terminal::line(&sprint.name);
+    let mut text = format!("Sprint {}: {name}\n", sprint.id);
     text.push_str(&format!("State: {}\n", sprint.state));
     text.push_str(&format!("Start: {}\n", start.unwrap_or("-")));
     text.push_str(&format!("End:   {}\n", end.unwrap_or("-")));
@@ -439,7 +441,8 @@ async fn run_create_sprint(
     let sprint = client
         .create_sprint(board_id, name, start_date, end_date, goal)
         .await?;
-    println!("Created sprint {} (id: {}).", sprint.name, sprint.id);
+    let name = terminal::line(&sprint.name);
+    safe_println!("Created sprint {name} (id: {}).", sprint.id);
     Ok(())
 }
 
@@ -465,7 +468,7 @@ async fn run_update_sprint(
     client
         .update_sprint(sprint_id, name, state, start_date, end_date, goal)
         .await?;
-    println!("Updated sprint {sprint_id}.");
+    safe_println!("Updated sprint {sprint_id}.");
     Ok(())
 }
 

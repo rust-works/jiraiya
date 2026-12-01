@@ -22,6 +22,8 @@
 use std::cell::RefCell;
 use std::future::Future;
 
+use crate::utils::terminal::safe_eprintln;
+
 /// What a scope does with a reported warning.
 #[derive(Debug)]
 enum Sink {
@@ -51,7 +53,7 @@ pub fn report(message: impl Into<String>) {
         }
         Sink::Print(printed) => {
             if !printed.contains(&message) {
-                eprintln!("warning: {message}");
+                safe_eprintln!("warning: {message}");
                 printed.push(message.clone());
             }
         }

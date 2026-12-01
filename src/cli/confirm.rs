@@ -10,6 +10,8 @@ use std::io::{BufRead, Write};
 
 use anyhow::{bail, Result};
 
+use crate::utils::terminal::{self, safe_write, safe_writeln};
+
 /// Outcome of a destructive-action guard.
 #[derive(Debug, PartialEq, Eq)]
 pub enum GuardOutcome {
@@ -51,7 +53,7 @@ pub fn guard_destructive_with_io(
     writer: &mut dyn Write,
 ) -> Result<GuardOutcome> {
     if opts.dry_run {
-        writeln!(writer, "{}", opts.dry_run_message)?;
+        safe_writeln!(writer, "{}", opts.dry_run_message)?;
         return Ok(GuardOutcome::DryRun);
     }
 
@@ -69,13 +71,20 @@ pub fn guard_destructive_with_io(
 /// Asks a yes/no question. Only `y` agrees; any other answer declines, and
 /// prints `Cancelled.`.
 ///
+/// A prompt names things as the site has them, so it is kept to one line (after
+/// any line breaks it starts with), without control characters: a name cannot
+/// add a line that reads as something else
+/// ([`terminal::line()`](crate::utils::terminal::line)).
+///
 /// # Errors
 ///
 /// Fails when the input ends before an answer, as it does in a script, or when
 /// the command read its document from standard input: nobody declined, so the
 /// command must not report success.
 pub fn ask(prompt: &str, reader: &mut dyn BufRead, writer: &mut dyn Write) -> Result<bool> {
-    write!(writer, "{prompt}")?;
+    let question = prompt.trim_start_matches('\n');
+    let gap = &prompt[..prompt.len() - question.len()];
+    safe_write!(writer, "{gap}{}", terminal::line(question))?;
     writer.flush()?;
 
     let mut answer = String::new();
@@ -108,6 +117,41 @@ mod tests {
             force: false,
             dry_run: false,
         }
+    }
+
+    // ── text from the site ─────────────────────────────────────────
+
+    #[test]
+    fn a_prompt_is_one_line_without_control_characters() {
+        for (prompt, shown) in [
+            (
+                "Delete PROJ-1 (a\u{1b}[2J\r\nDelete nothing? [y/N] \u{202e})? [y/N] ",
+                "Delete PROJ-1 (a[2J Delete nothing? [y/N] )? [y/N] ",
+            ),
+            // The gap it starts with is the command's own.
+            ("\nApply changes? [y/N] ", "\nApply changes? [y/N] "),
+        ] {
+            let mut input = Cursor::new(b"y\n".to_vec());
+            let mut output = Vec::<u8>::new();
+            assert!(ask(prompt, &mut input, &mut output).unwrap());
+            assert_eq!(String::from_utf8(output).unwrap(), shown);
+        }
+    }
+
+    #[test]
+    fn a_dry_run_keeps_its_lines_without_control_characters() {
+        let mut input = Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let mut o = opts(
+            "Delete? ",
+            "Would delete \u{1b}]0;x\u{7}X.\n\nPOST path\u{9b}",
+        );
+        o.dry_run = true;
+        guard_destructive_with_io(&o, &mut input, &mut output).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Would delete ]0;xX.\n\nPOST path\n"
+        );
     }
 
     // ── dry-run precedence ─────────────────────────────────────────

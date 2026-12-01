@@ -14,6 +14,7 @@ use crate::cli::atlassian::format::{
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_writeln};
 
 /// Manages who a saved filter is shared with.
 #[derive(Parser)]
@@ -262,7 +263,7 @@ impl ShareRemoveCommand {
         let what = format!(
             "{noun} {} ({}) from filter {}",
             permission.id,
-            permission.describe(),
+            terminal::line(&permission.describe()),
             self.filter_id
         );
         if !self.force || self.dry_run {
@@ -310,7 +311,7 @@ impl ShareRemoveCommand {
                 .delete_filter_share_permission(&self.filter_id, &self.permission_id)
                 .await?;
         }
-        writeln!(writer, "Removed {what}.")?;
+        safe_writeln!(writer, "Removed {what}.")?;
         Ok(())
     }
 }

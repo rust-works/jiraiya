@@ -10,6 +10,7 @@ use clap::Parser;
 
 use super::query;
 use crate::request_log::{self, PruneOptions};
+use crate::utils::terminal::safe_println;
 
 /// Prunes old records from the local invocation + HTTP request log.
 #[derive(Parser)]
@@ -56,7 +57,7 @@ impl PruneCommand {
         } else {
             "Removed"
         };
-        println!(
+        safe_println!(
             "{verb} {} record(s); kept {} ({} → {}).",
             outcome.removed,
             outcome.kept,

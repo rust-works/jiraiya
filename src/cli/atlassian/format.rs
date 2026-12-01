@@ -11,6 +11,12 @@
 //! giving the data to serialize and a [`Listing`]: the [`Table`] its three
 //! column formats show, and what `-o table` puts around it. So every command
 //! that takes `-o table` takes `csv` and `plain`, with the same columns.
+//!
+//! Most of what they show comes from other users of the site, so none of the
+//! three passes a control character to a terminal
+//! ([`crate::utils::terminal`]). `table` and `plain` also leave out the
+//! bidirectional controls. `csv`, which is data for another program, keeps
+//! them, and keeps tab, CR and LF inside a field.
 
 use std::io::Write;
 
@@ -40,6 +46,7 @@ use crate::atlassian::jira_types::{
     JiraUserGetResults, JiraUserSearchResults, JiraVersionDetails, JiraVotes, JiraWatcherList,
     JiraWorklogList,
 };
+use crate::utils::terminal::{self, safe_writeln};
 
 /// Output/input format for Atlassian content (read/write/create commands).
 #[derive(Clone, Debug, Default, ValueEnum)]
@@ -261,8 +268,25 @@ impl Table {
     }
 
     /// The `table` form: the headers, the rule and the rows in columns two
-    /// spaces apart, widths counted in characters.
+    /// spaces apart, widths counted in characters. Each header and cell is
+    /// put on one line ([`terminal::line()`]), and each row's detail keeps its
+    /// lines ([`terminal::block`]).
     pub fn text(&self) -> String {
+        let headers: Vec<String> = self
+            .columns
+            .iter()
+            .map(|column| terminal::line(&column.header))
+            .collect();
+        let rows: Vec<Vec<String>> = self
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .map(|cell| terminal::line(cell.shown()))
+                    .collect()
+            })
+            .collect();
         // Each column `table` shows, with its index and width.
         let shown: Vec<(usize, &Column, usize)> = self
             .columns
@@ -270,11 +294,10 @@ impl Table {
             .enumerate()
             .filter(|(_, column)| !column.data_only)
             .map(|(i, column)| {
-                let header = (!self.headerless).then(|| column.header.chars().count());
-                let width = self
-                    .rows
+                let header = (!self.headerless).then(|| headers[i].chars().count());
+                let width = rows
                     .iter()
-                    .map(|row| row.cells[i].shown().chars().count())
+                    .map(|row| row[i].chars().count())
                     .chain(header)
                     .chain([column.min_width])
                     .max()
@@ -282,13 +305,13 @@ impl Table {
                 (i, column, width)
             })
             .collect();
-        let line = |text: &mut String, cell: &dyn Fn(usize, &Column, usize) -> String| {
+        let write_line = |text: &mut String, cell: &dyn Fn(usize, usize) -> String| {
             let mut line = " ".repeat(self.indent);
             for (position, &(i, column, width)) in shown.iter().enumerate() {
                 if position > 0 {
                     line.push_str("  ");
                 }
-                let cell = cell(i, column, width);
+                let cell = cell(i, width);
                 // Padded by hand: a formatting width has a limit, which a
                 // long value from the site can pass.
                 let padding = " ".repeat(width.saturating_sub(cell.chars().count()));
@@ -308,22 +331,22 @@ impl Table {
         };
         let mut text = String::new();
         if !self.headerless {
-            line(&mut text, &|_, column, _| column.header.clone());
+            write_line(&mut text, &|i, _| headers[i].clone());
         }
         if !self.headerless && self.rule != Rule::Omitted {
             let last = shown.last().map(|&(i, _, _)| i);
-            line(&mut text, &|i, column, width| {
+            write_line(&mut text, &|i, width| {
                 let width = if Some(i) == last && self.rule == Rule::Header {
-                    column.header.chars().count()
+                    headers[i].chars().count()
                 } else {
                     width
                 };
                 "-".repeat(width)
             });
         }
-        for row in &self.rows {
-            line(&mut text, &|i, _, _| row.cells[i].shown().to_string());
-            text.push_str(&row.detail);
+        for (row, cells) in self.rows.iter().zip(&rows) {
+            write_line(&mut text, &|i, _| cells[i].clone());
+            text.push_str(&terminal::block(&row.detail));
         }
         text
     }
@@ -352,7 +375,7 @@ impl Table {
     /// The `plain` form: one line per row, its values separated by tabs.
     fn write_plain(&self, out: &mut dyn Write) -> Result<()> {
         for row in &self.rows {
-            let fields = row.cells.iter().map(|c| plain_field(&c.value));
+            let fields = row.cells.iter().map(|c| terminal::line(&c.value));
             write_record(out, fields, "\t", "\n")?;
         }
         Ok(())
@@ -411,21 +434,6 @@ fn csv_field(value: &str) -> String {
     }
 }
 
-/// A value on one line without tabs: each tab or line break (CRLF counting as
-/// one) becomes a space, and every other control character is removed, so text
-/// from the site cannot break a row or send escapes to a terminal.
-fn plain_field(value: &str) -> String {
-    value
-        .replace("\r\n", "\n")
-        .chars()
-        .filter_map(|c| match c {
-            '\t' | '\n' | '\r' | '\u{2028}' | '\u{2029}' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
-}
-
 /// What a command shows in the column formats: a [`Table`], and what `-o
 /// table` puts around it.
 #[derive(Clone, Debug, Default)]
@@ -469,8 +477,11 @@ impl Listing {
         }
     }
 
-    /// Has `table` print `text` as it is, for a view that is not one table.
-    /// It says what the footnotes say itself.
+    /// Has `table` print `text`, for a view that is not one table. It says
+    /// what the footnotes say itself.
+    ///
+    /// Its lines are kept, so a builder passes a value that belongs on one
+    /// line through [`terminal::line()`].
     #[must_use]
     pub fn text(mut self, text: impl Into<String>) -> Self {
         self.text = Some(text.into());
@@ -486,12 +497,13 @@ impl Listing {
             Columnar::Plain => self.table.write_plain(out)?,
         }
         for note in &self.notes {
-            writeln!(err, "{}", plain_field(note)).context("Failed to write a note")?;
+            safe_writeln!(err, "{}", terminal::line(note)).context("Failed to write a note")?;
         }
         Ok(())
     }
 
-    /// The `table` form.
+    /// The `table` form. All of it, however it was made, passes through
+    /// [`terminal::block`].
     fn write_table(&self, out: &mut dyn Write) -> Result<()> {
         let text = match (&self.text, &self.empty) {
             (Some(text), _) => text.clone(),
@@ -501,7 +513,7 @@ impl Listing {
                 std::iter::once(self.table.text()).chain(notes).collect()
             }
         };
-        out.write_all(text.as_bytes())
+        out.write_all(terminal::block(&text).as_bytes())
             .context("Failed to write the listing")
     }
 
@@ -997,16 +1009,18 @@ mod tests {
             ("a,\"b\"", "a,\"b\""),
             ("=1+1", "=1+1"),
         ] {
-            assert_eq!(plain_field(value), field, "{value:?}");
+            let table = Table::new(["TEXT"]).rows([cells(&[value])]);
+            let plain = Listing::new(table).plain_view();
+            assert_eq!(plain, format!("{field}\n"), "{value:?}");
         }
     }
 
     #[test]
     fn plain_removes_terminal_escapes_and_other_control_characters() {
-        assert_eq!(
-            plain_field("\u{1b}]0;title\u{7}a\u{1b}[2Jb\u{8}c\u{b}d\u{c}e\u{85}f\u{9b}g\u{7f}\0"),
-            "]0;titlea[2Jbcdefg"
-        );
+        let value =
+            "\u{1b}]0;title\u{7}a\u{1b}[2Jb\u{8}c\u{b}d\u{c}e\u{85}f\u{9b}g\u{7f}\0\u{202e}";
+        let table = Table::new(["TEXT"]).rows([cells(&[value])]);
+        assert_eq!(Listing::new(table).plain_view(), "]0;titlea[2Jbcdefg\n");
     }
 
     #[test]
@@ -1020,6 +1034,93 @@ mod tests {
             Listing::new(table).plain_view(),
             format!("1\t{long}\n2\ttwo parts\n")
         );
+    }
+
+    // ── Text from the site ─────────────────────────────────────────
+
+    /// A value as another user of the site could write it: an escape sequence
+    /// that clears the screen, a second line, and characters of every kind a
+    /// terminal acts on.
+    const HOSTILE: &str = "a\u{1b}[2J\r\nb\tc\u{7}\u{7f}\u{9b}\u{202e}\u{2066}d";
+
+    /// Whether `text` holds nothing a terminal acts on, besides the tabs and
+    /// line ends a listing writes itself.
+    fn is_safe(text: &str) -> bool {
+        !text
+            .replace("\r\n", "\n")
+            .chars()
+            .any(terminal::is_removed_from_block)
+    }
+
+    #[test]
+    fn a_table_keeps_each_cell_and_header_on_its_row() {
+        let table = Table::new([Column::new(HOSTILE), Column::new("N").right()])
+            .full_rule()
+            .rows([vec![Cell::new(HOSTILE), "1".into()]])
+            .rows([vec![Cell::new("x").shown_as(HOSTILE), "2".into()]]);
+        let line = "a[2J b cd";
+        let rule = "-".repeat(line.len());
+        // The widths are those of what is shown.
+        assert_eq!(
+            table.text(),
+            format!("{line}  N\n{rule}  -\n{line}  1\n{line}  2\n")
+        );
+    }
+
+    #[test]
+    fn no_part_of_a_listing_sends_a_control_character() {
+        let rows = || {
+            let mut table = Table::new([HOSTILE]);
+            table.push_with_detail(vec![Cell::new(HOSTILE)], format!("  {HOSTILE}\n"));
+            table
+        };
+        let listings = [
+            Listing::new(rows()).note(HOSTILE),
+            Listing::new(rows()).text(format!("{HOSTILE}\n")),
+            Listing::new(Table::new([HOSTILE])).empty_text(HOSTILE),
+        ];
+        for listing in &listings {
+            for format in [Columnar::Table, Columnar::Plain] {
+                let (out, err) = listing.rendered(format);
+                assert!(is_safe(&out), "{format:?}: {out:?}");
+                assert!(is_safe(&err), "{format:?}: {err:?}");
+            }
+            let (out, err) = listing.rendered(Columnar::Csv);
+            assert!(is_safe(&err), "{err:?}");
+            assert!(
+                !out.chars()
+                    .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')),
+                "{out:?}"
+            );
+        }
+        // A block view keeps its lines.
+        assert_eq!(listings[1].table_view(), "a[2J\nb\tcd\n");
+    }
+
+    #[test]
+    fn csv_keeps_the_bidirectional_controls() {
+        // It is data for another program (rust-works/jiraiya#561).
+        assert_eq!(csv_field("a\u{202e}b"), "a\u{202e}b");
+    }
+
+    #[test]
+    fn serialized_formats_keep_the_data_as_it_is() {
+        let data = vec![HOSTILE.to_string()];
+        let written = |format: OutputFormat| {
+            let mut out = Vec::new();
+            write_listing(&data, &format, &mut out, Listing::default).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let read: Vec<String> = serde_json::from_str(&written(OutputFormat::Json)).unwrap();
+        assert_eq!(read, data);
+        let line = written(OutputFormat::Jsonl);
+        let read: String = serde_json::from_str(&line).unwrap();
+        assert_eq!(read, HOSTILE);
+        // YAML escapes the control characters itself.
+        let yaml = written(OutputFormat::Yaml);
+        let read: Vec<String> = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(read, data);
+        assert!(!yaml.contains(['\u{1b}', '\u{7f}', '\u{9b}']), "{yaml:?}");
     }
 
     // ── Listing ────────────────────────────────────────────────────
@@ -1037,7 +1138,7 @@ mod tests {
         let (out, err) = noted().rendered(Columnar::Table);
         assert_eq!(
             out,
-            "ID\n--\n1\n\nNext page: --cursor abc\n\n1 of 2 \u{1b}[31mshown\nso far\n"
+            "ID\n--\n1\n\nNext page: --cursor abc\n\n1 of 2 [31mshown\nso far\n"
         );
         assert_eq!(err, "");
         for (format, data) in [(Columnar::Csv, "\"ID\"\r\n1\r\n"), (Columnar::Plain, "1\n")] {

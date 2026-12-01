@@ -10,6 +10,7 @@ use crate::atlassian::jira_types::{
 };
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
+use crate::utils::terminal;
 
 /// Manages JIRA projects.
 #[derive(Parser)]
@@ -141,8 +142,14 @@ fn project_listing(project: &JiraProjectDetails) -> Listing {
     ];
     let mut text = String::new();
     for (label, value) in fields {
-        // Continuation lines of a multi-line value stay under the value column.
-        let value = value.unwrap_or("-").replace('\n', &format!("\n{:13}", ""));
+        // Continuation lines of a multi-line value stay under the value column,
+        // and only the description may have them.
+        let value = value.unwrap_or("-");
+        let value = if label == "Description" {
+            terminal::block(value).replace('\n', &format!("\n{:13}", ""))
+        } else {
+            terminal::line(value)
+        };
         text.push_str(&format!("{:<13}{value}\n", format!("{label}:")));
     }
     text.push_str("\nIssue types:\n");

@@ -9,6 +9,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole, NOTIFY_NOTE};
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal::safe_writeln;
 
 /// Emails people about an issue without adding a comment. The help text is
 /// on `JiraSubcommands::Notify`.
@@ -93,14 +94,14 @@ pub(crate) async fn run_notify(
         let path = client.notify_issue_path(key, notification)?;
         let body = serde_json::to_string_pretty(&notification.body())
             .context("Failed to render the request")?;
-        writeln!(
+        safe_writeln!(
             writer,
             "Would send a notification about {key} to {to}.\n\nPOST {path}\n{body}"
         )?;
         return Ok(());
     }
     client.notify_issue(key, notification).await?;
-    writeln!(
+    safe_writeln!(
         writer,
         "Sent a notification about {key} to {to}. {NOTIFY_NOTE}"
     )?;

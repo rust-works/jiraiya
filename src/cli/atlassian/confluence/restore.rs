@@ -13,6 +13,7 @@ use crate::atlassian::inline_comment::{check_restore_anchors, OnDetach};
 use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_writeln};
 
 /// Restores a Confluence page from the trash, or restores an earlier
 /// version. Its help is on `ConfluenceSubcommands::Restore`.
@@ -114,16 +115,14 @@ impl RestoreCommand {
                 .plan_trash_restore_of(content_type, &self.id, Some(RESTORE_CLI))
                 .await?;
             print_write_warnings(update.unchecked.as_slice());
-            let what = format!(
-                "{content_type} {} ({}) from the trash",
-                self.id, update.title
-            );
+            let title = terminal::line(&update.title);
+            let what = format!("{content_type} {} ({title}) from the trash", self.id);
             // Only a page has a place in the space's tree to lose.
             let is_page = content_type == ConfluenceContentType::Page;
             let note = is_page.then_some(RESTORED_PAGE_PLACE);
             if self.confirm(&what, note, reader, writer)? {
                 api.send_page_update(&update).await?;
-                writeln!(writer, "Restored {what}.")?;
+                safe_writeln!(writer, "Restored {what}.")?;
                 if is_page {
                     // The restore is done: show that before another request.
                     writer.flush()?;
@@ -133,7 +132,7 @@ impl RestoreCommand {
                     );
                     let (placement, warning) = api.restored_placement(&self.id, &move_with).await;
                     print_write_warnings(warning.as_slice());
-                    writeln!(writer, "{placement}")?;
+                    safe_writeln!(writer, "{}", terminal::line(&placement))?;
                 }
             }
             return Ok(());
@@ -169,11 +168,13 @@ impl RestoreCommand {
             .unwrap_or_default();
         let what = format!(
             "version {version}{title} of {content_type} {} ({}), now at version {}",
-            self.id, restore.title, restore.current_version
+            self.id,
+            terminal::line(&restore.title),
+            restore.current_version
         );
         if self.confirm(&what, None, reader, writer)? {
             let made = api.send_version_restore(&restore).await?;
-            writeln!(
+            safe_writeln!(
                 writer,
                 "Restored version {version}{title} of {content_type} {} as version {made}.",
                 self.id

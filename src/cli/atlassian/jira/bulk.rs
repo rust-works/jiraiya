@@ -26,6 +26,7 @@ use crate::cli::atlassian::format::{
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_write, safe_writeln};
 
 /// Applies one change to many JIRA issues.
 #[derive(Parser)]
@@ -181,10 +182,11 @@ pub(crate) async fn submit_with_io(
     reader: &mut (dyn BufRead + Send),
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let prompt = format!("{}? [y/N] ", capitalise(&submission.summary));
+    // The summary can name things as the site has them.
+    let summary = terminal::line(&submission.summary);
+    let prompt = format!("{}? [y/N] ", capitalise(&summary));
     let dry_run_message = format!(
-        "Would {}.\n\nPOST {}\n{}",
-        submission.summary,
+        "Would {summary}.\n\nPOST {}\n{}",
         submission.operation.path(),
         serde_json::to_string_pretty(&submission.body).context("Failed to render the request")?
     );
@@ -207,14 +209,14 @@ pub(crate) async fn submit_with_io(
         .await?;
     let noun = submission.operation.noun();
     if !flags.wait {
-        writeln!(
+        safe_writeln!(
             writer,
             "Submitted bulk {noun} task {id}. Check it with `jiraiya jira bulk status {id}`.",
             id = task.task_id
         )?;
         return Ok(());
     }
-    writeln!(writer, "Submitted bulk {noun} task {}.", task.task_id)?;
+    safe_writeln!(writer, "Submitted bulk {noun} task {}.", task.task_id)?;
     let progress = wait_for_bulk_task(client, &task.task_id, wait.interval, wait.timeout).await?;
     write_progress(&progress, writer)?;
     if let Some(failure) = progress.failure() {
@@ -231,7 +233,7 @@ impl JsonlSerialize for BulkTaskProgress {
 
 /// Writes a task's progress as text (see [`progress_text`]).
 fn write_progress(progress: &BulkTaskProgress, writer: &mut (dyn Write + Send)) -> Result<()> {
-    writer.write_all(progress_text(progress).as_bytes())?;
+    safe_write!(writer, "{}", progress_text(progress))?;
     Ok(())
 }
 
@@ -260,7 +262,8 @@ fn progress_text(progress: &BulkTaskProgress) -> String {
         progress.task_id, progress.status, progress.progress_percent,
     );
     for (issue, reasons) in &progress.failed_issues {
-        text.push_str(&format!("  Issue {issue} failed: {}\n", reasons.join("; ")));
+        let reasons = terminal::line(&reasons.join("; "));
+        text.push_str(&format!("  Issue {issue} failed: {reasons}\n"));
     }
     if progress.invalid_or_inaccessible_issue_count > 0 {
         text.push_str(&format!(

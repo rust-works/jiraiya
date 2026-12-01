@@ -14,6 +14,7 @@ use crate::atlassian::confluence_types::{
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal::safe_writeln;
 
 /// Copies a Confluence page under a parent page or folder, or to the top of a
 /// space, or with `--recursive` together with all its descendants.
@@ -195,7 +196,7 @@ impl CopyCommand {
             let copy = api
                 .copy_page(&self.id, &destination, title, options)
                 .await?;
-            writeln!(writer, "{}", describe_copy(&self.id, title, &copy))?;
+            safe_writeln!(writer, "{}", describe_copy(&self.id, title, &copy))?;
             return Ok(());
         }
 
@@ -213,7 +214,7 @@ impl CopyCommand {
             .copy_page_hierarchy(&self.id, parent, options, &titles)
             .await?;
         if self.no_wait {
-            writeln!(
+            safe_writeln!(
                 writer,
                 "Started copying page {} and its descendants under parent {parent} as \
                  Confluence task {task_id}. Check it with `jiraiya confluence long-task status \
@@ -222,7 +223,7 @@ impl CopyCommand {
             )?;
             return Ok(());
         }
-        writeln!(
+        safe_writeln!(
             writer,
             "Started copying page {} and its descendants under parent {parent} as Confluence task \
              {task_id}.",
@@ -240,7 +241,7 @@ impl CopyCommand {
         if let Some(failure) = task.failure() {
             bail!(failure);
         }
-        writeln!(writer, "{}", describe_hierarchy_copy(&self.id, &task))?;
+        safe_writeln!(writer, "{}", describe_hierarchy_copy(&self.id, &task))?;
         Ok(())
     }
 }

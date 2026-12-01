@@ -9,6 +9,7 @@ use crate::atlassian::confluence_types::{ChildPage, PAGE_CONTENT_TYPE};
 use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal;
 
 /// Lists child pages of a Confluence page, or top-level pages in a space.
 ///
@@ -263,7 +264,7 @@ fn push_tree_node(text: &mut String, entry: &ChildrenEntry, prefix: &str, is_las
     let connector = if is_last { "└── " } else { "├── " };
     text.push_str(&format!(
         "{prefix}{connector}{} ({}){}\n",
-        entry.title,
+        terminal::line(&entry.title),
         entry.id,
         type_suffix(entry)
     ));

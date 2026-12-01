@@ -12,6 +12,7 @@ use crate::atlassian::content_patch::{
 };
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{confirm_apply, print_write_warnings, read_input};
+use crate::utils::terminal::{self, safe_print, safe_println};
 
 /// What to edit, and how.
 #[derive(Args, Debug, Clone)]
@@ -138,7 +139,7 @@ pub(crate) async fn run_patch(
         return Ok(()); // patchcov: coverage ignore-line reason="process-bound: taken only when the person at the real stdin declines the prompt; tests pass --force or --dry-run"
     }
     send_patch(api, &plan).await?;
-    println!("Updated {noun} {}.", plan.id);
+    safe_println!("Updated {noun} {}.", plan.id);
     Ok(())
 }
 
@@ -149,13 +150,14 @@ fn print_plan(plan: &PatchPlan, noun: &str, dry_run: bool) {
     } else {
         "Edit"
     };
-    println!("{heading} of {noun} {}: {}", plan.id, plan.summary);
-    println!("  Target: {}", plan.target);
+    let summary = terminal::line(&plan.summary);
+    safe_println!("{heading} of {noun} {}: {summary}", plan.id);
+    safe_println!("  Target: {}", terminal::line(&plan.target));
     if let (Some(base), Some(next)) = (plan.base_version, plan.next_version) {
-        println!("  Version: {base} -> {next}");
+        safe_println!("  Version: {base} -> {next}");
     }
     println!();
-    print!("{}", plan.diff);
+    safe_print!("{}", plan.diff);
 }
 
 #[cfg(test)]

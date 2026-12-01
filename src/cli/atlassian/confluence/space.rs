@@ -12,6 +12,7 @@ use crate::cli::atlassian::format::{
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal;
 
 /// Confluence space operations.
 #[derive(Parser)]
@@ -216,13 +217,13 @@ fn space_text(d: &ConfluenceSpaceDetails) -> String {
     let labels: Vec<&str> = d.labels.iter().map(|l| l.name.as_str()).collect();
     let mut text = String::new();
     for (name, value) in space_fields(d) {
-        let value = value.unwrap_or("-");
+        let value = terminal::line(value.unwrap_or("-"));
         text.push_str(&format!("{:<13}{value}\n", format!("{name}:")));
     }
     let labels = if labels.is_empty() {
         "-".to_string()
     } else {
-        labels.join(", ")
+        terminal::line(&labels.join(", "))
     };
     text.push_str(&format!("{:<13}{labels}\n", "Labels:"));
     // A description of several lines keeps them under its first.

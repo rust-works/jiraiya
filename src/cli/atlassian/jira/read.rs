@@ -15,6 +15,7 @@ use crate::cli::atlassian::helpers::{
 };
 use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::web::{self, WebArgs};
+use crate::utils::terminal::safe_eprintln;
 
 /// Fetches one or more JIRA issues and outputs them as JFM markdown or ADF
 /// JSON.
@@ -198,7 +199,7 @@ pub(crate) async fn run_read_many(
     };
     output_text(&text, out_file)?;
     if let Some(path) = out_file {
-        eprintln!("Saved to: {path}");
+        safe_eprintln!("Saved to: {path}");
     }
 
     match failure {

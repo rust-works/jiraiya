@@ -17,6 +17,7 @@ use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::download::{ensure_nothing_overwritten, save_download};
 use crate::utils::path::attachment_filename;
+use crate::utils::terminal::{self, safe_println, safe_writeln};
 
 /// Manages attachments on Confluence pages.
 #[derive(Parser)]
@@ -96,7 +97,7 @@ impl UpdateCommand {
                 self.minor_edit,
             )
             .await?;
-        println!(
+        safe_println!(
             "Updated attachment {} on page {} to version {}.",
             attachment.id,
             self.page_id,
@@ -168,9 +169,11 @@ async fn run_upload(
 
 /// Prints confirmation after a successful upload.
 fn print_upload_confirmation(attachment: &ConfluenceAttachment, page_id: &str) {
-    println!(
+    safe_println!(
         "Uploaded {} (id={}) to page {}.",
-        attachment.title, attachment.id, page_id,
+        terminal::line(&attachment.title),
+        attachment.id,
+        page_id,
     );
 }
 
@@ -306,9 +309,9 @@ async fn run_download(
     }
     let bytes = api.download_attachment_bytes(&attachment).await?;
     save_download(&path, &bytes, overwrite)?;
-    println!(
+    safe_println!(
         "Downloaded {} ({} bytes) to {}.",
-        attachment.title,
+        terminal::line(&attachment.title),
         bytes.len(),
         path.display()
     );
@@ -433,10 +436,11 @@ impl DeleteCommand {
 
         api.delete_attachment(&self.attachment_id, self.purge)
             .await?;
-        writeln!(
+        safe_writeln!(
             writer,
             "Deleted attachment {} from {}.",
-            self.attachment_id, instance_url
+            self.attachment_id,
+            instance_url
         )?;
 
         Ok(())
