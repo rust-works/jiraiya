@@ -603,6 +603,33 @@ display name, and a mapping without an `account_id` is compared by display
 name. Keep a read's quotes around an all-digit `account_id`. A user value that
 does change is set by its account ID; see below.
 
+### Quoting Numbers in Field Values
+
+YAML and JSON read an unquoted decimal as a number, not as the text written:
+`2.10` becomes `2.1`, which may name another version. So where a custom field
+takes text or a name, a decimal is refused before anything is sent, with a
+request to quote it:
+
+- components, versions and version pickers: a name, an ID, or a mapping's
+  `name` or `id`;
+- options, radio buttons, labels and other lists of strings;
+- text fields;
+- the `key` or `id` of a parent or issue-link mapping.
+
+This holds in a document's `custom_fields:`, in the MCP field maps
+(`jira_edit`'s `fields`, and the `custom_fields` of `jira_create`,
+`jira_transition` and `jira_clone`), and in a list or mapping written as text,
+as in `--set-field "Fix versions=[2.10]"`. Write `'2.10'`, or `"2.10"` in JSON.
+Text outside brackets and braces (`--set-field "Fix versions=2.10"`) is already
+text. A number field takes a decimal as a number. The other frontmatter keys,
+`labels:` among them, read as written
+([above](#jira-frontmatter-fields)).
+
+Some other unquoted spellings are not refused, and are still read by value in
+`custom_fields:` and in lists written as text: `0x10`, `0o17`, `0b11` and `+5`
+are the whole numbers 16, 15, 3 and 5, and `True` is `true`. Quote them too. A
+read quotes all of these, so its values write back as they are.
+
 ### Setting User Fields
 
 A user-valued custom field is set by account ID, in a document written back
@@ -663,7 +690,7 @@ sent as `{"id": ...}`. The value can be:
 
 ```yaml
 custom_fields:
-  Target version: '2.0'      # quoted, so YAML keeps it as text
+  Target version: '2.0'      # quoted: an unquoted decimal is refused
   Found in:
     id: '10200'
 ```
