@@ -178,6 +178,13 @@ pub fn current_call_target() -> Option<CallTarget> {
     CALL_TARGET.try_with(Clone::clone).ok()
 }
 
+/// Whether the current selection names a profile, so the process
+/// environment is not read for credentials (rust-works/jiraiya#405).
+#[must_use]
+pub fn profile_selected() -> bool {
+    current_call_target().is_some_and(|target| target.profile.is_some())
+}
+
 /// Loads the credentials a tool call's `target` selects, or a CLI
 /// invocation's `--profile` (whose `--instance` is exported as
 /// `JIRAIYA_INSTANCE`, so it counts as configured and only the pairing rule
@@ -2306,6 +2313,35 @@ mod tests {
             server_instance_urls(&settings, &raw),
             ["https://env.atlassian.net"]
         );
+    }
+
+    #[test]
+    fn other_errors_of_a_selected_profile_pass_through() {
+        // Only a missing credential is reworded; a token conflict in the
+        // profile's own map is reported as it is.
+        let settings = settings_with_profile_env(
+            r#"{"ATLASSIAN_INSTANCE_URL": "https://p.atlassian.net",
+                "ATLASSIAN_EMAIL": "p@example.com",
+                "ATLASSIAN_API_TOKEN": "t", "ATLASSIAN_PAT": "pat"}"#,
+        );
+        let msg = format!(
+            "{:#}",
+            load_credentials_for_target(&settings, &MapEnv::new(), &target(Some("p"), None))
+                .unwrap_err()
+        );
+        assert!(msg.contains("conflict"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn only_a_selection_with_a_profile_counts_as_profile_selected() {
+        assert!(!profile_selected());
+        assert!(
+            !with_call_target(target(None, Some("https://a.example")), async {
+                profile_selected()
+            })
+            .await
+        );
+        assert!(with_call_target(target(Some("p"), None), async { profile_selected() }).await);
     }
 
     #[test]
