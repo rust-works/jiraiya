@@ -124,7 +124,8 @@ pub enum ConfluenceSubcommands {
     ///
     /// The output is the new position as YAML: `id`, `title`, `space_key`,
     /// `parent_id` and `ancestors`, and `previous_space_key` when the space
-    /// changed.
+    /// changed. A move that happened succeeds even if the new position cannot be
+    /// read back: the output then has a `warning` in place of what was not read.
     Move(move_page::MoveCommand),
     /// Copies a Confluence page, alone or with its descendants, under a parent or to the top of a space (mirrors the `confluence_copy` MCP tool).
     Copy(copy::CopyCommand),
@@ -369,7 +370,7 @@ mod tests {
 
     /// `confluence move --help` shows what a move of a folder or page does: a
     /// longer doc comment on `MoveCommand` would not reach it
-    /// (rust-works/jiraiya#495, #553).
+    /// (rust-works/jiraiya#495, rust-works/jiraiya#553).
     #[test]
     #[allow(clippy::unwrap_used)] // A missing subcommand should fail the test.
     fn move_long_help_reaches_the_command() {
