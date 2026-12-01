@@ -209,7 +209,9 @@ pub struct BulkTaskProgress {
     pub status: String,
     /// Progress as a percentage.
     pub progress_percent: u64,
-    /// How many issues the operation was attempted on.
+    /// How many issues the operation was attempted on. For a bulk delete,
+    /// the selected issues only: Jira leaves out the sub-tasks it deletes
+    /// with them (rust-works/jiraiya#325).
     pub total_issue_count: u64,
     /// IDs of the issues the operation succeeded on (that the user can view).
     pub processed_issue_ids: Vec<u64>,
