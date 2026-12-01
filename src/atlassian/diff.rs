@@ -9,7 +9,9 @@
 //! A block changes when its text does, and also when only its marks,
 //! attributes or the arrangement of its children do: a link's URL, bold, a
 //! panel's type, a status colour, a task's state or a macro's parameters. The
-//! identifiers that Confluence assigns are not part of a block's content.
+//! identifiers that Confluence assigns are not part of a block's content, and
+//! nor are the attributes it adds for its own use, named `__...`, which it
+//! puts in the body of a stored version.
 //!
 //! Node identity uses a three-tier matcher:
 //!
@@ -27,7 +29,7 @@ use std::hash::{Hash, Hasher};
 use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
 
-use crate::atlassian::adf::{AdfDocument, AdfNode};
+use crate::atlassian::adf::{is_editor_attr, AdfDocument, AdfNode};
 
 // ── Public IR ────────────────────────────────────────────────────────
 
@@ -697,9 +699,12 @@ fn flatten_attrs(path: &str, value: &serde_json::Value, out: &mut BTreeMap<Strin
 
 /// Whether the attribute `key` under `path` is one Confluence fills in, and
 /// rewrites on saves that change nothing: `localId`, and the identifiers of a
-/// macro and of the content holding it.
+/// macro and of the content holding it. The attributes JFM does not carry
+/// either ([`is_editor_attr`]), which Confluence adds to the body it returns
+/// for a stored version, are left out too.
 fn is_assigned_by_confluence(path: &str, key: &str) -> bool {
     key == "localId"
+        || is_editor_attr(key)
         || (key == "macroId" && path.ends_with("macroMetadata"))
         || (key == "_parentId" && path.ends_with("macroParams"))
 }
@@ -2292,6 +2297,124 @@ mod tests {
             &DiffOptions::default(),
         );
         assert_eq!(diff.sections[0].change, ChangeKind::Unchanged);
+    }
+
+    // ── Attributes of a stored version (issue #491) ───────────────
+
+    fn adf(value: serde_json::Value) -> AdfDocument {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// Confluence adds `__...` attributes, and `_parentId`, to the body of a
+    /// stored version, so an older version compared with the current one
+    /// differs only in them, in either order.
+    #[test]
+    fn attributes_only_a_stored_version_has_are_not_changes() {
+        use crate::test_support::{current_version_adf, stored_version_adf};
+        let stored = adf(stored_version_adf("Some text."));
+        let current = adf(current_version_adf("Some text."));
+        for (from, to) in [(&stored, &current), (&current, &stored)] {
+            let diff = diff_documents(from, to, &DiffOptions::default());
+            assert_eq!(diff.stats, DiffStats::default());
+            assert!(diff
+                .sections
+                .iter()
+                .all(|s| s.change == ChangeKind::Unchanged && s.deltas.is_empty()));
+        }
+    }
+
+    /// Only the edit is reported between a stored version and the current one.
+    #[test]
+    fn an_edit_since_a_stored_version_is_all_that_is_reported() {
+        use crate::test_support::{current_version_adf, stored_version_adf};
+        let diff = diff_documents(
+            &adf(stored_version_adf("Some text.")),
+            &adf(current_version_adf("Some revised text.")),
+            &DiffOptions::default(),
+        );
+        assert_eq!(diff.stats.blocks_reformatted, 0);
+        assert_eq!(diff.stats.paragraphs_modified, 1);
+        assert_eq!(diff.stats.sections_modified, 1);
+        let changes: Vec<_> = diff
+            .sections
+            .iter()
+            .map(|s| (s.path.as_str(), s.change))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                ("/h1#overview", ChangeKind::Unchanged),
+                ("/h1#details", ChangeKind::Modified)
+            ]
+        );
+        assert!(matches!(
+            diff.sections[1].deltas.as_slice(),
+            [NodeDelta::Paragraph(_)]
+        ));
+    }
+
+    /// An attribute a reader sees is still a change beside those Confluence adds.
+    #[test]
+    fn visible_attributes_beside_those_confluence_adds_are_changes() {
+        use crate::test_support::{current_version_adf, stored_version_adf};
+        type Edit = fn(&mut serde_json::Value);
+        let edits: [(Edit, &str); 4] = [
+            (
+                |body| {
+                    body["content"][6]["content"][1]["marks"][0]["attrs"]["href"] =
+                        json!("https://example.atlassian.net/wiki/spaces/SPACE/pages/654321");
+                },
+                "link(href=",
+            ),
+            (
+                |body| body["content"][2]["content"][0]["attrs"]["width"] = json!(16),
+                "media width: 8 → 16",
+            ),
+            (
+                |body| {
+                    body["content"][3]["attrs"]["parameters"]["macroParams"]["maxLevel"] =
+                        json!({"value": "3"});
+                },
+                "extension parameters.macroParams.maxLevel.value: \"2\" → \"3\"",
+            ),
+            (
+                |body| {
+                    body["content"][1]["content"][1]["marks"][0]["attrs"]["href"] =
+                        json!("https://example.com/other");
+                },
+                "link(href=",
+            ),
+        ];
+        for (edit, expected) in edits {
+            let mut current = current_version_adf("Some text.");
+            edit(&mut current);
+            let diff = diff_documents(
+                &adf(stored_version_adf("Some text.")),
+                &adf(current),
+                &DiffOptions::default(),
+            );
+            assert_eq!(diff.stats.blocks_reformatted, 1, "{expected}");
+            assert_eq!(diff.stats.sections_modified, 1, "{expected}");
+            let changes: Vec<&String> = diff
+                .sections
+                .iter()
+                .flat_map(|s| &s.deltas)
+                .flat_map(|d| match d {
+                    NodeDelta::Formatting(f) => f.changes.iter(),
+                    other => panic!("expected only formatting, got {other:?}"),
+                })
+                .collect();
+            assert!(
+                changes.iter().any(|c| c.contains(expected)),
+                "{expected}: {changes:?}"
+            );
+            assert!(
+                changes
+                    .iter()
+                    .all(|c| !c.contains("__") && !c.contains("_parentId")),
+                "{changes:?}"
+            );
+        }
     }
 
     #[test]
