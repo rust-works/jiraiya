@@ -23627,10 +23627,15 @@ x
             {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [{"type": "media",
                 "attrs": {"type": "file", "id": "i", "collection": "c", "__fileName": "a.png"}}]},
             {"type": "table", "attrs": {"__autoSize": false}, "content": [{"type": "tableRow",
-                "content": [{"type": "tableHeader", "content": [{"type": "paragraph"}]}]}]}]}))
+                "content": [{"type": "tableHeader", "content": [{"type": "paragraph"}]}]}]},
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "a"},
+                {"type": "hardBreak", "attrs": {"__editorOnly": true}},
+                {"type": "text", "text": "b"}]}]}))
         .unwrap();
         let md = adf_to_markdown(&doc).unwrap();
         assert!(!md.contains("adf-unsupported"), "{md}");
+        assert!(md.ends_with("a\\\n  b\n"), "{md}");
     }
 
     #[test]
