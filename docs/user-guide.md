@@ -1729,7 +1729,8 @@ Deleted page 12345678 from https://example.atlassian.net. It was under page 2345
 `--purge` deletes permanently, cannot be undone and needs space administrator
 permission. Confluence purges only a page that is already in the trash, so a
 page that is not is moved there first. A page already in the trash can only be
-purged.
+purged. If the purge fails, the page is left in the trash, and the error names
+the page or folder it was under.
 
 A draft that has never been published is not deleted but discarded, with
 `--draft`. A discarded draft does not go to the trash: it is gone for good.
@@ -1784,7 +1785,10 @@ title, body and version number, but not to its old place:
   trashed page was, so jiraiya cannot put it back. The result names the parent
   the page is under now. To move it, run `confluence move ID --target
   PARENT_ID` with the old parent's ID, which the result of `delete` names, as
-  does the `parent_id` of a document read or downloaded before the delete;
+  does the `parent_id` of a document read or downloaded before the delete. A
+  page that was at the top of the space had no parent: put it back there with
+  `confluence move ID --target TOP_PAGE_ID --position after`, where
+  `TOP_PAGE_ID` is a top-level page, such as the home page;
 - the child pages that moved up to its old parent when it was deleted stay
   where they are. Move them back the same way.
 
