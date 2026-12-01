@@ -129,6 +129,27 @@ pub struct McpSettings {
     /// (100 KB). A value of `0` disables truncation.
     #[serde(default)]
     pub max_response_bytes: Option<usize>,
+
+    /// Exposes only the tools annotated read-only (rust-works/jiraiya#441).
+    /// `JIRAIYA_MCP_READ_ONLY` overrides it; unset means `false`.
+    #[serde(default)]
+    pub read_only: Option<bool>,
+
+    /// The toolsets to expose (rust-works/jiraiya#441); with
+    /// [`enabled_tools`](Self::enabled_tools), the union of the two is
+    /// exposed. `JIRAIYA_MCP_TOOLSETS` overrides it; unset exposes every tool.
+    #[serde(default)]
+    pub toolsets: Option<Vec<String>>,
+
+    /// Tools to expose by name, in addition to [`toolsets`](Self::toolsets)
+    /// (rust-works/jiraiya#441). `JIRAIYA_MCP_ENABLED_TOOLS` overrides it.
+    #[serde(default)]
+    pub enabled_tools: Option<Vec<String>>,
+
+    /// Tools to hide by name (rust-works/jiraiya#441).
+    /// `JIRAIYA_MCP_DISABLED_TOOLS` overrides it.
+    #[serde(default)]
+    pub disabled_tools: Option<Vec<String>>,
 }
 
 /// Settings loaded from $HOME/.jiraiya/settings.json.
@@ -2000,6 +2021,34 @@ mod tests {
         let settings: Settings = serde_json::from_str(r#"{ "env": {} }"#).unwrap();
         assert!(settings.mcp.log_level.is_none());
         assert!(settings.mcp.max_response_bytes.is_none());
+        assert!(settings.mcp.read_only.is_none());
+        assert!(settings.mcp.toolsets.is_none());
+        assert!(settings.mcp.enabled_tools.is_none());
+        assert!(settings.mcp.disabled_tools.is_none());
+    }
+
+    #[test]
+    fn settings_parse_mcp_tool_selection() {
+        // rust-works/jiraiya#441: read-only mode, toolsets and tool lists.
+        let settings: Settings = serde_json::from_str(
+            r#"{ "mcp": {
+                "read_only": true,
+                "toolsets": ["jira-core"],
+                "enabled_tools": ["confluence_read"],
+                "disabled_tools": ["jira_delete"]
+            } }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.mcp.read_only, Some(true));
+        assert_eq!(settings.mcp.toolsets, Some(vec!["jira-core".to_string()]));
+        assert_eq!(
+            settings.mcp.enabled_tools,
+            Some(vec!["confluence_read".to_string()])
+        );
+        assert_eq!(
+            settings.mcp.disabled_tools,
+            Some(vec!["jira_delete".to_string()])
+        );
     }
 
     #[test]

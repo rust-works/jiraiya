@@ -2756,3 +2756,224 @@ async fn confluence_compare_min_change_chars_filters_small_edits() -> Result<()>
     let _ = server_handle.await;
     Ok(())
 }
+
+/// Serves a server built with `selection` (rust-works/jiraiya#441) and
+/// connects a client to it, as [`spawn_server`] does for the full one.
+async fn spawn_selected_server(
+    selection: &jiraiya::mcp::toolsets::ToolSelection,
+) -> (
+    rmcp::service::RunningService<RoleClient, TestClient>,
+    tokio::task::JoinHandle<Result<()>>,
+) {
+    std::env::set_var("JIRAIYA_LOG_DISABLE", "1");
+    let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+    let server = JiraiyaServer::with_tool_selection(selection).unwrap();
+    let server_handle =
+        tokio::spawn(async move { jiraiya::mcp::serve_server(server, server_transport).await });
+    let client = TestClient.serve(client_transport).await.unwrap();
+    (client, server_handle)
+}
+
+/// rust-works/jiraiya#441: in read-only mode `tools/list` holds only the
+/// tools annotated read-only, and a call to a write tool is refused, as a
+/// tool error naming the mode, before it looks up credentials or sends
+/// anything. A name that never was a tool is still a protocol error.
+#[tokio::test]
+async fn read_only_mode_lists_only_reads_and_refuses_a_write() -> Result<()> {
+    use jiraiya::mcp::toolsets::ToolSelection;
+    let (client, server_handle) = spawn_selected_server(&ToolSelection {
+        read_only: true,
+        ..ToolSelection::default()
+    })
+    .await;
+    let tools = client.list_tools(Option::default()).await?;
+    let names: Vec<_> = tools.tools.iter().map(|t| t.name.as_ref()).collect();
+    assert!(names.contains(&"jira_read") && names.contains(&"confluence_search"));
+    for tool in &tools.tools {
+        let read_only = tool.annotations.as_ref().and_then(|a| a.read_only_hint);
+        assert_eq!(read_only, Some(true), "{} is listed", tool.name);
+    }
+    for hidden in ["jira_create", "confluence_write", "jira_read_to_file"] {
+        assert!(!names.contains(&hidden), "{hidden} is listed");
+    }
+
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("jira_create").with_arguments(arguments(
+                serde_json::json!({"project": "PROJ", "summary": "s"}),
+            )),
+        )
+        .await?;
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let text = block_texts(&result).concat();
+    assert!(
+        text.starts_with("tool \"jira_create\" is not available on this server")
+            && text.contains("read-only mode (JIRAIYA_MCP_READ_ONLY / mcp.read_only)"),
+        "{text}"
+    );
+
+    let outcome = client
+        .call_tool(CallToolRequestParams::new("jira_no_such_tool"))
+        .await;
+    assert!(
+        matches!(outcome, Err(rmcp::ServiceError::McpError(ref err)) if err.message == "tool not found"),
+        "{outcome:?}"
+    );
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+/// rust-works/jiraiya#441: toolsets and the allow and deny lists filter
+/// `tools/list` and refuse a call outside them.
+#[tokio::test]
+async fn toolsets_and_tool_lists_filter_the_list_and_the_calls() -> Result<()> {
+    use jiraiya::mcp::toolsets::ToolSelection;
+    let (client, server_handle) = spawn_selected_server(&ToolSelection {
+        read_only: false,
+        toolsets: Some(vec!["jira-users".to_string()]),
+        enabled_tools: Some(vec!["atlassian_convert".to_string()]),
+        disabled_tools: vec!["jira_user_get".to_string()],
+    })
+    .await;
+    let tools = client.list_tools(Option::default()).await?;
+    let mut names: Vec<_> = tools.tools.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "atlassian_convert",
+            "jira_user_assignable",
+            "jira_user_search"
+        ]
+    );
+
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("atlassian_convert").with_arguments(arguments(
+                serde_json::json!({"content": "# x", "direction": "to-adf"}),
+            )),
+        )
+        .await?;
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+
+    for (tool, reason) in [
+        (
+            "jira_user_get",
+            "it is disabled (JIRAIYA_MCP_DISABLED_TOOLS",
+        ),
+        (
+            "confluence_read",
+            "not among the selected toolsets jira-users or enabled tools atlassian_convert",
+        ),
+    ] {
+        let result = client
+            .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments(
+                serde_json::json!({"id": "123456", "account_id": ["x"]}),
+            )))
+            .await?;
+        assert_eq!(result.is_error, Some(true), "{tool}: {result:?}");
+        let text = block_texts(&result).concat();
+        assert!(text.contains(reason), "{tool}: {text}");
+    }
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+/// rust-works/jiraiya#441, through the binary: `JIRAIYA_MCP_READ_ONLY`
+/// hides the write tools from `tools/list` and refuses a call to one.
+#[tokio::test]
+async fn mcp_binary_in_read_only_mode_refuses_a_write() -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::Command;
+
+    let home = tempfile::tempdir()?;
+    let bin = env!("CARGO_BIN_EXE_jiraiya-mcp");
+    let mut child = Command::new(bin)
+        .env("JIRAIYA_LOG_DISABLE", "1")
+        .env("HOME", home.path())
+        .env("JIRAIYA_MCP_READ_ONLY", "true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout pipe")).lines();
+
+    let exchange = async {
+        for message in [
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "read-only-test", "version": "0.0.0"}}}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "confluence_write", "arguments": {"id": "123456", "content": "x"}}}),
+        ] {
+            stdin.write_all(format!("{message}\n").as_bytes()).await?;
+        }
+        let mut responses = std::collections::HashMap::new();
+        while responses.len() < 3 {
+            let Some(line) = stdout.next_line().await? else {
+                break;
+            };
+            let value: serde_json::Value = serde_json::from_str(&line)?;
+            if let Some(id) = value["id"].as_u64() {
+                responses.insert(id, value);
+            }
+        }
+        anyhow::Ok(responses)
+    };
+    let responses = tokio::time::timeout(common::deadline(), exchange).await??;
+    drop(stdin);
+
+    let instructions = responses[&1]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("(read-only mode)"), "{instructions}");
+    let tools = responses[&2]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "confluence_read"));
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool["annotations"]["readOnlyHint"] == true),
+        "a write tool is listed"
+    );
+    let call = &responses[&3]["result"];
+    assert_eq!(call["isError"], true, "{call}");
+    let text = call["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("read-only mode"), "{text}");
+    let _ = tokio::time::timeout(common::deadline(), child.wait()).await;
+    Ok(())
+}
+
+/// rust-works/jiraiya#441: the binary does not start on an unknown toolset,
+/// so a typo cannot leave a tool exposed.
+#[tokio::test]
+async fn mcp_binary_refuses_an_unknown_toolset() -> Result<()> {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let home = tempfile::tempdir()?;
+    let bin = env!("CARGO_BIN_EXE_jiraiya-mcp");
+    let child = Command::new(bin)
+        .env("JIRAIYA_LOG_DISABLE", "1")
+        .env("HOME", home.path())
+        .env("JIRAIYA_MCP_TOOLSETS", "jira-core,jira-everything")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let output = tokio::time::timeout(common::deadline(), child.wait_with_output()).await??;
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Error: Invalid MCP tool selection")
+            && stderr.contains("unknown toolsets: jira-everything"),
+        "{stderr}"
+    );
+    assert!(output.stdout.is_empty());
+    Ok(())
+}

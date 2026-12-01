@@ -27,6 +27,7 @@ pub mod params_check;
 pub mod resources;
 pub mod runtime;
 pub mod server;
+pub mod toolsets;
 pub mod truncate;
 pub mod validate;
 mod warnings_yaml;
@@ -36,8 +37,8 @@ pub use catalogue_cache::CatalogueCache;
 pub use error::tool_error;
 pub use resources::{ResourceFormat, ResourceUri, UriParseError};
 pub use runtime::{
-    feature_flags, log_server_selection, log_startup_event, serve_with, try_init_tracing,
-    write_error_chain,
+    build_server, feature_flags, log_server_selection, log_startup_event, serve_server, serve_with,
+    try_init_tracing, write_error_chain,
 };
 pub use server::JiraiyaServer;
 pub use truncate::{truncate_response, DEFAULT_MAX_RESPONSE_BYTES};
