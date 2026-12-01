@@ -154,6 +154,9 @@ const DECORATIVE_IMAGES: [&str; 2] = ["expand-control-image", "waiting-image"];
 /// cell.
 const MAX_COLUMNS: usize = 64;
 
+/// The highest number markdown takes for an ordered list's item.
+const MAX_ITEM_NUMBER: u64 = 999_999_999;
+
 /// The longest link address kept.
 const MAX_URL_BYTES: usize = 2048;
 
@@ -442,7 +445,8 @@ fn escape(text: &str) -> String {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         let needed = match c {
-            '\\' | '`' | '[' | ']' | '~' => true,
+            // A `|` could make a table of the lines around it.
+            '\\' | '`' | '[' | ']' | '~' | '|' => true,
             // A `<` that may open a tag or an autolink. One at the end of the
             // text may be followed by more.
             '<' => !chars
@@ -456,6 +460,30 @@ fn escape(text: &str) -> String {
         escaped.push(c);
     }
     escaped
+}
+
+/// `word`, escaped as the first of its line: so that it does not start a
+/// heading, a quote or a list, or underline the line before it.
+fn escape_line_start(word: &str) -> String {
+    let all = |c: char| !word.is_empty() && word.chars().all(|w| w == c);
+    // A line of `-` and `:` makes a table of the line before it.
+    let delimiter = word.contains('-') && word.chars().all(|c| matches!(c, '-' | ':'));
+    // A marker is one only on its own, as a space or the line's end follows it.
+    if word.starts_with('>')
+        || delimiter
+        || matches!(word, "+" | "*")
+        || all('#')
+        || all('=')
+        || (word.len() > 1 && (all('*') || all('_')))
+    {
+        return format!("\\{word}");
+    }
+    // `1.` and `1)` number a list.
+    let number = word.len() - word.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    match &word[number..] {
+        "." | ")" if number > 0 => format!("{}\\{}", &word[..number], &word[number..]),
+        _ => word.to_string(),
+    }
 }
 
 /// A markdown code span holding `code`.
@@ -472,6 +500,17 @@ fn code_span(code: &str) -> String {
         ""
     };
     format!("{ticks}{pad}{code}{pad}{ticks}")
+}
+
+/// Where a [`Writer`] stood, to take back what led to nothing.
+#[derive(Clone, Copy)]
+struct Position {
+    length: usize,
+    breaks: u8,
+    blank_prefix: usize,
+    space: bool,
+    line_start: bool,
+    item_start: bool,
 }
 
 /// Writes markdown, keeping the line prefixes of the blocks it is inside and
@@ -516,6 +555,27 @@ impl Writer {
             limit,
             full: false,
         }
+    }
+
+    fn position(&self) -> Position {
+        Position {
+            length: self.out.len(),
+            breaks: self.breaks,
+            blank_prefix: self.blank_prefix,
+            space: self.space,
+            line_start: self.line_start,
+            item_start: self.item_start,
+        }
+    }
+
+    /// Takes back everything written since `position`.
+    fn rewind(&mut self, position: Position) {
+        self.out.truncate(position.length);
+        self.breaks = position.breaks;
+        self.blank_prefix = position.blank_prefix;
+        self.space = position.space;
+        self.line_start = position.line_start;
+        self.item_start = position.item_start;
     }
 
     fn request(&mut self, breaks: u8) {
@@ -572,16 +632,26 @@ impl Writer {
         self.space = false;
     }
 
-    fn check_limit(&mut self) {
-        if self.out.len() > self.limit {
-            self.full = true;
-        }
+    /// Whether `length` more bytes fit, with the line breaks, space and
+    /// opening markers owed before them. Markdown is written whole or not at
+    /// all, so that nothing is cut where it would change meaning; once something
+    /// does not fit, nothing more is written.
+    fn fits(&mut self, length: usize) -> bool {
+        let lines = if self.out.is_empty() {
+            self.prefix.len()
+        } else {
+            usize::from(self.breaks) * (self.prefix.len() + 1)
+        };
+        let space = usize::from(self.space && self.breaks == 0 && !self.line_start);
+        let opening: usize = self.opening.iter().map(|marker| marker.len()).sum();
+        self.full |= self.out.len() + lines + space + opening + length > self.limit;
+        !self.full
     }
 
     /// Writes markdown that holds no line break, after any space, line breaks
     /// and opening markers owed.
     fn word(&mut self, word: &str) {
-        if self.full || word.is_empty() {
+        if word.is_empty() || !self.fits(word.len()) {
             return;
         }
         self.flush();
@@ -589,13 +659,26 @@ impl Writer {
             self.out.push(' ');
         }
         self.space = false;
+        // `!` right before a link would make it an image.
+        let first = self.opening.first().copied().unwrap_or(word);
+        if first.starts_with('[') && self.out.ends_with('!') {
+            self.out.insert(self.out.len() - 1, '\\');
+        }
         for marker in self.opening.drain(..) {
             self.out.push_str(marker);
         }
         self.out.push_str(word);
         self.line_start = false;
         self.item_start = false;
-        self.check_limit();
+    }
+
+    /// Writes a closing marker right after the text it closes on, ahead of any
+    /// space or line breaks owed.
+    fn close(&mut self, marker: &str) {
+        self.full |= self.out.len() + marker.len() > self.limit;
+        if !self.full {
+            self.out.push_str(marker);
+        }
     }
 
     /// Writes page text, its runs of white space as single spaces.
@@ -607,16 +690,27 @@ impl Writer {
                 self.space = true;
             }
             let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-            self.word(&escape(&trimmed[..end]));
+            let mut word = escape(&trimmed[..end]);
+            let first = self.opening.is_empty() && (self.breaks > 0 || self.line_start);
+            if first {
+                word = escape_line_start(&word);
+            }
+            self.word(&word);
             rest = &trimmed[end..];
         }
     }
 
     /// Writes a whole line as it is, as in a code block or a table.
     fn raw_line(&mut self, line: &str) {
-        if self.full {
-            return;
+        if self.fits(line.len()) {
+            self.put_line(line);
         }
+    }
+
+    /// [`Self::raw_line`] whatever the limit, for the line that ends what is
+    /// already open.
+    fn put_line(&mut self, line: &str) {
+        self.own_line();
         if !self.line_start {
             self.line();
         }
@@ -625,14 +719,28 @@ impl Writer {
         // Even a blank line takes up its line.
         self.line_start = false;
         self.item_start = false;
-        self.check_limit();
+    }
+
+    /// Ends a task's line before a block: after its box, a fence or a quote
+    /// marker would be text, and what it holds live markdown.
+    fn own_line(&mut self) {
+        if self.item_start && self.out.ends_with("] ") {
+            self.item_start = false;
+            self.line_start = false;
+            self.line();
+        }
     }
 
     /// Writes a list item's marker and returns the prefix length to restore
     /// when the item ends.
     fn item(&mut self, marker: &str) -> usize {
-        self.item_start = false;
-        self.line();
+        self.own_line();
+        // An item that starts with a list has the list on its marker's line: a
+        // marker alone cannot always start a list, and what it holds would then
+        // be indented too far to be read as what it is.
+        if !self.item_start {
+            self.line();
+        }
         self.word(marker);
         // A task's box is part of its text, which starts two columns in.
         let indent = if marker.starts_with('-') {
@@ -745,10 +853,7 @@ impl Renderer<'_> {
     /// Writes an element's content between `open` and `close`, or on its own
     /// when it holds blocks, which markers cannot span.
     fn inline(&mut self, element: &Element, open: &'static str, close: &'static str) {
-        if element
-            .find(&|e| BLOCK_ELEMENTS.contains(&e.name.as_str()))
-            .is_some()
-        {
+        if holds_blocks(element) {
             self.children(element);
             return;
         }
@@ -758,17 +863,22 @@ impl Renderer<'_> {
         if self.writer.opening.len() > waiting {
             // Nothing was written, so nothing is opened.
             self.writer.opening.truncate(waiting);
-        } else if !self.writer.full {
-            self.writer.out.push_str(close);
+        } else {
+            self.writer.close(close);
         }
     }
 
     fn heading(&mut self, element: &Element, marker: &'static str) {
         self.writer.block();
-        let waiting = self.writer.opening.len();
-        self.writer.opening.push(marker);
-        self.children(element);
-        self.writer.opening.truncate(waiting);
+        // A heading is one line, so one that holds blocks is not marked.
+        if holds_blocks(element) {
+            self.children(element);
+        } else {
+            let waiting = self.writer.opening.len();
+            self.writer.opening.push(marker);
+            self.children(element);
+            self.writer.opening.truncate(waiting);
+        }
         self.writer.block();
     }
 
@@ -824,10 +934,7 @@ impl Renderer<'_> {
             self.writer.word(&format!("<{address}>"));
             return;
         }
-        if element
-            .find(&|e| BLOCK_ELEMENTS.contains(&e.name.as_str()))
-            .is_some()
-        {
+        if holds_blocks(element) {
             self.children(element);
             self.writer.space = true;
             self.writer.word(&format!("(<{address}>)"));
@@ -838,10 +945,8 @@ impl Renderer<'_> {
         self.children(element);
         if self.writer.opening.len() > waiting {
             self.writer.opening.truncate(waiting);
-        } else if !self.writer.full {
-            self.writer.out.push_str("](");
-            self.writer.out.push_str(&address);
-            self.writer.out.push(')');
+        } else {
+            self.writer.close(&format!("]({address})"));
         }
     }
 
@@ -876,15 +981,23 @@ impl Renderer<'_> {
             .take(32)
             .collect();
         let fence = CodeFence::delimiter_for(code, &language);
-        self.writer.block();
-        self.writer.raw_line(&format!("{fence}{language}"));
+        // A blank line before the fence: should it ever be indented too far to
+        // open a code block of its own, it and its lines are indented code,
+        // never text of a paragraph above.
+        self.writer.request(2);
+        let opener = format!("{fence}{language}");
+        if !self.writer.fits(opener.len()) {
+            return;
+        }
+        self.writer.put_line(&opener);
         for line in code.split('\n') {
             if self.writer.full {
                 break;
             }
             self.writer.raw_line(line);
         }
-        self.writer.raw_line(&fence);
+        // Written even past the limit, so that what follows is not code.
+        self.writer.put_line(&fence);
         self.writer.block();
     }
 
@@ -897,6 +1010,11 @@ impl Renderer<'_> {
             .unwrap_or(1);
         self.writer.block();
         self.writer.lists += 1;
+        // Whether the last thing written was an item of this list.
+        let mut after_item = false;
+        // What is directly in the list after an item belongs to that item, at
+        // the column its text starts at.
+        let mut indent = 0;
         for child in &list.children {
             if self.writer.full {
                 break;
@@ -907,22 +1025,45 @@ impl Renderer<'_> {
                         let done = if item.has_class("checked") { "x" } else { " " };
                         format!("- [{done}]")
                     } else if ordered {
-                        format!("{number}.")
+                        format!("{}.", number.min(MAX_ITEM_NUMBER))
                     } else {
                         "-".to_string()
                     };
+                    self.writer.own_line();
+                    let before = self.writer.position();
+                    // Right under a line of text, a list numbered from other
+                    // than one would be more of the text.
+                    if !after_item && ordered && number != 1 {
+                        self.writer.request(2);
+                    }
                     number = number.saturating_add(1);
                     let length = self.writer.item(&marker);
+                    let marked = self.writer.out.len();
                     self.children(item);
-                    self.writer.end_item(length);
+                    // A marker alone is not always read as one, so an item
+                    // with nothing in it is left out. A task has its box.
+                    if !tasks && self.writer.out.len() == marked {
+                        self.writer.pop_prefix(length);
+                        self.writer.rewind(before);
+                    } else {
+                        after_item = true;
+                        indent = self.writer.prefix.len() - length;
+                        self.writer.end_item(length);
+                    }
                 }
                 // A list directly inside a list, or stray text.
                 Node::Element(element) => {
-                    let length = self.writer.push_prefix("  ");
+                    after_item = false;
+                    let length = self.writer.push_prefix(&" ".repeat(indent));
                     self.element(element);
                     self.writer.pop_prefix(length);
                 }
-                Node::Text(text) => self.writer.text(&sanitize(text)),
+                Node::Text(text) if text.trim().is_empty() => {}
+                Node::Text(text) => {
+                    after_item = false;
+                    indent = 0;
+                    self.writer.text(&sanitize(text));
+                }
             }
         }
         self.writer.lists -= 1;
@@ -930,14 +1071,27 @@ impl Renderer<'_> {
     }
 
     fn quote(&mut self, element: &Element, label: Option<&str>) {
+        self.writer.own_line();
         self.writer.block();
         let length = self.writer.push_prefix("> ");
+        // A quote that starts a list item starts on the marker's line.
+        let marked = self.writer.item_start.then(|| {
+            let before = self.writer.position();
+            self.writer.out.push_str("> ");
+            (before, self.writer.out.len())
+        });
         if let Some(label) = label {
             self.writer.word(label);
             self.writer.line();
         }
         self.children(element);
         self.writer.pop_prefix(length);
+        if let Some((before, end)) = marked {
+            if self.writer.out.len() == end {
+                // It held nothing.
+                self.writer.rewind(before);
+            }
+        }
         self.writer.block();
     }
 
@@ -1038,6 +1192,9 @@ impl Renderer<'_> {
         let mut rows: Vec<Vec<&Element>> = Vec::new();
         let mut captions = Vec::new();
         collect_rows(table, &mut rows, &mut captions);
+        // A row without a cell says something only under a cell that spans it.
+        let leading = rows.iter().take_while(|row| row.is_empty()).count();
+        rows.drain(..leading);
         self.writer.block();
         for caption in captions {
             self.inline(caption, "**", "**");
@@ -1059,12 +1216,13 @@ impl Renderer<'_> {
             self.table_as_blocks(&rows);
         } else if width > 0 {
             self.pipe_table(&rows, width);
+            self.writer.request(2);
         }
         self.writer.block();
     }
 
     fn table_as_blocks(&mut self, rows: &[Vec<&Element>]) {
-        for (index, row) in rows.iter().enumerate() {
+        for (index, row) in rows.iter().filter(|row| !row.is_empty()).enumerate() {
             if self.writer.full {
                 return;
             }
@@ -1073,7 +1231,12 @@ impl Renderer<'_> {
             self.writer.lists += 1;
             for cell in row {
                 let length = self.writer.item("-");
+                let marked = self.writer.out.len();
                 self.children(cell);
+                // Each cell keeps its place.
+                if self.writer.out.len() == marked {
+                    self.writer.word("(empty)");
+                }
                 self.writer.end_item(length);
             }
             self.writer.lists -= 1;
@@ -1081,6 +1244,9 @@ impl Renderer<'_> {
     }
 
     fn pipe_table(&mut self, rows: &[Vec<&Element>], width: usize) {
+        // Set apart even in a list: a line right after a table is another row
+        // of it, which a `|` in a code span would split.
+        self.writer.request(2);
         let header_first = rows
             .first()
             .is_some_and(|row| row.iter().all(|cell| cell.name == "th"));
@@ -1092,6 +1258,9 @@ impl Renderer<'_> {
         // The rows below that each column's cell still covers.
         let mut covered = vec![0usize; width];
         for (index, row) in rows.iter().enumerate() {
+            if row.is_empty() && covered.iter().all(|rows| *rows == 0) {
+                continue;
+            }
             let mut cells: Vec<String> = Vec::new();
             for cell in row {
                 while covered.get(cells.len()).is_some_and(|rows| *rows > 0) {
@@ -1117,9 +1286,12 @@ impl Renderer<'_> {
                     return;
                 }
             }
-            while cells.len() < width && covered[cells.len()] > 0 {
-                covered[cells.len()] -= 1;
-                cells.push(String::new());
+            let reached = cells.len();
+            for (column, rows) in covered.iter_mut().enumerate().skip(reached) {
+                if *rows > 0 {
+                    *rows -= 1;
+                    cells.resize(column + 1, String::new());
+                }
             }
             let header = index == 0 && header_first;
             if header {
@@ -1137,6 +1309,13 @@ impl Renderer<'_> {
     }
 }
 
+/// Whether there is a block anywhere inside `element`.
+fn holds_blocks(element: &Element) -> bool {
+    element
+        .find(&|e| BLOCK_ELEMENTS.contains(&e.name.as_str()))
+        .is_some()
+}
+
 /// The label of a Confluence information panel.
 fn panel_label(element: &Element) -> Option<&'static str> {
     [
@@ -1149,8 +1328,7 @@ fn panel_label(element: &Element) -> Option<&'static str> {
     .find_map(|(class, label)| element.has_class(class).then_some(label))
 }
 
-/// The rows of a table, each as its cells, and its captions. Rows without a
-/// cell are left out.
+/// The rows of a table, each as its cells, and its captions.
 fn collect_rows<'a>(
     element: &'a Element,
     rows: &mut Vec<Vec<&'a Element>>,
@@ -1163,9 +1341,7 @@ fn collect_rows<'a>(
                     .child_elements()
                     .filter(|cell| matches!(cell.name.as_str(), "td" | "th"))
                     .collect();
-                if !cells.is_empty() {
-                    rows.push(cells);
-                }
+                rows.push(cells);
             }
             "caption" => captions.push(child),
             "tbody" | "tfoot" | "thead" => collect_rows(child, rows, captions),
@@ -1190,7 +1366,16 @@ fn one_line(markdown: &str) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("<br>")
-        .replace('|', "\\|")
+        .chars()
+        .fold((String::new(), false), |(mut line, escaped), c| {
+            // A code span's pipes are not escaped yet, and would end the cell.
+            if c == '|' && !escaped {
+                line.push('\\');
+            }
+            line.push(c);
+            (line, c == '\\' && !escaped)
+        })
+        .0
 }
 
 fn pipe_row(cells: &[String]) -> String {
@@ -1239,14 +1424,7 @@ pub(crate) fn html_to_markdown_within(html: &str, instance_url: &str, limits: Li
     };
     renderer.children(&root);
 
-    let Writer { mut out, full, .. } = renderer.writer;
-    if out.len() > limits.output_bytes {
-        let mut keep = limits.output_bytes;
-        while !out.is_char_boundary(keep) {
-            keep -= 1;
-        }
-        out.truncate(keep);
-    }
+    let Writer { out, full, .. } = renderer.writer;
     let mut markdown = out.trim_end().to_string();
     if full || nodes_cut || end < html.len() {
         if !markdown.is_empty() {
@@ -1331,7 +1509,7 @@ mod tests {
         // list and text between items.
         assert_markdown(
             "<ul><li></li><li><ul><li>deep</li></ul></li><ul><li>direct</li></ul>stray</ul>",
-            "- \n- \n  - deep\n  - direct\nstray",
+            "- - deep\n  - direct\nstray",
         );
         assert_markdown("<ol start=\"x\"><li>one</li></ol>", "1. one");
         // Items with no end tag end at the next one.
@@ -1769,14 +1947,14 @@ mod tests {
             within("<p>\u{e9}\u{e9}</p>", limits),
             format!("\u{e9}\n\n{TRUNCATED_NOTICE}\n")
         );
-        // So is the output.
+        // The output is cut between words.
         let limits = Limits {
-            output_bytes: 3,
+            output_bytes: 5,
             ..Limits::default()
         };
         assert_eq!(
-            within("<p>\u{e9}\u{e9}\u{e9}</p>", limits),
-            format!("\u{e9}\n\n{TRUNCATED_NOTICE}\n")
+            within("<p>\u{e9} \u{e9} \u{e9}\u{e9}</p>", limits),
+            format!("\u{e9} \u{e9}\n\n{TRUNCATED_NOTICE}\n")
         );
         // Nothing converted still says that something was left out.
         let limits = Limits {
@@ -1809,11 +1987,183 @@ mod tests {
                 text.ends_with(&format!("{TRUNCATED_NOTICE}\n")),
                 "{html}: {text}"
             );
+            // Only the fence that ends a code block goes past the limit.
             assert!(
-                text.len() <= limits.output_bytes + TRUNCATED_NOTICE.len() + 3,
+                text.len() <= limits.output_bytes + TRUNCATED_NOTICE.len() + 7,
                 "{html}: {text}"
             );
         }
+    }
+
+    /// What the output limit cuts is left out whole: a code block keeps its
+    /// closing fence, and a code span or a link its end.
+    #[test]
+    fn a_cut_leaves_nothing_open() {
+        let limits = Limits {
+            output_bytes: 30,
+            ..Limits::default()
+        };
+        assert_eq!(
+            within(&format!("<pre>{}</pre>", "line\n".repeat(20)), limits),
+            format!("```\nline\nline\nline\nline\nline\n```\n\n{TRUNCATED_NOTICE}\n")
+        );
+        assert_eq!(
+            within("<p>a</p><pre data-syntaxhighlighter-params=\"brush: abcdefghijklmnopqrstuvwxyz0123\">x</pre>", limits),
+            format!("a\n\n{TRUNCATED_NOTICE}\n")
+        );
+        assert_eq!(
+            within(
+                "<p>text <code>&lt;img src=x onerror=alert(1)&gt;</code></p>",
+                limits
+            ),
+            format!("text\n\n{TRUNCATED_NOTICE}\n")
+        );
+        assert_eq!(
+            within(
+                "<p><strong><a href=\"https://example.com/long/address\">text</a></strong></p>",
+                limits
+            ),
+            format!("**[text\n\n{TRUNCATED_NOTICE}\n")
+        );
+    }
+
+    #[test]
+    fn a_bang_before_a_link_does_not_make_an_image() {
+        assert_markdown(
+            "<p>Wow!<a href=\"https://example.com/t.png\">x</a> and \
+             <span>!</span><strong><a href=\"https://example.com\">y</a></strong> \
+             Hi! <a href=\"https://example.com\">z</a></p>",
+            "Wow\\![x](https://example.com/t.png) and !**[y](https://example.com/)** Hi! \
+             [z](https://example.com/)",
+        );
+        assert_markdown(
+            "<p><strong>!<a href=\"https://example.com\">y</a></strong></p>",
+            "**\\![y](https://example.com/)**",
+        );
+    }
+
+    #[test]
+    fn a_block_in_a_task_starts_its_own_line() {
+        assert_markdown(
+            "<ul class=\"inline-task-list\"><li><pre>a\n\n&lt;img src=x&gt;</pre></li>\
+             <li><blockquote>q</blockquote></li><li><table><tr><th>h</th></tr></table></li>\
+             <li>text<pre>b</pre></li></ul>",
+            "- [ ] \n  ```\n  a\n  \n  <img src=x>\n  ```\n- [ ] \n  > q\n- [ ] \n  | h |\n  \
+             | --- |\n\n- [ ] text\n\n  ```\n  b\n  ```",
+        );
+    }
+
+    #[test]
+    fn a_quote_that_starts_an_item_keeps_its_marker() {
+        assert_markdown(
+            "<ul><li><blockquote>only</blockquote></li><li><div \
+             class=\"confluence-information-macro-warning\"><p>Do not</p><p>delete</p></div></li>\
+             <li><blockquote><blockquote>two</blockquote></blockquote></li><li><blockquote>\
+             </blockquote><p>after</p></li></ul>",
+            "- > only\n- > **Warning:**\n  > Do not\n  > delete\n- > > two\n- after",
+        );
+    }
+
+    #[test]
+    fn a_row_a_span_covers_keeps_later_cells_in_place() {
+        assert_markdown(
+            "<table><tr></tr><tr><th>x</th><th>y</th></tr><tr><td rowspan=\"2\">a</td><td \
+             rowspan=\"2\">b</td></tr><tr></tr><tr></tr><tr><td>c</td><td>d</td></tr></table>",
+            "| x | y |\n| --- | --- |\n| a | b |\n| | |\n| c | d |",
+        );
+        // A span in a later column than the row's cells reach.
+        assert_markdown(
+            "<table><tr><th>x</th><th>y</th><th>z</th></tr><tr><td>1</td><td>2</td><td \
+             rowspan=\"2\">s</td></tr><tr><td>3</td></tr><tr><td>4</td><td>5</td><td>6</td></tr>\
+             </table>",
+            "| x | y | z |\n| --- | --- | --- |\n| 1 | 2 | s |\n| 3 | | |\n| 4 | 5 | 6 |",
+        );
+        // Written cell by cell, a row with none is left out.
+        assert_markdown(
+            "<table><tr><td><pre>c</pre></td></tr><tr></tr></table>",
+            "(table row 1)\n- ```\n  c\n  ```",
+        );
+    }
+
+    #[test]
+    fn text_at_the_start_of_a_line_stays_text() {
+        assert_markdown(
+            "<p># a<br/>1. b<br/>2) c<br/>- d<br/>&gt; e<br/>+ f<br/>* g<br/>===<br/>---<br/>\
+             ___<br/>###</p><p>#tag -5 1.5 a - b # c</p><ul><li># h</li></ul>",
+            "\\# a\n1\\. b\n2\\) c\n\\- d\n\\> e\n\\+ f\n\\* g\n\\===\n\\---\n\\___\n\\###\n\n\
+             #tag -5 1.5 a - b # c\n\n- \\# h",
+        );
+    }
+
+    /// A code block stays one however its lists nest: no line before it can
+    /// leave it indented into the text of a paragraph.
+    #[test]
+    fn a_nested_code_block_is_indented_as_its_items_are() {
+        assert_markdown(
+            "<ul><li>p<ol><li><ol><li><ol><li><pre>&lt;img&gt;</pre></li></ol></li></ol></li>\
+             </ol></li></ul>",
+            "- p\n  1. 1. 1. ```\n           <img>\n           ```",
+        );
+        assert_markdown(
+            "<ul><li>p<ol start=\"2\"><li>a<ol start=\"3\"><li><pre>c</pre></li></ol></li></ol>\
+             </li></ul>",
+            "- p\n\n  2. a\n\n     3. ```\n        c\n        ```",
+        );
+        assert_markdown(
+            "<ul><li>p<ul><li></li><li><del> </del></li><li>q</li></ul></li></ul>",
+            "- p\n  - q",
+        );
+        assert_markdown(
+            "<p>a</p><ol start=\"3\"><li></li><li><blockquote></blockquote></li><li>c</li></ol>",
+            "a\n\n5. c",
+        );
+        assert_markdown(
+            "<h2><ol><li><pre>c</pre></li></ol></h2>",
+            "1. ```\n   c\n   ```",
+        );
+        assert_markdown(
+            "<table><tr><td></td><td><pre>c</pre></td></tr></table>",
+            "(table row 1)\n- (empty)\n- ```\n  c\n  ```",
+        );
+        // A list directly in a list is under the item before it, if any.
+        assert_markdown(
+            "<ul>text<ul><ul><ul><li><pre>c</pre></li></ul></ul></ul></ul>",
+            "text\n- ```\n  c\n  ```",
+        );
+        assert_markdown(
+            "<ol start=\"10\"><li>a</li><ol><li><pre>c</pre></li></ol></ol>",
+            "10. a\n    1. ```\n       c\n       ```",
+        );
+        assert_markdown(
+            "<ol start=\"99999999999999999999\"><li>a</li></ol>\
+             <ol start=\"9999999999\"><li><pre>c</pre></li></ol>",
+            "1. a\n\n999999999. ```\n           c\n           ```",
+        );
+        assert_markdown(
+            "<ul class=\"inline-task-list\"><li><ul><li>sub</li></ul></li></ul>",
+            "- [ ] \n  - sub",
+        );
+    }
+
+    /// A table is made of the lines around it only where one was written:
+    /// text cannot make one, and nothing after one can add to it, which would
+    /// split a code span at its pipes.
+    #[test]
+    fn only_a_table_of_the_page_is_a_table() {
+        assert_markdown(
+            "<p>a|b<br>|-<br>:-<br>-:<br>--<br>:x</p>",
+            "a\\|b\n\\|-\n\\:-\n\\-:\n\\--\n:x",
+        );
+        assert_markdown(
+            "<ul><li><table><tr><th>h</th></tr></table><code>|&lt;img&gt;</code></li></ul>",
+            "- | h |\n  | --- |\n\n  `|<img>`",
+        );
+        // A cell's pipes are escaped once each, in code or not.
+        assert_markdown(
+            "<table><tr><th>a|b</th><th><code>c|d</code></th><th><code>e\\|f\\\\|</code></th></tr>\
+             </table>",
+            "| a\\|b | `c\\|d` | `e\\|f\\\\\\|` |\n| --- | --- | --- |",
+        );
     }
 
     /// Large hostile inputs convert in bounded time and memory.

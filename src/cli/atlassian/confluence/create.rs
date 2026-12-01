@@ -10,6 +10,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, TemplatePage};
 use crate::atlassian::confluence_links::{check_links, LinkWrite};
+use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_template::parse_variables;
 use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
 use crate::atlassian::create::{resolve_confluence_create, DocumentSite};
@@ -207,6 +208,7 @@ impl CreateCommand {
     /// Resolves parameters from ADF input — all metadata must come from CLI flags.
     fn resolve_from_adf(&self, content_type: ConfluenceContentType) -> Result<CreateParams> {
         let input = read_input(self.file.as_deref())?;
+        refuse_rendered(&input)?;
         let adf: AdfDocument =
             serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
         let adf = ValidatedAdfDocument::try_new(adf)?;
@@ -1629,5 +1631,36 @@ mod tests {
         let mut unlabelled = page;
         unlabelled.labels.clear();
         print_template_dry_run(&create, &unlabelled, "98765").unwrap();
+    }
+
+    /// A rendered read is refused in either format (rust-works/jiraiya#448).
+    #[test]
+    fn a_rendered_read_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rendered.md");
+        std::fs::write(
+            &file,
+            "---\ntype: confluence-rendered\nread_only: true\n---\n\ntext\n",
+        )
+        .unwrap();
+
+        for format in ["jfm", "adf"] {
+            let command = CreateCommand::try_parse_from([
+                "create",
+                file.to_str().unwrap(),
+                "--space",
+                "SPACE",
+                "--title",
+                "New",
+                "--format",
+                format,
+            ])
+            .unwrap();
+            let error = command.resolve_params().err().unwrap();
+            assert!(
+                error.to_string().contains("rendered, read-only view"),
+                "{error:#}"
+            );
+        }
     }
 }
