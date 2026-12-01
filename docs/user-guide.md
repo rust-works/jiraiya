@@ -1798,6 +1798,14 @@ and so is a parent that does not exist, is trashed or archived, or is in another
 space. A write that changes a page's title checks it the same way. See
 [page titles](specs/jfm.md#page-titles).
 
+A body holding media whose attachment Confluence cannot find, read as
+`id=UNKNOWN_MEDIA_ID`, is refused by `create` and `blog create`, `--dry-run`
+included: the new page would hold a broken `UNKNOWN_ATTACHMENT` reference, which
+restoring the attachment would not repair. Remove the media; a file the new page
+should show can be uploaded to it once it exists, and added with a write.
+`--unlink-media` creates it anyway. See
+[media Confluence cannot find](specs/jfm.md#media-confluence-cannot-find).
+
 `move` moves a page or a [folder](#folders), with everything under it. The
 target is a page or a folder too: the new parent with `append`, and a sibling
 with `before` and `after`. What moves goes to the target's space, whatever the
@@ -1881,7 +1889,9 @@ page as `{NAME}`, with a warning, since Confluence would otherwise show nothing
 in its place; a `--var` the template has no variable for is an error, before
 anything is created. Placeholder text is kept: Confluence shows it in the editor
 and not on the published page. `--dry-run` reads the template, makes the
-create's checks and prints the page that would be created, with its labels.
+create's checks and prints the page that would be created, with its labels. A
+template body holding media Confluence cannot find is refused, as a document
+holding it is, unless `--unlink-media` is given.
 
 Templates are read through the v1 REST API (`/wiki/rest/api/template`), since
 REST API v2 has none. With a personal access token (Server or Data Center), the

@@ -484,12 +484,21 @@ publish` and their MCP tools), which sends the draft's body as read: write the
 draft with `--unlink-media` first (it stays a draft) to publish it without the
 media.
 
+A create is checked too (`confluence create`, `confluence blog create` and their
+MCP tools, dry runs included), since Confluence stores such media in the new
+page or blog post the same way, as a broken reference that restoring the
+attachment does not repair. Remove the media from the document; a file the new
+page should show can be uploaded to it once it exists, and added with a write.
+`--unlink-media` (`unlink_media: true` over MCP) creates it anyway, with a
+warning. A create from a template (`create --template`, `template_id`) checks the
+template body once it is read, before anything is created.
+
 A raw ADF body (`--format adf`) is checked the same way. Confluence's ADF gives
 an inline file whose attachment it cannot find a `__fileName`, and Confluence
 keeps that name when the node is written back, but as an attachment of the page
-written: the ADF does not say which page the attachment is on, so a reference
-to another page's attachment would point at this page instead. Such a node is
-refused too.
+written or created: the ADF does not say which page the attachment is on, so a
+reference to another page's attachment would point at this page instead. Such a
+node is refused too.
 
 #### Inline Comments
 
@@ -1665,7 +1674,7 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
   may be (Jira's is). Without them Confluence stores the media as
   `UNKNOWN_MEDIA_ID` and Jira refuses the write. Media read as
   `id=UNKNOWN_MEDIA_ID` name an attachment Confluence cannot find, and a write
-  of them is refused (see
+  or create of a page or blog post holding them is refused (see
   [Media Confluence Cannot Find](#media-confluence-cannot-find))
 - A card URL that the brackets cannot hold, one with an unmatched bracket, a
   backslash or a backtick, goes in an attribute: `:card[]{url="..."}`
