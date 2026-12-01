@@ -121,6 +121,7 @@ use crate::atlassian::confluence_types::{
     WatchTarget,
     PAGE_CONTENT_TYPE,
 };
+use crate::atlassian::editor_draft::EditorDraft;
 use crate::atlassian::error::{is_no_api_page, summarize_body, AtlassianError};
 use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, selectable_text};
 use crate::atlassian::query_literal::cql_literal;
@@ -838,6 +839,13 @@ impl AtlassianApi for ConfluenceContent<'_> {
         self.api.backend_name()
     }
 
+    fn get_editor_draft<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<EditorDraft>>> + Send + 'a>> {
+        Box::pin(self.api.editor_draft_of(self.content_type, id))
+    }
+
     fn get_inline_comments<'a>(
         &'a self,
         id: &'a str,
@@ -884,6 +892,13 @@ impl AtlassianApi for ConfluenceApi {
 
     fn backend_name(&self) -> &'static str {
         "confluence"
+    }
+
+    fn get_editor_draft<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<EditorDraft>>> + Send + 'a>> {
+        Box::pin(self.editor_draft_of(ConfluenceContentType::Page, id))
     }
 
     fn get_inline_comments<'a>(
@@ -3045,6 +3060,48 @@ impl ConfluenceApi {
             content_type.parse_failure(),
         )
         .await
+    }
+
+    /// Reads the Confluence editor's draft of page or blog post `id`
+    /// (`get-draft=true`); `None` when it has none, as a page published from a
+    /// draft does not until it is edited.
+    pub(crate) async fn editor_draft_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<Option<EditorDraft>> {
+        // A site this cannot be read from refuses the write itself.
+        if self
+            .require_cloud("Writing a Confluence page or blog post", Gap::RichText)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let url = format!(
+            "{}?get-draft=true&body-format=atlas_doc_format",
+            self.content_v2_url(content_type, id)?
+        );
+        let response = self.client.get_json(&url).await.with_context(|| {
+            format!("Failed to fetch the editor's draft of a Confluence {content_type}")
+        })?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let page: ConfluencePageResponse = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            content_type.parse_failure(),
+        )
+        .await?;
+        // Published content in the answer is not a draft of its own.
+        Ok(
+            (page.status == PageStatus::Draft.as_str()).then(|| EditorDraft {
+                title: page.title,
+                body: page
+                    .body
+                    .and_then(|body| body.atlas_doc_format)
+                    .map(|adf| adf.value),
+            }),
+        )
     }
 
     /// Plans publishing draft `id`, a page that has never been published: its

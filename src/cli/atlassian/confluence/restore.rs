@@ -8,6 +8,7 @@ use clap::Parser;
 
 use crate::atlassian::confluence_api::{ConfluenceApi, RESTORED_PAGE_PLACE, RESTORE_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
+use crate::atlassian::editor_draft::{check_restore_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_restore_anchors, OnDetach};
 use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
 use crate::cli::atlassian::pasted_url;
@@ -40,6 +41,12 @@ pub struct RestoreCommand {
     /// restore is refused.
     #[arg(long, requires = "version")]
     pub detach_comments: bool,
+
+    /// Restores even though the page's draft in the Confluence editor differs
+    /// from the page, discarding unpublished changes it may hold (with
+    /// `--version`). Without it such a restore is refused.
+    #[arg(long, requires = "version")]
+    pub overwrite_editor_draft: bool,
 
     /// Skips the confirmation prompt.
     #[arg(long)]
@@ -147,8 +154,14 @@ impl RestoreCommand {
         } else {
             OnDetach::Refuse(Some("pass --detach-comments"))
         };
+        let on_editor_draft = if self.overwrite_editor_draft {
+            OnEditorDraft::Overwrite
+        } else {
+            OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"))
+        };
         print_write_warnings(restore.unchecked.as_slice());
         print_write_warnings(&check_restore_anchors(api, &restore, on_detach).await?);
+        print_write_warnings(&check_restore_draft(api, &restore, on_editor_draft).await?);
         let title = restore
             .restored_title
             .as_ref()
@@ -256,6 +269,7 @@ mod tests {
             message: None,
             restore_title: false,
             detach_comments: false,
+            overwrite_editor_draft: false,
             force: true,
             dry_run: false,
         }
@@ -661,7 +675,73 @@ mod tests {
             .filter(|r| r.method.as_str() == "GET")
             .map(|r| r.url.query().unwrap_or_default().to_string())
             .collect();
-        assert_eq!(gets, ["body-format=atlas_doc_format"]);
+        // The page and its editor draft; no version of it.
+        assert_eq!(
+            gets,
+            [
+                "body-format=atlas_doc_format",
+                "get-draft=true&body-format=atlas_doc_format"
+            ]
+        );
+    }
+
+    /// [`setup`] of a published page whose draft in the Confluence editor
+    /// holds an unpublished paragraph.
+    async fn edited_setup() -> (MockServer, ConfluenceApi) {
+        let (server, api) = setup("current").await;
+        crate::test_support::mount_editor_draft(
+            &server,
+            "pages",
+            "12345",
+            "Plan",
+            &crate::test_support::paragraph_body("Unpublished."),
+        )
+        .await;
+        (server, api)
+    }
+
+    #[tokio::test]
+    async fn a_restore_over_unpublished_editor_changes_is_refused_even_with_force() {
+        // Issue #485: the restore discarded the changes without a word.
+        for dry_run in [false, true] {
+            let (server, api) = edited_setup().await;
+            let mut cmd = command(Some(2));
+            cmd.dry_run = dry_run;
+            let (result, out) = run(&api, cmd, b"").await;
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.starts_with("Refusing to restore version 2 of page 12345: its draft"),
+                "{error}"
+            );
+            assert!(
+                error.ends_with("To restore it anyway, pass --overwrite-editor-draft"),
+                "{error}"
+            );
+            assert!(out.is_empty(), "{out}");
+            assert!(sent(&server, "POST").await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn overwrite_editor_draft_restores_over_the_unpublished_changes() {
+        let (server, api) = edited_setup().await;
+        let mut cmd = command(Some(2));
+        cmd.overwrite_editor_draft = true;
+        let (result, out) = run(&api, cmd, b"").await;
+        result.unwrap();
+        assert_eq!(out, "Restored version 2 of page 12345 as version 5.\n");
+        assert_eq!(sent(&server, "POST").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_restore_from_the_trash_keeps_the_editor_draft_unread() {
+        let (server, api) = setup("trashed").await;
+        let (result, _) = run(&api, command(None), b"").await;
+        result.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| !r.url.query().unwrap_or_default().contains("get-draft")));
     }
 
     /// Blog post 777, `status` at version 4 and dated 2026-11-29, whose
@@ -825,7 +905,12 @@ mod tests {
 
     #[test]
     fn version_options_need_a_version() {
-        for flag in ["--message=x", "--restore-title", "--detach-comments"] {
+        for flag in [
+            "--message=x",
+            "--restore-title",
+            "--detach-comments",
+            "--overwrite-editor-draft",
+        ] {
             let err = RestoreCommand::command()
                 .try_get_matches_from(["restore", "12345", flag])
                 .unwrap_err();

@@ -11,6 +11,7 @@ use anyhow::Result;
 
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::confluence_types::{ConfluenceComment, ConfluenceContentType};
+use crate::atlassian::editor_draft::EditorDraft;
 
 /// A content item fetched from an Atlassian Cloud API.
 #[derive(Debug, Clone)]
@@ -102,6 +103,16 @@ pub trait AtlassianApi: Send + Sync {
 
     /// Returns the backend type name ("jira" or "confluence").
     fn backend_name(&self) -> &'static str;
+
+    /// Reads the draft the content's editor holds, for a write to check that
+    /// it holds nothing the content lacks. `None` when there is none, as for a
+    /// backend without such drafts (JIRA).
+    fn get_editor_draft<'a>(
+        &'a self,
+        _id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<EditorDraft>>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
 
     /// Lists the inline comments on a content item, for a write to check
     /// which of them its new body still anchors. A backend without inline

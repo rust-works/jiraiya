@@ -17,13 +17,14 @@ use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::content_patch::{
     parse_fragment, plan_patch, send_patch, PatchChecks, PatchPlan, PatchProduct,
 };
+use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
 
-use super::confluence_tools::parse_format;
+use super::confluence_tools::{on_editor_draft, parse_format};
 use super::content_input::resolve_content_input;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
@@ -58,6 +59,12 @@ pub struct ConfluencePatchParams {
     /// run) is refused. Defaults to `false`.
     #[serde(default)]
     pub unlink_media: bool,
+    /// Makes an edit even though the page's draft in the Confluence editor
+    /// differs from the page, discarding unpublished changes it may hold.
+    /// Without it such an edit (and its dry run) is refused. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub overwrite_editor_draft: bool,
 }
 
 /// Parameters for the `jira_patch` tool.
@@ -265,6 +272,7 @@ pub(super) async fn patch_confluence(
         } else {
             OnUnknownMedia::Refuse(Some("set `unlink_media: true`"))
         },
+        on_editor_draft: on_editor_draft(params.overwrite_editor_draft),
     };
     let (client, _) = create_client()?;
     let confluence = ConfluenceApi::new(client);
@@ -291,6 +299,7 @@ pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
         expected_version: None,
         on_detach: OnDetach::Allow,
         on_unknown_media: OnUnknownMedia::Refuse(None),
+        on_editor_draft: OnEditorDraft::Refuse(None),
     };
     run(&api, &current, &edit, checks, params.edit.dry_run).await
 }
@@ -316,7 +325,10 @@ impl JiraiyaServer {
                        refused on mismatch: read again and reapply). Dropping the highlight \
                        of an open inline comment is refused unless `detach_comments: true`, and \
                        a page holding media whose attachment Confluence cannot find (as when \
-                       it is in the trash) is refused unless `unlink_media: true`. \
+                       it is in the trash) is refused unless `unlink_media: true`, and a \
+                       published page whose draft in the Confluence editor differs from it, and \
+                       may hold unpublished changes, is refused unless \
+                       `overwrite_editor_draft: true` (ask the user first). \
                        Returns YAML: the edit, its `target` (heading, level, container and \
                        blocks, or the matches), `matches`, the new `version` and a JFM `diff`. \
                        Set `dry_run: true` to see that without writing. Use \
@@ -349,7 +361,8 @@ impl JiraiyaServer {
                        replace text (`find` + `replace`). Everything outside the edited part is \
                        written back exactly as it is in ADF, inline-comment highlights \
                        included; the same checks apply (`version`, `detach_comments`, \
-                       `unlink_media`, `dry_run`). Returns the same YAML. Use `confluence_patch` for a page. \
+                       `unlink_media`, `overwrite_editor_draft`, `dry_run`). Returns the same \
+                       YAML. Use `confluence_patch` for a page. \
                        Mirrors `jiraiya confluence blog patch --force` (and `--dry-run`).",
         annotations(
             title = "Edit Confluence blog post section",
@@ -620,6 +633,50 @@ mod tests {
             err.message
         );
         assert_eq!(put_bodies(&server).await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_patch_over_unpublished_editor_changes_needs_overwrite_editor_draft() {
+        // Issue rust-works/jiraiya#485.
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let server = wiremock::MockServer::start().await;
+            mount_sectioned_content(&server, content_type, "12345").await;
+            crate::test_support::mount_editor_draft(
+                &server,
+                content_type.collection(),
+                "12345",
+                "Plan",
+                &crate::test_support::paragraph_body("Unpublished."),
+            )
+            .await;
+            let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+            for dry_run in [true, false] {
+                let mut params = ConfluencePatchParams {
+                    id: "12345".to_string(),
+                    edit: PatchEditParams {
+                        dry_run,
+                        ..section_edit("Build it.")
+                    },
+                    ..ConfluencePatchParams::default()
+                };
+                let err = patch_confluence(content_type, &params)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.ends_with("To write it anyway, set `overwrite_editor_draft: true`"),
+                    "{err}"
+                );
+                params.overwrite_editor_draft = true;
+                let yaml = patch_confluence(content_type, &params).await.unwrap();
+                let (_, warnings) = parse_with_warnings(&yaml);
+                assert!(
+                    warnings[0].contains("in the Confluence editor differs"),
+                    "{warnings:?}"
+                );
+            }
+            assert_eq!(put_bodies(&server).await.len(), 1);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

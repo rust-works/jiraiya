@@ -24,6 +24,7 @@ use crate::atlassian::document::{
     content_item_to_document, issue_to_jfm_document, CustomFieldSection, JfmDocument,
     JfmFrontmatter,
 };
+use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
@@ -710,9 +711,9 @@ async fn apply_page_edit(
         )?,
         _ => ValidatedAdfDocument::try_new_with_source(content.adf, content.source.as_deref())?,
     };
-    // An edit has no flag to detach comments or unlink media: the document is
-    // kept, and can be written with one.
-    let (content_type, hint, media_hint) = match &original.metadata {
+    // An edit has no flag to detach comments, unlink media or overwrite the
+    // editor's draft: the document is kept, and can be written with one.
+    let (content_type, hint, media_hint, draft_hint) = match &original.metadata {
         ContentMetadata::Confluence {
             content_type: ConfluenceContentType::BlogPost,
             ..
@@ -720,11 +721,13 @@ async fn apply_page_edit(
             ConfluenceContentType::BlogPost,
             "quit and write the kept document with `jiraiya confluence blog write <ID> <FILE> --detach-comments`",
             "quit and write the kept document with `jiraiya confluence blog write <ID> <FILE> --unlink-media`",
+            "quit and write the kept document with `jiraiya confluence blog write <ID> <FILE> --overwrite-editor-draft`",
         ),
         _ => (
             ConfluenceContentType::Page,
             "quit and write the kept document with `jiraiya confluence write <ID> <FILE> --detach-comments`",
             "quit and write the kept document with `jiraiya confluence write <ID> <FILE> --unlink-media`",
+            "quit and write the kept document with `jiraiya confluence write <ID> <FILE> --overwrite-editor-draft`",
         ),
     };
     check_unknown_media(
@@ -737,6 +740,8 @@ async fn apply_page_edit(
     plan.warnings.extend(
         check_write_anchors(api, id, original, &validated, OnDetach::Refuse(Some(hint))).await?,
     );
+    // The editor's draft is read now, as it may have changed during the edit.
+    check_write_draft(api, id, original, OnEditorDraft::Refuse(Some(draft_hint))).await?;
 
     print_write_warnings(&plan.warnings);
     api.update_content(id, &validated, plan.title.as_deref(), plan.base_version)
@@ -920,6 +925,7 @@ mod tests {
     use super::*;
     use crate::atlassian::api::{ContentItem, ContentMetadata};
     use crate::atlassian::confluence_types::{CommentKind, ConfluenceComment};
+    use crate::atlassian::editor_draft::EditorDraft;
 
     // ── Mock AtlassianApi ──────────────────────────────────────────
 
@@ -930,6 +936,8 @@ mod tests {
         update_body: std::sync::Mutex<Option<serde_json::Value>>,
         /// The inline comments listed.
         inline_comments: Vec<ConfluenceComment>,
+        /// The editor's draft of the content.
+        editor_draft: Option<EditorDraft>,
     }
 
     impl MockApi {
@@ -955,6 +963,7 @@ mod tests {
                 update_base_version: std::sync::Mutex::new(None),
                 update_body: std::sync::Mutex::new(None),
                 inline_comments: Vec::new(),
+                editor_draft: None,
             }
         }
 
@@ -977,6 +986,7 @@ mod tests {
                 update_base_version: std::sync::Mutex::new(None),
                 update_body: std::sync::Mutex::new(None),
                 inline_comments: Vec::new(),
+                editor_draft: None,
             }
         }
 
@@ -1025,6 +1035,15 @@ mod tests {
             Box<dyn std::future::Future<Output = Result<Vec<ConfluenceComment>>> + Send + 'a>,
         > {
             Box::pin(async { Ok(self.inline_comments.clone()) })
+        }
+
+        fn get_editor_draft<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<EditorDraft>>> + Send + 'a>,
+        > {
+            Box::pin(async { Ok(self.editor_draft.clone()) })
         }
     }
 
@@ -2399,6 +2418,44 @@ mod tests {
                 .await
                 .unwrap();
             assert!(api.was_update_called());
+        }
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_refuses_to_overwrite_a_differing_editor_draft() {
+        const SITE: &str = "https://example.atlassian.net";
+        for (content_type, command) in [
+            (
+                ConfluenceContentType::Page,
+                "`jiraiya confluence write <ID> <FILE> --overwrite-editor-draft`",
+            ),
+            (
+                ConfluenceContentType::BlogPost,
+                "`jiraiya confluence blog write <ID> <FILE> --overwrite-editor-draft`",
+            ),
+        ] {
+            let mut api = commented(content_type);
+            api.editor_draft = Some(EditorDraft {
+                title: "Unpublished title".to_string(),
+                body: api.content.body_adf.as_ref().map(ToString::to_string),
+            });
+            let original = content_item_to_document(&api.content, SITE)
+                .unwrap()
+                .render()
+                .unwrap();
+            let edited = original.replace("The [", "Then [");
+            let err = apply_page_edit("12345", &api, SITE, &api.content, &edited)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("its title (\"Unpublished title\")"), "{err}");
+            assert!(
+                err.ends_with(&format!(
+                    "To write it anyway, quit and write the kept document with {command}"
+                )),
+                "{err}"
+            );
+            assert!(!api.was_update_called());
         }
     }
 

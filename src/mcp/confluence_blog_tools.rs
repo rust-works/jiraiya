@@ -194,6 +194,12 @@ pub struct ConfluenceBlogWriteParams {
     /// add an identical version, and the result says so. Defaults to `false`.
     #[serde(default)]
     pub allow_unchanged: bool,
+    /// Writes even though the blog post's draft in the Confluence editor
+    /// differs from it, discarding unpublished changes it may hold. Without it
+    /// a write (and its dry run) to a published blog post with such a draft is
+    /// refused. Defaults to `false`.
+    #[serde(default)]
+    pub overwrite_editor_draft: bool,
     /// When true, validate, read the blog post to check the content against
     /// it, and return the would-be request without updating it. Defaults to
     /// `false`.
@@ -261,6 +267,12 @@ pub struct ConfluenceBlogRestoreParams {
     /// included. Defaults to `false`.
     #[serde(default)]
     pub detach_comments: bool,
+    /// Restores a `version` even though the blog post's draft in the
+    /// Confluence editor differs from it, discarding unpublished changes it
+    /// may hold. Without it such a restore is refused, dry run included.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub overwrite_editor_draft: bool,
     /// return the would-be request (method, path, body) without restoring
     /// anything, after the checks the restore makes, inline comments
     /// included. Defaults to `false`.
@@ -276,6 +288,7 @@ impl From<ConfluenceBlogRestoreParams> for ConfluenceRestoreParams {
             message: params.message,
             restore_title: params.restore_title,
             detach_comments: params.detach_comments,
+            overwrite_editor_draft: params.overwrite_editor_draft,
             dry_run: params.dry_run,
         }
     }
@@ -474,7 +487,11 @@ impl JiraiyaServer {
                        is refused unless `detach_comments: true`. A body holding media whose \
                        attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as when it is in \
                        the trash) is refused, dry run included, unless `unlink_media: true`, as \
-                       Confluence would store each as `UNKNOWN_ATTACHMENT`. Provide the body as \
+                       Confluence would store each as `UNKNOWN_ATTACHMENT`. Confluence \
+                       overwrites the blog post's draft in its editor with what is written: a \
+                       write to a published blog post whose draft differs from it, and may hold \
+                       unpublished changes, is refused, dry run included, unless \
+                       `overwrite_editor_draft: true` (ask the user first). Provide the body as \
                        `content` OR `content_path`, not both. JFM content that opens with a `---` \
                        line is a document whose frontmatter is checked against the blog post: a \
                        page's document (one with a `page_id` and no `content_type: blogpost`), or \
@@ -516,6 +533,7 @@ impl JiraiyaServer {
                 detach_comments: params.detach_comments,
                 unlink_media: params.unlink_media,
                 allow_unchanged: params.allow_unchanged,
+                overwrite_editor_draft: params.overwrite_editor_draft,
                 dry_run: params.dry_run,
             },
         )
@@ -626,7 +644,11 @@ impl JiraiyaServer {
                        (it stays open but highlights nothing), so it is refused, dry run \
                        included, unless `detach_comments: true`; the result then names them \
                        in `warning:` lines (a dry run lists them under its YAML's `warnings`), \
-                       as it does a title it could not check. Find version numbers with \
+                       as it does a title it could not check. Restoring a `version` replaces \
+                       the body of the blog post's draft in the Confluence editor, so it is also \
+                       refused, dry run included, when that draft differs from the blog post and \
+                       may hold unpublished changes, unless `overwrite_editor_draft: true` (ask \
+                       the user first). Find version numbers with \
                        `confluence_history` and `blog: true`. Set `dry_run: true` to read the \
                        blog post and return the request that would be sent (method, path, body) \
                        without restoring anything. Mirrors `jiraiya confluence blog restore \
@@ -803,6 +825,7 @@ mod tests {
             detach_comments: false,
             unlink_media: false,
             allow_unchanged: false,
+            overwrite_editor_draft: false,
             dry_run: false,
         }
     }
@@ -1160,6 +1183,48 @@ mod tests {
             adf["content"][0]["content"][0]["attrs"]["id"],
             "UNKNOWN_MEDIA_ID"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_refuses_unpublished_editor_changes_unless_asked() {
+        // Issue rust-works/jiraiya#485.
+        let (server, _guard, _home) = mock_site().await;
+        crate::test_support::mount_editor_draft(
+            &server,
+            "blogposts",
+            "777",
+            "Release notes",
+            &crate::test_support::paragraph_body("Unpublished."),
+        )
+        .await;
+        let err = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(write("New body")))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message
+                .starts_with("Refusing to write blog post 777: its draft"),
+            "{err:?}"
+        );
+        assert!(
+            err.message
+                .ends_with("To write it anyway, set `overwrite_editor_draft: true`"),
+            "{err:?}"
+        );
+        assert!(crate::test_support::put_bodies(&server).await.is_empty());
+
+        let mut params = write("New body");
+        params.overwrite_editor_draft = true;
+        let result = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(params))
+            .await
+            .unwrap();
+        let text = text(&result);
+        assert!(
+            text.starts_with("warning: the draft of blog post 777 in the Confluence editor"),
+            "{text}"
+        );
+        assert_eq!(crate::test_support::put_bodies(&server).await.len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1620,6 +1685,7 @@ mod tests {
             message: None,
             restore_title: false,
             detach_comments: false,
+            overwrite_editor_draft: false,
             dry_run,
         }
     }
@@ -1789,6 +1855,43 @@ mod tests {
             "{text}"
         );
         assert!(changes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_version_restore_over_unpublished_editor_changes_needs_overwrite_editor_draft() {
+        // Issue rust-works/jiraiya#485.
+        let (server, _guard, _home) = lifecycle_site("current", 3, Some("2026/11/29"), true).await;
+        crate::test_support::mount_editor_draft(
+            &server,
+            "blogposts",
+            "777",
+            "Launch",
+            &crate::test_support::paragraph_body("Unpublished."),
+        )
+        .await;
+        let err = JiraiyaServer::new()
+            .confluence_blog_restore(Parameters(restore(Some(1), false)))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message
+                .starts_with("Refusing to restore version 1 of blog post 777: its draft"),
+            "{err:?}"
+        );
+        assert!(changes(&server).await.is_empty());
+
+        let mut params = restore(Some(1), false);
+        params.overwrite_editor_draft = true;
+        let result = JiraiyaServer::new()
+            .confluence_blog_restore(Parameters(params))
+            .await
+            .unwrap();
+        assert!(
+            text(&result).starts_with("warning: the draft of blog post 777"),
+            "{}",
+            text(&result)
+        );
+        assert_eq!(changes(&server).await.len(), 1);
     }
 
     #[tokio::test]

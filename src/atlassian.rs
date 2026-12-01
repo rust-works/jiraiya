@@ -39,6 +39,7 @@ pub mod diff;
 pub mod diff_format;
 pub mod directive;
 pub mod document;
+pub mod editor_draft;
 pub mod error;
 pub(crate) mod fence;
 pub mod inline_comment;

@@ -107,6 +107,11 @@ pub enum ConfluenceSubcommands {
     /// an open inline comment would detach the comment from the text, so it is
     /// refused (dry run included) unless `--detach-comments` is given;
     /// `--force` does not skip this check.
+    ///
+    /// Confluence replaces the body of the page's draft in its editor with the
+    /// restored one, so a `--version` restore of a page whose draft differs
+    /// from it, and may hold unpublished changes, is refused the same way
+    /// unless `--overwrite-editor-draft` is given.
     Restore(restore::RestoreCommand),
     /// Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool).
     Move(move_page::MoveCommand),
@@ -234,6 +239,7 @@ mod tests {
                 detach_comments: false,
                 unlink_media: false,
                 allow_unchanged: false,
+                overwrite_editor_draft: false,
                 force: false,
                 dry_run: false,
             }),
@@ -916,6 +922,7 @@ mod tests {
                 message: None,
                 restore_title: false,
                 detach_comments: false,
+                overwrite_editor_draft: false,
                 force: true,
                 dry_run: false,
             }),
