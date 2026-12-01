@@ -237,10 +237,11 @@ fn content_id(url: &Url, page: bool, blog: bool) -> Result<String, Unfound> {
     if let Some(id) = query(url, "pageId").filter(|id| is_number(id)) {
         return Ok(id);
     }
+    let path = within_space(&segments);
     let page_id = ["pages", "folder"]
         .iter()
-        .find_map(|marker| id_after(&segments, marker));
-    let blog_id = blog_post_id(&segments);
+        .find_map(|marker| id_after(path, marker));
+    let blog_id = blog_post_id(path);
     match (page_id, blog_id) {
         (Some(id), _) if page => Ok(id),
         (_, Some(id)) if blog => Ok(id),
@@ -250,6 +251,16 @@ fn content_id(url: &Url, page: bool, blog: bool) -> Result<String, Unfound> {
             "a /display/ link names a page by its title; use its tiny link or ID",
         ))),
         (None, None) => Err(Unfound::NONE),
+    }
+}
+
+/// The segments after `spaces/<key>`, where a page's or blog post's path
+/// goes on, so a space whose key is `pages` or `blog` is not taken for the
+/// marker; all of them when there is no `spaces` segment.
+fn within_space(segments: &[String]) -> &[String] {
+    match segments.iter().position(|segment| segment == "spaces") {
+        Some(i) if i + 2 <= segments.len() => &segments[i + 2..],
+        _ => segments,
     }
 }
 
@@ -565,6 +576,8 @@ mod tests {
             "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456",
             "https://confluence.example.com/pages/viewpage.action?pageId=123456",
             "https://example.atlassian.net/wiki/spaces/~5f00/pages/123456/Mine",
+            "https://example.atlassian.net/wiki/spaces/pages/pages/123456/Title",
+            "https://example.atlassian.net/wiki/spaces/folder/folder/123456",
         ] {
             assert_eq!(value(RefKind::Page, url), "123456", "{url}");
             assert_eq!(value(RefKind::Content, url), "123456", "{url}");
@@ -579,6 +592,7 @@ mod tests {
             "https://example.atlassian.net/wiki/spaces/SPACE/blog/edit-v2/123456",
             "https://example.atlassian.net/wiki/spaces/SPACE/blog/123456",
             "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456",
+            "https://example.atlassian.net/wiki/spaces/blog/blog/2026/01/31/123456/Title",
         ] {
             assert_eq!(value(RefKind::BlogPost, url), "123456", "{url}");
             assert_eq!(value(RefKind::Content, url), "123456", "{url}");

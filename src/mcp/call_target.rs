@@ -200,7 +200,10 @@ mod tests {
     /// The selection is a task-local, which a spawned task or thread does
     /// not inherit: work that fans out must be handed a client built before
     /// it does, or it would load the server's own credentials and could send
-    /// them to the wrong site. Each file below spawns only after the client
+    /// them to the wrong site. The same holds for the URLs a call's keys and
+    /// IDs were given as (`pasted_url::with_pasted_urls`,
+    /// rust-works/jiraiya#440): loading credentials in a spawned task would
+    /// skip their site check. Each file below spawns only after the client
     /// is built (`confluence/download.rs` hands its tasks the API), outside a
     /// tool call (the CLI, the server runtime), to run a secret helper whose
     /// credentials are already chosen (`secret_env/command.rs`), or in tests.

@@ -43,11 +43,21 @@ pub fn take_parsed_urls() -> Vec<Url> {
 
 /// Resolves `input` as a `kind`, keeping the URL it came from.
 fn parse(kind: RefKind, input: &str) -> Result<String, String> {
+    let (value, url) = resolve_one(kind, input)?;
+    keep(url);
+    Ok(value)
+}
+
+/// Resolves `input` as a `kind`, returning the URL it came from rather than
+/// keeping it.
+fn resolve_one(kind: RefKind, input: &str) -> Result<(String, Option<Url>), String> {
     let resolved = resolve(kind, input).map_err(|e| format!("{e:#}"))?;
-    if let Some(url) = resolved.url {
-        PARSED_URLS.with(|parsed| parsed.borrow_mut().push(url));
-    }
-    Ok(resolved.value)
+    Ok((resolved.value, resolved.url))
+}
+
+/// Keeps `urls` for [`take_parsed_urls`].
+fn keep(urls: impl IntoIterator<Item = Url>) {
+    PARSED_URLS.with(|parsed| parsed.borrow_mut().extend(urls));
 }
 
 /// Resolves `input` as a `kind` whose ID is a number.
@@ -85,11 +95,14 @@ pub fn issue_keys(input: &str) -> Result<String, String> {
     if !input.contains("://") {
         return Ok(input.to_string());
     }
-    input
+    // Keep the URLs only once every item resolves.
+    let resolved = input
         .split(',')
-        .map(|item| parse(RefKind::Issue, item.trim()))
-        .collect::<Result<Vec<_>, _>>()
-        .map(|keys| keys.join(","))
+        .map(|item| resolve_one(RefKind::Issue, item.trim()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (keys, urls): (Vec<_>, Vec<_>) = resolved.into_iter().unzip();
+    keep(urls.into_iter().flatten());
+    Ok(keys.join(","))
 }
 
 /// A Confluence page (or folder) ID, or a page URL.
@@ -212,8 +225,13 @@ mod tests {
             "PROJ-1,PROJ-2,PROJ-3"
         );
         assert_eq!(take_parsed_urls().len(), 2);
-        let message = issue_keys("PROJ-1,https://example.atlassian.net/wiki/home").unwrap_err();
+        let message = issue_keys(
+            "https://example.atlassian.net/browse/PROJ-1,https://example.atlassian.net/wiki/home",
+        )
+        .unwrap_err();
         assert!(message.contains("names no issue key"), "{message}");
+        // A list that fails keeps none of its URLs.
+        assert!(take_parsed_urls().is_empty());
     }
 
     /// Every argument path and argument of `cmd`'s tree.

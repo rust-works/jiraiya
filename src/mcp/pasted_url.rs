@@ -17,7 +17,7 @@
 //!   loading credentials refuses a URL for another site before any request.
 //!
 //! A new tool whose key or ID parameter uses one of the names [`kind_of`]
-//! knows (`key`, `keys`, `issue_keys`, `page_id`, `space_key`, `board_id`,
+//! knows (`key`, `keys`, `issue_keys`, `before`, `page_id`, `space_key`, `board_id`,
 //! ...) takes URLs with no change. One with another name, or a Confluence
 //! `id`, is added to [`kind_of`]; a test fails until it is.
 
@@ -52,9 +52,8 @@ const NOT_CONTENT_ID_TOOLS: [&str; 1] = ["confluence_template_read"];
 pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
     if tool.starts_with("jira_") {
         return match param {
-            "key" | "keys" | "issue_keys" | "parent" | "child" | "inward" | "outward" => {
-                Some(RefKind::Issue)
-            }
+            "key" | "keys" | "issue_keys" | "parent" | "child" | "inward" | "outward"
+            | "before" | "after" => Some(RefKind::Issue),
             "board_id" => Some(RefKind::Board),
             "sprint_id" => Some(RefKind::Sprint),
             _ => None,
@@ -198,6 +197,8 @@ mod tests {
             ("jira_sprint_add", "issue_keys", Some(RefKind::Issue)),
             ("jira_link_parent", "parent", Some(RefKind::Issue)),
             ("jira_link_create", "inward", Some(RefKind::Issue)),
+            ("jira_issue_rank", "before", Some(RefKind::Issue)),
+            ("jira_board_add", "after", Some(RefKind::Issue)),
             ("jira_board_issues", "board_id", Some(RefKind::Board)),
             ("jira_sprint_read", "sprint_id", Some(RefKind::Sprint)),
             ("jira_comment_edit", "comment_id", None),
@@ -231,9 +232,11 @@ mod tests {
     /// Parameter names that hold a key or ID on some tool. Each one a Jira or
     /// Confluence tool has must take a URL ([`kind_of`]) unless [`NOT_URL`]
     /// lists it.
-    const NAMES: [&str; 17] = [
+    const NAMES: [&str; 19] = [
         "key",
         "keys",
+        "before",
+        "after",
         "issue_keys",
         "id",
         "page_id",
