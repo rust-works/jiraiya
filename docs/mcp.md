@@ -275,6 +275,11 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                                                                          |
 | `jira_user_assignable` | List the users who can be assigned an issue (`key`) or new issues in `projects`; `query` narrows it, `account_id` checks one.                                                                                                                                  |
 
+On Jira Cloud, `jira_search` (and its `count`) and the bulk tools' `jql` check
+the query with Jira's JQL parser first, so a query that names an unknown field,
+project or value is an error with Jira's message (`Jira rejected the JQL query:
+...`), not an empty result. See [Searching](user-guide.md#searching).
+
 ### Jira: everything else (86 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                 |
