@@ -17,6 +17,7 @@ use super::call_target;
 use super::cancel;
 use super::catalogue_cache::CatalogueCache;
 use super::params_check;
+use super::pasted_url;
 use super::resources;
 use super::toolsets::{ToolAccess, ToolSelection};
 use super::warnings_yaml::warnings_block;
@@ -69,6 +70,8 @@ impl JiraiyaServer {
             if call_target::takes_target(&route.attr.name) {
                 call_target::add_target_parameters(schema);
             }
+            // Keys and IDs also take a URL (rust-works/jiraiya#440).
+            pasted_url::describe_parameters(&route.attr.name, schema);
             params_check::close_input_schema(schema);
         }
 
@@ -169,6 +172,20 @@ impl ServerHandler for JiraiyaServer {
                 )
             })
         });
+        // Keys and IDs given as URLs become the bare values the tool takes
+        // (rust-works/jiraiya#440); the URLs are checked against the site
+        // once the call's credentials are loaded.
+        let (rejection, pasted) = match (rejection, registered) {
+            (None, Some(attr)) => match pasted_url::resolve_arguments(
+                &tool,
+                &attr.input_schema,
+                request.arguments.as_mut(),
+            ) {
+                Ok(pasted) => (None, pasted),
+                Err(message) => (Some(message), Vec::new()),
+            },
+            (rejection, _) => (rejection, Vec::new()),
+        };
         let registered = registered.is_some();
         let target = if registered && call_target::takes_target(&tool) {
             call_target::take_target(request.arguments.as_mut())
@@ -201,7 +218,13 @@ impl ServerHandler for JiraiyaServer {
                         );
                         let call = auth::with_call_target(
                             target,
-                            cancel::with_task_call(task_call, self.tool_router.call(tcc)),
+                            cancel::with_task_call(
+                                task_call,
+                                crate::atlassian::pasted_url::with_pasted_urls(
+                                    pasted,
+                                    self.tool_router.call(tcc),
+                                ),
+                            ),
                         );
                         let (result, reported) = warnings::collect(call).await;
                         (
