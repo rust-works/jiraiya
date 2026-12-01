@@ -135,7 +135,7 @@ pub(crate) async fn run_patch(
         return Ok(());
     }
     if !args.force && !confirm_apply()? {
-        return Ok(());
+        return Ok(()); // patchcov: coverage ignore-line reason="process-bound: taken only when the person at the real stdin declines the prompt; tests pass --force or --dry-run"
     }
     send_patch(api, &plan).await?;
     println!("Updated {noun} {}.", plan.id);
@@ -237,14 +237,14 @@ mod tests {
         std::fs::write(&file, "New text.\n").unwrap();
         let file = file.to_str().unwrap();
         let args = parse(&["--section", "## S", "--occurrence", "2", file]).unwrap();
-        let PatchEdit::ReplaceSection { section, content } =
-            args.edit(PatchProduct::Confluence).unwrap()
-        else {
-            panic!("not a replace");
-        };
-        assert_eq!(section.heading, "## S");
-        assert_eq!(section.occurrence, Some(2));
-        assert_eq!(content[0].node_type, "paragraph");
+        let edit = args.edit(PatchProduct::Confluence).unwrap();
+        assert!(
+            matches!(&edit, PatchEdit::ReplaceSection { section, content }
+                if section.heading == "## S"
+                    && section.occurrence == Some(2)
+                    && content[0].node_type == "paragraph"),
+            "{edit:?}"
+        );
 
         let args = parse(&["--section", "S", "--append", file]).unwrap();
         assert!(matches!(

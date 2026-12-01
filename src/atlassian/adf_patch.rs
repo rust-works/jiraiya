@@ -721,11 +721,11 @@ impl Walk<'_> {
             });
             edited.push_str(&text[last..start]);
             if self.selected(self.found.len()) {
+                // In a heading's text, the walk is under that heading.
                 if self.apply && self.in_heading {
-                    if let Some(heading) = &self.heading {
-                        if !self.renamed.contains(heading) {
-                            self.renamed.push(heading.clone());
-                        }
+                    let heading = self.heading.clone().unwrap_or_default();
+                    if !self.renamed.contains(&heading) {
+                        self.renamed.push(heading);
                     }
                 }
                 edited.push_str(self.replace);
