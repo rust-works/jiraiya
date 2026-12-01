@@ -858,8 +858,8 @@ mod builder_tests {
                 format!("GET /wiki/api/v2/{collection}/{ENC}/direct-children?limit=250")
             );
         }
-        // A move reads the page's space first. Allowed, the move is sent
-        // even though that read fails.
+        // A move reads what moves and its target first. Allowed, the move is
+        // sent even though those reads fail.
         sends!(
             s,
             api.move_page(RAW, RAW, MovePosition::Append, CrossSpaceMove::Allow),
@@ -868,6 +868,10 @@ mod builder_tests {
         let requests = s.received_requests().await.unwrap();
         assert_eq!(
             format!("{} {}", requests[1].method, requests[1].url.path()),
+            format!("GET {content}")
+        );
+        assert_eq!(
+            format!("{} {}", requests[2].method, requests[2].url.path()),
             format!("PUT {content}/move/append/{ENC}")
         );
         sends!(

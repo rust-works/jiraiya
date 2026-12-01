@@ -2039,11 +2039,11 @@ impl ConfluenceParentSpace {
 /// Position for [`ConfluenceApi::move_page`](crate::atlassian::confluence_api::ConfluenceApi::move_page).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MovePosition {
-    /// Place the page as the last child of the target (target becomes the new parent).
+    /// Place what moves as the last child of the target (target becomes the new parent).
     Append,
-    /// Place the page as a sibling immediately before the target.
+    /// Place what moves as a sibling immediately before the target.
     Before,
-    /// Place the page as a sibling immediately after the target.
+    /// Place what moves as a sibling immediately after the target.
     After,
 }
 
@@ -2059,24 +2059,32 @@ impl MovePosition {
 }
 
 /// Whether [`ConfluenceApi::move_page`](crate::atlassian::confluence_api::ConfluenceApi::move_page)
-/// may move a page into another space.
+/// may move a page or folder into another space.
 ///
-/// The page goes to the target's space, and with it its permissions, URL and
-/// search scope change, so a target in another space has to be asked for.
+/// It goes to the target's space with everything under it, and their
+/// permissions, URLs and search scope change, so a target in another space has
+/// to be asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrossSpaceMove {
     /// Fail before moving. The string, if any, tells the user how to move it
     /// regardless.
     Refuse(Option<&'static str>),
-    /// Move the page into the target's space.
+    /// Move into the target's space.
     Allow,
 }
 
-/// `GET /wiki/rest/api/content/{id}?expand=space`: the space a page, folder
-/// or other content item is in.
+/// `GET /wiki/rest/api/content/{id}?expand=space&status=any`: what a move
+/// reads about a page, folder or other content item it names.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceContentSpaceResponse {
-    pub(crate) space: ConfluenceContentSpace,
+    /// `page`, `folder`, `blogpost`, `whiteboard`, ...
+    #[serde(rename = "type", default)]
+    pub(crate) content_type: Option<String>,
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+    /// Trashed content has none.
+    #[serde(default)]
+    pub(crate) space: Option<ConfluenceContentSpace>,
 }
 
 #[derive(Deserialize)]
@@ -2084,28 +2092,38 @@ pub(crate) struct ConfluenceContentSpace {
     pub(crate) key: String,
 }
 
-/// Updated page metadata returned by [`ConfluenceApi::move_page`](crate::atlassian::confluence_api::ConfluenceApi::move_page).
+impl ConfluenceContentSpaceResponse {
+    /// The key of the space the content is in.
+    pub(crate) fn space_key(&self) -> Result<String> {
+        self.space
+            .as_ref()
+            .map(|space| space.key.clone())
+            .context("Confluence did not say which space it is in")
+    }
+}
+
+/// Where a page or folder is after a move, as returned by
+/// [`ConfluenceApi::move_page`](crate::atlassian::confluence_api::ConfluenceApi::move_page).
 #[derive(Debug, Clone, Serialize)]
 pub struct MovedPage {
-    /// Page ID.
+    /// ID of what moved.
     pub id: String,
-    /// Page title, when it could be read back.
+    /// Its title, when it could be read back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Key of the space the page is in after the move, when it could be read
-    /// back.
+    /// Key of the space it is in after the move, when it could be read back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space_key: Option<String>,
-    /// Key of the space the page was in before the move, present only when
-    /// the move took it into another space.
+    /// Key of the space it was in before the move, present only when the move
+    /// took it into another space.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_space_key: Option<String>,
-    /// New parent page ID, if the page now has a parent and it could be read
-    /// back.
+    /// ID of the new parent (a page, a folder, ...), if it now has one and it
+    /// could be read back. At the top level of a space it has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
-    /// Ancestor page IDs from root toward the immediate parent, when they could
-    /// be read back.
+    /// Ancestor IDs from root toward the immediate parent, when they could be
+    /// read back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ancestors: Option<Vec<String>>,
     /// What could not be read back after the move, which itself succeeded.
