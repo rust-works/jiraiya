@@ -74,7 +74,7 @@ impl LoginCommand {
             &path,
             profile.as_deref(),
             &credentials,
-            auth::current_call_target().is_some_and(|target| target.profile.is_some()),
+            auth::profile_selected(),
             &SystemEnv,
         )?;
         save_login_to(&path, profile.as_deref(), &instance_url, credentials)
