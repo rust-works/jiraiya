@@ -1320,18 +1320,14 @@ Write tests for `run_*` functions covering the success path, structured output f
 (JSON/YAML), and API error propagation.
 
 **Do not extract when** `execute` is a trivial pipeline — a single API call fed directly
-into `output_as` / print with no branching or validation:
+into `print_listing` with no branching or validation:
 
 ```rust
 impl ListCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let result = client.get_projects(self.limit).await?;
-        if output_as(&result, &self.output)? {
-            return Ok(());
-        }
-        print_projects(&result);
-        Ok(())
+        print_listing(&result, &self.output, || projects_listing(&result))
     }
 }
 ```

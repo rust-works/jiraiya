@@ -203,7 +203,9 @@ Other `jira` subcommands: `assign`, `delete`, `dev`, `project`, `priority`,
 `resolution`, `field`, `board`, `sprint`, `label`, `changelog`, `attachment`,
 `watcher`, `vote`, `notify`, `worklog`, `user`, `version`, `component` and
 `filter`.
-Listing commands accept `-o table|json|yaml|yamls|jsonl`.
+Listing commands accept `-o table|json|yaml|yamls|jsonl|csv|plain`. `csv` is
+for spreadsheets and `plain`, tab-separated without a header, for shell
+pipelines ([CSV and plain output](docs/user-guide.md#csv-and-plain-output)).
 
 ### Confluence
 
