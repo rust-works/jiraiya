@@ -86,21 +86,24 @@ terminal. Formulas are not neutralised, so open `csv`, not `plain`, in a
 spreadsheet. Split lines on single tabs, as `cut` and `awk -F'\t'` do: the shell's
 `read` merges the tabs around an empty field.
 
-Where the table view is not one table, the rows are:
+Where the table view is not one table, the rows are as below. A single item is
+what `jira project read`, `jira sprint read`, `jira version show`, `jira filter
+show`, `jira bulk status`, `confluence space get`, `confluence folder get`,
+`confluence task get` and `confluence long-task status` show.
 
-| Command                                                               | Rows and columns                                                                                          |
-|-----------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
-| A single item: `jira project read`, `jira sprint read`, `jira version show`, `jira filter show`, `jira bulk status`, `confluence space get`, `confluence folder get`, `confluence task get`, `confluence long-task status` | `FIELD`, `VALUE`: a row for each field, and for each entry of a list in it |
-| `jira search --count`, `jira filter share default`                    | The one value, as `COUNT` or `SCOPE`                                                                      |
-| `jira rank`, `jira backlog add`, `jira board add`, `jira sprint add`  | `ISSUE`, `OK`, `ERRORS`: a row for every issue                                                            |
-| `jira comment list`, `confluence comment list` and `replies`          | A row for each comment, with its whole body                                                               |
-| `confluence comment audit`                                            | A row for each inline comment                                                                             |
-| `jira changelog`                                                      | `KEY`, `DATE`, `AUTHOR`, `FIELD`, `FROM`, `TO`: a row for each changed field                              |
-| `jira board config`                                                   | The board's columns: `COLUMN`, `MIN`, `MAX`, `STATUSES`. The other settings are in `json` and `yaml`      |
-| `jira dev`                                                            | One table of every kind, named in `TYPE`: `pullrequest`, `branch`, `repository` and `commit`              |
-| `jira bulk transitions`                                               | `ISSUES`, `ID`, `NAME`, `TO STATUS`: a row for each transition of each workflow                           |
-| `confluence children --recursive`                                     | `ID`, `STATUS`, `TITLE`, `PARENT`: a row for each page, parents first                                     |
-| `confluence compare run`                                              | `PATH`, `CHANGE`, `HEADING`, `SUMMARY`, `CURSOR`: a row for each changed section (`--detail summary` lists none) |
+| Command                                                              | Rows and columns                                                                                                 |
+|----------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------|
+| A single item (see below)                                            | `FIELD`, `VALUE`: a row for each field, and for each entry of a list in it                                       |
+| `jira search --count`, `jira filter share default`                   | The one value, as `COUNT` or `SCOPE`                                                                             |
+| `jira rank`, `jira backlog add`, `jira board add`, `jira sprint add` | `ISSUE`, `OK`, `ERRORS`: a row for every issue                                                                   |
+| `jira comment list`, `confluence comment list` and `replies`         | A row for each comment, with its whole body                                                                      |
+| `confluence comment audit`                                           | A row for each inline comment                                                                                    |
+| `jira changelog`                                                     | `KEY`, `DATE`, `AUTHOR`, `FIELD`, `FROM`, `TO`: a row for each changed field                                     |
+| `jira board config`                                                  | The board's columns: `COLUMN`, `MIN`, `MAX`, `STATUSES`. The other settings are in `json` and `yaml`             |
+| `jira dev`                                                           | One table of every kind, named in `TYPE`: `pullrequest`, `branch`, `repository` and `commit`                     |
+| `jira bulk transitions`                                              | `ISSUES`, `ID`, `NAME`, `TO STATUS`: a row for each transition of each workflow                                  |
+| `confluence children --recursive`                                    | `ID`, `STATUS`, `TITLE`, `PARENT`: a row for each page, parents first                                            |
+| `confluence compare run`                                             | `PATH`, `CHANGE`, `HEADING`, `SUMMARY`, `CURSOR`: a row for each changed section (`--detail summary` lists none) |
 
 `jiraiya log` has [formats of its own](log.md).
 
