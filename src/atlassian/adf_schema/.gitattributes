@@ -1,0 +1,4 @@
+# generated.rs is compared byte for byte with the generator's LF output (the
+# committed-snapshot test in src/bin/adf_schema_codegen.rs and
+# `adf-schema-codegen --check`), so keep it LF on every checkout, Windows too.
+generated.rs text eol=lf
