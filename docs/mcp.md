@@ -532,11 +532,11 @@ the site. The user guide lists
 
 ### Shared and log (3 tools)
 
-| Tool                    | Purpose                                                                                                                                                   | CLI equivalent        |
-|-------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------|
-| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source, for the server and every profile, and any `settings_error`. Contacts no server. | `jiraiya auth status` |
-| `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.                                                                 | `jiraiya convert`     |
-| `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).                                                                | `jiraiya log`         |
+| Tool                    | Purpose                                                                                                                                                                                                                                                     | CLI equivalent        |
+|-------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------|
+| `atlassian_auth_status` | Credential presence, auth mode (`basic`, `bearer` or `oauth`), configuration state, instance and source, for the server and every profile, an OAuth sign-in's scopes, expiry and whether it can be refreshed, and any `settings_error`. Contacts no server. | `jiraiya auth status` |
+| `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.                                                                                                                                                                   | `jiraiya convert`     |
+| `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).                                                                                                                                                                  | `jiraiya log`         |
 
 ### Annotations
 

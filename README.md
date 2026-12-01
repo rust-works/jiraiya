@@ -103,6 +103,14 @@ password manager CLI) and an `_ENV` companion (the name of another
 environment variable holding it). See
 [docs/secret-commands.md](docs/secret-commands.md).
 
+### Atlassian Cloud without an API token (OAuth)
+
+`jiraiya login` signs in with OAuth 2.0 in your browser, with an OAuth app you
+register yourself (client ID and secret in `JIRAIYA_OAUTH_CLIENT_ID` and
+`JIRAIYA_OAUTH_CLIENT_SECRET`). The tokens are refreshed on their own, and
+`jiraiya logout` removes and revokes them. See [docs/oauth.md](docs/oauth.md),
+including what is not verified against a real app.
+
 ### Server and Data Center (personal access tokens)
 
 For Jira 8.14+ or Confluence 7.9+, use a bearer PAT instead of an email and
@@ -349,6 +357,7 @@ RUST_LOG=jiraiya=debug jiraiya jira read PROJ-123
   environment variables
 - [Secret commands](docs/secret-commands.md): `_FILE`, `_COMMAND` and `_ENV`
   credential sources
+- [OAuth sign-in](docs/oauth.md): `jiraiya login`, with your own OAuth app
 - [MCP server](docs/mcp.md)
 - [Request log](docs/log.md)
 - [JFM specification](docs/specs/jfm.md) and [Why JFM?](docs/why-jfm.md)

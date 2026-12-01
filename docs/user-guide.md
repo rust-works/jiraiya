@@ -356,9 +356,10 @@ whose output is closed before it finishes, as in
 ```bash
 jiraiya auth login                        # instance URL, email, API token
 jiraiya auth login --auth-mode bearer     # instance URL, personal access token
+jiraiya login                             # OAuth 2.0 in the browser, with your own OAuth app
 jiraiya auth status                       # sign in to Jira and show who you are
 jiraiya auth status --service confluence
-jiraiya auth logout
+jiraiya logout                            # or: jiraiya auth logout
 ```
 
 - **`login`** prompts for the values and saves them in
@@ -368,14 +369,20 @@ jiraiya auth logout
   <https://id.atlassian.com/manage-profile/security/api-tokens>. For what login
   replaces and when it refuses, see
   [what login and logout change](configuration.md#what-login-and-logout-change).
+- **`jiraiya login`** signs in with OAuth 2.0 (3LO) in your browser instead, so
+  no API token is created or stored; it needs an OAuth app you register
+  yourself. See [OAuth sign-in](oauth.md).
 - **`status`** calls the current-user endpoint of the chosen service with the
-  credentials in effect, and fails if they are not accepted.
-- **`logout`** removes `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
+  credentials in effect, and fails if they are not accepted. For an OAuth
+  sign-in it also shows the scopes, when the access token expires and whether
+  it can be refreshed.
+- **`logout`** (also `jiraiya logout`) removes `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
   `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`, `_COMMAND` and
   `_ENV` companions of the two secrets, from the active profile's `env` map (the base
   map when no profile is active). Other settings and other profiles are left
-  alone. Variables exported in your shell stay set, and the token is not revoked
-  at Atlassian.
+  alone. Variables exported in your shell stay set, and an API token or PAT is
+  not revoked at Atlassian. It also removes an OAuth sign-in and asks Atlassian
+  to revoke its tokens.
 
 Environment variables take precedence over the settings file. For Server and
 Data Center, and the limits of personal access token support, see

@@ -197,6 +197,10 @@ For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
 | `ATLASSIAN_EMAIL`             | Account email; required with `ATLASSIAN_API_TOKEN`                            |
 | `ATLASSIAN_API_TOKEN`         | Cloud API token, sent with the email as Basic authentication                  |
 | `ATLASSIAN_PAT`               | Server/Data Center personal access token, sent as a Bearer token              |
+| `ATLASSIAN_OAUTH_ACCESS_TOKEN`, `ATLASSIAN_OAUTH_REFRESH_TOKEN` | OAuth tokens saved by `jiraiya login`; see [OAuth sign-in](oauth.md) |
+| `ATLASSIAN_OAUTH_CLOUD_ID`, `ATLASSIAN_OAUTH_EXPIRES_AT`, `ATLASSIAN_OAUTH_SCOPES` | The site's cloud ID, the access token's expiry and the scopes, saved with them |
+| `JIRAIYA_OAUTH_CLIENT_ID`, `JIRAIYA_OAUTH_CLIENT_SECRET` | The client ID and secret of your own OAuth app (the secret also takes `_FILE`, `_COMMAND`, `_ENV`) |
+| `JIRAIYA_OAUTH_REDIRECT_PORT` | The loopback port of the OAuth callback URL (default `8976`)                  |
 | `JIRAIYA_INSTANCE`            | Overrides `ATLASSIAN_INSTANCE_URL`; set by `--instance <URL>`                 |
 | `JIRAIYA_ALLOW_INSECURE_HTTP` | `1` permits an `http://` instance URL other than Atlassian Cloud; see below   |
 
@@ -205,7 +209,10 @@ For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
   `ATLASSIAN_PAT`, with no email.
 - Configure only one token mode. If both an API token and a PAT are
   configured, loading fails with a conflict; jiraiya never switches modes after
-  an authentication failure.
+  an authentication failure. The same holds for an OAuth sign-in
+  (`jiraiya login`) and an API token or PAT: [OAuth sign-in](oauth.md) is a third
+  mode, for Cloud only, whose tokens are refreshed and rewritten in
+  `settings.json` and whose requests go to Atlassian's API gateway.
 - `--instance <URL>` is accepted by `jira`, `confluence` and `auth status`. It
   changes only the site; the email and token still come from the environment
   or settings. `JIRAIYA_INSTANCE` is read from the process environment only,
@@ -262,10 +269,14 @@ profile), creating the file if needed, and does not contact the site.
   four forms, is set in the process environment.
 
 `auth logout` removes `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
-`ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`, `_COMMAND` and
-`_ENV` forms of the two secrets, from the active profile's map (or the base map). Other
-settings and maps are kept, exported variables stay set, and nothing is revoked
-at Atlassian.
+`ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, and the `ATLASSIAN_OAUTH_*` keys of an
+OAuth sign-in, with the `_FILE`, `_COMMAND` and
+`_ENV` forms of the secrets, from the active profile's map (or the base map). Other
+settings and maps are kept, exported variables stay set, and an API token or PAT
+is not revoked at Atlassian (`jiraiya logout` asks Atlassian to revoke OAuth
+tokens). `jiraiya login` is the OAuth counterpart of `auth login`: see
+[OAuth sign-in](oauth.md) for what it saves and why a refresh needs the map to
+hold the tokens as plain values.
 
 ### Server and Data Center personal access tokens
 

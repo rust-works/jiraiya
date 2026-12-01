@@ -158,6 +158,14 @@ find a page with id`, is followed by a hint to check the credentials.
 - Check for stray spaces in values you set by hand.
 - An exported variable wins over `settings.json`, so an old export hides a new
   login.
+- After an OAuth sign-in (`jiraiya login`), a refresh token that Atlassian
+  refuses (`invalid_grant`) means it was revoked or went unused too long: sign in
+  again. A `404` from every Confluence command only after a sign-in may be the
+  gateway path; see [what is not verified](oauth.md#what-is-not-verified). A
+  `403` or scope error means the app lacks a scope: add it in the developer
+  console and run `jiraiya login` again. A refresh that says the tokens are
+  read-only names the variable that supplies them; see
+  [OAuth sign-in](oauth.md#what-happens-afterwards).
 
 ## A Server or Data Center command fails although `auth status` works
 
