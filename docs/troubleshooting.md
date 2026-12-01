@@ -16,7 +16,7 @@ jiraiya log --status 4xx,5xx --since 1h -o full
 ## Missing credentials
 
 ```text
-Error: Atlassian credentials are incomplete. Missing: ATLASSIAN_API_TOKEN (or ATLASSIAN_API_TOKEN_FILE or ATLASSIAN_API_TOKEN_COMMAND). Looked in the profile 'work' env map in $HOME/.jiraiya/settings.json only (a selected profile reads its credentials from nothing else). ATLASSIAN_API_TOKEN is set in the process environment but ignored, because profile 'work' is selected: put it in that profile's env map (a token may use its _FILE or _COMMAND form there). Run `jiraiya --profile work auth login`
+Error: Atlassian credentials are incomplete. Missing: ATLASSIAN_API_TOKEN (or ATLASSIAN_API_TOKEN_FILE, ATLASSIAN_API_TOKEN_COMMAND or ATLASSIAN_API_TOKEN_ENV). Looked in the profile 'work' env map in $HOME/.jiraiya/settings.json only (a selected profile reads its credentials from nothing else). ATLASSIAN_API_TOKEN is set in the process environment but ignored, because profile 'work' is selected: put it in that profile's env map (a token may use its _FILE, _COMMAND or _ENV form there; an _ENV names a variable of your own, such as WORK_ATLASSIAN_TOKEN, that holds it). Run `jiraiya --profile work auth login`
 ```
 
 A complete set is a site URL with either an email and an API token (Cloud) or a
@@ -24,7 +24,7 @@ personal access token (Server and Data Center). The message has three parts:
 
 - **Missing** names each value that was not found, by the variables that supply
   it, never by value: `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
-  `ATLASSIAN_API_TOKEN` (or its `_FILE` or `_COMMAND` form), or, when none of
+  `ATLASSIAN_API_TOKEN` (or its `_FILE`, `_COMMAND` or `_ENV` form), or, when none of
   the authentication values is set, either an email and API token or
   `ATLASSIAN_PAT`. It starts `Atlassian credentials not configured` when
   nothing at all was set.
@@ -59,7 +59,7 @@ If you believe they are already set:
   not have the variables your shell exports. See [MCP](#mcp-server).
 
 `jiraiya auth login` refuses to save while `ATLASSIAN_API_TOKEN` or
-`ATLASSIAN_PAT` (or a `_FILE` or `_COMMAND` form) is exported in the
+`ATLASSIAN_PAT` (or a `_FILE`, `_COMMAND` or `_ENV` form) is exported in the
 environment: unset it first. `jiraiya --profile <name> auth login` (or with
 `JIRAIYA_PROFILE`) does not refuse, because a selected profile ignores those
 variables.
@@ -88,15 +88,15 @@ Error: ATLASSIAN_PAT and ATLASSIAN_API_TOKEN conflict; configure only one token 
 An API token and a personal access token select different authentication modes.
 Both count wherever they come from, so a token exported in the shell conflicts
 with a PAT saved in `settings.json`. Remove the one you do not want, including
-its `_FILE` and `_COMMAND` forms.
+its `_FILE`, `_COMMAND` and `_ENV` forms.
 
 ```text
 Error: both ATLASSIAN_API_TOKEN and ATLASSIAN_API_TOKEN_FILE are set; set only one of them
 ```
 
 In one place (the environment, or one `env` map), set only one of `NAME`,
-`NAME_FILE` and `NAME_COMMAND`. For errors about a secret file or helper command,
-see [secret sources](secret-commands.md).
+`NAME_FILE`, `NAME_COMMAND` and `NAME_ENV`. For errors about a secret file,
+helper command or `_ENV` variable, see [secret sources](secret-commands.md).
 
 ## `404` on an issue or page that exists
 

@@ -98,8 +98,10 @@ environment takes precedence over `settings.json`:
 | `ATLASSIAN_PAT`          | Server/Data Center personal access token       |
 
 The two secrets also accept a `_FILE` companion (a path to a file holding the
-secret) and a `_COMMAND` companion (a command that prints it, such as a
-password manager CLI). See [docs/secret-commands.md](docs/secret-commands.md).
+secret), a `_COMMAND` companion (a command that prints it, such as a
+password manager CLI) and an `_ENV` companion (the name of another
+environment variable holding it). See
+[docs/secret-commands.md](docs/secret-commands.md).
 
 ### Server and Data Center (personal access tokens)
 
@@ -331,7 +333,7 @@ RUST_LOG=jiraiya=debug jiraiya jira read PROJ-123
 - [Shell completion](docs/shell-completion.md)
 - [Configuration](docs/configuration.md): `settings.json`, profiles,
   environment variables
-- [Secret commands](docs/secret-commands.md): `_FILE` and `_COMMAND`
+- [Secret commands](docs/secret-commands.md): `_FILE`, `_COMMAND` and `_ENV`
   credential sources
 - [MCP server](docs/mcp.md)
 - [Request log](docs/log.md)

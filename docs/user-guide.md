@@ -137,8 +137,8 @@ jiraiya auth logout
 - **`status`** calls the current-user endpoint of the chosen service with the
   credentials in effect, and fails if they are not accepted.
 - **`logout`** removes `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
-  `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE` and `_COMMAND`
-  companions of the two secrets, from the active profile's `env` map (the base
+  `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`, `_COMMAND` and
+  `_ENV` companions of the two secrets, from the active profile's `env` map (the base
   map when no profile is active). Other settings and other profiles are left
   alone. Variables exported in your shell stay set, and the token is not revoked
   at Atlassian.

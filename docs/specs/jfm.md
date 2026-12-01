@@ -2223,9 +2223,10 @@ reference.
   server takes no arguments: set `JIRAIYA_PROFILE` in the client's `env`
   block. See [Profiles](../configuration.md#profiles).
 - **Secret companions**: `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT` also accept
-  `<NAME>_FILE` (an absolute path to a file holding the secret) and
-  `<NAME>_COMMAND` (a command whose output is the secret). Set only one of the
-  three spellings in each place. See [Secret sources](../secret-commands.md).
+  `<NAME>_FILE` (an absolute path to a file holding the secret),
+  `<NAME>_COMMAND` (a command whose output is the secret) and `<NAME>_ENV`
+  (the name of another environment variable holding the secret). Set only one
+  of the four spellings in each place. See [Secret sources](../secret-commands.md).
 - The same credentials serve JIRA and Confluence on the same site.
 - `jiraiya auth login` writes these keys. `jiraiya auth status` checks them
   against the site; the `atlassian_auth_status` MCP tool reports which are

@@ -1,29 +1,38 @@
-# Secret sources: `_FILE` and `_COMMAND`
+# Secret sources: `_FILE`, `_COMMAND` and `_ENV`
 
 jiraiya reads two secrets, `ATLASSIAN_API_TOKEN` (Cloud) and `ATLASSIAN_PAT`
 (Server/Data Center). Each can come from the process environment or from the
-`env` map in `~/.jiraiya/settings.json`, in one of three spellings:
+`env` map in `~/.jiraiya/settings.json`, in one of four spellings:
 
-| Variable       | Meaning                                        |
-|----------------|------------------------------------------------|
-| `NAME`         | The secret itself.                             |
-| `NAME_FILE`    | An absolute path to a file holding it.         |
-| `NAME_COMMAND` | A command whose standard output is the secret. |
+| Variable       | Meaning                                                      |
+|----------------|--------------------------------------------------------------|
+| `NAME`         | The secret itself.                                           |
+| `NAME_FILE`    | An absolute path to a file holding it.                       |
+| `NAME_COMMAND` | A command whose standard output is the secret.               |
+| `NAME_ENV`     | The name of another environment variable holding the secret. |
 
 So the full set is `ATLASSIAN_API_TOKEN`, `ATLASSIAN_API_TOKEN_FILE`,
-`ATLASSIAN_API_TOKEN_COMMAND`, `ATLASSIAN_PAT`, `ATLASSIAN_PAT_FILE` and
-`ATLASSIAN_PAT_COMMAND`. Configure only one authentication mode (API token or
-PAT).
+`ATLASSIAN_API_TOKEN_COMMAND`, `ATLASSIAN_API_TOKEN_ENV`, `ATLASSIAN_PAT`,
+`ATLASSIAN_PAT_FILE`, `ATLASSIAN_PAT_COMMAND` and `ATLASSIAN_PAT_ENV`.
+Configure only one authentication mode (API token or PAT).
 
-Set **one** spelling per place. Two in the same place (both exported, or both
-in the same settings.json map) is an error naming them. Across places the
-usual precedence applies: the process environment beats settings.json, so an
-exported `ATLASSIAN_API_TOKEN_COMMAND` overrides an `ATLASSIAN_API_TOKEN` in
-settings.json. Under a selected profile (`--profile`, `JIRAIYA_PROFILE` or an
-MCP tool call's `profile`), only the profile's own `env` map is read for these
-variables; see
-[A selected profile and `--instance`](configuration.md#a-selected-profile-and---instance).
-An empty value counts as unset.
+## Precedence
+
+1. **The place decides.** The places are read in order, and the first one
+   that sets any of the four spellings is the only one used. Without a
+   profile, the process environment comes first, then the base `env` map in
+   settings.json, so an exported `ATLASSIAN_API_TOKEN_COMMAND` or
+   `ATLASSIAN_API_TOKEN_ENV` overrides an `ATLASSIAN_API_TOKEN` in
+   settings.json. Under a selected profile (`--profile`, `JIRAIYA_PROFILE` or
+   an MCP tool call's `profile`), the profile's own `env` map is the only
+   place; see
+   [A selected profile and `--instance`](configuration.md#a-selected-profile-and---instance).
+2. **Within a place, none wins.** Set **one** spelling per place. Two or more
+   in the same place (both exported, or both in the same settings.json map) is
+   an error naming them, whichever two they are.
+
+An empty value counts as unset, so `NAME=` exported for one invocation still
+claims the process environment and hides settings.json.
 
 ## `_FILE`
 
@@ -36,6 +45,54 @@ The file follows the Docker/Kubernetes secrets convention:
   other. Windows has no check.
 - Exactly one trailing `\n` or `\r\n` is removed. An empty file is an error.
 - Errors name the variable, path, mode and owner, never the file contents.
+
+## `_ENV`
+
+`NAME_ENV` holds the **name** of a variable, and jiraiya reads the secret from
+that variable. It runs nothing and works on every platform. It is for a
+profile that must take its token from the environment, for example from an
+MCP client that can only inject environment variables into the server:
+
+```json
+{
+  "profiles": {
+    "work": {
+      "env": {
+        "ATLASSIAN_INSTANCE_URL": "https://work.atlassian.net",
+        "ATLASSIAN_EMAIL": "me@work.example",
+        "ATLASSIAN_API_TOKEN_ENV": "WORK_ATLASSIAN_TOKEN"
+      }
+    }
+  }
+}
+```
+
+With `JIRAIYA_PROFILE=work` and `WORK_ATLASSIAN_TOKEN` in the server's
+environment, the profile's token comes from `WORK_ATLASSIAN_TOKEN`. The
+profile still names the site, so the token-to-site pairing stays explicit.
+
+- **The variable it names is read from the process environment**, wherever
+  `NAME_ENV` itself is set (a profile, the base `env` map, or the process
+  environment). A variable of that name in a settings.json `env` map is not
+  read.
+- **No chains.** The name must be a variable name (letters, digits and `_`,
+  not starting with a digit). It may not end in `_ENV`, so `NAME_ENV` never
+  names itself or another `_ENV`, and it may not be one of jiraiya's own
+  secret variables or their companions (`ATLASSIAN_API_TOKEN`,
+  `ATLASSIAN_PAT_FILE` and so on), which jiraiya resolves itself. Name a
+  variable of your own, such as `WORK_ATLASSIAN_TOKEN`. Case is ignored in
+  these checks, as Windows ignores it.
+- **The variable must be set.** Unset or empty is an error naming
+  `NAME_ENV`, not "no token".
+- **The value is used as it is.** Nothing is trimmed.
+- **Errors never show the secret.** They name `NAME_ENV` and the variable it
+  names. If the value of `NAME_ENV` is not a variable name, or is not written
+  in capitals, it is not shown at all, in case a token was pasted into
+  `NAME_ENV` by mistake.
+
+`_ENV` keeps the token out of settings.json, not out of the environment: the
+variable it names is visible wherever an exported token is (child processes,
+`/proc/<pid>/environ`). Use `_FILE` or `_COMMAND` to keep it out of both.
 
 ## `_COMMAND`
 
@@ -109,7 +166,8 @@ without `-T ""` also reads without a prompt, because the item trusts
   output. A failing helper's own standard error is shown, so a helper that
   echoes its arguments in an error message shows them.
 - **Environment.** The command inherits your environment minus every jiraiya
-  secret and its `_FILE`/`_COMMAND` companion.
+  secret and its `_FILE`, `_COMMAND` and `_ENV` companions. A variable an
+  `_ENV` names is yours, and is passed on like your other variables.
 - **Timeout.** 60 seconds, then the command is killed, along with anything it
   started when there is no terminal (the MCP server, a pipe). With a terminal
   attached the helper stays in your foreground process group, so one that
@@ -123,8 +181,9 @@ without `-T ""` also reads without a prompt, because the item trusts
   turns the cache off (and prompts on every resolution); a rotated secret is
   picked up within the TTL. A failure is never cached.
 - **Status checks.** The `atlassian_auth_status` MCP tool reports a secret as
-  configured when `NAME_COMMAND` or `NAME_FILE` is set, without running the
-  command or reading the file. `jiraiya auth status` does resolve the secret,
+  configured when `NAME_COMMAND`, `NAME_FILE` or `NAME_ENV` is set, without
+  running the command, reading the file or reading the variable `NAME_ENV`
+  names. `jiraiya auth status` does resolve the secret,
   because it verifies the credentials against the server.
 
 ### In settings.json
@@ -148,11 +207,14 @@ anything, and tells you which one. It also refuses while either token
 (`ATLASSIAN_API_TOKEN` or `ATLASSIAN_PAT`, in any spelling) is set in the
 process environment, because that would shadow or conflict with the saved
 value. Store the new value in your store (or remove the `_COMMAND` line, or
-unset the exported variable) and run the command again. `auth logout` removes the `NAME`, `NAME_FILE` and
-`NAME_COMMAND` entries.
+unset the exported variable) and run the command again. A `NAME_FILE` or
+`NAME_ENV` in the map it writes to is replaced by the new value.
+`auth logout` removes the `NAME`, `NAME_FILE`, `NAME_COMMAND` and `NAME_ENV`
+entries.
 
 ## Not covered
 
 Reading the OS keychain directly, without a command, is not built. The design
 is recorded in [ADR-0089](adrs/adr-0089.md) (`_FILE`) and
-[ADR-0090](adrs/adr-0090.md) (`_COMMAND`).
+[ADR-0090](adrs/adr-0090.md) (`_COMMAND`); `_ENV` follows the same rules
+(rust-works/jiraiya#421).
