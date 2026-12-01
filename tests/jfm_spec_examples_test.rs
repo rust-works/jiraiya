@@ -4,15 +4,18 @@
 //! an agent copies its examples. Every `markdown` or `jfm` code block in it is
 //! run through what `jiraiya convert to-adf` runs: the frontmatter of a whole
 //! document is dropped and the body converted and validated against the ADF
-//! schema. A block that opens with `---` is a whole document, and its
-//! frontmatter must also parse.
+//! schema. A block whose frontmatter has a `type` is a whole document, and
+//! that frontmatter must also parse.
 //!
 //! An example that is deliberately invalid, such as one that shows an error,
 //! says so with the word `invalid` after its language (```` ```markdown invalid
 //! ````). Such a block must fail, so that the marker cannot outlive the reason
-//! for it.
-
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! for it. The marker means nothing to a reader of the specification, so the
+//! text around such an example has to say that it fails.
+//!
+//! The blocks are found by CommonMark's fence rules, for fences at the top
+//! level. A JFM fence that the scanner cannot read, such as one in a list item
+//! or a blockquote, fails the test rather than going unchecked.
 
 use jiraiya::atlassian::document::JfmDocument;
 use jiraiya::cli::atlassian::convert::jfm_to_adf_json;
@@ -41,13 +44,35 @@ impl CodeBlock {
     }
 
     fn is_jfm(&self) -> bool {
-        self.language()
-            .is_some_and(|language| JFM_LANGUAGES.contains(&language))
+        self.language().is_some_and(is_jfm_language)
+    }
+
+    /// Whether the block is a whole JFM document: it opens with frontmatter
+    /// that has a `type`, which every JFM document's frontmatter has.
+    fn is_document(&self) -> bool {
+        self.content.strip_prefix("---\n").is_some_and(|rest| {
+            rest.lines()
+                .take_while(|line| *line != "---")
+                .any(|line| line.starts_with("type:"))
+        })
     }
 
     fn is_marked_invalid(&self) -> bool {
         self.info.iter().skip(1).any(|word| word == INVALID_MARKER)
     }
+}
+
+fn is_jfm_language(language: &str) -> bool {
+    JFM_LANGUAGES.contains(&language)
+}
+
+/// The fenced code blocks of a Markdown file that are not inside another one,
+/// and the lines outside them that hold a JFM fence the scan cannot read.
+#[derive(Debug, Default)]
+struct Scan {
+    blocks: Vec<CodeBlock>,
+    /// The 1-based numbers of the lines that hold an unread JFM fence.
+    unread: Vec<usize>,
 }
 
 /// Splits an opening fence line into its fence (the run of backticks or
@@ -85,36 +110,60 @@ fn closes(fence: &str, line: &str) -> bool {
         && rest.trim().is_empty()
 }
 
-/// The fenced code blocks of `markdown` that are not inside another one. A
-/// block that is never closed runs to the end of the text.
-fn code_blocks(markdown: &str) -> Vec<CodeBlock> {
-    let mut blocks = Vec::new();
+/// Whether `line`, which opens no block where it stands, holds a JFM fence
+/// after indentation or a blockquote or list marker: an example the scan would
+/// otherwise skip.
+fn hides_a_jfm_fence(line: &str) -> bool {
+    let rest = line.trim_start_matches(|c: char| {
+        c.is_whitespace() || c.is_ascii_digit() || matches!(c, '>' | '-' | '*' | '+' | '.' | ')')
+    });
+    rest.len() < line.len()
+        && opening_fence(rest)
+            .and_then(|(_, info)| info.split_whitespace().next())
+            .is_some_and(is_jfm_language)
+}
+
+/// Scans `markdown` for its fenced code blocks. A block that is never closed
+/// runs to the end of the text, and the opening fence's indentation is removed
+/// from each line of its content.
+fn scan(markdown: &str) -> Scan {
+    let mut scan = Scan::default();
     let mut lines = markdown.lines().enumerate();
     while let Some((index, line)) = lines.next() {
         let Some((fence, info)) = opening_fence(line) else {
+            if hides_a_jfm_fence(line) {
+                scan.unread.push(index + 1);
+            }
             continue;
         };
+        let indent = line.len() - line.trim_start_matches(' ').len();
         let mut content = String::new();
         for (_, inner) in lines.by_ref() {
             if closes(fence, inner) {
                 break;
             }
-            content.push_str(inner);
+            let spaces = inner.len() - inner.trim_start_matches(' ').len();
+            content.push_str(&inner[spaces.min(indent)..]);
             content.push('\n');
         }
-        blocks.push(CodeBlock {
+        scan.blocks.push(CodeBlock {
             line: index + 1,
             info: info.split_whitespace().map(str::to_string).collect(),
             content,
         });
     }
-    blocks
+    scan
+}
+
+/// The fenced code blocks of `markdown`.
+fn code_blocks(markdown: &str) -> Vec<CodeBlock> {
+    scan(markdown).blocks
 }
 
 /// Converts and validates `block` as `convert to-adf` does, and parses a whole
 /// document's frontmatter.
 fn check(block: &CodeBlock) -> anyhow::Result<()> {
-    if block.content.starts_with("---\n") {
+    if block.is_document() {
         JfmDocument::parse(&block.content)?;
     }
     jfm_to_adf_json(&block.content, true, true)?;
@@ -123,10 +172,14 @@ fn check(block: &CodeBlock) -> anyhow::Result<()> {
 
 #[test]
 fn every_spec_example_converts_and_validates() {
-    let examples: Vec<CodeBlock> = code_blocks(SPEC_JFM)
-        .into_iter()
-        .filter(CodeBlock::is_jfm)
-        .collect();
+    let scan = scan(SPEC_JFM);
+    assert!(
+        scan.unread.is_empty(),
+        "docs/specs/jfm.md has JFM examples this test cannot read, on lines {:?}: \
+         put each fence at the top level",
+        scan.unread
+    );
+    let examples: Vec<CodeBlock> = scan.blocks.into_iter().filter(CodeBlock::is_jfm).collect();
     // A parser that finds nothing would pass every check.
     assert!(
         examples.len() >= 30,
@@ -236,4 +289,42 @@ fn a_valid_example_passes_and_an_invalid_one_fails() {
         check(&blocks[2]).is_err(),
         "Jira frontmatter needs its fields"
     );
+}
+
+#[test]
+fn an_indented_fence_loses_its_indentation() {
+    let blocks = code_blocks("  ```markdown\n    a\n b\n  ```\n");
+    assert_eq!(blocks[0].content, "  a\nb\n");
+}
+
+#[test]
+fn a_jfm_fence_the_scan_cannot_read_is_reported() {
+    let markdown = concat!(
+        "> ```markdown\n",
+        "- ```jfm\n",
+        "1. ~~~markdown\n",
+        "    ```markdown\n",
+        "- ```rust\n",
+        "```` ```markdown ```` in prose\n",
+        "````markdown\n",
+        "- ```markdown\n",
+        "````\n",
+    );
+    let scan = scan(markdown);
+    assert_eq!(scan.unread, [1, 2, 3, 4]);
+    assert_eq!(
+        scan.blocks.len(),
+        1,
+        "the fence in the block is its content"
+    );
+}
+
+#[test]
+fn a_document_is_a_block_whose_frontmatter_has_a_type() {
+    let is_document =
+        |text: &str| code_blocks(&format!("```markdown\n{text}```\n"))[0].is_document();
+    assert!(is_document("---\ntype: confluence\n---\nbody\n"));
+    assert!(!is_document("---\n\ntext after a rule\n"));
+    assert!(!is_document("---\ntitle: t\n---\n"));
+    assert!(!is_document("text\n---\ntype: jira\n---\n"));
 }
