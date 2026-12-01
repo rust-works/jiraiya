@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use anyhow::{anyhow, Context, Result};
 
 use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::adf_compare::same_body;
 use crate::atlassian::adf_validated::{
     fill_missing_local_ids, validate_with_source, ValidatedAdfDocument,
 };
@@ -17,7 +18,7 @@ use crate::atlassian::confluence_api::{ConfluenceApi, EDIT_CLI};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
-    plan_page_write, OnMismatch, OnStaleVersion, PageContent,
+    plan_page_write, unchanged_edit_message, OnMismatch, OnStaleVersion, PageContent,
 };
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
@@ -609,9 +610,9 @@ pub fn print_jira_offline_dry_run(
 }
 
 /// Interactive fetch-edit-push cycle for Confluence page or blog post `id`,
-/// as `content_type` says. Applies the title and body, and rejects
-/// frontmatter changes a write cannot make. When the ID is the other type's,
-/// the error names the command that edits it.
+/// as `content_type` says. Applies the title and body, writing nothing when
+/// neither changes, and rejects frontmatter changes a write cannot make. When
+/// the ID is the other type's, the error names the command that edits it.
 pub async fn run_edit(
     confluence: &ConfluenceApi,
     content_type: ConfluenceContentType,
@@ -670,8 +671,22 @@ async fn run_edit_with(
     .await
 }
 
+/// Whether `edited`, the body of the document the editor returned, converts
+/// to what `shown`, the markdown the editor was given, does: it was only
+/// respelt.
+///
+/// The comparison is with the shown markdown, not the stored body, which
+/// converting to JFM and back may not give again.
+fn only_respelt(edited: &AdfDocument, shown: &str) -> bool {
+    markdown_to_adf(shown)
+        .ok()
+        .and_then(|shown| serde_json::to_value(shown).ok())
+        .is_some_and(|shown| same_body(edited, &shown))
+}
+
 /// Writes the page document the editor returned, checked against `original`,
-/// the page the editor was given.
+/// the page the editor was given. Nothing is sent when the edit changes
+/// neither the title nor the body.
 async fn apply_page_edit(
     id: &str,
     api: &dyn AtlassianApi,
@@ -699,11 +714,26 @@ async fn apply_page_edit(
         OnMismatch::Refuse(None),
         OnStaleVersion::Refuse(None),
     )?;
-    // An untouched body is sent back as it was read: converting it again could
-    // only lose detail.
+    // A body left as it was, or only respelt, is sent back as it was read:
+    // converting it again could only lose detail.
     let shown = content_item_to_document(original, instance_url)?.render()?;
     let shown = JfmDocument::parse(&shown)?;
-    let untouched = content.source.as_deref().map(str::trim_end) == Some(shown.body.trim_end());
+    let untouched = content.source.as_deref().map(str::trim_end) == Some(shown.body.trim_end())
+        || only_respelt(&content.adf, &shown.body);
+    let content_type = match &original.metadata {
+        ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::BlogPost,
+            ..
+        } => ConfluenceContentType::BlogPost,
+        _ => ConfluenceContentType::Page,
+    };
+    // With nothing to write, none of the checks of a write apply, and a new
+    // version would only repeat the last one.
+    if plan.unchanged || (untouched && plan.title.is_none()) {
+        print_write_warnings(&plan.warnings);
+        println!("{}", unchanged_edit_message(content_type, id));
+        return Ok(());
+    }
     let validated = match &original.body_adf {
         Some(adf) if untouched => ValidatedAdfDocument::try_new(
             serde_json::from_value(adf.clone()).context("Failed to parse ADF description")?,
@@ -712,18 +742,13 @@ async fn apply_page_edit(
     };
     // An edit has no flag to detach comments, unlink media or overwrite the
     // editor's draft: the document is kept, and can be written with one.
-    let (content_type, hint, media_hint, draft_hint) = match &original.metadata {
-        ContentMetadata::Confluence {
-            content_type: ConfluenceContentType::BlogPost,
-            ..
-        } => (
-            ConfluenceContentType::BlogPost,
+    let (hint, media_hint, draft_hint) = match content_type {
+        ConfluenceContentType::BlogPost => (
             "quit and write the kept document with `jiraiya confluence blog write <ID> <FILE> --detach-comments`",
             "quit and write the kept document with `jiraiya confluence blog write <ID> <FILE> --unlink-media`",
             "quit and write the kept document with `jiraiya confluence blog write <ID> <FILE> --overwrite-editor-draft`",
         ),
-        _ => (
-            ConfluenceContentType::Page,
+        ConfluenceContentType::Page => (
             "quit and write the kept document with `jiraiya confluence write <ID> <FILE> --detach-comments`",
             "quit and write the kept document with `jiraiya confluence write <ID> <FILE> --unlink-media`",
             "quit and write the kept document with `jiraiya confluence write <ID> <FILE> --overwrite-editor-draft`",
@@ -766,7 +791,8 @@ async fn apply_page_edit(
 }
 
 /// Interactive fetch-edit-push cycle for a JIRA issue. Applies every writable
-/// frontmatter field the user changed, and the description if the body changed.
+/// frontmatter field the user changed, and the description if the body now
+/// says something else.
 pub async fn run_jira_edit(key: &str, client: &AtlassianClient, instance_url: &str) -> Result<()> {
     safe_println!("Fetching {key}...");
     let issue = client.get_issue(key).await?;
@@ -796,14 +822,22 @@ async fn apply_jira_edit(
     let after = JiraDocument::parse(final_content)?;
 
     // An untouched body is not sent: converting it back could only lose detail.
-    // Nor is one edited into the same content, as for `jira write`.
+    // Nor is one only respelt, or edited into the description's own content,
+    // as for `jira write`.
     let (description, effect) = if after.body.trim_end() == before.body.trim_end() {
         (None, DescriptionEffect::Unchanged)
     } else {
         let adf = markdown_to_adf(&after.body)?;
-        let effect = DescriptionEffect::of(original, &adf)?;
-        let validated = ValidatedAdfDocument::try_new_with_source(adf, Some(&after.body))?;
-        (effect.sends().then_some(validated), effect)
+        let effect = if only_respelt(&adf, &before.body) {
+            DescriptionEffect::Unchanged
+        } else {
+            DescriptionEffect::of(original, &adf)?
+        };
+        let validated = effect
+            .sends()
+            .then(|| ValidatedAdfDocument::try_new_with_source(adf, Some(&after.body)))
+            .transpose()?;
+        (validated, effect)
     };
 
     // Compare with the issue as the user saw it, so that a change someone else
@@ -2084,6 +2118,14 @@ mod tests {
     /// Runs `apply_jira_edit` after replacing `from` with `to` in the document,
     /// returning the field payloads of any PUT.
     async fn edited(from: &str, to: &str) -> Vec<serde_json::Value> {
+        edited_issue(&edit_issue(), &[(from, to)]).await
+    }
+
+    /// [`edited`] of `issue`, with each of `replacements` made.
+    async fn edited_issue(
+        issue: &JiraIssue,
+        replacements: &[(&str, &str)],
+    ) -> Vec<serde_json::Value> {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
@@ -2092,14 +2134,12 @@ mod tests {
             .await;
         crate::test_support::mount_project_priorities(&server, "PROJ", &["High", "Medium"]).await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let issue = edit_issue();
-        let original = issue_to_jfm_document(&issue, &server.uri())
+        let original = issue_to_jfm_document(issue, &server.uri())
             .unwrap()
             .render()
             .unwrap();
-        assert!(original.contains(from), "{original}");
-        let changed = original.replace(from, to);
-        apply_jira_edit("PROJ-1", &client, &issue, &original, &changed)
+        let changed = replaced(&original, replacements);
+        apply_jira_edit("PROJ-1", &client, issue, &original, &changed)
             .await
             .unwrap();
         server
@@ -2146,6 +2186,45 @@ mod tests {
         assert_ne!(document("\nBody\n").body, document("\n\nBody\n").body);
         let sent = edited("\nBody", "\n\nBody").await;
         assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    /// `document` with each of `replacements` made, each of which must apply.
+    fn replaced(document: &str, replacements: &[(&str, &str)]) -> String {
+        replacements
+            .iter()
+            .fold(document.to_string(), |document, (from, to)| {
+                assert!(document.contains(from), "{document}");
+                document.replace(from, to)
+            })
+    }
+
+    /// A body holding an attribute that conversion to JFM and back does not
+    /// carry, so converting its markdown does not give it back.
+    fn body_jfm_does_not_carry() -> serde_json::Value {
+        serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "attrs": {"futureAttr": true},
+                "content": [{"type": "text", "text": "Body"}]}]})
+    }
+
+    #[tokio::test]
+    async fn jira_edit_that_only_respells_a_body_jfm_does_not_carry_sends_nothing() {
+        // Issue #539: the converted body differs from the description whatever
+        // its markdown says, so it is compared with what the editor was given.
+        let issue = JiraIssue {
+            description_adf: Some(body_jfm_does_not_carry()),
+            ..edit_issue()
+        };
+        let sent = edited_issue(&issue, &[("\nBody", "\n\nBody")]).await;
+        assert!(sent.is_empty(), "{sent:?}");
+
+        let respelt = [("\nBody", "\n\nBody"), ("- old", "- new")];
+        assert_eq!(
+            edited_issue(&issue, &respelt).await,
+            [serde_json::json!({"labels": ["new"]})]
+        );
+
+        let sent = edited_issue(&issue, &[("\nBody", "\nNew body")]).await;
+        assert!(sent[0]["description"].is_object(), "{sent:?}");
     }
 
     #[test]
@@ -2207,6 +2286,190 @@ mod tests {
             api.update_body.lock().unwrap().as_ref().unwrap()["content"][0]["content"][0]["text"],
             "changed"
         );
+    }
+
+    /// A body with markdown that can be spelt more than one way, anchoring
+    /// open inline comment 101.
+    fn respellable() -> MockApi {
+        let mut api = commented(ConfluenceContentType::Page);
+        api.content.body_adf = Some(serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "The "},
+                {"type": "text", "text": "rollout plan", "marks": [{"type": "annotation",
+                    "attrs": {"id": "a", "annotationType": "inlineComment"}}]},
+                {"type": "text", "text": " is "},
+                {"type": "text", "text": "final", "marks": [{"type": "strong"}]}]},
+            {"type": "bulletList", "content": [{"type": "listItem", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "one"}]}]}]}]}));
+        api
+    }
+
+    /// The same document spelt another way.
+    const RESPELT: &[(&str, &str)] = &[
+        ("**final**", "__final__"),
+        ("\n- one", "\n\n\n* one"),
+        ("title: Test Page", "title: 'Test Page'"),
+    ];
+
+    /// Applies an edit of `original`, as the editor was given it, to `api`.
+    async fn apply_edit(
+        api: &MockApi,
+        original: &ContentItem,
+        replacements: &[(&str, &str)],
+    ) -> Result<()> {
+        const SITE: &str = "https://example.atlassian.net";
+        let document = content_item_to_document(original, SITE)
+            .unwrap()
+            .render()
+            .unwrap();
+        let edited = replaced(&document, replacements);
+        apply_page_edit("12345", api, SITE, original, &edited).await
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_that_only_respells_the_document_writes_nothing() {
+        // Issue #539: the text changed, but neither the title nor the body.
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let mut api = respellable();
+            if let ContentMetadata::Confluence {
+                content_type: current,
+                ..
+            } = &mut api.content.metadata
+            {
+                *current = content_type;
+            }
+            apply_edit(&api, &api.content, RESPELT).await.unwrap();
+            assert!(!api.was_update_called(), "{content_type}");
+        }
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_that_writes_nothing_is_not_refused_for_the_editor_draft() {
+        let mut api = respellable();
+        api.editor_draft = Some(EditorDraft {
+            title: "Unpublished title".to_string(),
+            body: None,
+        });
+        apply_edit(&api, &api.content, RESPELT).await.unwrap();
+        assert!(!api.was_update_called());
+
+        // A change is still refused.
+        let err = apply_edit(&api, &api.content, &[("one", "two")])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Unpublished title"), "{err}");
+        assert!(!api.was_update_called());
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_that_writes_nothing_is_no_version_conflict() {
+        let mut api = respellable();
+        let original = api.content.clone();
+        // Someone published version 2 while the editor was open.
+        if let ContentMetadata::Confluence { version, .. } = &mut api.content.metadata {
+            *version = Some(2);
+        }
+        apply_edit(&api, &original, RESPELT).await.unwrap();
+        assert!(!api.was_update_called());
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_that_writes_nothing_is_not_refused_for_unknown_media() {
+        let api = MockApi::confluence_page(Some(serde_json::json!({
+            "version": 1, "type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "See"}]},
+                {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                    {"type": "media", "attrs": {"type": "file", "id": "UNKNOWN_MEDIA_ID",
+                        "collection": ""}}]}]})));
+        apply_edit(&api, &api.content, &[("\nSee", "\n\nSee")])
+            .await
+            .unwrap();
+        assert!(!api.was_update_called());
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_that_writes_nothing_leaves_a_body_jfm_does_not_carry_alone() {
+        let api = MockApi::confluence_page(Some(body_jfm_does_not_carry()));
+        for replacements in [
+            // The body respelt, and only the frontmatter touched.
+            [("\nBody", "\n\nBody")],
+            [("space_key: ENG", "space_key: ENG\n# a note")],
+            [("title: Test Page\n", "")],
+        ] {
+            apply_edit(&api, &api.content, &replacements).await.unwrap();
+            assert!(!api.was_update_called(), "{replacements:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_of_the_title_sends_a_respelt_body_as_read() {
+        let body = body_jfm_does_not_carry();
+        let api = MockApi::confluence_page(Some(body.clone()));
+        let replacements = [
+            ("title: Test Page", "title: Renamed"),
+            ("\nBody", "\n\nBody"),
+        ];
+        apply_edit(&api, &api.content, &replacements).await.unwrap();
+        assert_eq!(api.update_body.lock().unwrap().as_ref(), Some(&body));
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_back_to_the_stored_body_writes_nothing() {
+        // The markdown the editor is given does not convert back to the stored
+        // body; the edit spells it out as it is stored, which does.
+        let body = body_jfm_does_not_carry();
+        let api = MockApi::confluence_page(Some(body.clone()));
+        let spelt_out = format!("\n```adf-unsupported\n{}\n```", body["content"][0]);
+        apply_edit(&api, &api.content, &[("\nBody", &spelt_out)])
+            .await
+            .unwrap();
+        assert!(!api.was_update_called());
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_that_writes_nothing_still_checks_the_frontmatter() {
+        let api = respellable();
+        let replacements = [("space_key: ENG", "space_key: OPS")];
+        let err = apply_edit(&api, &api.content, &replacements)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`space_key` is OPS"), "{err}");
+        assert!(!api.was_update_called());
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_that_only_respells_the_document_sends_no_request() {
+        // Nothing is mounted: a request would fail the edit.
+        let server = wiremock::MockServer::start().await;
+        let confluence =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
+        let api = confluence.content(ConfluenceContentType::Page);
+        let mut mock = respellable();
+        mock.editor_draft = None;
+
+        let mut input: &[u8] = b"e\na\n";
+        let mut file = std::path::PathBuf::new();
+        run_edit_with(
+            "12345",
+            &api,
+            mock.content,
+            &server.uri(),
+            &mut |line| io::BufRead::read_line(&mut input, line),
+            &mut |path| {
+                path.clone_into(&mut file);
+                let content = fs::read_to_string(path)?;
+                fs::write(path, replaced(&content, RESPELT))?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(server.received_requests().await.unwrap().is_empty());
+        // The session is over, as when nothing was edited.
+        assert!(!file.exists());
     }
 
     #[tokio::test]
@@ -2350,8 +2613,8 @@ mod tests {
             &api,
             "e\na\ne\na\n",
             &[
-                ("space_key: ENG", "space_key: OPS"),
-                ("space_key: OPS", "space_key: ENG\n# fixed"),
+                ("title: Test Page", "title: Renamed\nnew_key: x"),
+                ("new_key: x", "# fixed"),
             ],
         )
         .await;

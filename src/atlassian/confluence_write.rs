@@ -430,6 +430,17 @@ pub fn unchanged_message(
     )
 }
 
+/// Says that an interactive edit of the `content_type` `id` was not written.
+///
+/// It was not because it changes neither the title nor the body. The content may
+/// have moved on while the editor was open, so this speaks of the edit alone.
+pub fn unchanged_edit_message(content_type: ConfluenceContentType, id: &str) -> String {
+    format!(
+        "No changes detected: the edit changes neither the title nor the body of {content_type} \
+         {id}, so no new version was written."
+    )
+}
+
 /// Whether `plan`, writing `content` to `current`, keeps its title and body.
 fn unchanged(plan: &PageWritePlan, content: &PageContent, current: &ContentItem) -> bool {
     plan.title.is_none()
@@ -1431,6 +1442,15 @@ mod tests {
             ),
             "No changes detected: blog post 7 already has this title and body, so no new \
              version was written. To write one anyway, pass --allow-unchanged"
+        );
+    }
+
+    #[test]
+    fn the_unchanged_edit_message_speaks_of_the_edit() {
+        assert_eq!(
+            unchanged_edit_message(ConfluenceContentType::Page, "7"),
+            "No changes detected: the edit changes neither the title nor the body of page 7, \
+             so no new version was written."
         );
     }
 }
