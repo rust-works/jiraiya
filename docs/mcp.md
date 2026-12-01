@@ -413,15 +413,17 @@ target:
 Its record in the [request log](log.md) carries the same values in
 `context`.
 
-These rules differ from the CLI on purpose. The model chooses the arguments,
-and content it reads can steer them.
+The CLI's `--profile` follows the same rules, with one difference (see
+[`--profile` and `--instance`](configuration.md#--profile-and---instance)):
+its `--instance` is typed by the user, so it need not be configured
+elsewhere, but it must still belong to the profile's credentials. Here the
+model chooses the arguments, and content it reads can steer them.
 
 - **A selected profile reads only its own `env` map.** The server's process
   environment (`ATLASSIAN_*` in the client's `env` block) and
   `JIRAIYA_INSTANCE` are ignored for that call. Otherwise a server started for
-  site A would send profile B's token to site A, or A's token to B's site. On
-  the CLI, the process environment still wins over `--profile`. A profile's
-  secrets still go through `_FILE` and `_COMMAND` as usual (see
+  site A would send profile B's token to site A, or A's token to B's site. A
+  profile's secrets still go through `_FILE` and `_COMMAND` as usual (see
   [secret commands](secret-commands.md)), and its own
   `JIRAIYA_ALLOW_INSECURE_HTTP` decides whether `http://` is allowed.
 - **An instance that is not configured, or that belongs to other

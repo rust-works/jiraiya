@@ -48,12 +48,47 @@ you edit the file by hand.
 Each variable read through the settings fallback is looked up in this order,
 stopping at the first non-empty value:
 
-| Situation                                    | Lookup order                                  |
-|----------------------------------------------|-----------------------------------------------|
-| No profile active                            | process environment, then the base `env` map  |
-| `--profile work` (or `JIRAIYA_PROFILE=work`) | process environment, then `profiles.work.env` |
+| Situation                                         | Lookup order                                  |
+|---------------------------------------------------|-----------------------------------------------|
+| No profile active                                 | process environment, then the base `env` map  |
+| `JIRAIYA_PROFILE=work`                            | process environment, then `profiles.work.env` |
+| `--profile work`, a credential variable           | `profiles.work.env` only                      |
+| `--profile work`, any other variable              | process environment, then `profiles.work.env` |
 
-Exported shell or CI variables therefore always win over `settings.json`.
+The credential variables are every `ATLASSIAN_*` variable (with the `_FILE`
+and `_COMMAND` forms of the tokens), `JIRAIYA_INSTANCE` and
+`JIRAIYA_ALLOW_INSECURE_HTTP`. Apart from those under `--profile`, exported
+shell or CI variables win over `settings.json`.
+
+### `--profile` and `--instance`
+
+`--profile work` names the credentials and the site together, so they come
+from one place: `profiles.work.env`. An exported `ATLASSIAN_API_TOKEN`,
+`ATLASSIAN_INSTANCE_URL` or `JIRAIYA_INSTANCE` is ignored, rather than pairing
+one site's token with another site. A credential the profile lacks is an
+error naming the profile; it is not borrowed from the environment. To keep a
+secret out of the file, give the profile a `_COMMAND` or `_FILE` form (see
+[secret commands](secret-commands.md)).
+
+`--instance <URL>` still overrides the site, but with `--profile` it must be a
+site those credentials belong to, or the command is refused before anything
+is sent:
+
+- the profile's own `ATLASSIAN_INSTANCE_URL`, compared after normalising
+  (case of the host, default port, trailing slash); or
+- for a profile with a Cloud API token (email and token) whose own site is on
+  Atlassian Cloud, another Atlassian Cloud site, since the token works on
+  every site of the account and Atlassian runs them all.
+
+A PAT never leaves its profile's site, Cloud credentials never go to a
+self-hosted site, and a profile with no `ATLASSIAN_INSTANCE_URL` lends its
+credentials to no `--instance`. These are the rules the MCP server applies to
+a tool call's [`profile` and `instance`](mcp.md#profile-and-instance).
+
+`JIRAIYA_PROFILE` without the flag, and `--instance` without `--profile`,
+behave as before: the process environment comes first, and the email and
+token go to the `--instance` URL once it passes the
+[instance URL checks](#the-instance-url).
 
 ## Profiles
 
@@ -62,7 +97,8 @@ sets (for example a `work` and a `personal` Atlassian site) and pick one per
 invocation, in the style of the AWS CLI's `--profile`.
 
 Select a profile with the global `--profile` flag or the `JIRAIYA_PROFILE`
-environment variable; the flag wins:
+environment variable; the flag wins, and also keeps the process environment
+out of the credentials (see [`--profile` and `--instance`](#--profile-and---instance)):
 
 ```bash
 jiraiya --profile work jira read PROJ-1
@@ -80,8 +116,8 @@ JIRAIYA_PROFILE=work jiraiya confluence search --space ENG
   `auth logout` removes credentials from the active profile only.
 
 The MCP server's Jira and Confluence tools take a `profile` parameter that
-selects a profile for one call. That selection reads only the profile's own
-`env` map: the process environment does not override it. See
+selects a profile for one call. Like `--profile`, that selection reads the
+credential variables only from the profile's own `env` map. See
 [`profile` and `instance`](mcp.md#profile-and-instance).
 
 For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
@@ -108,7 +144,9 @@ For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
 - `--instance <URL>` is accepted by `jira`, `confluence` and `auth status`. It
   changes only the site; the email and token still come from the environment
   or settings. `JIRAIYA_INSTANCE` is read from the process environment only,
-  not from `settings.json`.
+  not from `settings.json`. With `--profile`, `JIRAIYA_INSTANCE` is ignored and
+  `--instance` must name a site of the profile's credentials; see
+  [`--profile` and `--instance`](#--profile-and---instance).
 - `jiraiya auth login` (or `auth login --auth-mode bearer` for a PAT) writes
   these keys for you.
 
