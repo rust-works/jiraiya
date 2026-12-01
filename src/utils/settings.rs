@@ -398,6 +398,26 @@ fn warn_settings_fallback(dedup: &LoadWarnDedup, message: &str) {
     }
 }
 
+/// What is wrong with a settings file's contents, and where, without quoting
+/// any of them: the file holds credentials, and serde_json's type errors
+/// repeat the offending value (rust-works/jiraiya#522).
+fn describe_parse_error(error: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    match error.classify() {
+        // serde_json's texts for these are fixed.
+        Category::Syntax | Category::Eof => error.to_string(),
+        // Only the leading words are matched, and none of the text is kept.
+        Category::Data | Category::Io => {
+            let message = error.to_string();
+            let kind = ["invalid type", "invalid value", "duplicate field"]
+                .into_iter()
+                .find(|kind| message.starts_with(kind))
+                .unwrap_or("unexpected data");
+            format!("{kind} at line {} column {}", error.line(), error.column())
+        }
+    }
+}
+
 /// Whether `key` is a registered secret, so it has a `_FILE` companion.
 fn is_secret_env_var(key: &str) -> bool {
     secret_env::SECRET_ENV_VARS.contains(&key)
@@ -533,6 +553,12 @@ impl Settings {
     }
 
     /// Loads settings from a specific path.
+    ///
+    /// # Errors
+    ///
+    /// When the file exists but cannot be read or parsed. The error names the
+    /// file and where the problem is, never any of its contents, which hold
+    /// credentials.
     pub fn load_from_path<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
 
@@ -546,6 +572,7 @@ impl Settings {
             .with_context(|| format!("Failed to read settings file: {}", path.display()))?;
 
         serde_json::from_str::<Self>(&content)
+            .map_err(|e| anyhow::Error::msg(describe_parse_error(&e)))
             .with_context(|| format!("Failed to parse settings file: {}", path.display()))
     }
 
@@ -1249,6 +1276,59 @@ mod tests {
         assert_eq!(logs.matches("broken A").count(), 1, "{logs}");
         assert_eq!(logs.matches("broken B").count(), 1, "{logs}");
         assert!(logs.contains("falling back to default settings"), "{logs}");
+    }
+
+    /// rust-works/jiraiya#522: the file holds credentials, so a parse error
+    /// says what kind of mistake is where, and quotes none of the file.
+    #[test]
+    fn a_parse_error_names_the_position_without_quoting_the_file() {
+        let (_tmp, path) = temp_settings_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (contents, expected) in [
+            (r#"{ "env": "sekrit" }"#, "invalid type at line 1 column 17"),
+            (
+                r#"{ "env": { "ATLASSIAN_API_TOKEN": 8675309 } }"#,
+                "invalid type at line 1 column 41",
+            ),
+            (
+                r#"{ "profiles": { "work": "sekrit" } }"#,
+                "invalid type at line 1 column 32",
+            ),
+            (r#""sekrit""#, "invalid type at line 1 column 8"),
+            (
+                r#"{ "mcp": { "max_response_bytes": -8675309 } }"#,
+                "invalid value at line 1 column ",
+            ),
+            (
+                // A value that imitates the rest of serde's message.
+                r#"{ "env": "sekrit, expected a map at line 9 column 9" }"#,
+                "invalid type at line 1 column ",
+            ),
+            (
+                r#"{ "env": {}, "env": { "A": "sekrit" } }"#,
+                "duplicate field at line 1 column ",
+            ),
+            (
+                r#"{ "env": { "A": "sekrit" "B": "" } }"#,
+                "expected `,` or `}` at line 1 column 26",
+            ),
+            (
+                r#"{ "env": { "A": "sekrit"#,
+                "EOF while parsing a string at line 1 column 23",
+            ),
+        ] {
+            fs::write(&path, contents).unwrap();
+            let message = format!("{:#}", Settings::load_from_path(&path).unwrap_err());
+            let prefix = format!("Failed to parse settings file: {}: ", path.display());
+            let detail = message
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("no path in {message}"));
+            assert!(detail.starts_with(expected), "{contents}: {detail}");
+            assert!(
+                !detail.contains("sekrit") && !detail.contains("8675309"),
+                "{contents}: {detail}"
+            );
+        }
     }
 
     #[test]
