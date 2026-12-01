@@ -215,7 +215,7 @@ Every tool is in at least one toolset.
 
 | Toolset                   | Tools | What they do                                                                                   |
 |---------------------------|-------|------------------------------------------------------------------------------------------------|
-| `jira-core`               | 18    | Read, search, create, write, edit, transition, comment on, label and delete issues             |
+| `jira-core`               | 20    | Read, search, create, write, edit, transition, comment on, label and delete issues             |
 | `jira-users`              | 3     | Find Jira users and who can be assigned                                                        |
 | `jira-agile`              | 15    | Boards, sprints, the backlog and ranking                                                       |
 | `jira-links`              | 8     | Issue links, remote links and parents                                                          |
@@ -251,7 +251,7 @@ description ends with a `Mirrors \`jiraiya <subcommand>\`` reference, and each
 corresponding CLI subcommand's `--help` names its tool, following
 [STYLE-0029](STYLE_GUIDE.md#style-0029-mcp-tool--parameter-description-checklist).
 
-### Jira: core (17 tools)
+### Jira: core (18 tools)
 
 | Tool                   | Purpose                                                                                                                                                                                                                                                        |
 |------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|

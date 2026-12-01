@@ -52,6 +52,7 @@ pub const TOOLSETS: &[Toolset] = &[
         tools: &[
             "jira_read",
             "jira_read_to_file",
+            "jira_read_many",
             "jira_search",
             "jira_create",
             "jira_clone",
@@ -64,6 +65,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_comment_delete",
             "jira_delete",
             "jira_changelog",
+            "jira_changelog_many",
             "jira_dev",
             "jira_label_add",
             "jira_label_remove",
