@@ -525,6 +525,7 @@ Arguments:
 Options:
       --blog             The ID is a blog post's
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
+      --unlink-media     Posts a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a comment is refused
   -h, --help             Print help (see more with '--help')
 
 
@@ -545,6 +546,7 @@ Options:
       --format <FORMAT>            Input format [default: jfm] [possible values: jfm, adf]
       --anchor-text <ANCHOR_TEXT>  Exact text on the page or blog post that the comment should anchor to
       --match-index <MATCH_INDEX>  1-based occurrence to anchor to when `--anchor-text` appears more than once on the page or blog post, not counting code blocks, which cannot hold comments. Required for ambiguous anchors; rejected if out of range
+      --unlink-media               Posts a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a comment is refused
   -h, --help                       Print help (see more with '--help')
 
 
@@ -600,6 +602,7 @@ Options:
       --kind <KIND>                 Whether the target is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
       --format <FORMAT>             Input format [default: jfm] [possible values: jfm, adf]
       --expected-version <VERSION>  The `version` the new body was written from (from `comment list -o yaml`). The edit fails if the comment has changed since
+      --unlink-media                Edits with a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
   -h, --help                        Print help (see more with '--help')
 
 
@@ -693,6 +696,7 @@ Arguments:
 Options:
       --kind <KIND>      Whether the comment is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
+      --unlink-media     Posts a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a reply is refused
   -h, --help             Print help (see more with '--help')
 
 

@@ -9,6 +9,9 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::confluence_api::{ConfluenceApi, OnReplies, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_links::{check_links, LinkWrite};
+use crate::atlassian::confluence_media::{
+    check_comment_unknown_media, CommentWrite, OnUnknownMedia,
+};
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::{
     CommentKind, CommentReply, ConfluenceComment, ConfluenceContentType, InlineAnchor,
@@ -19,6 +22,7 @@ use crate::atlassian::inline_comment::{
     audit_inline_comments, reanchor_inline_comment, CommentDrift, DriftStatus, ReanchorOutcome,
 };
 use crate::atlassian::request_url::path_segment;
+use crate::atlassian::warnings;
 use crate::cli::atlassian::format::{
     print_listing, write_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
@@ -179,23 +183,29 @@ pub struct AddCommand {
     /// Input format.
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
+
+    /// Posts a body holding media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a comment is
+    /// refused.
+    #[arg(long)]
+    pub unlink_media: bool,
 }
 
 impl AddCommand {
     /// Reads input, converts to ADF, and posts the comment.
     pub async fn execute(self) -> Result<()> {
-        let adf = parse_comment_input(self.file.as_deref(), self.format)?;
+        let content_type = ConfluenceContentType::from_blog_flag(self.blog);
+        let adf = parse_comment_input(
+            self.file.as_deref(),
+            self.format,
+            CommentWrite::Add(content_type, &self.id),
+            self.unlink_media,
+        )?;
 
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        run_add_comment(
-            &api,
-            ConfluenceContentType::from_blog_flag(self.blog),
-            &self.id,
-            &adf,
-            &mut io::stdout(),
-        )
-        .await
+        run_add_comment(&api, content_type, &self.id, &adf, &mut io::stdout()).await
     }
 }
 
@@ -229,18 +239,31 @@ pub struct AddInlineCommand {
     /// Required for ambiguous anchors; rejected if out of range.
     #[arg(long)]
     pub match_index: Option<usize>,
+
+    /// Posts a body holding media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a comment is
+    /// refused.
+    #[arg(long)]
+    pub unlink_media: bool,
 }
 
 impl AddInlineCommand {
     /// Reads input, resolves the anchor, and posts the inline comment.
     pub async fn execute(self) -> Result<()> {
-        let adf = parse_comment_input(self.file.as_deref(), self.format)?;
+        let content_type = ConfluenceContentType::from_blog_flag(self.blog);
+        let adf = parse_comment_input(
+            self.file.as_deref(),
+            self.format,
+            CommentWrite::Add(content_type, &self.id),
+            self.unlink_media,
+        )?;
 
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
         run_add_inline(
             &api,
-            ConfluenceContentType::from_blog_flag(self.blog),
+            content_type,
             &self.id,
             &adf,
             &self.anchor_text,
@@ -322,12 +345,24 @@ pub struct ReplyCommand {
     /// Input format.
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
+
+    /// Posts a body holding media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a reply is
+    /// refused.
+    #[arg(long)]
+    pub unlink_media: bool,
 }
 
 impl ReplyCommand {
     /// Reads input, converts to ADF, and posts the reply.
     pub async fn execute(self) -> Result<()> {
-        let adf = parse_comment_input(self.file.as_deref(), self.format)?;
+        let adf = parse_comment_input(
+            self.file.as_deref(),
+            self.format,
+            CommentWrite::Reply(self.kind.into(), &self.comment_id),
+            self.unlink_media,
+        )?;
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
         run_reply_comment(
@@ -584,12 +619,24 @@ pub struct EditCommand {
     /// yaml`). The edit fails if the comment has changed since.
     #[arg(long, value_name = "VERSION")]
     pub expected_version: Option<u32>,
+
+    /// Edits with a body holding media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is
+    /// refused.
+    #[arg(long)]
+    pub unlink_media: bool,
 }
 
 impl EditCommand {
     /// Reads input, converts to ADF, and updates the comment.
     pub async fn execute(self) -> Result<()> {
-        let adf = parse_comment_input(self.file.as_deref(), self.format)?;
+        let adf = parse_comment_input(
+            self.file.as_deref(),
+            self.format,
+            CommentWrite::Edit(self.kind.into(), &self.comment_id),
+            self.unlink_media,
+        )?;
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
         api.update_page_comment(
@@ -823,10 +870,17 @@ fn render_drifts(drifts: &[CommentDrift]) -> String {
 
 /// Parses a comment input file (or stdin) into a validated ADF document.
 ///
-/// Shared by `comment add` (footer) and `comment add-inline` so both surfaces
-/// accept the same input formats — JFM with frontmatter, raw markdown, or
-/// pre-built ADF JSON.
-fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<ValidatedAdfDocument> {
+/// Shared by `comment add`, `add-inline`, `reply` and `edit`, so they accept
+/// the same input formats — JFM with frontmatter, raw markdown, or pre-built
+/// ADF JSON. A body holding media Confluence cannot find is refused for
+/// `write`, or warned of with `unlink_media` (see
+/// [`check_comment_unknown_media`]).
+fn parse_comment_input(
+    file: Option<&str>,
+    format: ContentFormat,
+    write: CommentWrite<'_>,
+    unlink_media: bool,
+) -> Result<ValidatedAdfDocument> {
     let input = read_input(file)?;
 
     let validated: ValidatedAdfDocument = match format {
@@ -839,6 +893,14 @@ fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<Vali
         }
     };
     check_links(&validated, LinkWrite::Comment)?;
+    let on_unknown = if unlink_media {
+        OnUnknownMedia::Unlink
+    } else {
+        OnUnknownMedia::Refuse(Some("pass --unlink-media"))
+    };
+    for warning in check_comment_unknown_media(&validated, write, on_unknown)? {
+        warnings::report(warning);
+    }
     Ok(validated)
 }
 
@@ -1409,14 +1471,20 @@ mod tests {
 
     // ── parse_comment_input ────────────────────────────────────────
 
+    /// [`parse_comment_input`] for a new comment on a page, without the
+    /// override.
+    fn parse_as_add(file: Option<&str>, format: ContentFormat) -> Result<ValidatedAdfDocument> {
+        let write = CommentWrite::Add(ConfluenceContentType::Page, "12345");
+        parse_comment_input(file, format, write, false)
+    }
+
     #[test]
     fn parse_input_raw_markdown() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("comment.md");
         fs::write(&file_path, "Hello **world**\n").unwrap();
 
-        let adf =
-            parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm).unwrap();
+        let adf = parse_as_add(Some(file_path.to_str().unwrap()), ContentFormat::Jfm).unwrap();
         assert!(!adf.content.is_empty());
     }
 
@@ -1427,7 +1495,7 @@ mod tests {
         let file_path = temp_dir.path().join("comment.md");
         fs::write(&file_path, "[a](https://example.com \"t\") [b](tel:+1)\n").unwrap();
         let (adf, warnings) = crate::atlassian::warnings::collect_sync(|| {
-            parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm)
+            parse_as_add(Some(file_path.to_str().unwrap()), ContentFormat::Jfm)
         });
         adf.unwrap();
         assert_eq!(warnings.len(), 2, "{warnings:?}");
@@ -1442,7 +1510,7 @@ mod tests {
         let file_path = temp_dir.path().join("comment.md");
         fs::write(&file_path, "See [top](#top) and [page](/wiki/x#top)\n").unwrap();
         let (adf, warnings) = crate::atlassian::warnings::collect_sync(|| {
-            parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm)
+            parse_as_add(Some(file_path.to_str().unwrap()), ContentFormat::Jfm)
         });
         adf.unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -1465,7 +1533,7 @@ mod tests {
         )
         .unwrap();
         for (file, format) in [(&jfm, ContentFormat::Jfm), (&adf, ContentFormat::Adf)] {
-            let err = parse_comment_input(Some(file.to_str().unwrap()), format)
+            let err = parse_as_add(Some(file.to_str().unwrap()), format)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -1483,8 +1551,7 @@ mod tests {
             "---\ntype: confluence\ninstance: https://org.atlassian.net\nid: \"12345\"\ntitle: Test\nspace_key: ENG\n---\n\nComment body\n";
         fs::write(&file_path, content).unwrap();
 
-        let adf =
-            parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm).unwrap();
+        let adf = parse_as_add(Some(file_path.to_str().unwrap()), ContentFormat::Jfm).unwrap();
         assert!(!adf.content.is_empty());
     }
 
@@ -1494,7 +1561,7 @@ mod tests {
         let file_path = temp_dir.path().join("comment.md");
         let parse = |content: &str| {
             fs::write(&file_path, content).unwrap();
-            parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm).unwrap()
+            parse_as_add(Some(file_path.to_str().unwrap()), ContentFormat::Jfm).unwrap()
         };
         let body = parse("Comment body\n");
         let document =
@@ -1517,8 +1584,7 @@ mod tests {
         let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Hello"}]}]}"#;
         fs::write(&file_path, adf_json).unwrap();
 
-        let adf =
-            parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Adf).unwrap();
+        let adf = parse_as_add(Some(file_path.to_str().unwrap()), ContentFormat::Adf).unwrap();
         assert_eq!(adf.content.len(), 1);
     }
 
@@ -1528,9 +1594,7 @@ mod tests {
         let file_path = temp_dir.path().join("bad.json");
         fs::write(&file_path, "not json").unwrap();
 
-        assert!(
-            parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Adf).is_err()
-        );
+        assert!(parse_as_add(Some(file_path.to_str().unwrap()), ContentFormat::Adf).is_err());
     }
 
     #[test]
@@ -1545,8 +1609,7 @@ mod tests {
         )
         .unwrap();
 
-        let err =
-            parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm).unwrap_err();
+        let err = parse_as_add(Some(file_path.to_str().unwrap()), ContentFormat::Jfm).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("invalid ADF nesting"));
         assert!(msg.contains("`expand` cannot be a child of `panel`"));
@@ -1576,6 +1639,7 @@ mod tests {
                 blog: false,
                 file: None,
                 format: ContentFormat::Jfm,
+                unlink_media: false,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::Add(_)));
@@ -1591,6 +1655,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 anchor_text: "phrase".to_string(),
                 match_index: None,
+                unlink_media: false,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::AddInline(_)));
@@ -1635,6 +1700,7 @@ mod tests {
                 kind: CommentKindArg::Footer,
                 file: None,
                 format: ContentFormat::Jfm,
+                unlink_media: false,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::Edit(_)));
@@ -1976,6 +2042,7 @@ mod tests {
                 kind: CommentKindArg::Footer,
                 file: Some(file.to_string_lossy().into_owned()),
                 format: ContentFormat::Jfm,
+                unlink_media: false,
             }),
         }
         .execute()
@@ -2074,6 +2141,35 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
                 .unwrap();
         ConfluenceApi::new(client)
+    }
+
+    /// Mounts page 12345, whose body holds "the anchor", and its space.
+    async fn mount_page_to_anchor_in(server: &wiremock::MockServer) {
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "the anchor"}]}
+        ]});
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "T",
+                    "status": "current",
+                    "spaceId": "98",
+                    "version": {"number": 1},
+                    "body": {"atlas_doc_format": {"value": body.to_string()}}
+                })),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(server)
+            .await;
     }
 
     #[tokio::test]
@@ -2448,6 +2544,7 @@ mod tests {
             blog: false,
             file: Some(body_path.to_str().unwrap().to_string()),
             format: ContentFormat::Jfm,
+            unlink_media: false,
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -2478,6 +2575,7 @@ mod tests {
                 blog: false,
                 file: Some(body_path.to_str().unwrap().to_string()),
                 format: ContentFormat::Jfm,
+                unlink_media: false,
             }),
         };
         let result = cmd.execute().await;
@@ -2501,6 +2599,7 @@ mod tests {
             format: ContentFormat::Jfm,
             anchor_text: "phrase".to_string(),
             match_index: None,
+            unlink_media: false,
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -2558,6 +2657,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 anchor_text: "the anchor".to_string(),
                 match_index: None,
+                unlink_media: false,
             }),
         };
         let result = cmd.execute().await;
@@ -2624,6 +2724,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 anchor_text: "the anchor".to_string(),
                 match_index: None,
+                unlink_media: false,
             }),
         };
         let result = cmd.execute().await;
@@ -3949,7 +4050,7 @@ mod tests {
         .unwrap();
 
         for format in [ContentFormat::Jfm, ContentFormat::Adf] {
-            let error = parse_comment_input(file.to_str(), format).unwrap_err();
+            let error = parse_as_add(file.to_str(), format).unwrap_err();
             assert!(
                 error.to_string().contains("rendered, read-only view"),
                 "{error:#}"
@@ -3964,5 +4065,170 @@ mod tests {
             sample_comment("2", "B", None),
         ];
         print_limited_comments(comments, 1, &OutputFormat::Table).unwrap();
+    }
+
+    // ── media Confluence cannot find (rust-works/jiraiya#580) ──────
+
+    /// A comment body holding an inline file and an image whose attachments
+    /// are in the trash, as JFM and as ADF read raw.
+    const UNKNOWN_MEDIA_BODIES: [(ContentFormat, &str); 2] = [
+        (
+            ContentFormat::Jfm,
+            "See :media-inline[]{id=UNKNOWN_MEDIA_ID collection=} here.\n\n\
+             ![](){type=file id=UNKNOWN_MEDIA_ID collection=}\n",
+        ),
+        (
+            ContentFormat::Adf,
+            r#"{"version":1,"type":"doc","content":[
+                {"type":"mediaGroup","content":[{"type":"media","attrs":{"type":"file",
+                    "id":"UNKNOWN_MEDIA_ID","collection":"","__fileName":"note.txt"}}]},
+                {"type":"mediaSingle","attrs":{"layout":"center"},"content":[{"type":"media",
+                    "attrs":{"type":"file","id":"UNKNOWN_MEDIA_ID","collection":""}}]}]}"#,
+        ),
+    ];
+
+    /// The four commands that send a comment body, reading it from `file`,
+    /// each with how its refusal starts.
+    fn comment_body_commands(
+        file: &std::path::Path,
+        format: &ContentFormat,
+        unlink_media: bool,
+    ) -> [(CommentSubcommands, &'static str); 4] {
+        let file = Some(file.to_str().unwrap().to_string());
+        [
+            (
+                CommentSubcommands::Add(AddCommand {
+                    id: "12345".to_string(),
+                    blog: false,
+                    file: file.clone(),
+                    format: format.clone(),
+                    unlink_media,
+                }),
+                "Refusing to comment on page 12345: the comment's body holds 2 media",
+            ),
+            (
+                CommentSubcommands::AddInline(AddInlineCommand {
+                    id: "12345".to_string(),
+                    blog: false,
+                    file: file.clone(),
+                    format: format.clone(),
+                    anchor_text: "the anchor".to_string(),
+                    match_index: None,
+                    unlink_media,
+                }),
+                "Refusing to comment on page 12345: the comment's body holds 2 media",
+            ),
+            (
+                CommentSubcommands::Reply(ReplyCommand {
+                    comment_id: "555".to_string(),
+                    file: file.clone(),
+                    kind: CommentKindArg::Footer,
+                    format: format.clone(),
+                    unlink_media,
+                }),
+                "Refusing to reply to footer comment 555: the reply's body holds 2 media",
+            ),
+            (
+                CommentSubcommands::Edit(EditCommand {
+                    comment_id: "555".to_string(),
+                    kind: CommentKindArg::Footer,
+                    file,
+                    format: format.clone(),
+                    expected_version: None,
+                    unlink_media,
+                }),
+                "Refusing to edit footer comment 555: the new body holds 2 media",
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn comment_commands_refuse_media_confluence_cannot_find_before_any_request() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("body");
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        for (format, body) in UNKNOWN_MEDIA_BODIES {
+            fs::write(&file, body).unwrap();
+            for (command, start) in comment_body_commands(&file, &format, false) {
+                let error = CommentCommand { command }
+                    .execute()
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.starts_with(start), "{error}");
+                assert!(
+                    error.ends_with("To unlink them anyway, pass --unlink-media"),
+                    "{error}"
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unlink_media_sends_each_comment_with_a_warning() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        mount_page_to_anchor_in(&server).await;
+        comment_detail_mock("footer-comments").mount(&server).await;
+        for (verb, endpoint) in [
+            ("POST", "/wiki/api/v2/footer-comments"),
+            ("POST", "/wiki/api/v2/inline-comments"),
+            ("PUT", "/wiki/api/v2/footer-comments/555"),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method(verb))
+                .and(wiremock::matchers::path(endpoint))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": "c9"})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("body");
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        for (format, body) in UNKNOWN_MEDIA_BODIES {
+            fs::write(&file, body).unwrap();
+            for (command, start) in comment_body_commands(&file, &format, true) {
+                let (result, warnings) =
+                    crate::atlassian::warnings::collect(CommentCommand { command }.execute()).await;
+                result.unwrap();
+                assert_eq!(warnings.len(), 1, "{start}: {warnings:?}");
+                assert!(warnings[0].contains("`UNKNOWN_ATTACHMENT`"), "{warnings:?}");
+            }
+        }
+
+        let sent: Vec<(String, String)> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method != wiremock::http::Method::GET)
+            .map(|r| {
+                let body: serde_json::Value = r.body_json().unwrap();
+                let adf = body["body"]["value"].as_str().unwrap().to_string();
+                (format!("{} {}", r.method, r.url.path()), adf)
+            })
+            .collect();
+        let requests: Vec<&str> = sent.iter().map(|(request, _)| request.as_str()).collect();
+        let each = [
+            "POST /wiki/api/v2/footer-comments",
+            "POST /wiki/api/v2/inline-comments",
+            "POST /wiki/api/v2/footer-comments",
+            "PUT /wiki/api/v2/footer-comments/555",
+        ];
+        assert_eq!(requests, [each, each].concat());
+        for (request, adf) in &sent {
+            assert_eq!(
+                adf.matches("UNKNOWN_MEDIA_ID").count(),
+                2,
+                "{request}: {adf}"
+            );
+        }
     }
 }

@@ -1,7 +1,7 @@
-//! Guards a write or a create against media whose attachment Confluence
-//! cannot find.
+//! Guards a write, a create or a comment against media whose attachment
+//! Confluence cannot find.
 //!
-//! When Confluence converts a stored page to ADF and cannot find the
+//! When Confluence converts a stored page or comment to ADF and cannot find the
 //! attachment a `media` or `mediaInline` names (it is in the trash, deleted,
 //! or on a page the reader cannot view), it gives the node the `id`
 //! [`UNKNOWN_MEDIA_ID`] and an empty `collection`. Nothing in the node says
@@ -12,21 +12,26 @@
 //! `<ri:attachment ri:filename="UNKNOWN_ATTACHMENT">`, so the reference is
 //! lost: restoring the attachment no longer brings the media back
 //! (rust-works/jiraiya#483). A create stores it the same way, so the new page
-//! holds a broken reference (rust-works/jiraiya#530).
+//! holds a broken reference (rust-works/jiraiya#530), and so does a comment
+//! (rust-works/jiraiya#580).
 //! [`check_unknown_media`] refuses such a write or create unless the caller
-//! allows it.
+//! allows it, and [`check_comment_unknown_media`] such a comment.
 
 use anyhow::{bail, Result};
 use serde_json::Value;
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
-use crate::atlassian::confluence_types::ConfluenceContentType;
+use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 
 /// The `id` Confluence gives a media node whose attachment it cannot find.
 pub const UNKNOWN_MEDIA_ID: &str = "UNKNOWN_MEDIA_ID";
 
-/// What to do with a write or create whose body holds media whose attachment
-/// Confluence cannot find.
+/// The file name Confluence stores for media whose reference it could not
+/// keep. A later read may give it as `__fileName`, though no file has it.
+pub const UNKNOWN_ATTACHMENT: &str = "UNKNOWN_ATTACHMENT";
+
+/// What to do with a body that holds media whose attachment Confluence cannot
+/// find.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnUnknownMedia {
     /// Fail. The string, if any, tells the user how to write it regardless.
@@ -87,12 +92,124 @@ impl BodyWrite {
     }
 }
 
+/// What sends a comment's body to Confluence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentWrite<'a> {
+    /// A new footer or inline comment on the page or blog post with this ID.
+    Add(ConfluenceContentType, &'a str),
+    /// A reply to the comment of this kind and ID.
+    Reply(CommentKind, &'a str),
+    /// A new body for the comment of this kind and ID.
+    Edit(CommentKind, &'a str),
+}
+
+impl CommentWrite<'_> {
+    /// The words of the refusal and the warning for media counted by `words`.
+    fn wording(self, words: Words) -> Wording {
+        let Words {
+            it,
+            attachment,
+            belongs,
+            ..
+        } = words;
+        // A reply or an edit is given only the comment, so cannot say whether
+        // that is on a page or a blog post.
+        let unnamed = "page or blog post";
+        // New content can show an attachment only of the page or blog post it
+        // is posted on, so restoring one helps only if it is one of those.
+        let restore = |content: &str| {
+            format!(
+                "If {attachment} {belongs} to the {content} commented on, restore {it} and read \
+                 the body again; otherwise remove {it} from the body"
+            )
+        };
+        match self {
+            Self::Add(content_type, id) => Wording {
+                action: format!("comment on {content_type} {id}"),
+                body: "the comment's body",
+                new: true,
+                holder: format!("that {content_type}"),
+                remedy: restore(content_type.noun()),
+            },
+            Self::Reply(kind, id) => Wording {
+                action: format!("reply to {kind} comment {id}"),
+                body: "the reply's body",
+                new: true,
+                holder: format!("the {unnamed} commented on"),
+                remedy: restore(unnamed),
+            },
+            Self::Edit(kind, id) => Wording {
+                action: format!("edit {kind} comment {id}"),
+                body: "the new body",
+                new: false,
+                holder: format!("the {unnamed} commented on"),
+                remedy: format!(
+                    "Restore {attachment} and list the comments again, or remove {it} from the \
+                     body"
+                ),
+            },
+        }
+    }
+}
+
+/// The words of a message that depend on how many media it is about.
+#[derive(Debug, Clone, Copy)]
+struct Words {
+    it: &'static str,
+    its: &'static str,
+    is: &'static str,
+    attachment: &'static str,
+    belongs: &'static str,
+    broken: &'static str,
+}
+
+impl Words {
+    fn of(count: usize) -> Self {
+        if count == 1 {
+            Self {
+                it: "it",
+                its: "its reference",
+                is: "is",
+                attachment: "the attachment",
+                belongs: "belongs",
+                broken: "a broken reference",
+            }
+        } else {
+            Self {
+                it: "them",
+                its: "their references",
+                is: "are",
+                attachment: "the attachments",
+                belongs: "belong",
+                broken: "broken references",
+            }
+        }
+    }
+}
+
+/// The parts of a refusal or a warning that depend on what sends the body.
+#[derive(Debug)]
+struct Wording {
+    /// What is refused: "write page 12345".
+    action: String,
+    /// What holds the media: "its body".
+    body: &'static str,
+    /// Whether the content is new, so that it has no reference of its own to
+    /// lose.
+    new: bool,
+    /// What a file kept by name alone would be an attachment of.
+    holder: String,
+    /// What to do instead.
+    remedy: String,
+}
+
 /// A media node of a body that names no attachment Confluence can find.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UnknownMedia {
     /// What the node shows, with its article: "an image", "an inline file".
     kind: &'static str,
-    /// The file name Confluence's editor attribute `__fileName` gives, if any.
+    /// The file name Confluence's editor attribute `__fileName` gives, if
+    /// any, other than [`UNKNOWN_ATTACHMENT`].
     name: Option<String>,
 }
 
@@ -121,7 +238,7 @@ fn collect(nodes: &[AdfNode], parent: &str, out: &mut Vec<UnknownMedia>) {
         };
         if let Some(kind) = kind.filter(|_| text("id") == Some(UNKNOWN_MEDIA_ID)) {
             let name = text("__fileName")
-                .filter(|name| !name.is_empty())
+                .filter(|name| !name.is_empty() && *name != UNKNOWN_ATTACHMENT)
                 .map(ToString::to_string);
             out.push(UnknownMedia { kind, name });
         }
@@ -164,34 +281,67 @@ pub fn check_unknown_media(
     target: &str,
     on_unknown: OnUnknownMedia,
 ) -> Result<Vec<String>> {
+    check(body, on_unknown, |words| {
+        let (holder, target) = if write.creates() {
+            ("the new", format!("\"{target}\""))
+        } else {
+            ("this", target.to_string())
+        };
+        Wording {
+            action: format!("{} {content_type} {target}", write.verb()),
+            body: "its body",
+            new: write.creates(),
+            holder: format!("{holder} {content_type}"),
+            remedy: write.remedy(words.attachment, words.it, content_type.noun()),
+        }
+    })
+}
+
+/// [`check_unknown_media`] for the body of a comment, which `write` sends.
+///
+/// A new comment or reply would hold a broken reference, and an edit would
+/// lose the one the comment has.
+pub fn check_comment_unknown_media(
+    body: &AdfDocument,
+    write: CommentWrite<'_>,
+    on_unknown: OnUnknownMedia,
+) -> Result<Vec<String>> {
+    check(body, on_unknown, |words| write.wording(words))
+}
+
+/// Refuses `body`, or warns of it as `on_unknown` allows, when it holds media
+/// Confluence cannot find, in the words `wording` gives for their number.
+fn check(
+    body: &AdfDocument,
+    on_unknown: OnUnknownMedia,
+    wording: impl FnOnce(Words) -> Wording,
+) -> Result<Vec<String>> {
     let mut media = Vec::new();
     collect(&body.content, &body.doc_type, &mut media);
     if media.is_empty() {
         return Ok(Vec::new());
     }
     let listed = describe(&media);
-    let (it, its, is, attachment, broken) = if media.len() == 1 {
-        (
-            "it",
-            "its reference",
-            "is",
-            "the attachment",
-            "a broken reference",
-        )
-    } else {
-        (
-            "them",
-            "their references",
-            "are",
-            "the attachments",
-            "broken references",
-        )
-    };
+    let words = Words::of(media.len());
+    let Words {
+        it,
+        its,
+        is,
+        attachment,
+        broken,
+        ..
+    } = words;
+    let Wording {
+        action,
+        body,
+        new,
+        holder,
+        remedy,
+    } = wording(words);
     let by_name = if media.iter().any(|m| m.name.is_some()) {
-        let holder = if write.creates() { "the new" } else { "this" };
         format!(
             " (or, where the body gives a file name, by that name alone, as an attachment of \
-             {holder} {content_type})"
+             {holder})"
         )
     } else {
         String::new()
@@ -201,38 +351,29 @@ pub fn check_unknown_media(
             let hint = hint
                 .map(|hint| format!(". To unlink {it} anyway, {hint}"))
                 .unwrap_or_default();
-            // A create has no reference to lose: it would make a broken one.
-            let (target, harm) = if write.creates() {
-                (
-                    format!("\"{target}\""),
-                    format!("{broken} that restoring {attachment} would not repair"),
-                )
+            // New content has no reference to lose: it would make a broken one.
+            let harm = if new {
+                format!("{broken} that restoring {attachment} would not repair")
             } else {
-                (
-                    target.to_string(),
-                    format!(
-                        "losing {its}, so restoring {attachment} would no longer bring {it} back"
-                    ),
-                )
+                format!("losing {its}, so restoring {attachment} would no longer bring {it} back")
             };
             bail!(
-                "Refusing to {verb} {content_type} {target}: its body holds {listed} whose \
-                 attachment Confluence cannot find (one in the trash, deleted, or on a page you \
-                 cannot view), read as `id={UNKNOWN_MEDIA_ID}`. Confluence would store {it} as \
-                 `UNKNOWN_ATTACHMENT`{by_name}, {harm}. {remedy}{hint}",
-                verb = write.verb(),
-                remedy = write.remedy(attachment, it, content_type.noun()),
+                "Refusing to {action}: {body} holds {listed} whose attachment Confluence cannot \
+                 find (one in the trash, deleted, or on a page you cannot view), read as \
+                 `id={UNKNOWN_MEDIA_ID}`. Confluence would store {it} as \
+                 `{UNKNOWN_ATTACHMENT}`{by_name}, {harm}. {remedy}{hint}"
             )
         }
-        // The create may yet fail, so its warning says what Confluence does
-        // rather than what was done, and it has no link to lose.
-        OnUnknownMedia::Unlink if write.creates() => Ok(vec![format!(
+        // The request may yet fail, so the warning for new content says what
+        // Confluence does rather than what was done, and it has no link to
+        // lose.
+        OnUnknownMedia::Unlink if new => Ok(vec![format!(
             "Confluence stores {listed} whose attachment it cannot find as \
-             `UNKNOWN_ATTACHMENT`{by_name}, leaving {broken}"
+             `{UNKNOWN_ATTACHMENT}`{by_name}, leaving {broken}"
         )]),
         OnUnknownMedia::Unlink => Ok(vec![format!(
             "{listed} whose attachment Confluence cannot find {is} stored as \
-             `UNKNOWN_ATTACHMENT`{by_name}, unlinking {it} for good"
+             `{UNKNOWN_ATTACHMENT}`{by_name}, unlinking {it} for good"
         )]),
     }
 }
@@ -572,6 +713,130 @@ mod tests {
         ]));
         let message = refusal(&video, None);
         assert!(message.contains("its body holds a file whose"), "{message}");
+    }
+
+    #[test]
+    fn the_placeholder_name_is_not_reported_as_a_file_name() {
+        // As a comment reads an inline file Confluence stored as unknown.
+        let body = body(
+            json!([{"type": "mediaGroup", "content": [{"type": "media", "attrs": {
+                "type": "file", "id": UNKNOWN_MEDIA_ID, "collection": "",
+                "__fileName": UNKNOWN_ATTACHMENT
+            }}]}]),
+        );
+        let message = refusal(&body, None);
+        assert!(
+            message.starts_with("Refusing to write page 12345: its body holds a file whose"),
+            "{message}"
+        );
+        assert!(
+            message.contains("would store it as `UNKNOWN_ATTACHMENT`, losing its reference"),
+            "{message}"
+        );
+    }
+
+    fn comment(body: &AdfDocument, write: CommentWrite<'_>) -> String {
+        check_comment_unknown_media(
+            body,
+            write,
+            OnUnknownMedia::Refuse(Some("pass --unlink-media")),
+        )
+        .unwrap_err()
+        .to_string()
+    }
+
+    #[test]
+    fn a_new_comment_is_refused_as_a_broken_reference() {
+        let message = comment(
+            &body(json!([trashed_inline(Some("note.txt"))])),
+            CommentWrite::Add(ConfluenceContentType::BlogPost, "777"),
+        );
+        assert_eq!(
+            message,
+            "Refusing to comment on blog post 777: the comment's body holds an inline file \
+             named \"note.txt\" whose attachment Confluence cannot find (one in the trash, \
+             deleted, or on a page you cannot view), read as `id=UNKNOWN_MEDIA_ID`. Confluence \
+             would store it as `UNKNOWN_ATTACHMENT` (or, where the body gives a file name, by \
+             that name alone, as an attachment of that blog post), a broken reference that \
+             restoring the attachment would not repair. If the attachment belongs to the blog \
+             post commented on, restore it and read the body again; otherwise remove it from \
+             the body. To unlink it anyway, pass --unlink-media"
+        );
+    }
+
+    #[test]
+    fn a_reply_names_the_comment_and_speaks_of_several_media() {
+        let message = comment(
+            &body(json!([trashed_image(), trashed_image()])),
+            CommentWrite::Reply(CommentKind::Inline, "55"),
+        );
+        assert_eq!(
+            message,
+            "Refusing to reply to inline comment 55: the reply's body holds 2 media (an image \
+             and an image) whose attachment Confluence cannot find (one in the trash, deleted, \
+             or on a page you cannot view), read as `id=UNKNOWN_MEDIA_ID`. Confluence would \
+             store them as `UNKNOWN_ATTACHMENT`, broken references that restoring the \
+             attachments would not repair. If the attachments belong to the page or blog post \
+             commented on, restore them and read the body again; otherwise remove them from the \
+             body. To unlink them anyway, pass --unlink-media"
+        );
+    }
+
+    #[test]
+    fn a_comment_edit_is_refused_as_losing_the_reference() {
+        let message = comment(
+            &body(json!([trashed_inline(Some("note.txt"))])),
+            CommentWrite::Edit(CommentKind::Footer, "55"),
+        );
+        assert_eq!(
+            message,
+            "Refusing to edit footer comment 55: the new body holds an inline file named \
+             \"note.txt\" whose attachment Confluence cannot find (one in the trash, deleted, \
+             or on a page you cannot view), read as `id=UNKNOWN_MEDIA_ID`. Confluence would \
+             store it as `UNKNOWN_ATTACHMENT` (or, where the body gives a file name, by that \
+             name alone, as an attachment of the page or blog post commented on), losing its \
+             reference, so restoring the attachment would no longer bring it back. Restore the \
+             attachment and list the comments again, or remove it from the body. To unlink it \
+             anyway, pass --unlink-media"
+        );
+    }
+
+    #[test]
+    fn unlinking_in_a_comment_warns_as_its_write_does() {
+        let body = body(json!([trashed_image()]));
+        let warnings =
+            |write| check_comment_unknown_media(&body, write, OnUnknownMedia::Unlink).unwrap();
+        let new = "Confluence stores an image whose attachment it cannot find as \
+                   `UNKNOWN_ATTACHMENT`, leaving a broken reference";
+        assert_eq!(
+            warnings(CommentWrite::Add(ConfluenceContentType::Page, "1")),
+            [new]
+        );
+        assert_eq!(
+            warnings(CommentWrite::Reply(CommentKind::Footer, "55")),
+            [new]
+        );
+        assert_eq!(
+            warnings(CommentWrite::Edit(CommentKind::Footer, "55")),
+            [
+                "an image whose attachment Confluence cannot find is stored as \
+              `UNKNOWN_ATTACHMENT`, unlinking it for good"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_comment_of_media_confluence_can_find_passes() {
+        let body = body(json!([{"type": "paragraph", "content": [
+            {"type": "mediaInline", "attrs": {"id": "abc", "collection": "contentId-1"}}
+        ]}]));
+        let warnings = check_comment_unknown_media(
+            &body,
+            CommentWrite::Edit(CommentKind::Footer, "55"),
+            OnUnknownMedia::Refuse(None),
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

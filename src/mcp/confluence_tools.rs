@@ -28,7 +28,9 @@ use crate::atlassian::confluence_api::{
     RESTORE_MCP, WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
-use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
+use crate::atlassian::confluence_media::{
+    check_comment_unknown_media, check_unknown_media, BodyWrite, CommentWrite, OnUnknownMedia,
+};
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
@@ -661,6 +663,12 @@ pub struct ConfluenceCommentAddParams {
     /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
+    /// Posts a body holding media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a comment is
+    /// refused. Defaults to `false`.
+    #[serde(default)]
+    pub unlink_media: bool,
 }
 
 /// Parameters for the `confluence_comment_add_inline` tool.
@@ -691,6 +699,12 @@ pub struct ConfluenceCommentAddInlineParams {
     /// Required for ambiguous anchors; rejected if out of range.
     #[serde(default)]
     pub match_index: Option<usize>,
+    /// Posts a body holding media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a comment is
+    /// refused. Defaults to `false`.
+    #[serde(default)]
+    pub unlink_media: bool,
 }
 
 /// Parameters for the `confluence_comment_replies` tool.
@@ -731,6 +745,12 @@ pub struct ConfluenceCommentReplyParams {
     /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
+    /// Posts a body holding media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a reply is
+    /// refused. Defaults to `false`.
+    #[serde(default)]
+    pub unlink_media: bool,
 }
 
 /// Parameters for the `confluence_comment_audit` tool.
@@ -796,6 +816,12 @@ pub struct ConfluenceCommentEditParams {
     /// since; without it, the current body is replaced.
     #[serde(default)]
     pub expected_version: Option<u32>,
+    /// Edits with a body holding media whose attachment Confluence cannot
+    /// find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
+    /// `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is
+    /// refused. Defaults to `false`.
+    #[serde(default)]
+    pub unlink_media: bool,
 }
 
 /// Parameters for the `confluence_comment_delete` tool.
@@ -1762,11 +1788,20 @@ pub async fn list_comment_replies_yaml(
     })
 }
 
-/// Converts a comment body, refusing one Confluence would refuse and
-/// reporting what it will change in the body's links (see [`check_links`]).
-fn comment_body(content: &str) -> Result<ValidatedAdfDocument> {
+/// Converts a comment body that `write` sends, refusing one Confluence would
+/// refuse and reporting what it will change in the body's links (see
+/// [`check_links`]). Media Confluence cannot find is refused too, or warned of
+/// with `unlink_media` (see [`check_comment_unknown_media`]).
+fn comment_body(
+    content: &str,
+    write: CommentWrite<'_>,
+    unlink_media: bool,
+) -> Result<ValidatedAdfDocument> {
     let adf = body_to_validated_adf(content)?;
     check_links(&adf, LinkWrite::Comment)?;
+    for warning in check_comment_unknown_media(&adf, write, on_unknown_media(unlink_media))? {
+        warnings::report(warning);
+    }
     Ok(adf)
 }
 
@@ -1778,8 +1813,10 @@ pub async fn add_comment_result(
     content_type: ConfluenceContentType,
     id: &str,
     content: &str,
+    unlink_media: bool,
 ) -> Result<String> {
-    let adf = comment_body(content)?;
+    let write = CommentWrite::Add(content_type, id);
+    let adf = comment_body(content, write, unlink_media)?;
     let added = api.add_comment_to(content_type, id, &adf).await;
     let comment_id = api
         .hint_content_type(added, content_type, id, BLOG_FLAG_MCP)
@@ -1806,8 +1843,10 @@ pub async fn add_inline_comment_result(
     content: &str,
     anchor_text: &str,
     match_index_1based: Option<usize>,
+    unlink_media: bool,
 ) -> Result<String> {
-    let adf = comment_body(content)?;
+    let write = CommentWrite::Add(content_type, id);
+    let adf = comment_body(content, write, unlink_media)?;
     let added = async {
         let anchor = api
             .resolve_anchor_in(content_type, id, anchor_text, match_index_1based)
@@ -1841,8 +1880,10 @@ pub async fn reply_comment_result(
     comment_id: &str,
     kind: CommentKind,
     content: &str,
+    unlink_media: bool,
 ) -> Result<String> {
-    let adf = comment_body(content)?;
+    let write = CommentWrite::Reply(kind, comment_id);
+    let adf = comment_body(content, write, unlink_media)?;
     let reply = api.add_comment_reply(comment_id, kind, &adf).await?;
     let result = CommentReplyResult {
         ok: true,
@@ -1885,8 +1926,10 @@ pub async fn edit_comment_result(
     kind: CommentKind,
     content: &str,
     expected_version: Option<u32>,
+    unlink_media: bool,
 ) -> Result<String> {
-    let adf = comment_body(content)?;
+    let write = CommentWrite::Edit(kind, comment_id);
+    let adf = comment_body(content, write, unlink_media)?;
     api.update_page_comment(comment_id, kind, &adf, expected_version)
         .await?;
     let result = MutationResult {
@@ -3423,6 +3466,9 @@ impl JiraiyaServer {
     #[tool(
         description = "Post a markdown comment to a Confluence page as a page-level \
                        footer comment (to a blog post with `blog: true`). The content is converted to ADF before posting. \
+                       Media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) \
+                       is refused unless `unlink_media: true`: Confluence would store it as \
+                       `UNKNOWN_ATTACHMENT`, a broken reference. \
                        Supply the body as `content` (inline) OR `content_path` (a filesystem \
                        path the server reads) — not both. \
                        For inline (anchored) comments, use \
@@ -3454,6 +3500,7 @@ impl JiraiyaServer {
             ConfluenceContentType::from_blog_flag(params.blog),
             &params.id,
             &content,
+            params.unlink_media,
         )
         .await
         .map_err(tool_error)?;
@@ -3471,7 +3518,9 @@ impl JiraiyaServer {
                        `anchor_text` must match the on-page text \
                        exactly; if it appears multiple times, pass `match_index` \
                        (1-based) to pick which occurrence. Errors if the anchor \
-                       does not match or `match_index` is out of range. Returns YAML with \
+                       does not match or `match_index` is out of range. Media whose \
+                       attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) is refused \
+                       unless `unlink_media: true`. Returns YAML with \
                        the content's `id` and the new comment's `comment_id`. Mirrors \
                        `jiraiya confluence comment add-inline`.",
         annotations(
@@ -3501,6 +3550,7 @@ impl JiraiyaServer {
             &content,
             &params.anchor_text,
             params.match_index,
+            params.unlink_media,
         )
         .await
         .map_err(tool_error)?;
@@ -3515,7 +3565,10 @@ impl JiraiyaServer {
                        new body replaces the current text; supply it as `content` (inline) OR \
                        `content_path` (a filesystem path the server reads) — not both. Pass \
                        the comment's `version` as `expected_version` to fail instead of \
-                       overwriting a change made since you read it. Returns YAML. Mirrors \
+                       overwriting a change made since you read it. A body holding media \
+                       whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as \
+                       listed while it is in the trash) is refused unless `unlink_media: \
+                       true`, which unlinks it for good. Returns YAML. Mirrors \
                        `jiraiya confluence comment edit`.",
         annotations(
             title = "Edit Confluence comment",
@@ -3544,6 +3597,7 @@ impl JiraiyaServer {
             kind,
             &content,
             params.expected_version,
+            params.unlink_media,
         )
         .await
         .map_err(tool_error)?;
@@ -3650,7 +3704,9 @@ impl JiraiyaServer {
                        `content` (inline) OR `content_path` (a filesystem path the server \
                        reads) — not both. A footer reply to a reply nests under it; an inline \
                        reply to a reply joins the thread's first comment. A reply to a resolved \
-                       inline thread leaves it resolved. Returns YAML with the new comment's `id` (absent, with a note in \
+                       inline thread leaves it resolved. Media whose attachment Confluence cannot find \
+                       (`id=UNKNOWN_MEDIA_ID`) is refused unless `unlink_media: true`. \
+                       Returns YAML with the new comment's `id` (absent, with a note in \
                        `message`, if Confluence did not name it) and the \
                        `parent_comment_id` it was attached to. Mirrors \
                        `jiraiya confluence comment reply`.",
@@ -3675,9 +3731,15 @@ impl JiraiyaServer {
         .map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let yaml = reply_comment_result(&api, &params.comment_id, kind, &content)
-            .await
-            .map_err(tool_error)?;
+        let yaml = reply_comment_result(
+            &api,
+            &params.comment_id,
+            kind,
+            &content,
+            params.unlink_media,
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -7527,7 +7589,7 @@ mod tests {
 
         let document = "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '12345'\ntitle: T\nspace_key: ENG\n---\n\nBody\n";
         let api = phase2d_mock_api(&server);
-        add_comment_result(&api, ConfluenceContentType::Page, "12345", document)
+        add_comment_result(&api, ConfluenceContentType::Page, "12345", document, false)
             .await
             .unwrap();
         add_inline_comment_result(
@@ -7537,10 +7599,11 @@ mod tests {
             document,
             "the anchored phrase",
             None,
+            false,
         )
         .await
         .unwrap();
-        edit_comment_result(&api, "c9", CommentKind::Footer, document, None)
+        edit_comment_result(&api, "c9", CommentKind::Footer, document, None, false)
             .await
             .unwrap();
 
@@ -7602,6 +7665,7 @@ mod tests {
             ConfluenceContentType::Page,
             "12345",
             body,
+            false,
         ))
         .await;
         let (inline, inline_warnings) =
@@ -7612,6 +7676,7 @@ mod tests {
                 body,
                 "the anchored phrase",
                 None,
+                false,
             ))
             .await;
         let (reply, reply_warnings) = crate::atlassian::warnings::collect(reply_comment_result(
@@ -7619,6 +7684,7 @@ mod tests {
             "c1",
             CommentKind::Footer,
             body,
+            false,
         ))
         .await;
         let (edit, edit_warnings) = crate::atlassian::warnings::collect(edit_comment_result(
@@ -7627,6 +7693,7 @@ mod tests {
             CommentKind::Footer,
             body,
             None,
+            false,
         ))
         .await;
         for result in [add, inline, reply, edit] {
@@ -7658,10 +7725,10 @@ mod tests {
         let api = phase2d_mock_api(&server);
         let page = ConfluenceContentType::Page;
         let results = [
-            add_comment_result(&api, page, "12345", CONTROL_JFM).await,
-            add_inline_comment_result(&api, page, "12345", CONTROL_JFM, "x", None).await,
-            reply_comment_result(&api, "c1", CommentKind::Footer, CONTROL_JFM).await,
-            edit_comment_result(&api, "c9", CommentKind::Footer, CONTROL_JFM, None).await,
+            add_comment_result(&api, page, "12345", CONTROL_JFM, false).await,
+            add_inline_comment_result(&api, page, "12345", CONTROL_JFM, "x", None, false).await,
+            reply_comment_result(&api, "c1", CommentKind::Footer, CONTROL_JFM, false).await,
+            edit_comment_result(&api, "c9", CommentKind::Footer, CONTROL_JFM, None, false).await,
         ];
         for result in results {
             assert_control_refusal(&result.unwrap_err());
@@ -11098,6 +11165,7 @@ mod tests {
             ConfluenceContentType::Page,
             "12345",
             "Hello **world**",
+            false,
         )
         .await
         .unwrap();
@@ -11127,6 +11195,7 @@ mod tests {
             ConfluenceContentType::Page,
             "12345",
             "Hello",
+            false,
         )
         .await
         .unwrap();
@@ -11154,6 +11223,7 @@ mod tests {
             ConfluenceContentType::Page,
             "12345",
             bad_jfm,
+            false,
         )
         .await
         .unwrap_err();
@@ -11176,6 +11246,7 @@ mod tests {
             ConfluenceContentType::Page,
             "12345",
             "hello",
+            false,
         )
         .await
         .unwrap_err();
@@ -11224,6 +11295,7 @@ mod tests {
             "r1",
             CommentKind::Inline,
             "Thanks **all**",
+            false,
         )
         .await
         .unwrap();
@@ -11271,6 +11343,7 @@ mod tests {
             "c1",
             CommentKind::Footer,
             "Thanks",
+            false,
         )
         .await
         .unwrap();
@@ -11313,10 +11386,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let yaml =
-            reply_comment_result(&phase2d_mock_api(&server), "c1", CommentKind::Inline, "ok")
-                .await
-                .unwrap();
+        let yaml = reply_comment_result(
+            &phase2d_mock_api(&server),
+            "c1",
+            CommentKind::Inline,
+            "ok",
+            false,
+        )
+        .await
+        .unwrap();
         assert!(
             yaml.contains("The thread stays resolved; `confluence_comment_reopen` on comment c1"),
             "{yaml}"
@@ -11334,6 +11412,7 @@ mod tests {
             "c1",
             CommentKind::Footer,
             bad_jfm,
+            false,
         )
         .await
         .unwrap_err();
@@ -11371,6 +11450,7 @@ mod tests {
             CommentKind::Footer,
             "hi",
             None,
+            false,
         )
         .await
         .unwrap();
@@ -11498,11 +11578,11 @@ mod tests {
         let page = ConfluenceContentType::Page;
         for (result, expected) in [
             (
-                edit_comment_result(&api, "c9", inline, "hi", None).await,
+                edit_comment_result(&api, "c9", inline, "hi", None, false).await,
                 "not an inline comment, so nothing was changed",
             ),
             (
-                reply_comment_result(&api, "c9", inline, "hi").await,
+                reply_comment_result(&api, "c9", inline, "hi", false).await,
                 "not an inline comment, so nothing was posted",
             ),
             (
@@ -11672,6 +11752,7 @@ mod tests {
             "comment body",
             "the anchored phrase",
             None,
+            false,
         )
         .await
         .unwrap();
@@ -11701,6 +11782,7 @@ mod tests {
             "body",
             "the anchored phrase",
             None,
+            false,
         )
         .await
         .unwrap_err();
@@ -11736,6 +11818,7 @@ mod tests {
             "comment body",
             "phrase",
             Some(2),
+            false,
         )
         .await
         .unwrap();
@@ -11754,6 +11837,7 @@ mod tests {
             bad_jfm,
             "anchor",
             None,
+            false,
         )
         .await
         .unwrap_err();
@@ -13645,6 +13729,7 @@ mod tests {
                 kind: "footer".to_string(),
                 content: Some("revised".to_string()),
                 content_path: None,
+                unlink_media: false,
             }))
             .await
             .unwrap();
@@ -15834,11 +15919,11 @@ mod tests {
             .await
             .unwrap();
         assert!(yaml.contains("f1"), "{yaml}");
-        let yaml = add_comment_result(&api, blog, "777", "Hello")
+        let yaml = add_comment_result(&api, blog, "777", "Hello", false)
             .await
             .unwrap();
         assert!(yaml.contains("to blog post 777"), "{yaml}");
-        let yaml = add_inline_comment_result(&api, blog, "777", "Note", "the anchor", None)
+        let yaml = add_inline_comment_result(&api, blog, "777", "Note", "the anchor", None, false)
             .await
             .unwrap();
         assert!(yaml.contains("to blog post 777"), "{yaml}");
@@ -16228,10 +16313,20 @@ mod tests {
                         list_comments_yaml(&api, asked, "777", CommentKindSelector::Inline, 25)
                             .await
                     }
-                    "comment_add" => add_comment_result(&api, asked, "777", "A comment").await,
+                    "comment_add" => {
+                        add_comment_result(&api, asked, "777", "A comment", false).await
+                    }
                     "comment_add_inline" => {
-                        add_inline_comment_result(&api, asked, "777", "A comment", "text", None)
-                            .await
+                        add_inline_comment_result(
+                            &api,
+                            asked,
+                            "777",
+                            "A comment",
+                            "text",
+                            None,
+                            false,
+                        )
+                        .await
                     }
                     _ => list_labels_yaml(&api, asked, "777", 0).await,
                 };
@@ -16704,5 +16799,144 @@ mod tests {
 
         let sent = srv.received_requests().await.unwrap();
         assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    // ── media Confluence cannot find (rust-works/jiraiya#580) ──────
+
+    /// A comment body holding an inline file and an image whose attachments
+    /// are in the trash.
+    const UNKNOWN_MEDIA_COMMENT: &str =
+        "See :media-inline[]{id=UNKNOWN_MEDIA_ID collection=} here.\n\n\
+         ![](){type=file id=UNKNOWN_MEDIA_ID collection=}\n";
+
+    /// A tool call's result and the warnings it reported.
+    type CommentCall = (Result<CallToolResult, McpError>, Vec<String>);
+
+    /// Calls each tool that sends a comment body, in the order add, add
+    /// inline, reply and edit, with [`UNKNOWN_MEDIA_COMMENT`] and the
+    /// parameters of `unlink`.
+    async fn call_comment_body_tools(unlink: serde_json::Value) -> [CommentCall; 4] {
+        fn params<T: serde::de::DeserializeOwned>(
+            mut value: serde_json::Value,
+            unlink: &serde_json::Value,
+        ) -> Parameters<T> {
+            value["content"] = UNKNOWN_MEDIA_COMMENT.into();
+            let object = value.as_object_mut().unwrap();
+            object.extend(unlink.as_object().unwrap().clone());
+            Parameters(serde_json::from_value(value).unwrap())
+        }
+        use crate::atlassian::warnings::collect;
+        use serde_json::json;
+
+        let server = make_server();
+        [
+            collect(server.confluence_comment_add(params(json!({"id": "12345"}), &unlink))).await,
+            collect(server.confluence_comment_add_inline(params(
+                json!({"id": "12345", "anchor_text": "the anchor"}),
+                &unlink,
+            )))
+            .await,
+            collect(server.confluence_comment_reply(params(
+                json!({"comment_id": "555", "kind": "footer"}),
+                &unlink,
+            )))
+            .await,
+            collect(server.confluence_comment_edit(params(
+                json!({"comment_id": "555", "kind": "footer"}),
+                &unlink,
+            )))
+            .await,
+        ]
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn comment_tools_refuse_media_confluence_cannot_find_before_any_request() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        for unlink in [
+            serde_json::json!({}),
+            serde_json::json!({"unlink_media": false}),
+        ] {
+            let starts = [
+                "Refusing to comment on page 12345: the comment's body holds 2 media",
+                "Refusing to comment on page 12345: the comment's body holds 2 media",
+                "Refusing to reply to footer comment 555: the reply's body holds 2 media",
+                "Refusing to edit footer comment 555: the new body holds 2 media",
+            ];
+            for ((result, _), start) in call_comment_body_tools(unlink)
+                .await
+                .into_iter()
+                .zip(starts)
+            {
+                let error = result.unwrap_err().message;
+                assert!(error.contains(start), "{error}");
+                assert!(
+                    error.ends_with("To unlink them anyway, set `unlink_media: true`"),
+                    "{error}"
+                );
+            }
+        }
+        assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn comment_tools_with_unlink_media_send_the_comment_with_a_warning() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mock_page_with_anchor(&srv, "12345", "the anchor").await;
+        comment_get_mock("footer-comments").mount(&srv).await;
+        for (verb, endpoint) in [
+            ("POST", "/wiki/api/v2/footer-comments"),
+            ("POST", "/wiki/api/v2/inline-comments"),
+            ("PUT", "/wiki/api/v2/footer-comments/555"),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method(verb))
+                .and(wiremock::matchers::path(endpoint))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": "c9"})),
+                )
+                .mount(&srv)
+                .await;
+        }
+        let _env = EnvGuard::set(&srv.uri());
+
+        let calls = call_comment_body_tools(serde_json::json!({"unlink_media": true})).await;
+        for (result, warnings) in calls {
+            result.unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("`UNKNOWN_ATTACHMENT`"), "{warnings:?}");
+        }
+        let sent: Vec<(String, String)> = srv
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method != wiremock::http::Method::GET)
+            .map(|r| {
+                let body: serde_json::Value = r.body_json().unwrap();
+                let adf = body["body"]["value"].as_str().unwrap().to_string();
+                (format!("{} {}", r.method, r.url.path()), adf)
+            })
+            .collect();
+        let requests: Vec<&str> = sent.iter().map(|(request, _)| request.as_str()).collect();
+        assert_eq!(
+            requests,
+            [
+                "POST /wiki/api/v2/footer-comments",
+                "POST /wiki/api/v2/inline-comments",
+                "POST /wiki/api/v2/footer-comments",
+                "PUT /wiki/api/v2/footer-comments/555",
+            ]
+        );
+        for (request, adf) in &sent {
+            assert_eq!(
+                adf.matches("UNKNOWN_MEDIA_ID").count(),
+                2,
+                "{request}: {adf}"
+            );
+        }
     }
 }
