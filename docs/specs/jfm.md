@@ -1692,21 +1692,29 @@ the write succeeded (for a list it also appends a junk
 `__confluenceADFMigrationUnsupportedContentInternalExtension__` block to the
 page), and Jira refuses the write with an opaque 400.
 
-| Block                                                             | Where                                                                | Marks it keeps                  |
-|-------------------------------------------------------------------|----------------------------------------------------------------------|---------------------------------|
-| paragraph                                                         | top level, layout column                                             | `align` or `indent`, `fontSize` |
-| paragraph                                                         | table cell or header                                                 | `align`, `fontSize`             |
-| paragraph                                                         | list item, quote, panel, expand, bodied macro                        | `fontSize`                      |
-| heading                                                           | top level, layout column, table cell or header                       | `align` or `indent`             |
-| heading                                                           | panel, expand, bodied macro                                          | none                            |
-| code block                                                        | top level, quote, panel                                              | `breakout`                      |
-| code block                                                        | list item, layout column, expand, table cell or header, bodied macro | none                            |
-| expand                                                            | top level                                                            | `breakout`                      |
-| layout section                                                    | anywhere                                                             | `breakout`                      |
-| list, task list, decision list, quote, rule, panel, nested expand | anywhere                                                             | none                            |
+| Block                                                      | Where                                                                    | Marks it keeps                  |
+|------------------------------------------------------------|--------------------------------------------------------------------------|---------------------------------|
+| paragraph                                                  | top level, layout column                                                 | `align` or `indent`, `fontSize` |
+| paragraph                                                  | table cell or header                                                     | `align`, `fontSize`             |
+| paragraph                                                  | list item, quote, panel, expand, bodied macro                            | `fontSize`                      |
+| heading                                                    | top level, layout column, table cell or header                           | `align` or `indent`             |
+| heading                                                    | panel, expand, bodied macro                                              | none                            |
+| code block                                                 | top level, quote, panel                                                  | `breakout`                      |
+| code block                                                 | list item, layout column, expand, table cell or header, bodied macro     | none                            |
+| expand                                                     | top level                                                                | `breakout`                      |
+| layout section                                             | anywhere                                                                 | `breakout`                      |
+| panel                                                      | top level                                                                | `breakout`                      |
+| panel                                                      | layout column, expand, nested expand, table cell or header, bodied macro | none                            |
+| list, task list, decision list, quote, rule, nested expand | anywhere                                                                 | none                            |
 
 A paragraph or heading takes `align` or `indent`, not both: Confluence answers
 both with a 500.
+
+The Confluence editor puts `{breakout=wide breakoutWidth=760}` on every panel
+it inserts, so a top-level panel takes `breakout` although the pinned schema
+gives a panel no marks: a page holding one writes back as it was read. Jira
+refuses a panel's `breakout` with a 400, as it does a code block's in a quote
+or panel; both are kept here because Confluence stores them.
 
 **An attrs line ends a list.** A list runs until a line that is not one of
 its own items, and a trailing `{…}` line is such a line — so the attrs

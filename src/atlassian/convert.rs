@@ -14305,6 +14305,21 @@ x
         assert!(result.contains("This is informational."));
     }
 
+    /// The Confluence editor puts this mark on every panel it inserts
+    /// (issue rust-works/jiraiya#484).
+    #[test]
+    fn panel_breakout_round_trips() {
+        let md = ":::panel{type=info}\nWide.\n:::\n{breakout=wide breakoutWidth=760}\n";
+        let doc = markdown_to_adf(md).unwrap();
+        assert_eq!(doc.content.len(), 1);
+        assert_eq!(doc.content[0].node_type, "panel");
+        assert_eq!(
+            doc.content[0].marks,
+            Some(vec![AdfMark::breakout("wide", Some(760))])
+        );
+        assert_eq!(adf_to_markdown(&doc).unwrap(), md);
+    }
+
     #[test]
     fn expand_with_title() {
         let md = ":::expand{title=\"Click me\"}\nHidden content.\n:::";
