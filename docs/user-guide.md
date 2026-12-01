@@ -267,7 +267,8 @@ Delete PROJ-123 (Fix login)? [y/N]
   `comment`, `worklog`, `attachment`, `filter` and `sprint delete`,
   `jira link remove` and `link remote delete`, and `confluence comment` and
   `attachment delete` read the item; `confluence comment delete` also refuses
-  a comment of the other `--kind`. `jira bulk delete` with keys looks them up
+  a comment of the other `--kind`, and
+  [one that has replies](#comments-1). `jira bulk delete` with keys looks them up
   and names any that do not exist. `confluence label remove` reads the labels
   and leaves out, naming them, those not on the page; `confluence watcher
   remove` and `confluence restriction revoke` read whether the watch or the
@@ -278,7 +279,7 @@ Delete PROJ-123 (Fix login)? [y/N]
   except the status read that stops a delete of what is already in the trash:
   `confluence delete` and `blog delete` always make it, and `confluence
   attachment delete` makes it without `--purge` (on Server and Data Center,
-  with it too).
+  with it too). `confluence comment delete` makes all its checks either way.
   Dry runs of `jira write`, `confluence write` and `confluence comment
   reanchor` read from the site where there is something to check. So do dry
   runs of `jira move`, `jira bulk transition`, `jira bulk edit` and
@@ -2293,12 +2294,14 @@ jiraiya confluence comment replies 555 --kind inline
 jiraiya confluence comment reply 555 answer.md --kind inline
 jiraiya confluence comment edit 555 revised.md --kind footer
 jiraiya confluence comment delete 555 --kind footer
+jiraiya confluence comment delete 555 --kind footer --orphan-replies   # it has replies
 jiraiya confluence comment resolve 555                     # inline comments
 jiraiya confluence comment reopen 555
 ```
 
 - `list` shows each comment's ID, kind and resolution status. `edit`, `delete`,
-  `replies` and `reply` need the `--kind`.
+  `replies` and `reply` need the `--kind`, and refuse a comment of the other
+  kind, saying which it is, before changing anything.
 - `add`, `add-inline` and `reply` print the new comment's ID. If Confluence's
   response does not name it, the comment was still made: the command succeeds
   and says so, so do not retry it.
@@ -2307,22 +2310,32 @@ jiraiya confluence comment reopen 555
   reply's own replies costs a request per reply, so the walk stops at
   `--limit`, and `--max-depth 1` lists direct replies only. Inline replies all
   join the thread's first comment, so an inline thread has one level.
-- `reply` refuses a comment that is not of the `--kind` given before posting
-  anything. A footer reply to a reply nests under it, while an inline reply to
-  a reply joins the thread's first comment. A reply to a resolved inline thread
-  leaves it resolved; `reopen` reopens it. When the thread's first comment
-  cannot be read, the reply is still posted and the output says the thread's
-  status is unknown.
+- A footer reply to a reply nests under it, while an inline reply to a reply
+  joins the thread's first comment. A reply to a resolved inline thread leaves
+  it resolved; `reopen` reopens it. When the thread's first comment cannot be
+  read, the reply is still posted and the output says the thread's status is
+  unknown.
+- `delete` is permanent: comments do not go to the trash. It refuses a comment
+  that has replies, naming them, unless `--orphan-replies` is given; `--force`
+  and `--dry-run` do not lift this. Confluence does not delete the replies of a
+  footer comment with it: they become top-level comments, with a new creation
+  time. What happens to the replies of an inline comment, of a footer reply, or
+  on Server and Data Center is less certain: they may be deleted too, or left
+  outside the thread. With `--orphan-replies` the question and `--dry-run` say
+  so, and a `--force` delete warns of it. A reply posted while the command runs
+  can be missed.
 - `add-inline` anchors to exact text on the page. If the text appears more than
   once, choose with `--match-index` (counting from 1). Text in code blocks does
   not count.
-- `resolve` and `reopen` work on the comment that starts a thread, not on a
-  reply.
+- `resolve` and `reopen` work on the comment that starts an inline thread: a
+  reply or a footer comment is refused.
 - `edit --expected-version N` fails if the comment changed since you read that
   version (shown by `comment list -o yaml`).
 
 Edits to a page can leave an inline comment's anchor behind. `audit` reports
-anchors that drifted, and `reanchor` moves one (`--blog` for a blog post's):
+anchors that drifted, and `reanchor` moves one (`--blog` for a blog post's).
+Given a footer comment, a reply or a comment on another page, `reanchor` says
+which it is and changes nothing:
 
 ```bash
 jiraiya confluence comment audit 12345678
@@ -2560,9 +2573,10 @@ Some of them answer differently there, because the v1 API does:
   `blog delete`, `attachment delete` and `comment delete` first read the ID
   and refuse it, with nothing deleted, when it names another type, when the
   server does not say its type, or (for `comment delete`) when it names a
-  comment of the other `--kind`. `--purge` sends a
-  second request, `DELETE ...?status=trashed`, which purges the item from the
-  trash. `--draft` (discarding a draft) is refused.
+  comment of the other `--kind`. `comment delete` also lists the comment's
+  replies, and refuses it without `--orphan-replies` when it has any.
+  `--purge` sends a second request, `DELETE ...?status=trashed`, which purges
+  the item from the trash. `--draft` (discarding a draft) is refused.
 - **Attachments.** One v1 listing serves pages and blog posts alike, and the
   download link is resolved under the instance URL, context path included.
 
