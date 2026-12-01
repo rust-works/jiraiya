@@ -429,9 +429,10 @@ and with a new title the stored body is sent as it was read. When there is
 nothing to write, none of the checks of a write apply, so the edit is not
 refused for the editor's draft, for media Confluence cannot find or for a
 version published while the editor was open. The frontmatter is still checked.
-An edit has no `--allow-unchanged`: to write an unchanged version, read the
-content and write it with `confluence write --allow-unchanged` (`blog write`
-for a blog post).
+An edit has no `--allow-unchanged`. To write an unchanged version, write the
+body back as ADF, which does not convert it through JFM: `confluence read ID
+--format adf --out-file body.json`, then `confluence write ID body.json
+--format adf --allow-unchanged` (`blog read` and `blog write` for a blog post).
 
 #### Older Versions
 
