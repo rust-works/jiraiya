@@ -39,7 +39,7 @@ use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_media::{check_unknown_media, OnUnknownMedia};
+use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{
     CommentKind, ConfluenceComment, ConfluenceContentType, PageStatus, VersionRestore,
 };
@@ -238,7 +238,13 @@ pub async fn reanchor_inline_comment(
     PageStatus::of_content(content_type, page_id, status.as_deref())?;
     // Writing the body back would unlink media whose attachment Confluence
     // cannot find, which moving a comment is no reason to do.
-    check_unknown_media(&doc, content_type, page_id, OnUnknownMedia::Refuse(None))?;
+    check_unknown_media(
+        &doc,
+        BodyWrite::Reanchor,
+        content_type,
+        page_id,
+        OnUnknownMedia::Refuse(None),
+    )?;
 
     let previous_runs = collect_annotation_runs(&doc, &marker);
     let previous_anchored_text = if previous_runs.is_empty() {

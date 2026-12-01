@@ -21,6 +21,7 @@ use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::blog_date;
 use crate::atlassian::client::{AtlassianClient, AuthService};
 use crate::atlassian::confluence_deployment::ConfluenceServerDcGap as Gap;
+use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_task::{
     date_bound_millis, BoundEnd, ConfluenceTask, ConfluenceTaskEntry, TaskFilter, TaskPage,
     TaskQuery, TaskStatus, TaskStatusChange,
@@ -3054,6 +3055,26 @@ impl ConfluenceApi {
                 .into())
             }
         }
+        let body = draft
+            .body
+            .and_then(|body| body.atlas_doc_format)
+            .map(|adf| adf.value)
+            .with_context(|| format!("Confluence returned no body for draft {id}"))?;
+        // The body goes back as read, so media Confluence could not find in
+        // it would be unlinked. One that cannot be parsed is sent unchecked,
+        // as before.
+        if let Ok(adf) = AdfDocument::from_json_str(&body) {
+            check_unknown_media(
+                &adf,
+                BodyWrite::Publish,
+                content_type,
+                id,
+                OnUnknownMedia::Refuse(Some(
+                    "write the draft with `--unlink-media` (`unlink_media: true` over MCP) first, \
+                     which keeps it a draft, then publish it",
+                )),
+            )?;
+        }
         let scope = match content_type {
             ConfluenceContentType::Page => TitleScope::Pages,
             ConfluenceContentType::BlogPost => {
@@ -3070,12 +3091,6 @@ impl ConfluenceApi {
                 "Give the draft a free title first (a write keeps it a draft)",
             )
             .await?;
-        let body = draft
-            .body
-            .and_then(|body| body.atlas_doc_format)
-            .map(|adf| adf.value)
-            .with_context(|| format!("Confluence returned no body for draft {id}"))?;
-
         // A draft has only version 1 until it is published.
         Ok(PageUpdate {
             content_type,

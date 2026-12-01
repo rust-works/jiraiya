@@ -370,7 +370,17 @@ media from the document. `--unlink-media` (`unlink_media: true` over MCP)
 writes it anyway, with a warning. `confluence edit` has no such flag: quit,
 and write the kept document with `confluence write --unlink-media`.
 `confluence comment reanchor` refuses such a page too, as it writes its body
-back.
+back, and so does publishing a draft (`confluence publish`, `confluence blog
+publish` and their MCP tools), which sends the draft's body as read: write the
+draft with `--unlink-media` first (it stays a draft) to publish it without the
+media.
+
+A raw ADF body (`--format adf`) is checked the same way. Confluence's ADF gives
+an inline file whose attachment it cannot find a `__fileName`, and Confluence
+keeps that name when the node is written back, but as an attachment of the page
+written: the ADF does not say which page the attachment is on, so a reference
+to another page's attachment would point at this page instead. Such a node is
+refused too.
 
 #### Inline Comments
 

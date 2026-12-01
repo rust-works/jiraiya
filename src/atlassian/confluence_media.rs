@@ -32,6 +32,42 @@ pub enum OnUnknownMedia {
     Unlink,
 }
 
+/// What sends a body back to Confluence, which says what to do instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyWrite {
+    /// A write of a document (`write`, `edit`, the MCP write tools).
+    Document,
+    /// The publish of a draft, which sends its body as read.
+    Publish,
+    /// The move of an inline comment, which writes the body back with the
+    /// comment's mark moved.
+    Reanchor,
+}
+
+impl BodyWrite {
+    /// The verb of the refusal.
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Publish => "publish",
+            Self::Document | Self::Reanchor => "write",
+        }
+    }
+
+    /// What to do instead, given the words for the attachment(s) and the
+    /// media, and the noun of the content.
+    fn remedy(self, attachment: &str, it: &str, noun: &str) -> String {
+        match self {
+            Self::Document => {
+                format!(
+                    "Restore {attachment} and read the {noun} again, or remove {it} from the body"
+                )
+            }
+            Self::Publish => format!("Restore {attachment} first, or remove {it} from the draft"),
+            Self::Reanchor => format!("Restore {attachment} first, or remove {it} from the {noun}"),
+        }
+    }
+}
+
 /// A media node of a body that names no attachment Confluence can find.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UnknownMedia {
@@ -54,19 +90,18 @@ impl UnknownMedia {
 /// `parent` is the type of the node holding them.
 fn collect(nodes: &[AdfNode], parent: &str, out: &mut Vec<UnknownMedia>) {
     for node in nodes {
+        let attrs = node.attrs.as_ref();
+        let text = |key: &str| attrs.and_then(|a| a.get(key)).and_then(Value::as_str);
+        // A `mediaSingle` shows an image, unless its file says it is not one.
+        let image = text("__fileMimeType").is_none_or(|mime| mime.starts_with("image/"));
         let kind = match (node.node_type.as_str(), parent) {
             ("mediaInline", _) => Some("an inline file"),
-            ("media", "mediaSingle") => Some("an image"),
+            ("media", "mediaSingle") if image => Some("an image"),
             ("media", _) => Some("a file"),
             _ => None,
         };
-        let attrs = node.attrs.as_ref();
-        if let Some(kind) = kind.filter(|_| {
-            attrs.and_then(|a| a.get("id")).and_then(Value::as_str) == Some(UNKNOWN_MEDIA_ID)
-        }) {
-            let name = attrs
-                .and_then(|a| a.get("__fileName"))
-                .and_then(Value::as_str)
+        if let Some(kind) = kind.filter(|_| text("id") == Some(UNKNOWN_MEDIA_ID)) {
+            let name = text("__fileName")
                 .filter(|name| !name.is_empty())
                 .map(ToString::to_string);
             out.push(UnknownMedia { kind, name });
@@ -88,15 +123,22 @@ fn describe(media: &[UnknownMedia]) -> String {
     }
 }
 
-/// Checks a write of `body` to the page or blog post `id` for media whose
-/// attachment Confluence cannot find (see the [module docs](self)).
+/// Checks `body`, which `write` sends to the page or blog post `id`, for
+/// media whose attachment Confluence cannot find (see the
+/// [module docs](self)).
 ///
 /// Each such node would be stored as `UNKNOWN_ATTACHMENT`, losing the
 /// reference it holds, so the write is refused unless `on_unknown` allows it,
 /// in which case a warning naming the media is returned. Needs no request, so
 /// callers run it before making any.
+///
+/// A node that still carries Confluence's `__fileName` (as in ADF read raw)
+/// is refused too: Confluence would keep only the name, as an attachment of
+/// the page written, which points a reference to another page's attachment at
+/// this one's.
 pub fn check_unknown_media(
     body: &AdfDocument,
+    write: BodyWrite,
     content_type: ConfluenceContentType,
     id: &str,
     on_unknown: OnUnknownMedia,
@@ -112,23 +154,32 @@ pub fn check_unknown_media(
     } else {
         ("them", "their references", "are", "the attachments")
     };
+    let by_name = if media.iter().any(|m| m.name.is_some()) {
+        format!(
+            " (or, where the body gives a file name, by that name alone, as an attachment of \
+             this {content_type})"
+        )
+    } else {
+        String::new()
+    };
     match on_unknown {
         OnUnknownMedia::Refuse(hint) => {
             let hint = hint
                 .map(|hint| format!(". To unlink {it} anyway, {hint}"))
                 .unwrap_or_default();
             bail!(
-                "Refusing to write {content_type} {id}: its body holds {listed} whose attachment \
+                "Refusing to {verb} {content_type} {id}: its body holds {listed} whose attachment \
                  Confluence cannot find (one in the trash, deleted, or on a page you cannot \
                  view), read as `id={UNKNOWN_MEDIA_ID}`. Confluence would store {it} as \
-                 `UNKNOWN_ATTACHMENT`, losing {its}, so restoring {attachment} would no longer \
-                 bring {it} back. Restore {attachment} and read the {content_type} again, or \
-                 remove {it} from the body{hint}"
+                 `UNKNOWN_ATTACHMENT`{by_name}, losing {its}, so restoring {attachment} would \
+                 no longer bring {it} back. {remedy}{hint}",
+                verb = write.verb(),
+                remedy = write.remedy(attachment, it, content_type.noun()),
             )
         }
         OnUnknownMedia::Unlink => Ok(vec![format!(
             "{listed} whose attachment Confluence cannot find {is} stored as \
-             `UNKNOWN_ATTACHMENT`, unlinking {it} for good"
+             `UNKNOWN_ATTACHMENT`{by_name}, unlinking {it} for good"
         )]),
     }
 }
@@ -169,6 +220,7 @@ mod tests {
     fn refusal(body: &AdfDocument, hint: Option<&'static str>) -> String {
         check_unknown_media(
             body,
+            BodyWrite::Document,
             ConfluenceContentType::Page,
             "12345",
             OnUnknownMedia::Refuse(hint),
@@ -194,9 +246,14 @@ mod tests {
             {"type": "paragraph", "content": [{"type": "text", "text": UNKNOWN_MEDIA_ID}]}
         ]));
         for on_unknown in [OnUnknownMedia::Refuse(None), OnUnknownMedia::Unlink] {
-            let warnings =
-                check_unknown_media(&body, ConfluenceContentType::Page, "12345", on_unknown)
-                    .unwrap();
+            let warnings = check_unknown_media(
+                &body,
+                BodyWrite::Document,
+                ConfluenceContentType::Page,
+                "12345",
+                on_unknown,
+            )
+            .unwrap();
             assert!(warnings.is_empty(), "{warnings:?}");
         }
     }
@@ -212,7 +269,8 @@ mod tests {
             "Refusing to write page 12345: its body holds an inline file named \"note.txt\" \
              whose attachment Confluence cannot find (one in the trash, deleted, or on a page \
              you cannot view), read as `id=UNKNOWN_MEDIA_ID`. Confluence would store it as \
-             `UNKNOWN_ATTACHMENT`, losing its reference, so restoring the attachment would no \
+             `UNKNOWN_ATTACHMENT` (or, where the body gives a file name, by that name alone, as \
+             an attachment of this page), losing its reference, so restoring the attachment would no \
              longer bring it back. Restore the attachment and read the page again, or remove it \
              from the body. To unlink it anyway, pass --unlink-media"
         );
@@ -266,6 +324,7 @@ mod tests {
     fn a_blog_post_is_named_as_one() {
         let message = check_unknown_media(
             &body(json!([trashed_image()])),
+            BodyWrite::Document,
             ConfluenceContentType::BlogPost,
             "777",
             OnUnknownMedia::Refuse(None),
@@ -283,6 +342,7 @@ mod tests {
     fn unlinking_warns_of_each_medium() {
         let one = check_unknown_media(
             &body(json!([trashed_image()])),
+            BodyWrite::Document,
             ConfluenceContentType::Page,
             "12345",
             OnUnknownMedia::Unlink,
@@ -297,6 +357,7 @@ mod tests {
         );
         let two = check_unknown_media(
             &body(json!([trashed_inline(Some("a.txt")), trashed_image()])),
+            BodyWrite::Document,
             ConfluenceContentType::Page,
             "12345",
             OnUnknownMedia::Unlink,
@@ -305,8 +366,55 @@ mod tests {
         assert_eq!(
             two,
             ["2 media (an inline file named \"a.txt\" and an image) whose attachment Confluence \
-              cannot find are stored as `UNKNOWN_ATTACHMENT`, unlinking them for good"]
+              cannot find are stored as `UNKNOWN_ATTACHMENT` (or, where the body gives a file \
+              name, by that name alone, as an attachment of this page), unlinking them for good"]
         );
+    }
+
+    #[test]
+    fn a_publish_and_a_reanchor_say_what_to_do_instead() {
+        let body = body(json!([trashed_image()]));
+        let message = |write| {
+            check_unknown_media(
+                &body,
+                write,
+                ConfluenceContentType::Page,
+                "12345",
+                OnUnknownMedia::Refuse(None),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        let publish = message(BodyWrite::Publish);
+        assert!(
+            publish.starts_with("Refusing to publish page 12345:"),
+            "{publish}"
+        );
+        assert!(
+            publish.ends_with("Restore the attachment first, or remove it from the draft"),
+            "{publish}"
+        );
+        let reanchor = message(BodyWrite::Reanchor);
+        assert!(
+            reanchor.starts_with("Refusing to write page 12345:"),
+            "{reanchor}"
+        );
+        assert!(
+            reanchor.ends_with("Restore the attachment first, or remove it from the page"),
+            "{reanchor}"
+        );
+    }
+
+    #[test]
+    fn a_single_media_that_is_not_an_image_is_a_file() {
+        let video = body(json!([
+            {"type": "mediaSingle", "content": [
+                {"type": "media", "attrs": {"type": "file", "id": UNKNOWN_MEDIA_ID,
+                    "collection": "", "__fileMimeType": "video/mp4"}}
+            ]}
+        ]));
+        let message = refusal(&video, None);
+        assert!(message.contains("its body holds a file whose"), "{message}");
     }
 
     #[test]

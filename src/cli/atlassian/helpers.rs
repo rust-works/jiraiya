@@ -14,7 +14,7 @@ use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, EDIT_CLI};
-use crate::atlassian::confluence_media::{check_unknown_media, OnUnknownMedia};
+use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -721,6 +721,7 @@ async fn apply_page_edit(
     };
     check_unknown_media(
         &validated,
+        BodyWrite::Document,
         content_type,
         id,
         OnUnknownMedia::Refuse(Some(media_hint)),

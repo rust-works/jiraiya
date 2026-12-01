@@ -27,7 +27,7 @@ use crate::atlassian::confluence_api::{
     WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
-use crate::atlassian::confluence_media::{check_unknown_media, OnUnknownMedia};
+use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
@@ -2724,7 +2724,10 @@ impl JiraiyaServer {
                        in the Confluence editor after checking them there, as a change made \
                        through the API can leave the editor's draft out of date. A trashed or \
                        archived page is refused too, and so is a draft whose title another \
-                       current or archived page of the space holds. Set `dry_run: true` to read \
+                       current or archived page of the space holds, and so is one holding media \
+                       whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which \
+                       publishing would unlink: write it with `unlink_media: true` first to \
+                       unlink them. Set `dry_run: true` to read \
                        the page, check its title and return the request that would be sent \
                        (method, path, body) without publishing. Mirrors \
                        `jiraiya confluence publish --force` (and \
@@ -3598,7 +3601,9 @@ impl JiraiyaServer {
                        `match_index` (1-based) disambiguates when the text occurs more than once. \
                        The anchor may span multiple runs (e.g. a phrase split by bold) but not a \
                        block boundary. Operates entirely on ADF — it never round-trips through JFM, \
-                       which would discard the annotation marks. Set `dry_run: true` to validate \
+                       which would discard the annotation marks. A body holding media whose \
+                       attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) is refused, as \
+                       writing it back would unlink them. Set `dry_run: true` to validate \
                        and preview the move without writing. Mirrors \
                        `jiraiya confluence comment reanchor`.",
         annotations(
@@ -4837,7 +4842,13 @@ pub(super) async fn write_content(
     } else {
         OnUnknownMedia::Refuse(Some("set `unlink_media: true`"))
     };
-    let media_warnings = check_unknown_media(&content.adf, content_type, id, on_unknown_media)?;
+    let media_warnings = check_unknown_media(
+        &content.adf,
+        BodyWrite::Document,
+        content_type,
+        id,
+        on_unknown_media,
+    )?;
 
     let (client, instance_url) = match create_client() {
         Ok(client) => client,
@@ -14295,6 +14306,52 @@ mod tests {
         assert!(!restored.is_error.unwrap_or(false));
         assert_eq!(received_with(&drafts, "PUT").await.len(), 1);
         assert_eq!(received_with(&server, "POST").await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_publish_refuses_a_draft_with_media_confluence_cannot_find() {
+        use wiremock::matchers::{method, path};
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "mediaInline", "attrs": {"id": "UNKNOWN_MEDIA_ID", "collection": "",
+                    "__fileName": "notes.txt"}}]}]});
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Plan", "status": "draft", "spaceId": "1",
+                    "version": {"number": 1},
+                    "body": {"atlas_doc_format": {"value": body.to_string()}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+        for dry_run in [false, true] {
+            let err = make_server()
+                .confluence_publish(Parameters(ConfluencePublishParams {
+                    id: "12345".to_string(),
+                    dry_run,
+                }))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message.starts_with(
+                    "Refusing to publish page 12345: its body holds an inline file named \
+                     \"notes.txt\""
+                ),
+                "{}",
+                err.message
+            );
+            assert!(
+                err.message.contains("`unlink_media: true` over MCP"),
+                "{}",
+                err.message
+            );
+        }
+        assert!(received_with(&server, "PUT").await.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
