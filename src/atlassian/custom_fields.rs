@@ -3733,16 +3733,15 @@ content:
 
     #[test]
     fn only_a_whole_number_stands_for_text() {
+        let number =
+            |written: &str| serde_norway::from_str::<serde_norway::Number>(written).unwrap();
         for (written, text) in [
             ("0", "0"),
             ("10200", "10200"),
             ("-1", "-1"),
             ("18446744073709551615", "18446744073709551615"),
         ] {
-            let serde_norway::Value::Number(number) = parsed(written) else {
-                panic!("{written} is not a number");
-            };
-            assert_eq!(number_as_text(&number, "F").unwrap(), text);
+            assert_eq!(number_as_text(&number(written), "F").unwrap(), text);
         }
         for (written, read_as) in [
             ("2.10", "2.1"),
@@ -3752,10 +3751,9 @@ content:
             (".inf", ".inf"),
             (".nan", ".nan"),
         ] {
-            let serde_norway::Value::Number(number) = parsed(written) else {
-                panic!("{written} is not a number");
-            };
-            let err = number_as_text(&number, "F").unwrap_err().to_string();
+            let err = number_as_text(&number(written), "F")
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.starts_with(&format!(
                     "the number {read_as} for field 'F' must be written in quotes"
