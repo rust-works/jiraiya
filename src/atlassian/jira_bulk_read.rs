@@ -1,0 +1,1085 @@
+//! Reading several Jira issues, or their changelogs, in a few requests:
+//! `POST /rest/api/3/issue/bulkfetch` and `POST /rest/api/3/changelog/bulkfetch`.
+//!
+//! Both are Jira Cloud endpoints. Under a personal access token (Server or
+//! Data Center) both reads are refused before anything is sent.
+//!
+//! `issue/bulkfetch` takes up to [`BULK_FETCH_ISSUES_MAX`] issue keys or IDs
+//! in every request shape, so a longer list is split. It answers with the
+//! issues in ascending ID order. A key that does not exist, or that the
+//! caller cannot see, is left out without an error, so each key asked for is
+//! matched to the issue returned for it (see `match_requested`). Jira also
+//! finds an issue whose key differs in case or that has moved, and returns it
+//! under its current key.
+//!
+//! Observed on a Cloud site, where `changelog/bulkfetch` differs from its
+//! published schema:
+//!
+//! - Each issue's changes are named by issue ID only, so the keys are first
+//!   mapped to IDs with `issue/bulkfetch`.
+//! - `created` is epoch milliseconds, not the declared `date-time` string.
+//! - An issue's changes come newest first, though the documentation says
+//!   oldest first.
+//! - Pages hold fewer changes than `maxResults`, and consecutive pages can
+//!   repeat a change. So every page is read, changes are deduplicated by ID,
+//!   and each issue's changes are sorted oldest first here.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+
+use crate::atlassian::client::{changelog_entry, AtlassianClient};
+use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_types::{
+    FieldSelection, JiraChangelogEntry, JiraChangelogEntryResponse, JiraChangelogItemResponse,
+    JiraCommentAuthor, JiraIssue, JiraIssueEnvelope,
+};
+
+/// The most issue keys or IDs one `issue/bulkfetch` request takes whatever
+/// the fields asked for. (Jira takes up to 1000 only for some field lists.)
+pub const BULK_FETCH_ISSUES_MAX: usize = 100;
+
+/// The most issue keys or IDs one `changelog/bulkfetch` request takes.
+pub const BULK_FETCH_CHANGELOGS_MAX: usize = 1000;
+
+/// The changes asked for per `changelog/bulkfetch` page (Jira's default).
+const CHANGELOG_PAGE_SIZE: u32 = 1000;
+
+/// Why a key asked for has no issue in a bulk read.
+pub const NOT_RETURNED: &str =
+    "Jira returned no issue for this key: it does not exist, or you do not have permission to \
+     see it";
+
+/// What a bulk read found for one issue key.
+#[derive(Debug, Clone)]
+pub enum BulkOutcome<T> {
+    /// What was read.
+    Read(T),
+    /// Why nothing was read.
+    Failed(String),
+}
+
+/// One issue of a bulk read.
+#[derive(Debug, Clone)]
+pub struct BulkEntry<T> {
+    /// The issue's key when it was read. Otherwise the key or ID asked for,
+    /// or, for an issue Jira reported a failure for without one being asked
+    /// for by that ID, its issue ID.
+    pub key: String,
+    /// What was read, or why not.
+    pub outcome: BulkOutcome<T>,
+}
+
+impl<T> BulkEntry<T> {
+    fn read(key: String, value: T) -> Self {
+        Self {
+            key,
+            outcome: BulkOutcome::Read(value),
+        }
+    }
+
+    fn failed(key: String, error: String) -> Self {
+        Self {
+            key,
+            outcome: BulkOutcome::Failed(error),
+        }
+    }
+}
+
+// ── wire types ─────────────────────────────────────────────────────────────
+
+/// `issue/bulkfetch`'s response. `names` is for every issue at once.
+#[derive(Deserialize)]
+struct BulkIssuesResponse {
+    #[serde(default)]
+    issues: Vec<JiraIssueEnvelope>,
+    #[serde(rename = "issueErrors", default)]
+    issue_errors: Vec<BulkIssueError>,
+    #[serde(default)]
+    names: std::collections::BTreeMap<String, String>,
+}
+
+/// An issue `issue/bulkfetch` could not return, by issue ID.
+#[derive(Deserialize)]
+struct BulkIssueError {
+    #[serde(default)]
+    id: String,
+    #[serde(rename = "errorMessage", default)]
+    error_message: String,
+}
+
+/// A page of `changelog/bulkfetch`.
+#[derive(Deserialize)]
+struct BulkChangelogPage {
+    #[serde(rename = "issueChangeLogs", default)]
+    issue_change_logs: Vec<BulkIssueChangelog>,
+    #[serde(rename = "nextPageToken", default)]
+    next_page_token: Option<String>,
+}
+
+/// One issue's changes on a page, named by issue ID.
+#[derive(Deserialize)]
+struct BulkIssueChangelog {
+    #[serde(rename = "issueId")]
+    issue_id: String,
+    #[serde(rename = "changeHistories", default)]
+    change_histories: Vec<BulkChange>,
+}
+
+/// One change. `created` is epoch milliseconds in practice; a string is
+/// accepted too, as the schema declares one.
+#[derive(Deserialize)]
+struct BulkChange {
+    id: String,
+    #[serde(default)]
+    author: Option<JiraCommentAuthor>,
+    #[serde(default)]
+    created: Option<serde_json::Value>,
+    #[serde(default)]
+    items: Vec<JiraChangelogItemResponse>,
+}
+
+impl BulkChange {
+    /// The time of the change in epoch milliseconds, when Jira gave it so.
+    fn created_millis(&self) -> Option<i64> {
+        self.created.as_ref().and_then(serde_json::Value::as_i64)
+    }
+
+    /// Orders an issue's changes oldest first: by time, then by ID.
+    fn order_key(&self) -> (Option<i64>, u64, String) {
+        (
+            self.created_millis(),
+            self.id.parse().unwrap_or(u64::MAX),
+            self.id.clone(),
+        )
+    }
+
+    /// The change as the CLI and MCP report it, its time as RFC 3339 in UTC.
+    fn into_entry(self) -> JiraChangelogEntry {
+        let created = match self.created {
+            Some(serde_json::Value::Number(n)) => n
+                .as_i64()
+                .and_then(|millis| jiff::Timestamp::from_millisecond(millis).ok())
+                .map(crate::utils::time::rfc3339_millis),
+            Some(serde_json::Value::String(s)) => Some(s),
+            _ => None,
+        };
+        changelog_entry(JiraChangelogEntryResponse {
+            id: self.id,
+            author: self.author,
+            created,
+            items: self.items,
+        })
+    }
+}
+
+// ── matching keys to issues ────────────────────────────────────────────────
+
+/// An issue `issue/bulkfetch` returned: its ID, its key and what was read.
+struct Fetched<T> {
+    id: String,
+    key: String,
+    value: T,
+}
+
+/// Matches the keys or IDs asked for to the issues and errors Jira returned
+/// for them, one entry per identifier in the order asked.
+///
+/// An identifier matches an issue with that key in any case, or with that ID.
+/// An unmatched one matches an error for that issue ID. Jira also returns an
+/// issue that has moved under its new key. So when exactly one identifier is
+/// unmatched and exactly one issue or error is left over, the two are paired.
+/// Otherwise each unmatched identifier fails with [`NOT_RETURNED`] (saying
+/// what else came back), and the leftovers follow the requested entries.
+fn match_requested<T: Clone>(
+    requested: &[String],
+    fetched: Vec<Fetched<T>>,
+    errors: Vec<BulkIssueError>,
+) -> Vec<BulkEntry<T>> {
+    let mut used_issues = vec![false; fetched.len()];
+    let mut used_errors = vec![false; errors.len()];
+    let mut entries: Vec<Option<BulkEntry<T>>> = requested
+        .iter()
+        .map(|wanted| {
+            if let Some(i) = fetched
+                .iter()
+                .position(|f| f.key.eq_ignore_ascii_case(wanted) || f.id == *wanted)
+            {
+                used_issues[i] = true;
+                let issue = &fetched[i];
+                return Some(BulkEntry::read(issue.key.clone(), issue.value.clone()));
+            }
+            let i = errors.iter().position(|e| e.id == *wanted)?;
+            used_errors[i] = true;
+            Some(BulkEntry::failed(
+                wanted.clone(),
+                errors[i].error_message.clone(),
+            ))
+        })
+        .collect();
+
+    let mut leftovers: Vec<BulkEntry<T>> = fetched
+        .into_iter()
+        .zip(&used_issues)
+        .filter(|(_, used)| !**used)
+        .map(|(f, _)| BulkEntry::read(f.key, f.value))
+        .collect();
+    leftovers.extend(
+        errors
+            .into_iter()
+            .zip(&used_errors)
+            .filter(|(_, used)| !**used)
+            .map(|(e, _)| BulkEntry::failed(e.id, e.error_message)),
+    );
+
+    let unmatched: Vec<usize> = (0..entries.len())
+        .filter(|&i| entries[i].is_none())
+        .collect();
+    if let ([slot], [_]) = (unmatched.as_slice(), leftovers.as_slice()) {
+        let mut entry = leftovers.remove(0);
+        if let BulkOutcome::Failed(error) = &entry.outcome {
+            entry = BulkEntry::failed(
+                requested[*slot].clone(),
+                format!("{error} (issue ID {})", entry.key),
+            );
+        }
+        entries[*slot] = Some(entry);
+    }
+
+    let reason = if leftovers.is_empty() {
+        NOT_RETURNED.to_string()
+    } else {
+        let others: Vec<&str> = leftovers.iter().map(|e| e.key.as_str()).collect();
+        format!(
+            "{NOT_RETURNED}. Jira also returned {} that no key asked for ({}), one of which may \
+             be this issue under a new key",
+            plural(others.len(), "issue"),
+            others.join(", ")
+        )
+    };
+    let mut result: Vec<BulkEntry<T>> = entries
+        .into_iter()
+        .zip(requested)
+        .map(|(entry, wanted)| {
+            entry.unwrap_or_else(|| BulkEntry::failed(wanted.clone(), reason.clone()))
+        })
+        .collect();
+    result.extend(leftovers);
+    result
+}
+
+/// `n` and `noun`, with an `s` unless `n` is 1.
+fn plural(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
+// ── client methods ─────────────────────────────────────────────────────────
+
+impl AtlassianClient {
+    /// Reads the issues `keys` names (keys or IDs) with the fields of
+    /// `selection`, as [`Self::get_issue_with_fields`] reads one, in
+    /// requests of up to [`BULK_FETCH_ISSUES_MAX`] keys.
+    ///
+    /// Returns one entry per key, in the order given, each the issue (under
+    /// its own key) or why it could not be read; see `match_requested` for
+    /// keys that differ from the issue's.
+    ///
+    /// # Errors
+    ///
+    /// Under a personal access token, before anything is sent; when a field
+    /// name cannot be resolved; or when a request fails.
+    pub async fn bulk_fetch_issues(
+        &self,
+        keys: &[String],
+        selection: FieldSelection,
+    ) -> Result<Vec<BulkEntry<JiraIssue>>> {
+        self.require_jira_cloud("Reading Jira issues in bulk", ServerDcGap::CloudOnly)?;
+        let (fields, keeps_reporter) = self.issue_read_fields(&selection).await?;
+        let mut entries = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(BULK_FETCH_ISSUES_MAX) {
+            let response = self.post_issue_bulkfetch(chunk, &fields, true).await?;
+            let names = response.names;
+            let fetched = response
+                .issues
+                .into_iter()
+                .map(|envelope| {
+                    let (id, key) = (envelope.id.clone(), envelope.key.clone());
+                    let mut issue = envelope.into_issue_named(&selection, &names);
+                    if !keeps_reporter {
+                        issue.custom_fields.retain(|field| field.id != "reporter");
+                    }
+                    Fetched {
+                        id,
+                        key,
+                        value: issue,
+                    }
+                })
+                .collect();
+            entries.extend(match_requested(chunk, fetched, response.issue_errors));
+        }
+        Ok(entries)
+    }
+
+    /// Reads the changelogs of the issues `keys` names (keys or IDs), each
+    /// oldest first and cut to its oldest `limit` changes (`0` for all), as
+    /// [`Self::get_changelog`] reads one.
+    ///
+    /// Maps the keys to issue IDs with `issue/bulkfetch`, then reads every
+    /// page of `changelog/bulkfetch` for up to [`BULK_FETCH_CHANGELOGS_MAX`]
+    /// issues at a time. Returns one entry per key, as
+    /// [`Self::bulk_fetch_issues`] does. Change times are RFC 3339 in UTC.
+    ///
+    /// # Errors
+    ///
+    /// Under a personal access token, before anything is sent; when a request
+    /// fails; or when Jira gives a page token it has given before.
+    pub async fn bulk_fetch_changelogs(
+        &self,
+        keys: &[String],
+        limit: u32,
+    ) -> Result<Vec<BulkEntry<Vec<JiraChangelogEntry>>>> {
+        self.require_jira_cloud("Reading Jira changelogs in bulk", ServerDcGap::CloudOnly)?;
+        let summary = ["summary".to_string()];
+        let mut issue_ids: Vec<BulkEntry<String>> = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(BULK_FETCH_ISSUES_MAX) {
+            let response = self.post_issue_bulkfetch(chunk, &summary, false).await?;
+            let fetched = response
+                .issues
+                .into_iter()
+                .map(|envelope| Fetched {
+                    value: envelope.id.clone(),
+                    id: envelope.id,
+                    key: envelope.key,
+                })
+                .collect();
+            issue_ids.extend(match_requested(chunk, fetched, response.issue_errors));
+        }
+
+        let mut ids: Vec<String> = Vec::new();
+        for entry in &issue_ids {
+            if let BulkOutcome::Read(id) = &entry.outcome {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+        }
+        let mut changes: HashMap<String, HashMap<String, BulkChange>> = HashMap::new();
+        for chunk in ids.chunks(BULK_FETCH_CHANGELOGS_MAX) {
+            self.read_changelog_pages(chunk, &mut changes).await?;
+        }
+
+        let limit = if limit == 0 {
+            usize::MAX
+        } else {
+            limit as usize
+        };
+        let changelogs: HashMap<String, Vec<JiraChangelogEntry>> = changes
+            .into_iter()
+            .map(|(id, by_id)| {
+                let mut list: Vec<BulkChange> = by_id.into_values().collect();
+                list.sort_by_key(BulkChange::order_key);
+                let entries = list
+                    .into_iter()
+                    .take(limit)
+                    .map(BulkChange::into_entry)
+                    .collect();
+                (id, entries)
+            })
+            .collect();
+        Ok(issue_ids
+            .into_iter()
+            .map(|entry| BulkEntry {
+                outcome: match entry.outcome {
+                    BulkOutcome::Read(id) => {
+                        BulkOutcome::Read(changelogs.get(&id).cloned().unwrap_or_default())
+                    }
+                    BulkOutcome::Failed(error) => BulkOutcome::Failed(error),
+                },
+                key: entry.key,
+            })
+            .collect())
+    }
+
+    /// `POST /rest/api/3/issue/bulkfetch` for `ids` with `fields`, and
+    /// `expand: ["names"]` when `names` is set.
+    async fn post_issue_bulkfetch(
+        &self,
+        ids: &[String],
+        fields: &[String],
+        names: bool,
+    ) -> Result<BulkIssuesResponse> {
+        let url = self.jira_api_url("issue/bulkfetch");
+        let mut body = serde_json::json!({ "issueIdsOrKeys": ids, "fields": fields });
+        if names {
+            body["expand"] = serde_json::json!(["names"]);
+        }
+        let response = self
+            .post_json(&url, &body)
+            .await
+            .context("Failed to send JIRA bulk issue read")?;
+        Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA bulk issue response",
+        )
+        .await
+    }
+
+    /// Reads every page of `POST /rest/api/3/changelog/bulkfetch` for the
+    /// issue `ids` into `changes`, by issue ID and then change ID, so a
+    /// change repeated on a later page is kept once.
+    async fn read_changelog_pages(
+        &self,
+        ids: &[String],
+        changes: &mut HashMap<String, HashMap<String, BulkChange>>,
+    ) -> Result<()> {
+        let url = self.jira_api_url("changelog/bulkfetch");
+        let mut tokens: HashSet<String> = HashSet::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut body = serde_json::json!({
+                "issueIdsOrKeys": ids,
+                "maxResults": CHANGELOG_PAGE_SIZE,
+            });
+            if let Some(token) = &token {
+                body["nextPageToken"] = serde_json::json!(token);
+            }
+            let response = self
+                .post_json(&url, &body)
+                .await
+                .context("Failed to send JIRA bulk changelog read")?;
+            let page: BulkChangelogPage = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse JIRA bulk changelog response",
+            )
+            .await?;
+            for log in page.issue_change_logs {
+                let by_id = changes.entry(log.issue_id).or_default();
+                for change in log.change_histories {
+                    by_id.entry(change.id.clone()).or_insert(change);
+                }
+            }
+            match page.next_page_token.filter(|t| !t.is_empty()) {
+                Some(next) => {
+                    if !tokens.insert(next.clone()) {
+                        bail!(
+                            "Jira gave a changelog page token it had given before, so the \
+                             changelogs were not read to the end"
+                        );
+                    }
+                    token = Some(next);
+                }
+                None => return Ok(()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn mock_client(base_url: &str) -> AtlassianClient {
+        AtlassianClient::new(base_url, "u@t.com", "tok").unwrap()
+    }
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| (*k).to_string()).collect()
+    }
+
+    fn issue(id: &str, key: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "key": key,
+            "fields": {
+                "summary": format!("Summary of {key}"),
+                "status": {"name": "To Do"},
+                "reporter": {"displayName": "Alice", "accountId": "123456:abc"},
+                "customfield_10001": 5
+            }
+        })
+    }
+
+    /// The JSON bodies of the requests the server received at `at`.
+    async fn bodies(server: &MockServer, at: &str) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == at)
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect()
+    }
+
+    fn summary(entry: &BulkEntry<JiraIssue>) -> &str {
+        match &entry.outcome {
+            BulkOutcome::Read(issue) => &issue.summary,
+            BulkOutcome::Failed(error) => panic!("{} failed: {error}", entry.key),
+        }
+    }
+
+    fn failure<T>(entry: &BulkEntry<T>) -> &str {
+        match &entry.outcome {
+            BulkOutcome::Read(_) => panic!("{} was read", entry.key),
+            BulkOutcome::Failed(error) => error,
+        }
+    }
+
+    // ── match_requested ────────────────────────────────────────────────
+
+    fn fetched(id: &str, key: &str) -> Fetched<String> {
+        Fetched {
+            id: id.to_string(),
+            key: key.to_string(),
+            value: format!("value of {key}"),
+        }
+    }
+
+    fn error(id: &str, message: &str) -> BulkIssueError {
+        BulkIssueError {
+            id: id.to_string(),
+            error_message: message.to_string(),
+        }
+    }
+
+    fn read_value(entry: &BulkEntry<String>) -> &str {
+        match &entry.outcome {
+            BulkOutcome::Read(value) => value,
+            BulkOutcome::Failed(error) => panic!("{} failed: {error}", entry.key),
+        }
+    }
+
+    #[test]
+    fn matches_in_the_order_asked_by_key_in_any_case_or_by_id() {
+        let entries = match_requested(
+            &keys(&["PROJ-3", "proj-1", "10002"]),
+            vec![
+                fetched("10001", "PROJ-1"),
+                fetched("10002", "PROJ-2"),
+                fetched("10003", "PROJ-3"),
+            ],
+            vec![],
+        );
+        let got: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|e| (e.key.as_str(), read_value(e)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("PROJ-3", "value of PROJ-3"),
+                ("PROJ-1", "value of PROJ-1"),
+                ("PROJ-2", "value of PROJ-2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_left_out_fails_and_the_rest_are_read() {
+        let entries = match_requested(
+            &keys(&["PROJ-1", "PROJ-404"]),
+            vec![fetched("10001", "PROJ-1")],
+            vec![],
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(read_value(&entries[0]), "value of PROJ-1");
+        assert_eq!(entries[1].key, "PROJ-404");
+        assert_eq!(failure(&entries[1]), NOT_RETURNED);
+    }
+
+    #[test]
+    fn an_error_for_an_id_asked_for_fails_that_id() {
+        let entries = match_requested(
+            &keys(&["10009", "PROJ-1"]),
+            vec![fetched("10001", "PROJ-1")],
+            vec![error("10009", "Try again later")],
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "10009");
+        assert_eq!(failure(&entries[0]), "Try again later");
+    }
+
+    #[test]
+    fn one_unmatched_key_takes_the_one_issue_returned_under_another_key() {
+        // A moved issue comes back under its new key.
+        let entries = match_requested(
+            &keys(&["OLD-7", "PROJ-1"]),
+            vec![fetched("10001", "PROJ-1"), fetched("10007", "NEW-3")],
+            vec![],
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "NEW-3");
+        assert_eq!(read_value(&entries[0]), "value of NEW-3");
+    }
+
+    #[test]
+    fn one_unmatched_key_takes_the_one_error_left_over() {
+        let entries = match_requested::<String>(
+            &keys(&["PROJ-9"]),
+            vec![],
+            vec![error("10009", "Try again later")],
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, "PROJ-9");
+        assert_eq!(failure(&entries[0]), "Try again later (issue ID 10009)");
+    }
+
+    #[test]
+    fn leftovers_that_cannot_be_paired_follow_and_are_named() {
+        let entries = match_requested(
+            &keys(&["OLD-1", "OLD-2"]),
+            vec![fetched("10007", "NEW-3")],
+            vec![error("10008", "Try again later")],
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(names, ["OLD-1", "OLD-2", "NEW-3", "10008"]);
+        for entry in &entries[..2] {
+            let reason = failure(entry);
+            assert!(reason.starts_with(NOT_RETURNED), "{reason}");
+            assert!(
+                reason.contains("Jira also returned 2 issues that no key asked for (NEW-3, 10008)"),
+                "{reason}"
+            );
+        }
+        assert_eq!(read_value(&entries[2]), "value of NEW-3");
+        assert_eq!(failure(&entries[3]), "Try again later");
+    }
+
+    #[test]
+    fn a_single_leftover_is_named_in_the_singular() {
+        let entries = match_requested(
+            &keys(&["OLD-1", "OLD-2"]),
+            vec![fetched("10007", "NEW-3")],
+            vec![],
+        );
+        assert!(
+            failure(&entries[0])
+                .contains("Jira also returned 1 issue that no key asked for (NEW-3)"),
+            "{}",
+            failure(&entries[0])
+        );
+    }
+
+    // ── bulk_fetch_issues ──────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn bulk_fetch_issues_sends_the_standard_fields_and_keeps_the_order_asked() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "expand": "names",
+                "issues": [issue("10001", "PROJ-1"), issue("10002", "PROJ-2")],
+                "issueErrors": [],
+                "names": {"summary": "Summary"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let entries = client
+            .bulk_fetch_issues(
+                &keys(&["PROJ-2", "PROJ-1", "PROJ-404"]),
+                FieldSelection::Standard,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            bodies(&server, "/rest/api/3/issue/bulkfetch").await,
+            [json!({
+                "issueIdsOrKeys": ["PROJ-2", "PROJ-1", "PROJ-404"],
+                "fields": [
+                    "summary", "description", "status", "issuetype", "assignee",
+                    "reporter", "priority", "labels", "parent"
+                ],
+                "expand": ["names"]
+            })]
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].key, "PROJ-2");
+        assert_eq!(summary(&entries[0]), "Summary of PROJ-2");
+        assert_eq!(entries[1].key, "PROJ-1");
+        assert_eq!(entries[2].key, "PROJ-404");
+        assert_eq!(failure(&entries[2]), NOT_RETURNED);
+        // The standard selection carries no custom fields.
+        let BulkOutcome::Read(first) = &entries[0].outcome else {
+            panic!("not read")
+        };
+        assert!(first.custom_fields.is_empty());
+        assert_eq!(first.reporter.as_deref(), Some("Alice"));
+        assert_eq!(first.status.as_deref(), Some("To Do"));
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_issues_splits_more_than_a_hundred_keys() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [issue("10001", "PROJ-1")],
+                "issueErrors": []
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let wanted: Vec<String> = (1..=101).map(|n| format!("PROJ-{n}")).collect();
+        let entries = client
+            .bulk_fetch_issues(&wanted, FieldSelection::All)
+            .await
+            .unwrap();
+
+        let sent = bodies(&server, "/rest/api/3/issue/bulkfetch").await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["issueIdsOrKeys"].as_array().unwrap().len(), 100);
+        assert_eq!(sent[1]["issueIdsOrKeys"], json!(["PROJ-101"]));
+        assert_eq!(sent[0]["fields"], json!(["*all"]));
+        assert_eq!(entries.len(), 101);
+        // The all-fields selection keeps the custom fields and the reporter,
+        // named from the response's `names` where it gives one.
+        let BulkOutcome::Read(first) = &entries[0].outcome else {
+            panic!("not read")
+        };
+        let ids: Vec<&str> = first.custom_fields.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["customfield_10001", "reporter"]);
+        // The second request's issue is matched by its own key: PROJ-101 is
+        // not returned, and PROJ-1 from it is left over, so they pair.
+        assert_eq!(entries[100].key, "PROJ-1");
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_issues_resolves_named_fields_once_and_drops_an_unasked_reporter() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id": "customfield_10001", "name": "Story Points", "custom": true}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [issue("10001", "PROJ-1")],
+                "names": {"customfield_10001": "Story Points", "reporter": "Reporter"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let entries = client
+            .bulk_fetch_issues(
+                &keys(&["PROJ-1"]),
+                FieldSelection::Named(vec!["Story Points".to_string()]),
+            )
+            .await
+            .unwrap();
+
+        let sent = bodies(&server, "/rest/api/3/issue/bulkfetch").await;
+        assert_eq!(sent[0]["fields"].as_array().unwrap().len(), 10);
+        assert_eq!(sent[0]["fields"][9], "customfield_10001");
+        let BulkOutcome::Read(read) = &entries[0].outcome else {
+            panic!("not read")
+        };
+        let fields: Vec<(&str, &str)> = read
+            .custom_fields
+            .iter()
+            .map(|f| (f.id.as_str(), f.name.as_str()))
+            .collect();
+        assert_eq!(fields, [("customfield_10001", "Story Points")]);
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_issues_reports_an_issue_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [issue("10001", "PROJ-1")],
+                "issueErrors": [{"id": "10002", "errorMessage": "Try again later"}]
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let entries = client
+            .bulk_fetch_issues(&keys(&["PROJ-1", "PROJ-2"]), FieldSelection::Standard)
+            .await
+            .unwrap();
+        assert_eq!(entries[1].key, "PROJ-2");
+        assert_eq!(failure(&entries[1]), "Try again later (issue ID 10002)");
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_issues_fails_on_an_error_response() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "errorMessages": ["At least one issue 'ID' or 'key' is required."]
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = client
+            .bulk_fetch_issues(&keys(&["PROJ-1"]), FieldSelection::Standard)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("400"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn bulk_reads_are_refused_under_a_personal_access_token() {
+        let server = MockServer::start().await;
+        let client = crate::test_support::pat_client(&server.uri());
+        let err = client
+            .bulk_fetch_issues(&keys(&["PROJ-1"]), FieldSelection::Standard)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::atlassian::jira_deployment::ServerDcUnsupported>(),
+            Some(&crate::atlassian::jira_deployment::ServerDcUnsupported {
+                what: "Reading Jira issues in bulk",
+                gap: ServerDcGap::CloudOnly,
+            })
+        );
+        let err = client
+            .bulk_fetch_changelogs(&keys(&["PROJ-1"]), 50)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Reading Jira changelogs in bulk is not supported on Jira Server"),
+            "{err}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    // ── bulk_fetch_changelogs ──────────────────────────────────────────
+
+    fn change(id: &str, created: serde_json::Value, to: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "author": {"displayName": "Alice", "accountId": "123456:abc"},
+            "created": created,
+            "items": [{"field": "status", "fromString": "Open", "toString": to}]
+        })
+    }
+
+    async fn mount_ids(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [
+                    {"id": "10001", "key": "PROJ-1", "fields": {"summary": "One"}},
+                    {"id": "10002", "key": "PROJ-2", "fields": {"summary": "Two"}},
+                    {"id": "10003", "key": "PROJ-3", "fields": {"summary": "Three"}}
+                ],
+                "issueErrors": []
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_changelogs_pages_dedupes_sorts_and_limits() {
+        let server = MockServer::start().await;
+        mount_ids(&server).await;
+        // The second page, asked for with the first page's token. It repeats
+        // change 3 of PROJ-1, as Jira's pages overlap.
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/changelog/bulkfetch"))
+            .and(body_partial_json(json!({"nextPageToken": "page-2"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issueChangeLogs": [
+                    {"issueId": "10001", "changeHistories": [
+                        change("3", json!(1_700_000_300_000_i64), "Done"),
+                        change("1", json!(1_700_000_100_000_i64), "In Progress")
+                    ]},
+                    {"issueId": "10002", "changeHistories": [
+                        change("5", json!("2026-04-21T10:00:00.000+1000"), "Review")
+                    ]}
+                ]
+            })))
+            .expect(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/changelog/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issueChangeLogs": [
+                    {"issueId": "10001", "changeHistories": [
+                        change("4", json!(1_700_000_400_000_i64), "Closed"),
+                        change("3", json!(1_700_000_300_000_i64), "Done"),
+                        change("2", json!(1_700_000_200_000_i64), "Review")
+                    ]}
+                ],
+                "nextPageToken": "page-2"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let entries = client
+            .bulk_fetch_changelogs(&keys(&["PROJ-2", "PROJ-1", "PROJ-3", "PROJ-404"]), 3)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            bodies(&server, "/rest/api/3/issue/bulkfetch").await,
+            [json!({
+                "issueIdsOrKeys": ["PROJ-2", "PROJ-1", "PROJ-3", "PROJ-404"],
+                "fields": ["summary"]
+            })]
+        );
+        let ids = json!(["10002", "10001", "10003"]);
+        assert_eq!(
+            bodies(&server, "/rest/api/3/changelog/bulkfetch").await,
+            [
+                json!({"issueIdsOrKeys": ids, "maxResults": 1000}),
+                json!({"issueIdsOrKeys": ids, "maxResults": 1000, "nextPageToken": "page-2"}),
+            ]
+        );
+
+        let names: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(names, ["PROJ-2", "PROJ-1", "PROJ-3", "PROJ-404"]);
+        let read = |i: usize| match &entries[i].outcome {
+            BulkOutcome::Read(changes) => changes.clone(),
+            BulkOutcome::Failed(error) => panic!("{error}"),
+        };
+        // A string time is kept as it is.
+        let two = read(0);
+        assert_eq!(two.len(), 1);
+        assert_eq!(two[0].created, "2026-04-21T10:00:00.000+1000");
+        // Oldest first, each change once, cut to the oldest three.
+        let one = read(1);
+        let got: Vec<(&str, &str)> = one
+            .iter()
+            .map(|c| (c.id.as_str(), c.created.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("1", "2023-11-14T22:15:00.000Z"),
+                ("2", "2023-11-14T22:16:40.000Z"),
+                ("3", "2023-11-14T22:18:20.000Z"),
+            ]
+        );
+        assert_eq!(one[0].author, "Alice");
+        assert_eq!(one[0].author_account_id.as_deref(), Some("123456:abc"));
+        assert_eq!(one[0].items[0].to_string.as_deref(), Some("In Progress"));
+        // An issue with no changes has an empty changelog.
+        assert!(read(2).is_empty());
+        assert_eq!(failure(&entries[3]), NOT_RETURNED);
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_changelogs_with_no_limit_keeps_every_change() {
+        let server = MockServer::start().await;
+        mount_ids(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/changelog/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issueChangeLogs": [{"issueId": "10001", "changeHistories": [
+                    change("2", json!(1_700_000_200_000_i64), "Done"),
+                    change("1", json!(1_700_000_100_000_i64), "Review")
+                ]}]
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let entries = client
+            .bulk_fetch_changelogs(&keys(&["PROJ-1"]), 0)
+            .await
+            .unwrap();
+        let BulkOutcome::Read(changes) = &entries[0].outcome else {
+            panic!("not read")
+        };
+        let ids: Vec<&str> = changes.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2"]);
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_changelogs_skips_the_changelog_request_when_nothing_is_found() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"issues": [], "issueErrors": []})),
+            )
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let entries = client
+            .bulk_fetch_changelogs(&keys(&["PROJ-404"]), 50)
+            .await
+            .unwrap();
+        assert_eq!(failure(&entries[0]), NOT_RETURNED);
+        assert!(bodies(&server, "/rest/api/3/changelog/bulkfetch")
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_changelogs_stops_at_a_repeated_page_token() {
+        let server = MockServer::start().await;
+        mount_ids(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/changelog/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issueChangeLogs": [],
+                "nextPageToken": "same"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = client
+            .bulk_fetch_changelogs(&keys(&["PROJ-1"]), 50)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("page token"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_changelogs_fails_on_an_error_response() {
+        let server = MockServer::start().await;
+        mount_ids(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/changelog/bulkfetch"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("no"))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = client
+            .bulk_fetch_changelogs(&keys(&["PROJ-1"]), 50)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+    }
+
+    #[test]
+    fn a_change_without_a_time_has_an_empty_one() {
+        let entry = BulkChange {
+            id: "1".to_string(),
+            author: None,
+            created: Some(json!(null)),
+            items: vec![],
+        }
+        .into_entry();
+        assert_eq!(entry.created, "");
+        assert_eq!(entry.author, "");
+    }
+}
