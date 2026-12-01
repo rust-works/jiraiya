@@ -391,6 +391,25 @@ like `jira read --fields`, and also works on `jira board issues` and
 it is an estimate, and Jira refuses a query with no restriction here, such as a
 bare `ORDER BY created`. On Server and Data Center it is the exact count.
 
+On Jira Cloud the query is checked before it is searched or counted
+(`POST /rest/api/3/jql/parse?validation=strict`), so a query that names an
+unknown field, project or value, or an issue key or sprint that does not exist,
+is an error with Jira's message:
+
+```text
+Error: Jira rejected the JQL query: Field 'bogus' does not exist or you do not have permission to view it.
+```
+
+Jira's search itself answers such a query with no issues (and a count of 0),
+and a query like `project = PROJ OR bogus = 1` with the unknown clause dropped.
+The check costs one more request per search. A user or label that matches
+nothing is not an error: Jira's check does not report it. If the check itself
+fails, the search runs as before. `jira bulk --jql` and the MCP `jira_search`
+and bulk tools check their query the same way. Server and Data Center have no
+parse endpoint, so there the query is sent as before; their search validates it
+itself (`validateQuery`, on by default), and answers an unknown name with an
+error.
+
 ### Saved filters
 
 ```bash
@@ -705,7 +724,8 @@ so there Jira's refusal is reported with a hint to pass `--delete-subtasks`, and
 
 These commands use Jira's bulk operations, which need the global bulk change
 permission. Each takes issue keys, or `--jql` for the issues a query matches,
-1 to 1,000 of them.
+1 to 1,000 of them. The query is [checked first](#searching), so one that names
+an unknown field, project or value is refused before anything is selected.
 
 ```bash
 # Move to another project or issue type (a name or ID the destination offers)
