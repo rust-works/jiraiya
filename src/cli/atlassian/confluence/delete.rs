@@ -6,7 +6,9 @@ use std::io::{self, BufRead, Write};
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval, DELETE_CLI};
+use crate::atlassian::confluence_api::{
+    former_parent_note, ConfluenceApi, ContentRemoval, DELETE_CLI,
+};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
@@ -115,16 +117,16 @@ impl DeleteCommand {
 
         // Read the status again, so a change while the question waited is
         // caught rather than acted on as if it had not happened.
-        let removal = api
+        let planned = api
             .plan_removal(content_type, &self.id, self.purge, self.draft)
             .await;
         // Under `--force` it is the first read; after the question, the ID
         // is known to be the type's.
-        let removal = if asked.is_none() {
-            api.hint_content_type(removal, content_type, &self.id, DELETE_CLI)
+        let (removal, parent) = if asked.is_none() {
+            api.hint_content_type(planned, content_type, &self.id, DELETE_CLI)
                 .await
         } else {
-            removal
+            planned
         }?;
         if let Some(asked) = asked.filter(|asked| *asked != removal) {
             anyhow::bail!(
@@ -146,9 +148,12 @@ impl DeleteCommand {
                 instance_url
             )?;
         } else {
+            let note = former_parent_note(removal, parent.as_ref())
+                .map(|note| format!(" {note}"))
+                .unwrap_or_default();
             writeln!(
                 writer,
-                "Deleted {content_type} {} from {}.",
+                "Deleted {content_type} {} from {}.{note}",
                 self.id, instance_url
             )?;
         }
@@ -513,6 +518,74 @@ mod tests {
         let out = String::from_utf8(output).unwrap();
         assert!(out.contains("Cancelled."));
         assert!(!out.contains("Deleted page 12345"));
+    }
+
+    /// Page 12345, `current` under `parent` of `kind`, which a `DELETE`
+    /// removes.
+    async fn page_under(kind: &str, parent: &str) -> (MockServer, ConfluenceApi) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Notes", "status": "current", "spaceId": "98765",
+                "version": {"number": 1}, "parentId": parent, "parentType": kind
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    #[tokio::test]
+    async fn moving_a_page_to_the_trash_names_the_parent_it_was_under() {
+        for kind in ["page", "folder"] {
+            // Forced, which reads the page once, and asked.
+            for (force, answer) in [(true, &b""[..]), (false, b"y\n")] {
+                let (_server, api) = page_under(kind, "456").await;
+                let cmd = DeleteCommand {
+                    id: "12345".to_string(),
+                    force,
+                    dry_run: false,
+                    purge: false,
+                    draft: false,
+                };
+                let (result, out) = run_with(&api, cmd, answer).await;
+                result.unwrap();
+                let done = format!(
+                    ". It was under {kind} 456; a restore from the trash puts it under the \
+                     space's home page.\n"
+                );
+                assert!(out.ends_with(&done), "{out}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_purge_names_no_parent() {
+        let (_server, api) = page_under("page", "456").await;
+        let cmd = DeleteCommand {
+            id: "12345".to_string(),
+            force: true,
+            dry_run: false,
+            purge: true,
+            draft: false,
+        };
+        let (result, out) = run_with(&api, cmd, b"").await;
+        result.unwrap();
+        assert!(out.starts_with("Deleted page 12345 from "), "{out}");
+        assert!(!out.contains("456"), "{out}");
     }
 
     #[tokio::test]

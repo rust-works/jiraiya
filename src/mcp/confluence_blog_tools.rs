@@ -1738,6 +1738,8 @@ mod tests {
             "{text}"
         );
         assert_eq!(preview["method"].as_str(), Some("PUT"), "{text}");
+        // A blog post has no parent to speak of.
+        assert!(!text.contains("outcome:"), "{text}");
         assert_eq!(
             preview["path"].as_str(),
             Some("/wiki/api/v2/blogposts/777"),

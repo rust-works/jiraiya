@@ -6,21 +6,15 @@ use std::io::{self, BufRead, Write};
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::confluence_api::{ConfluenceApi, RESTORE_CLI};
+use crate::atlassian::confluence_api::{ConfluenceApi, RESTORED_PAGE_PLACE, RESTORE_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::inline_comment::{check_restore_anchors, OnDetach};
 use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
-/// Restores a Confluence page from the trash, or restores an earlier version.
-///
-/// Without `--version`, a trashed page returns as it was, at its old version.
-/// With `--version`, Confluence makes a new version holding that version's
-/// body, keeping the current title unless `--restore-title` is given. A
-/// version whose body lacks the highlight of an open inline comment would
-/// detach the comment from the text, so it is refused (dry run included)
-/// unless `--detach-comments` is given; `--force` does not skip this check.
+/// Restores a Confluence page from the trash, or restores an earlier
+/// version. Its help is on `ConfluenceSubcommands::Restore`.
 #[derive(Parser)]
 pub struct RestoreCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.
@@ -77,18 +71,20 @@ impl RestoreCommand {
             .await
     }
 
-    /// Asks whether to restore `what`, or previews it on a dry run. True when
-    /// the restore should go ahead.
+    /// Asks whether to restore `what`, or previews it on a dry run, adding
+    /// `note` to either. True when the restore should go ahead.
     fn confirm(
         &self,
         what: &str,
+        note: Option<&str>,
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<bool> {
+        let note = note.map(|note| format!(" {note}")).unwrap_or_default();
         let outcome = guard_destructive_with_io(
             &GuardOptions {
-                prompt: &format!("Restore {what}? [y/N] "),
-                dry_run_message: &format!("Would restore {what}."),
+                prompt: &format!("Restore {what}?{note} [y/N] "),
+                dry_run_message: &format!("Would restore {what}.{note}"),
                 force: self.force,
                 dry_run: self.dry_run,
             },
@@ -115,9 +111,22 @@ impl RestoreCommand {
                 "{content_type} {} ({}) from the trash",
                 self.id, update.title
             );
-            if self.confirm(&what, reader, writer)? {
+            // Only a page has a place in the space's tree to lose.
+            let is_page = content_type == ConfluenceContentType::Page;
+            let note = is_page.then_some(RESTORED_PAGE_PLACE);
+            if self.confirm(&what, note, reader, writer)? {
                 api.send_page_update(&update).await?;
-                writeln!(writer, "Restored {what}.")?;
+                let mut done = format!("Restored {what}.");
+                if is_page {
+                    let move_with = format!(
+                        "run `jiraiya confluence move {} --target PARENT_ID`",
+                        self.id
+                    );
+                    let (placement, warning) = api.restored_placement(&self.id, &move_with).await;
+                    print_write_warnings(warning.as_slice());
+                    done = format!("{done} {placement}");
+                }
+                writeln!(writer, "{done}")?;
             }
             return Ok(());
         };
@@ -148,7 +157,7 @@ impl RestoreCommand {
             "version {version}{title} of {content_type} {} ({}), now at version {}",
             self.id, restore.title, restore.current_version
         );
-        if self.confirm(&what, reader, writer)? {
+        if self.confirm(&what, None, reader, writer)? {
             let made = api.send_version_restore(&restore).await?;
             writeln!(
                 writer,
@@ -167,7 +176,7 @@ mod tests {
     use crate::atlassian::client::AtlassianClient;
     use clap::CommandFactory;
     use std::io::Cursor;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Page 12345 is `status` at version 4, titled Plan, a title no other
@@ -203,6 +212,40 @@ mod tests {
             .await;
         let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
         (server, ConfluenceApi::new(client))
+    }
+
+    /// [`setup`] with a trashed page that, read again without its body after
+    /// the restore, is answered with `read_back`.
+    async fn setup_read_back(read_back: ResponseTemplate) -> (MockServer, ConfluenceApi) {
+        let (server, api) = setup("trashed").await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param_is_missing("body-format"))
+            .respond_with(read_back)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        (server, api)
+    }
+
+    /// A restored page, under `parent` when it has one.
+    fn restored_page(parent: Option<&str>) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "12345", "title": "Plan", "status": "current", "spaceId": "1",
+            "parentId": parent, "parentType": parent.map(|_| "page"),
+        }))
+    }
+
+    /// The paths and queries of the `GET`s `server` received for `route`.
+    async fn gets(server: &MockServer, route: &str) -> Vec<Option<String>> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "GET" && r.url.path() == route)
+            .map(|r| r.url.query().map(str::to_string))
+            .collect()
     }
 
     fn command(version: Option<u32>) -> RestoreCommand {
@@ -276,14 +319,56 @@ mod tests {
 
     #[tokio::test]
     async fn restores_a_trashed_page() {
-        let (server, api) = setup("trashed").await;
+        let (server, api) = setup_read_back(restored_page(Some("100"))).await;
         let (result, out) = run(&api, command(None), b"").await;
         result.unwrap();
-        assert_eq!(out, "Restored page 12345 (Plan) from the trash.\n");
+        assert_eq!(
+            out,
+            "Restored page 12345 (Plan) from the trash. It is now under page 100. Confluence \
+             puts it under the space's home page, wherever it was before. To move it, run \
+             `jiraiya confluence move 12345 --target PARENT_ID`.\n"
+        );
+        // The parent is read once the page is restored.
+        assert_eq!(
+            gets(&server, "/wiki/api/v2/pages/12345").await,
+            [Some("body-format=atlas_doc_format".to_string()), None]
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.last().unwrap().method.as_str(), "GET");
         let puts = sent(&server, "PUT").await;
         assert_eq!(puts.len(), 1);
         assert_eq!(puts[0]["status"], "current");
         assert_eq!(puts[0]["version"]["number"], 5);
+    }
+
+    #[tokio::test]
+    async fn a_restored_page_without_a_parent_is_reported_as_one() {
+        let (_server, api) = setup_read_back(restored_page(None)).await;
+        let (result, out) = run(&api, command(None), b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Restored page 12345 (Plan) from the trash. Confluence reports no parent for it, \
+             and does not say where it was before. To move it, run `jiraiya confluence move \
+             12345 --target PARENT_ID`.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_back_does_not_fail_the_restore() {
+        let (server, api) = setup_read_back(ResponseTemplate::new(500)).await;
+        let (result, out) = run(&api, command(None), b"").await;
+        result.unwrap();
+        assert!(
+            out.starts_with(
+                "Restored page 12345 (Plan) from the trash. Confluence puts it under the \
+                 space's home page, wherever it was before. To move it, "
+            ),
+            "{out}"
+        );
+        assert!(out.contains("--target PARENT_ID"), "{out}");
+        assert!(!out.contains("It is now"), "{out}");
+        assert_eq!(sent(&server, "PUT").await.len(), 1);
     }
 
     #[tokio::test]
@@ -293,9 +378,32 @@ mod tests {
         cmd.force = false;
         let (result, out) = run(&api, cmd, b"n\n").await;
         result.unwrap();
-        assert!(out.starts_with("Restore page 12345 (Plan) from the trash? [y/N] "));
+        assert!(
+            out.starts_with(
+                "Restore page 12345 (Plan) from the trash? Confluence puts it under the \
+                 space's home page, wherever it was before. [y/N] "
+            ),
+            "{out}"
+        );
         assert!(out.contains("Cancelled."));
         assert!(sent(&server, "PUT").await.is_empty());
+        assert_eq!(gets(&server, "/wiki/api/v2/pages/12345").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_restore_from_the_trash_says_where_the_page_goes() {
+        let (server, api) = setup("trashed").await;
+        let mut cmd = command(None);
+        cmd.dry_run = true;
+        let (result, out) = run(&api, cmd, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Would restore page 12345 (Plan) from the trash. Confluence puts it under the \
+             space's home page, wherever it was before.\n"
+        );
+        assert!(sent(&server, "PUT").await.is_empty());
+        assert_eq!(gets(&server, "/wiki/api/v2/pages/12345").await.len(), 1);
     }
 
     #[tokio::test]
@@ -631,8 +739,13 @@ mod tests {
         cmd.force = false;
         let (result, out) = run_blog(&api, cmd, b"y\n").await;
         result.unwrap();
-        assert!(out.starts_with("Restore blog post 777 (Launch) from the trash? [y/N] "));
-        assert!(out.ends_with("Restored blog post 777 (Launch) from the trash.\n"));
+        // A blog post has no parent: nothing is said of one, or read.
+        assert_eq!(
+            out,
+            "Restore blog post 777 (Launch) from the trash? [y/N] Restored blog post 777 \
+             (Launch) from the trash.\n"
+        );
+        assert_eq!(gets(&server, "/wiki/api/v2/blogposts/777").await.len(), 1);
         let puts = sent(&server, "PUT").await;
         assert_eq!(puts.len(), 1);
         assert_eq!(puts[0]["status"], "current");

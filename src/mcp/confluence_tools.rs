@@ -22,9 +22,9 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{
-    version_restore_path, ConfluenceApi, ContentRemoval, RestrictionSubject, BLOG_FLAG_MCP,
-    DELETE_MCP, LONG_TASK_WAIT_INTERVAL, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP, RESTORE_MCP,
-    WRITE_MCP,
+    former_parent_note, version_restore_path, ConfluenceApi, ContentRemoval, RestrictionSubject,
+    BLOG_FLAG_MCP, DELETE_MCP, LONG_TASK_WAIT_INTERVAL, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP,
+    RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
@@ -2712,7 +2712,9 @@ impl JiraiyaServer {
     /// Tool: delete a Confluence page. Destructive — requires `confirm: true`.
     #[tool(
         description = "Delete a Confluence page. By default the page is moved to the space's \
-                       trash, from which `confluence_restore` restores it; set `purge: true` to \
+                       trash, from which `confluence_restore` restores it, under the space's \
+                       home page; the result names the page or folder it was under, which the \
+                       trash does not keep. Set `purge: true` to \
                        delete it permanently instead (requires space admin; a page already in \
                        the trash can only be purged). A draft that has never been published is \
                        not deleted but discarded, with `draft: true`: it is deleted permanently \
@@ -2785,9 +2787,13 @@ impl JiraiyaServer {
     /// Tool: restore a Confluence page from the trash, or an earlier version.
     #[tool(
         description = "Restore a Confluence page. Without `version`, restores a trashed page \
-                       (one deleted with `confluence_delete`) as it was, at its old version; a \
-                       page that is not in the trash, or whose title another page has taken \
-                       since, is refused. With `version`, restores that \
+                       (one deleted with `confluence_delete`) with its old title, body and \
+                       version number, but not to its old place: Confluence puts it under the \
+                       space's home page, and child pages that moved up when it was deleted \
+                       stay where they are. The result names the parent it is under (a dry \
+                       run says where it would go, in `outcome`); move it with \
+                       `confluence_move`. A page that is not in the trash, or whose title \
+                       another page has taken since, is refused. With `version`, restores that \
                        earlier version of a published page on the server: Confluence makes a new \
                        version holding that version's body exactly, with `message` as its \
                        message, keeping the current title unless `restore_title: true`, which is \
@@ -5123,7 +5129,7 @@ async fn delete_or_discard_with(
             })?;
         return delete_dry_run_yaml(api, content_type, id, removal);
     }
-    let removal = api
+    let (removal, parent) = api
         .hint_content_type(
             api.plan_removal(content_type, id, purge, draft).await,
             content_type,
@@ -5133,10 +5139,12 @@ async fn delete_or_discard_with(
         .await?;
     api.send_removal(content_type, id, removal).await?;
     if draft {
-        Ok(format!("Discarded {} {id}", content_type.draft_noun()))
-    } else {
-        Ok(format!("Deleted {content_type} {id}"))
+        return Ok(format!("Discarded {} {id}", content_type.draft_noun()));
     }
+    let note = former_parent_note(removal, parent.as_ref())
+        .map(|note| format!(". {note}"))
+        .unwrap_or_default();
+    Ok(format!("Deleted {content_type} {id}{note}"))
 }
 
 /// `/wiki/api/v2/{pages|blogposts}/{id}`, the path an update of a
@@ -5211,21 +5219,43 @@ pub(super) async fn restore_text(
         let update = api
             .plan_trash_restore_of(content_type, id, Some(RESTORE_MCP))
             .await?;
-        let warnings = update.unchecked.as_slice();
+        // Only a page has a place in the space's tree to lose.
+        let is_page = content_type == ConfluenceContentType::Page;
+        let mut warnings: Vec<String> = update.unchecked.iter().cloned().collect();
         if params.dry_run {
+            // The request says nothing of where the page goes. A JSON string
+            // is a YAML double-quoted scalar.
+            let note = if is_page {
+                let outcome = format!(
+                    "Page {id} ({}) would be restored from the trash. {RESTORED_PAGE_PLACE}",
+                    update.title
+                );
+                format!("outcome: {}\n", serde_json::Value::from(outcome))
+            } else {
+                String::new()
+            };
             return dry_run_request_yaml(
                 "PUT",
                 content_path(content_type, id)?,
                 Some(update.request_json()),
             )
-            .map(|preview| prepend_warnings_key(warnings, preview));
+            .map(|preview| prepend_warnings_key(&warnings, preview + &note));
         }
         api.send_page_update(&update).await?;
-        return Ok(format!(
-            "{}Restored {content_type} {id} ({}) from the trash.",
-            warning_lines(warnings),
+        let mut done = format!(
+            "Restored {content_type} {id} ({}) from the trash.",
             update.title
-        ));
+        );
+        if is_page {
+            let move_with = format!(
+                "call `confluence_move` with `page_id: \"{id}\"` and, as `target_id`, the ID \
+                 of the page or folder to put it under"
+            );
+            let (placement, warning) = api.restored_placement(id, &move_with).await;
+            warnings.extend(warning);
+            done = format!("{done} {placement}");
+        }
+        return Ok(format!("{}{done}", warning_lines(&warnings)));
     };
 
     let restore = api
@@ -13935,9 +13965,28 @@ mod tests {
         assert!(received_with(&server, "PUT").await.is_empty());
     }
 
+    /// [`lifecycle_server`] with a trashed page that, read again without its
+    /// body after the restore, is answered with `read_back`.
+    async fn restore_server(read_back: wiremock::ResponseTemplate) -> wiremock::MockServer {
+        let server = lifecycle_server("trashed").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param_is_missing("body-format"))
+            .respond_with(read_back)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
     #[tokio::test]
     async fn restore_text_restores_a_trashed_page() {
-        let server = lifecycle_server("trashed").await;
+        let server = restore_server(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({
+                "id": "12345", "status": "current", "parentId": "100", "parentType": "page"
+            }),
+        ))
+        .await;
         let api = phase2d_mock_api(&server);
         let preview = restore_text(
             &api,
@@ -13947,7 +13996,15 @@ mod tests {
         .await
         .unwrap();
         assert!(preview.contains("method: PUT"), "{preview}");
+        let preview: serde_json::Value = serde_norway::from_str(&preview).unwrap();
+        assert_eq!(
+            preview["outcome"],
+            "Page 12345 (Plan) would be restored from the trash. Confluence puts it under \
+             the space's home page, wherever it was before."
+        );
         assert!(received_with(&server, "PUT").await.is_empty());
+        // A dry run reads the page once.
+        assert_eq!(page_reads(&server).await, 1);
 
         let text = restore_text(
             &api,
@@ -13956,10 +14013,54 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(text, "Restored page 12345 (Plan) from the trash.");
+        assert_eq!(
+            text,
+            "Restored page 12345 (Plan) from the trash. It is now under page 100. Confluence \
+             puts it under the space's home page, wherever it was before. To move it, call \
+             `confluence_move` with `page_id: \"12345\"` and, as `target_id`, the ID of the \
+             page or folder to put it under."
+        );
+        assert_eq!(page_reads(&server).await, 3);
         let body: serde_json::Value = received_with(&server, "PUT").await[0].body_json().unwrap();
         assert_eq!(body["status"], "current");
         assert_eq!(body["version"]["number"], 4);
+    }
+
+    /// How many times `server` was asked for page 12345.
+    async fn page_reads(server: &wiremock::MockServer) -> usize {
+        received_with(server, "GET")
+            .await
+            .iter()
+            .filter(|r| r.url.path() == "/wiki/api/v2/pages/12345")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn restore_text_warns_when_the_restored_page_cannot_be_read_back() {
+        let server = restore_server(wiremock::ResponseTemplate::new(500)).await;
+        let text = restore_text(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            &restore_params(None, false),
+        )
+        .await
+        .unwrap();
+        assert!(
+            text.starts_with(
+                "warning: Page 12345 was restored from the trash, but where it is now could \
+                 not be read: "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "\nRestored page 12345 (Plan) from the trash. Confluence puts it under the \
+                 space's home page, wherever it was before. To move it, "
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("It is now"), "{text}");
+        assert_eq!(received_with(&server, "PUT").await.len(), 1);
     }
 
     #[tokio::test]
@@ -14217,6 +14318,44 @@ mod tests {
             "{error:?}"
         );
         assert!(received_with(&server, "POST").await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_delete_names_the_parent_the_page_was_under() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "status": "current", "parentId": "456", "parentType": "folder"
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+        let params = |purge| ConfluenceDeleteParams {
+            id: "12345".to_string(),
+            confirm: true,
+            purge,
+            draft: None,
+            dry_run: false,
+        };
+
+        let text = run_confluence_delete(&params(None)).await.unwrap();
+        assert_eq!(
+            text,
+            "Deleted page 12345. It was under folder 456; a restore from the trash puts it \
+             under the space's home page."
+        );
+        // Purged, it cannot be restored.
+        let text = run_confluence_delete(&params(Some(true))).await.unwrap();
+        assert_eq!(text, "Deleted page 12345");
     }
 
     #[tokio::test(flavor = "current_thread")]

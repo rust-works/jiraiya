@@ -97,6 +97,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceVersionRestoreResponse,
     ConfluenceVersionsResponse,
     ConfluenceWatchStatus,
+    ContentParent,
     CopiedPage,
     CopyDestination,
     CopyOptions,
@@ -495,6 +496,27 @@ fn is_current(status: Option<&str>) -> bool {
 
 /// An empty ADF document, as a request body.
 const EMPTY_ADF: &str = r#"{"version":1,"type":"doc","content":[]}"#;
+
+/// Where Confluence puts a page it restores from the trash, as a restore says
+/// it. It ignores a parent sent with the restore.
+pub const RESTORED_PAGE_PLACE: &str =
+    "Confluence puts it under the space's home page, wherever it was before.";
+
+/// The parent a deleted page had, for the result of the delete.
+///
+/// There is one only when `removal` moves the page to the trash from under
+/// `parent`: the trash does not keep the parent, so this is the last chance to
+/// report it. Content that is purged or discarded cannot be restored, and a
+/// blog post has no parent.
+pub fn former_parent_note(
+    removal: ContentRemoval,
+    parent: Option<&ContentParent>,
+) -> Option<String> {
+    let parent = parent.filter(|_| removal == ContentRemoval::Trash)?;
+    Some(format!(
+        "It was under {parent}; a restore from the trash puts it under the space's home page."
+    ))
+}
 
 /// An update that makes page `id` current, carrying `title`, the ADF `body`
 /// and `version`.
@@ -2840,22 +2862,25 @@ impl ConfluenceApi {
         id: &str,
         purge: bool,
     ) -> Result<()> {
-        let removal = self.plan_removal(content_type, id, purge, false).await?;
+        let (removal, _) = self.plan_removal(content_type, id, purge, false).await?;
         self.send_removal(content_type, id, removal).await
     }
 
-    /// Reads the status of page or blog post `id` and plans deleting it (with
-    /// `draft`, discarding it), without sending anything.
+    /// Reads page or blog post `id` and plans deleting it (with `draft`,
+    /// discarding it) from its status, without sending anything. The plan
+    /// comes with the page or folder the content sits under, which is not read
+    /// on Server and Data Center (see [`former_parent_note`]).
     pub async fn plan_removal(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
         purge: bool,
         draft: bool,
-    ) -> Result<ContentRemoval> {
+    ) -> Result<(ContentRemoval, Option<ContentParent>)> {
         self.ensure_removal_supported(draft)?;
-        let status = self.content_status(content_type, id).await?;
-        ContentRemoval::plan(content_type, id, &status, purge, draft)
+        let (status, parent) = self.content_state(content_type, id).await?;
+        let removal = ContentRemoval::plan(content_type, id, &status, purge, draft)?;
+        Ok((removal, parent))
     }
 
     /// Sends the `DELETE` requests of `removal`, planned by
@@ -2897,8 +2922,18 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<String> {
+        Ok(self.content_state(content_type, id).await?.0)
+    }
+
+    /// [`Self::content_status`], with the page or folder the content sits
+    /// under. On Server and Data Center the parent is not read.
+    async fn content_state(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<(String, Option<ContentParent>)> {
         if self.client.is_confluence_server_dc() {
-            return Ok(self.v1_removal_subject(content_type, id).await?.1);
+            return Ok((self.v1_removal_subject(content_type, id).await?.1, None));
         }
         let response = self
             .client
@@ -2924,7 +2959,8 @@ impl ConfluenceApi {
             "Failed to parse Confluence content response",
         )
         .await?;
-        Ok(item.status.unwrap_or_else(|| "current".to_string()))
+        let status = item.status.clone().unwrap_or_else(|| "current".to_string());
+        Ok((status, item.parent()))
     }
 
     /// `DELETE /wiki/api/v2/{pages,blogposts}/{id}`, with `query` when given.
@@ -2980,7 +3016,7 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<()> {
-        let removal = self.plan_removal(content_type, id, false, true).await?;
+        let (removal, _) = self.plan_removal(content_type, id, false, true).await?;
         self.send_removal(content_type, id, removal).await
     }
 
@@ -3135,9 +3171,12 @@ impl ConfluenceApi {
     /// refuse to reach. When a blog post's link carries no date, its title is
     /// not checked, and [`PageUpdate::unchecked`] says why.
     ///
-    /// The item returns as it was, at its old version: Confluence changes
-    /// only its status, and ignores the title and body that the update must
-    /// carry.
+    /// The item returns with its old title, body and version number:
+    /// Confluence changes only its status, and ignores the title and body that
+    /// the update must carry. A page does not return to its old place:
+    /// Confluence forgets a trashed page's parent, puts the restored page
+    /// under the space's home page, and ignores a parent sent with the update
+    /// (see [`Self::restored_placement`]).
     pub async fn plan_trash_restore_of(
         &self,
         content_type: ConfluenceContentType,
@@ -3197,6 +3236,34 @@ impl ConfluenceApi {
             unchecked,
             request: status_update(id, page.title, body, version),
         })
+    }
+
+    /// What the result of restoring page `id` from the trash says about where
+    /// it is now, read back from Confluence (the answer to the restore itself
+    /// names no parent), with `move_with`, the caller's way to move it.
+    ///
+    /// The page is already restored, so a failed read does not fail: it is
+    /// returned as the second value, a warning, and the advice stands alone.
+    pub async fn restored_placement(&self, id: &str, move_with: &str) -> (String, Option<String>) {
+        let (place, warning) = match self.content_state(ConfluenceContentType::Page, id).await {
+            Ok((_, Some(parent))) => (
+                format!("It is now under {parent}. {RESTORED_PAGE_PLACE}"),
+                None,
+            ),
+            Ok((_, None)) => (
+                "Confluence reports no parent for it, and does not say where it was before."
+                    .to_string(),
+                None,
+            ),
+            Err(error) => (
+                RESTORED_PAGE_PLACE.to_string(),
+                Some(format!(
+                    "Page {id} was restored from the trash, but where it is now could not be \
+                     read: {error:#}"
+                )),
+            ),
+        };
+        (format!("{place} To move it, {move_with}."), warning)
     }
 
     /// Sends a planned publish or restore from the trash, to the collection
@@ -8640,6 +8707,63 @@ mod tests {
             .filter(|r| r.method.as_str() == "DELETE")
             .map(|r| r.url.query().unwrap_or("").to_string())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn plan_removal_reads_the_parent_with_the_status() {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        for (id, parent_id, parent_type) in [
+            ("1", Some("100"), Some("folder")),
+            // A parent of a type Confluence does not name.
+            ("2", Some("200"), None),
+            ("3", None, None),
+        ] {
+            wiremock::Mock::given(method("GET"))
+                .and(path(format!("/wiki/api/v2/pages/{id}")))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": id, "status": "current",
+                        "parentId": parent_id, "parentType": parent_type,
+                    }),
+                ))
+                .mount(&server)
+                .await;
+        }
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+
+        for (id, expected) in [("1", Some("folder 100")), ("2", Some("200")), ("3", None)] {
+            let (removal, parent) = api
+                .plan_removal(ConfluenceContentType::Page, id, false, false)
+                .await
+                .unwrap();
+            assert_eq!(removal, ContentRemoval::Trash);
+            assert_eq!(parent.map(|p| p.to_string()).as_deref(), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn only_a_move_to_the_trash_from_under_a_parent_notes_it() {
+        let parent = ContentParent {
+            id: "100".to_string(),
+            content_type: Some("page".to_string()),
+        };
+        assert_eq!(
+            former_parent_note(ContentRemoval::Trash, Some(&parent)).as_deref(),
+            Some(
+                "It was under page 100; a restore from the trash puts it under the space's home \
+                 page."
+            )
+        );
+        assert_eq!(former_parent_note(ContentRemoval::Trash, None), None);
+        for removal in [
+            ContentRemoval::TrashThenPurge,
+            ContentRemoval::Purge,
+            ContentRemoval::Discard,
+        ] {
+            assert_eq!(former_parent_note(removal, Some(&parent)), None);
+        }
     }
 
     #[tokio::test]
