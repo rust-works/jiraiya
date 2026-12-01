@@ -230,7 +230,8 @@ fn ignored_note(ignored: &[String], profile: Option<&str>) -> String {
     format!(
         " {list} {verb} set in the process environment but ignored, because profile \
          '{name}' is selected: put {pronoun} in that profile's env map (a token may use its \
-         _FILE or _COMMAND form there)."
+         _FILE, _COMMAND or _ENV form there; an _ENV names a variable of your own, such as \
+         WORK_ATLASSIAN_TOKEN, that holds it)."
     )
 }
 
@@ -745,8 +746,9 @@ mod tests {
              the profile 'work' env map in $HOME/.jiraiya/settings.json only (a selected \
              profile reads its credentials from nothing else). ATLASSIAN_API_TOKEN is set \
              in the process environment but ignored, because profile 'work' is selected: \
-             put it in that profile's env map (a token may use its _FILE or _COMMAND form \
-             there). Run `jiraiya --profile work auth login`"
+             put it in that profile's env map (a token may use its _FILE, _COMMAND or _ENV \
+             form there; an _ENV names a variable of your own, such as WORK_ATLASSIAN_TOKEN, \
+             that holds it). Run `jiraiya --profile work auth login`"
         );
         let msg = ignored(&["ATLASSIAN_EMAIL", "ATLASSIAN_API_TOKEN", "ATLASSIAN_PAT"]).to_string();
         assert!(

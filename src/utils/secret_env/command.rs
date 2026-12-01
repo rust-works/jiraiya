@@ -34,7 +34,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{command_var_name, file_var_name, SecretEnvError, SECRET_ENV_VARS};
+use super::{command_var_name, env_var_name, file_var_name, SecretEnvError, SECRET_ENV_VARS};
 use crate::utils::env::{non_empty_var, EnvSource};
 use crate::utils::secret::Secret;
 
@@ -220,7 +220,8 @@ fn build(argv: &[String], own_group: bool) -> Command {
         command
             .env_remove(name)
             .env_remove(file_var_name(name))
-            .env_remove(command_var_name(name));
+            .env_remove(command_var_name(name))
+            .env_remove(env_var_name(name));
     }
     #[cfg(unix)]
     if own_group {
@@ -681,6 +682,7 @@ mod tests {
                 (*name).to_string(),
                 file_var_name(name),
                 command_var_name(name),
+                env_var_name(name),
             ] {
                 assert!(removed.contains(&var), "{var} reaches the helper");
             }

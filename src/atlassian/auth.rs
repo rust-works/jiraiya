@@ -609,7 +609,8 @@ fn missing_credentials(scope: &AtlassianScopeStatus, has_instance: bool) -> Vec<
         // Named, not built with the resolver's helpers: only the resolver
         // may spell out a `_COMMAND` companion in code (ADR-0090).
         (false, true, false) => missing.push(format!(
-            "{ATLASSIAN_API_TOKEN} (or {ATLASSIAN_API_TOKEN}_FILE or {ATLASSIAN_API_TOKEN}_COMMAND)"
+            "{ATLASSIAN_API_TOKEN} (or {ATLASSIAN_API_TOKEN}_FILE, {ATLASSIAN_API_TOKEN}_COMMAND \
+             or {ATLASSIAN_API_TOKEN}_ENV)"
         )),
         (false, false, true) => missing.push(ATLASSIAN_EMAIL.to_string()),
         (false, false, false) => missing.push(format!(
@@ -1029,11 +1030,13 @@ pub(crate) mod test_util {
     /// a token just as the plain variables do, so a guard clears them too: a
     /// developer's exported helper must neither run nor complete a test's
     /// credentials.
-    const SECRET_COMPANIONS: [&str; 4] = [
+    const SECRET_COMPANIONS: [&str; 6] = [
         "ATLASSIAN_API_TOKEN_FILE",
         "ATLASSIAN_API_TOKEN_COMMAND",
+        "ATLASSIAN_API_TOKEN_ENV",
         "ATLASSIAN_PAT_FILE",
         "ATLASSIAN_PAT_COMMAND",
+        "ATLASSIAN_PAT_ENV",
     ];
 
     /// Mutex shared by every test that mutates `HOME`, `JIRAIYA_PROFILE`, or
@@ -1695,14 +1698,12 @@ mod tests {
         fn var(&self, key: &str) -> Option<String> {
             self.settings.resolve_with(&self.raw, self.profile, key)
         }
-        fn var_triple(
+        fn var_sources(
             &self,
-            key: &str,
-            file: &str,
-            command: &str,
-        ) -> crate::utils::env::SecretTriple {
+            keys: &crate::utils::env::SecretKeys<'_>,
+        ) -> crate::utils::env::SecretSources {
             self.settings
-                .resolve_triple_with(&self.raw, self.profile, key, file, command)
+                .resolve_sources_with(&self.raw, self.profile, keys)
         }
     }
 
@@ -1983,8 +1984,8 @@ mod tests {
 
     // ── Missing credentials (#159) ──
 
-    const TOKEN_MISSING: &str = "ATLASSIAN_API_TOKEN (or ATLASSIAN_API_TOKEN_FILE or \
-                                 ATLASSIAN_API_TOKEN_COMMAND)";
+    const TOKEN_MISSING: &str = "ATLASSIAN_API_TOKEN (or ATLASSIAN_API_TOKEN_FILE, \
+                                 ATLASSIAN_API_TOKEN_COMMAND or ATLASSIAN_API_TOKEN_ENV)";
     const AUTH_MISSING: &str = "ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN (Cloud), or \
                                 ATLASSIAN_PAT (Server and Data Center)";
 
@@ -2827,6 +2828,52 @@ mod tests {
         let msg = format!("{:#}", load_credentials().unwrap_err());
         assert!(msg.contains("is not the site of profile 'work'"), "{msg}");
         drop(guard);
+    }
+
+    /// rust-works/jiraiya#421: a profile's `ATLASSIAN_API_TOKEN_ENV` takes
+    /// the token from a variable the process environment holds, while the
+    /// exported `ATLASSIAN_API_TOKEN` stays ignored.
+    #[test]
+    fn a_profiles_env_companion_takes_the_token_from_the_process() {
+        const WORK_TOKEN: &str = "JIRAIYA_TEST_I421_WORK_TOKEN";
+        let guard = EnvGuard::take();
+        let dir = guard.set_credentials("https://process.atlassian.net");
+        let jiraiya_dir = dir.path().join(".jiraiya");
+        fs::create_dir_all(&jiraiya_dir).unwrap();
+        fs::write(
+            jiraiya_dir.join("settings.json"),
+            r#"{"profiles": {"work": {"env": {
+                "ATLASSIAN_INSTANCE_URL": "https://work.atlassian.net",
+                "ATLASSIAN_EMAIL": "work@example.com",
+                "ATLASSIAN_API_TOKEN_ENV": "JIRAIYA_TEST_I421_WORK_TOKEN"}}}}"#,
+        )
+        .unwrap();
+        std::env::set_var(PROFILE_ENV_VAR, "work");
+        std::env::set_var(WORK_TOKEN, "injected-work-token");
+
+        let creds = load_credentials();
+        let status = status();
+        std::env::remove_var(WORK_TOKEN);
+        let unset = format!("{:#}", load_credentials().unwrap_err());
+        drop(guard);
+
+        let creds = creds.unwrap();
+        assert_eq!(creds.instance_url, "https://work.atlassian.net");
+        assert_eq!(
+            creds.auth,
+            AtlassianAuth::Basic {
+                email: "work@example.com".to_string(),
+                api_token: Secret::from("injected-work-token"),
+            }
+        );
+        // Reported as configured without reading the variable.
+        assert!(status.scopes[0].has_token);
+        assert!(
+            unset.contains(
+                "ATLASSIAN_API_TOKEN_ENV names JIRAIYA_TEST_I421_WORK_TOKEN, which is not set"
+            ),
+            "{unset}"
+        );
     }
 
     #[tokio::test]

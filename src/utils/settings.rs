@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::utils::env::{EnvSource, SecretTriple, SystemEnv};
+use crate::utils::env::{EnvSource, SecretKeys, SecretSources, SystemEnv};
 use crate::utils::secret_env;
 
 /// Where a resolved environment value came from, for provenance reporting
@@ -222,14 +222,13 @@ impl EnvSource for SettingsEnv {
             .resolve_with(&SystemEnv, self.active_profile.as_deref(), key)
     }
 
-    fn var_triple(&self, key: &str, file_key: &str, command_key: &str) -> SecretTriple {
-        self.settings.resolve_triple_with(
-            &SystemEnv,
-            self.active_profile.as_deref(),
-            key,
-            file_key,
-            command_key,
-        )
+    fn var_sources(&self, keys: &SecretKeys<'_>) -> SecretSources {
+        self.settings
+            .resolve_sources_with(&SystemEnv, self.active_profile.as_deref(), keys)
+    }
+
+    fn process_var(&self, key: &str) -> Option<String> {
+        SystemEnv.var(key)
     }
 }
 
@@ -284,15 +283,22 @@ impl EnvSource for SettingsEnvRef<'_> {
         }
     }
 
-    fn var_triple(&self, key: &str, file_key: &str, command_key: &str) -> SecretTriple {
+    fn var_sources(&self, keys: &SecretKeys<'_>) -> SecretSources {
         let profile = self.active_profile.as_deref();
-        if self.settings_only && is_profile_only_key(key) {
+        if self.settings_only && is_profile_only_key(keys.value) {
             self.settings
-                .resolve_triple_with(&NoProcessEnv, profile, key, file_key, command_key)
+                .resolve_sources_with(&NoProcessEnv, profile, keys)
         } else {
             self.settings
-                .resolve_triple_with(&SystemEnv, profile, key, file_key, command_key)
+                .resolve_sources_with(&SystemEnv, profile, keys)
         }
+    }
+
+    /// The process environment, even under a profile: a profile's
+    /// `NAME_ENV` names a variable the process environment supplies
+    /// (rust-works/jiraiya#421).
+    fn process_var(&self, key: &str) -> Option<String> {
+        SystemEnv.var(key)
     }
 }
 
@@ -475,36 +481,31 @@ impl Settings {
             .map(|(value, _)| value)
     }
 
-    /// Resolves `key`, `file_key` and `command_key` **as a triple from one
-    /// layer**, for the secret resolver ([`crate::utils::secret_env`],
-    /// ADR-0089, ADR-0090): the raw environment's triple if it sets any member
+    /// Resolves the four spellings of one secret (`NAME`, `NAME_FILE`,
+    /// `NAME_COMMAND`, `NAME_ENV`) **together from one layer**, for the
+    /// secret resolver ([`crate::utils::secret_env`], ADR-0089, ADR-0090,
+    /// rust-works/jiraiya#421): the raw environment's if it sets any member
     /// (even to an empty value, which neutralises the lower layers exactly as
     /// [`Settings::resolve_with`] does); otherwise the active profile's `env`
-    /// triple, or the base `env` triple when no profile is active. So
-    /// `NAME_FILE` in the process env overrides `NAME` in settings.json, while
-    /// two members in one layer are left for the resolver to reject.
-    pub fn resolve_triple_with<E: EnvSource>(
+    /// map, or the base `env` map when no profile is active. So `NAME_FILE`
+    /// in the process env overrides `NAME` in settings.json, while two
+    /// members in one layer are left for the resolver to reject.
+    pub fn resolve_sources_with<E: EnvSource>(
         &self,
         raw: &E,
         active: Option<&str>,
-        key: &str,
-        file_key: &str,
-        command_key: &str,
-    ) -> SecretTriple {
-        let raw_triple = (raw.var(key), raw.var(file_key), raw.var(command_key));
-        if raw_triple.0.is_some() || raw_triple.1.is_some() || raw_triple.2.is_some() {
-            return raw_triple;
+        keys: &SecretKeys<'_>,
+    ) -> SecretSources {
+        let from_raw = keys.read(|key| raw.var(key));
+        if from_raw.any_present() {
+            return from_raw;
         }
         let layer = match active {
             Some(name) => self.profiles.get(name).map(|p| &p.env),
             None => Some(&self.env),
         };
-        layer.map_or((None, None, None), |env| {
-            (
-                env.get(key).cloned(),
-                env.get(file_key).cloned(),
-                env.get(command_key).cloned(),
-            )
+        layer.map_or_else(SecretSources::default, |env| {
+            keys.read(|key| env.get(key).cloned())
         })
     }
 
@@ -647,6 +648,7 @@ impl Settings {
             if is_secret_env_var(key) {
                 env.remove(&secret_env::file_var_name(key));
                 env.remove(&secret_env::command_var_name(key));
+                env.remove(&secret_env::env_var_name(key));
             }
         }
         for (key, value) in vars {
@@ -654,11 +656,13 @@ impl Settings {
                 (*key).to_string(),
                 serde_json::Value::String((*value).to_string()),
             );
-            // A registered secret's `_FILE` companion in the same map would
-            // make every later read a same-layer conflict (ADR-0089), so the
-            // value just written replaces it.
+            // A registered secret's `_FILE` or `_ENV` companion in the same
+            // map would make every later read a same-layer conflict
+            // (ADR-0089, rust-works/jiraiya#421), so the value just written
+            // replaces it.
             if is_secret_env_var(key) {
                 env.remove(&secret_env::file_var_name(key));
+                env.remove(&secret_env::env_var_name(key));
             }
         }
 
@@ -727,12 +731,13 @@ impl Settings {
                     removed = true;
                 }
                 // Logging out must not leave a registered secret still
-                // resolvable through its `_FILE` or `_COMMAND` companion
-                // (ADR-0089, ADR-0090).
+                // resolvable through its `_FILE`, `_COMMAND` or `_ENV`
+                // companion (ADR-0089, ADR-0090, rust-works/jiraiya#421).
                 if is_secret_env_var(key) {
                     for companion in [
                         secret_env::file_var_name(key),
                         secret_env::command_var_name(key),
+                        secret_env::env_var_name(key),
                     ] {
                         if env.remove(&companion).is_some() {
                             removed = true;
@@ -1272,6 +1277,75 @@ mod tests {
     }
 
     #[test]
+    fn writes_replace_and_removals_drop_a_secrets_env_companion() {
+        // A login replaces an `_ENV` in the map it writes, as it does a
+        // `_FILE`; removing the secret (the other mode, or a logout) drops
+        // it (rust-works/jiraiya#421).
+        let (_tmp, path) = temp_settings_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"env": {"ATLASSIAN_PAT_ENV": "WORK_PAT", "ATLASSIAN_API_TOKEN_ENV": "T",
+                        "OTHER_ENV": "keep"},
+                "profiles": {"work": {"env": {"ATLASSIAN_PAT_ENV": "W"}}}}"#,
+        )
+        .unwrap();
+
+        Settings::replace_env_vars_in(
+            &path,
+            None,
+            &[("ATLASSIAN_PAT", "v")],
+            &["ATLASSIAN_API_TOKEN"],
+        )
+        .unwrap();
+        let val = read_json(&path);
+        assert_eq!(val["env"]["ATLASSIAN_PAT"], "v");
+        assert!(val["env"].get("ATLASSIAN_PAT_ENV").is_none());
+        assert!(val["env"].get("ATLASSIAN_API_TOKEN_ENV").is_none());
+        assert_eq!(val["env"]["OTHER_ENV"], "keep");
+        assert_eq!(val["profiles"]["work"]["env"]["ATLASSIAN_PAT_ENV"], "W");
+
+        assert!(Settings::remove_env_vars_in(&path, Some("work"), &["ATLASSIAN_PAT"]).unwrap());
+        assert!(read_json(&path)["profiles"]["work"]["env"]
+            .get("ATLASSIAN_PAT_ENV")
+            .is_none());
+    }
+
+    #[test]
+    fn a_profiles_env_companion_reads_its_variable_from_the_process() {
+        use crate::utils::secret_env::{secret_var, SecretEnvError};
+        // `PATH` is set in every test process, so nothing is mutated; a
+        // variable only the profile's map sets is not found (#421).
+        let process_path = std::env::var("PATH").unwrap();
+        let settings: Settings = serde_json::from_str(
+            r#"{"profiles": {
+                "p": {"env": {"ATLASSIAN_PAT_ENV": "PATH"}},
+                "q": {"env": {"ATLASSIAN_PAT_ENV": "JIRAIYA_I421_ONLY_IN_SETTINGS",
+                              "JIRAIYA_I421_ONLY_IN_SETTINGS": "from-settings"}}}}"#,
+        )
+        .unwrap();
+        let got = secret_var(&settings.profile_env_source("p"), "ATLASSIAN_PAT")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.expose_secret(), process_path);
+        let err = secret_var(&settings.profile_env_source("q"), "ATLASSIAN_PAT").unwrap_err();
+        assert!(matches!(err, SecretEnvError::EnvNameUnset { .. }), "{err}");
+
+        // The owned form reads the process environment too.
+        let owned = SettingsEnv::from_settings(settings, Some("p"));
+        assert_eq!(owned.process_var("PATH"), Some(process_path));
+        assert!(owned
+            .var_sources(&SecretKeys {
+                value: "ATLASSIAN_PAT",
+                file: "ATLASSIAN_PAT_FILE",
+                command: "ATLASSIAN_PAT_COMMAND",
+                env: "ATLASSIAN_PAT_ENV",
+            })
+            .env
+            .is_some());
+    }
+
+    #[test]
     fn upsert_of_a_secret_refuses_when_its_command_is_set_in_the_same_map() {
         let (_tmp, path) = temp_settings_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1378,60 +1452,90 @@ mod tests {
         }
     }
 
+    /// The four spellings of `K` in these tests.
+    const K: SecretKeys<'static> = SecretKeys {
+        value: "K",
+        file: "K_FILE",
+        command: "K_COMMAND",
+        env: "K_ENV",
+    };
+
+    /// A [`SecretSources`] from `(value, file, command, env)`.
+    fn sources(
+        value: Option<&str>,
+        file: Option<&str>,
+        command: Option<&str>,
+        env: Option<&str>,
+    ) -> SecretSources {
+        SecretSources {
+            value: value.map(str::to_string),
+            file: file.map(str::to_string),
+            command: command.map(str::to_string),
+            env: env.map(str::to_string),
+        }
+    }
+
     #[test]
-    fn resolve_triple_takes_the_process_env_triple_over_settings() {
+    fn resolve_sources_takes_the_process_env_layer_over_settings() {
         // `NAME_FILE` in the process env beats `NAME` in settings.json: the
         // layers never mix, so this is not a conflict.
         let settings = settings_with_env(&[("K", "from-settings")], &[]);
         let raw = MapEnv::new().with("K_FILE", "/run/k");
         assert_eq!(
-            settings.resolve_triple_with(&raw, None, "K", "K_FILE", "K_COMMAND"),
-            (None, Some("/run/k".to_string()), None)
+            settings.resolve_sources_with(&raw, None, &K),
+            sources(None, Some("/run/k"), None, None)
         );
         // So does `NAME_COMMAND`, over both settings members.
         let settings = settings_with_env(&[("K", "v"), ("K_FILE", "/f")], &[]);
         let raw = MapEnv::new().with("K_COMMAND", "/bin/op");
         assert_eq!(
-            settings.resolve_triple_with(&raw, None, "K", "K_FILE", "K_COMMAND"),
-            (None, None, Some("/bin/op".to_string()))
+            settings.resolve_sources_with(&raw, None, &K),
+            sources(None, None, Some("/bin/op"), None)
+        );
+        // And `NAME_ENV` (rust-works/jiraiya#421).
+        let raw = MapEnv::new().with("K_ENV", "WORK_K");
+        assert_eq!(
+            settings.resolve_sources_with(&raw, None, &K),
+            sources(None, None, None, Some("WORK_K"))
         );
     }
 
     #[test]
-    fn resolve_triple_falls_back_to_one_settings_layer_as_a_triple() {
+    fn resolve_sources_falls_back_to_one_settings_layer_together() {
         let settings = settings_with_env(
-            &[("K", "v"), ("K_FILE", "/f"), ("K_COMMAND", "/c")],
+            &[
+                ("K", "v"),
+                ("K_FILE", "/f"),
+                ("K_COMMAND", "/c"),
+                ("K_ENV", "E"),
+            ],
             &[("K_FILE", "/w")],
         );
         let raw = MapEnv::new();
-        // All three in the base layer come back together (the resolver rejects it).
+        // All four in the base layer come back together (the resolver rejects it).
         assert_eq!(
-            settings.resolve_triple_with(&raw, None, "K", "K_FILE", "K_COMMAND"),
-            (
-                Some("v".to_string()),
-                Some("/f".to_string()),
-                Some("/c".to_string())
-            )
+            settings.resolve_sources_with(&raw, None, &K),
+            sources(Some("v"), Some("/f"), Some("/c"), Some("E"))
         );
         // A profile replaces the base layer entirely.
         assert_eq!(
-            settings.resolve_triple_with(&raw, Some("work"), "K", "K_FILE", "K_COMMAND"),
-            (None, Some("/w".to_string()), None)
+            settings.resolve_sources_with(&raw, Some("work"), &K),
+            sources(None, Some("/w"), None, None)
         );
         assert_eq!(
-            settings.resolve_triple_with(&raw, Some("nope"), "K", "K_FILE", "K_COMMAND"),
-            (None, None, None)
+            settings.resolve_sources_with(&raw, Some("nope"), &K),
+            SecretSources::default()
         );
     }
 
     #[test]
-    fn resolve_triple_empty_process_env_value_neutralises_settings() {
+    fn resolve_sources_empty_process_env_value_neutralises_settings() {
         // Matches `resolve_with`: an exported `K=` shadows the settings layer.
         let settings = settings_with_env(&[("K", "from-settings")], &[]);
         let raw = MapEnv::new().with("K", "");
         assert_eq!(
-            settings.resolve_triple_with(&raw, None, "K", "K_FILE", "K_COMMAND"),
-            (Some(String::new()), None, None)
+            settings.resolve_sources_with(&raw, None, &K),
+            sources(Some(""), None, None, None)
         );
     }
 
@@ -1453,9 +1557,8 @@ mod tests {
             fn var(&self, key: &str) -> Option<String> {
                 self.0.resolve_with(&self.1, None, key)
             }
-            fn var_triple(&self, key: &str, file_key: &str, command_key: &str) -> SecretTriple {
-                self.0
-                    .resolve_triple_with(&self.1, None, key, file_key, command_key)
+            fn var_sources(&self, keys: &SecretKeys<'_>) -> SecretSources {
+                self.0.resolve_sources_with(&self.1, None, keys)
             }
         }
 
@@ -1479,7 +1582,7 @@ mod tests {
             secret_var(&env, "ATLASSIAN_PAT").unwrap_err(),
             SecretEnvError::Conflict { .. }
         ));
-        // secret_var only ever reads var_triple; var itself must still resolve
+        // secret_var only ever reads var_sources; var itself must still resolve
         // through the same settings/profile chain for other EnvSource callers.
         assert_eq!(env.var("ATLASSIAN_PAT"), Some("v".to_string()));
     }
@@ -1487,7 +1590,7 @@ mod tests {
     #[test]
     fn settings_env_ref_var_falls_back_to_the_settings_layer() {
         // SettingsEnvRef::var is EnvSource's required method; secret_var and
-        // secret_var_is_set (its only production callers) read var_triple alone,
+        // secret_var_is_set (its only production callers) read var_sources alone,
         // so this exercises it directly against the same fallback chain
         // SettingsEnv::var uses.
         let settings =
@@ -1625,31 +1728,37 @@ mod tests {
         std::env::set_var("ATLASSIAN_I176_CRED", "process");
         std::env::set_var("JIRAIYA_I176_TUNING", "process");
         let env = settings.profile_env_source("p");
-        let (cred, tuning, base, triple) = (
+        let (cred, tuning, base, cred_sources) = (
             env.var("ATLASSIAN_I176_CRED"),
             env.var("JIRAIYA_I176_TUNING"),
             env.var("ATLASSIAN_I176_ONLY_BASE"),
-            env.var_triple(
-                "ATLASSIAN_I176_CRED",
-                "ATLASSIAN_I176_CRED_FILE",
-                "ATLASSIAN_I176_CRED_COMMAND",
-            ),
+            env.var_sources(&SecretKeys {
+                value: "ATLASSIAN_I176_CRED",
+                file: "ATLASSIAN_I176_CRED_FILE",
+                command: "ATLASSIAN_I176_CRED_COMMAND",
+                env: "ATLASSIAN_I176_CRED_ENV",
+            }),
         );
-        let tuning_triple = env.var_triple("JIRAIYA_I176_TUNING", "X_I176_FILE", "X_I176_CMD");
+        let tuning_sources = env.var_sources(&SecretKeys {
+            value: "JIRAIYA_I176_TUNING",
+            file: "X_I176_FILE",
+            command: "X_I176_CMD",
+            env: "X_I176_ENV",
+        });
+        // The process environment answers `process_var` even for a
+        // credential-shaped name the profile's map also sets (#421).
+        let cred_process = env.process_var("ATLASSIAN_I176_CRED");
         std::env::remove_var("ATLASSIAN_I176_CRED");
         std::env::remove_var("JIRAIYA_I176_TUNING");
         assert_eq!(cred.as_deref(), Some("profile"));
         assert_eq!(tuning.as_deref(), Some("process"));
         assert_eq!(base, None);
         assert_eq!(
-            triple,
-            (
-                Some("profile".to_string()),
-                Some("/profile/file".to_string()),
-                None
-            )
+            cred_sources,
+            sources(Some("profile"), Some("/profile/file"), None, None)
         );
-        assert_eq!(tuning_triple.0.as_deref(), Some("process"));
+        assert_eq!(tuning_sources.value.as_deref(), Some("process"));
+        assert_eq!(cred_process.as_deref(), Some("process"));
         assert_eq!(env.active_profile(), Some("p"));
     }
 

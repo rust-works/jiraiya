@@ -29,7 +29,9 @@ Environment:
                      Credentials, as for the jiraiya CLI; they override the
                      ones saved in the base env map of settings.json, and are
                      ignored when JIRAIYA_PROFILE is set. The tokens also
-                     accept a <NAME>_FILE or <NAME>_COMMAND companion
+                     accept a <NAME>_FILE, <NAME>_COMMAND or <NAME>_ENV
+                     companion; a profile's <NAME>_ENV names a variable set
+                     here, such as WORK_ATLASSIAN_TOKEN
   JIRAIYA_PROFILE    Named profile from settings.json to read the credentials
                      from, alone, as with the CLI's --profile
   JIRAIYA_INSTANCE   Atlassian site to send requests to, overriding the
