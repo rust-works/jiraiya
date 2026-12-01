@@ -136,7 +136,7 @@ fn canonical(value: &Value) -> Value {
 fn merge_text(nodes: impl Iterator<Item = Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for node in nodes {
-        let Some(text) = text_of(&node) else {
+        let Some((map, text)) = text_of(&node) else {
             out.push(node);
             continue;
         };
@@ -144,7 +144,7 @@ fn merge_text(nodes: impl Iterator<Item = Value>) -> Vec<Value> {
             continue;
         }
         if let Some(last) = out.last_mut() {
-            if let Some(joined) = join_text(last, &node, text) {
+            if let Some(joined) = join_text(last, map, text) {
                 *last = joined;
                 continue;
             }
@@ -154,21 +154,19 @@ fn merge_text(nodes: impl Iterator<Item = Value>) -> Vec<Value> {
     out
 }
 
-/// The text of a text node, or `None` for any other node.
-fn text_of(node: &Value) -> Option<&str> {
-    if node.get("type")? != "text" {
+/// A text node and its text, or `None` for any other node.
+fn text_of(node: &Value) -> Option<(&Map<String, Value>, &str)> {
+    let map = node.as_object()?;
+    if map.get("type")? != "text" {
         return None;
     }
-    node.get("text")?.as_str()
+    Some((map, map.get("text")?.as_str()?))
 }
 
 /// `previous` with `text` appended, when it is a text node that differs from
-/// `node` only in its text.
-fn join_text(previous: &Value, node: &Value, text: &str) -> Option<Value> {
-    let before = text_of(previous)?;
-    let (Value::Object(previous), Value::Object(node)) = (previous, node) else {
-        return None;
-    };
+/// `node`, another, only in its text.
+fn join_text(previous: &Value, node: &Map<String, Value>, text: &str) -> Option<Value> {
+    let (previous, before) = text_of(previous)?;
     let same_rest = previous.len() == node.len()
         && previous
             .iter()

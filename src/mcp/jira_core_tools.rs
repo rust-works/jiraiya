@@ -1217,26 +1217,24 @@ async fn run_jira_write(
     }
 
     // With a document, the fields to send are its differences from the issue
-    // plus the explicit values gathered above.
-    let plan = if let Some(document) = &document {
+    // plus the explicit values gathered above. A document always has a body.
+    let plan = if let (Some(document), Some(body)) = (&document, &adf) {
         let current = client
             .get_issue_with_fields(key, document.field_selection())
             .await?;
         let mut planned =
             plan_document_fields(client, key, document, &current, &merged, &mut None).await?;
-        // Issue #486: an unchanged body is not sent, so the issue's history
-        // records no description change, and a `null` one stays `null`.
-        if let Some(body) = &adf {
-            planned.set_description(DescriptionEffect::of(&current, body)?, &current);
-            if !planned.description.sends() {
-                adf = None;
-            }
-        }
+        planned.set_description(DescriptionEffect::of(&current, body)?, &current);
         merged = planned.fields.clone();
         Some(planned)
     } else {
         None
     };
+    // Issue #486: an unchanged body is not sent, so the issue's history
+    // records no description change, and a `null` one stays `null`.
+    if plan.as_ref().is_some_and(|plan| !plan.description.sends()) {
+        adf = None;
+    }
 
     if let (Some(plan), None, true) = (&plan, &adf, merged.is_empty()) {
         // As the write itself would, so that "nothing to send" never hides
