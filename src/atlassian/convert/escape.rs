@@ -97,6 +97,14 @@ impl InlineBuf {
             .map(|start| self.text.as_bytes()[start])
     }
 
+    /// Whether what has been written ends in a letter or digit of the text.
+    pub(super) fn ends_in_a_word(&self) -> bool {
+        self.literals
+            .last()
+            .is_some_and(|l| l.end == self.text.len())
+            && self.text.ends_with(char::is_alphanumeric)
+    }
+
     /// Starts content that the parser reads on its own, such as the text of a
     /// link: emphasis inside cannot pair with emphasis outside.
     pub(super) fn open_scope(&mut self) {

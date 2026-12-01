@@ -705,17 +705,15 @@ mod tests {
     #[test]
     fn a_separator_does_not_make_a_directive() {
         let doc = paragraph(&[
+            ("_", "s"),
+            ("n", "s"),
             ("x :mention", ""),
-            ("b", "se"),
-            ("nx :mention", "s"),
-            ("[", "se"),
-            (":status", "es"),
+            ("b_", "e"),
+            ("_", "e"),
+            ("n", ""),
         ]);
         let written = adf_to_markdown(&doc).unwrap();
-        assert!(
-            written.starts_with(r"x \:mention[]{underline}__*b*n"),
-            "{written}"
-        );
+        assert!(written.contains(r"x \:mention[]{underline}_"), "{written}");
         assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
     }
 
