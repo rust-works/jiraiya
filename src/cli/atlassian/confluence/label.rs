@@ -210,9 +210,12 @@ impl RemoveCommand {
             // (rust-works/jiraiya#490). `--force` alone skips it, as it skips
             // the prompt.
             let on = api.label_removal_target(content_type, &self.id).await?;
-            let (present, absent): (Vec<String>, Vec<String>) = names
-                .into_iter()
-                .partition(|name| on.iter().any(|label| label.eq_ignore_ascii_case(name)));
+            let (present, absent): (Vec<String>, Vec<String>) =
+                names.into_iter().partition(|name| {
+                    // Confluence stores a label lower-cased, beyond ASCII too.
+                    let name = name.to_lowercase();
+                    on.iter().any(|label| label.to_lowercase() == name)
+                });
             if !absent.is_empty() {
                 writeln!(
                     writer,
@@ -725,6 +728,60 @@ mod tests {
                 .unwrap();
             assert_eq!(String::from_utf8(output).unwrap(), expected);
         }
+    }
+
+    /// Confluence lower-cases a label beyond ASCII, so one given with an
+    /// upper-case `Ä` is found.
+    #[tokio::test]
+    async fn remove_finds_a_label_given_in_another_case() {
+        let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["ärger"]).await;
+        let api = label_api(&server);
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        RemoveCommand {
+            id: "12345".to_string(),
+            blog: false,
+            labels: vec!["Ärger".to_string()],
+            force: false,
+            dry_run: true,
+        }
+        .execute_with_io(&api, &mut input, &mut output)
+        .await
+        .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(!out.contains("Not on"), "{out}");
+        assert!(out.starts_with("Would remove 1 label(s)"), "{out}");
+    }
+
+    /// A blog post's ID given without `--blog` is read as a blog post, as
+    /// the removal, which takes any content ID, would remove its labels.
+    #[tokio::test]
+    async fn remove_reads_a_blog_posts_labels_given_without_blog() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/blogposts/12345/labels",
+            serde_json::json!({"results": [{"id": "1", "name": "news", "prefix": "global"}]}),
+        )
+        .await;
+        let api = label_api(&server);
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        RemoveCommand {
+            id: "12345".to_string(),
+            blog: false,
+            labels: vec!["news".to_string()],
+            force: false,
+            dry_run: true,
+        }
+        .execute_with_io(&api, &mut input, &mut output)
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Would remove 1 label(s) from page 12345: news.\n"
+        );
     }
 
     #[tokio::test]

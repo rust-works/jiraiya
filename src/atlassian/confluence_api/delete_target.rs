@@ -82,29 +82,32 @@ impl ConfluenceApi {
             Err(err) => return Err(err),
         };
         let other = other_kind(kind);
-        if self
-            .read_json(&self.comment_url(comment_id, other)?)
-            .await
-            .is_ok()
-        {
-            anyhow::bail!(
-                "Comment {comment_id} is {} comment, not {} comment, so nothing was deleted; \
-                 give its kind as {other}",
-                article(other),
-                article(kind)
-            );
+        match self.read_json(&self.comment_url(comment_id, other)?).await {
+            Ok(_) => {}
+            Err(other) if is_not_found(&other) => return Err(missing_target(err, &target)),
+            Err(other) => return Err(other),
         }
-        Err(missing_target(err, &target))
+        anyhow::bail!(
+            "Comment {comment_id} is {} comment, not {} comment, so nothing was deleted; \
+                 give its kind as {other}",
+            article(other),
+            article(kind)
+        )
     }
 
     /// Names attachment `attachment_id`:
     /// `attachment att123 (report.pdf on page 456)`.
     pub async fn attachment_delete_target(&self, attachment_id: &str) -> Result<String> {
         let target = format!("attachment {attachment_id}");
-        let entry = self
-            .get_attachment_entry(attachment_id)
-            .await
-            .map_err(|err| missing_target(err, &target))?;
+        // Server and Data Center leave a trashed attachment out of a plain
+        // read, and one in the trash can still be purged.
+        let entry = if self.client.is_confluence_server_dc() {
+            self.v1_attachment_any(attachment_id).await?
+        } else {
+            self.get_attachment_entry(attachment_id)
+                .await
+                .map_err(|err| missing_target(err, &target))?
+        };
         let on = match entry.owner() {
             Some(("pages", id)) => format!(" on page {id}"),
             Some(("blogposts", id)) => format!(" on blog post {id}"),
@@ -121,10 +124,16 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<Vec<String>> {
-        let labels = self
-            .get_labels_of(content_type, id)
-            .await
-            .map_err(|err| missing_target_of(err, &format!("{content_type} {id}"), "removed"))?;
+        // The removal takes any content ID, so a blog post ID given without
+        // `--blog` is read as a blog post rather than refused.
+        let labels = match self.get_labels_of(content_type, id).await {
+            Err(err) if content_type == ConfluenceContentType::Page && is_not_found(&err) => self
+                .get_labels_of(ConfluenceContentType::BlogPost, id)
+                .await
+                .map_err(|other| if is_not_found(&other) { err } else { other }),
+            labels => labels,
+        }
+        .map_err(|err| missing_target_of(err, &format!("{content_type} {id}"), "removed"))?;
         Ok(labels.into_iter().map(|label| label.name).collect())
     }
 
@@ -147,9 +156,19 @@ impl ConfluenceApi {
         match AtlassianClient::ensure_success(response).await {
             Ok(_) => Ok(true),
             Err(err) if is_not_found(&err) => {
-                self.get_metadata_of(ConfluenceContentType::Page, page_id)
+                // Restrictions take any content ID, so a blog post's is read
+                // as one before the page is called missing.
+                match self
+                    .get_metadata_of(ConfluenceContentType::Page, page_id)
                     .await
-                    .map_err(|err| missing_target_of(err, &format!("page {page_id}"), "revoked"))?;
+                {
+                    Err(err) if is_not_found(&err) => self
+                        .get_metadata_of(ConfluenceContentType::BlogPost, page_id)
+                        .await
+                        .map_err(|other| if is_not_found(&other) { err } else { other }),
+                    read => read,
+                }
+                .map_err(|err| missing_target_of(err, &format!("page {page_id}"), "revoked"))?;
                 Ok(false)
             }
             Err(err) => Err(err),
@@ -269,7 +288,7 @@ mod tests {
     async fn a_comment_read_that_fails_otherwise_is_reported() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("boom"))
             .expect(1)
             .mount(&server)
             .await;
@@ -277,7 +296,24 @@ mod tests {
             .comment_delete_target("5", CommentKind::Footer)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("500"), "{err}");
+        assert!(err.to_string().contains("400"), "{err}");
+    }
+
+    /// When the read as the other kind fails other than with a 404, that
+    /// failure is reported, not a missing comment.
+    #[tokio::test]
+    async fn a_failed_read_as_the_other_kind_is_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/inline-comments/5"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad"))
+            .mount(&server)
+            .await;
+        let err = api(&server.uri())
+            .comment_delete_target("5", CommentKind::Footer)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("400"), "{err}");
     }
 
     #[tokio::test]
@@ -336,6 +372,26 @@ mod tests {
         );
     }
 
+    /// On Server and Data Center an attachment in the trash is read too, so
+    /// it can still be purged.
+    #[tokio::test]
+    async fn a_trashed_attachment_on_server_dc_is_read() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/att1"))
+            .and(wiremock::matchers::query_param("status", "any"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "att1", "type": "attachment", "status": "trashed", "title": "a.png",
+                "container": {"id": "456", "type": "page"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+        let target = api.attachment_delete_target("att1").await.unwrap();
+        assert!(target.starts_with("attachment att1 (a.png"), "{target}");
+    }
+
     #[tokio::test]
     async fn the_labels_of_a_page_are_read_or_the_page_is_missing() {
         let server = MockServer::start().await;
@@ -359,6 +415,15 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Blog post 9 does not exist, or you cannot see it, so nothing was removed"
+        );
+        // Neither a page nor a blog post: named as the page asked for.
+        let err = api
+            .label_removal_target(ConfluenceContentType::Page, "9")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Page 9 does not exist, or you cannot see it, so nothing was removed"
         );
     }
 
@@ -396,6 +461,17 @@ mod tests {
             .restriction_in_place("457", &resolve("457").await)
             .await
             .unwrap());
+        // A blog post's ID is read as one before the page is called missing.
+        serve(
+            &server,
+            "/wiki/api/v2/blogposts/459",
+            serde_json::json!({"id": "459", "status": "current", "title": "B", "spaceId": "1", "version": {"number": 1}}),
+        )
+        .await;
+        assert!(!api
+            .restriction_in_place("459", &resolve("459").await)
+            .await
+            .unwrap());
         let err = api
             .restriction_in_place("458", &resolve("458").await)
             .await
@@ -410,7 +486,7 @@ mod tests {
     async fn a_restriction_read_that_fails_otherwise_is_reported() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(500))
+            .respond_with(ResponseTemplate::new(400))
             .mount(&server)
             .await;
         let api = api(&server.uri());
@@ -422,7 +498,7 @@ mod tests {
             .restriction_in_place("456", &restriction)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("500"), "{err}");
+        assert!(err.to_string().contains("400"), "{err}");
     }
 
     #[test]
