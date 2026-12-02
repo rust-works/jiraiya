@@ -1,4 +1,4 @@
-//! `adf-schema-codegen` — emit `src/atlassian/adf_schema/generated.rs` from
+//! `jiraiya-adf-schema-codegen` — emit `src/atlassian/adf_schema/generated.rs` from
 //! the vendored upstream JSON schema (`assets/adf-schema/full.json`) and its
 //! provenance sidecar (`assets/adf-schema/provenance.json`).
 //!
@@ -15,14 +15,14 @@
 //! Regenerate the file (writes `src/atlassian/adf_schema/generated.rs`):
 //!
 //! ```text
-//! cargo run --bin adf-schema-codegen
+//! cargo run --bin jiraiya-adf-schema-codegen
 //! ```
 //!
 //! CI check — exit non-zero if the committed file is out of date with
 //! respect to the vendored JSON:
 //!
 //! ```text
-//! cargo run --bin adf-schema-codegen -- --check
+//! cargo run --bin jiraiya-adf-schema-codegen -- --check
 //! ```
 //!
 //! `cargo test` runs the same check on the committed files
@@ -59,11 +59,11 @@ struct Provenance {
 
 /// The command that regenerates `generated.rs`, named in every message that
 /// reports it stale.
-const REGENERATE_COMMAND: &str = "cargo run --bin adf-schema-codegen";
+const REGENERATE_COMMAND: &str = "cargo run --bin jiraiya-adf-schema-codegen";
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "adf-schema-codegen",
+    name = "jiraiya-adf-schema-codegen",
     about = "Generate src/atlassian/adf_schema/generated.rs from the vendored @atlaskit/adf-schema JSON"
 )]
 struct Cli {
@@ -97,7 +97,7 @@ fn classify(result: Result<bool>) -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {
-            eprintln!("adf-schema-codegen: {e:#}");
+            eprintln!("jiraiya-adf-schema-codegen: {e:#}");
             ExitCode::from(2)
         }
     }
@@ -146,7 +146,7 @@ fn run(cli: &Cli, stderr: &mut dyn std::io::Write) -> Result<bool> {
         } else {
             writeln!(
                 stderr,
-                "adf-schema-codegen: {} is out of date with respect to {} and {}",
+                "jiraiya-adf-schema-codegen: {} is out of date with respect to {} and {}",
                 cli.output.display(),
                 cli.full_json.display(),
                 cli.provenance.display(),
@@ -287,7 +287,7 @@ const GENERATED_HEADER: &str = "\
 //!    `dist/json-schema/v1/full.json`.
 //! 2. Update `assets/adf-schema/provenance.json` with the new version and
 //!    tarball/JSON SHA-256s.
-//! 3. Run `cargo run --bin adf-schema-codegen`.
+//! 3. Run `cargo run --bin jiraiya-adf-schema-codegen`.
 //! 4. Update the runtime provenance constants in `src/atlassian/adf_schema.rs`
 //!    and review content, attribute, and mark rules against the new schema.
 //! 5. Commit `full.json`, `provenance.json`, this file, and runtime changes together.
@@ -604,7 +604,7 @@ mod tests {
         match run(&cli, &mut stderr) {
             Ok(true) => Ok(()),
             Ok(false) => Err(String::from_utf8_lossy(&stderr).into_owned()),
-            Err(e) => Err(format!("adf-schema-codegen: {e:#}")),
+            Err(e) => Err(format!("jiraiya-adf-schema-codegen: {e:#}")),
         }
     }
 

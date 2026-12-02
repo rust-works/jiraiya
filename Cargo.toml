@@ -112,7 +112,7 @@ path = "src/bin/adf_schema_drift.rs"
 required-features = []
 
 [[bin]]
-name = "adf-schema-codegen"
+name = "jiraiya-adf-schema-codegen"
 path = "src/bin/adf_schema_codegen.rs"
 required-features = []
 
