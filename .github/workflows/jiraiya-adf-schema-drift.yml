@@ -22,13 +22,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build adf-schema-drift
-        run: cargo build --release --bin adf-schema-drift
+      - name: Build jiraiya-adf-schema-drift
+        run: cargo build --release --bin jiraiya-adf-schema-drift
 
       - name: Run drift check
         id: drift
         run: |
-          ./target/release/adf-schema-drift \
+          ./target/release/jiraiya-adf-schema-drift \
             --format both \
             --output-dir .
 

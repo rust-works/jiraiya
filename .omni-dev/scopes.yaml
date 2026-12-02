@@ -14,7 +14,7 @@ scopes:
   - name: "adf"
     description: "ADF schema snapshot, codegen and upstream drift check"
     examples: ["adf: regenerate the schema from @atlaskit/adf-schema", "adf: report mark drift"]
-    file_patterns: ["src/atlassian/adf_schema.rs", "src/atlassian/adf_schema/**", "src/atlassian/adf_*_schema.rs", "src/bin/**", "assets/adf-schema/**", "tests/adf_schema*.rs", ".github/workflows/adf-schema-drift.yml"]
+    file_patterns: ["src/atlassian/adf_schema.rs", "src/atlassian/adf_schema/**", "src/atlassian/adf_*_schema.rs", "src/bin/**", "assets/adf-schema/**", "tests/adf_schema*.rs", ".github/workflows/jiraiya-adf-schema-drift.yml"]
   - name: "cli"
     description: "Command-line interface and argument parsing"
     examples: ["cli: add shell completions", "cli: improve help text"]

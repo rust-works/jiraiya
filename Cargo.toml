@@ -107,7 +107,7 @@ path = "src/mcp_server.rs"
 required-features = ["mcp"]
 
 [[bin]]
-name = "adf-schema-drift"
+name = "jiraiya-adf-schema-drift"
 path = "src/bin/adf_schema_drift.rs"
 required-features = []
 

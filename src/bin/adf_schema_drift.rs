@@ -1,8 +1,8 @@
-//! `adf-schema-drift` — fetch the latest `@atlaskit/adf-schema` upstream and
+//! `jiraiya-adf-schema-drift` — fetch the latest `@atlaskit/adf-schema` upstream and
 //! diff it against the locally-encoded snapshot in
 //! `src/atlassian/adf_schema.rs`.
 //!
-//! Used by `.github/workflows/adf-schema-drift.yml` on a weekly schedule.
+//! Used by `.github/workflows/jiraiya-adf-schema-drift.yml` on a weekly schedule.
 //! Writes `drift-report.md` and/or `drift-report.json` to `--output-dir` and
 //! emits `drift=<bool>`, `version_changed=<bool>` and `schema_changed=<bool>`
 //! to stdout (and to `$GITHUB_OUTPUT` if set), so the workflow can decide
@@ -32,7 +32,7 @@ enum Format {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "adf-schema-drift",
+    name = "jiraiya-adf-schema-drift",
     about = "Detect drift between the local ADF schema snapshot and upstream @atlaskit/adf-schema"
 )]
 struct Cli {
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn cli_defaults_match_documentation() {
-        let cli = Cli::parse_from(["adf-schema-drift"]);
+        let cli = Cli::parse_from(["jiraiya-adf-schema-drift"]);
         assert_eq!(cli.format, Format::Markdown);
         assert_eq!(cli.output_dir, PathBuf::from("."));
     }
@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn cli_accepts_explicit_format_and_output_dir() {
         let cli = Cli::parse_from([
-            "adf-schema-drift",
+            "jiraiya-adf-schema-drift",
             "--format",
             "both",
             "--output-dir",
