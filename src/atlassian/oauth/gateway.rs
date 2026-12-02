@@ -141,11 +141,13 @@ impl Gateway {
         // A `..` in the path would be resolved by the URL parser, and could
         // climb out of this site's product (`/rest/../../<other cloud ID>`).
         if !routed.path().starts_with(&format!("{prefix}/")) {
+            // patchcov: coverage ignore reason="defensive: Url::parse has already resolved every dot segment, so a path that passed the table cannot leave the prefix; kept so that a change to either cannot send a token elsewhere"
             return Err(OAuthError::Unsupported(format!(
                 "Refusing `{}`: its path leaves the site's API",
                 crate::utils::terminal::line(path)
             ))
             .into());
+            // patchcov: coverage end
         }
         Ok(routed.into())
     }
@@ -267,18 +269,13 @@ mod tests {
             "/rest/%2e%2e/%2e%2e/ex/confluence/other/wiki/rest/api/space",
             "/wiki/rest/../../../../oauth/token",
         ] {
-            let result = gateway().route(&format!("{SITE}{path}"));
-            match result {
-                Err(_) => {}
-                Ok(routed) => {
-                    let url = Url::parse(&routed).unwrap();
-                    assert!(
-                        url.path().starts_with(&format!("/ex/jira/{CLOUD}/"))
-                            || url.path().starts_with(&format!("/ex/confluence/{CLOUD}/")),
-                        "{path} -> {routed}"
-                    );
-                }
-            }
+            // The URL parser resolves the dots first, leaving a path the
+            // table does not name.
+            let error = gateway().route(&format!("{SITE}{path}")).unwrap_err();
+            assert!(
+                error.to_string().contains("cannot be reached"),
+                "{path}: {error}"
+            );
         }
     }
 

@@ -267,7 +267,8 @@ mod tests {
 
     use super::*;
     use crate::atlassian::oauth::fixtures::{
-        credentials, endpoints, now, settings_store, token_body, CLIENT_ID, CLIENT_SECRET, NOW,
+        credentials, endpoints, now, path_of, settings_store, token_body, CLIENT_ID, CLIENT_SECRET,
+        NOW,
     };
 
     fn session(server: &MockServer, store: TokenStore, expires_at: Option<i64>) -> Session {
@@ -313,9 +314,7 @@ mod tests {
         expect_refresh(&server, "refresh-1", "access-2", "refresh-2").await;
         let dir = tempfile::tempdir().unwrap();
         let store = settings_store(dir.path(), NOW + 30);
-        let TokenStore::Settings { path, .. } = store.clone() else {
-            unreachable!()
-        };
+        let path = path_of(&store);
         let session = session(&server, store, Some(NOW + 30));
 
         let authorization = session.authorization().await.unwrap();
@@ -345,9 +344,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let store = settings_store(dir.path(), NOW - 5);
-        let TokenStore::Settings { path, .. } = store.clone() else {
-            unreachable!()
-        };
+        let path = path_of(&store);
         session(&server, store, Some(NOW - 5))
             .authorization()
             .await
@@ -390,9 +387,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let store = settings_store(dir.path(), NOW + 30);
-        let TokenStore::Settings { path, .. } = store.clone() else {
-            unreachable!()
-        };
+        let path = path_of(&store);
         let session = session(&server, store, Some(NOW + 30));
         store::write_tokens(
             &path,
@@ -555,9 +550,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let store = settings_store(dir.path(), NOW - 1);
-        let TokenStore::Settings { path, .. } = store.clone() else {
-            unreachable!()
-        };
+        let path = path_of(&store);
         let error = session(&server, store, Some(NOW - 1))
             .authorization()
             .await
@@ -611,9 +604,7 @@ mod tests {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let store = settings_store(dir.path(), NOW - 1);
-        let TokenStore::Settings { path, .. } = store.clone() else {
-            unreachable!()
-        };
+        let path = path_of(&store);
         store::remove_login(&path, None).unwrap();
         let error = session(&server, store, Some(NOW - 1))
             .authorization()
@@ -632,9 +623,7 @@ mod tests {
         expect_refresh(&server, "refresh-1", "access-2", "refresh-2").await;
         let dir = tempfile::tempdir().unwrap();
         let store = settings_store(dir.path(), NOW - 1);
-        let TokenStore::Settings { path, .. } = store.clone() else {
-            unreachable!()
-        };
+        let path = path_of(&store);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
         if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
             // Running as a user that ignores the mode (root): nothing to test.
@@ -672,5 +661,39 @@ mod tests {
             generation: 0,
         };
         assert!(!format!("{authorization:?}").contains("access-1"));
+    }
+
+    #[tokio::test]
+    async fn rotated_tokens_without_a_refresh_token_cannot_be_refreshed_again() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = settings_store(dir.path(), NOW - 1);
+        let path = path_of(&store);
+        let session = session(&server, store, Some(NOW - 1));
+        // Another process saved tokens that are already stale and carry no
+        // refresh token.
+        crate::utils::settings::Settings::remove_env_vars_in(
+            &path,
+            None,
+            &["ATLASSIAN_OAUTH_REFRESH_TOKEN"],
+        )
+        .unwrap();
+        store::write_tokens(
+            &path,
+            None,
+            &TokenSet {
+                access_token: Secret::new("access-other"),
+                refresh_token: None,
+                expires_at: NOW - 1,
+                scopes: Vec::new(),
+            },
+        )
+        .unwrap();
+        let error = session.authorization().await.unwrap_err().to_string();
+        assert!(
+            error.contains("no refresh token in settings.json"),
+            "{error}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

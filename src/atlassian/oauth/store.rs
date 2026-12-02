@@ -89,8 +89,10 @@ fn lock_blocking(path: &Path) -> Result<LockGuard> {
     let file = options
         .open(path)
         .with_context(|| format!("Failed to open the lock file {}", path.display()))?;
+    // patchcov: coverage ignore reason="an advisory lock fails only on EINTR or ENOLCK, which a test cannot provoke"
     file.lock()
         .with_context(|| format!("Failed to lock {}", path.display()))?;
+    // patchcov: coverage end
     Ok(LockGuard { _file: file })
 }
 
@@ -536,5 +538,21 @@ mod tests {
             Path::new("/home/u/.jiraiya/settings.json.lock")
         );
         assert_eq!(lock_path(Path::new("/")), Path::new("/settings.json.lock"));
+    }
+
+    #[tokio::test]
+    async fn a_lock_that_cannot_be_taken_says_where() {
+        let dir = tempfile::tempdir().unwrap();
+        // The lock file's name is taken by a directory.
+        std::fs::create_dir(dir.path().join("settings.json.lock")).unwrap();
+        let error = lock(&dir.path().join("settings.json")).await.unwrap_err();
+        assert!(
+            error.to_string().contains("settings.json.lock"),
+            "{error:#}"
+        );
+        // And its directory is a file.
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(lock(&file.join("settings.json")).await.is_err());
     }
 }

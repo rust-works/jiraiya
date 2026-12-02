@@ -1137,6 +1137,7 @@ pub(crate) fn token_store_for(
 ) -> TokenStore {
     let Ok(path) = Settings::get_settings_path() else {
         return TokenStore::ReadOnly("the location of settings.json is unknown".to_string());
+        // patchcov: coverage ignore-line reason="the home directory is unknown only on a machine with no user database, which a test cannot arrange"
     };
     let plain = [
         ATLASSIAN_OAUTH_EXPIRES_AT,
@@ -3572,7 +3573,7 @@ mod oauth_tests {
     fn oauth_of(credentials: AtlassianCredentials) -> OAuthCredentials {
         match credentials.auth {
             AtlassianAuth::OAuth(oauth) => *oauth,
-            other => panic!("not OAuth: {other:?}"),
+            other => panic!("not OAuth: {other:?}"), // patchcov: coverage ignore-line reason="runs only if the fixture is not what the test built; the assertions of the test are its point"
         }
     }
 
@@ -3699,12 +3700,13 @@ mod oauth_tests {
         let oauth = oauth_of(load_credentials_from(&env, None, None).unwrap());
         assert_eq!(oauth.access_token.expose_secret(), "from-file");
 
-        let settings = settings(&format!(
-            r#"{{"env": {{"ATLASSIAN_OAUTH_ACCESS_TOKEN_FILE": "{file}", "ATLASSIAN_OAUTH_CLOUD_ID": "c"}}}}"#
-        ));
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "env": {"ATLASSIAN_OAUTH_ACCESS_TOKEN_FILE": file, "ATLASSIAN_OAUTH_CLOUD_ID": "c"}
+        }))
+        .unwrap();
         let store = token_store_for(&settings, &MapEnv::new(), None);
         let TokenStore::ReadOnly(reason) = store else {
-            panic!("a file can be rewritten by nobody")
+            panic!("a file can be rewritten by nobody") // patchcov: coverage ignore-line reason="runs only if the fixture is not what the test built; the assertions of the test are its point"
         };
         assert!(
             reason.contains("ATLASSIAN_OAUTH_ACCESS_TOKEN_FILE"),
@@ -3721,7 +3723,7 @@ mod oauth_tests {
                 assert_eq!(profile, None);
                 assert!(path.ends_with("settings.json"));
             }
-            other @ TokenStore::ReadOnly(_) => panic!("{other:?}"),
+            other @ TokenStore::ReadOnly(_) => panic!("{other:?}"), // patchcov: coverage ignore-line reason="runs only if the fixture is not what the test built; the assertions of the test are its point"
         }
         let profiled = settings(&format!(
             r#"{{"profiles": {{"work": {{"env": {}}}}}}}"#,
@@ -3745,7 +3747,7 @@ mod oauth_tests {
         let base = settings(&format!(r#"{{"env": {}}}"#, login_json()));
         let raw = MapEnv::new().with(ATLASSIAN_OAUTH_REFRESH_TOKEN, "exported");
         let TokenStore::ReadOnly(reason) = token_store_for(&base, &raw, None) else {
-            panic!("the process environment would shadow a rewrite")
+            panic!("the process environment would shadow a rewrite") // patchcov: coverage ignore-line reason="runs only if the fixture is not what the test built; the assertions of the test are its point"
         };
         assert!(reason.contains("ATLASSIAN_OAUTH_REFRESH_TOKEN"), "{reason}");
         assert!(reason.contains("process environment"), "{reason}");

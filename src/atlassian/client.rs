@@ -21791,8 +21791,8 @@ mod request_log_tests {
 mod oauth_tests {
     use super::*;
     use crate::atlassian::oauth::fixtures::{
-        credentials, endpoints, settings_store, token_body, CLIENT_ID, CLIENT_SECRET, CLOUD_ID,
-        SITE,
+        credentials, endpoints, path_of, settings_store, token_body, CLIENT_ID, CLIENT_SECRET,
+        CLOUD_ID, SITE,
     };
     use crate::atlassian::oauth::{TokenSet, TokenStore};
     use crate::request_log::{test_sink, RequestLogContext, CTX};
@@ -21989,9 +21989,7 @@ mod oauth_tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let store = settings_store(dir.path(), far_future());
-        let TokenStore::Settings { path: settings, .. } = store.clone() else {
-            unreachable!()
-        };
+        let settings = path_of(&store);
         let client = oauth_client(&server, store, Some(far_future()));
 
         let response = client
@@ -22266,9 +22264,7 @@ mod oauth_tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let store = settings_store(dir.path(), far_future());
-        let TokenStore::Settings { path: settings, .. } = store.clone() else {
-            unreachable!()
-        };
+        let settings = path_of(&store);
         let client = oauth_client(&server, store, Some(far_future()));
         crate::atlassian::oauth::store::write_tokens(
             &settings,

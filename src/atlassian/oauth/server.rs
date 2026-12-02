@@ -240,7 +240,7 @@ impl AuthServer {
         })
         .await
         .map_err(|error| match error {
-            RetryError::Build(error) => error,
+            RetryError::Build(error) => error, // patchcov: coverage ignore-line reason="no request here is built asynchronously, so the retry loop never reports a build failure"
             RetryError::Send(error) => anyhow::Error::new(error)
                 .context("Failed to send a request to Atlassian's authorization server"),
             RetryError::WaitTooLong(wait) => anyhow::Error::new(wait),
@@ -602,5 +602,21 @@ mod tests {
         assert!(defaults.revoke.starts_with("https://auth.atlassian.com/"));
         assert!(defaults.resources.starts_with("https://api.atlassian.com/"));
         assert_eq!(defaults.gateway, "https://api.atlassian.com");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_asks_for_a_long_wait_is_not_waited_for() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "100000"))
+            .mount(&mock)
+            .await;
+        let error = server(&mock)
+            .refresh(&app(), &Secret::new("r"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("asked to wait"), "{error}");
+        assert_eq!(mock.received_requests().await.unwrap().len(), 1);
     }
 }

@@ -98,7 +98,7 @@ impl CallbackListener {
             loop {
                 let Ok((stream, _)) = self.listener.accept().await else {
                     // Out of descriptors, say: do not spin until something frees.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await; // patchcov: coverage ignore-line reason="accept fails only when the process is out of descriptors, which a test cannot arrange without breaking the others"
                     continue;
                 };
                 let sender = sender.clone();
@@ -206,7 +206,7 @@ fn judge(request: &str, port: u16, state: &str) -> Judgement {
         return Judgement::Refused(400);
     }
     let Ok(url) = Url::parse(&format!("http://localhost{target}")) else {
-        return Judgement::Refused(400);
+        return Judgement::Refused(400); // patchcov: coverage ignore-line reason="defensive: a target that starts with a slash always parses after a fixed host"
     };
     if url.path() != CALLBACK_PATH {
         return Judgement::Refused(404);
@@ -520,6 +520,36 @@ mod tests {
         let _ = stream.read_to_string(&mut answer).await;
         assert!(answer.is_empty(), "{answer}");
         // The listener still serves the real redirect.
+        let real = get(
+            port,
+            &format!("/callback?code=ok&state={STATE}"),
+            &format!("localhost:{port}"),
+        )
+        .await;
+        assert!(real.starts_with("HTTP/1.1 200"));
+        assert!(waiting.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_closes_unanswered_and_a_post_are_survived() {
+        let listener = CallbackListener::bind(0).await.unwrap();
+        let port = listener.port();
+        let waiting = tokio::spawn(listener.wait(STATE, Duration::from_secs(10)));
+        // Closes without sending anything.
+        drop(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        // A POST to the callback path is answered 405 and ignored.
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let post = format!(
+            "POST /callback?code=x&state={STATE} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"
+        );
+        stream.write_all(post.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(
+            answer.starts_with("HTTP/1.1 405 Method Not Allowed"),
+            "{answer}"
+        );
+        assert!(!waiting.is_finished());
         let real = get(
             port,
             &format!("/callback?code=ok&state={STATE}"),

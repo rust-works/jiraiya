@@ -612,6 +612,18 @@ mod tests {
     }
 
     #[test]
+    fn the_helpers_limits_and_an_unset_env_target_are_copied() {
+        let env = MapEnv::new()
+            .with(JIRAIYA_OAUTH_CLIENT_ID, CLIENT_ID)
+            .with("JIRAIYA_OAUTH_CLIENT_SECRET_ENV", "NOT_SET_ANYWHERE")
+            .with(crate::utils::secret_env::COMMAND_TIMEOUT_VAR, "5");
+        let app = ClientApp::from_env(&env);
+        let error = app.resolve().unwrap_err().to_string();
+        assert!(error.contains("NOT_SET_ANYWHERE"), "{error}");
+        assert!(format!("{app:?}").contains(crate::utils::secret_env::COMMAND_TIMEOUT_VAR));
+    }
+
+    #[test]
     fn what_is_saved_of_the_app_is_what_was_given() {
         let env = MapEnv::new()
             .with(JIRAIYA_OAUTH_CLIENT_ID, CLIENT_ID)
@@ -753,6 +765,14 @@ pub(crate) mod fixtures {
         TokenStore::Settings {
             path,
             profile: None,
+        }
+    }
+
+    /// The settings file a store from [`settings_store`] names.
+    pub(crate) fn path_of(store: &TokenStore) -> std::path::PathBuf {
+        match store {
+            TokenStore::Settings { path, .. } => path.clone(),
+            TokenStore::ReadOnly(_) => panic!("a settings store was expected"), // patchcov: coverage ignore-line reason="runs only if a test hands a read-only store to a helper for settings stores"
         }
     }
 

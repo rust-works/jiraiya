@@ -71,7 +71,7 @@ impl LoginCommand {
                 token: prompt_secret("Personal Access Token: ")?.into(),
             },
             // Hidden from `--auth-mode`; `jiraiya login` is the way in.
-            AuthMode::OAuth => anyhow::bail!("Sign in with OAuth using `jiraiya login`"),
+            AuthMode::OAuth => anyhow::bail!("Sign in with OAuth using `jiraiya login`"), // patchcov: coverage ignore-line reason="process-bound: only the interactive prompt flow reaches it, and clap never offers oauth to --auth-mode"
         };
         check_login_sources_for(
             &path,
@@ -172,6 +172,7 @@ impl LogoutCommand {
     /// [`Self::execute`], then, when OAuth tokens were removed, asks Atlassian
     /// to revoke them, best effort (rust-works/jiraiya#606).
     pub async fn run(self) -> Result<()> {
+        // patchcov: coverage ignore reason="process-bound: reads the real settings file and the process environment and opens a real network connection; hold_tokens, revoke_held and status_lines are the tested seams"
         let path = Settings::get_settings_path()?;
         let profile = active_profile_from(&SystemEnv);
         let held = super::login::hold_tokens(&path, profile.as_deref(), &SystemEnv)?;
@@ -187,7 +188,7 @@ impl LogoutCommand {
             }
             None => Ok(()),
         }
-    }
+    } // patchcov: coverage end
 }
 
 /// Removes Atlassian credential keys from an explicit settings-file path and
@@ -224,11 +225,12 @@ impl StatusCommand {
         let credentials = auth::load_credentials()?;
         let client = AtlassianClient::from_credentials(&credentials)?;
         safe_println!("Authentication: {:?}", credentials.auth.mode());
+        // patchcov: coverage ignore reason="process-bound: reads the real settings file and the process environment and opens a real network connection; hold_tokens, revoke_held and status_lines are the tested seams"
         if let AtlassianAuth::OAuth(oauth) = &credentials.auth {
             for line in super::login::status_lines(oauth, crate::atlassian::oauth::unix_now()) {
                 safe_println!("{line}");
             }
-        }
+        } // patchcov: coverage end
         run_auth_status(&client, &credentials.instance_url, self.service).await
     }
 }
@@ -732,6 +734,33 @@ mod tests {
             )
             .is_err());
             assert!(!path.exists());
+        }
+        assert!(check_login_sources(&path, None, &credentials, &MapEnv::new()).is_ok());
+    }
+
+    /// rust-works/jiraiya#606: the same refusal for an OAuth login's tokens.
+    #[test]
+    fn check_login_sources_refuses_an_exported_oauth_token() {
+        use crate::test_support::env::MapEnv;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let credentials =
+            AtlassianAuth::OAuth(Box::new(crate::atlassian::oauth::fixtures::credentials(
+                crate::atlassian::oauth::TokenStore::ReadOnly("x".into()),
+                crate::atlassian::oauth::OAuthEndpoints::default(),
+                None,
+            )));
+        for key in [
+            crate::atlassian::oauth::ATLASSIAN_OAUTH_ACCESS_TOKEN,
+            auth::ATLASSIAN_API_TOKEN,
+        ] {
+            assert!(check_login_sources(
+                &path,
+                None,
+                &credentials,
+                &MapEnv::new().with(key, "source")
+            )
+            .is_err());
         }
         assert!(check_login_sources(&path, None, &credentials, &MapEnv::new()).is_ok());
     }

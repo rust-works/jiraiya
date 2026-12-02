@@ -84,6 +84,7 @@ pub struct OAuthLoginCommand {
 impl OAuthLoginCommand {
     /// Signs in and saves the result.
     pub async fn execute(self) -> Result<()> {
+        // patchcov: coverage ignore reason="process-bound: reads the real settings file, stdin, the display and the process environment, and opens a real network connection; run_login is the tested seam"
         let path = Settings::get_settings_path()?;
         let profile = active_profile_from(&SystemEnv);
         let io = LoginIo {
@@ -102,7 +103,7 @@ impl OAuthLoginCommand {
             &mut io::stdout(),
         )
         .await
-    }
+    } // patchcov: coverage end
 }
 
 /// What a login borrows from the outside.
@@ -558,7 +559,7 @@ mod tests {
 
     impl Opener for NoBrowser {
         fn open(&self, _url: &str) -> Result<()> {
-            panic!("no browser may be opened");
+            panic!("no browser may be opened"); // patchcov: coverage ignore-line reason="runs only if a login opens a browser it was told not to"
         }
     }
 
@@ -713,7 +714,7 @@ mod tests {
                         browser(port, target).await;
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::time::sleep(Duration::from_millis(10)).await; // patchcov: coverage ignore-line reason="only if the URL is not printed yet, which depends on timing"
                 }
             }
         });
@@ -783,7 +784,7 @@ mod tests {
         let io = LoginIo {
             display: false,
             opener: &NoBrowser,
-            choose: &|_| Ok(0),
+            choose: &|_| Ok(0), // patchcov: coverage ignore-line reason="a login with no display never asks which site"
         };
         let mut out = Vec::new();
         let error = run_login(
@@ -1138,7 +1139,7 @@ mod tests {
     fn without_a_terminal_the_prompt_is_not_shown() {
         // Test processes have no terminal on standard input.
         if io::stdin().is_terminal() {
-            return;
+            return; // patchcov: coverage ignore-line reason="a test process with a terminal on stdin; CI has none"
         }
         let sites = [Resource {
             id: "1".into(),
@@ -1329,5 +1330,93 @@ mod tests {
         assert!(Cli::command()
             .try_get_matches_from(["jiraiya", "--profile", "p", "login"])
             .is_ok());
+    }
+
+    /// An opener that opens nothing and fails when told to.
+    struct Quiet(bool);
+
+    impl Opener for Quiet {
+        fn open(&self, _url: &str) -> Result<()> {
+            if self.0 {
+                anyhow::bail!("no opener here");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn every_write_failure_of_the_login_output_reaches_the_caller() {
+        use crate::test_support::failing_io::assert_every_write_failure_propagates;
+        for (display, fail) in [(true, false), (true, true), (false, false)] {
+            let opener = Quiet(fail);
+            let io = LoginIo {
+                display,
+                opener: &opener,
+                choose: &|_| Ok(0),
+            };
+            assert_every_write_failure_propagates(|out| {
+                present("https://x.example/a?state=s", false, &io, out)
+            });
+        }
+        let site = Resource {
+            id: "1".into(),
+            name: "One".into(),
+            url: SITE.into(),
+            scopes: vec![],
+        };
+        let tokens = oauth::TokenSet {
+            access_token: "a".into(),
+            refresh_token: None,
+            expires_at: 1,
+            scopes: vec!["read:jira-work".into()],
+        };
+        assert_every_write_failure_propagates(|out| {
+            report(
+                out,
+                Some("work"),
+                SITE,
+                &site,
+                &tokens,
+                &["read:jira-work".into(), "write:jira-work".into()],
+                &["JIRAIYA_OAUTH_CLIENT_ID".into()],
+            )
+        });
+        let sites = [site.clone(), site];
+        assert_every_write_failure_propagates(|out| {
+            choose_from(&sites, &mut &b"1\n"[..], out).map(|_| ())
+        });
+    }
+
+    #[tokio::test]
+    async fn every_write_failure_of_a_logout_reaches_the_caller() {
+        use crate::test_support::failing_io::FailingAfter;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let _ = crate::atlassian::oauth::fixtures::settings_store(dir.path(), 5);
+        for ok in [true, false] {
+            let held = hold_tokens(&settings, None, &app_env()).unwrap().unwrap();
+            let endpoints = if ok {
+                endpoints(&server)
+            } else {
+                OAuthEndpoints {
+                    revoke: "http://127.0.0.1:1/revoke".to_string(),
+                    ..endpoints(&server)
+                }
+            };
+            let error = revoke_held(held, &endpoints, &mut FailingAfter { remaining: 0 })
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("simulated write failure"));
+        }
+    }
+
+    #[test]
+    fn the_shared_test_writer_flushes() {
+        Shared::default().flush().unwrap();
     }
 }

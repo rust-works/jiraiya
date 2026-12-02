@@ -156,11 +156,6 @@ impl SnapshotEnv {
     pub fn insert(&mut self, key: &str, value: &str) {
         self.0.insert(key.to_string(), value.to_string());
     }
-
-    /// The keys held, sorted.
-    pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.0.keys().map(String::as_str)
-    }
 }
 
 impl std::fmt::Debug for SnapshotEnv {
