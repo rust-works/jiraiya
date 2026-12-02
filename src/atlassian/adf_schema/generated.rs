@@ -8,7 +8,7 @@
 //!    `dist/json-schema/v1/full.json`.
 //! 2. Update `assets/adf-schema/provenance.json` with the new version and
 //!    tarball/JSON SHA-256s.
-//! 3. Run `cargo run --bin adf-schema-codegen`.
+//! 3. Run `cargo run --bin jiraiya-adf-schema-codegen`.
 //! 4. Update the runtime provenance constants in `src/atlassian/adf_schema.rs`
 //!    and review content, attribute, and mark rules against the new schema.
 //! 5. Commit `full.json`, `provenance.json`, this file, and runtime changes together.

@@ -22,7 +22,7 @@ Source artefacts for the code-generated ADF schema table (issue #732).
    `full.json` SHA (`shasum -a 256 assets/adf-schema/full.json`).
 4. Run the generator:
    ```
-   cargo run --bin adf-schema-codegen
+   cargo run --bin jiraiya-adf-schema-codegen
    ```
    This rewrites `src/atlassian/adf_schema/generated.rs`.
 5. Update `SCHEMA_VERSION` (`<npm-version>-<refresh-date>`) and
@@ -54,8 +54,8 @@ Source artefacts for the code-generated ADF schema table (issue #732).
 `committed_generated_rs_matches_committed_schema_and_provenance` in
 `src/bin/adf_schema_codegen.rs` renders `generated.rs` from the committed
 `full.json` and `provenance.json` and fails, naming
-`cargo run --bin adf-schema-codegen`, if the committed file differs. The same
-check runs standalone with `cargo run --bin adf-schema-codegen -- --check`,
+`cargo run --bin jiraiya-adf-schema-codegen`, if the committed file differs. The same
+check runs standalone with `cargo run --bin jiraiya-adf-schema-codegen -- --check`,
 which exits non-zero when `generated.rs` is out of date. The comparison is
 byte for byte, so `full.json` (`assets/adf-schema/.gitattributes`) and
 `generated.rs` (`src/atlassian/adf_schema/.gitattributes`) never have their
