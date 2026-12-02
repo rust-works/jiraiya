@@ -30,7 +30,7 @@ not jiraiya ones.
   `secret_env.rs`), settings and profiles (`settings.rs`), HTTP retry and timeouts
   (`http.rs`), owner-only file permissions (`fs.rs`).
 - `src/bin/adf_schema_{codegen,drift}.rs` — regenerate the ADF schema tables and detect
-  drift from Atlassian's published schema (`.github/workflows/adf-schema-drift.yml`).
+  drift from Atlassian's published schema (`.github/workflows/jiraiya-adf-schema-drift.yml`).
 - `docs/specs/jfm.md` is the JFM specification, embedded in the binary as a resource.
 
 ## Conventions

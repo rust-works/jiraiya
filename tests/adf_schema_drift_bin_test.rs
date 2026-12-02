@@ -1,4 +1,4 @@
-//! Integration tests for the `adf-schema-drift` binary.
+//! Integration tests for the `jiraiya-adf-schema-drift` binary.
 //!
 //! Spawns the compiled binary as a subprocess with `JIRAIYA_ADF_SCHEMA_LATEST_URL`
 //! pointing at a `wiremock` server, exercising end-to-end the fetch flow,
@@ -82,7 +82,7 @@ async fn binary_fetches_via_env_url_and_writes_outputs() {
         .write_all(b"")
         .unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_adf-schema-drift");
+    let exe = env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift");
     let output = Command::new(exe)
         .args([
             "--format",
@@ -145,7 +145,7 @@ async fn binary_reports_version_only_bump_as_no_drift() {
         .await;
 
     let workdir = tempfile::tempdir().unwrap();
-    let exe = env!("CARGO_BIN_EXE_adf-schema-drift");
+    let exe = env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift");
     let output = Command::new(exe)
         .args(["--output-dir", workdir.path().to_str().unwrap()])
         .env(NPM_LATEST_URL_ENV, format!("{}/latest", server.uri()))
@@ -178,7 +178,7 @@ async fn binary_exits_nonzero_on_npm_5xx() {
         .await;
 
     let workdir = tempfile::tempdir().unwrap();
-    let exe = env!("CARGO_BIN_EXE_adf-schema-drift");
+    let exe = env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift");
     let output = Command::new(exe)
         .args(["--output-dir", workdir.path().to_str().unwrap()])
         .env(NPM_LATEST_URL_ENV, format!("{}/latest", server.uri()))
@@ -196,7 +196,7 @@ async fn binary_exits_nonzero_on_npm_5xx() {
 
 #[test]
 fn binary_help_succeeds() {
-    let exe = env!("CARGO_BIN_EXE_adf-schema-drift");
+    let exe = env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift");
     let output = Command::new(exe).arg("--help").output().expect("spawn");
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();

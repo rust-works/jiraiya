@@ -27,7 +27,7 @@ Source artefacts for the code-generated ADF schema table (issue #732).
    This rewrites `src/atlassian/adf_schema/generated.rs`.
 5. Update `SCHEMA_VERSION` (`<npm-version>-<refresh-date>`) and
    `UPSTREAM_TARBALL_SHA256` in `src/atlassian/adf_schema.rs` to match the
-   new provenance. The `adf-schema-drift` report lists the attribute and
+   new provenance. The `jiraiya-adf-schema-drift` report lists the attribute and
    allowed-mark differences between the vendored and the new `full.json`
    (attribute and mark constraints can change without content-model drift);
    carry them into `src/atlassian/adf_attr_schema.rs` and
