@@ -15,7 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::atlassian::account_id::{is_account_id, not_an_account_id, ACCOUNT_ID_FORMS};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
-use crate::atlassian::document::CustomFieldSection;
+use crate::atlassian::document::{keep_scalars_as_written, CustomFieldSection};
 use crate::atlassian::jira_bulk::BulkFieldOption;
 use crate::atlassian::jira_bulk_edit::{pick_option, pick_option_by_name};
 use crate::atlassian::jira_label::check_label;
@@ -43,16 +43,19 @@ use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
 ///
 /// Field names are looked up in [`EditMeta`]; entries already formatted as
 /// `customfield_<digits>` bypass the lookup. An unknown or ambiguous name
-/// produces an error naming the available editable fields.
+/// produces an error naming the available editable fields. Two entries or
+/// sections that name one field, such as by its name and its ID, are refused.
 pub fn resolve_custom_fields(
     scalars: &BTreeMap<String, serde_norway::Value>,
     sections: &[CustomFieldSection],
     editmeta: &EditMeta,
 ) -> Result<BTreeMap<String, serde_json::Value>> {
     let mut out: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut claims = FieldClaims::default();
 
     for (key, value) in scalars {
         let (id, field) = lookup_field(editmeta, key)?;
+        claims.claim(editmeta, &id, FieldSource::Entry(key))?;
         if field.is_adf_rich_text() {
             let payload = rich_text_scalar_to_api_value(value, &field.name, &id)?;
             out.insert(id, payload);
@@ -69,6 +72,7 @@ pub fn resolve_custom_fields(
 
     for section in sections {
         let (id, field) = resolve_section_field(editmeta, section)?;
+        claims.claim(editmeta, &id, FieldSource::Section(&section.name))?;
         if !field.is_adf_rich_text() {
             bail!(
                 "Field '{}' ({}) is not a rich-text field; put scalar values in `custom_fields:` frontmatter instead of a body section",
@@ -87,6 +91,50 @@ pub fn resolve_custom_fields(
     }
 
     Ok(out)
+}
+
+/// Where a value for a field was written, as [`FieldClaims`] names it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FieldSource<'a> {
+    /// A `custom_fields:`, `--set-field` or field map entry, by its key.
+    Entry(&'a str),
+    /// A rich-text body section, by the name in its tag.
+    Section(&'a str),
+}
+
+impl std::fmt::Display for FieldSource<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Entry(key) => write!(f, "`{key}`"),
+            Self::Section(name) => write!(f, "the body section `{name}`"),
+        }
+    }
+}
+
+/// The fields that values have been given for, so that two naming one field,
+/// such as `Story Points` and its `customfield_<id>`, are refused: only one of
+/// them could be sent (issue #599).
+#[derive(Debug, Default)]
+pub(crate) struct FieldClaims(BTreeMap<String, String>);
+
+impl FieldClaims {
+    /// Records that `source` gives the field `id` of `screen`.
+    ///
+    /// # Errors
+    ///
+    /// When another source has given it, naming both.
+    pub(crate) fn claim(
+        &mut self,
+        screen: &EditMeta,
+        id: &str,
+        source: FieldSource<'_>,
+    ) -> Result<()> {
+        let Some(first) = self.0.insert(id.to_string(), source.to_string()) else {
+            return Ok(());
+        };
+        let name = screen.fields.get(id).map_or(id, |field| &field.name);
+        bail!("{first} and {source} both set field '{name}' ({id}); give it only once")
+    }
 }
 
 /// Looks up a field by id-or-name, preferring an exact id match
@@ -347,9 +395,11 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// or versions list takes one for each element; see [`named_list_value`].
 ///
 /// A decimal is refused where a field takes text or a name; see
-/// [`number_as_text`]. There a whole number stands for its digits, except
-/// that a text field is sent the number itself, for JIRA to judge. A number
-/// field takes either kind.
+/// [`number_as_text`]. There a whole number stands for its digits, which a
+/// text field is sent as text. A number field takes either kind. A whole
+/// number or boolean that reads as something other than what was written
+/// (`0x10`, `+5`, `True`) arrives here as text; see
+/// [`keep_scalars_as_written`].
 ///
 /// A value that [`clears`] the field (null, or text that is empty or only
 /// whitespace) sends `null` for an option, issue-link, number, date, version
@@ -437,13 +487,14 @@ fn scalar_to_api_value(
         ("date", _) => date_value(value, field),
         ("datetime", _) => datetime_value(value, field),
         ("version", _) => version_value(value, field, id),
-        ("string", _) => {
-            // Sent as a number it would not be the text that was written.
-            if let serde_norway::Value::Number(number) = value {
-                number_as_text(number, &field.name)?;
+        // JIRA refuses a number for a text field (`Operation value must be a
+        // string`), so a whole number is sent as its digits.
+        ("string", _) => match value {
+            serde_norway::Value::Number(number) => {
+                number_as_text(number, &field.name).map(serde_json::Value::String)
             }
-            yaml_to_json(value)
-        }
+            _ => yaml_to_json(value),
+        },
         ("user", _) => Err(anyhow!(
             "Unsupported field type 'user' for '{}'; only user-valued custom fields can be set \
              this way. Set the assignee or reporter with `--assignee` or `--reporter` (MCP: \
@@ -1161,19 +1212,22 @@ pub fn parse_set_field(input: &str) -> Result<(String, serde_norway::Value)> {
 /// Reads text written as a YAML flow collection (`[a, b]` or `{k: v}`) as that
 /// collection, so a text value can still carry a list or a mapping where the
 /// field takes one. `None` when the text is not delimited that way or does not
-/// parse to the collection it looks like.
+/// parse to the collection it looks like. Its whole numbers and booleans are
+/// kept as written; see [`keep_scalars_as_written`].
 pub(crate) fn flow_collection(text: &str) -> Option<serde_norway::Value> {
     let trimmed = text.trim();
     let (open, close) = (trimmed.chars().next()?, trimmed.chars().next_back()?);
     if !matches!((open, close), ('[', ']') | ('{', '}')) {
         return None;
     }
-    serde_norway::from_str::<serde_norway::Value>(trimmed)
+    let mut value = serde_norway::from_str::<serde_norway::Value>(trimmed)
         .ok()
         .filter(|value| match open {
             '[' => value.is_sequence(),
             _ => value.is_mapping(),
-        })
+        })?;
+    keep_scalars_as_written(&mut value, trimmed);
+    Some(value)
 }
 
 /// Translates an `accountId`-style assignee/reporter input to the JSON
@@ -3940,11 +3994,14 @@ content:
             resolve_one(&meta, "Code name", parsed("'2.10'")),
             Ok(serde_json::json!("2.10"))
         );
-        // A whole number is sent as before, for Jira to judge.
-        assert_eq!(
-            resolve_one(&meta, "Code name", parsed("7")),
-            Ok(serde_json::json!(7))
-        );
+        // Issue #594: Jira refuses a number for a text field, so a whole
+        // number is sent as its digits.
+        for (yaml, sent) in [("2024", "2024"), ("-7", "-7"), ("'007'", "007")] {
+            assert_eq!(
+                resolve_one(&meta, "Code name", parsed(yaml)),
+                Ok(serde_json::json!(sent))
+            );
+        }
         for value in [parsed("2.5"), text("2.5")] {
             assert_eq!(
                 resolve_one(&meta, "Points", value),
@@ -4106,6 +4163,192 @@ content:
         assert_eq!(
             resolve_custom_fields(&scalars, &[], &meta).unwrap()["customfield_1"],
             serde_json::json!({"value": "Red"})
+        );
+    }
+
+    // ── spellings YAML reads by value (issue #593) ────────────
+
+    /// Resolves `--set-field "NAME=VALUE"` against `meta`.
+    fn resolve_argument(
+        meta: &EditMeta,
+        argument: &str,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let (name, value) = parse_set_field(argument).unwrap();
+        resolve_one(meta, &name, value)
+    }
+
+    #[test]
+    fn flow_text_keeps_numbers_and_booleans_as_written() {
+        let strings = list_meta(Some("string"));
+        assert_eq!(
+            resolve_argument(
+                &strings,
+                "Flags=[0x10, 0o17, 0b11, +5, -0, True, TRUE, False]"
+            ),
+            Ok(serde_json::json!([
+                "0x10", "0o17", "0b11", "+5", "-0", "True", "TRUE", "False"
+            ]))
+        );
+        // Written as they read, they are as before.
+        assert_eq!(
+            resolve_argument(&strings, "Flags=[16, -5, true, false, '0x10', 007]"),
+            Ok(serde_json::json!([
+                "16", "-5", "true", "false", "0x10", "007"
+            ]))
+        );
+        assert_eq!(
+            resolve_argument(&list_meta(Some("option")), "Flags=[+5, True]"),
+            Ok(serde_json::json!([{"value": "+5"}, {"value": "True"}]))
+        );
+        // A decimal is still refused.
+        assert_asks_for_quotes(resolve_argument(&strings, "Flags=[+2.10]"), "2.1", "Flags");
+    }
+
+    #[test]
+    fn a_number_written_another_way_selects_no_other_version_or_component() {
+        // Each of 16 and 5 is both a name and an ID the screen lists.
+        let offered: &[(&str, &str)] = &[("16", "5"), ("5", "16")];
+        let components = components_meta(offered);
+        for value in ["[0x10]", "[+5]", "[{name: 0x10}]", "[{id: 0x10}]"] {
+            let err = resolve_argument(&components, &format!("Components={value}")).unwrap_err();
+            assert!(
+                err.contains("takes one of its components"),
+                "{value}: {err}"
+            );
+        }
+        let versions = version_meta(offered);
+        for value in ["{name: +5}", "{id: 0x10}"] {
+            let err = resolve_argument(&versions, &format!("Target version={value}")).unwrap_err();
+            assert!(err.contains("takes one of its versions"), "{value}: {err}");
+        }
+        // A name written that way is that name, a boolean's spelling too.
+        let named = components_meta(&[("20", "0x10"), ("21", "True")]);
+        assert_eq!(
+            resolve_argument(&named, "Components=[0x10, {name: True}]"),
+            Ok(serde_json::json!([{"id": "20"}, {"id": "21"}]))
+        );
+        assert_eq!(
+            resolve_argument(&version_meta(&[("20", "+5")]), "Target version={name: +5}"),
+            Ok(serde_json::json!({"id": "20"}))
+        );
+    }
+
+    #[test]
+    fn a_number_field_reads_a_signed_number_and_refuses_other_spellings() {
+        let meta = meta(&[("customfield_2", "Points", "number", None)]);
+        for (written, sent) in [("+5", 5), ("-0", 0)] {
+            assert_eq!(
+                resolve_one(&meta, "Points", text(written)),
+                Ok(serde_json::json!(sent))
+            );
+        }
+        let err = resolve_one(&meta, "Points", text("0x10")).unwrap_err();
+        assert!(err.contains("got '0x10'"), "{err}");
+    }
+
+    #[test]
+    fn an_issue_reference_keeps_a_key_or_id_as_written() {
+        let meta = meta(&[("parent", "Parent", "issuelink", None)]);
+        assert_eq!(
+            resolve_argument(&meta, "Parent={id: 0x10}"),
+            Ok(serde_json::json!({"id": "0x10"}))
+        );
+        assert_eq!(
+            resolve_argument(&meta, "Parent={key: +5}"),
+            Ok(serde_json::json!({"key": "+5"}))
+        );
+    }
+
+    #[test]
+    fn a_raw_adf_document_written_as_text_keeps_its_json_values() {
+        let value = flow_collection(
+            "{type: doc, version: +1, content: [{type: table, attrs: \
+             {isNumberColumnEnabled: True}}]}",
+        )
+        .unwrap();
+        assert_eq!(value["version"], serde_norway::Value::Number(1.into()));
+        assert_eq!(
+            value["content"][0]["attrs"]["isNumberColumnEnabled"],
+            serde_norway::Value::Bool(true)
+        );
+    }
+
+    // ── two values for one field (issue #599) ─────────────────
+
+    fn assert_set_twice(
+        result: Result<BTreeMap<String, serde_json::Value>>,
+        first: &str,
+        second: &str,
+        field: &str,
+    ) {
+        let err = format!("{:#}", result.unwrap_err());
+        let expected = format!("{first} and {second} both set field {field}; give it only once");
+        assert_eq!(err, expected);
+    }
+
+    #[test]
+    fn a_field_given_by_its_name_and_its_id_is_refused() {
+        let meta = meta(&[
+            ("customfield_1", "Points", "number", None),
+            ("customfield_2", "Zone", "string", None),
+        ]);
+        let scalars = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), text(value)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        // Whichever sorts later, and even where the two agree.
+        for (name, id, field) in [
+            ("Points", "customfield_1", "'Points' (customfield_1)"),
+            ("Zone", "customfield_2", "'Zone' (customfield_2)"),
+        ] {
+            for values in [("5", "8"), ("8", "8"), ("", "8")] {
+                let given = scalars(&[(name, values.0), (id, values.1)]);
+                let (first, second) = if name < id { (name, id) } else { (id, name) };
+                assert_set_twice(
+                    resolve_custom_fields(&given, &[], &meta),
+                    &format!("`{first}`"),
+                    &format!("`{second}`"),
+                    field,
+                );
+            }
+        }
+        let different = scalars(&[("Points", "5"), ("customfield_2", "x")]);
+        assert_eq!(
+            resolve_custom_fields(&different, &[], &meta).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_rich_text_field_given_twice_is_refused() {
+        let meta = meta(&[("customfield_1", "Notes", "string", Some(CUSTOM_TEXTAREA))]);
+        let section = |name: &str, id: &str| CustomFieldSection {
+            name: name.to_string(),
+            id: id.to_string(),
+            body: "Text".to_string(),
+        };
+        let entry = BTreeMap::from([("customfield_1".to_string(), text("Other"))]);
+        assert_set_twice(
+            resolve_custom_fields(&entry, &[section("Notes", "customfield_1")], &meta),
+            "`customfield_1`",
+            "the body section `Notes`",
+            "'Notes' (customfield_1)",
+        );
+        // One section is found by its ID, the other by its name.
+        assert_set_twice(
+            resolve_custom_fields(
+                &BTreeMap::new(),
+                &[
+                    section("Old name", "customfield_1"),
+                    section("Notes", "customfield_9"),
+                ],
+                &meta,
+            ),
+            "the body section `Old name`",
+            "the body section `Notes`",
+            "'Notes' (customfield_1)",
         );
     }
 }

@@ -238,6 +238,7 @@ pub struct JiraCreateParams {
     /// The description belongs in `description`: a `Description` entry here
     /// together with `description` (or `description_path`) is rejected. A
     /// `Summary` entry may give the summary instead of `summary`, not with it.
+    /// Give each field once: a name and its ID together are rejected.
     #[serde(default)]
     pub custom_fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     /// When true, validate and return the would-be request (method, path,
@@ -1938,7 +1939,8 @@ impl JiraiyaServer {
                        the API shape, so pass natural values: `{\"Labels\": [\"a\", \"b\"], \
                        \"Story Points\": 8, \"Acceptance Criteria\": \"- one\\n- two\"}`. \
                        Give text and names as strings: a decimal such as 2.10, which JSON \
-                       reads as 2.1, is refused where one is expected. String \
+                       reads as 2.1, is refused where one is expected. Give each \
+                       field once: its name and its ID together are refused. String \
                        values for rich-text fields are JFM markdown auto-converted to ADF; \
                        pass a raw ADF object (`{\"type\": \"doc\", ...}`) to bypass \
                        conversion. `null` or `\"\"` clears a field (a list field is sent as \
@@ -6227,6 +6229,136 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    // ── values as written, and a field given twice (#593, #594, #599) ──
+
+    /// Mounts the typed-values screen as `PROJ-1`'s read, edit screen,
+    /// transition screen, and the create screen of `PROJ` Task.
+    async fn mount_typed_values_screens(server: &MockServer) {
+        let screen = crate::test_support::typed_values_screen();
+        mount_expanded_transitions(server, screen.clone()).await;
+        crate::test_support::mount_create_screen(server, "PROJ", "Task", screen.clone()).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "fields": screen })),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {"summary": "T", "customfield_1": 8},
+                "names": {"customfield_1": "Points"}
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn jira_edit_sends_whole_numbers_and_flow_text_as_written() {
+        let server = MockServer::start().await;
+        mount_typed_values_screens(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({"fields": {
+                "customfield_10": "2024",
+                "customfield_11": ["0x10", "+5", "True", "true"]
+            }})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fields = edit_fields(&[
+            ("Code", serde_json::json!(2024)),
+            ("Tags", serde_json::json!("[0x10, +5, True, true]")),
+        ]);
+        run_jira_edit(
+            &mock_client(&server.uri()),
+            &mock_cache(),
+            "PROJ-1",
+            &fields,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_write_tools_refuse_a_field_given_twice_before_writing() {
+        let server = MockServer::start().await;
+        mount_typed_values_screens(&server).await;
+        for verb in ["POST", "PUT"] {
+            Mock::given(method(verb))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        let client = mock_client(&server.uri());
+        let assert_refused = |result: Result<String>| {
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(
+                err.contains(
+                    "`Points` and `customfield_1` both set field 'Points' (customfield_1)"
+                ),
+                "{err}"
+            );
+        };
+
+        let fields = edit_fields(&[
+            ("Points", serde_json::json!(5)),
+            ("customfield_1", serde_json::json!(8)),
+        ]);
+        for dry_run in [true, false] {
+            assert_refused(run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, dry_run).await);
+            let create = JiraCreateParams {
+                document: None,
+                project: Some("PROJ".to_string()),
+                summary: Some("T".to_string()),
+                custom_fields: Some(fields.clone()),
+                dry_run,
+                ..jira_create_doc_params("", None)
+            };
+            assert_refused(run_jira_create(&client, &create).await);
+        }
+        assert_refused(
+            run_jira_transition(
+                &client,
+                "PROJ-1",
+                Some("Resolve"),
+                None,
+                None,
+                None,
+                Some(&fields),
+                false,
+            )
+            .await,
+        );
+
+        let entries = "custom_fields:\n  Points: 5\n  customfield_1: 8\n";
+        let document = format!("---\ntype: jira\nproject: PROJ\nsummary: T\n{entries}---\n\nB\n");
+        assert_refused(run_jira_create(&client, &jira_create_doc_params(&document, None)).await);
+        let document = format!(
+            "---\ntype: jira\ninstance: {}\nkey: PROJ-1\nsummary: T\n{entries}---\n",
+            server.uri()
+        );
+        assert_refused(
+            run_jira_write(
+                &client,
+                &mock_cache(),
+                "PROJ-1",
+                Some(&document),
+                ReadFormat::Jfm,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await,
+        );
     }
 
     #[tokio::test]

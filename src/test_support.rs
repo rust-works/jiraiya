@@ -1024,6 +1024,21 @@ pub(crate) fn number_like_names_payload() -> serde_json::Value {
     })
 }
 
+/// A screen with a number field `Points`, a text field `Code`, a list of
+/// strings `Tags` and a rich-text field `Notes`.
+pub(crate) fn typed_values_screen() -> serde_json::Value {
+    let custom = "com.atlassian.jira.plugin.system.customfieldtypes";
+    serde_json::json!({
+        "customfield_1": {"name": "Points", "schema": {"type": "number"}},
+        "customfield_10": {"name": "Code",
+            "schema": {"type": "string", "custom": format!("{custom}:textfield")}},
+        "customfield_11": {"name": "Tags",
+            "schema": {"type": "array", "items": "string"}},
+        "customfield_12": {"name": "Notes",
+            "schema": {"type": "string", "custom": format!("{custom}:textarea")}}
+    })
+}
+
 /// The Components, Fix versions and Affects versions fields of a screen, with
 /// the values of [`mount_issue_with_named_lists`] and one more of each. The
 /// archived version is left out, as Jira may.
