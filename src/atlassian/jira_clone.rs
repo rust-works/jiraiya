@@ -28,7 +28,7 @@ use crate::atlassian::create::{
 use crate::atlassian::document::{issue_to_jfm_document, JfmFrontmatter, NamedItem};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
-use crate::utils::path::{attachment_filename, id_component};
+use crate::utils::path::{id_component, upload_filename};
 
 /// The link type that ties a clone to its original: the clone *clones* the
 /// original, which *is cloned by* it.
@@ -851,7 +851,7 @@ async fn download_attachment(
     let bytes = client.get_bytes(&attachment.content_url).await?;
     let own = dir.join(id_component(&attachment.id));
     std::fs::create_dir(&own).with_context(|| format!("Failed to create {}", own.display()))?;
-    let path = own.join(attachment_filename(&attachment.filename, &attachment.id));
+    let path = own.join(upload_filename(&attachment.filename, &attachment.id));
     std::fs::write(&path, bytes).with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(path)
 }
@@ -1299,6 +1299,28 @@ mod tests {
         let yaml = report.to_yaml().unwrap();
         assert!(yaml.contains("key: PROJ-10"), "{yaml}");
         assert!(!yaml.contains("failed"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn a_copied_attachment_keeps_the_characters_of_its_name() {
+        let server = MockServer::start().await;
+        mount_attachment_copy(&server, "PROJ-10").await;
+        // A download saved for the user would drop the mark
+        // (rust-works/jiraiya#587); the copy on the site keeps it.
+        let attachment = CopiedAttachment {
+            id: "30".to_string(),
+            filename: "a\u{200f}b.txt".to_string(),
+            size: 5,
+            content_url: format!("{}/rest/api/3/attachment/content/30", server.uri()),
+        };
+
+        let (_, failed) =
+            copy_attachments(&client(&server), &[attachment], "PROJ-1", "PROJ-10").await;
+
+        assert!(failed.is_empty(), "{failed:?}");
+        let uploads = requests(&server, "POST", "/rest/api/3/issue/PROJ-10/attachments").await;
+        let upload = String::from_utf8_lossy(&uploads[0].body);
+        assert!(upload.contains("filename=\"a\u{200f}b.txt\""), "{upload}");
     }
 
     #[tokio::test]

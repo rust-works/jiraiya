@@ -4,6 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::utils::terminal;
+
 /// The current user's home directory, as [`dirs::home_dir`] finds it.
 ///
 /// A Windows test build reads a non-empty `HOME` first. On Unix
@@ -19,18 +21,40 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
-/// Returns a safe, single-component filename for an attachment.
+/// Returns a safe, single-component filename to save a download of an
+/// attachment under.
 ///
-/// Attachment titles are remote-controlled, so strip everything but the final
-/// path component to prevent a malicious title (e.g. `../../etc/passwd`) from
-/// escaping the destination directory. Falls back to the attachment ID when
-/// the title has no usable file name.
+/// Attachment titles are remote-controlled. A file name is read on a terminal,
+/// so it goes through [`terminal::line`], which removes control and
+/// bidirectional characters (rust-works/jiraiya#587), and then only its final
+/// path component is kept, to prevent a malicious title (e.g.
+/// `../../etc/passwd`) from escaping the destination directory. Falls back to
+/// the attachment ID when that leaves no usable file name.
 pub(crate) fn attachment_filename(title: &str, id: &str) -> String {
+    // Sanitised first, since removing a character can leave `..`.
+    final_component(&terminal::line(title))
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| fallback_filename(id))
+}
+
+/// [`attachment_filename`] for a temporary file that only carries an
+/// attachment to another upload, which names it after the file: the title's
+/// characters are kept as the site holds them.
+pub(crate) fn upload_filename(title: &str, id: &str) -> String {
+    final_component(title).unwrap_or_else(|| fallback_filename(id))
+}
+
+/// The last component of `title` as a path, if it can name a file.
+fn final_component(title: &str) -> Option<String> {
     Path::new(title)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty() && s != "." && s != "..")
-        .unwrap_or_else(|| format!("attachment-{}", id_component(id)))
+}
+
+/// The name of an attachment whose title gives none.
+fn fallback_filename(id: &str) -> String {
+    format!("attachment-{}", id_component(id))
 }
 
 /// A server-supplied ID made safe to use inside a file name: anything but ASCII
@@ -122,6 +146,47 @@ mod tests {
     }
 
     #[test]
+    fn attachment_filename_removes_control_and_bidirectional_characters() {
+        for (title, expected) in [
+            ("a\u{1b}[2J\u{7}.txt", "a[2J.txt"),
+            ("a\0b\u{7f}\u{9b}c", "abc"),
+            ("invoice\u{202e}gpj.exe", "invoicegpj.exe"),
+            ("\u{2066}x\u{2069}\u{200f}.png", "x.png"),
+            ("two\r\nlines\ttabbed", "two lines tabbed"),
+            // Other text is kept.
+            (
+                "Zoë שלום \u{1f469}\u{200d}\u{1f680}.png",
+                "Zoë שלום \u{1f469}\u{200d}\u{1f680}.png",
+            ),
+        ] {
+            assert_eq!(attachment_filename(title, "att-1"), expected, "{title:?}");
+        }
+    }
+
+    #[test]
+    fn attachment_filename_falls_back_when_nothing_visible_is_left() {
+        for title in [
+            "\u{1b}",
+            "\n\t",
+            ".\u{1b}.",
+            "\u{202e}..",
+            "x/.\u{7}.",
+            ".\u{200e}",
+        ] {
+            assert_eq!(attachment_filename(title, "7"), "attachment-7", "{title:?}");
+        }
+    }
+
+    #[test]
+    fn upload_filename_keeps_the_characters_of_the_title() {
+        for title in ["a\u{200f}b.txt", "a\u{1b}b", "  "] {
+            assert_eq!(upload_filename(title, "7"), title);
+        }
+        assert_eq!(upload_filename("../x\u{202e}", "7"), "x\u{202e}");
+        assert_eq!(upload_filename("..", "7"), "attachment-7");
+    }
+
+    #[test]
     fn no_server_value_names_a_file_outside_the_directory() {
         let hostile = [
             "",
@@ -133,6 +198,8 @@ mod tests {
             "/etc/passwd",
             "x/",
             "./.",
+            ".\u{1b}.",
+            "..\u{202e}/x\u{0}/.\u{9b}.",
         ];
         for title in hostile {
             for id in ["1", "../../up", "/abs", ".."] {
@@ -183,6 +250,26 @@ mod tests {
                 "notes-14",
                 "notes-15",
                 "other.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn destinations_tell_apart_names_that_differ_only_in_removed_characters() {
+        assert_eq!(
+            names(&[
+                ("a.txt", "1"),
+                ("a\u{1b}.txt", "2"),
+                ("A\u{202e}.TXT", "3"),
+                ("\u{7}", "4"),
+                ("attachment-4", "5"),
+            ]),
+            [
+                "a-1.txt",
+                "a-2.txt",
+                "A-3.TXT",
+                "attachment-4-4",
+                "attachment-4-5",
             ]
         );
     }
