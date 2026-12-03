@@ -386,8 +386,8 @@ jiraiya auth logout
   alone. Variables exported in your shell stay set. An API token or a PAT is
   not revoked at Atlassian. An OAuth login is: its refresh token is revoked
   first (as far as Atlassian allows, see [oauth.md](oauth.md#what-is-not-verified)),
-  and its tokens, client ID and client secret are removed with the rest. The
-  same command is `jiraiya logout`.
+  and its tokens are removed with the rest; the app's client ID and secret stay,
+  as they are your own configuration. The same command is `jiraiya logout`.
 
 Environment variables take precedence over the settings file. For Server and
 Data Center, and the limits of personal access token support, see

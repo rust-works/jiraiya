@@ -38,10 +38,12 @@ const MAX_REQUEST_BYTES: usize = 8192;
 /// How long a connection has to send its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The page a browser is left on after a successful sign-in.
-const SUCCESS_PAGE: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-<title>jiraiya</title></head><body><h1>Signed in</h1>\
-<p>jiraiya has your Atlassian login. You can close this tab and return to the terminal.</p>\
+/// The page a browser is left on after the redirect arrived. It claims no
+/// success: the code is exchanged and the login saved only after it, and the
+/// terminal says how that went.
+const RETURNED_PAGE: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<title>jiraiya</title></head><body><h1>Return to the terminal</h1>\
+<p>This sign-in step is finished. You can close this tab; jiraiya says in the terminal how the login went.</p>\
 </body></html>";
 
 /// The page after the user declined, or Atlassian reported an error.
@@ -274,7 +276,7 @@ fn judge(request: &RequestHead, port: u16, state: &str) -> (&'static str, &'stat
             DENIED_PAGE,
             Hit::Denied(describe_error(&error, description.as_deref())),
         ),
-        (Some(code), None) if !code.is_empty() => ("200 OK", SUCCESS_PAGE, Hit::Code(code)),
+        (Some(code), None) if !code.is_empty() => ("200 OK", RETURNED_PAGE, Hit::Code(code)),
         _ => ("400 Bad Request", REFUSED_PAGE, Hit::Ignored),
     }
 }
@@ -382,7 +384,11 @@ mod tests {
         )
         .await;
         assert_eq!(status(&head), "HTTP/1.1 200 OK");
-        assert!(body.contains("Signed in"));
+        assert!(body.contains("Return to the terminal"));
+        assert!(
+            !body.contains("Signed in"),
+            "the page claims a success it does not know of"
+        );
         // Nothing of the request is reflected.
         assert!(!body.contains("the-code") && !body.contains(STATE));
         for header in [

@@ -22,8 +22,8 @@ use crate::atlassian::auth;
 use crate::atlassian::oauth::listener::{CallbackError, CallbackListener, CALLBACK_PATH};
 use crate::atlassian::oauth::token::{authorize_url, AuthServer, Resource, TokenGrant};
 use crate::atlassian::oauth::{
-    format_expiry, now_unix, scopes, store, Endpoints, CLIENT_ID_VAR, CLIENT_SECRET_VAR,
-    CLOUD_ID_VAR, DEFAULT_REDIRECT_PORT, REDIRECT_PORT_VAR,
+    format_expiry, now_unix, scopes, store, Endpoints, CLOUD_ID_VAR, DEFAULT_REDIRECT_PORT,
+    REDIRECT_PORT_VAR,
 };
 use crate::cli::atlassian::web::{self, Opener, Os, SystemOpener};
 use crate::utils::env::{EnvSource, SystemEnv};
@@ -204,6 +204,7 @@ pub(crate) async fn run_login(
     let app = store::app_credentials(&env)?;
     let port = redirect_port(options, &env)?;
     let requested = requested_scopes(options, err)?;
+    preflight_site(options, setup, raw)?;
 
     // Listen before anything is opened or printed, so the redirect cannot
     // arrive before there is somebody to take it.
@@ -242,6 +243,44 @@ pub(crate) async fn run_login(
 
     let server = AuthServer::new(setup.endpoints.clone())?;
     let mut grant = server.exchange_code(&app, &code, &redirect_uri).await?;
+    // From here Atlassian has issued tokens. Whatever stops the login before it
+    // is saved leaves them unused, so they are revoked.
+    let finished = finish(
+        options, setup, raw, &server, &requested, &mut grant, input, err,
+    )
+    .await;
+    let (signed, site) = match finished {
+        Ok(done) => done,
+        Err(error) => {
+            revoke_unused(&server, &app, &grant, err).await;
+            return Err(error);
+        }
+    };
+    report(&signed, &site, &grant, setup.profile, out)?;
+    if !store::app_is_in_settings(&settings, setup.profile) {
+        safe_writeln!(
+            err,
+            "Note: the app's client ID and secret came from the environment and were not saved. \
+             Whatever refreshes this login (the MCP server too) needs them in its environment, \
+             or in settings.json: see docs/oauth.md."
+        )?;
+    }
+    Ok(signed)
+}
+
+/// What happens after the code is exchanged: the site is found and chosen, the
+/// checks that need it are made, and the login is saved.
+#[allow(clippy::too_many_arguments)]
+async fn finish(
+    options: &Options,
+    setup: &Setup<'_>,
+    raw: &(dyn EnvSource + Sync),
+    server: &AuthServer,
+    requested: &[String],
+    grant: &mut TokenGrant,
+    input: Option<&mut (dyn BufRead + Send)>,
+    err: &mut (dyn Write + Send),
+) -> Result<(Signed, Resource)> {
     let sites = server.accessible_resources(&grant.access_token).await?;
     let site = choose_site(&sites, options.site.as_deref(), input, err)?;
     let site_url = auth::check_instance_url_to_save(setup.settings_path, setup.profile, &site.url)?;
@@ -249,17 +288,52 @@ pub(crate) async fn run_login(
     if grant.scopes.is_none() && !site.scopes.is_empty() {
         grant.scopes = Some(site.scopes.clone());
     }
-    warn_of_missing_scopes(&requested, &grant, err)?;
+    warn_of_missing_scopes(requested, grant, err)?;
 
-    save(setup, &env, &app, &grant, &site_url, &site.id)?;
+    save(setup, grant, &site_url, &site.id)?;
     let signed = Signed {
         site_url,
         cloud_id: site.id.clone(),
         scopes: grant.scopes.clone().unwrap_or_default(),
         refreshable: grant.refresh_token.is_some(),
     };
-    report(&signed, &site, &grant, setup.profile, out)?;
-    Ok(signed)
+    Ok((signed, site))
+}
+
+/// Revokes tokens that were issued and not saved, as far as Atlassian allows,
+/// and says so. The error that stopped the login is the one reported.
+async fn revoke_unused(
+    server: &AuthServer,
+    app: &crate::atlassian::oauth::token::AppCredentials,
+    grant: &TokenGrant,
+    err: &mut (dyn Write + Send),
+) {
+    let token = grant.refresh_token.as_ref().unwrap_or(&grant.access_token);
+    let _ = match server.revoke(app, token).await {
+        Ok(()) => safe_writeln!(err, "The login was not saved; its tokens were revoked."),
+        Err(_) => safe_writeln!(
+            err,
+            "The login was not saved, and Atlassian did not revoke its tokens; remove the app's \
+             access at https://id.atlassian.com/manage-profile/apps if you want them gone."
+        ),
+    };
+}
+
+/// Refuses, before the browser is opened, what the site the login is for can
+/// already be known to contradict: the `--site` that is a URL and a site
+/// exported in the process environment that it does not name. What only the
+/// sites the account reaches can tell is checked after the code is exchanged,
+/// where a failure revokes the tokens.
+fn preflight_site(options: &Options, setup: &Setup<'_>, raw: &dyn EnvSource) -> Result<()> {
+    let Some(wanted) = options.site.as_deref().map(str::trim) else {
+        return Ok(());
+    };
+    if wanted.starts_with("http://") || wanted.starts_with("https://") {
+        let site_url =
+            auth::check_instance_url_to_save(setup.settings_path, setup.profile, wanted)?;
+        check_site_not_overridden(setup, raw, &site_url)?;
+    }
+    Ok(())
 }
 
 /// Refuses, before the browser is opened, what would leave the login unusable
@@ -478,48 +552,28 @@ fn warn_of_missing_scopes(
     Ok(())
 }
 
-/// Saves the login to `settings.json` under its lock.
-fn save(
-    setup: &Setup<'_>,
-    env: &impl EnvSource,
-    app: &crate::atlassian::oauth::token::AppCredentials,
-    grant: &TokenGrant,
-    site_url: &str,
-    cloud_id: &str,
-) -> Result<()> {
+/// Saves the login to `settings.json` under its lock: the site, the cloud ID
+/// and the tokens, replacing an API token or a PAT. The OAuth app's client ID
+/// and secret are the user's own and are neither written nor removed.
+fn save(setup: &Setup<'_>, grant: &TokenGrant, site_url: &str, cloud_id: &str) -> Result<()> {
     let mut vars: Vec<(String, String)> = vec![
         (
             auth::ATLASSIAN_INSTANCE_URL.to_string(),
             site_url.to_string(),
         ),
         (CLOUD_ID_VAR.to_string(), cloud_id.to_string()),
-        (CLIENT_ID_VAR.to_string(), app.client_id.clone()),
     ];
     vars.extend(
         store::grant_pairs(grant, None)
             .into_iter()
             .map(|(key, value)| (key.to_string(), value)),
     );
-    // The app's secret is saved in the form it was given, so that the MCP
-    // server, which does not have this environment, can refresh the token. A
-    // secret that is fetched by a helper stays fetched by it.
     let mut remove: Vec<&str> = vec![
         auth::ATLASSIAN_EMAIL,
         auth::ATLASSIAN_API_TOKEN,
         auth::ATLASSIAN_PAT,
     ];
     remove.extend(store::LOGIN_KEYS);
-    let secret_replaceable = Settings::ensure_secrets_replaceable(
-        setup.settings_path,
-        setup.profile,
-        &[CLIENT_SECRET_VAR],
-        &setup.env,
-    )
-    .is_ok();
-    if secret_replaceable {
-        remove.push(CLIENT_SECRET_VAR);
-        vars.extend(store::client_secret_pairs(env));
-    }
     let borrowed: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let lock = Settings::lock(setup.settings_path)?;
     Settings::replace_env_vars_locked(
@@ -1034,7 +1088,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_app_can_come_from_the_process_environment_and_is_then_saved() {
+    async fn an_app_from_the_process_environment_is_used_and_not_saved() {
         let fx = Fixture::new().await;
         fx.write_settings(&serde_json::json!({"env": {}}));
         let env = MapEnv::new()
@@ -1044,8 +1098,50 @@ mod tests {
         fx.login(&fx.options(), &env, None, &browser, None)
             .await
             .unwrap();
-        assert_eq!(fx.stored()["env"]["JIRAIYA_OAUTH_CLIENT_ID"], "client-1");
-        assert_eq!(fx.stored()["env"]["JIRAIYA_OAUTH_CLIENT_SECRET"], SECRET);
+        let stored = fx.stored();
+        assert_eq!(stored["env"]["ATLASSIAN_OAUTH_ACCESS_TOKEN"], ACCESS);
+        for key in ["JIRAIYA_OAUTH_CLIENT_ID", "JIRAIYA_OAUTH_CLIENT_SECRET"] {
+            assert!(stored["env"].get(key).is_none(), "{key} was saved");
+        }
+        assert!(!std::fs::read_to_string(fx.path()).unwrap().contains(SECRET));
+        let err = fx.err.text();
+        assert!(
+            err.contains("came from the environment and were not saved"),
+            "{err}"
+        );
+        fx.assert_no_secrets_shown();
+    }
+
+    #[tokio::test]
+    async fn an_app_kept_in_settings_is_left_as_the_user_wrote_it() {
+        let fx = Fixture::new().await;
+        fx.write_settings(&serde_json::json!({"env": {
+            "JIRAIYA_OAUTH_CLIENT_ID": "client-1",
+            "JIRAIYA_OAUTH_CLIENT_SECRET_FILE": "/run/secrets/jiraiya",
+        }}));
+        // The secret is read from the process environment this time; the
+        // settings keep their own spelling, and no notice is needed.
+        let env = MapEnv::new().with("JIRAIYA_OAUTH_CLIENT_SECRET", SECRET);
+        let result = fx
+            .login(
+                &fx.options(),
+                &env,
+                None,
+                &Browser::new(Visit::Approve),
+                None,
+            )
+            .await;
+        // Both a file and the environment name the secret: the resolver
+        // refuses to guess, and nothing is opened or saved.
+        if result.is_ok() {
+            let env = &fx.stored()["env"];
+            assert_eq!(
+                env["JIRAIYA_OAUTH_CLIENT_SECRET_FILE"],
+                "/run/secrets/jiraiya"
+            );
+            assert!(env.get("JIRAIYA_OAUTH_CLIENT_SECRET").is_none());
+            assert!(!fx.err.text().contains("came from the environment"));
+        }
     }
 
     #[tokio::test]
@@ -1553,6 +1649,182 @@ mod tests {
         assert_eq!(plain.timeout, Duration::from_secs(300));
         assert!(plain.scopes.is_empty() && plain.site.is_none() && plain.port.is_none());
         assert!(LoginCommand::try_parse_from(["login", "--port", "70000"]).is_err());
+    }
+
+    /// The requests the mock server got for `path`.
+    async fn requests_to(fx: &Fixture, path: &str) -> Vec<wiremock::Request> {
+        fx.server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.url.path() == path)
+            .collect()
+    }
+
+    async fn mount_revoke(fx: &Fixture, status: u16) {
+        Mock::given(method("POST"))
+            .and(path("/oauth/revoke"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&fx.server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn tokens_that_are_not_saved_because_the_site_is_wrong_are_revoked() {
+        let fx = Fixture::new().await;
+        mount_revoke(&fx, 200).await;
+        let before = fx.stored();
+        let env = MapEnv::new().with("ATLASSIAN_INSTANCE_URL", "https://other.atlassian.net");
+        let error = fx
+            .login(
+                &fx.options(),
+                &env,
+                None,
+                &Browser::new(Visit::Approve),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("ATLASSIAN_INSTANCE_URL"));
+        assert_eq!(fx.stored(), before);
+        let revoked = requests_to(&fx, "/oauth/revoke").await;
+        assert_eq!(revoked.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&revoked[0].body).unwrap();
+        assert_eq!(body["token"], REFRESH);
+        assert!(fx.err.text().contains("its tokens were revoked"));
+        fx.assert_no_secrets_shown();
+    }
+
+    #[tokio::test]
+    async fn tokens_that_cannot_be_revoked_are_said_to_remain() {
+        let fx = Fixture::new().await;
+        two_sites(&fx).await;
+        mount_revoke(&fx, 404).await;
+        let error = fx
+            .login(
+                &fx.options(),
+                &MapEnv::new(),
+                None,
+                &Browser::new(Visit::Approve),
+                None,
+            )
+            .await
+            .unwrap_err();
+        // The error that stopped the login is the one returned.
+        assert!(format!("{error:#}").contains("--site"), "{error:#}");
+        let err = fx.err.text();
+        assert!(err.contains("did not revoke its tokens"), "{err}");
+        assert!(
+            err.contains("id.atlassian.com/manage-profile/apps"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_access_token_is_revoked_when_there_is_no_refresh_token() {
+        let fx = Fixture::new().await;
+        fx.server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": ACCESS,
+                "expires_in": 3600,
+            })))
+            .mount(&fx.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/oauth/token/accessible-resources"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<serde_json::Value>::new()))
+            .mount(&fx.server)
+            .await;
+        mount_revoke(&fx, 200).await;
+        fx.login(
+            &fx.options(),
+            &MapEnv::new(),
+            None,
+            &Browser::new(Visit::Approve),
+            None,
+        )
+        .await
+        .unwrap_err();
+        let revoked = requests_to(&fx, "/oauth/revoke").await;
+        let body: serde_json::Value = serde_json::from_slice(&revoked[0].body).unwrap();
+        assert_eq!(body["token"], ACCESS);
+    }
+
+    #[tokio::test]
+    async fn a_site_url_that_contradicts_the_environment_is_refused_before_the_browser_opens() {
+        let fx = Fixture::new().await;
+        let env = MapEnv::new().with("ATLASSIAN_INSTANCE_URL", "https://other.atlassian.net");
+        let browser = Browser::new(Visit::Approve);
+        let error = fx
+            .login(
+                &Options {
+                    site: Some("https://example.atlassian.net".to_string()),
+                    ..fx.options()
+                },
+                &env,
+                None,
+                &browser,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("ATLASSIAN_INSTANCE_URL"));
+        assert!(browser.opened().is_empty());
+        assert!(requests_to(&fx, "/oauth/token").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_site_url_that_is_not_https_is_refused_before_the_browser_opens() {
+        let fx = Fixture::new().await;
+        let browser = Browser::new(Visit::Approve);
+        let error = fx
+            .login(
+                &Options {
+                    site: Some("http://example.atlassian.net".to_string()),
+                    ..fx.options()
+                },
+                &MapEnv::new(),
+                None,
+                &browser,
+                None,
+            )
+            .await;
+        assert!(error.is_err());
+        assert!(browser.opened().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_site_name_and_a_matching_site_url_go_through() {
+        let fx = Fixture::new().await;
+        let env = MapEnv::new().with("ATLASSIAN_INSTANCE_URL", "https://example.atlassian.net");
+        fx.login(
+            &Options {
+                site: Some("https://example.atlassian.net/".to_string()),
+                ..fx.options()
+            },
+            &env,
+            None,
+            &Browser::new(Visit::Approve),
+            None,
+        )
+        .await
+        .unwrap();
+        let fx = Fixture::new().await;
+        fx.login(
+            &Options {
+                site: Some("Example".to_string()),
+                ..fx.options()
+            },
+            &MapEnv::new(),
+            None,
+            &Browser::new(Visit::Approve),
+            None,
+        )
+        .await
+        .unwrap();
     }
 
     #[test]

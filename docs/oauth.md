@@ -45,16 +45,23 @@ It never appears in the output of a jiraiya command.
 | `JIRAIYA_OAUTH_CLIENT_SECRET` | The app's client secret; also `_FILE`, `_COMMAND` and `_ENV` forms   |
 | `JIRAIYA_OAUTH_REDIRECT_PORT` | The loopback port of the callback URL; default `8976`                |
 
-Set them in the environment for the first login, or keep them in the `env` map of
-`settings.json` (the base map, or a profile's):
+Without `--profile`, jiraiya reads them from the process environment or from the
+`env` map of `settings.json`. Under `--profile`, the client ID and secret are read
+only from that profile's own `env` map, never from the process environment, as the
+credentials are. Keep them in the map:
 
 ```json
 { "env": { "JIRAIYA_OAUTH_CLIENT_ID": "...", "JIRAIYA_OAUTH_CLIENT_SECRET_COMMAND": "op read op://Private/jiraiya/secret" } }
 ```
 
 The client secret is read like every other secret, so a password manager can
-supply it (see [secret commands](secret-commands.md)). Under `--profile`, both are read from the profile's own `env` map and not from
-the process environment, as the credentials are.
+supply it (see [secret commands](secret-commands.md)).
+
+The app is your own configuration. `login` never writes the client ID or secret
+and `logout` never removes them, in any form. A login that used an app taken from
+the process environment says so at the end: whatever refreshes the login later
+(another `jiraiya` call, and the MCP server too) needs the same variables in its
+own environment, or the keys in `settings.json`, to renew the access token.
 
 ## 3. Log in
 
@@ -94,13 +101,23 @@ What happens:
    With several, `--site` chooses; without it a terminal is asked, and with no
    terminal the login stops and names the sites.
 5. The login is saved: `ATLASSIAN_INSTANCE_URL` (the site), the cloud ID, the
-   tokens, when the access token expires, the scopes granted, the client ID and the
-   client secret. It replaces an API token or a PAT saved in the same map.
+   tokens, when the access token expires and the scopes granted. It replaces an
+   API token or a PAT saved in the same map. The app's client ID and secret are
+   not written.
 
 It stops before the browser opens if a token of another kind is exported in the
 shell (that would outrank the file), if a token is fetched by a `_COMMAND`, if the
-app's client ID or secret is missing, or if the port is in use. Nothing is saved
-unless the whole login succeeds.
+app's client ID or secret is missing, if the port is in use, or if `--site` is a
+URL that is refused as an instance URL or that an exported
+`ATLASSIAN_INSTANCE_URL` contradicts. A `--site` given by name, and the single
+site of a login, are only known after the exchange; if one of those checks then
+fails, jiraiya revokes the tokens it just received, says so, and saves nothing.
+When the revocation is refused it says that too, and names
+<https://id.atlassian.com/manage-profile/apps> where the grant can be removed.
+Nothing is saved unless the whole login succeeds.
+
+The page the browser lands on is the same whatever happened: it asks you to return
+to the terminal, which reports the outcome.
 
 `login` warns when the token was granted fewer scopes than were asked for, naming
 them, and when `--scope` leaves out `offline_access` (no refresh token is issued

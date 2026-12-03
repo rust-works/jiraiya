@@ -939,7 +939,14 @@ mod tests {
             assert!(run_logout(&path, None).is_ok());
             let saved: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert_eq!(saved["env"], serde_json::json!({}));
+            // The app is the user's own configuration: the logout keeps it.
+            assert_eq!(
+                saved["env"],
+                serde_json::json!({
+                    "JIRAIYA_OAUTH_CLIENT_ID": "client-1",
+                    "JIRAIYA_OAUTH_CLIENT_SECRET": "client-secret-value",
+                })
+            );
         }
 
         #[tokio::test]
