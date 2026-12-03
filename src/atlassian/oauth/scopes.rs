@@ -5,8 +5,9 @@
 //! gives it. Two things come from it:
 //!
 //! - the scopes `jiraiya login` asks for when `--scope` does not choose
-//!   ([`default_scopes`]): the union over every row, plus `offline_access`, so
-//!   that a token is issued with a refresh token and every command can run; and
+//!   ([`default_scopes`]): the union over every row, less
+//!   [`NOT_REQUESTED_BY_DEFAULT`], plus `offline_access`, so that a token is
+//!   issued with a refresh token and every command can run; and
 //! - the hint an OAuth request that Atlassian refuses with
 //!   "scope does not match" is answered with ([`scope_mismatch_hint`]): the
 //!   scopes that very operation needs.
@@ -29,6 +30,14 @@ use std::sync::LazyLock;
 /// The scope that makes the token endpoint issue a refresh token. It is not an
 /// API scope, so no document lists it.
 pub(crate) const OFFLINE_ACCESS: &str = "offline_access";
+
+/// Scopes of the table that `jiraiya login` asks for only when `--scope` names
+/// them: global-settings administration, which one read uses (the site's time
+/// zone, for a blog post's title check) and the command goes on without.
+const NOT_REQUESTED_BY_DEFAULT: [&str; 1] = ["manage:confluence-configuration"];
+
+/// How a refusal of the unpublished development-information endpoints begins.
+const DEV_STATUS_PREFIX: &str = "/rest/dev-status/";
 
 /// The operations table, as shipped.
 const TABLE: &str = include_str!("scopes.tsv");
@@ -137,11 +146,13 @@ pub(crate) fn operations() -> &'static [Operation] {
 }
 
 /// The scopes `jiraiya login` asks for when `--scope` does not choose: every
-/// scope of the table once, in name order, then [`OFFLINE_ACCESS`].
+/// scope of the table once, in name order, but for
+/// [`NOT_REQUESTED_BY_DEFAULT`], then [`OFFLINE_ACCESS`].
 pub(crate) fn default_scopes() -> Vec<String> {
     let all: BTreeSet<&str> = operations()
         .iter()
         .flat_map(|op| op.scopes.iter().map(String::as_str))
+        .filter(|scope| !NOT_REQUESTED_BY_DEFAULT.contains(scope))
         .collect();
     all.into_iter()
         .map(str::to_string)
@@ -194,31 +205,71 @@ pub(crate) fn is_scope_mismatch(body: &str) -> bool {
 /// The explanation of an operation Atlassian refused because the token's
 /// scopes do not cover it: which scopes it needs, which the token has, and
 /// that the app needs them in the developer console as well as a new login.
+///
+/// A token that has every scope the table lists is not told to add one, and the
+/// development-information endpoints, which Atlassian does not publish, are
+/// said not to work with an OAuth login.
 pub(crate) fn scope_mismatch_hint(method: &str, path: &str, granted: &[String]) -> String {
+    let path = strip_gateway(path);
+    if path.starts_with(DEV_STATUS_PREFIX) {
+        return format!(
+            "Atlassian refused {method} {path} with HTTP 401 (scope does not match). `jira dev` \
+             (the `jira_dev` tool) is not supported with an OAuth login: it reads development \
+             information through endpoints Atlassian does not publish, and no scope is known to \
+             open them to an OAuth token. Use an API token for it (`jiraiya auth login`, in a \
+             profile of its own to keep this login)"
+        );
+    }
     let granted_text = if granted.is_empty() {
         "none recorded".to_string()
     } else {
         granted.join(" ")
     };
-    match find_operation(method, path) {
-        Some(op) => format!(
-            "Atlassian refused {method} {} with HTTP 401: the token's scopes do not match. \
-             That operation needs {}; the token has {granted_text}. Add the missing scopes to \
-             the app under Permissions in the Atlassian developer console, then run \
-             `jiraiya login` again, so that the new token carries them (a token keeps the \
-             scopes it was issued with)",
-            op.path,
-            op.scopes.join(" and ")
-        ),
-        None => format!(
-            "Atlassian refused {method} {} with HTTP 401: the token's scopes do not match. \
+    let Some(op) = find_operation(method, path) else {
+        return format!(
+            "Atlassian refused {method} {path} with HTTP 401: the token's scopes do not match. \
              jiraiya does not know which scope that operation needs; the token has \
              {granted_text}. Find the operation in Atlassian's REST documentation, add its \
              scope to the app under Permissions in the Atlassian developer console, then run \
-             `jiraiya login` again, so that the new token carries it",
-            strip_gateway(path)
-        ),
+             `jiraiya login` again, so that the new token carries it"
+        );
+    };
+    let needed = op.scopes.join(" and ");
+    if missing(&op.scopes, granted).is_empty() {
+        return format!(
+            "Atlassian refused {method} {} with HTTP 401: the token's scopes do not match. That \
+             operation is listed as needing {needed}, which the token has, so adding scopes is \
+             unlikely to help: it may need a scope jiraiya does not know of, or not accept an \
+             OAuth token. Check Atlassian's REST documentation for it, or use an API token \
+             (`jiraiya auth login`)",
+            op.path
+        );
     }
+    let by_name: Vec<&str> = op
+        .scopes
+        .iter()
+        .map(String::as_str)
+        .filter(|scope| {
+            NOT_REQUESTED_BY_DEFAULT.contains(scope) && !granted.iter().any(|g| g == scope)
+        })
+        .collect();
+    let by_name = if by_name.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". `jiraiya login` asks for {} only when `--scope` names it, with every other scope \
+             wanted",
+            by_name.join(" and ")
+        )
+    };
+    format!(
+        "Atlassian refused {method} {} with HTTP 401: the token's scopes do not match. \
+         That operation needs {needed}; the token has {granted_text}. Add the missing scopes to \
+         the app under Permissions in the Atlassian developer console, then run \
+         `jiraiya login` again, so that the new token carries them (a token keeps the \
+         scopes it was issued with){by_name}",
+        op.path
+    )
 }
 
 #[cfg(test)]
@@ -444,6 +495,71 @@ mod tests {
         assert!(unknown.contains("GET /rest/api/3/nothing"), "{unknown}");
     }
 
+    /// The scope of a global-settings administrator: not asked for unless
+    /// named, but still a scope of the table, so a refusal can name it.
+    #[test]
+    fn the_confluence_admin_scope_is_not_asked_for_by_default() {
+        const ADMIN: &str = "manage:confluence-configuration";
+        assert!(!default_scopes().iter().any(|scope| scope == ADMIN));
+        assert!(is_published(ADMIN));
+        let op = find_operation("GET", "/wiki/rest/api/settings/systemInfo").unwrap();
+        assert_eq!(op.scopes, [ADMIN]);
+        let hint = scope_mismatch_hint(
+            "GET",
+            "/wiki/rest/api/settings/systemInfo",
+            &["read:jira-work".to_string()],
+        );
+        assert!(hint.contains(ADMIN), "{hint}");
+        assert!(hint.contains("only when `--scope` names it"), "{hint}");
+        // An operation of the default set says nothing of `--scope`.
+        let hint = scope_mismatch_hint("GET", "/rest/api/3/myself", &[]);
+        assert!(!hint.contains("--scope"), "{hint}");
+    }
+
+    #[test]
+    fn a_token_that_has_every_listed_scope_is_not_told_to_add_one() {
+        let granted = vec![
+            "read:jira-work".to_string(),
+            "read:board-scope:jira-software".to_string(),
+            "read:project:jira".to_string(),
+        ];
+        let hint = scope_mismatch_hint("GET", "/rest/agile/1.0/board", &granted);
+        for part in [
+            "GET /rest/agile/1.0/board",
+            "read:board-scope:jira-software and read:project:jira",
+            "which the token has",
+            "API token",
+        ] {
+            assert!(hint.contains(part), "{part}: {hint}");
+        }
+        for part in ["Add the missing scopes", "`jiraiya login` again"] {
+            assert!(!hint.contains(part), "{part}: {hint}");
+        }
+    }
+
+    #[test]
+    fn development_information_is_said_to_be_unsupported_with_oauth() {
+        let granted = vec!["read:jira-work".to_string()];
+        for path in [
+            "/ex/jira/0000/rest/dev-status/1.0/issue/summary",
+            "/rest/dev-status/1.0/issue/detail",
+        ] {
+            let hint = scope_mismatch_hint("GET", path, &granted);
+            for part in [
+                "`jira dev`",
+                "not supported with an OAuth login",
+                "does not publish",
+                "API token",
+                "`jiraiya auth login`",
+            ] {
+                assert!(hint.contains(part), "{part}: {hint}");
+            }
+            for part in ["Add the missing scopes", "read:jira-work"] {
+                assert!(!hint.contains(part), "{part}: {hint}");
+            }
+        }
+    }
+
     /// `docs/oauth.md` lists the scopes by product and states how many there
     /// are: when the table changes, the page has to be read again.
     #[test]
@@ -463,6 +579,8 @@ mod tests {
             "docs/oauth.md should say {} in all",
             defaults.len()
         );
+        // Not asked for by default, and still explained.
+        assert!(page.contains("`manage:confluence-configuration`"));
         for scope in NOT_SCOPES {
             // Named only to say they are not used.
             assert!(page.matches(&format!("`{scope}`")).count() <= 1, "{scope}");

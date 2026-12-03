@@ -178,13 +178,18 @@ a new one or to log in.
   and the attachments of `confluence download` fail with a message that says so. Use
   an API token for them. (Jira attachments work.)
 - **Server and Data Center.** OAuth 2.0 (3LO) is Cloud only.
-- **Development information** (`jira dev`) uses endpoints Atlassian does not
-  publish; the scope it needs is a guess ([unverified](#what-is-not-verified)).
+- **Development information** (`jira dev`, the `jira_dev` tool). It is not
+  supported with an OAuth login: it uses internal endpoints
+  (`/rest/dev-status/...`) that Atlassian does not publish, and a token holding
+  `read:jira-work` was refused there with `401 ... scope does not match`. No
+  scope is known to open them. Use an API token for it, in a profile of its own
+  to keep the OAuth login.
 
 ## Scopes
 
-`jiraiya login` asks for the union of the scopes every Jira and Confluence
-operation jiraiya makes needs, plus `offline_access`, 43 in all. One table,
+`jiraiya login` asks for the union of the scopes the Jira and Confluence
+operations jiraiya makes need, but for one [global-settings
+scope](#admin-level-scopes), plus `offline_access`, 42 in all. One table,
 `src/atlassian/oauth/scopes.tsv`, lists each operation by API, method and path with
 the scopes Atlassian's OpenAPI description of that API gives it. The default set,
 the list below and the hint printed on a refusal all come from it, and a test
@@ -195,7 +200,8 @@ checks that every scope in it is a scope Atlassian publishes
 with `401`, which jiraiya turns into an error naming the scopes *that
 operation* needs and saying to add them to the app under **Permissions** in the
 developer console **and** to run `jiraiya login` again, because a token keeps
-the scopes it was issued with.
+the scopes it was issued with. When the token already has every scope listed for
+the operation, the error says so instead: adding scopes is unlikely to help.
 
 The names below are the ones in Atlassian's descriptions. Names that look
 plausible but do not exist (`manage:jira-software`, `read:confluence-content`,
@@ -220,8 +226,8 @@ platform's granular set that the agile API also lists, `read:project:jira`,
 `search:confluence`, `read:confluence-content.all`,
 `read:confluence-content.summary`, `write:confluence-content`,
 `write:confluence-file`, `read:confluence-user`, `read:confluence-groups`,
-`read:confluence-space.summary`, `read:content-details:confluence`,
-`manage:confluence-configuration`.
+`read:confluence-space.summary`, `read:content-details:confluence`. Not asked
+for by default: `manage:confluence-configuration`.
 
 ### Confluence REST v2: granular scopes
 
@@ -233,10 +239,11 @@ platform's granular set that the agile API also lists, `read:project:jira`,
 `read:hierarchical-content:confluence`, `read:content.metadata:confluence`,
 `read:task:confluence`, `write:task:confluence`.
 
-### Admin-level scopes in the default set
+### Admin-level scopes
 
 A few operations are listed under an administrator-level scope even though they
-only read, because that is the scope Atlassian's description gives them:
+only read, because that is the scope Atlassian's description gives them. The
+default set includes these:
 
 - `manage:jira-configuration`: `GET /rest/api/3/priority/search` (`jira
   priority list`) and `GET /rest/api/3/field/{fieldId}/context` with its
@@ -256,6 +263,23 @@ scope. The set was not tiered: asking for the least is your choice.
 jiraiya login --scope "read:jira-work write:jira-work read:jira-user offline_access"
 ```
 
+The default set leaves one out:
+
+- `manage:confluence-configuration`, a global-settings administrator scope, used
+  only by `GET /wiki/rest/api/settings/systemInfo`. jiraiya reads the site's time
+  zone there to check that a blog post's title is free on the day it is created
+  or published. Without the scope the command goes on, and says the title was
+  not checked; Confluence itself refuses a new post whose title is taken that
+  day. Renaming or restoring a blog post does not need it.
+
+To have the check, add the scope to the app under **Permissions** and name it
+with `--scope`, along with every other scope you want. `jiraiya auth status`
+shows the current ones after `Scopes:`:
+
+```bash
+jiraiya login --scope "<the scopes auth status shows> manage:confluence-configuration"
+```
+
 ### Where the table comes from
 
 The scopes were read on 2026-12-03 from the `security` entry of each operation in
@@ -272,8 +296,9 @@ Some rows are assumptions, marked as such in the table's last column: the
 published Confluence v1 description is a trimmed subset that leaves out the
 content reads and writes (`GET`, `PUT` and `DELETE /wiki/rest/api/content/{id}` and
 the comment listing), which are given the content scopes of the operations next to
-them, and the `dev-status` endpoints of Jira are not described at all (given
-`read:jira-work`). Nothing compares the table with the published descriptions
+them, and the `dev-status` endpoints of Jira are not described at all (listed
+with `read:jira-work`, though [they refuse an OAuth
+token](#what-oauth-cannot-do)). Nothing compares the table with the published descriptions
 automatically.
 
 ## What is not verified
@@ -301,7 +326,7 @@ depends on that no test here can settle:
   `https://auth.atlassian.com/oauth/revoke`, which Atlassian does not document.
   A refusal is reported and the login is removed from the machine anyway.
   Revoke it at <https://id.atlassian.com/manage-profile/apps> to be sure.
-- That a **43-scope authorization URL** is accepted (it is about 1.5 KB).
+- That a **42-scope authorization URL** is accepted (it is about 1.5 KB).
 - Whether an app that is not shared may be authorized by accounts other than its
   owner (the console's **Distribution** page).
 - **PKCE** is not used. Atlassian does not document it for 3LO, and the app is a

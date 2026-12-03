@@ -1935,10 +1935,20 @@ impl ConfluenceApi {
     /// be told (see [`blog_date::publication_date`]). Confluence dates it in
     /// the site's time zone, whatever the user's own zone.
     async fn new_blog_post_date(&self, now: jiff::Timestamp) -> Result<jiff::civil::Date, String> {
-        let site = self
-            .site_time_zone()
-            .await
-            .map_err(|err| format!("the site's time zone could not be read ({err:#})"))?;
+        let site = self.site_time_zone().await.map_err(|err| {
+            // `jiraiya login` does not ask for the scope this read needs, so
+            // an OAuth login is refused it as a matter of course: the reason
+            // is kept short, without the whole explanation of the refusal.
+            let why = match err.downcast_ref::<AtlassianError>() {
+                Some(AtlassianError::OAuthScopeMismatch(_)) => {
+                    "Atlassian refused the OAuth login, which needs the \
+                     `manage:confluence-configuration` scope for it: see docs/oauth.md"
+                        .to_string()
+                }
+                _ => format!("{err:#}"),
+            };
+            format!("the site's time zone could not be read ({why})")
+        })?;
         blog_date::publication_date(now, &site)
     }
 
