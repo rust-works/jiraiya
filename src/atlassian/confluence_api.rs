@@ -126,7 +126,7 @@ use crate::atlassian::delete_target::{capitalised, missing_target};
 use crate::atlassian::editor_draft::EditorDraft;
 use crate::atlassian::error::{is_no_api_page, summarize_body, AtlassianError};
 use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, selectable_text};
-use crate::atlassian::interrupt::{self, Cancelled};
+use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value, rest_next_url,
@@ -4962,9 +4962,7 @@ impl ConfluenceApi {
     /// them.
     ///
     /// A cancelled call ([`interrupt::requested`]) sends no further batch, and
-    /// fails with [`Cancelled`], naming the labels added. The first batch is
-    /// sent regardless: adding the labels can be the second step of a change,
-    /// such as a create from a template, that has already made its first.
+    /// fails with [`Cancelled`], naming the labels added.
     pub async fn add_labels(&self, page_id: &str, labels: &[String]) -> Result<Vec<String>> {
         let url = format!("{}/label", self.content_url(page_id)?);
         let names = label_names(labels)?;
@@ -4974,7 +4972,10 @@ impl ConfluenceApi {
         // (`labels.too.many.entries`), so more are sent in batches.
         let mut listed = Vec::new();
         for (batch, chunk) in names.chunks(LABELS_PER_REQUEST).enumerate() {
-            if batch > 0 && interrupt::requested() {
+            if interrupt::requested() {
+                if batch == 0 {
+                    return Err(Cancelled(NOTHING_SUBMITTED.to_string()).into());
+                }
                 let added = batch * LABELS_PER_REQUEST;
                 return Err(Cancelled(format!(
                     "The request was cancelled, so jiraiya sent no further request: added the \
@@ -14546,29 +14547,23 @@ mod tests {
         );
     }
 
-    /// The first batch is sent even then: it may be the second step of a
-    /// change that has made its first.
     #[tokio::test]
-    async fn a_cancelled_add_still_sends_its_first_batch() {
-        use crate::atlassian::interrupt::{self, test_support::cancelled};
+    async fn an_add_already_cancelled_sends_nothing() {
+        use crate::atlassian::interrupt::{self, test_support::cancelled, Cancelled};
 
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"results": []})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
 
         let api = ConfluenceApi::new(client);
-        let added = interrupt::scope(cancelled(), api.add_labels("12345", &["a".to_string()]))
+        let err = interrupt::scope(cancelled(), api.add_labels("12345", &["a".to_string()]))
             .await
-            .unwrap();
+            .unwrap_err();
 
-        assert_eq!(added, ["a"]);
+        assert_eq!(
+            err.downcast::<Cancelled>().unwrap().0,
+            "The request was cancelled before anything was submitted"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
