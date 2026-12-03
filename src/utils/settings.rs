@@ -986,12 +986,16 @@ impl Settings {
     /// The lock is on a companion file, `settings.json.lock`, which is not
     /// replaced by a write.
     pub(crate) fn lock(path: &Path) -> Result<SettingsLock> {
+        Self::lock_for(path, SETTINGS_LOCK_WAIT)
+    }
+
+    /// [`Settings::lock`], waiting up to `wait` for another process's hold.
+    pub(crate) fn lock_for(path: &Path, wait: std::time::Duration) -> Result<SettingsLock> {
         let mut name = path
             .file_name()
             .map_or_else(|| "settings.json".into(), std::ffi::OsStr::to_os_string);
         name.push(".lock");
-        crate::utils::fs::lock_exclusive(&path.with_file_name(name), SETTINGS_LOCK_WAIT)
-            .map(SettingsLock)
+        crate::utils::fs::lock_exclusive(&path.with_file_name(name), wait).map(SettingsLock)
     }
 
     /// [`Settings::replace_env_vars_in`] for a caller that holds `lock`.
