@@ -429,6 +429,11 @@ and with a new title the stored body is sent as it was read. When there is
 nothing to write, none of the checks of a write apply, so the edit is not
 refused for the editor's draft, for media Confluence cannot find or for a
 version published while the editor was open. The frontmatter is still checked.
+An edit that has nothing to write, but whose body converts with a warning that
+the markdown the editor was given does not (an image title added, say), is not
+done with: what was typed is lost in the conversion, so the edit reports that
+nothing was written and keeps the document.
+
 An edit has no `--allow-unchanged`. To send an unchanged body anyway, write it
 back as ADF, which does not convert it through JFM: `confluence read ID --format
 adf --out-file body.json`, then `confluence write ID body.json --format adf
@@ -802,6 +807,9 @@ description nor any field changes, nothing is sent. `jira edit` first checks
 whether the body's text changed. A changed body is left out too when it
 converts to the same ADF as the markdown the editor was given, even one that
 does not convert back to the description; otherwise it is compared the same way.
+When that leaves nothing to send, but the body converts with a warning that the
+markdown the editor was given does not (an image title added, say), `jira edit`
+reports that nothing was written and keeps the document.
 
 The assignee has two keys. When `assignee_account_id` differs from the issue's
 assignee, it decides: the issue is assigned to that account ID, without looking

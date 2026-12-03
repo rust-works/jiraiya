@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::same_body;
@@ -686,9 +686,22 @@ fn only_respelt(edited: &AdfDocument, shown: &str) -> bool {
         .is_some_and(|shown| same_body(edited, &shown))
 }
 
+/// Whether converting `edited`, the body of the document the editor returned,
+/// warns of something that converting `shown`, the markdown the editor was
+/// given, does not: it holds something typed since that the conversion drops
+/// or does not read as it was meant.
+fn warns_anew(edited: &str, shown: &str) -> bool {
+    let warned = |markdown| warnings::probe(|| markdown_to_adf(markdown)).1;
+    let shown = warned(shown);
+    warned(edited)
+        .iter()
+        .any(|warning| !shown.contains(warning))
+}
+
 /// Writes the page document the editor returned, checked against `original`,
 /// the page the editor was given. Nothing is sent when the edit changes
-/// neither the title nor the body.
+/// neither the title nor the body, and that is an error, so that the document
+/// is kept, when the conversion warns about what was typed.
 async fn apply_page_edit(
     id: &str,
     api: &dyn AtlassianApi,
@@ -733,6 +746,18 @@ async fn apply_page_edit(
     // version would only repeat the last one.
     if plan.unchanged || (untouched && plan.title.is_none()) {
         print_write_warnings(&plan.warnings);
+        // What was typed and dropped exists only in the document (issue
+        // rust-works/jiraiya#597).
+        if content
+            .source
+            .as_deref()
+            .is_some_and(|edited| warns_anew(edited, &shown.body))
+        {
+            bail!(
+                "Nothing was written: apart from what the warnings above are about, the edit \
+                 changes neither the title nor the body of {content_type} {id}"
+            );
+        }
         safe_println!("{}", unchanged_edit_message(content_type, id));
         return Ok(());
     }
@@ -812,7 +837,8 @@ pub async fn run_jira_edit(key: &str, client: &AtlassianClient, instance_url: &s
 }
 
 /// Writes the difference between the document the editor was given and the one
-/// it returned.
+/// it returned. Finding nothing to send is an error, so that the document is
+/// kept, when the conversion warns about what was typed.
 async fn apply_jira_edit(
     key: &str,
     client: &AtlassianClient,
@@ -863,6 +889,16 @@ async fn apply_jira_edit(
     )
     .await?;
     plan.set_description(effect, original);
+
+    // As for a page: what was typed and dropped exists only in the document
+    // (issue rust-works/jiraiya#597).
+    if description.is_none() && plan.fields.is_empty() && warns_anew(&after.body, &before.body) {
+        print_write_warnings(&plan.warnings);
+        bail!(
+            "Nothing was written: apart from what the warnings above are about, the edit changes \
+             nothing in {key} that can be written"
+        );
+    }
 
     run_write_jira_document(key, description.as_ref(), &plan, true, client).await
 }
@@ -2622,6 +2658,141 @@ mod tests {
         )
         .await;
         (result, file)
+    }
+
+    // ── an edit the conversion drops (issue rust-works/jiraiya#597) ──
+
+    /// A body holding an image, which JFM can give a title that ADF has no
+    /// place for.
+    fn image_body() -> serde_json::Value {
+        let adf = markdown_to_adf("Body\n\n![shot](https://example.com/a.png)\n").unwrap();
+        serde_json::to_value(adf).unwrap()
+    }
+
+    /// Gives the image of [`image_body`] a title.
+    const TITLE_IMAGE: (&str, &str) = ("a.png)", "a.png \"A caption\")");
+
+    #[tokio::test]
+    async fn confluence_edit_whose_only_change_is_dropped_keeps_the_file() {
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let mut api = MockApi::confluence_page(Some(image_body()));
+            if let ContentMetadata::Confluence {
+                content_type: current,
+                ..
+            } = &mut api.content.metadata
+            {
+                *current = content_type;
+            }
+            let (result, file) = drive_page_edit(&api, "e\na\nq\n", &[TITLE_IMAGE]).await;
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("were not applied"), "{err}");
+            assert!(err.contains(&file.display().to_string()), "{err}");
+            assert!(!api.was_update_called());
+            assert!(fs::read_to_string(&file).unwrap().contains("A caption"));
+            fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_says_why_a_dropped_change_wrote_nothing() {
+        let api = MockApi::confluence_page(Some(image_body()));
+        let err = apply_edit(&api, &api.content, &[TITLE_IMAGE])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Nothing was written: apart from what the warnings above are about, the edit changes \
+             neither the title nor the body of page 12345"
+        );
+        assert!(!api.was_update_called());
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_leaves_nothing_once_the_dropped_change_is_taken_out() {
+        let api = MockApi::confluence_page(Some(image_body()));
+        // The second edit takes the title out again, leaving a respelling.
+        let (result, file) = drive_page_edit(
+            &api,
+            "e\na\ne\na\n",
+            &[TITLE_IMAGE, ("a.png \"A caption\")", "a.png)\n\n")],
+        )
+        .await;
+        result.unwrap();
+        assert!(!api.was_update_called());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn only_a_warning_the_shown_markdown_does_not_give_is_new() {
+        let titled = "![a](https://example.com/a.png \"one\")\n";
+        let ((), reported) = warnings::collect_sync(|| {
+            assert!(!warns_anew(titled, titled));
+            assert!(!warns_anew("Plain\n", titled));
+            assert!(warns_anew(titled, "Plain\n"));
+            assert!(warns_anew(
+                &format!("{titled}\n![b](https://example.com/b.png \"two\")\n"),
+                titled
+            ));
+        });
+        // Comparing says nothing itself.
+        assert!(reported.is_empty(), "{reported:?}");
+    }
+
+    #[tokio::test]
+    async fn jira_edit_whose_only_change_is_dropped_keeps_the_file() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let issue = JiraIssue {
+            description_adf: Some(image_body()),
+            ..edit_issue()
+        };
+        let original = issue_to_jfm_document(&issue, &server.uri())
+            .unwrap()
+            .render()
+            .unwrap();
+        let mut input: &[u8] = b"e\na\nq\n";
+        let mut file = std::path::PathBuf::new();
+        let (issue, shown, client) = (&issue, original.as_str(), &client);
+        let err = edit_and_apply(
+            "PROJ-1",
+            original.clone(),
+            &mut |line| io::BufRead::read_line(&mut input, line),
+            &mut |path| {
+                path.clone_into(&mut file);
+                fs::write(path, replaced(&original, &[TITLE_IMAGE]))?;
+                Ok(())
+            },
+            |edited| async move { apply_jira_edit("PROJ-1", client, issue, shown, &edited).await },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(&file.display().to_string()), "{err}");
+        assert!(fs::read_to_string(&file).unwrap().contains("A caption"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+        fs::remove_dir_all(file.parent().unwrap()).unwrap();
+
+        let changed = replaced(shown, &[TITLE_IMAGE]);
+        let err = apply_jira_edit("PROJ-1", client, issue, shown, &changed)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Nothing was written: apart from what the warnings above are about, the edit changes \
+             nothing in PROJ-1 that can be written"
+        );
+    }
+
+    #[tokio::test]
+    async fn jira_edit_with_a_field_to_write_beside_a_dropped_change_writes_it() {
+        let issue = JiraIssue {
+            description_adf: Some(image_body()),
+            ..edit_issue()
+        };
+        assert_eq!(
+            edited_issue(&issue, &[TITLE_IMAGE, ("- old", "- new")]).await,
+            [serde_json::json!({"labels": ["new"]})]
+        );
     }
 
     #[tokio::test]
