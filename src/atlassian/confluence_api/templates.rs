@@ -27,6 +27,7 @@ use crate::atlassian::confluence_template::{
     TemplateEntry, TemplateFormat, TemplateKind,
 };
 use crate::atlassian::confluence_types::{ConfluenceContentType, ConfluenceListing, PageStatus};
+use crate::atlassian::interrupt;
 use crate::atlassian::request_url::{path_segment, query_value};
 use crate::atlassian::warnings;
 
@@ -230,7 +231,8 @@ impl ConfluenceApi {
 
     /// Creates a published page in space `space_key` titled `title` (under
     /// `parent_id`, when given) with `page`'s body, then adds the template's
-    /// labels to it. Returns the new page's ID.
+    /// labels to it. Returns the new page's ID. A cancel does not stop the
+    /// labels, which would leave the new page without them.
     ///
     /// # Errors
     ///
@@ -254,7 +256,8 @@ impl ConfluenceApi {
             )
             .await?;
         if !page.labels.is_empty() {
-            self.add_labels(&id, &page.labels).await.with_context(|| {
+            let labelled = interrupt::run_to_end(self.add_labels(&id, &page.labels)).await;
+            labelled.with_context(|| {
                 format!(
                     "Created page {id} from template {}, but failed to add the template's \
                          labels to it",
@@ -277,6 +280,7 @@ mod tests {
     use crate::atlassian::auth::AtlassianAuth;
     use crate::atlassian::confluence_deployment::ConfluenceServerDcUnsupported;
     use crate::atlassian::confluence_template::{TEMPLATE_EXTENSION_TYPE, VARIABLE_EXTENSION_KEY};
+    use crate::atlassian::interrupt::test_support::cancelled;
 
     fn cloud(server: &MockServer) -> ConfluenceApi {
         ConfluenceApi::new(
@@ -755,6 +759,37 @@ mod tests {
         assert_eq!(sent["body"]["representation"], "atlas_doc_format");
         let body: Value = serde_json::from_str(sent["body"]["value"].as_str().unwrap()).unwrap();
         assert_eq!(body["content"], content);
+    }
+
+    /// rust-works/jiraiya#582: labelling the new page is the second step of
+    /// one change, so a cancel does not leave labels off it, even those that
+    /// take more than one request.
+    #[tokio::test]
+    async fn a_cancelled_create_from_template_still_adds_every_label() {
+        let server = MockServer::start().await;
+        let content = json!([{"type": "paragraph", "content": [{"type": "text", "text": "Body"}]}]);
+        let labels: Vec<Value> = (1..=25)
+            .map(|n| json!({"prefix": "global", "name": format!("l{n}")}))
+            .collect();
+        mount_template(&server, "77", template_with(&content, json!(labels))).await;
+        mount_create(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/54321/label"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = cloud(&server);
+        let page = api.template_page("77", &BTreeMap::new()).await.unwrap();
+
+        let id = interrupt::scope(
+            cancelled(),
+            api.create_from_template(&page, "ENG", "From a template", None),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(id, "54321");
     }
 
     #[tokio::test]

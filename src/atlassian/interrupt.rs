@@ -32,6 +32,13 @@ pub async fn scope<F: Future>(token: CancellationToken, fut: F) -> F::Output {
     TOKEN.scope(token, fut).await
 }
 
+/// Runs `fut` to its end, whatever asks the work around it to stop: a later
+/// step of a change that has made its first, which stopping would leave half
+/// made.
+pub async fn run_to_end<F: Future>(fut: F) -> F::Output {
+    TOKEN.scope(CancellationToken::new(), fut).await
+}
+
 /// Whether the work in progress has been asked to stop, so that it should send
 /// no further request.
 #[must_use]
@@ -100,6 +107,18 @@ mod tests {
         assert!(!before);
         assert!(after);
         assert!(!requested());
+    }
+
+    #[tokio::test]
+    async fn work_run_to_its_end_is_not_asked_to_stop() {
+        let token = test_support::cancelled();
+        let (within, after) = scope(token, async {
+            let within = run_to_end(async { requested() }).await;
+            (within, requested())
+        })
+        .await;
+        assert!(!within);
+        assert!(after);
     }
 
     #[test]
