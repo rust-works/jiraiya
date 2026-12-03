@@ -387,7 +387,9 @@ jiraiya auth logout
   not revoked at Atlassian. An OAuth login is: its refresh token is revoked
   first (as far as Atlassian allows, see [oauth.md](oauth.md#what-is-not-verified)),
   and its tokens are removed with the rest; the app's client ID and secret stay,
-  as they are your own configuration. The same command is `jiraiya logout`.
+  as they are your own configuration. When the revocation cannot be done, logout
+  says so and where to remove the app's access. The same command is
+  `jiraiya logout`.
 
 Environment variables take precedence over the settings file. For Server and
 Data Center, and the limits of personal access token support, see
@@ -1590,7 +1592,8 @@ have no account IDs. Those read an issue's whole history in one request and
 apply `--limit` to it, keeping the oldest changes, as Cloud's paging does.
 
 `jira dev` shows what Jira has from its development integrations, such as GitHub
-or Bitbucket.
+or Bitbucket. It is not supported with an [OAuth login](oauth.md#what-oauth-cannot-do):
+use an API token.
 
 ### Jira Server and Data Center
 

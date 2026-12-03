@@ -84,15 +84,19 @@ jiraiya logout                        # removes the login and revokes it
 
 What happens:
 
-1. jiraiya listens on `127.0.0.1` (and `[::1]` where the machine has IPv6) at the
-   port, and opens `https://auth.atlassian.com/authorize` with the app's client
+1. jiraiya listens on `127.0.0.1` and `[::1]` at the port (on `127.0.0.1` alone
+   where the machine has no IPv6 loopback; a port taken on either is refused),
+   and opens `https://auth.atlassian.com/authorize` with the app's client
    ID, the scopes, a random `state`, `audience=api.atlassian.com` and
    `prompt=consent`. The consent page lists the sites to allow.
 2. The browser returns to `http://localhost:<port>/callback`. The listener
    accepts the one request that carries the right `state`, answers it with a
    fixed page that shows nothing from the request, and stops. Any other request,
    or one with the wrong `state`, is refused and the wait goes on. A refusal on
-   the consent page (`error=access_denied`) ends the login at once.
+   the consent page (`error=access_denied`) ends the login at once. A browser
+   sends every cookie it holds for `localhost`, so the listener reads up to
+   64 KiB of headers; a larger request gets a page saying to delete those
+   cookies and reload.
 3. The code is exchanged at `https://auth.atlassian.com/oauth/token` for an
    access token and, because the scopes include `offline_access`, a refresh
    token.
@@ -132,6 +136,22 @@ The keys are `ATLASSIAN_OAUTH_ACCESS_TOKEN`, `ATLASSIAN_OAUTH_REFRESH_TOKEN`,
 login and an API token or a PAT in the same map conflict, as an API token and a
 PAT do. `auth login` replaces an OAuth login, and `login` replaces the others.
 
+The cloud ID and the site are only meaningful together, so the site is read
+from where the cloud ID is: both from the process environment, or both from the
+same `env` map. An exported `ATLASSIAN_INSTANCE_URL` or
+`ATLASSIAN_OAUTH_CLOUD_ID` that does not match the stored login is refused, not
+combined with it, and so is a cloud ID with no site beside it (`auth status`
+and `atlassian_auth_status` call that `incomplete`).
+
+`jiraiya logout` revokes the refresh token `settings.json` holds, with the
+file locked until the login is removed, so that a refresh at the same time
+cannot replace the token in between. It waits at most 30 seconds for the
+revocation. When it cannot revoke (the token is kept in a `_FILE`, `_COMMAND`
+or `_ENV` form, which logout does not read, the file does not load, or
+Atlassian refuses or does not answer) it says so, names
+<https://id.atlassian.com/manage-profile/apps>, and still removes the login
+from `settings.json`.
+
 A login exported as environment variables works for requests, but a refresh
 needs somewhere to write the rotated refresh token, so one that comes from the
 environment, or from a `_FILE`, `_COMMAND` or `_ENV` form, is never refreshed:
@@ -159,8 +179,13 @@ a new one or to log in.
   process may have refreshed), writes the new tokens **before** it uses the new
   access token, and only then continues, so two jiraiya processes (a CLI call
   beside the MCP server, say) never spend one refresh token twice. If the new
-  tokens cannot be written, they are not used and the error says to log in
-  again. A refresh token that has expired (Atlassian's documentation gives 90 days of
+  tokens cannot be written, they are not used and the command that asked fails,
+  saying to log in again, even while the old access token still works; that
+  process does not send the spent refresh token again (a process started later
+  cannot know it is spent). Tokens are adopted or refreshed only while the cloud
+  ID and site in the file are those the client was made with: after a
+  `jiraiya login` for another site, a client still running says the login
+  changed. A refresh token that has expired (Atlassian's documentation gives 90 days of
   disuse) or been revoked is answered `invalid_grant`: log in again.
 - A login is for one site. `--instance` and the MCP `instance` parameter must name
   that site; unlike an API token it does not reach the other sites of an account.
@@ -248,16 +273,15 @@ default set includes these:
 - `manage:jira-configuration`: `GET /rest/api/3/priority/search` (`jira
   priority list`) and `GET /rest/api/3/field/{fieldId}/context` with its
   `/option` listing (`jira field options`);
-- `manage:confluence-configuration`: `GET /wiki/rest/api/settings/systemInfo`;
 - `manage:jira-project`: creating, changing and deleting project components and
   versions. These are writes, but a token with it can also change projects
   beyond them.
 
-The default set includes all of them, so the token the default login asks for can
-do more than a read-only use needs. To narrow it, name the scopes you want with
-`--scope` (it replaces the default set; keep `offline_access`), and leave those
-out; the commands that need them are then refused with an error naming the
-scope. The set was not tiered: asking for the least is your choice.
+So the token the default login asks for can do more than a read-only use needs.
+To narrow it, name the scopes you want with `--scope` (it replaces the default
+set; keep `offline_access`), and leave those out; the commands that need them are
+then refused with an error naming the scope. The set was not tiered: asking for
+the least is your choice.
 
 ```bash
 jiraiya login --scope "read:jira-work write:jira-work read:jira-user offline_access"
@@ -361,10 +385,14 @@ With an app registered as above and a test site:
 |----------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------|
 | `JIRAIYA_OAUTH_CLIENT_ID is not set`                                  | Register an app and set both variables ([step 2](#2-tell-jiraiya-about-the-app)).                                                |
 | Browser shows `redirect_uri_mismatch` or a similar error             | The callback URL in the console is not exactly `http://localhost:<port>/callback`.                                              |
-| `cannot listen on 127.0.0.1:8976`                                     | Something else uses the port. Register another and pass `--port`.                                                               |
+| `cannot listen on 127.0.0.1:8976` or `[::1]:8976`                     | Something else uses the port. Register another and pass `--port`.                                                               |
 | `the login reaches several sites`                                    | Pass `--site <url or name>`.                                                                                                    |
 | `the token was not granted ...` at login                              | The app lacks those scopes under **Permissions**; add them and log in again.                                                    |
 | `401 ... the token's scopes do not match`                             | Same, for the operation named: add the scopes, then log in again.                                                               |
+| `` `jira dev` ... is not supported with an OAuth login ``              | Use an API token for it ([what OAuth cannot do](#what-oauth-cannot-do)).                                                        |
+| Page says `Request too large`                                         | Delete the browser's cookies for `localhost` and reload.                                                                        |
+| `the OAuth login in settings.json changed`                            | `jiraiya login` chose another site while this client ran. Run the command again.                                                |
+| `the OAuth login records no site`                                     | A cloud ID is set without `ATLASSIAN_INSTANCE_URL` beside it ([where the login lives](#where-the-login-lives)).                 |
 | `invalid_grant`, or `log in again`                                    | The refresh token expired or was revoked. Run `jiraiya login`.                                                                  |
 | `is set in the process environment, which outranks settings.json`    | Unset the exported variable (or use a profile; exported credentials are ignored there).                                        |
 | `an OAuth login ... conflicts with ATLASSIAN_API_TOKEN or ATLASSIAN_PAT` | Both kinds are configured in one place; `jiraiya login` or `jiraiya auth login` replaces the other.                         |
