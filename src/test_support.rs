@@ -1222,6 +1222,12 @@ pub(crate) fn restore_home() {
 pub(crate) struct HomeGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     previous: Option<std::ffi::OsString>,
+    /// Held so the directory lives as long as the guard; only [`Self::path`]
+    /// (MCP tests) reads it.
+    #[cfg_attr(
+        not(feature = "mcp"),
+        allow(dead_code, reason = "held to keep the directory alive")
+    )]
     home: tempfile::TempDir,
 }
 
@@ -1241,7 +1247,8 @@ impl HomeGuard {
         }
     }
 
-    /// The directory `HOME` points at.
+    /// The directory `HOME` points at. Only the MCP tests read it.
+    #[cfg(feature = "mcp")]
     pub(crate) fn path(&self) -> &std::path::Path {
         self.home.path()
     }
