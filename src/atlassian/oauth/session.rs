@@ -259,9 +259,9 @@ impl Refresh {
     /// Whether `stored` holds an access token that is good to use.
     fn usable(stored: &StoredTokens) -> bool {
         stored.access.is_some()
-            && !stored
+            && stored
                 .expires_at
-                .is_some_and(|at| at <= now_unix() + EXPIRY_MARGIN_SECONDS)
+                .is_none_or(|at| at > now_unix() + EXPIRY_MARGIN_SECONDS)
     }
 
     async fn run(self) -> Result<Outcome> {
