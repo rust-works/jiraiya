@@ -86,6 +86,12 @@ impl OAuthTransport {
             if !followed.on_gateway || followed.response.status() != StatusCode::UNAUTHORIZED {
                 return Ok(followed.response);
             }
+            // A token that lacks a scope is refused again after a refresh, so
+            // the body is read first: that answer is the error, with no
+            // refresh behind it.
+            let response = self
+                .explain_unauthorized(method, url, followed.response)
+                .await?;
             if !refreshed
                 && self
                     .session
@@ -95,9 +101,7 @@ impl OAuthTransport {
                 refreshed = true;
                 continue;
             }
-            return self
-                .explain_unauthorized(method, url, followed.response)
-                .await;
+            return Ok(response);
         }
     }
 
@@ -158,9 +162,9 @@ impl OAuthTransport {
         }
     }
 
-    /// The response to a request that was refused with 401 even with a fresh
-    /// token: an error that names the scopes when that is why, and the response
-    /// unchanged otherwise.
+    /// The answer to a 401: an error that names the scopes when the token
+    /// lacks one, and the response, rebuilt after its body was read,
+    /// otherwise.
     async fn explain_unauthorized(
         &self,
         method: &Method,
@@ -661,6 +665,7 @@ mod tests {
                 "refresh_token": "r2",
                 "expires_in": 3600,
             })))
+            .expect(0)
             .mount(&fx.gateway)
             .await;
         Mock::given(method("GET"))
@@ -668,6 +673,7 @@ mod tests {
                 "code": 401,
                 "message": "Unauthorized; scope does not match"
             })))
+            .expect(1)
             .mount(&fx.gateway)
             .await;
         let url = format!("{}/rest/api/3/myself", fx.site());
@@ -684,6 +690,10 @@ mod tests {
             Some(AtlassianError::OAuthScopeMismatch(_))
         ));
         assert!(!text.contains("Bearer"), "{text}");
+        // One request, and no refresh: the token endpoint was never called.
+        let seen = fx.gateway.received_requests().await.unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].method.as_str(), "GET");
     }
 
     #[tokio::test]
