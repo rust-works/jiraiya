@@ -770,9 +770,14 @@ impl Settings {
     }
 
     /// Returns the default settings path.
+    ///
+    /// A test build looks for it only in a home a test could have made, so
+    /// that no test reaches the developer's own settings.
     pub fn get_settings_path() -> Result<PathBuf> {
         let home_dir =
             crate::utils::path::home_dir().context("Failed to determine home directory")?;
+        #[cfg(test)]
+        let home_dir = crate::test_support::sandboxed_home(home_dir);
 
         Ok(home_dir.join(".jiraiya").join("settings.json"))
     }
@@ -2540,6 +2545,22 @@ mod tests {
         let (settings, _) = Settings::load_mcp_checked_from(&path).unwrap();
         assert_eq!(settings.read_only, Some(true));
         assert_eq!(settings.other.keys().collect::<Vec<_>>(), ["x"]);
+    }
+
+    #[test]
+    fn a_test_build_looks_for_no_settings_in_a_developers_home() {
+        let _guard = crate::test_support::HomeGuard::new();
+        let own = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(
+            Settings::get_settings_path().unwrap(),
+            own.join(".jiraiya").join("settings.json")
+        );
+
+        // The guard puts `HOME` back when it drops.
+        std::env::set_var("HOME", "/home/of-a-developer");
+        let path = Settings::get_settings_path().unwrap();
+        assert!(path.starts_with(std::env::temp_dir()), "{path:?}");
+        assert!(!path.exists(), "{path:?}");
     }
 
     #[test]

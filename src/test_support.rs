@@ -1121,6 +1121,21 @@ pub(crate) async fn mount_project_priorities(
         .await;
 }
 
+/// `home` when it is one a test could have made, in the temporary directory or
+/// in the crate's own `tmp`; else a directory that holds nothing.
+///
+/// A test that does not redirect `HOME` would otherwise read the developer's
+/// own `~/.jiraiya/settings.json`, send the login saved there to the
+/// developer's site, and rewrite the file when it refreshes an OAuth login.
+pub(crate) fn sandboxed_home(home: std::path::PathBuf) -> std::path::PathBuf {
+    let temp = std::env::temp_dir();
+    let own = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp");
+    if home.is_relative() || home.starts_with(&temp) || home.starts_with(own) {
+        return home;
+    }
+    temp.join(format!("jiraiya-test-no-home-{}", std::process::id()))
+}
+
 /// Process-wide mutex serialising every test in the crate that mutates the
 /// global `HOME` environment variable, or any credential env var whose
 /// resolution depends on it (`dirs::home_dir()` /
