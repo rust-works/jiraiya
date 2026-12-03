@@ -1359,12 +1359,11 @@ mod server_tests {
         let this_call = next_invocation("jira_clone", &url);
 
         let (client, _server) = Box::pin(connect(ProgressClient::default())).await;
-        tokio::select! {
-            result = client.call_tool(call("jira_clone", json!({"key": "PROJ-1"}))) => {
-                panic!("finished first: {result:?}")
-            }
-            () = asked(&site, endpoint, 1) => {}
-        }
+        let finished = tokio::select! {
+            result = client.call_tool(call("jira_clone", json!({"key": "PROJ-1"}))) => Some(result),
+            () = asked(&site, endpoint, 1) => None,
+        };
+        assert!(finished.is_none(), "finished first: {finished:?}");
         until("the invocation record", || this_call().is_some()).await;
 
         let error = this_call().unwrap().error.unwrap();
