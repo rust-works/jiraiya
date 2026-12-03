@@ -13,6 +13,8 @@
 //!   stderr as a `warning: …` line, like the CLI's other warnings;
 //! - inside [`discard`] (a parse that only probes whether text would read as
 //!   syntax), it is dropped;
+//! - inside [`probe`] (a conversion repeated to learn what it says), it is
+//!   handed back to the caller, and neither printed nor logged;
 //! - outside all of these, it is logged with [`tracing::warn!`].
 //!
 //! The scope is task-local, like [`crate::request_log::CTX`], so concurrent
@@ -32,6 +34,8 @@ enum Sink {
     /// Prints each distinct warning on stderr as it is first reported, and
     /// keeps it so as not to print it again.
     Print(Vec<String>),
+    /// Keeps each distinct warning without printing or logging it.
+    Probe(Vec<String>),
     /// Drops every warning.
     Discard,
 }
@@ -55,6 +59,11 @@ pub fn report(message: impl Into<String>) {
             if !printed.contains(&message) {
                 safe_eprintln!("warning: {message}");
                 printed.push(message.clone());
+            }
+        }
+        Sink::Probe(warnings) => {
+            if !warnings.contains(&message) {
+                warnings.push(message.clone());
             }
         }
         Sink::Discard => {}
@@ -91,6 +100,18 @@ pub fn discard<T>(f: impl FnOnce() -> T) -> T {
     SINK.sync_scope(RefCell::new(Sink::Discard), f)
 }
 
+/// Runs `f`, returning its output with the warnings it reported, each once,
+/// without printing or logging them.
+///
+/// It is for work that repeats a conversion to learn what that says: whatever
+/// of it is worth showing, the conversion itself shows.
+pub fn probe<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    SINK.sync_scope(RefCell::new(Sink::Probe(Vec::new())), || {
+        let output = f();
+        (output, take_collected())
+    })
+}
+
 /// Runs `future` with each warning it reports printed on stderr as a
 /// `warning: …` line.
 pub async fn print_to_stderr<F: Future>(future: F) -> F::Output {
@@ -101,7 +122,7 @@ pub async fn print_to_stderr<F: Future>(future: F) -> F::Output {
 /// Empties the collecting scope this runs in.
 fn take_collected() -> Vec<String> {
     SINK.with(|sink| match &mut *sink.borrow_mut() {
-        Sink::Collect(warnings) => std::mem::take(warnings),
+        Sink::Collect(warnings) | Sink::Probe(warnings) => std::mem::take(warnings),
         Sink::Print(_) | Sink::Discard => Vec::new(),
     })
 }
@@ -135,6 +156,23 @@ mod tests {
             report("after");
         });
         assert_eq!(warnings, ["before", "after"]);
+    }
+
+    #[test]
+    fn probing_hands_back_its_own_warnings_without_logging_them() {
+        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
+            let ((), outer) = collect_sync(|| {
+                let (output, probed) = probe(|| {
+                    report("probed");
+                    report("probed");
+                    7
+                });
+                assert_eq!(output, 7);
+                assert_eq!(probed, ["probed"]);
+            });
+            assert!(outer.is_empty(), "{outer:?}");
+        });
+        assert!(!logs.contains("probed"), "{logs}");
     }
 
     #[test]
