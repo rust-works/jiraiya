@@ -1056,7 +1056,7 @@ async fn plan_custom_fields(
         Some(meta) => meta,
         None => editmeta.insert(client.get_editmeta(key).await?),
     };
-    check_named_once(document, explicit, editmeta)?;
+    check_named_once(document, current, explicit, editmeta)?;
     for (name, value, existing) in scalars {
         let ids = matching_ids(editmeta, name);
         if ids.is_empty() && !existing.is_empty() {
@@ -1133,8 +1133,9 @@ async fn plan_custom_fields(
     }
 
     for (section, existing) in sections {
-        let known_to_editmeta = editmeta.fields.contains_key(&section.id)
-            || !matching_ids(editmeta, &section.name).is_empty();
+        let known_to_editmeta = !is_off_screen(section, current, editmeta)
+            && (editmeta.fields.contains_key(&section.id)
+                || !matching_ids(editmeta, &section.name).is_empty());
         if !known_to_editmeta && !existing.is_empty() {
             plan.warnings.push(read_only_warning(&section.name));
             continue;
@@ -1167,12 +1168,21 @@ async fn plan_custom_fields(
     Ok(())
 }
 
+/// Whether the issue holds a value under the section's own ID, a field the
+/// edit screen lacks: the section is that field's, not that of a field of the
+/// screen which shares its name.
+fn is_off_screen(section: &CustomFieldSection, current: &JiraIssue, editmeta: &EditMeta) -> bool {
+    !editmeta.fields.contains_key(&section.id)
+        && current.custom_fields.iter().any(|f| f.id == section.id)
+}
+
 /// Refuses a document two of whose `custom_fields:` entries or body sections
 /// name one field (issue #599). An entry that matches the issue counts, as the
 /// other would be sent in its place. A field given an `explicit` value is left
 /// out: that value replaces both.
 fn check_named_once(
     document: &JiraDocument,
+    current: &JiraIssue,
     explicit: &BTreeMap<String, serde_json::Value>,
     editmeta: &EditMeta,
 ) -> Result<()> {
@@ -1181,13 +1191,17 @@ fn check_named_once(
         .custom_fields
         .keys()
         .map(|name| (matching_ids(editmeta, name), FieldSource::Entry(name)));
-    let sections = document.sections.iter().map(|section| {
-        let mut ids = matching_ids(editmeta, &section.id);
-        if ids.is_empty() {
-            ids = matching_ids(editmeta, &section.name);
-        }
-        (ids, FieldSource::Section(&section.name))
-    });
+    let sections = document
+        .sections
+        .iter()
+        .filter(|section| !is_off_screen(section, current, editmeta))
+        .map(|section| {
+            let mut ids = matching_ids(editmeta, &section.id);
+            if ids.is_empty() {
+                ids = matching_ids(editmeta, &section.name);
+            }
+            (ids, FieldSource::Section(&section.name))
+        });
     let mut claims = FieldClaims::default();
     for (ids, source) in entries.chain(sections) {
         // With no field or several, nothing is sent for it, or the resolver
@@ -4443,5 +4457,50 @@ mod tests {
         let plan = plan(&server, &doc).await.unwrap();
         assert!(plan.fields.is_empty(), "{:?}", plan.fields);
         assert!(request_paths(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_section_of_a_field_off_the_screen_names_no_field_of_that_name() {
+        // Two rich-text fields called `Notes`, as a read gives them; only
+        // `customfield_3` is on the edit screen.
+        let sections = |on: &str, off: &str| {
+            format!(
+                "Body\n\n---\n<!-- field: Notes (customfield_3) -->\n\n{on}\n\n---\n\
+                 <!-- field: Notes (customfield_4) -->\n\n{off}\n"
+            )
+        };
+        let mut current = issue();
+        current
+            .custom_fields
+            .push(custom("customfield_4", "Notes", adf("Other notes")));
+        for (body, warned) in [
+            (sections("Some notes", "Other notes"), false),
+            // Edited, it is not written over the field on the screen.
+            (sections("Some notes", "Edited notes"), true),
+        ] {
+            let server = MockServer::start().await;
+            mount_editmeta(&server).await;
+            let doc = document("summary: Old summary\ncustom_fields:\n  Points: 5\n", &body);
+            let plan = plan_document_fields(
+                &client(&server.uri()),
+                "PROJ-1",
+                &on_site(&doc, &server),
+                &current,
+                &BTreeMap::new(),
+                &mut None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                plan.fields,
+                BTreeMap::from([("customfield_1".to_string(), serde_json::json!(5))])
+            );
+            let expected = if warned {
+                vec![read_only_warning("Notes")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(plan.warnings, expected);
+        }
     }
 }
