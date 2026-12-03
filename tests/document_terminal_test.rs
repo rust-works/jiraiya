@@ -31,7 +31,11 @@ fn acts_on_a_terminal(c: char) -> bool {
 /// `jiraiya` with `args`, `HOME` at `home` and no credential variables.
 fn jiraiya(home: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_jiraiya"));
-    command.args(args).env("HOME", home).stdin(Stdio::null());
+    command
+        .args(args)
+        .env("HOME", home)
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null());
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy();
         if name.starts_with("ATLASSIAN_") || name.starts_with("JIRAIYA_") {
