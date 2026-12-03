@@ -64,7 +64,7 @@ impl OAuthTransport {
                 site_url,
                 &credentials.cloud_id,
             )?,
-            session: Session::new(credentials),
+            session: Session::new(credentials, site_url),
             granted: credentials.scopes.clone(),
         })
     }
@@ -262,6 +262,8 @@ mod tests {
                 serde_json::json!({"env": {
                     "ATLASSIAN_OAUTH_ACCESS_TOKEN": "a1",
                     "ATLASSIAN_OAUTH_REFRESH_TOKEN": "r1",
+                    "ATLASSIAN_OAUTH_CLOUD_ID": CLOUD,
+                    "ATLASSIAN_INSTANCE_URL": self.site(),
                     "JIRAIYA_OAUTH_CLIENT_ID": "client-1",
                     "JIRAIYA_OAUTH_CLIENT_SECRET": "client-secret-value",
                 }})

@@ -208,7 +208,8 @@ mod tests {
     /// tool call (the CLI, the server runtime), to run a secret helper whose
     /// credentials are already chosen (`secret_env/command.rs`), to wait on a lock
     /// or a socket without touching credentials (`utils/fs.rs`, `utils/settings.rs`,
-    /// `atlassian/oauth/session.rs`, `atlassian/oauth/listener.rs`), or in tests.
+    /// `atlassian/oauth/session.rs`, `atlassian/oauth/listener.rs`,
+    /// `cli/atlassian/auth.rs`), or in tests.
     /// A new file that spawns must be checked the same way, then added here.
     #[test]
     fn work_that_spawns_does_not_load_credentials_itself() {
@@ -220,10 +221,11 @@ mod tests {
             "task::spawn(",
             ".spawn(async",
         ];
-        const CHECKED: [&str; 13] = [
+        const CHECKED: [&str; 14] = [
             "src/atlassian/adf_schema/drift.rs",
             "src/atlassian/oauth/listener.rs",
             "src/atlassian/oauth/session.rs",
+            "src/cli/atlassian/auth.rs",
             "src/cli/atlassian/auth/hidden_input.rs",
             "src/cli/atlassian/confluence/download.rs",
             "src/cli/atlassian/login.rs",
