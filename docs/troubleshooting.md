@@ -140,6 +140,20 @@ the site alone, `https://example.atlassian.net`, without `/wiki` or a page path;
 a trailing slash does no harm. For Server and Data Center include the context
 path, such as `https://jira.example.com/jira`.
 
+## OAuth login
+
+`jiraiya login` fails or an OAuth login stops working: see the table in
+[signing in with OAuth](oauth.md#troubleshooting). The usual causes are a callback
+URL that is not exactly `http://localhost:<port>/callback`, scopes missing from
+the app (the error names them: add them under Permissions in the developer
+console, then run `jiraiya login` again), and a refresh token that expired or was
+revoked (`invalid_grant`: log in again). An OAuth login and an API token or PAT in
+the same place conflict:
+
+```text
+Error: an OAuth login (ATLASSIAN_OAUTH_ACCESS_TOKEN) conflicts with ATLASSIAN_API_TOKEN or ATLASSIAN_PAT; configure only one
+```
+
 ## Credentials rejected
 
 ```text

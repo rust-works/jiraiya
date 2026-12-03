@@ -103,6 +103,14 @@ password manager CLI) and an `_ENV` companion (the name of another
 environment variable holding it). See
 [docs/secret-commands.md](docs/secret-commands.md).
 
+### Atlassian Cloud with OAuth 2.0
+
+To sign in with your browser instead, register an OAuth app once (about five
+minutes) and run `jiraiya login`; `jiraiya logout` signs out. The tokens are
+kept in `settings.json` and refreshed on their own, and the MCP server uses them
+too. See [docs/oauth.md](docs/oauth.md) for the app, the scopes it needs and what
+OAuth cannot do (Confluence attachment downloads, Server and Data Center).
+
 ### Server and Data Center (personal access tokens)
 
 For Jira 8.14+ or Confluence 7.9+, use a bearer PAT instead of an email and

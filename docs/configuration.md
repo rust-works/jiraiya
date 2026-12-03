@@ -198,6 +198,9 @@ For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
 | `ATLASSIAN_API_TOKEN`         | Cloud API token, sent with the email as Basic authentication                  |
 | `ATLASSIAN_PAT`               | Server/Data Center personal access token, sent as a Bearer token              |
 | `JIRAIYA_INSTANCE`            | Overrides `ATLASSIAN_INSTANCE_URL`; set by `--instance <URL>`                 |
+| `JIRAIYA_OAUTH_CLIENT_ID`     | The OAuth app's client ID, for `jiraiya login`; see [oauth.md](oauth.md)       |
+| `JIRAIYA_OAUTH_CLIENT_SECRET` | The OAuth app's client secret (a secret, with `_FILE`, `_COMMAND`, `_ENV`)     |
+| `JIRAIYA_OAUTH_REDIRECT_PORT` | The loopback port of the login's callback URL; default `8976`                  |
 | `JIRAIYA_ALLOW_INSECURE_HTTP` | `1` permits an `http://` instance URL other than Atlassian Cloud; see below   |
 
 - Cloud uses `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL` and
@@ -261,11 +264,16 @@ profile), creating the file if needed, and does not contact the site.
   a `_COMMAND`, or if `ATLASSIAN_API_TOKEN` or `ATLASSIAN_PAT`, in any of the
   four forms, is set in the process environment.
 
-`auth logout` removes `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
-`ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`, `_COMMAND` and
-`_ENV` forms of the two secrets, from the active profile's map (or the base map). Other
-settings and maps are kept, exported variables stay set, and nothing is revoked
-at Atlassian.
+Either login also removes an OAuth login's keys from the map, and `jiraiya login`
+removes the API token's and the PAT's (see [oauth.md](oauth.md)).
+
+`auth logout` (also `jiraiya logout`) removes `ATLASSIAN_INSTANCE_URL`,
+`ATLASSIAN_EMAIL`, `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`,
+`_COMMAND` and `_ENV` forms of the two secrets, and an OAuth login's tokens,
+site, scopes, client ID and client secret, from the active profile's map (or the
+base map). Other settings and maps are kept and exported variables stay set. An
+API token or a PAT is not revoked at Atlassian; an OAuth login is, as far as
+Atlassian allows.
 
 ### Server and Data Center personal access tokens
 
@@ -323,9 +331,26 @@ jiraiya --profile self-hosted auth status
   carry bodies (ADF on Cloud, storage format there), use Cloud-only endpoints
   or name users by account ID are refused the same way: see
   [what works on Confluence Server and Data Center](user-guide.md#confluence-server-and-data-center).
-  Cloud OAuth 2.0 (3LO) is not supported.
+  Cloud OAuth 2.0 (3LO) is available with `jiraiya login`, for Cloud only: see
+  [oauth.md](oauth.md).
+- **OAuth 2.0 (3LO).** `jiraiya login` saves `ATLASSIAN_OAUTH_ACCESS_TOKEN`,
+  `ATLASSIAN_OAUTH_REFRESH_TOKEN` (both secrets, with the usual `_FILE`,
+  `_COMMAND` and `_ENV` forms), `ATLASSIAN_OAUTH_EXPIRES_AT`,
+  `ATLASSIAN_OAUTH_CLOUD_ID` and `ATLASSIAN_OAUTH_SCOPES` beside
+  `ATLASSIAN_INSTANCE_URL`, with the app's `JIRAIYA_OAUTH_CLIENT_ID` and
+  `JIRAIYA_OAUTH_CLIENT_SECRET`. An OAuth login counts as a third token mode:
+  with `ATLASSIAN_API_TOKEN` or `ATLASSIAN_PAT` in the same place it is a
+  conflict. Requests go to Atlassian's API gateway, not to the site, and the
+  access token is refreshed (and the rotated refresh token written back to
+  `settings.json`) as it expires. A login that comes from the environment, or
+  from a `_FILE`, `_COMMAND` or `_ENV` form, cannot be written back and is not
+  refreshed. Under `--profile` the app's ID and secret come from the profile's
+  own `env` map. See [oauth.md](oauth.md).
 - The `atlassian_auth_status` MCP tool reports `has_pat`, `has_token` (an API
-  token is configured), `auth_mode` and `configuration_state` (`missing`,
+  token is configured), `has_oauth` and an `oauth` block (the site's cloud ID,
+  scopes, when the access token expires, whether it can be refreshed; never a
+  token) for an OAuth login, `auth_mode` (`basic`, `bearer` or `oauth`) and
+  `configuration_state` (`missing`,
   `incomplete`, `configured` or `conflict`) without reading secret files,
   running helpers or contacting the site. `instance_url_error` says why the
   instance URL would be refused, when it would be.

@@ -356,6 +356,7 @@ whose output is closed before it finishes, as in
 ```bash
 jiraiya auth login                        # instance URL, email, API token
 jiraiya auth login --auth-mode bearer     # instance URL, personal access token
+jiraiya login                             # Cloud, in the browser (OAuth 2.0)
 jiraiya auth status                       # sign in to Jira and show who you are
 jiraiya auth status --service confluence
 jiraiya auth logout
@@ -368,14 +369,25 @@ jiraiya auth logout
   <https://id.atlassian.com/manage-profile/security/api-tokens>. For what login
   replaces and when it refuses, see
   [what login and logout change](configuration.md#what-login-and-logout-change).
+- **`jiraiya login`** (without `auth`) signs in to Atlassian Cloud with OAuth 2.0
+  in the browser, for an OAuth app you register once and keep the client ID and
+  secret of. The tokens are kept in `settings.json` and refreshed on their own.
+  It takes `--site`, `--scope`, `--port`, `--timeout` and `--no-browser`; see
+  [signing in with OAuth](oauth.md) for the app, the scopes and what OAuth
+  cannot do (Confluence attachment downloads, Server and Data Center).
 - **`status`** calls the current-user endpoint of the chosen service with the
-  credentials in effect, and fails if they are not accepted.
+  credentials in effect, and fails if they are not accepted. For an OAuth login
+  it first shows the site, the scopes, when the access token expires and whether
+  it is refreshed automatically, never a token.
 - **`logout`** removes `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
   `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`, `_COMMAND` and
   `_ENV` companions of the two secrets, from the active profile's `env` map (the base
   map when no profile is active). Other settings and other profiles are left
-  alone. Variables exported in your shell stay set, and the token is not revoked
-  at Atlassian.
+  alone. Variables exported in your shell stay set. An API token or a PAT is
+  not revoked at Atlassian. An OAuth login is: its refresh token is revoked
+  first (as far as Atlassian allows, see [oauth.md](oauth.md#what-is-not-verified)),
+  and its tokens, client ID and client secret are removed with the rest. The
+  same command is `jiraiya logout`.
 
 Environment variables take precedence over the settings file. For Server and
 Data Center, and the limits of personal access token support, see
