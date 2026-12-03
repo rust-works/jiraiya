@@ -146,7 +146,8 @@ path, such as `https://jira.example.com/jira`.
 [signing in with OAuth](oauth.md#troubleshooting). The usual causes are a callback
 URL that is not exactly `http://localhost:<port>/callback`, scopes missing from
 the app (the error names them: add them under Permissions in the developer
-console, then run `jiraiya login` again), and a refresh token that expired or was
+console, then run `jiraiya login` again; `jira dev` does not work with OAuth at
+all and needs an API token), and a refresh token that expired or was
 revoked (`invalid_grant`: log in again). An OAuth login and an API token or PAT in
 the same place conflict:
 

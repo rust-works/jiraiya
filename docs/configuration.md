@@ -274,7 +274,8 @@ site and scopes, from the active profile's map (or the base map). The OAuth app'
 client ID and secret are yours: `logout` leaves them, and `login` does not write
 them. Other settings and maps are kept and exported variables stay set. An
 API token or a PAT is not revoked at Atlassian; an OAuth login is, as far as
-Atlassian allows.
+Atlassian allows, and `logout` says when it could not be (see
+[oauth.md](oauth.md#where-the-login-lives)).
 
 ### Server and Data Center personal access tokens
 
@@ -346,7 +347,9 @@ jiraiya --profile self-hosted auth status
   `settings.json`) as it expires. A login that comes from the environment, or
   from a `_FILE`, `_COMMAND` or `_ENV` form, cannot be written back and is not
   refreshed. Under `--profile` the app's ID and secret come from the profile's
-  own `env` map. See [oauth.md](oauth.md).
+  own `env` map. The login's site is `ATLASSIAN_INSTANCE_URL` as set where its
+  cloud ID is (the process environment, or the same `env` map). See
+  [oauth.md](oauth.md).
 - The `atlassian_auth_status` MCP tool reports `has_pat`, `has_token` (an API
   token is configured), `has_oauth` and an `oauth` block (the site's cloud ID,
   scopes, when the access token expires, whether it can be refreshed; never a
