@@ -1293,8 +1293,9 @@ JFM departs from CommonMark in these ways:
 - An escaped character, a link, span, code span, directive or other syntax, and
   a run of the other delimiter character, beside a run count as neither a space
   nor punctuation on that side, and let an `_` run open or close there. So a
-  backslash before a character, a space included, lets the run beside it open
-  or close: `**a\ **b` is bold `a `, and `x*__a__*y` is `a`, italic and bold.
+  [backslash escape](#backslash-escapes), of a space included, lets the run
+  beside it open or close: `**a\ **b` is bold `a `, and `x*__a__*y` is `a`,
+  italic and bold.
 - Where bold and italic open and close at the same two runs, as in
   `***both***`, the marks are bold then italic.
 - A bare URL ends before a `*` or `_` run at its end, or a `**` within it,
@@ -1312,11 +1313,11 @@ reads back as it was, it also:
   (`**Note:\ **text`);
 - writes a pair with `_` instead, where a `*` pair would run into the one
   before it (`**a**__b__`) or would pair wrongly, and one of the two for italic
-  holding only bold (`_**a**_`, or `*__a__*` beside a letter);
-- escapes a letter beside an `_` pair that must open or close next to it; and
+  holding only bold (`_**a**_`, or `*__a__*` beside a letter); and
 - where nothing else will do, writes the empty span `[]{underline}`, which adds
-  nothing, beside a delimiter. This takes formatting that changes several times
-  inside one word.
+  nothing, beside a delimiter. A letter or digit has no escape, so this takes
+  an `_` pair that must open or close next to one, as formatting that changes
+  several times inside one word can need.
 
 ### Links
 
@@ -2591,9 +2592,35 @@ direct inline content.
 ## Text Escaping for Round-Trip Safety
 
 Plain text that would be reinterpreted by the markdown parser on the return
-trip is escaped during ADF-to-markdown rendering. A backslash before any
-character stands for that character, so you can write the same escapes by hand.
-Most are added only where the text would otherwise be read as markup:
+trip is escaped during ADF-to-markdown rendering, and you can write the same
+escapes by hand.
+
+### Backslash escapes
+
+In text, including that of a link or a `:span`, what a backslash means depends
+on what follows it:
+
+| After the backslash                  | Read as                                     |
+|--------------------------------------|---------------------------------------------|
+| ASCII punctuation                    | That character, as in CommonMark: `\*`      |
+| White space                          | That character: `**Note:\ **`               |
+| Punctuation or a symbol beyond ASCII | That character: `**注意\：**`                  |
+| `n`                                  | A line break inside the text node           |
+| `http://` or `https://`              | The URL as text, without the backslash      |
+| The end of a line or of the text     | A `hardBreak`                               |
+| Anything else, as a letter or digit  | The backslash is text: `C:\dir\file`, `\d+` |
+
+As in CommonMark, a backslash before a letter or digit is therefore kept, except
+for the `n` and the URL above. So write the backslashes of a path such as
+`C:\\new` or `C:\\ drive` twice, or put it in a code span. (An `\n` right before
+a line break in the source is kept as those two characters.) Directive content,
+quoted attribute values and link destinations have
+[their own rules](#generic-directive-system), as has image alt text; code and
+autolinks have no escapes.
+
+### What is escaped
+
+Most escapes are added only where the text would otherwise be read as markup:
 `#hashtag`, `[WIP]` and `a - b` are written as they are.
 
 | Pattern                          | Escape                   | Prevents                          |

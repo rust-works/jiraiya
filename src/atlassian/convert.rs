@@ -2742,11 +2742,12 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 plain_start = chars.peek().map_or(text.len(), |&(idx, _)| idx);
                 bounds.mark(i, plain_start);
             }
-            '\\' if i + 1 < text.len() && !text[i..].starts_with("\\\n") => {
+            '\\' if !text[i..].starts_with("\\\n") && is_backslash_escape(&text[i + 1..]) => {
                 // Backslash escape: skip the backslash and treat the next
                 // character as literal text (e.g. `\\` → `\`,
                 // `2\. text` → `2. text`, `\*word\*` → `*word*` without
                 // emphasis, `\:fire:` → `:fire:` without emoji parsing).
+                // Before anything else the backslash is itself text.
                 flush_plain(text, plain_start, i, &mut nodes);
                 chars.next(); // consume the backslash
                               // Set plain_start to the escaped character so it is included
@@ -2796,6 +2797,33 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
     merge_adjacent_text(&mut nodes);
 
     nodes
+}
+
+/// Whether a backslash with `rest` after it escapes the first character of
+/// `rest`.  If not, the backslash is text, as before a letter or digit in
+/// CommonMark (`C:\dir`).
+///
+/// As well as the ASCII punctuation CommonMark allows, JFM escapes white space
+/// and other punctuation and symbols, whatever [`char_flank`] does not count as
+/// part of a word, and the `h` of a bare URL that is to stay text.  The writer
+/// escapes nothing else, apart from the `\n` of a line break, which is read
+/// before this.
+fn is_backslash_escape(rest: &str) -> bool {
+    match rest.chars().next() {
+        Some('h') => starts_escaped_url(rest),
+        Some(c) => char_flank(c) != Flank::Other,
+        None => false,
+    }
+}
+
+/// Whether `rest`, what follows a backslash, is the URL that `\http://` keeps
+/// from being a smart link.  Its last `/` may be escaped too, to let an
+/// emphasis delimiter after it close.
+fn starts_escaped_url(rest: &str) -> bool {
+    rest.strip_prefix("http").is_some_and(|after| {
+        let after = after.strip_prefix('s').unwrap_or(after);
+        after.starts_with("://") || after.starts_with(":/\\/")
+    })
 }
 
 /// Merges consecutive unmarked text nodes in-place.
@@ -24592,6 +24620,92 @@ C
         assert_eq!(escape_list_marker("- text"), r"\- text");
         assert_eq!(escape_list_marker("* text"), r"\* text");
         assert_eq!(escape_list_marker("+ text"), r"\+ text");
+    }
+
+    // ── rust-works/jiraiya#543: a backslash that escapes nothing ────
+
+    /// Asserts the text that each paragraph of JFM reads as, and that writing
+    /// and reading it again keeps it.
+    fn check_reads_as_text(cases: &[(&str, &str)]) {
+        for (md, text) in cases {
+            let doc = markdown_to_adf(md).unwrap();
+            let mut expected = AdfDocument::new();
+            expected.content = vec![AdfNode::paragraph(vec![AdfNode::text(text)])];
+            assert_eq!(doc, expected, "{md:?}");
+            let written = adf_to_markdown(&doc).unwrap();
+            assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written:?}");
+        }
+    }
+
+    #[test]
+    fn a_backslash_before_a_letter_or_digit_is_text() {
+        check_reads_as_text(&[
+            (r"C:\dir\file", r"C:\dir\file"),
+            (
+                r"Bo\dy and C:\dir\file and a\_b",
+                r"Bo\dy and C:\dir\file and a_b",
+            ),
+            (r"\d+\s*\w \1 \é \日", r"\d+\s*\w \1 \é \日"),
+            (r"\Users", r"\Users"),
+            // Beside the `*` and `_` of a pattern too.
+            (r".*\d and a_\d", r".*\d and a_\d"),
+            // `\n` right before a line break in the source stays as it is.
+            ("a\\n\nb", "a\\n\nb"),
+        ]);
+    }
+
+    #[test]
+    fn a_backslash_still_escapes_punctuation_and_space() {
+        for ch in (0..=127u8).map(char::from) {
+            if ch.is_ascii_punctuation() {
+                check_reads_as_text(&[(&format!("a\\{ch}b"), &format!("a{ch}b"))]);
+            }
+        }
+        check_reads_as_text(&[
+            (r"a\ b", "a b"),
+            ("a\\\tb", "a\tb"),
+            ("a\\\u{a0}b", "a\u{a0}b"),
+            // Punctuation and symbols outside ASCII, which JFM adds.
+            (r"a\。\€b", "a。€b"),
+            (r"a\nb", "a\nb"),
+        ]);
+    }
+
+    #[test]
+    fn a_backslash_escapes_the_h_of_a_url_alone() {
+        check_reads_as_text(&[
+            (r"\http://x.example", "http://x.example"),
+            (r"\https://x.example", "https://x.example"),
+            // The `/` may be escaped as well.
+            (r"\https:/\/x.example", "https://x.example"),
+            (r"C:\http\logs", r"C:\http\logs"),
+            (r"C:\home \https \https:x", r"C:\home \https \https:x"),
+        ]);
+    }
+
+    #[test]
+    fn a_backslash_before_a_letter_is_text_in_every_inline_place() {
+        for md in [
+            r"# C:\dir",
+            r"- C:\dir",
+            r"1. C:\dir",
+            r"- [ ] C:\dir",
+            "| C:\\dir |\n|---|\n| C:\\dir |",
+            r"**C:\dir**",
+            r"*\d*",
+            r"~~C:\dir~~",
+            r"[C:\dir](https://x.example)",
+            r":span[C:\dir]{color=#ff0000}",
+        ] {
+            let doc = markdown_to_adf(md).unwrap();
+            let json = serde_json::to_string(&doc).unwrap();
+            assert!(
+                json.contains(r"C:\\dir") || json.contains(r#""\\d""#),
+                "{md}: {json}"
+            );
+            let written = adf_to_markdown(&doc).unwrap();
+            assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
+        }
     }
 
     #[test]
