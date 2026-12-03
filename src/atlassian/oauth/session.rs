@@ -36,6 +36,14 @@ const EXPIRY_MARGIN_SECONDS: i64 = 60;
 /// its timeout to every request.
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
 
+/// How long a refresh waits for the settings lock. The process that holds it
+/// is refreshing too, so it is let finish a request (the read timeout) and a
+/// little more before this one gives up; if it still holds the lock, the tokens
+/// it saved are used (see `Refresh::run`).
+fn refresh_lock_wait() -> Duration {
+    crate::utils::http::read_timeout() + Duration::from_secs(30)
+}
+
 /// An access token, with the generation of the session's tokens it belongs
 /// to: a 401 for a token of an older generation means someone else has
 /// refreshed since, and the request is simply sent again.
@@ -85,6 +93,9 @@ pub(crate) struct Session {
     state: Mutex<TokenState>,
     home: TokenHome,
     runtime: OAuthRuntime,
+    /// How long a refresh waits for another process's hold of the settings
+    /// lock.
+    lock_wait: Duration,
 }
 
 impl Session {
@@ -100,6 +111,7 @@ impl Session {
             }),
             home: credentials.home.clone(),
             runtime: credentials.runtime.clone(),
+            lock_wait: refresh_lock_wait(),
         }
     }
 
@@ -189,18 +201,90 @@ impl Session {
     }
 
     /// Replaces the tokens with fresh ones, holding the `settings.json` lock.
+    ///
+    /// The work runs in a task of its own that the caller only waits for, so
+    /// that a caller that gives up (the MCP client cancels the call, a timeout
+    /// fires) does not drop the request after Atlassian has already spent the
+    /// refresh token and before the new one is saved. The task finishes the
+    /// save; the session finds the saved tokens on its next use.
     async fn refresh_locked(&self, state: &mut TokenState) -> Result<()> {
-        let path = self
-            .home
-            .settings_path
-            .clone()
-            .context("the location of settings.json is not known")?;
-        let lock_path = path.clone();
-        let lock = tokio::task::spawn_blocking(move || Settings::lock(&lock_path))
+        let job = Refresh {
+            path: self
+                .home
+                .settings_path
+                .clone()
+                .context("the location of settings.json is not known")?,
+            profile: self.home.profile.clone(),
+            runtime: self.runtime.clone(),
+            lock_wait: self.lock_wait,
+            refresh: state.refresh.clone(),
+        };
+        let outcome = tokio::spawn(job.run())
             .await
-            .context("waiting for the settings.json lock was interrupted")??;
-        let profile = self.home.profile.as_deref();
-        let settings = Settings::load_from_path(&path)?;
+            .context("the Atlassian token refresh was interrupted")??;
+        match outcome {
+            Outcome::Adopted(stored) => state.adopt(stored),
+            Outcome::Refreshed { grant, previous } => {
+                state.access = Some(grant.access_token);
+                state.refresh = Some(grant.refresh_token.unwrap_or(previous));
+                state.expires_at = grant.expires_in.map(|seconds| now_unix() + seconds);
+                state.generation += 1;
+                state.failed_at = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a refresh is given: the session's refresh token, and where
+/// everything is. Owned, so that it can run in a task of its own.
+struct Refresh {
+    path: std::path::PathBuf,
+    profile: Option<String>,
+    runtime: OAuthRuntime,
+    lock_wait: Duration,
+    refresh: Option<Secret>,
+}
+
+/// What a refresh came to.
+enum Outcome {
+    /// Another process rotated the tokens; these are what it saved.
+    Adopted(StoredTokens),
+    /// Atlassian issued these, now saved; `previous` is the spent refresh
+    /// token, kept when the response carries no new one.
+    Refreshed { grant: TokenGrant, previous: Secret },
+}
+
+impl Refresh {
+    /// Whether `stored` holds an access token that is good to use.
+    fn usable(stored: &StoredTokens) -> bool {
+        stored.access.is_some()
+            && !stored
+                .expires_at
+                .is_some_and(|at| at <= now_unix() + EXPIRY_MARGIN_SECONDS)
+    }
+
+    async fn run(self) -> Result<Outcome> {
+        let profile = self.profile.as_deref();
+        let lock_path = self.path.clone();
+        let wait = self.lock_wait;
+        let lock = tokio::task::spawn_blocking(move || Settings::lock_for(&lock_path, wait))
+            .await
+            .context("waiting for the settings.json lock was interrupted")?;
+        let lock = match lock {
+            Ok(lock) => lock,
+            Err(error) => {
+                // Another jiraiya process holds the lock through a slow
+                // refresh of its own: use what it saved, if it is good.
+                let settings = Settings::load_from_path(&self.path)?;
+                let stored = store::stored_tokens(&settings, profile);
+                if stored.refresh != self.refresh && Self::usable(&stored) {
+                    return Ok(Outcome::Adopted(stored));
+                }
+                return Err(error);
+            }
+        };
+        let settings = Settings::load_from_path(&self.path)?;
 
         // Another process may have rotated the tokens while this one waited.
         let stored = store::stored_tokens(&settings, profile);
@@ -210,16 +294,14 @@ impl Session {
                  `jiraiya login`"
             );
         };
-        if Some(&stored_refresh) != state.refresh.as_ref() {
-            state.adopt(stored);
-            if state.access.is_some() && !state.expiring() {
-                return Ok(());
+        let mut current = self.refresh.clone();
+        if Some(&stored_refresh) != current.as_ref() {
+            if Self::usable(&stored) {
+                return Ok(Outcome::Adopted(stored));
             }
+            current = Some(stored_refresh);
         }
-        let refresh = state
-            .refresh
-            .clone()
-            .context("there is no refresh token to refresh with")?;
+        let refresh = current.context("there is no refresh token to refresh with")?;
 
         let app = {
             let raw: &dyn EnvSource = &*self.runtime.env;
@@ -237,13 +319,11 @@ impl Session {
 
         // The old refresh token is spent now. Save the new one before anything
         // uses the new access token.
-        Self::save(&lock, &path, profile, &grant, &refresh)?;
-        state.access = Some(grant.access_token);
-        state.refresh = Some(grant.refresh_token.unwrap_or(refresh));
-        state.expires_at = grant.expires_in.map(|seconds| now_unix() + seconds);
-        state.generation += 1;
-        state.failed_at = None;
-        Ok(())
+        Self::save(&lock, &self.path, profile, &grant, &refresh)?;
+        Ok(Outcome::Refreshed {
+            grant,
+            previous: refresh,
+        })
     }
 
     fn save(
@@ -432,14 +512,18 @@ mod tests {
             // Running as root: permissions do not apply, nothing to test.
             return;
         }
-        fx.mount_refresh("r1", "new-access-secret", "new-refresh-secret", 1).await;
+        fx.mount_refresh("r1", "new-access-secret", "new-refresh-secret", 1)
+            .await;
         let session = fx.session("a1", Some("r1"), Some(now_unix() - 5));
         let result = session.token().await.map(|t| t.generation);
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
         let text = format!("{:#}", result.unwrap_err());
         assert!(text.contains("could not be saved"), "{text}");
         assert!(text.contains("jiraiya login"), "{text}");
-        assert!(!text.contains("new-access-secret") && !text.contains("new-refresh-secret"), "{text}");
+        assert!(
+            !text.contains("new-access-secret") && !text.contains("new-refresh-secret"),
+            "{text}"
+        );
         // The file still holds what it held.
         assert_eq!(fx.stored()["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"], "r1");
     }
@@ -720,5 +804,90 @@ mod tests {
             "r2"
         );
         assert_eq!(stored["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"], "base");
+    }
+
+    impl Session {
+        fn waiting(mut self, wait: Duration) -> Self {
+            self.lock_wait = wait;
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lock_held_too_long_gives_way_to_the_tokens_its_holder_saved() {
+        let fx = Fixture::new().await;
+        // Another process is refreshing: it holds the lock, and has saved the
+        // new tokens already.
+        fx.write("a9", "r9", now_unix() + 3600);
+        let held = Settings::lock(&fx.path()).unwrap();
+        let session = fx
+            .session("a1", Some("r1"), Some(now_unix() - 5))
+            .waiting(Duration::from_millis(100));
+        let token = session.token().await.unwrap();
+        assert_eq!(token.secret.expose_secret(), "a9");
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_lock_held_too_long_with_nothing_new_saved_is_an_error() {
+        let fx = Fixture::new().await;
+        fx.write("a1", "r1", now_unix() - 5);
+        let held = Settings::lock(&fx.path()).unwrap();
+        let session = fx
+            .session("a1", Some("r1"), Some(now_unix() - 5))
+            .waiting(Duration::from_millis(100));
+        let error = session.token().await.err().unwrap();
+        assert!(format!("{error:#}").contains("lock"), "{error:#}");
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn the_refresh_waits_as_long_as_a_request_can_take() {
+        assert!(refresh_lock_wait() > crate::utils::http::read_timeout());
+    }
+
+    /// The server spends the refresh token and answers slowly; the caller
+    /// gives up first. The new refresh token is saved all the same.
+    #[tokio::test]
+    async fn a_caller_that_gives_up_does_not_lose_the_rotated_token() {
+        let fx = Fixture::new().await;
+        fx.write("a1", "r1", now_unix() - 5);
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(400))
+                    .set_body_json(serde_json::json!({
+                        "access_token": "a2",
+                        "refresh_token": "r2",
+                        "expires_in": 3600,
+                    })),
+            )
+            .expect(1)
+            .mount(&fx.server)
+            .await;
+        let session = fx.session("a1", Some("r1"), Some(now_unix() - 5));
+        let gave_up = tokio::time::timeout(Duration::from_millis(100), session.token()).await;
+        assert!(gave_up.is_err(), "the refresh should still be running");
+        drop(session);
+
+        let mut saved = String::new();
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            saved = fx.stored()["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            if saved != "r1" {
+                break;
+            }
+        }
+        assert_eq!(saved, "r2");
+        assert_eq!(fx.stored()["env"]["ATLASSIAN_OAUTH_ACCESS_TOKEN"], "a2");
+
+        // A new session adopts what was saved, with no second request.
+        let next = fx.session("a1", Some("r1"), Some(now_unix() - 5));
+        assert_eq!(next.token().await.unwrap().secret.expose_secret(), "a2");
     }
 }
