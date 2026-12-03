@@ -61,13 +61,17 @@ pub enum AtlassianError {
     /// response is not used.
     #[error(
         "Atlassian authentication failed: the credentials were rejected (HTTP {status}, \
-         {reason}). Check ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN, or ATLASSIAN_PAT"
+         {reason}). {}",
+        rejected_hint(*oauth)
     )]
     CredentialsRejected {
         /// HTTP status code.
         status: u16,
         /// The login failure Jira reported.
         reason: String,
+        /// Whether the request was signed with an OAuth login, which is
+        /// renewed with `jiraiya login` and not with an API token.
+        oauth: bool,
     },
 
     /// Atlassian refused an operation with HTTP 401 because the OAuth token's
@@ -371,6 +375,16 @@ fn is_bare_confluence_not_found(body: &str) -> bool {
 #[cfg(any(feature = "mcp", test))]
 pub(crate) fn is_missing_item(status: u16, body: &str) -> bool {
     status == 404 && !is_no_api_page(body) && !is_bare_confluence_not_found(body)
+}
+
+/// What to do about rejected credentials.
+fn rejected_hint(oauth: bool) -> &'static str {
+    if oauth {
+        "The OAuth login may have been revoked or may no longer cover this site: run \
+         `jiraiya login` again"
+    } else {
+        "Check ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN, or ATLASSIAN_PAT"
+    }
 }
 
 fn failure_hint(status: u16, body: &str) -> &'static str {

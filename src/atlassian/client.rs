@@ -65,7 +65,7 @@ use crate::atlassian::jira_types::{
     SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{JiraProfileTimeZone, WorklogWrite, WorklogWriteOptions};
-use crate::atlassian::oauth::transport::OAuthTransport;
+use crate::atlassian::oauth::transport::{OAuthResponse, OAuthTransport};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value,
@@ -14492,6 +14492,7 @@ impl AtlassianClient {
             Some(reason) => Err(AtlassianError::CredentialsRejected {
                 status: response.status().as_u16(),
                 reason,
+                oauth: response.extensions().get::<OAuthResponse>().is_some(),
             }
             .into()),
             None => Ok(()),
@@ -21998,6 +21999,23 @@ mod oauth_tests {
                 || format!("{error:#}").contains("401"),
             "{error:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_oauth_credentials_say_to_log_in_again_not_to_check_the_api_token() {
+        let fx = Fixture::new().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("x-seraph-loginreason", "AUTHENTICATED_FAILED"),
+            )
+            .mount(&fx.gateway)
+            .await;
+        let error = fx.client().get_myself().await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("the credentials were rejected"), "{text}");
+        assert!(text.contains("`jiraiya login` again"), "{text}");
+        assert!(!text.contains("ATLASSIAN_API_TOKEN"), "{text}");
     }
 
     #[tokio::test]

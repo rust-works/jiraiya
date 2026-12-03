@@ -30,6 +30,11 @@ use crate::atlassian::oauth::scopes;
 use crate::atlassian::oauth::session::{Session, Token};
 use crate::atlassian::oauth::OAuthCredentials;
 
+/// Marks a response that was sent with an OAuth login, in its extensions, so
+/// that an error made from it can say how an OAuth login is renewed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OAuthResponse;
+
 /// How many redirects a `GET` follows.
 const MAX_REDIRECTS: usize = 5;
 
@@ -75,6 +80,16 @@ impl OAuthTransport {
     /// When the URL is not one OAuth may send to, no token can be had, a
     /// refresh fails, or the operation needs a scope the token lacks.
     pub(crate) async fn send<F, Fut>(&self, method: &Method, url: &str, hop: F) -> Result<Response>
+    where
+        F: Fn(Url, Option<HeaderValue>) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<Response>> + Send,
+    {
+        let mut response = self.send_marked(method, url, hop).await?;
+        response.extensions_mut().insert(OAuthResponse);
+        Ok(response)
+    }
+
+    async fn send_marked<F, Fut>(&self, method: &Method, url: &str, hop: F) -> Result<Response>
     where
         F: Fn(Url, Option<HeaderValue>) -> Fut + Send + Sync,
         Fut: Future<Output = Result<Response>> + Send,
