@@ -319,6 +319,7 @@ mod tests {
         mount_plain_clone(&server, 201, 201).await;
         std::env::set_var(ATLASSIAN_INSTANCE_URL, server.uri());
         std::env::set_var(ATLASSIAN_EMAIL, "user@test.com");
+        crate::test_support::redirect_home();
         std::env::set_var(ATLASSIAN_API_TOKEN, "fake-token");
 
         let result = JiraiyaServer::new()
@@ -327,6 +328,7 @@ mod tests {
 
         std::env::remove_var(ATLASSIAN_INSTANCE_URL);
         std::env::remove_var(ATLASSIAN_EMAIL);
+        crate::test_support::restore_home();
         std::env::remove_var(ATLASSIAN_API_TOKEN);
         let result = result.unwrap();
         assert!(!result.is_error.unwrap_or(false));

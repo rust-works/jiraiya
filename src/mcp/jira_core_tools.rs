@@ -2336,6 +2336,7 @@ mod tests {
         fn set(instance_url: &str) -> Self {
             std::env::set_var(ATLASSIAN_INSTANCE_URL, instance_url);
             std::env::set_var(ATLASSIAN_EMAIL, "user@test.com");
+            crate::test_support::redirect_home();
             std::env::set_var(ATLASSIAN_API_TOKEN, "fake-token");
             Self
         }
@@ -2345,6 +2346,7 @@ mod tests {
         fn drop(&mut self) {
             std::env::remove_var(ATLASSIAN_INSTANCE_URL);
             std::env::remove_var(ATLASSIAN_EMAIL);
+            crate::test_support::restore_home();
             std::env::remove_var(ATLASSIAN_API_TOKEN);
         }
     }

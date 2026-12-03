@@ -432,14 +432,14 @@ mod tests {
             // Running as root: permissions do not apply, nothing to test.
             return;
         }
-        fx.mount_refresh("r1", "a2", "r2", 1).await;
+        fx.mount_refresh("r1", "new-access-secret", "new-refresh-secret", 1).await;
         let session = fx.session("a1", Some("r1"), Some(now_unix() - 5));
         let result = session.token().await.map(|t| t.generation);
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
         let text = format!("{:#}", result.unwrap_err());
         assert!(text.contains("could not be saved"), "{text}");
         assert!(text.contains("jiraiya login"), "{text}");
-        assert!(!text.contains("a2") && !text.contains("r2"), "{text}");
+        assert!(!text.contains("new-access-secret") && !text.contains("new-refresh-secret"), "{text}");
         // The file still holds what it held.
         assert_eq!(fx.stored()["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"], "r1");
     }

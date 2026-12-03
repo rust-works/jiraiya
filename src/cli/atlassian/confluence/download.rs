@@ -1848,6 +1848,7 @@ mod tests {
 
         std::env::set_var(crate::atlassian::auth::ATLASSIAN_INSTANCE_URL, server.uri());
         std::env::set_var(crate::atlassian::auth::ATLASSIAN_EMAIL, "user@test.com");
+        crate::test_support::redirect_home();
         std::env::set_var(crate::atlassian::auth::ATLASSIAN_API_TOKEN, "t");
 
         let temp = tempfile::tempdir().unwrap();
@@ -1871,6 +1872,7 @@ mod tests {
         // test that inspects these env vars (all guarded by ENV_MUTEX).
         std::env::remove_var(crate::atlassian::auth::ATLASSIAN_INSTANCE_URL);
         std::env::remove_var(crate::atlassian::auth::ATLASSIAN_EMAIL);
+        crate::test_support::restore_home();
         std::env::remove_var(crate::atlassian::auth::ATLASSIAN_API_TOKEN);
     }
 

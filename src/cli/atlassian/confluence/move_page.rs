@@ -290,6 +290,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "test@example.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
 
         let cmd = MoveCommand {
@@ -302,6 +303,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 

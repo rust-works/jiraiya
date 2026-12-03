@@ -825,6 +825,9 @@ mod tests {
 
     #[test]
     fn dry_run_jfm_does_not_call_api() {
+        // Never the developer's own settings.json, whose sites and logins the
+        // command would read.
+        let _home = crate::test_support::HomeGuard::new();
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("issue.md");
         let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nproject: PROJ\nsummary: Test\n---\n\nBody\n";
@@ -962,6 +965,7 @@ mod tests {
         let guard = crate::atlassian::auth::test_util::EnvGuard::take();
         let _home = guard.clear_credentials();
         std::env::set_var(crate::atlassian::auth::ATLASSIAN_EMAIL, "u@test.com");
+        crate::test_support::redirect_home();
         std::env::set_var(crate::atlassian::auth::ATLASSIAN_API_TOKEN, "token");
         std::env::set_var(
             crate::atlassian::auth::ATLASSIAN_INSTANCE_OVERRIDE_ENV,
