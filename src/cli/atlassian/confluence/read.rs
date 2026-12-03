@@ -10,7 +10,7 @@ use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, output_text, render_content_item};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::web::{self, WebArgs};
-use crate::utils::terminal::safe_eprintln;
+use crate::utils::terminal::{safe_eprintln, Document};
 
 /// Fetches a Confluence page and outputs it as JFM markdown, ADF JSON or, with
 /// `--rendered`, as it shows.
@@ -106,7 +106,11 @@ pub(super) async fn run_read_rendered_content(
     let content = api
         .hint_content_type(content, content_type, id, READ_CLI)
         .await?;
-    output_text(&content.to_document(instance_url)?, out_file)?;
+    output_text(
+        &content.to_document(instance_url)?,
+        Document::Text,
+        out_file,
+    )?;
     if let Some(path) = out_file {
         safe_eprintln!("Saved to: {path}");
     }

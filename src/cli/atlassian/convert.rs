@@ -10,6 +10,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::validate_with_source;
 use crate::atlassian::convert::{adf_to_markdown_with_options, markdown_to_adf, RenderOptions};
 use crate::atlassian::document::markdown_body;
+use crate::utils::terminal::{print_document, Document};
 
 /// Converts between JFM markdown and ADF JSON.
 #[derive(Parser)]
@@ -63,7 +64,7 @@ impl ToAdfCommand {
     pub fn execute(self) -> Result<()> {
         let input = read_input(self.file.as_deref())?;
         let json = jfm_to_adf_json(&input, self.compact, !self.no_validate)?;
-        println!("{json}");
+        print_document(&format!("{json}\n"), Document::Json);
         Ok(())
     }
 }
@@ -113,7 +114,7 @@ impl FromAdfCommand {
     pub fn execute(self) -> Result<()> {
         let input = read_input(self.file.as_deref())?;
         let markdown = adf_json_to_jfm(&input, self.strip_local_ids)?;
-        print!("{markdown}");
+        print_document(&markdown, Document::Text);
         Ok(())
     }
 }
