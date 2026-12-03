@@ -90,6 +90,7 @@ pub(crate) fn rest_next_url(root: &str, next: &str) -> String {
         None => next,
     };
     let path = path.strip_prefix('/').unwrap_or(path);
+    let path = without_gateway_prefix(path);
     let root = root.trim_end_matches('/');
     let (origin, context) = match url_path(root) {
         Some(context) => (&root[..root.len() - context.len()], context),
@@ -104,6 +105,23 @@ pub(crate) fn rest_next_url(root: &str, next: &str) -> String {
         format!("{origin}/{path}")
     } else {
         format!("{root}/{path}")
+    }
+}
+
+/// `path` (without its leading slash) with the API gateway's
+/// `ex/<product>/<cloud ID>/` prefix removed, when it has one. A link that
+/// comes back through the gateway (`/ex/confluence/{id}/wiki/api/v2/...`) is
+/// for the same site as the request that returned it, and the client maps the
+/// site URL to the gateway again when it sends it, so the prefix must not be
+/// kept (it would be added twice).
+fn without_gateway_prefix(path: &str) -> &str {
+    let Some(rest) = path.strip_prefix("ex/") else {
+        return path;
+    };
+    let mut parts = rest.splitn(3, '/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("jira" | "confluence"), Some(id), Some(tail)) if !id.is_empty() => tail,
+        _ => path,
     }
 }
 
@@ -216,6 +234,38 @@ mod tests {
         ] {
             assert_eq!(
                 confluence_next_url(&format!("{base}/"), next),
+                format!("{base}{expected}"),
+                "{next}"
+            );
+        }
+    }
+
+    /// A `_links.next` that came back through the gateway is for the same site:
+    /// its `/ex/<product>/<cloud ID>` prefix is dropped, as the client adds it
+    /// again when it sends the request.
+    #[test]
+    fn a_link_through_the_gateway_loses_its_prefix() {
+        let base = "https://example.atlassian.net";
+        for (next, expected) in [
+            (
+                "https://api.atlassian.com/ex/confluence/c-1/wiki/api/v2/x?cursor=1",
+                "/wiki/api/v2/x?cursor=1",
+            ),
+            (
+                "/ex/confluence/c-1/wiki/rest/api/content?start=2",
+                "/wiki/rest/api/content?start=2",
+            ),
+            (
+                "https://api.atlassian.com/ex/confluence/c-1/rest/api/content?start=2",
+                "/wiki/rest/api/content?start=2",
+            ),
+            // Not a gateway prefix: kept as any other path.
+            ("/ex/other/c-1/x", "/wiki/ex/other/c-1/x"),
+            ("/ex/confluence//x", "/wiki/ex/confluence//x"),
+            ("/ex/confluence/c-1", "/wiki/ex/confluence/c-1"),
+        ] {
+            assert_eq!(
+                confluence_next_url(base, next),
                 format!("{base}{expected}"),
                 "{next}"
             );
