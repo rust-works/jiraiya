@@ -2062,6 +2062,8 @@ pub async fn add_labels_result(
     }
 
     let added = api.add_labels(id, labels).await?;
+    TaskCall::current()
+        .record_if_cancelled(|| format!("Added {} to {content_type} {id}", added.join(", ")));
     let result = MutationResult {
         ok: true,
         message: format!("Added {} label(s) to {content_type} {id}.", added.len()),
@@ -2090,6 +2092,8 @@ pub async fn remove_labels_result(
     }
 
     let removed = api.remove_labels_from(content_type, id, labels).await?;
+    TaskCall::current()
+        .record_if_cancelled(|| format!("Removed {} from {content_type} {id}", removed.join(", ")));
 
     let result = MutationResult {
         ok: true,
@@ -3931,7 +3935,7 @@ impl JiraiyaServer {
             &params.labels,
         )
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -3964,7 +3968,7 @@ impl JiraiyaServer {
             params.confirm,
         )
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(yaml))
     }
 

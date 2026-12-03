@@ -19,7 +19,9 @@
 //! listing needs nothing of its own (rust-works/jiraiya#506). A change has to
 //! choose where it may stop: a tool that starts a task on the site reads the
 //! token through [`TaskCall`], which `call_tool` scopes around each call
-//! (rust-works/jiraiya#417).
+//! (rust-works/jiraiya#417), and a change of several requests stops between
+//! two of them ([`interrupt`]), recording what it did
+//! (rust-works/jiraiya#582).
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,15 +33,16 @@ use rmcp::{ErrorData as McpError, Peer, RoleServer};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::atlassian::interrupt::{self, NOTHING_SUBMITTED};
+
+pub use crate::atlassian::interrupt::Cancelled;
+
 /// Error message surfaced when a request is cancelled.
 const CANCELLED_MESSAGE: &str = "request cancelled";
 
 /// What the request log says of a read that cancellation stopped.
 pub(crate) const READ_STOPPED: &str = "The request was cancelled, so jiraiya stopped reading: it \
      sends no further request and writes no further file";
-
-/// What the request log says of a change cancelled before it was submitted.
-const NOTHING_SUBMITTED: &str = "The request was cancelled before anything was submitted";
 
 /// The tools that read the site into local files. They are not annotated
 /// read-only, since they write on this machine, but they change nothing on
@@ -148,22 +151,9 @@ pub fn cancelled_error_with(detail: impl Into<String>) -> McpError {
     )
 }
 
-/// A tool's work stopped by cancellation: the error it fails with, saying
-/// what was done. [`tool_error_or_cancelled`] answers it with
-/// [`cancelled_error_with`].
-#[derive(Debug)]
-pub struct Cancelled(pub String);
-
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Cancelled {}
-
-/// Turns a tool's failure into its error: [`Cancelled`] into the
-/// cancellation error, anything else into a tool error.
+/// Turns a tool's failure into its error: [`Cancelled`], a tool's work
+/// stopped by cancellation, into [`cancelled_error_with`] what was done, and
+/// anything else into a tool error.
 pub fn tool_error_or_cancelled(err: anyhow::Error) -> McpError {
     match err.downcast::<Cancelled>() {
         Ok(Cancelled(detail)) => cancelled_error_with(detail),
@@ -192,9 +182,12 @@ tokio::task_local! {
     static TASK_CALL: TaskCall;
 }
 
-/// Runs `fut`, a tool call's dispatch, with `call` as its [`TaskCall`].
+/// Runs `fut`, a tool call's dispatch, with `call` as its [`TaskCall`], and
+/// its token as what stops a change between two requests
+/// ([`interrupt::requested`]).
 pub async fn with_task_call<F: Future>(call: TaskCall, fut: F) -> F::Output {
-    TASK_CALL.scope(call, fut).await
+    let token = call.ct.clone();
+    TASK_CALL.scope(call, interrupt::scope(token, fut)).await
 }
 
 impl TaskCall {
@@ -272,7 +265,7 @@ impl TaskCall {
     /// `site` (Jira or Confluence) carries on with and `status_tool` reads,
     /// and returns the result's `failure` saying so.
     pub fn stopped_waiting(&self, site: &str, status_tool: &str, task_id: &str) -> String {
-        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!(
+        self.set_note(format!(
             "stopped waiting for task {task_id}, which continues on {site}"
         ));
         format!(
@@ -281,7 +274,22 @@ impl TaskCall {
         )
     }
 
-    /// What [`Self::stopped_waiting`] recorded, if it was called.
+    /// Records, on a cancelled call, `done`: what a change of several
+    /// requests did with them (rust-works/jiraiya#582). The change has
+    /// stopped between two of them if the cancel came in time, or else sent
+    /// them all; either way the response, which says so, is dropped.
+    pub fn record_if_cancelled(&self, done: impl FnOnce() -> String) {
+        if self.ct.is_cancelled() {
+            self.set_note(done());
+        }
+    }
+
+    fn set_note(&self, note: String) {
+        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = Some(note);
+    }
+
+    /// What [`Self::stopped_waiting`] or [`Self::record_if_cancelled`]
+    /// recorded, if either did.
     pub fn note(&self) -> Option<String> {
         self.note
             .lock()
@@ -496,10 +504,25 @@ mod tests {
         );
     }
 
+    /// rust-works/jiraiya#582: only a cancelled call's record needs to say
+    /// what it did.
     #[test]
-    fn cancelled_reads_as_its_detail() {
-        let cancelled = Cancelled("nothing was submitted".to_string());
-        assert_eq!(cancelled.to_string(), "nothing was submitted");
+    fn what_a_change_did_is_recorded_only_on_a_cancelled_call() {
+        let ct = CancellationToken::new();
+        let call = TaskCall::with_token(ct.clone());
+        call.record_if_cancelled(|| "done".to_string());
+        assert_eq!(call.note(), None);
+        ct.cancel();
+        call.record_if_cancelled(|| "done".to_string());
+        assert_eq!(call.note(), Some("done".to_string()));
+    }
+
+    #[tokio::test]
+    async fn the_call_s_token_is_what_stops_a_change() {
+        let ct = CancellationToken::new();
+        ct.cancel();
+        let stop = with_task_call(TaskCall::with_token(ct), async { interrupt::requested() }).await;
+        assert!(stop);
     }
 
     #[test]
@@ -533,6 +556,7 @@ mod server_tests {
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     use crate::atlassian::auth::test_util::EnvGuard;
+    use crate::atlassian::jira_clone::test_mocks::mount_plain_clone;
     use crate::mcp::JiraiyaServer;
     use crate::request_log::{test_sink, LogRecord, RecordKind};
 
@@ -1202,5 +1226,228 @@ mod server_tests {
         until("the invocation record", || this_call().is_some()).await;
         // Recorded as cancelled, so the cancel arrived before the call ended.
         assert_eq!(this_call().unwrap().exit_code, Some(130));
+    }
+
+    // ── changes of several requests (rust-works/jiraiya#582) ───────────────
+
+    /// Answers `verb endpoint` with `response` at once `quick` times, and from
+    /// then on after [`HELD`]. Mounted before other mocks of the endpoint, it
+    /// answers in their place.
+    async fn mount_held_after(
+        site: &MockServer,
+        verb: &str,
+        endpoint: &str,
+        quick: u64,
+        response: ResponseTemplate,
+    ) {
+        if quick > 0 {
+            Mock::given(method(verb))
+                .and(path(endpoint))
+                .respond_with(response.clone())
+                .up_to_n_times(quick)
+                .mount(site)
+                .await;
+        }
+        Mock::given(method(verb))
+            .and(path(endpoint))
+            .respond_with(response.set_delay(HELD))
+            .mount(site)
+            .await;
+    }
+
+    /// Calls `tool`, and cancels it while `site` holds the `count`th request
+    /// for `endpoint`. Returns what the call's record says, having checked that
+    /// the endpoint was asked no more, and that the request in flight at the
+    /// cancel was waited for and logged.
+    async fn cancel_while_writing(
+        site: &MockServer,
+        tool: &str,
+        arguments: Value,
+        endpoint: &str,
+        count: usize,
+    ) -> String {
+        let url = format!("{}/", site.uri());
+        let this_call = next_invocation(tool, &url);
+        let (client, _server) = Box::pin(connect(ProgressClient::default())).await;
+        let finished = tokio::select! {
+            result = client.call_tool(call(tool, arguments)) => Some(result),
+            () = asked(site, endpoint, count) => None,
+        };
+        assert!(finished.is_none(), "{tool} finished first: {finished:?}");
+        until("the invocation record", || this_call().is_some()).await;
+        let record = this_call().unwrap();
+
+        // The call has ended, so it can send nothing more.
+        assert_eq!(requests(site, Some(endpoint)).await, count, "{tool}");
+        let logged = test_sink::records_for(&record.invocation_id)
+            .iter()
+            .filter(|r| {
+                r.kind == RecordKind::Http
+                    && r.url
+                        .as_deref()
+                        .and_then(|u| u.split('?').next())
+                        .is_some_and(|u| u.ends_with(endpoint))
+            })
+            .count();
+        assert_eq!(logged, count, "{tool} did not log every request");
+        assert_eq!(record.exit_code, Some(130), "{tool}");
+        let error = record.error.unwrap();
+        assert!(error.contains("request cancelled"), "{tool}: {error}");
+        error
+    }
+
+    fn created_issue(key: &str) -> ResponseTemplate {
+        ResponseTemplate::new(201).set_body_json(json!({
+            "id": "100", "key": key, "self": format!("https://example.atlassian.net/{key}")
+        }))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_bulk_create_creates_no_further_issue() {
+        let guard = EnvGuard::take();
+        let site = MockServer::start().await;
+        let _home = guard.set_credentials(&site.uri());
+        let endpoint = "/rest/api/3/issue";
+        Mock::given(method("POST"))
+            .and(path(endpoint))
+            .respond_with(created_issue("PROJ-1"))
+            .up_to_n_times(1)
+            .mount(&site)
+            .await;
+        mount_held_after(&site, "POST", endpoint, 0, created_issue("PROJ-2")).await;
+
+        let spec = |alias: &str| json!({"alias": alias, "project": "PROJ", "summary": alias});
+        let arguments = json!({
+            "issues": [spec("a"), spec("b"), spec("c")],
+            "links": [{"link_type": "Blocks", "inward": "a", "outward": "b"}],
+        });
+        let error = cancel_while_writing(&site, "jira_bulk_create", arguments, endpoint, 2).await;
+
+        assert!(
+            error.contains(
+                "Issues: 2 of 3 created (a=PROJ-1, b=PROJ-2), 0 failed, 1 not sent. \
+                 Links: 0 of 1 made, 0 failed or skipped, 1 not sent."
+            ),
+            "{error}"
+        );
+        assert_eq!(requests(&site, Some("/rest/api/3/issueLink")).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_clone_makes_no_further_write() {
+        let guard = EnvGuard::take();
+        let site = MockServer::start().await;
+        let _home = guard.set_credentials(&site.uri());
+        let endpoint = "/rest/api/3/issue";
+        mount_held_after(&site, "POST", endpoint, 0, created_issue("PROJ-10")).await;
+        mount_plain_clone(&site, 201, 201).await;
+
+        let arguments = json!({"key": "PROJ-1"});
+        let error = cancel_while_writing(&site, "jira_clone", arguments, endpoint, 1).await;
+
+        assert!(
+            error.contains(
+                "Created PROJ-10 as a clone of PROJ-1. Not done: link PROJ-10 Cloners PROJ-1 \
+                 was not made: the request was cancelled"
+            ),
+            "{error}"
+        );
+        assert_eq!(requests(&site, Some("/rest/api/3/issueLink")).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clone_cancelled_while_planning_creates_nothing() {
+        let guard = EnvGuard::take();
+        let site = MockServer::start().await;
+        let _home = guard.set_credentials(&site.uri());
+        let endpoint = "/rest/api/3/issue/PROJ-1/editmeta";
+        let editmeta = ResponseTemplate::new(200).set_body_json(json!({"fields": {}}));
+        mount_held_after(&site, "GET", endpoint, 0, editmeta).await;
+        mount_plain_clone(&site, 201, 201).await;
+        let url = format!("{}/", site.uri());
+        let this_call = next_invocation("jira_clone", &url);
+
+        let (client, _server) = Box::pin(connect(ProgressClient::default())).await;
+        tokio::select! {
+            result = client.call_tool(call("jira_clone", json!({"key": "PROJ-1"}))) => {
+                panic!("finished first: {result:?}")
+            }
+            () = asked(&site, endpoint, 1) => {}
+        }
+        until("the invocation record", || this_call().is_some()).await;
+
+        let error = this_call().unwrap().error.unwrap();
+        assert!(
+            error.contains("cancelled before anything was submitted"),
+            "{error}"
+        );
+        assert_eq!(requests(&site, Some("/rest/api/3/issue")).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_batched_move_sends_no_further_batch() {
+        let guard = EnvGuard::take();
+        let site = MockServer::start().await;
+        let _home = guard.set_credentials(&site.uri());
+        let endpoint = "/rest/agile/1.0/sprint/10/issue";
+        mount_held_after(&site, "POST", endpoint, 1, ResponseTemplate::new(204)).await;
+
+        let keys: Vec<String> = (1..=120).map(|n| format!("PROJ-{n}")).collect();
+        let arguments = json!({"sprint_id": 10, "issue_keys": keys});
+        let error = cancel_while_writing(&site, "jira_sprint_add", arguments, endpoint, 2).await;
+
+        assert!(
+            error.contains("100 of 120 issues were already added to sprint 10"),
+            "{error}"
+        );
+        assert!(error.contains("the other 20 were not sent"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_label_removal_tries_no_further_label() {
+        let guard = EnvGuard::take();
+        let site = MockServer::start().await;
+        let _home = guard.set_credentials(&site.uri());
+        let endpoint = "/wiki/rest/api/content/12345/label";
+        mount_held_after(&site, "DELETE", endpoint, 1, ResponseTemplate::new(204)).await;
+
+        let arguments = json!({"id": "12345", "labels": ["a", "b", "c"], "confirm": true});
+        let error =
+            cancel_while_writing(&site, "confluence_label_remove", arguments, endpoint, 2).await;
+
+        assert!(
+            error.contains("Removed: a, b. Not removed: none. Not tried: c"),
+            "{error}"
+        );
+    }
+
+    /// A cancel that arrives during the last request leaves nothing to stop;
+    /// the record still says what was done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_cancelled_during_its_last_request_records_what_it_did() {
+        let guard = EnvGuard::take();
+        let backlog = (
+            "jira_backlog_add",
+            json!({"issue_keys": ["PROJ-1", "PROJ-2"]}),
+            "/rest/agile/1.0/backlog/issue",
+            ResponseTemplate::new(204),
+            "2 of 2 issues succeeded",
+        );
+        let labels = (
+            "confluence_label_add",
+            json!({"id": "12345", "labels": ["news"]}),
+            "/wiki/rest/api/content/12345/label",
+            ResponseTemplate::new(200).set_body_json(json!({"results": []})),
+            "Added news to page 12345",
+        );
+        for (tool, arguments, endpoint, response, expected) in [backlog, labels] {
+            let site = MockServer::start().await;
+            let _home = guard.set_credentials(&site.uri());
+            mount_held_after(&site, "POST", endpoint, 0, response).await;
+
+            let error = cancel_while_writing(&site, tool, arguments, endpoint, 1).await;
+
+            assert!(error.contains(expected), "{tool}: {error}");
+        }
     }
 }
