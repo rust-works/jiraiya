@@ -97,8 +97,9 @@ pub struct PatchPlan {
     read_body: Option<serde_json::Value>,
     /// The version of the page or blog post the edit was made on.
     pub base_version: Option<u32>,
-    /// The version the write will make, for a page or blog post; `None` when
-    /// there is nothing to write.
+    /// The version the write is sent as, for a page or blog post; `None` when
+    /// there is nothing to write. Confluence may make no such version (see
+    /// [`send_patch`]).
     pub next_version: Option<u32>,
     /// Whether the edit leaves the body as it is, so that nothing is sent.
     /// The body is compared as ADF, setting aside what carries no content.
@@ -224,9 +225,13 @@ pub async fn plan_patch(
 /// description is read again first and the edit refused if it has changed;
 /// a change made between that read and the update is still overwritten.
 /// Only the description of an issue is sent.
-pub async fn send_patch(api: &dyn AtlassianApi, plan: &PatchPlan) -> Result<()> {
+///
+/// Returns the version a page or blog post is still at when Confluence
+/// accepted the update but made no new one (see
+/// [`AtlassianApi::update_content`]).
+pub async fn send_patch(api: &dyn AtlassianApi, plan: &PatchPlan) -> Result<Option<u32>> {
     if plan.unchanged {
-        return Ok(());
+        return Ok(None);
     }
     if api.backend_name() == "jira" {
         let now = api.get_content(&plan.id).await?;
@@ -830,6 +835,20 @@ mod tests {
             // Nor is the description read a second time.
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_sent_edit_reports_the_version_confluence_kept() {
+        // Issue rust-works/jiraiya#596.
+        let server = mock_page(3, "current").await;
+        crate::test_support::mount_kept_version(&server, "pages", "12345", 3).await;
+        let confluence = confluence(&server);
+        let api = confluence.content(ConfluenceContentType::Page);
+        let current = api.get_content("12345").await.unwrap();
+        let plan = plan_patch(&api, &current, &replace("Install", "Build it."), REFUSE)
+            .await
+            .unwrap();
+        assert_eq!(send_patch(&api, &plan).await.unwrap(), Some(3));
     }
 
     // ── Fragments ───────────────────────────────────────────────────

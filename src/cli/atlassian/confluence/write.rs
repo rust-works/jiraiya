@@ -11,8 +11,8 @@ use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
-    check_target, plan_page_write, unchanged_message, OnMismatch, OnStaleVersion, PageContent,
-    PageWritePlan,
+    check_target, plan_page_write, unchanged_message, written_message, OnMismatch, OnStaleVersion,
+    PageContent, PageWritePlan,
 };
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
@@ -39,8 +39,9 @@ use crate::utils::terminal::{self, safe_eprintln, safe_println};
 /// `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash) would make
 /// Confluence store each as `UNKNOWN_ATTACHMENT`, losing the reference, so it
 /// is refused (dry run included) unless `--unlink-media` is given.
-/// A document with the page's own title and body is not written, since it
-/// would only add an identical version, unless `--allow-unchanged` is given.
+///
+/// A document with the page's own title and body is not written, since there
+/// is nothing to change, unless `--allow-unchanged` is given.
 ///
 /// Confluence overwrites the page's draft in its editor with what is written,
 /// so a write to a published page whose draft differs from it, and may hold
@@ -80,8 +81,9 @@ pub struct WriteCommand {
     /// refused.
     #[arg(long)]
     pub unlink_media: bool,
-    /// Writes a new version even when the document has the page's own title
-    /// and body. Without it such a write is skipped.
+    /// Sends the write even when the document has the page's own title and
+    /// body. Without it such a write is skipped. Confluence may accept the
+    /// sent write without making a new version, and the command then says so.
     #[arg(long)]
     pub allow_unchanged: bool,
 
@@ -206,7 +208,7 @@ impl WriteCommand {
         plan.warnings
             .extend(check_write_draft(&api, &self.id, &current, checks.on_editor_draft).await?);
 
-        run_write(&self.id, &validated, &plan, self.force, &api).await
+        run_write(content_type, &self.id, &validated, &plan, self.force, &api).await
     }
 
     /// Shows the write that would be made.
@@ -307,8 +309,9 @@ struct WriteChecks {
     on_editor_draft: OnEditorDraft,
 }
 
-/// Confirms and sends a planned page write.
+/// Confirms and sends a planned write of the `content_type` `id`.
 async fn run_write(
+    content_type: ConfluenceContentType,
     id: &str,
     adf: &ValidatedAdfDocument,
     plan: &PageWritePlan,
@@ -325,9 +328,10 @@ async fn run_write(
         }
     }
 
-    api.update_content(id, adf, plan.title.as_deref(), plan.base_version)
+    let kept = api
+        .update_content(id, adf, plan.title.as_deref(), plan.base_version)
         .await?;
-    safe_println!("Updated {id} successfully.");
+    safe_println!("{}", written_message(content_type, id, kept));
 
     Ok(())
 }
@@ -518,6 +522,16 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["version"]["number"], 4);
         assert_eq!(sent[0]["title"], "My Page");
+    }
+
+    #[tokio::test]
+    async fn a_write_confluence_makes_no_version_for_succeeds() {
+        // Issue rust-works/jiraiya#596.
+        let server = mock_unchanged_page().await;
+        crate::test_support::mount_kept_version(&server, "pages", "12345", 3).await;
+        let (result, sent) = write_to(server, DOCUMENT, |cmd| cmd.allow_unchanged = true).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
     }
 
     #[tokio::test]

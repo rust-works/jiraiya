@@ -400,14 +400,23 @@ way to publish a published item's draft:
 
 #### Unchanged Writes
 
-Confluence stores every update as a new version, even one whose body and title
-are the page's own, and tells the page's watchers about it. So a write of a
-document with the page's (or blog post's) current title and body sends no
-update: `confluence write` and `confluence blog write` print `No changes
-detected` and exit successfully, and the `confluence_write` and
-`confluence_blog_write` MCP tools return the same message. A dry run reports it
-in place of the request. `--allow-unchanged` (`allow_unchanged: true` over MCP)
-writes a new version anyway.
+Confluence can store an update whose body and title are the page's own as a new
+version, and tell the page's watchers about it. So a write of a document with
+the page's (or blog post's) current title and body sends no update: `confluence
+write` and `confluence blog write` print `No changes detected` and exit
+successfully, and the `confluence_write` and `confluence_blog_write` MCP tools
+return the same message. A dry run reports it in place of the request.
+`--allow-unchanged` (`allow_unchanged: true` over MCP) sends the update anyway.
+
+Sending an update does not promise a version. Confluence may accept one that
+changes nothing it stores and keep the version it has: seen with pages and blog
+posts of headings and paragraphs, while a page with a panel, a task list and an
+expand got new versions. A draft stays at version 1 either way. When
+Confluence's answer to a write, `edit` or [section edit](#section-edits) names
+the version that was there before, jiraiya says that no new version was made
+and which one the page or blog post is still at, in place of reporting an
+update; the `*_patch` tools then reply `updated: false` with that `version` and
+a warning.
 
 The document's frontmatter is checked first, so a document that describes
 another page, or asks for a change a write cannot make, is still refused. The
@@ -457,9 +466,9 @@ again and reapply the change, or overwrite the newer version with
 `--ignore-version` (`ignore_version: true` over MCP). `--force` only skips the
 confirmation prompt and does not override a conflict.
 
-A successful write creates a new version, so a document has to be read again
-before it can be written a second time. A write that changes nothing creates
-none (see [Unchanged Writes](#unchanged-writes)), so the document stays current.
+A write that creates a new version leaves the document behind it, so it has to be
+read again before it can be written a second time. A write that makes none (see
+[Unchanged Writes](#unchanged-writes)) leaves the document current.
 
 The update is also conditional on the version the write was planned against, so
 a change made between the check and the update (while a confirmation prompt or

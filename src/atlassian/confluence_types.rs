@@ -1724,6 +1724,13 @@ pub(crate) struct ConfluenceUpdateVersion {
     pub(crate) message: Option<String>,
 }
 
+/// The part of the answer to an update that is read: the version the page or
+/// blog post is at after it.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceUpdateResponse {
+    pub(crate) version: Option<ConfluenceVersion>,
+}
+
 /// An update of a page's or blog post's status that has been checked and is
 /// ready to send: publishing a draft, or restoring it from the trash.
 ///

@@ -7,6 +7,7 @@ use clap::Args;
 
 use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
+use crate::atlassian::confluence_write::no_new_version_message;
 use crate::atlassian::content_patch::{
     parse_fragment, plan_patch, send_patch, PatchChecks, PatchPlan, PatchProduct,
 };
@@ -142,9 +143,18 @@ pub(crate) async fn run_patch(
     if !args.force && !confirm_apply()? {
         return Ok(()); // patchcov: coverage ignore-line reason="process-bound: taken only when the person at the real stdin declines the prompt; tests pass --force or --dry-run"
     }
-    send_patch(api, &plan).await?;
-    safe_println!("Updated {noun} {}.", plan.id);
+    let kept = send_patch(api, &plan).await?;
+    safe_println!("{}", sent_patch_message(noun, &plan.id, kept));
     Ok(())
+}
+
+/// Says what became of the sent edit of the `noun` `id`: that it was updated,
+/// or, with the version it was `kept` at, that Confluence made no new one.
+fn sent_patch_message(noun: &str, id: &str, kept: Option<u32>) -> String {
+    kept.map_or_else(
+        || format!("Updated {noun} {id}."),
+        |version| format!("{}.", no_new_version_message(noun, id, version)),
+    )
 }
 
 /// Says that the edit of the `noun` `id` was not sent, as it changes nothing.
@@ -160,6 +170,13 @@ fn unchanged_patch_message(api: &dyn AtlassianApi, noun: &str, id: &str) -> Stri
     )
 }
 
+/// The versions of a page or blog post before the write and the one it is
+/// sent as. Confluence may make no new version, so this promises none.
+fn version_line(base: u32, next: u32, dry_run: bool) -> String {
+    let sent = if dry_run { "would be sent" } else { "is sent" };
+    format!("  Version: {base} (the update {sent} as {next})")
+}
+
 /// Prints what `plan` changes.
 fn print_plan(plan: &PatchPlan, noun: &str, dry_run: bool) {
     let heading = if dry_run {
@@ -171,7 +188,7 @@ fn print_plan(plan: &PatchPlan, noun: &str, dry_run: bool) {
     safe_println!("{heading} of {noun} {}: {summary}", plan.id);
     safe_println!("  Target: {}", terminal::line(&plan.target));
     if let (Some(base), Some(next)) = (plan.base_version, plan.next_version) {
-        safe_println!("  Version: {base} -> {next}");
+        safe_println!("{}", version_line(base, next, dry_run));
     }
     println!();
     safe_print!("{}", plan.diff);
@@ -300,6 +317,24 @@ mod tests {
             unchanged_patch_message(&JiraApi::new(client().unwrap()), "issue", "PROJ-1"),
             "No changes detected: the edit leaves the description of issue PROJ-1 as it is, so \
              nothing was sent."
+        );
+    }
+
+    #[test]
+    fn a_patch_promises_no_version_confluence_may_not_make() {
+        assert_eq!(
+            version_line(3, 4, false),
+            "  Version: 3 (the update is sent as 4)"
+        );
+        assert_eq!(
+            version_line(3, 4, true),
+            "  Version: 3 (the update would be sent as 4)"
+        );
+        assert_eq!(sent_patch_message("page", "7", None), "Updated page 7.");
+        assert_eq!(
+            sent_patch_message("page", "7", Some(3)),
+            "Confluence accepted the update of page 7 but made no new version: it is still at \
+             version 3."
         );
     }
 

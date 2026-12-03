@@ -332,8 +332,7 @@ impl EditBlogCommand {
 /// unless `--detach-comments` is given; `--force` does not skip this check.
 ///
 /// A document with the blog post's own title and body is not written, since
-/// it would only add an identical version, unless `--allow-unchanged` is
-/// given.
+/// there is nothing to change, unless `--allow-unchanged` is given.
 ///
 /// Confluence overwrites the blog post's draft in its editor with what is
 /// written, so a write to a published blog post whose draft differs from it,
@@ -373,8 +372,9 @@ pub struct WriteBlogCommand {
     /// refused.
     #[arg(long)]
     pub unlink_media: bool,
-    /// Writes a new version even when the document has the blog post's own
-    /// title and body. Without it such a write is skipped.
+    /// Sends the write even when the document has the blog post's own title
+    /// and body. Without it such a write is skipped. Confluence may accept the
+    /// sent write without making a new version, and the command then says so.
     #[arg(long)]
     pub allow_unchanged: bool,
 
