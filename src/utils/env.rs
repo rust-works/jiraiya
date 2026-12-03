@@ -91,6 +91,16 @@ pub trait EnvSource {
         keys.read(|key| self.var(key))
     }
 
+    /// Returns `key` as set **in the same layer** as `anchor`, for two values
+    /// that are only meaningful together (an OAuth login's cloud ID and the
+    /// site it is for).
+    ///
+    /// A single-layer source is one lookup. A layered source reads `key` from
+    /// the layer that supplies `anchor`, and no other.
+    fn var_beside(&self, _anchor: &str, key: &str) -> Option<String> {
+        self.var(key)
+    }
+
     /// Returns `key` from the **process environment** alone, skipping any
     /// settings.json layer: where a `NAME_ENV` companion's named variable is
     /// read (rust-works/jiraiya#421).
@@ -125,6 +135,10 @@ impl<T: EnvSource + ?Sized> EnvSource for &T {
 
     fn var_sources(&self, keys: &SecretKeys<'_>) -> SecretSources {
         (**self).var_sources(keys)
+    }
+
+    fn var_beside(&self, anchor: &str, key: &str) -> Option<String> {
+        (**self).var_beside(anchor, key)
     }
 
     fn process_var(&self, key: &str) -> Option<String> {

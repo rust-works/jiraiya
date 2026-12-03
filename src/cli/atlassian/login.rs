@@ -19,6 +19,7 @@ use base64::Engine;
 use clap::Parser;
 
 use crate::atlassian::auth;
+use crate::atlassian::instance_url::validate_instance_url;
 use crate::atlassian::oauth::listener::{CallbackError, CallbackListener, CALLBACK_PATH};
 use crate::atlassian::oauth::token::{authorize_url, AuthServer, Resource, TokenGrant};
 use crate::atlassian::oauth::{
@@ -452,7 +453,11 @@ fn choose_site(
         );
     }
     if let Some(wanted) = wanted {
-        let wanted = wanted.trim().trim_end_matches('/').to_ascii_lowercase();
+        // A URL is compared as `validate_instance_url` writes it; a name is
+        // not a URL and is compared as it is.
+        let wanted = validate_instance_url(wanted, true)
+            .unwrap_or_else(|_| wanted.trim().trim_end_matches('/').to_string())
+            .to_ascii_lowercase();
         return sites
             .iter()
             .find(|site| {
@@ -520,7 +525,9 @@ fn check_site_not_overridden(setup: &Setup<'_>, raw: &dyn EnvSource, site_url: &
     else {
         return Ok(());
     };
-    if set.trim().trim_end_matches('/') != site_url.trim_end_matches('/') {
+    // Both as `validate_instance_url` writes them, so a different spelling of
+    // the same site is not another one. One it refuses is no site of ours.
+    if !validate_instance_url(&set, true).is_ok_and(|set| set == site_url) {
         bail!(
             "{} is set in the process environment to a different site, and outranks \
              settings.json; unset it, or use a profile for this login",
@@ -1411,6 +1418,52 @@ mod tests {
                 .unwrap();
             assert_eq!(signed.cloud_id, cloud, "--site {wanted}");
             assert_eq!(fx.stored()["env"]["ATLASSIAN_OAUTH_CLOUD_ID"], cloud);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exported_site_that_is_not_normalised_is_the_same_site() {
+        for exported in [
+            "https://Example.Atlassian.net",
+            "https://example.atlassian.net:443",
+            " HTTPS://example.atlassian.net/ ",
+        ] {
+            let fx = Fixture::new().await;
+            let env = MapEnv::new().with("ATLASSIAN_INSTANCE_URL", exported);
+            let signed = fx
+                .login(
+                    &fx.options(),
+                    &env,
+                    None,
+                    &Browser::new(Visit::Approve),
+                    None,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{exported}: {error:#}"));
+            assert_eq!(signed.site_url, "https://example.atlassian.net");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_site_url_that_is_not_normalised_names_the_site() {
+        for wanted in [
+            "https://Example.atlassian.net:443",
+            " HTTPS://other.atlassian.net:443/ ",
+        ] {
+            let fx = Fixture::new().await;
+            two_sites(&fx).await;
+            fx.login(
+                &Options {
+                    site: Some(wanted.to_string()),
+                    ..fx.options()
+                },
+                &MapEnv::new(),
+                None,
+                &Browser::new(Visit::Approve),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{wanted}: {error:#}"));
         }
     }
 
