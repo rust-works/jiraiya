@@ -270,8 +270,9 @@ removes the API token's and the PAT's (see [oauth.md](oauth.md)).
 `auth logout` (also `jiraiya logout`) removes `ATLASSIAN_INSTANCE_URL`,
 `ATLASSIAN_EMAIL`, `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`,
 `_COMMAND` and `_ENV` forms of the two secrets, and an OAuth login's tokens,
-site, scopes, client ID and client secret, from the active profile's map (or the
-base map). Other settings and maps are kept and exported variables stay set. An
+site and scopes, from the active profile's map (or the base map). The OAuth app's
+client ID and secret are yours: `logout` leaves them, and `login` does not write
+them. Other settings and maps are kept and exported variables stay set. An
 API token or a PAT is not revoked at Atlassian; an OAuth login is, as far as
 Atlassian allows.
 
@@ -337,8 +338,8 @@ jiraiya --profile self-hosted auth status
   `ATLASSIAN_OAUTH_REFRESH_TOKEN` (both secrets, with the usual `_FILE`,
   `_COMMAND` and `_ENV` forms), `ATLASSIAN_OAUTH_EXPIRES_AT`,
   `ATLASSIAN_OAUTH_CLOUD_ID` and `ATLASSIAN_OAUTH_SCOPES` beside
-  `ATLASSIAN_INSTANCE_URL`, with the app's `JIRAIYA_OAUTH_CLIENT_ID` and
-  `JIRAIYA_OAUTH_CLIENT_SECRET`. An OAuth login counts as a third token mode:
+  `ATLASSIAN_INSTANCE_URL`. The app's `JIRAIYA_OAUTH_CLIENT_ID` and
+  `JIRAIYA_OAUTH_CLIENT_SECRET` are read, never written. An OAuth login counts as a third token mode:
   with `ATLASSIAN_API_TOKEN` or `ATLASSIAN_PAT` in the same place it is a
   conflict. Requests go to Atlassian's API gateway, not to the site, and the
   access token is refreshed (and the rotated refresh token written back to

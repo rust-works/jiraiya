@@ -1289,7 +1289,6 @@ pub(crate) fn remove_credentials_at(
                 ATLASSIAN_PAT,
             ][..],
             &oauth_store::LOGIN_KEYS,
-            &oauth_store::APP_KEYS,
         ]
         .concat(),
     )
@@ -3815,7 +3814,7 @@ mod tests {
     }
 
     #[test]
-    fn logging_out_removes_the_oauth_login_and_the_app() {
+    fn logging_out_removes_the_oauth_login_but_leaves_the_users_app() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         fs::write(
@@ -3828,7 +3827,14 @@ mod tests {
         assert!(remove_credentials_at(&path, None).unwrap());
         let saved: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["env"], serde_json::json!({"KEEP": "me"}));
+        assert_eq!(
+            saved["env"],
+            serde_json::json!({
+                "JIRAIYA_OAUTH_CLIENT_ID": "id",
+                "JIRAIYA_OAUTH_CLIENT_SECRET": "s",
+                "KEEP": "me",
+            })
+        );
     }
 
     #[test]

@@ -32,9 +32,6 @@ pub(crate) const LOGIN_KEYS: [&str; 5] = [
     SCOPES_VAR,
 ];
 
-/// The keys of the OAuth app, which a logout removes with the tokens.
-pub(crate) const APP_KEYS: [&str; 2] = [CLIENT_ID_VAR, CLIENT_SECRET_VAR];
-
 /// The `env` map `profile` selects, or the base one.
 pub(crate) fn env_map<'a>(
     settings: &'a Settings,
@@ -190,14 +187,17 @@ pub(crate) fn app_credentials(env: &impl EnvSource) -> Result<AppCredentials> {
     }
 }
 
-/// The spellings of the client secret that `env` sets, as the pairs a login
-/// saves: in the form the user supplied it, so a secret kept in a file or a
-/// helper stays there.
-pub(crate) fn client_secret_pairs(env: &impl EnvSource) -> Vec<(String, String)> {
-    secret_vars_set(env, CLIENT_SECRET_VAR)
-        .into_iter()
-        .filter_map(|name| env.var(&name).map(|value| (name, value)))
-        .collect()
+/// Whether the OAuth app's client ID and secret (in any form) are both in the
+/// `env` map `profile` selects, as the user wrote them, so that a refresh by
+/// any process that reads that file can find them. A login never writes them
+/// and a logout never removes them: they are the user's, not the login's.
+pub(crate) fn app_is_in_settings(settings: &Settings, profile: Option<&str>) -> bool {
+    let Some(map) = env_map(settings, profile) else {
+        return false;
+    };
+    map.get(CLIENT_ID_VAR)
+        .is_some_and(|id| !id.trim().is_empty())
+        && !secret_vars_set(&Layer(map), CLIENT_SECRET_VAR).is_empty()
 }
 
 /// The `settings.json` pairs a grant is stored as: the tokens, when the access
@@ -387,21 +387,37 @@ mod tests {
     }
 
     #[test]
-    fn the_client_secret_is_saved_in_the_form_it_was_given() {
-        let plain = MapEnv::new().with("JIRAIYA_OAUTH_CLIENT_SECRET", "s");
-        assert_eq!(
-            client_secret_pairs(&plain),
-            [("JIRAIYA_OAUTH_CLIENT_SECRET".to_string(), "s".to_string())]
-        );
-        let file = MapEnv::new().with("JIRAIYA_OAUTH_CLIENT_SECRET_FILE", "/run/secret");
-        assert_eq!(
-            client_secret_pairs(&file),
-            [(
-                "JIRAIYA_OAUTH_CLIENT_SECRET_FILE".to_string(),
-                "/run/secret".to_string()
-            )]
-        );
-        assert!(client_secret_pairs(&MapEnv::new()).is_empty());
+    fn the_app_is_in_settings_only_when_the_map_has_both_halves() {
+        let settings = |env: serde_json::Value| -> Settings {
+            serde_json::from_value(serde_json::json!({"env": env})).unwrap()
+        };
+        assert!(app_is_in_settings(
+            &settings(serde_json::json!({
+                "JIRAIYA_OAUTH_CLIENT_ID": "id",
+                "JIRAIYA_OAUTH_CLIENT_SECRET": "s",
+            })),
+            None
+        ));
+        assert!(app_is_in_settings(
+            &settings(serde_json::json!({
+                "JIRAIYA_OAUTH_CLIENT_ID": "id",
+                "JIRAIYA_OAUTH_CLIENT_SECRET_COMMAND": "op read x",
+            })),
+            None
+        ));
+        for env in [
+            serde_json::json!({}),
+            serde_json::json!({"JIRAIYA_OAUTH_CLIENT_ID": "id"}),
+            serde_json::json!({"JIRAIYA_OAUTH_CLIENT_SECRET": "s"}),
+            serde_json::json!({"JIRAIYA_OAUTH_CLIENT_ID": " ", "JIRAIYA_OAUTH_CLIENT_SECRET": "s"}),
+        ] {
+            assert!(!app_is_in_settings(&settings(env), None));
+        }
+        // A profile that is not there has nothing.
+        assert!(!app_is_in_settings(
+            &settings(serde_json::json!({})),
+            Some("work")
+        ));
     }
 
     #[test]
