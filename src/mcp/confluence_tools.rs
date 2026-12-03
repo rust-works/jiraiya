@@ -2062,8 +2062,7 @@ pub async fn add_labels_result(
     }
 
     let added = api.add_labels(id, labels).await?;
-    TaskCall::current()
-        .record_if_cancelled(|| format!("Added {} to {content_type} {id}", added.join(", ")));
+    TaskCall::current().record(format!("Added {} to {content_type} {id}", added.join(", ")));
     let result = MutationResult {
         ok: true,
         message: format!("Added {} label(s) to {content_type} {id}.", added.len()),
@@ -2092,8 +2091,10 @@ pub async fn remove_labels_result(
     }
 
     let removed = api.remove_labels_from(content_type, id, labels).await?;
-    TaskCall::current()
-        .record_if_cancelled(|| format!("Removed {} from {content_type} {id}", removed.join(", ")));
+    TaskCall::current().record(format!(
+        "Removed {} from {content_type} {id}",
+        removed.join(", ")
+    ));
 
     let result = MutationResult {
         ok: true,

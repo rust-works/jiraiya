@@ -534,10 +534,10 @@ pub struct IssueRankParams {
     pub after: Option<String>,
 }
 
-/// The results of a move or rank as YAML, recorded as well on a cancelled call
-/// (rust-works/jiraiya#582).
+/// The results of a move or rank as YAML, noted as well for the record of a
+/// cancelled call (rust-works/jiraiya#582).
 fn agile_results_yaml(results: &AgileIssueResults) -> Result<String> {
-    TaskCall::current().record_if_cancelled(|| results.progress());
+    TaskCall::current().record(results.progress());
     serde_norway::to_string(results).context("Failed to serialize results as YAML")
 }
 

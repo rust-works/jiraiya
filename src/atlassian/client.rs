@@ -8921,11 +8921,15 @@ mod tests {
             issues: vec![result("PROJ-1", true)],
         };
         assert_eq!(results.progress(), "1 of 1 issues succeeded");
-        results.failed = 1;
+        results.failed = 2;
         results.issues.push(result("PROJ-2", false));
+        results.issues.push(AgileIssueResult {
+            errors: vec!["No permission".to_string(), "No sprint".to_string()],
+            ..result("PROJ-3", false)
+        });
         assert_eq!(
             results.progress(),
-            "1 of 2 issues succeeded; failed: PROJ-2"
+            "1 of 3 issues succeeded; failed: PROJ-2, PROJ-3 (No permission, No sprint)"
         );
     }
 

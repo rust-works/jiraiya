@@ -98,7 +98,7 @@ async fn jira_clone_yaml(client: &AtlassianClient, params: &JiraCloneParams) -> 
         return plan.dry_run_yaml();
     }
     let report = run_clone(client, plan).await?;
-    call.record_if_cancelled(|| report.progress());
+    call.record(report.progress());
     report.to_yaml()
 }
 
