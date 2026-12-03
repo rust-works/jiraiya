@@ -70,6 +70,12 @@ pub enum AtlassianError {
         reason: String,
     },
 
+    /// Atlassian refused an operation with HTTP 401 because the OAuth token's
+    /// scopes do not cover it. The message says which scopes the operation
+    /// needs, and that the app and the login both need them.
+    #[error("{0}")]
+    OAuthScopeMismatch(String),
+
     /// A Confluence page or blog post changed after the version an update was
     /// based on, so nothing was written.
     #[error(

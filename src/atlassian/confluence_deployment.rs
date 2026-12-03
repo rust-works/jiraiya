@@ -87,7 +87,7 @@ impl AtlassianClient {
     /// access token). `path` has no leading slash and is already encoded.
     pub(crate) fn confluence_rest_url(&self, path: &str) -> String {
         let context = match self.auth_mode() {
-            AuthMode::Basic => "/wiki",
+            AuthMode::Basic | AuthMode::OAuth => "/wiki",
             AuthMode::Bearer => "",
         };
         format!("{}{context}/rest/api/{path}", self.instance_url())
@@ -120,7 +120,7 @@ impl AtlassianClient {
         gap: ConfluenceServerDcGap,
     ) -> Result<()> {
         match self.auth_mode() {
-            AuthMode::Basic => Ok(()),
+            AuthMode::Basic | AuthMode::OAuth => Ok(()),
             AuthMode::Bearer => Err(ConfluenceServerDcUnsupported { what, gap }.into()),
         }
     }

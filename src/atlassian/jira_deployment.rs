@@ -90,7 +90,7 @@ impl AtlassianClient {
     /// leading slash and is already encoded.
     pub(crate) fn jira_api_path(&self, path: &str) -> String {
         let version = match self.auth_mode() {
-            AuthMode::Basic => 3,
+            AuthMode::Basic | AuthMode::OAuth => 3,
             AuthMode::Bearer => 2,
         };
         format!("/rest/api/{version}/{path}")
@@ -106,7 +106,7 @@ impl AtlassianClient {
     /// refused before it sends anything. `what` names the call.
     pub(crate) fn require_jira_cloud(&self, what: &'static str, gap: ServerDcGap) -> Result<()> {
         match self.auth_mode() {
-            AuthMode::Basic => Ok(()),
+            AuthMode::Basic | AuthMode::OAuth => Ok(()),
             AuthMode::Bearer => Err(ServerDcUnsupported { what, gap }.into()),
         }
     }
@@ -161,7 +161,7 @@ impl AtlassianClient {
     /// How this client's deployment names users.
     pub(crate) fn jira_user_id(&self) -> JiraUserId {
         match self.auth_mode() {
-            AuthMode::Basic => JiraUserId::AccountId,
+            AuthMode::Basic | AuthMode::OAuth => JiraUserId::AccountId,
             AuthMode::Bearer => JiraUserId::UserName,
         }
     }

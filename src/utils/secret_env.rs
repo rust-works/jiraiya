@@ -82,6 +82,10 @@ pub const SECRET_ENV_VARS: &[&str] = &[
     // Atlassian
     "ATLASSIAN_API_TOKEN",
     "ATLASSIAN_PAT",
+    // Atlassian OAuth 2.0 (3LO): the login's tokens, and the OAuth app's secret
+    "ATLASSIAN_OAUTH_ACCESS_TOKEN",
+    "ATLASSIAN_OAUTH_REFRESH_TOKEN",
+    "JIRAIYA_OAUTH_CLIENT_SECRET",
 ];
 
 /// Secret-shaped names that are deliberately **not** read through this

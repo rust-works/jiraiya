@@ -1,0 +1,471 @@
+//! The OAuth scopes the Jira and Confluence operations jiraiya calls need.
+//!
+//! One table, [`scopes.tsv`](scopes.tsv), lists every operation by API, method
+//! and path with the scopes Atlassian's published OpenAPI document of that API
+//! gives it. Two things come from it:
+//!
+//! - the scopes `jiraiya login` asks for when `--scope` does not choose
+//!   ([`default_scopes`]): the union over every row, plus `offline_access`, so
+//!   that a token is issued with a refresh token and every command can run; and
+//! - the hint an OAuth request that Atlassian refuses with
+//!   "scope does not match" is answered with ([`scope_mismatch_hint`]): the
+//!   scopes that very operation needs.
+//!
+//! The classic scopes (`read:jira-work`) work for Jira platform REST v3 and
+//! Confluence REST v1. Confluence v2 and Jira Software's agile API are
+//! documented with granular scopes only (`read:space:confluence`,
+//! `read:board-scope:jira-software`), so the table asks for those where it
+//! must. The table was read from the published documents, not tried against a
+//! live app (`docs/oauth.md` says what that leaves unverified).
+//!
+//! The scope names Atlassian publishes are listed in
+//! [`scope_catalogue.tsv`](scope_catalogue.tsv), so that a name `--scope` is
+//! given that Atlassian does not publish is reported, and a typo in the table
+//! fails a test.
+
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+/// The scope that makes the token endpoint issue a refresh token. It is not an
+/// API scope, so no document lists it.
+pub(crate) const OFFLINE_ACCESS: &str = "offline_access";
+
+/// The operations table, as shipped.
+const TABLE: &str = include_str!("scopes.tsv");
+
+/// The scope names Atlassian publishes, as shipped.
+const CATALOGUE: &str = include_str!("scope_catalogue.tsv");
+
+/// One operation of the table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Operation {
+    /// The API whose document lists the operation (`jira-platform`,
+    /// `jira-software`, `confluence-v1` or `confluence-v2`).
+    pub(crate) api: String,
+    /// The HTTP method, upper case.
+    pub(crate) method: String,
+    /// The path as jiraiya calls it; `{name}` stands for one segment.
+    pub(crate) path: String,
+    /// The scopes the operation needs, all of them.
+    pub(crate) scopes: Vec<String>,
+    /// Where the scopes come from: `spec`, or why they are an assumption.
+    pub(crate) basis: String,
+}
+
+impl Operation {
+    /// How many segments of the path are literal, to prefer `/issue/bulkfetch`
+    /// over `/issue/{id}`.
+    fn literal_segments(&self) -> usize {
+        self.path
+            .split('/')
+            .filter(|s| !(s.starts_with('{') && s.ends_with('}')))
+            .count()
+    }
+
+    /// Whether this operation is `method path` (the path without a query).
+    fn matches(&self, method: &str, path: &str) -> bool {
+        if !self.method.eq_ignore_ascii_case(method) {
+            return false;
+        }
+        let mut wanted = path.trim_end_matches('/').split('/');
+        let mut have = self.path.split('/');
+        loop {
+            match (have.next(), wanted.next()) {
+                (None, None) => return true,
+                (Some(h), Some(w)) => {
+                    let any = h.starts_with('{') && h.ends_with('}') && !w.is_empty();
+                    if !any && h != w {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+/// Parses a table: tab-separated `api, method, path, scopes, basis` lines,
+/// `#` comments and blank lines skipped. The error names the first bad line.
+pub(crate) fn parse_table(text: &str) -> Result<Vec<Operation>, String> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty() && !line.starts_with('#'))
+        .map(|(at, line)| {
+            let columns: Vec<&str> = line.split('\t').collect();
+            let [api, method, path, scopes, basis] = columns.as_slice() else {
+                return Err(format!(
+                    "line {}: expected 5 tab-separated columns, found {}",
+                    at + 1,
+                    columns.len()
+                ));
+            };
+            let scopes: Vec<String> = scopes.split_whitespace().map(str::to_string).collect();
+            if scopes.is_empty() || !path.starts_with('/') || basis.is_empty() {
+                return Err(format!(
+                    "line {}: a scope, a path or a basis is missing",
+                    at + 1
+                ));
+            }
+            Ok(Operation {
+                api: (*api).to_string(),
+                method: method.to_ascii_uppercase(),
+                path: (*path).to_string(),
+                scopes,
+                basis: (*basis).to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The operations table. A table that does not parse is empty here; a test
+/// fails the build before one can ship.
+static OPERATIONS: LazyLock<Vec<Operation>> =
+    LazyLock::new(|| parse_table(TABLE).unwrap_or_default());
+
+/// The scope names Atlassian publishes: the second column of the catalogue.
+static PUBLISHED: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
+    CATALOGUE
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split('\t').nth(1))
+        .collect()
+});
+
+/// Every operation of the table.
+pub(crate) fn operations() -> &'static [Operation] {
+    &OPERATIONS
+}
+
+/// The scopes `jiraiya login` asks for when `--scope` does not choose: every
+/// scope of the table once, in name order, then [`OFFLINE_ACCESS`].
+pub(crate) fn default_scopes() -> Vec<String> {
+    let all: BTreeSet<&str> = operations()
+        .iter()
+        .flat_map(|op| op.scopes.iter().map(String::as_str))
+        .collect();
+    all.into_iter()
+        .map(str::to_string)
+        .chain([OFFLINE_ACCESS.to_string()])
+        .collect()
+}
+
+/// Whether Atlassian publishes `scope` (or it is [`OFFLINE_ACCESS`]).
+pub(crate) fn is_published(scope: &str) -> bool {
+    scope == OFFLINE_ACCESS || PUBLISHED.contains(scope)
+}
+
+/// The operation `method path` is, the most specific one when several match.
+/// `path` is the path of the request without its query, with or without the
+/// gateway's `/ex/<product>/<cloud ID>` in front.
+pub(crate) fn find_operation(method: &str, path: &str) -> Option<&'static Operation> {
+    let path = strip_gateway(path);
+    operations()
+        .iter()
+        .filter(|op| op.matches(method, path))
+        .max_by_key(|op| op.literal_segments())
+}
+
+/// `path` without a leading `/ex/<product>/<cloud ID>`.
+fn strip_gateway(path: &str) -> &str {
+    let Some(rest) = path.strip_prefix("/ex/") else {
+        return path;
+    };
+    let mut parts = rest.splitn(3, '/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(_product), Some(_cloud), Some(tail)) => &path[path.len() - tail.len() - 1..],
+        _ => path,
+    }
+}
+
+/// The scopes in `wanted` that `granted` lacks.
+pub(crate) fn missing<'a>(wanted: &'a [String], granted: &[String]) -> Vec<&'a str> {
+    wanted
+        .iter()
+        .filter(|scope| !granted.contains(scope))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Whether a 401 body says the token's scopes do not cover the operation.
+pub(crate) fn is_scope_mismatch(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("scope does not match")
+}
+
+/// The explanation of an operation Atlassian refused because the token's
+/// scopes do not cover it: which scopes it needs, which the token has, and
+/// that the app needs them in the developer console as well as a new login.
+pub(crate) fn scope_mismatch_hint(method: &str, path: &str, granted: &[String]) -> String {
+    let granted_text = if granted.is_empty() {
+        "none recorded".to_string()
+    } else {
+        granted.join(" ")
+    };
+    match find_operation(method, path) {
+        Some(op) => format!(
+            "Atlassian refused {method} {} with HTTP 401: the token's scopes do not match. \
+             That operation needs {}; the token has {granted_text}. Add the missing scopes to \
+             the app under Permissions in the Atlassian developer console, then run \
+             `jiraiya login` again, so that the new token carries them (a token keeps the \
+             scopes it was issued with)",
+            op.path,
+            op.scopes.join(" and ")
+        ),
+        None => format!(
+            "Atlassian refused {method} {} with HTTP 401: the token's scopes do not match. \
+             jiraiya does not know which scope that operation needs; the token has \
+             {granted_text}. Find the operation in Atlassian's REST documentation, add its \
+             scope to the app under Permissions in the Atlassian developer console, then run \
+             `jiraiya login` again, so that the new token carries it",
+            strip_gateway(path)
+        ),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// Names that look like scopes and are not: Atlassian has no such scope.
+    const NOT_SCOPES: [&str; 3] = [
+        "manage:jira-software",
+        "read:confluence-content",
+        "read:confluence-space",
+    ];
+
+    #[test]
+    fn the_shipped_table_parses_and_is_not_empty() {
+        let table = parse_table(TABLE).unwrap();
+        assert!(table.len() > 150, "{} rows", table.len());
+        assert_eq!(table.len(), operations().len());
+    }
+
+    #[test]
+    fn every_scope_of_the_table_is_one_atlassian_publishes() {
+        for op in operations() {
+            for scope in &op.scopes {
+                assert!(
+                    is_published(scope),
+                    "{} {} names {scope}, which no published document names",
+                    op.method,
+                    op.path
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_default_scope_is_published_and_the_list_is_sorted_and_unique() {
+        let defaults = default_scopes();
+        assert_eq!(defaults.last().map(String::as_str), Some(OFFLINE_ACCESS));
+        let (names, _) = defaults.split_at(defaults.len() - 1);
+        let mut sorted = names.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(names, sorted);
+        for scope in &defaults {
+            assert!(is_published(scope), "{scope}");
+        }
+    }
+
+    #[test]
+    fn no_invented_scope_name_is_shipped() {
+        for shipped in [TABLE, CATALOGUE] {
+            for bad in NOT_SCOPES {
+                // A scope may begin with another's name (`read:confluence-content.all`).
+                let found = shipped
+                    .split(|c: char| c.is_whitespace())
+                    .any(|word| word == bad);
+                assert!(!found, "{bad} is not a scope");
+            }
+        }
+        assert!(NOT_SCOPES.iter().all(|bad| !is_published(bad)));
+    }
+
+    #[test]
+    fn the_default_scopes_include_what_each_api_needs() {
+        let defaults = default_scopes();
+        for scope in [
+            // Jira platform and Confluence v1: classic.
+            "read:jira-work",
+            "write:jira-work",
+            "read:jira-user",
+            "manage:jira-project",
+            "search:confluence",
+            "read:confluence-content.all",
+            "write:confluence-content",
+            // Jira Software agile and Confluence v2: granular only.
+            "read:board-scope:jira-software",
+            "read:project:jira",
+            "read:sprint:jira-software",
+            "read:space:confluence",
+            "read:page:confluence",
+            "write:page:confluence",
+            "offline_access",
+        ] {
+            assert!(defaults.iter().any(|d| d == scope), "{scope} is missing");
+        }
+    }
+
+    #[test]
+    fn rows_are_well_formed_and_unique() {
+        let mut seen = BTreeSet::new();
+        for op in operations() {
+            assert!(
+                ["GET", "POST", "PUT", "DELETE"].contains(&op.method.as_str()),
+                "{op:?}"
+            );
+            assert!(
+                [
+                    "jira-platform",
+                    "jira-software",
+                    "confluence-v1",
+                    "confluence-v2"
+                ]
+                .contains(&op.api.as_str()),
+                "{op:?}"
+            );
+            assert!(
+                op.basis == "spec" || op.basis.starts_with("assumed:"),
+                "{op:?}"
+            );
+            assert!(
+                seen.insert((op.method.clone(), op.path.clone())),
+                "{} {} is listed twice",
+                op.method,
+                op.path
+            );
+        }
+        assert!(operations().iter().any(|op| op.basis != "spec"));
+    }
+
+    #[test]
+    fn a_malformed_table_is_reported_with_its_line() {
+        assert!(parse_table("a\tGET\t/x\tread:y\n")
+            .unwrap_err()
+            .contains("line 1"));
+        assert!(parse_table("# c\n\na\tGET\t/x\t\tspec\n")
+            .unwrap_err()
+            .contains("line 3"));
+        assert!(parse_table("a\tGET\tx\ts\tspec\n").is_err());
+        assert_eq!(parse_table("# only comments\n\n").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn an_operation_is_found_by_method_and_path() {
+        for (method, path, expected) in [
+            ("GET", "/rest/api/3/issue/PROJ-1", "read:jira-work"),
+            ("get", "/rest/api/3/issue/PROJ-1/", "read:jira-work"),
+            ("PUT", "/rest/api/3/issue/PROJ-1", "write:jira-work"),
+            ("POST", "/rest/api/3/issue/bulkfetch", "read:jira-work"),
+            (
+                "GET",
+                "/rest/agile/1.0/board",
+                "read:board-scope:jira-software",
+            ),
+            ("GET", "/wiki/api/v2/spaces", "read:space:confluence"),
+            ("GET", "/wiki/rest/api/search", "search:confluence"),
+            (
+                "GET",
+                "/ex/confluence/0000/wiki/api/v2/pages/123",
+                "read:page:confluence",
+            ),
+            ("GET", "/ex/jira/0000/rest/api/3/myself", "read:jira-user"),
+        ] {
+            let op = find_operation(method, path).unwrap_or_else(|| panic!("{method} {path}"));
+            assert!(
+                op.scopes.iter().any(|s| s == expected),
+                "{method} {path}: {op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_most_specific_row_wins_and_unknown_operations_are_not_found() {
+        // `/issue/createmeta/{project}/issuetypes` is not `/issue/{key}/...`.
+        let op = find_operation("GET", "/rest/api/3/issue/createmeta/P/issuetypes").unwrap();
+        assert_eq!(
+            op.path,
+            "/rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes"
+        );
+        assert!(find_operation("GET", "/rest/api/3/nothing/here").is_none());
+        assert!(find_operation("PATCH", "/rest/api/3/issue/PROJ-1").is_none());
+        assert!(find_operation("GET", "/rest/api/3/issue//comment").is_none());
+        // Too short and too long.
+        assert!(find_operation("GET", "/rest/api/3").is_none());
+        assert!(find_operation("GET", "/rest/api/3/issue/PROJ-1/comment/1/extra").is_none());
+    }
+
+    #[test]
+    fn a_gateway_prefix_is_stripped_only_when_whole() {
+        assert_eq!(strip_gateway("/ex/jira/abc/rest/api/3/x"), "/rest/api/3/x");
+        assert_eq!(strip_gateway("/ex/jira/abc"), "/ex/jira/abc");
+        assert_eq!(strip_gateway("/ex/jira"), "/ex/jira");
+        assert_eq!(strip_gateway("/rest/api/3/x"), "/rest/api/3/x");
+    }
+
+    #[test]
+    fn missing_lists_what_the_grant_lacks() {
+        let wanted = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(missing(&wanted, &["b".to_string()]), ["a", "c"]);
+        assert!(missing(&wanted, &wanted).is_empty());
+        assert!(missing(&[], &wanted).is_empty());
+    }
+
+    #[test]
+    fn a_scope_mismatch_is_recognised_in_a_401_body() {
+        assert!(is_scope_mismatch(
+            r#"{"code":401,"message":"Unauthorized; scope does not match"}"#
+        ));
+        assert!(is_scope_mismatch("SCOPE DOES NOT MATCH"));
+        assert!(!is_scope_mismatch(r#"{"message":"Unauthorized"}"#));
+        assert!(!is_scope_mismatch(""));
+    }
+
+    #[test]
+    fn the_hint_names_the_scopes_the_operation_needs_and_the_two_steps() {
+        let hint = scope_mismatch_hint(
+            "GET",
+            "/ex/jira/0000/rest/agile/1.0/board",
+            &["read:jira-work".to_string()],
+        );
+        for part in [
+            "GET /rest/agile/1.0/board",
+            "read:board-scope:jira-software and read:project:jira",
+            "the token has read:jira-work",
+            "developer console",
+            "`jiraiya login` again",
+        ] {
+            assert!(hint.contains(part), "{part}: {hint}");
+        }
+        let unknown = scope_mismatch_hint("GET", "/rest/api/3/nothing", &[]);
+        assert!(unknown.contains("does not know which scope"), "{unknown}");
+        assert!(unknown.contains("none recorded"), "{unknown}");
+        assert!(unknown.contains("GET /rest/api/3/nothing"), "{unknown}");
+    }
+
+    /// `docs/oauth.md` lists the scopes by product and states how many there
+    /// are: when the table changes, the page has to be read again.
+    #[test]
+    fn the_scope_page_lists_every_default_scope_and_counts_them() {
+        let page = include_str!("../../../docs/oauth.md");
+        let defaults = default_scopes();
+        for scope in &defaults {
+            if scope != OFFLINE_ACCESS {
+                assert!(
+                    page.contains(&format!("`{scope}`")),
+                    "docs/oauth.md lacks {scope}"
+                );
+            }
+        }
+        assert!(
+            page.contains(&format!("{} in all", defaults.len())),
+            "docs/oauth.md should say {} in all",
+            defaults.len()
+        );
+        for scope in NOT_SCOPES {
+            // Named only to say they are not used.
+            assert!(page.matches(&format!("`{scope}`")).count() <= 1, "{scope}");
+        }
+    }
+}

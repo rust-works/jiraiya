@@ -12,6 +12,8 @@ Commands:
   jira        JIRA issue management, search, agile boards, and more
   confluence  Confluence page management, search, and more
   convert     Converts between JFM markdown and ADF JSON
+  login       Signs in to Atlassian Cloud with OAuth 2.0 in the browser
+  logout      Signs out: removes the stored credentials, revoking an OAuth login
   auth        Manages Atlassian Cloud credentials
   log         Search the local invocation + HTTP request log
   resources   Embedded reference resources (specs, etc.)
@@ -34,7 +36,7 @@ Usage: auth <COMMAND>
 
 Commands:
   login   Configures Atlassian credentials interactively
-  logout  Removes Atlassian credentials from settings.json
+  logout  Removes Atlassian credentials from settings.json, revoking an OAuth login
   status  Shows the current authentication status (mirrors the `atlassian_auth_status` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
@@ -57,9 +59,9 @@ Options:
 
 ================================================================================
 
-jiraiya auth logout - Removes Atlassian credentials from settings.json
+jiraiya auth logout - Removes Atlassian credentials from settings.json, revoking an OAuth login
 
-Removes Atlassian credentials from settings.json
+Removes Atlassian credentials from settings.json, revoking an OAuth login
 
 Usage: logout
 
@@ -4261,6 +4263,35 @@ Options:
       --max-size <SIZE>   Trim the oldest records until the file is at most this size (e.g. `10mb`, `512kb`, `1048576`); applied after `--older-than`
       --dry-run           Report what would be removed without modifying the log
   -h, --help              Print help
+
+
+================================================================================
+
+jiraiya login - Signs in to Atlassian Cloud with OAuth 2.0 in the browser
+
+Signs in to Atlassian Cloud with OAuth 2.0 in the browser
+
+Usage: login [OPTIONS]
+
+Options:
+      --site <URL_OR_NAME>  The site to sign in to when the login reaches several: its URL or its name. A single site is chosen without asking
+      --scope <SCOPES>      The scopes to request, separated by spaces or commas; repeat the flag to add more. Replaces the default set, which covers every Jira and Confluence operation jiraiya has plus `offline_access` for a refresh token. See `docs/oauth.md` for what each product needs
+      --port <PORT>         The loopback port to wait on for the redirect, which must be the one in the app's callback URL. Defaults to `JIRAIYA_OAUTH_REDIRECT_PORT`, then 8976
+      --timeout <SECONDS>   How long to wait for the browser to return, in seconds [default: 300]
+      --no-browser          Prints the URL to open instead of opening it. It is printed anyway when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux
+  -h, --help                Print help
+
+
+================================================================================
+
+jiraiya logout - Signs out: removes the stored credentials, revoking an OAuth login
+
+Signs out: removes the stored credentials, revoking an OAuth login
+
+Usage: logout
+
+Options:
+  -h, --help  Print help
 
 
 ================================================================================

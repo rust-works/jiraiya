@@ -1,0 +1,302 @@
+# Signing in with OAuth 2.0 (3LO)
+
+`jiraiya login` signs in to Atlassian Cloud in your browser, as an alternative
+to an [API token](../README.md#authentication). Jira and Confluence then see
+requests made on your behalf by an OAuth app, with only the scopes you gave that
+app. The login is kept in `~/.jiraiya/settings.json` and refreshed on its own, so
+it also serves the MCP server.
+
+Atlassian's token exchange needs the app's client secret, so jiraiya ships no
+app of its own: you register one once (about five minutes) and tell jiraiya its
+client ID and secret. Use an API token instead when you do not want that, or
+for Server and Data Center, which OAuth 2.0 (3LO) does not cover.
+
+> Parts of this page are written from Atlassian's documentation and published
+> API descriptions, not from a login against a real app. [What is not
+> verified](#what-is-not-verified) lists them, and the [manual
+> checklist](#checking-it-against-a-real-app) is how to settle them.
+
+## 1. Register the app
+
+1. Open the [developer console](https://developer.atlassian.com/console/myapps/)
+   and choose **Create**, then **OAuth 2.0 integration**. Name it, for example,
+   `jiraiya`.
+2. Open **Authorization**, choose **OAuth 2.0 (3LO)** and **Configure**, and set
+   the **Callback URL** to
+   `http://localhost:8976/callback`. It must match exactly, port included; to
+   use another port, register that one and pass it with `--port` or
+   `JIRAIYA_OAUTH_REDIRECT_PORT`.
+3. Open **Permissions** and add the **Jira API** and the **Confluence API** to the
+   app, then **Configure** each and add the scopes in [Scopes](#scopes). For Jira
+   platform and Confluence REST v1 these are the *classic* scopes; for Jira
+   Software and Confluence REST v2 they are *granular* scopes, which the console
+   lists under a separate tab. Add only the products you use; `login --scope`
+   asks for fewer.
+4. Open **Settings** and copy the **Client ID** and the **Secret**.
+
+Anyone who has the client secret can act as the app, so keep it like a password.
+It never appears in the output of a jiraiya command.
+
+## 2. Tell jiraiya about the app
+
+| Variable                      | Meaning                                                              |
+|-------------------------------|----------------------------------------------------------------------|
+| `JIRAIYA_OAUTH_CLIENT_ID`     | The app's client ID (not a secret)                                   |
+| `JIRAIYA_OAUTH_CLIENT_SECRET` | The app's client secret; also `_FILE`, `_COMMAND` and `_ENV` forms   |
+| `JIRAIYA_OAUTH_REDIRECT_PORT` | The loopback port of the callback URL; default `8976`                |
+
+Set them in the environment for the first login, or keep them in the `env` map of
+`settings.json` (the base map, or a profile's):
+
+```json
+{ "env": { "JIRAIYA_OAUTH_CLIENT_ID": "...", "JIRAIYA_OAUTH_CLIENT_SECRET_COMMAND": "op read op://Private/jiraiya/secret" } }
+```
+
+The client secret is read like every other secret, so a password manager can
+supply it (see [secret commands](secret-commands.md)). Under `--profile`, both are read from the profile's own `env` map and not from
+the process environment, as the credentials are.
+
+## 3. Log in
+
+```bash
+jiraiya login                         # opens the browser
+jiraiya login --no-browser            # prints the URL instead
+jiraiya login --site example          # when the account reaches several sites
+jiraiya --profile work login          # keep the login in a profile
+jiraiya auth status                   # who you are, the site, scopes, expiry
+jiraiya logout                        # removes the login and revokes it
+```
+
+| Flag           | Meaning                                                                          |
+|----------------|----------------------------------------------------------------------------------|
+| `--site`       | The site, by URL or name, when the login reaches more than one                   |
+| `--scope`      | The scopes to ask for, separated by spaces or commas, replacing the default set  |
+| `--port`       | The loopback port; default `JIRAIYA_OAUTH_REDIRECT_PORT`, then `8976`            |
+| `--timeout`    | Seconds to wait for the browser; default `300`                                   |
+| `--no-browser` | Print the URL rather than opening it (also the default with no display)          |
+
+What happens:
+
+1. jiraiya listens on `127.0.0.1` (and `[::1]` where the machine has IPv6) at the
+   port, and opens `https://auth.atlassian.com/authorize` with the app's client
+   ID, the scopes, a random `state`, `audience=api.atlassian.com` and
+   `prompt=consent`. The consent page lists the sites to allow.
+2. The browser returns to `http://localhost:<port>/callback`. The listener
+   accepts the one request that carries the right `state`, answers it with a
+   fixed page that shows nothing from the request, and stops. Any other request,
+   or one with the wrong `state`, is refused and the wait goes on. A refusal on
+   the consent page (`error=access_denied`) ends the login at once.
+3. The code is exchanged at `https://auth.atlassian.com/oauth/token` for an
+   access token and, because the scopes include `offline_access`, a refresh
+   token.
+4. The sites the token reaches are listed (`/oauth/token/accessible-resources`),
+   a site listed once per product counting once. One site is used without asking.
+   With several, `--site` chooses; without it a terminal is asked, and with no
+   terminal the login stops and names the sites.
+5. The login is saved: `ATLASSIAN_INSTANCE_URL` (the site), the cloud ID, the
+   tokens, when the access token expires, the scopes granted, the client ID and the
+   client secret. It replaces an API token or a PAT saved in the same map.
+
+It stops before the browser opens if a token of another kind is exported in the
+shell (that would outrank the file), if a token is fetched by a `_COMMAND`, if the
+app's client ID or secret is missing, or if the port is in use. Nothing is saved
+unless the whole login succeeds.
+
+`login` warns when the token was granted fewer scopes than were asked for, naming
+them, and when `--scope` leaves out `offline_access` (no refresh token is issued
+then, so the login ends with the access token, in about an hour) or names a scope
+Atlassian does not publish.
+
+### Where the login lives
+
+The keys are `ATLASSIAN_OAUTH_ACCESS_TOKEN`, `ATLASSIAN_OAUTH_REFRESH_TOKEN`,
+`ATLASSIAN_OAUTH_EXPIRES_AT` (Unix seconds), `ATLASSIAN_OAUTH_CLOUD_ID` and
+`ATLASSIAN_OAUTH_SCOPES`, beside `ATLASSIAN_INSTANCE_URL`. The file is `0600`. An OAuth
+login and an API token or a PAT in the same map conflict, as an API token and a
+PAT do. `auth login` replaces an OAuth login, and `login` replaces the others.
+
+A login exported as environment variables works for requests, but a refresh
+needs somewhere to write the rotated refresh token, so one that comes from the
+environment, or from a `_FILE`, `_COMMAND` or `_ENV` form, is never refreshed:
+`auth status` says so, and when the access token expires the error says to set
+a new one or to log in.
+
+## How requests are sent
+
+- An OAuth token is not accepted at the site's own address. Requests are sent to
+  `https://api.atlassian.com/ex/jira/{cloud ID}/rest/...` and
+  `https://api.atlassian.com/ex/confluence/{cloud ID}/wiki/...` (the `/wiki`
+  stays). The mapping is one table in `src/atlassian/oauth/gateway.rs`; the
+  rest of jiraiya still builds its URLs from the site.
+- The token goes to `api.atlassian.com`, and to `auth.atlassian.com` for the
+  token endpoint, and nowhere else. A request for another host is refused. A
+  redirect is followed by jiraiya itself, only for a `GET` and at most five
+  times; the `Authorization` header goes along only while the target is the
+  gateway or this login's own site, and a host that was left never gets it back.
+  This is what lets a Jira attachment download follow Atlassian's redirect to its
+  media host without the token.
+- The access token lasts about an hour. It is refreshed a minute before it
+  expires, and once more if Atlassian answers `401`, and the request is sent
+  again. Refresh tokens rotate: every refresh returns a new one and spends the
+  old one. jiraiya takes the settings file's lock, reads the file again (another
+  process may have refreshed), writes the new tokens **before** it uses the new
+  access token, and only then continues, so two jiraiya processes (a CLI call
+  beside the MCP server, say) never spend one refresh token twice. If the new
+  tokens cannot be written, they are not used and the error says to log in
+  again. A refresh token that has expired (Atlassian's documentation gives 90 days of
+  disuse) or been revoked is answered `invalid_grant`: log in again.
+- A login is for one site. `--instance` and the MCP `instance` parameter must name
+  that site; unlike an API token it does not reach the other sites of an account.
+  Log in to another site in another profile.
+- The MCP server needs no change: it reads the same login, refreshes it in
+  mid-session and writes it back, and `atlassian_auth_status` reports it (`has_oauth`,
+  `auth_mode: oauth` and an `oauth` block with the cloud ID, scopes, expiry and
+  whether it can be refreshed; never a token). `--profile`, `--instance` and a
+  read-only server behave as with an API token.
+
+### What OAuth cannot do
+
+- **Confluence attachment downloads.** `/wiki/download/...` is served by the site
+  itself, which does not take an OAuth token, so `confluence attachment download`
+  and the attachments of `confluence download` fail with a message that says so. Use
+  an API token for them. (Jira attachments work.)
+- **Server and Data Center.** OAuth 2.0 (3LO) is Cloud only.
+- **Development information** (`jira dev`) uses endpoints Atlassian does not
+  publish; the scope it needs is a guess ([unverified](#what-is-not-verified)).
+
+## Scopes
+
+`jiraiya login` asks for the union of the scopes every Jira and Confluence
+operation jiraiya makes needs, plus `offline_access`, 43 in all. One table,
+`src/atlassian/oauth/scopes.tsv`, lists each operation by API, method and path with
+the scopes Atlassian's OpenAPI description of that API gives it. The default set,
+the list below and the hint printed on a refusal all come from it, and a test
+checks that every scope in it is a scope Atlassian publishes
+(`scope_catalogue.tsv`), so a typo cannot ship.
+
+`--scope` replaces the default set. Everything outside it is refused by Atlassian
+with `401`, which jiraiya turns into an error naming the scopes *that
+operation* needs and saying to add them to the app under **Permissions** in the
+developer console **and** to run `jiraiya login` again, because a token keeps
+the scopes it was issued with.
+
+The names below are the ones in Atlassian's descriptions. Names that look
+plausible but do not exist (`manage:jira-software`, `read:confluence-content`,
+`read:confluence-space`) are not used, and `login --scope` warns of them.
+
+### Jira platform REST v3: classic scopes
+
+`read:jira-work`, `write:jira-work`, `read:jira-user`, `manage:jira-project`,
+`manage:jira-configuration`.
+
+### Jira Software (agile REST): granular scopes
+
+`read:board-scope:jira-software`, `write:board-scope:jira-software`,
+`read:board-scope.admin:jira-software`, `read:sprint:jira-software`,
+`write:sprint:jira-software`, `delete:sprint:jira-software`,
+`read:epic:jira-software`, `write:issue:jira-software`, and, from the Jira
+platform's granular set that the agile API also lists, `read:project:jira`,
+`read:issue-details:jira`, `read:jql:jira`.
+
+### Confluence REST v1: classic scopes
+
+`search:confluence`, `read:confluence-content.all`,
+`read:confluence-content.summary`, `write:confluence-content`,
+`write:confluence-file`, `read:confluence-user`, `read:confluence-groups`,
+`read:confluence-space.summary`, `read:content-details:confluence`,
+`manage:confluence-configuration`.
+
+### Confluence REST v2: granular scopes
+
+`read:page:confluence`, `write:page:confluence`, `delete:page:confluence`,
+`read:comment:confluence`, `write:comment:confluence`,
+`delete:comment:confluence`, `read:folder:confluence`, `write:folder:confluence`,
+`delete:folder:confluence`, `read:space:confluence`,
+`read:attachment:confluence`, `delete:attachment:confluence`,
+`read:hierarchical-content:confluence`, `read:content.metadata:confluence`,
+`read:task:confluence`, `write:task:confluence`.
+
+### Where the table comes from
+
+The scopes were read on 2026-12-03 from the `security` entry of each operation in
+Atlassian's published descriptions:
+
+| API                  | Description                                                                |
+|----------------------|----------------------------------------------------------------------------|
+| Jira platform v3     | `https://dac-static.atlassian.com/cloud/jira/platform/swagger-v3.v3.json`  |
+| Jira Software        | `https://dac-static.atlassian.com/cloud/jira/software/swagger.v3.json`     |
+| Confluence v1        | `https://dac-static.atlassian.com/cloud/confluence/swagger.v3.json`        |
+| Confluence v2        | `https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json`     |
+
+Some rows are assumptions, marked as such in the table's last column: the
+published Confluence v1 description is a trimmed subset that leaves out the
+content reads and writes (`GET`, `PUT` and `DELETE /wiki/rest/api/content/{id}` and
+the comment listing), which are given the content scopes of the operations next to
+them, and the `dev-status` endpoints of Jira are not described at all (given
+`read:jira-work`). Nothing compares the table with the published descriptions
+automatically.
+
+## What is not verified
+
+The code was written against mock servers, not a real app. These are the facts it
+depends on that no test here can settle:
+
+- Whether **one app and one authorization request may hold classic and granular
+  scopes together**. The table needs both: classic scopes for Jira platform and
+  Confluence v1, granular ones for Jira Software and Confluence v2. If Atlassian
+  refuses the mix, ask for one product's scopes at a time with `--scope`, in
+  separate profiles.
+- Whether the published descriptions **match what the live gateway enforces**,
+  including the assumed rows above.
+- Whether the **Confluence gateway keeps `/wiki`** in
+  `/ex/confluence/{cloud ID}/wiki/...`, as the code assumes, and whether a `_links.next`
+  in a response comes back relative to the site, to the gateway, or with `/ex/...`
+  in it (jiraiya accepts the first two and a URL on this login's own cloud ID).
+- That **`http://localhost:<port>/callback` is accepted as a callback URL**, and
+  how Atlassian treats `[::1]`; the listener serves both `127.0.0.1` and `[::1]`.
+- The **revocation endpoint**: `jiraiya logout` posts to
+  `https://auth.atlassian.com/oauth/revoke`, which Atlassian does not document.
+  A refusal is reported and the login is removed from the machine anyway.
+  Revoke it at <https://id.atlassian.com/manage-profile/apps> to be sure.
+- That a **43-scope authorization URL** is accepted (it is about 1.5 KB).
+- Whether an app that is not shared may be authorized by accounts other than its
+  owner (the console's **Distribution** page).
+- **PKCE** is not used. Atlassian does not document it for 3LO, and the app is a
+  confidential client whose secret protects the code exchange. The `state` is 256
+  random bits and is compared in constant time.
+
+## Checking it against a real app
+
+With an app registered as above and a test site:
+
+1. `jiraiya login --no-browser`, open the URL, consent, and confirm the command
+   prints the site and the scopes granted without a warning of missing scopes.
+2. `jiraiya auth status` and `jiraiya auth status --service confluence` both
+   succeed.
+3. Try one command per API: `jira read KEY-1`, `jira search 'project = KEY'`,
+   `jira board list` and `jira sprint list BOARD` (Jira Software),
+   `confluence read ID`, `confluence search`, and `confluence space list` (Confluence v2).
+   A `401` naming scopes is a row of the table to correct.
+4. Set `ATLASSIAN_OAUTH_EXPIRES_AT` in `settings.json` to a past time and run
+   `jira read KEY-1`: it succeeds, `ATLASSIAN_OAUTH_REFRESH_TOKEN` has changed,
+   and the file is still `0600`.
+5. Download a Jira attachment (works) and a Confluence one (fails with the
+   message that OAuth does not support it yet).
+6. `jiraiya logout`, then confirm the app no longer appears under
+   <https://id.atlassian.com/manage-profile/apps>, or that a refresh with the old token fails.
+7. Repeat with `--scope read:jira-work offline_access` and `jira create ...`:
+   the error names `write:jira-work` and says to add it and log in again.
+
+## Troubleshooting
+
+| Symptom                                                              | Cause and fix                                                                                                                   |
+|----------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------|
+| `JIRAIYA_OAUTH_CLIENT_ID is not set`                                  | Register an app and set both variables ([step 2](#2-tell-jiraiya-about-the-app)).                                                |
+| Browser shows `redirect_uri_mismatch` or a similar error             | The callback URL in the console is not exactly `http://localhost:<port>/callback`.                                              |
+| `cannot listen on 127.0.0.1:8976`                                     | Something else uses the port. Register another and pass `--port`.                                                               |
+| `the login reaches several sites`                                    | Pass `--site <url or name>`.                                                                                                    |
+| `the token was not granted ...` at login                              | The app lacks those scopes under **Permissions**; add them and log in again.                                                    |
+| `401 ... the token's scopes do not match`                             | Same, for the operation named: add the scopes, then log in again.                                                               |
+| `invalid_grant`, or `log in again`                                    | The refresh token expired or was revoked. Run `jiraiya login`.                                                                  |
+| `is set in the process environment, which outranks settings.json`    | Unset the exported variable (or use a profile; exported credentials are ignored there).                                        |
+| `an OAuth login ... conflicts with ATLASSIAN_API_TOKEN or ATLASSIAN_PAT` | Both kinds are configured in one place; `jiraiya login` or `jiraiya auth login` replaces the other.                         |

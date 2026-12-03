@@ -329,11 +329,12 @@ pub struct SettingsEnvRef<'a, E: EnvSource = SystemEnv> {
 }
 
 /// The variables a profile selected by an MCP tool call or by `--profile`
-/// reads from its own `env` map alone: the credentials, the instance and the
-/// opt-in that relaxes its validation. jiraiya's other settings, such as the secret
+/// reads from its own `env` map alone: the credentials, the OAuth app's client
+/// ID and secret, the instance and the opt-in that relaxes its validation. jiraiya's other settings, such as the secret
 /// helper's timeout, resolve as usual.
 fn is_profile_only_key(key: &str) -> bool {
     key.starts_with("ATLASSIAN_")
+        || key.starts_with("JIRAIYA_OAUTH_CLIENT_")
         || matches!(key, "JIRAIYA_INSTANCE" | "JIRAIYA_ALLOW_INSECURE_HTTP")
 }
 

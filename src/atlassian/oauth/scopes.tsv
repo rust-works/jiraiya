@@ -1,0 +1,197 @@
+# The OAuth scopes each Jira and Confluence operation jiraiya calls needs.
+#
+# Columns, separated by tabs: API, method, path as jiraiya calls it (the same
+# under the gateway), the scopes to request, and where they come from.
+#
+# A `spec` row copies the scopes that the operation's `security` entry lists for
+# the OAuth scheme in Atlassian's published OpenAPI document of that API (the
+# documents and when they were read are in docs/oauth.md). Any other row says
+# why it is an assumption. Nothing compares this file
+# with the published documents. A `{name}` in a path stands for one segment.
+jira-platform	GET	/rest/api/3/attachment/content/{id}	read:jira-work	spec
+jira-platform	DELETE	/rest/api/3/attachment/{id}	write:jira-work	spec
+jira-platform	POST	/rest/api/3/bulk/issues/delete	write:jira-work	spec
+jira-platform	GET	/rest/api/3/bulk/issues/fields	read:jira-work	spec
+jira-platform	POST	/rest/api/3/bulk/issues/fields	write:jira-work	spec
+jira-platform	POST	/rest/api/3/bulk/issues/move	write:jira-work	spec
+jira-platform	GET	/rest/api/3/bulk/issues/transition	read:jira-work	spec
+jira-platform	POST	/rest/api/3/bulk/issues/transition	write:jira-work	spec
+jira-platform	POST	/rest/api/3/bulk/issues/watch	write:jira-work	spec
+jira-platform	GET	/rest/api/3/bulk/queue/{taskId}	read:jira-work	spec
+jira-platform	POST	/rest/api/3/changelog/bulkfetch	read:jira-work	spec
+jira-platform	POST	/rest/api/3/component	manage:jira-project	spec
+jira-platform	PUT	/rest/api/3/component/{id}	manage:jira-project	spec
+jira-platform	DELETE	/rest/api/3/component/{id}	manage:jira-project	spec
+jira-platform	GET	/rest/api/3/field	read:jira-work	spec
+jira-platform	GET	/rest/api/3/field/{fieldId}/context	manage:jira-configuration	spec
+jira-platform	GET	/rest/api/3/field/{fieldId}/context/{contextId}/option	manage:jira-configuration	spec
+jira-platform	POST	/rest/api/3/filter	write:jira-work	spec
+jira-platform	GET	/rest/api/3/filter/defaultShareScope	read:jira-work	spec
+jira-platform	PUT	/rest/api/3/filter/defaultShareScope	write:jira-work	spec
+jira-platform	GET	/rest/api/3/filter/favourite	read:jira-work	spec
+jira-platform	GET	/rest/api/3/filter/my	read:jira-work	spec
+jira-platform	GET	/rest/api/3/filter/search	read:jira-work	spec
+jira-platform	GET	/rest/api/3/filter/{id}	read:jira-work	spec
+jira-platform	PUT	/rest/api/3/filter/{id}	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/filter/{id}	write:jira-work	spec
+jira-platform	PUT	/rest/api/3/filter/{id}/favourite	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/filter/{id}/favourite	write:jira-work	spec
+jira-platform	GET	/rest/api/3/filter/{id}/permission	read:jira-work	spec
+jira-platform	POST	/rest/api/3/filter/{id}/permission	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/filter/{id}/permission/{permissionId}	write:jira-work	spec
+jira-platform	POST	/rest/api/3/issue	write:jira-work	spec
+jira-platform	POST	/rest/api/3/issue/bulkfetch	read:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes	read:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes/{issueTypeId}	read:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}	read:jira-work	spec
+jira-platform	PUT	/rest/api/3/issue/{issueIdOrKey}	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}	write:jira-work	spec
+jira-platform	PUT	/rest/api/3/issue/{issueIdOrKey}/assignee	write:jira-work	spec
+jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/attachments	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/changelog	read:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/comment	read:jira-work	spec
+jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/comment	write:jira-work	spec
+jira-platform	PUT	/rest/api/3/issue/{issueIdOrKey}/comment/{id}	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}/comment/{id}	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/editmeta	read:jira-work	spec
+jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/notify	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/remotelink	read:jira-work	spec
+jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/remotelink	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}/remotelink/{linkId}	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/transitions	read:jira-work	spec
+jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/transitions	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/votes	read:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/watchers	read:jira-work	spec
+jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/watchers	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}/watchers	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/worklog	read:jira-work	spec
+jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/worklog	write:jira-work	spec
+jira-platform	PUT	/rest/api/3/issue/{issueIdOrKey}/worklog/{id}	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}/worklog/{id}	write:jira-work	spec
+jira-platform	POST	/rest/api/3/issueLink	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/issueLink/{linkId}	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issueLinkType	read:jira-work	spec
+jira-platform	POST	/rest/api/3/jql/parse	read:jira-work	spec
+jira-platform	GET	/rest/api/3/myself	read:jira-user	spec
+jira-platform	GET	/rest/api/3/priority/search	manage:jira-configuration	spec
+jira-platform	GET	/rest/api/3/project/search	read:jira-work	spec
+jira-platform	GET	/rest/api/3/project/{projectIdOrKey}	read:jira-work	spec
+jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/components	read:jira-work	spec
+jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/statuses	read:jira-work	spec
+jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/versions	read:jira-work	spec
+jira-platform	GET	/rest/api/3/resolution/search	read:jira-work	spec
+jira-platform	POST	/rest/api/3/search/approximate-count	read:jira-work	spec
+jira-platform	POST	/rest/api/3/search/jql	read:jira-work	spec
+jira-platform	GET	/rest/api/3/status	read:jira-work	spec
+jira-platform	GET	/rest/api/3/user	read:jira-user	spec
+jira-platform	GET	/rest/api/3/user/assignable/multiProjectSearch	read:jira-user	spec
+jira-platform	GET	/rest/api/3/user/assignable/search	read:jira-user	spec
+jira-platform	GET	/rest/api/3/user/search	read:jira-user	spec
+jira-platform	POST	/rest/api/3/version	manage:jira-project	spec
+jira-platform	GET	/rest/api/3/version/{id}	read:jira-work	spec
+jira-platform	PUT	/rest/api/3/version/{id}	manage:jira-project	spec
+jira-platform	GET	/rest/api/3/version/{id}/relatedIssueCounts	read:jira-work	spec
+jira-platform	POST	/rest/api/3/version/{id}/removeAndSwap	manage:jira-project	spec
+jira-platform	GET	/rest/api/3/version/{id}/unresolvedIssueCount	read:jira-work	spec
+jira-platform	GET	/rest/dev-status/1.0/issue/detail	read:jira-work	assumed: not in the published spec (an undocumented endpoint); taken to need the work scope
+jira-platform	GET	/rest/dev-status/1.0/issue/summary	read:jira-work	assumed: not in the published spec (an undocumented endpoint); taken to need the work scope
+jira-software	POST	/rest/agile/1.0/backlog/issue	write:board-scope:jira-software	spec
+jira-software	POST	/rest/agile/1.0/backlog/{boardId}/issue	write:board-scope:jira-software	spec
+jira-software	GET	/rest/agile/1.0/board	read:board-scope:jira-software read:project:jira	spec
+jira-software	GET	/rest/agile/1.0/board/{boardId}/backlog	read:board-scope:jira-software read:issue-details:jira	spec
+jira-software	GET	/rest/agile/1.0/board/{boardId}/configuration	read:board-scope.admin:jira-software read:project:jira	spec
+jira-software	GET	/rest/agile/1.0/board/{boardId}/epic	read:epic:jira-software	spec
+jira-software	POST	/rest/agile/1.0/board/{boardId}/issue	write:board-scope:jira-software	spec
+jira-software	GET	/rest/agile/1.0/board/{boardId}/sprint	read:sprint:jira-software	spec
+jira-software	PUT	/rest/agile/1.0/issue/rank	write:issue:jira-software	spec
+jira-software	POST	/rest/agile/1.0/sprint	write:sprint:jira-software	spec
+jira-software	GET	/rest/agile/1.0/sprint/{sprintId}	read:sprint:jira-software	spec
+jira-software	POST	/rest/agile/1.0/sprint/{sprintId}	write:sprint:jira-software	spec
+jira-software	DELETE	/rest/agile/1.0/sprint/{sprintId}	delete:sprint:jira-software	spec
+jira-software	GET	/rest/agile/1.0/sprint/{sprintId}/issue	read:issue-details:jira read:jql:jira read:sprint:jira-software	spec
+jira-software	POST	/rest/agile/1.0/sprint/{sprintId}/issue	write:sprint:jira-software	spec
+jira-software	GET	/rest/software/1.0/board/{boardId}/backlog	read:board-scope:jira-software read:issue-details:jira	spec
+jira-software	GET	/rest/software/1.0/board/{boardId}/issue	read:board-scope:jira-software read:issue-details:jira	spec
+jira-software	GET	/rest/software/1.0/sprint/{sprintId}/issue	read:issue-details:jira read:jql:jira read:sprint:jira-software	spec
+confluence-v1	GET	/wiki/rest/api/content/search	search:confluence	spec
+confluence-v1	GET	/wiki/rest/api/content/{id}	read:confluence-content.all	assumed: not in the published spec, which leaves out the content reads and writes; taken from the content scopes of its other v1 operations
+confluence-v1	PUT	/wiki/rest/api/content/{id}	write:confluence-content	assumed: not in the published spec; as above
+confluence-v1	DELETE	/wiki/rest/api/content/{id}	write:confluence-content	assumed: not in the published spec; as above
+confluence-v1	POST	/wiki/rest/api/content/{id}/child/attachment	write:confluence-file	spec
+confluence-v1	POST	/wiki/rest/api/content/{id}/child/attachment/{attachmentId}/data	write:confluence-file	spec
+confluence-v1	GET	/wiki/rest/api/content/{id}/child/comment	read:confluence-content.all	assumed: not in the published spec; as above
+confluence-v1	POST	/wiki/rest/api/content/{id}/copy	write:confluence-content	spec
+confluence-v1	POST	/wiki/rest/api/content/{id}/label	write:confluence-content	spec
+confluence-v1	DELETE	/wiki/rest/api/content/{id}/label	write:confluence-content	spec
+confluence-v1	POST	/wiki/rest/api/content/{id}/pagehierarchy/copy	write:confluence-content	spec
+confluence-v1	GET	/wiki/rest/api/content/{id}/restriction	read:confluence-content.all	spec
+confluence-v1	PUT	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/byGroupId/{groupId}	write:confluence-content	spec
+confluence-v1	DELETE	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/byGroupId/{groupId}	write:confluence-content	spec
+confluence-v1	GET	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/user	read:confluence-content.all	spec
+confluence-v1	PUT	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/user	write:confluence-content	spec
+confluence-v1	POST	/wiki/rest/api/content/{id}/version	write:confluence-content	spec
+confluence-v1	PUT	/wiki/rest/api/content/{pageId}/move/{position}/{targetId}	write:confluence-content	spec
+confluence-v1	GET	/wiki/rest/api/group/by-id	read:confluence-groups	spec
+confluence-v1	GET	/wiki/rest/api/group/picker	read:confluence-groups	spec
+confluence-v1	GET	/wiki/rest/api/longtask/{id}	read:confluence-space.summary	spec
+confluence-v1	GET	/wiki/rest/api/search	search:confluence	spec
+confluence-v1	GET	/wiki/rest/api/search/user	read:content-details:confluence	spec
+confluence-v1	GET	/wiki/rest/api/settings/systemInfo	manage:confluence-configuration	spec
+confluence-v1	GET	/wiki/rest/api/template/blueprint	read:confluence-content.summary	spec
+confluence-v1	GET	/wiki/rest/api/template/page	read:confluence-content.summary	spec
+confluence-v1	GET	/wiki/rest/api/template/{contentTemplateId}	read:confluence-content.summary	spec
+confluence-v1	GET	/wiki/rest/api/user	read:confluence-user	spec
+confluence-v1	GET	/wiki/rest/api/user/current	read:confluence-user	spec
+confluence-v1	GET	/wiki/rest/api/user/watch/content/{contentId}	read:confluence-content.summary	spec
+confluence-v1	POST	/wiki/rest/api/user/watch/content/{contentId}	write:confluence-content	spec
+confluence-v1	DELETE	/wiki/rest/api/user/watch/content/{contentId}	write:confluence-content	spec
+confluence-v1	GET	/wiki/rest/api/user/watch/label/{labelName}	read:confluence-content.summary	spec
+confluence-v1	POST	/wiki/rest/api/user/watch/label/{labelName}	write:confluence-content	spec
+confluence-v1	GET	/wiki/rest/api/user/watch/space/{spaceKey}	read:confluence-content.summary	spec
+confluence-v2	GET	/wiki/api/v2/attachments/{id}	read:attachment:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/attachments/{id}	delete:attachment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts	read:page:confluence	spec
+confluence-v2	POST	/wiki/api/v2/blogposts	write:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts/{id}	read:page:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/blogposts/{id}	write:page:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/blogposts/{id}	delete:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts/{id}/attachments	read:attachment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts/{id}/inline-comments	read:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts/{id}/labels	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts/{id}/versions	read:page:confluence	spec
+confluence-v2	POST	/wiki/api/v2/folders	write:folder:confluence	spec
+confluence-v2	GET	/wiki/api/v2/folders/{id}	read:folder:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/folders/{id}	delete:folder:confluence	spec
+confluence-v2	GET	/wiki/api/v2/folders/{id}/ancestors	read:content.metadata:confluence	spec
+confluence-v2	GET	/wiki/api/v2/folders/{id}/direct-children	read:hierarchical-content:confluence	spec
+confluence-v2	POST	/wiki/api/v2/footer-comments	write:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/footer-comments/{comment-id}	read:comment:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/footer-comments/{comment-id}	write:comment:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/footer-comments/{comment-id}	delete:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/footer-comments/{id}/children	read:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/footer-comments/{id}/versions/{version-number}	read:comment:confluence	spec
+confluence-v2	POST	/wiki/api/v2/inline-comments	write:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/inline-comments/{comment-id}	read:comment:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/inline-comments/{comment-id}	write:comment:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/inline-comments/{comment-id}	delete:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/inline-comments/{id}/children	read:comment:confluence	spec
+confluence-v2	POST	/wiki/api/v2/pages	write:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}	read:page:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/pages/{id}	write:page:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/pages/{id}	delete:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/ancestors	read:content.metadata:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/attachments	read:attachment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/direct-children	read:hierarchical-content:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/footer-comments	read:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/inline-comments	read:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/labels	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/versions	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/spaces	read:space:confluence	spec
+confluence-v2	GET	/wiki/api/v2/spaces/{id}	read:space:confluence	spec
+confluence-v2	GET	/wiki/api/v2/spaces/{id}/blogposts	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/spaces/{id}/labels	read:space:confluence	spec
+confluence-v2	GET	/wiki/api/v2/spaces/{id}/operations	read:space:confluence	spec
+confluence-v2	GET	/wiki/api/v2/spaces/{id}/pages	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/tasks	read:task:confluence	spec
+confluence-v2	GET	/wiki/api/v2/tasks/{id}	read:task:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/tasks/{id}	write:task:confluence	spec

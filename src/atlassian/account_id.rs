@@ -84,7 +84,7 @@ impl AtlassianClient {
     pub(crate) fn could_name_a_user(&self, id: &str) -> bool {
         match self.auth_mode() {
             AuthMode::Bearer => true,
-            AuthMode::Basic => is_account_id(id),
+            AuthMode::Basic | AuthMode::OAuth => is_account_id(id),
         }
     }
 
