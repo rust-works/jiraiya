@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
+use crate::atlassian::auth::ATLASSIAN_INSTANCE_URL;
 use crate::atlassian::oauth::token::{AppCredentials, TokenGrant};
 use crate::atlassian::oauth::{
     now_unix, OAuthCredentials, OAuthRuntime, TokenHome, ACCESS_TOKEN_VAR, CLIENT_ID_VAR,
@@ -54,7 +55,8 @@ impl EnvSource for Layer<'_> {
 }
 
 /// The tokens as `settings.json` holds them, the plain values only: what a
-/// refresh compares with its own to see that another process rotated them.
+/// refresh compares with its own to see that another process rotated them,
+/// with the site they belong to, to see that they are still of the same login.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct StoredTokens {
     /// The access token.
@@ -63,6 +65,10 @@ pub(crate) struct StoredTokens {
     pub(crate) refresh: Option<Secret>,
     /// When the access token expires, in Unix seconds.
     pub(crate) expires_at: Option<i64>,
+    /// The cloud ID of the site.
+    pub(crate) cloud_id: Option<String>,
+    /// The site URL, as written.
+    pub(crate) site: Option<String>,
 }
 
 /// What `settings` holds for the tokens of `profile`.
@@ -79,7 +85,56 @@ pub(crate) fn stored_tokens(settings: &Settings, profile: Option<&str>) -> Store
         access: secret(ACCESS_TOKEN_VAR),
         refresh: secret(REFRESH_TOKEN_VAR),
         expires_at: map.get(EXPIRES_AT_VAR).and_then(|v| v.trim().parse().ok()),
+        cloud_id: map.get(CLOUD_ID_VAR).map(|v| v.trim().to_string()),
+        site: map.get(ATLASSIAN_INSTANCE_URL).cloned(),
     }
+}
+
+/// The spellings of the refresh token (when `refresh`) or the access token that
+/// the `env` map `profile` selects sets other than the plain one: the `_FILE`,
+/// `_COMMAND` and `_ENV` forms, whose token [`stored_tokens`] does not read.
+pub(crate) fn indirect_forms(
+    settings: &Settings,
+    profile: Option<&str>,
+    refresh: bool,
+) -> Vec<String> {
+    let name = if refresh {
+        REFRESH_TOKEN_VAR
+    } else {
+        ACCESS_TOKEN_VAR
+    };
+    env_map(settings, profile).map_or_else(Vec::new, |map| {
+        secret_vars_set(&Layer(map), name)
+            .into_iter()
+            .filter(|set| set != name)
+            .collect()
+    })
+}
+
+/// Whether the settings file's `text`, JSON that need not load as
+/// [`Settings`], sets an OAuth token in any form in the `env` map `profile`
+/// selects: what a logout removes all the same.
+pub(crate) fn sets_a_token_untyped(text: &str, profile: Option<&str>) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    let env = match profile {
+        Some(name) => value.get("profiles").and_then(|p| p.get(name)),
+        None => Some(&value),
+    }
+    .and_then(|owner| owner.get("env"))
+    .and_then(serde_json::Value::as_object);
+    let Some(env) = env else {
+        return false;
+    };
+    // Any value counts as set: only the presence of the key is asked.
+    let keys: HashMap<String, String> = env
+        .keys()
+        .map(|key| (key.clone(), "set".to_string()))
+        .collect();
+    [ACCESS_TOKEN_VAR, REFRESH_TOKEN_VAR]
+        .into_iter()
+        .any(|name| !secret_vars_set(&Layer(&keys), name).is_empty())
 }
 
 /// Why the tokens `profile` reads cannot be written back, or `None` when they
@@ -272,6 +327,7 @@ mod tests {
         assert_eq!(work.access.unwrap().expose_secret(), "a");
         assert_eq!(work.refresh.unwrap().expose_secret(), "r");
         assert_eq!(work.expires_at, Some(1_700_000_000));
+        assert_eq!(work.cloud_id, None);
         let base = stored_tokens(&s, None);
         assert_eq!(base.access.unwrap().expose_secret(), "base-a");
         assert_eq!(base.refresh, None);
@@ -285,6 +341,21 @@ mod tests {
                         "ATLASSIAN_OAUTH_EXPIRES_AT": "soon"}}"#,
         );
         assert_eq!(stored_tokens(&s, None), StoredTokens::default());
+    }
+
+    #[test]
+    fn a_token_is_found_in_json_that_does_not_load() {
+        let text = r#"{"mcp": 5, "env": {"ATLASSIAN_OAUTH_REFRESH_TOKEN_FILE": "/x"},
+                       "profiles": {"work": {"env": {"ATLASSIAN_OAUTH_ACCESS_TOKEN": 1}}}}"#;
+        assert!(sets_a_token_untyped(text, None));
+        assert!(sets_a_token_untyped(text, Some("work")));
+        assert!(!sets_a_token_untyped(text, Some("other")));
+        assert!(!sets_a_token_untyped(
+            r#"{"env": {"ATLASSIAN_API_TOKEN": "t"}}"#,
+            None
+        ));
+        assert!(!sets_a_token_untyped("{", None));
+        assert!(!sets_a_token_untyped("[]", None));
     }
 
     #[test]

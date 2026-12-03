@@ -80,6 +80,22 @@ pub enum AtlassianError {
     #[error("{0}")]
     OAuthScopeMismatch(String),
 
+    /// A refresh found that the OAuth login in `settings.json` is no longer
+    /// the one the client was made with: another site's tokens would be sent
+    /// to this one.
+    #[error(
+        "the Atlassian OAuth login in settings.json changed to another site or cloud ID while \
+         this one was in use, so its tokens are not used here; run the command again, which reads \
+         the new login"
+    )]
+    OAuthLoginChanged,
+
+    /// Atlassian issued new OAuth tokens and they could not be saved, so the
+    /// refresh token in `settings.json` is spent. The message says why, and to
+    /// log in again.
+    #[error("{0}")]
+    OAuthTokensNotSaved(String),
+
     /// A Confluence page or blog post changed after the version an update was
     /// based on, so nothing was written.
     #[error(

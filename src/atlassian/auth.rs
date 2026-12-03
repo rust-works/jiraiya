@@ -17,7 +17,7 @@ use crate::utils::env::{EnvSource, SystemEnv};
 use crate::utils::secret::Secret;
 use crate::utils::secret_env::{secret_var, secret_var_is_set, secret_vars_set};
 use crate::utils::settings::{
-    active_profile_from, EnvValueSource, Settings, SettingsEnv, PROFILE_ENV_VAR,
+    active_profile_from, EnvValueSource, Settings, SettingsEnv, SettingsLock, PROFILE_ENV_VAR,
 };
 
 /// Environment variable / settings key for the Atlassian instance URL.
@@ -1310,20 +1310,30 @@ pub(crate) fn remove_credentials_at(
     settings_path: &std::path::Path,
     profile: Option<&str>,
 ) -> Result<bool> {
-    Settings::remove_env_vars_in(
-        settings_path,
-        profile,
+    Settings::remove_env_vars_in(settings_path, profile, &credential_keys())
+}
+
+/// [`remove_credentials_at`] for a caller that holds the settings lock.
+pub(crate) fn remove_credentials_locked(
+    lock: &SettingsLock,
+    settings_path: &std::path::Path,
+    profile: Option<&str>,
+) -> Result<bool> {
+    Settings::remove_env_vars_locked(lock, settings_path, profile, &credential_keys())
+}
+
+/// Every key a logout removes.
+fn credential_keys() -> Vec<&'static str> {
+    [
         &[
-            &[
-                ATLASSIAN_INSTANCE_URL,
-                ATLASSIAN_EMAIL,
-                ATLASSIAN_API_TOKEN,
-                ATLASSIAN_PAT,
-            ][..],
-            &oauth_store::LOGIN_KEYS,
-        ]
-        .concat(),
-    )
+            ATLASSIAN_INSTANCE_URL,
+            ATLASSIAN_EMAIL,
+            ATLASSIAN_API_TOKEN,
+            ATLASSIAN_PAT,
+        ][..],
+        &oauth_store::LOGIN_KEYS,
+    ]
+    .concat()
 }
 
 /// Crate-internal test utilities for code that calls [`load_credentials`] /
