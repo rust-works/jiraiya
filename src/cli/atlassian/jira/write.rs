@@ -1629,6 +1629,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_set_field_sends_values_as_written_and_refuses_a_field_given_twice() {
+        // Issues #593, #594 and #599.
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": crate::test_support::typed_values_screen()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({"fields": {
+                "customfield_1": 5,
+                "customfield_10": "2024",
+                "customfield_11": ["0x10", "+5", "True"]
+            }})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let write = |set_fields: &[&str]| {
+            let mut c = cmd("PROJ-1");
+            c.no_content = true;
+            c.set_fields = set_fields.iter().map(ToString::to_string).collect();
+            c.execute_with_client(mock_client(&server.uri()))
+        };
+
+        write(&["Points=+5", "Code=2024", "Tags=[0x10, +5, True]"])
+            .await
+            .unwrap();
+        for set_fields in [
+            ["Points=5", "customfield_1=8"],
+            ["customfield_1=5", "Points=8"],
+        ] {
+            let err = write(&set_fields).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "`Points` and `customfield_1` both set field 'Points' (customfield_1); give it \
+                 only once"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn execute_set_field_comma_separated_labels_splits_into_array() {
         // Issue #1172: `--set-field Labels=a,b,c` on an array-typed field
         // must produce the same wire payload as `Labels=[a, b, c]`.

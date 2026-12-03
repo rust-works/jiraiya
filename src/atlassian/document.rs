@@ -71,7 +71,8 @@ pub struct JiraFrontmatter {
 
     /// Issue summary (title), read as written, even where YAML would read a
     /// number (`summary: 0x10` is `0x10`), as is every field here but
-    /// `instance` and `custom_fields`.
+    /// `instance` and `custom_fields` (whose values keep only some spellings;
+    /// see `keep_scalars_as_written`).
     #[serde(deserialize_with = "deserialize_summary")]
     pub summary: String,
 
@@ -191,7 +192,8 @@ pub struct JiraCreateFrontmatter {
 
     /// Issue summary (title), read as written, even where YAML would read a
     /// number (`summary: 0x10` is `0x10`), as is every field here but
-    /// `instance`, `type` and `custom_fields`.
+    /// `instance`, `type` and `custom_fields` (whose values keep only some
+    /// spellings; see `keep_scalars_as_written`).
     #[serde(deserialize_with = "deserialize_optional_summary")]
     pub summary: Option<String>,
 
@@ -377,6 +379,107 @@ fn deserialize_written<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_str(WrittenVisitor)
 }
 
+/// Gives each boolean and whole number in `value`, which was parsed from
+/// `yaml`, the text `yaml` writes it with, where that is not how the value
+/// reads: YAML reads `0x10` as 16, `+5` as 5 and `True` as `true`, any of
+/// which can name another version or label, or be written in its place (issue
+/// #593).
+///
+/// A value written as it reads (`16`, `true`) is left as it is. So is a
+/// decimal, which a field that takes text or a name refuses, and a raw ADF
+/// document (a mapping with `type: doc`), whose values are JSON.
+pub(crate) fn keep_scalars_as_written(value: &mut serde_norway::Value, yaml: &str) {
+    use serde::de::DeserializeSeed;
+    // The text has been parsed, so this does not fail.
+    let _ = AsWritten(value).deserialize(serde_norway::Deserializer::from_str(yaml));
+}
+
+/// [`keep_scalars_as_written`] for a frontmatter's `custom_fields:`, the one
+/// part of it parsed from `yaml` that is read as values rather than text.
+fn keep_custom_fields_as_written(
+    custom_fields: &mut BTreeMap<String, serde_norway::Value>,
+    yaml: &str,
+) {
+    // An emptied `custom_fields:` is a null in the text, not a mapping.
+    if custom_fields.is_empty() {
+        return;
+    }
+    // The frontmatter as far as these fields go, for the two to be read along.
+    let fields: serde_norway::Mapping = std::mem::take(custom_fields)
+        .into_iter()
+        .map(|(name, value)| (name.into(), value))
+        .collect();
+    let mut frontmatter = serde_norway::Value::Mapping(serde_norway::Mapping::from_iter([(
+        "custom_fields".into(),
+        serde_norway::Value::Mapping(fields),
+    )]));
+    keep_scalars_as_written(&mut frontmatter, yaml);
+    custom_fields.extend(
+        frontmatter["custom_fields"]
+            .as_mapping()
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, value)| Some((name.as_str()?.to_string(), value.clone()))),
+    );
+}
+
+/// Reads the text a value was parsed from again, along the value's own shape,
+/// to apply [`keep_scalars_as_written`]. Keys the value does not have are
+/// passed over.
+struct AsWritten<'a>(&'a mut serde_norway::Value);
+
+impl<'de> serde::de::DeserializeSeed<'de> for AsWritten<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        use serde_norway::Value as Y;
+        let read_as = match &*self.0 {
+            Y::Bool(b) => b.to_string(),
+            Y::Number(n) if !n.is_f64() => n.to_string(),
+            Y::Sequence(_) => return deserializer.deserialize_seq(self),
+            Y::Mapping(mapping) if mapping.get("type").and_then(Y::as_str) != Some("doc") => {
+                return deserializer.deserialize_map(self);
+            }
+            _ => return serde::de::IgnoredAny::deserialize(deserializer).map(drop),
+        };
+        if let Some(written) = deserialize_written(deserializer)? {
+            if written != read_as {
+                *self.0 = Y::String(written);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for AsWritten<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the sequence or mapping that was parsed")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        if let serde_norway::Value::Sequence(items) = self.0 {
+            for item in items {
+                seq.next_element_seed(AsWritten(item))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<serde_norway::Value>()? {
+            match self.0.get_mut(&key) {
+                Some(value) => map.next_value_seed(AsWritten(value))?,
+                None => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ConfluenceFrontmatter {
     /// Gives `title` and `space_key` the text `yaml`, the frontmatter they
     /// were parsed from, writes them with (issue #277).
@@ -494,8 +597,11 @@ impl JiraFrontmatter {
     /// Gives `summary`, `labels` and the other text fields the text `yaml`,
     /// the frontmatter they were parsed from, writes them with (issues #291
     /// and #299), as [`ConfluenceFrontmatter::keep_text_as_written`] does for
-    /// a title. An empty value is left alone.
+    /// a title. An empty value is left alone. The whole numbers and booleans
+    /// of `custom_fields` are kept as written too (see
+    /// [`keep_scalars_as_written`]).
     pub(crate) fn keep_text_as_written(&mut self, yaml: &str) {
+        keep_custom_fields_as_written(&mut self.custom_fields, yaml);
         WrittenJira::restore(
             yaml,
             [
@@ -521,6 +627,7 @@ impl JiraCreateFrontmatter {
     /// parsed from, writes them with (see
     /// [`JiraFrontmatter::keep_text_as_written`]).
     pub(crate) fn keep_text_as_written(&mut self, yaml: &str) {
+        keep_custom_fields_as_written(&mut self.custom_fields, yaml);
         WrittenJira::restore(
             yaml,
             [
@@ -3079,6 +3186,47 @@ mod tests {
         assert_eq!(create.summary, None);
         assert_eq!(create.priority.as_deref(), Some("0x10"));
         assert_eq!(create.labels, ["0x10"]);
+    }
+
+    #[test]
+    fn custom_field_numbers_and_booleans_read_as_written() {
+        // Issue #593: these read as 16, 15, 3, 5, 0, -16 and booleans.
+        let yaml = "custom_fields:\n  \
+            Hex: &hex 0x10\n  \
+            Again: *hex\n  \
+            List: [0o17, 0b11, +5, -0, -0x10, True, TRUE, False, !!int 0x1F]\n  \
+            Map: {name: True, id: 0x10, deeper: [{key: +5}]}\n  \
+            Plain: [16, -5, true, false, '0x10', 007, 2.50, ~, text]\n  \
+            Doc: {type: doc, version: +1, content: []}\n";
+        let expected: BTreeMap<String, serde_norway::Value> = serde_norway::from_str(
+            "Hex: '0x10'\n\
+             Again: '0x10'\n\
+             List: ['0o17', '0b11', '+5', '-0', '-0x10', 'True', 'TRUE', 'False', '0x1F']\n\
+             Map: {name: 'True', id: '0x10', deeper: [{key: '+5'}]}\n\
+             Plain: [16, -5, true, false, '0x10', '007', 2.5, ~, text]\n\
+             Doc: {type: doc, version: 1, content: []}\n",
+        )
+        .unwrap();
+
+        let written = jira_frontmatter(&format!("summary: S\n{yaml}")).unwrap();
+        assert_eq!(written.custom_fields, expected);
+
+        let mut create: JiraCreateFrontmatter = serde_norway::from_str(yaml).unwrap();
+        create.keep_text_as_written(yaml);
+        assert_eq!(create.custom_fields, expected);
+
+        // What a read writes is quoted where it would read otherwise, so it
+        // is left as it was.
+        let held: BTreeMap<String, serde_norway::Value> = ["0x10", "+5", "True", "-0", "16"]
+            .iter()
+            .map(|text| ((*text).to_string(), (*text).into()))
+            .collect();
+        let yaml = serde_norway::to_string(&BTreeMap::from([("custom_fields", &held)])).unwrap();
+        let mut read = jira_frontmatter(&format!("summary: S\n{yaml}")).unwrap();
+        assert_eq!(read.custom_fields, held, "{yaml}");
+        // Text that does not parse changes nothing.
+        read.keep_text_as_written("custom_fields: [");
+        assert_eq!(read.custom_fields, held);
     }
 
     #[test]

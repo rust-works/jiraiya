@@ -18,7 +18,7 @@ use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HIST
 use crate::atlassian::confluence_write::{check_frontmatter_keys, same_site};
 use crate::atlassian::custom_fields::{
     accepts_document_value, merge_set_field_overrides, on_create_screen, resolve_custom_fields,
-    user_without_account_id_warning, UserWithoutAccountId,
+    user_without_account_id_warning, FieldClaims, FieldSource, UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, ConfluenceFrontmatter, CustomFieldSection,
@@ -798,6 +798,8 @@ async fn plan_document_custom_fields(
     let mut site: Option<Vec<JiraField>> = None;
     let mut off_screen = Vec::new();
     let mut unsupported = Vec::new();
+    // Two of the document's values for one field are refused (issue #599).
+    let mut claims = FieldClaims::default();
 
     for (name, value) in &create.custom_scalars {
         let one = BTreeMap::from([(name.clone(), value.clone())]);
@@ -824,6 +826,7 @@ async fn plan_document_custom_fields(
                 if is_empty_value(value) {
                     continue;
                 }
+                claims.claim(screen, id, FieldSource::Entry(name))?;
             }
             // No field or several: the resolver says which.
             _ => {}
@@ -854,6 +857,7 @@ async fn plan_document_custom_fields(
             resolve_custom_fields(&BTreeMap::new(), one, screen).map_err(on_create_screen)?
         {
             if !explicit.contains_key(&id) {
+                claims.claim(screen, &id, FieldSource::Section(&section.name))?;
                 plan.add(create, &section.name, id, payload)?;
             } else if !section.body.trim().is_empty() {
                 plan.overridden(create, &section.name);

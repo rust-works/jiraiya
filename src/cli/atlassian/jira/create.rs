@@ -1318,6 +1318,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_create_sends_custom_values_as_written() {
+        // Issues #593 and #594: `0x10`, `+5` and `True` were sent as 16, 5
+        // and `true`, and a whole number for a text field as a number.
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            crate::test_support::typed_values_screen(),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_partial_json(serde_json::json!({"fields": {
+                "customfield_1": 5,
+                "customfield_10": "2024",
+                "customfield_11": ["0x10", "+5", "True"]
+            }})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100",
+                "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+
+        for (frontmatter, set_fields) in [
+            (
+                "custom_fields:\n  Points: +5\n  Code: 2024\n  Tags: [0x10, +5, True]\n",
+                &[][..],
+            ),
+            ("", &["Points=+5", "Code=2024", "Tags=[0x10, +5, True]"][..]),
+        ] {
+            fs::write(
+                &file_path,
+                format!("---\ntype: jira\nproject: PROJ\nsummary: T\n{frontmatter}---\n\nBody\n"),
+            )
+            .unwrap();
+            let command = CreateCommand {
+                file: Some(file_path.to_str().unwrap().to_string()),
+                format: ContentFormat::Jfm,
+                project: None,
+                r#type: None,
+                summary: None,
+                set_fields: set_fields.iter().map(ToString::to_string).collect(),
+                dry_run: false,
+            };
+            run_create(&client, &command.resolve_params().unwrap())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn run_create_refuses_a_field_given_twice_before_the_create() {
+        // Issue #599: the later-sorting name won, with no warning.
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            crate::test_support::typed_values_screen(),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        let points = "`Points` and `customfield_1` both set field 'Points' (customfield_1)";
+        let section = "---\n<!-- field: Notes (customfield_12) -->\n\nTheirs\n";
+
+        for (frontmatter, body, set_fields, refusal) in [
+            ("", "", &["Points=5", "customfield_1=8"][..], points),
+            ("", "", &["customfield_1=5", "Points=8"][..], points),
+            (
+                "custom_fields:\n  Points: 5\n  customfield_1: 8\n",
+                "",
+                &[][..],
+                points,
+            ),
+            (
+                "custom_fields:\n  customfield_12: Mine\n",
+                section,
+                &[][..],
+                "`customfield_12` and the body section `Notes` both set field 'Notes' \
+                 (customfield_12)",
+            ),
+        ] {
+            fs::write(
+                &file_path,
+                format!(
+                    "---\ntype: jira\nproject: PROJ\nsummary: T\n{frontmatter}---\n\nBody\n\n{body}"
+                ),
+            )
+            .unwrap();
+            for dry_run in [false, true] {
+                let command = CreateCommand {
+                    file: Some(file_path.to_str().unwrap().to_string()),
+                    format: ContentFormat::Jfm,
+                    project: None,
+                    r#type: None,
+                    summary: None,
+                    set_fields: set_fields.iter().map(ToString::to_string).collect(),
+                    dry_run,
+                };
+                let params = command.resolve_params().unwrap();
+                let err = if dry_run {
+                    plan_create_fields(&client, &params).await.unwrap_err()
+                } else {
+                    run_create(&client, &params).await.unwrap_err()
+                };
+                let err = format!("{err:#}");
+                assert!(err.contains(refusal), "{frontmatter}{set_fields:?}: {err}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn run_create_without_custom_fields_skips_createmeta_call() {
         // If no custom fields are requested, create must not hit
         // /rest/api/3/issue/createmeta — only the POST to /issue.

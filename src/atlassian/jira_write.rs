@@ -25,8 +25,8 @@ use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::custom_fields::{
     accepts_document_value, flow_collection, list_items, mapping_text, name_or_id_text,
-    on_edit_screen, resolve_custom_fields, user_list_elements, user_without_account_id_warning,
-    UserWithoutAccountId,
+    number_from_text, on_edit_screen, resolve_custom_fields, user_list_elements,
+    user_without_account_id_warning, FieldClaims, FieldSource, UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, user_account,
@@ -1056,6 +1056,7 @@ async fn plan_custom_fields(
         Some(meta) => meta,
         None => editmeta.insert(client.get_editmeta(key).await?),
     };
+    check_named_once(document, explicit, editmeta)?;
     for (name, value, existing) in scalars {
         let ids = matching_ids(editmeta, name);
         if ids.is_empty() && !existing.is_empty() {
@@ -1154,13 +1155,6 @@ async fn plan_custom_fields(
             plan.overridden(&section.name);
             continue;
         }
-        if plan.fields.contains_key(&id) {
-            bail!(
-                "The body section for `{}` and another document entry both change field \
-                 `{id}`; keep one of them",
-                section.name
-            );
-        }
         plan.set(
             &id,
             &section.name,
@@ -1170,6 +1164,40 @@ async fn plan_custom_fields(
         );
     }
 
+    Ok(())
+}
+
+/// Refuses a document two of whose `custom_fields:` entries or body sections
+/// name one field (issue #599). An entry that matches the issue counts, as the
+/// other would be sent in its place. A field given an `explicit` value is left
+/// out: that value replaces both.
+fn check_named_once(
+    document: &JiraDocument,
+    explicit: &BTreeMap<String, serde_json::Value>,
+    editmeta: &EditMeta,
+) -> Result<()> {
+    let entries = document
+        .frontmatter
+        .custom_fields
+        .keys()
+        .map(|name| (matching_ids(editmeta, name), FieldSource::Entry(name)));
+    let sections = document.sections.iter().map(|section| {
+        let mut ids = matching_ids(editmeta, &section.id);
+        if ids.is_empty() {
+            ids = matching_ids(editmeta, &section.name);
+        }
+        (ids, FieldSource::Section(&section.name))
+    });
+    let mut claims = FieldClaims::default();
+    for (ids, source) in entries.chain(sections) {
+        // With no field or several, nothing is sent for it, or the resolver
+        // says why not.
+        if let [id] = ids.as_slice() {
+            if !explicit.contains_key(*id) {
+                claims.claim(editmeta, id, source)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1417,11 +1445,19 @@ fn preview_document_value(value: &serde_norway::Value) -> String {
     render_value(&as_read(value))
 }
 
-/// YAML equality that does not distinguish `8` from `8.0`.
+/// Whether the document value `a` is the value `b` a read gives: YAML equality
+/// that does not distinguish `8` from `8.0`, nor a whole number from the text
+/// of its digits.
 fn yaml_equal(a: &serde_norway::Value, b: &serde_norway::Value) -> bool {
     use serde_norway::Value as Y;
     match (a, b) {
         (Y::Number(x), Y::Number(y)) => x == y || x.as_f64() == y.as_f64(),
+        // A whole number the document writes is the text of its digits (issue
+        // #594), and a number it writes as text (`+5`) is that number.
+        (Y::Number(wanted), Y::String(held)) => !wanted.is_f64() && wanted.to_string() == *held,
+        (Y::String(wanted), Y::Number(held)) => {
+            number_from_text(wanted).is_some_and(|wanted| wanted.as_f64() == held.as_f64())
+        }
         (Y::Sequence(x), Y::Sequence(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(x, y)| yaml_equal(x, y))
         }
@@ -4176,5 +4212,236 @@ mod tests {
         let mut plan = FieldPlan::default();
         plan.set_description(DescriptionEffect::Unchanged, &current);
         assert!(plan.changes.is_empty());
+    }
+
+    // ── values as written (issues #593 and #594) ──────────────
+
+    /// An issue holding text that reads like numbers and booleans, and a
+    /// number, with an edit screen that offers those fields.
+    async fn plan_spellings(server: &MockServer, frontmatter: &str) -> Result<FieldPlan> {
+        let textfield = "com.atlassian.jira.plugin.system.customfieldtypes:textfield";
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "customfield_1": {"name": "Points", "schema": {"type": "number"}},
+                    "customfield_10": {"name": "Code",
+                        "schema": {"type": "string", "custom": textfield}},
+                    "customfield_11": {"name": "Tags",
+                        "schema": {"type": "array", "items": "string"}},
+                    "fixVersions": {"name": "Fix versions",
+                        "schema": {"type": "array", "items": "version"},
+                        "allowedValues": [{"id": "16", "name": "16"}]}
+                }
+            })))
+            .mount(server)
+            .await;
+        let mut current = issue();
+        current.custom_fields = vec![
+            custom("customfield_1", "Points", serde_json::json!(5.0)),
+            custom("customfield_10", "Code", serde_json::json!("16")),
+            custom(
+                "customfield_11",
+                "Tags",
+                serde_json::json!(["2024", "true"]),
+            ),
+            custom(
+                "fixVersions",
+                "Fix versions",
+                serde_json::json!([named("version", "16", "16", false)]),
+            ),
+        ];
+        let document = document(&format!("summary: Old summary\n{frontmatter}"), "Body\n");
+        plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&document, server),
+            &current,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_whole_number_written_for_text_is_not_sent() {
+        let server = MockServer::start().await;
+        let plan = plan_spellings(
+            &server,
+            "custom_fields:\n  Code: 16\n  Tags: [2024, 'true']\n  Points: +5\n",
+        )
+        .await
+        .unwrap();
+        // `Tags` and `Code` hold what is written; `+5` is the number held.
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_changed_whole_number_for_a_text_field_is_sent_as_text() {
+        let server = MockServer::start().await;
+        let plan = plan_spellings(&server, "custom_fields:\n  Code: 2024\n  Points: 7\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.fields,
+            BTreeMap::from([
+                ("customfield_1".to_string(), serde_json::json!(7)),
+                ("customfield_10".to_string(), serde_json::json!("2024")),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_value_read_by_value_is_a_change_to_what_was_written() {
+        // The issue holds what YAML reads each spelling as, or the same text
+        // in another case. The emptied `labels:` takes the other parse.
+        for (frontmatter, id, sent) in [
+            (
+                "custom_fields:\n  Code: 0x10\n",
+                "customfield_10",
+                serde_json::json!("0x10"),
+            ),
+            (
+                "labels:\ncustom_fields:\n  Code: +16\n",
+                "customfield_10",
+                serde_json::json!("+16"),
+            ),
+            (
+                "custom_fields:\n  Tags:\n  - 2024\n  - True\n",
+                "customfield_11",
+                serde_json::json!(["2024", "True"]),
+            ),
+            (
+                "custom_fields:\n  Tags: '[0x7E8, true]'\n",
+                "customfield_11",
+                serde_json::json!(["0x7E8", "true"]),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let plan = plan_spellings(&server, frontmatter).await.unwrap();
+            assert_eq!(plan.fields[id], sent, "{frontmatter}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_value_read_by_value_selects_nothing_else() {
+        for (frontmatter, refusal) in [
+            (
+                "custom_fields:\n  Fix versions: [0x10]\n",
+                "takes one of its versions",
+            ),
+            (
+                "custom_fields:\n  Fix versions: [{name: 0x10}]\n",
+                "takes one of its versions",
+            ),
+            ("custom_fields:\n  Points: 0x10\n", "got '0x10'"),
+        ] {
+            let server = MockServer::start().await;
+            let err = plan_spellings(&server, frontmatter).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(refusal), "{frontmatter}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_emptied_custom_fields_key_still_parses() {
+        let doc = document("summary: 0x10\ncustom_fields:\n", "Body\n");
+        assert_eq!(doc.frontmatter.summary, "0x10");
+        assert!(doc.frontmatter.custom_fields.is_empty());
+    }
+
+    // ── two values for one field (issue #599) ─────────────────
+
+    const NOTES_SECTION: &str =
+        "Body\n\n---\n<!-- field: Notes (customfield_3) -->\n\nSome notes\n";
+
+    #[tokio::test]
+    async fn a_document_naming_one_field_twice_is_refused() {
+        // The issue holds 8 points: an entry that matches it counts too, as
+        // the other would be sent in its place.
+        for (custom_fields, body, first, second, field) in [
+            (
+                "  Points: 5\n  customfield_1: 6\n",
+                "Body\n",
+                "`Points`",
+                "`customfield_1`",
+                "'Points' (customfield_1)",
+            ),
+            (
+                "  Points: 8\n  customfield_1: 5\n",
+                "Body\n",
+                "`Points`",
+                "`customfield_1`",
+                "'Points' (customfield_1)",
+            ),
+            (
+                "  Points: 5\n  customfield_1: 8\n",
+                "Body\n",
+                "`Points`",
+                "`customfield_1`",
+                "'Points' (customfield_1)",
+            ),
+            (
+                "  customfield_3: Other notes\n",
+                NOTES_SECTION,
+                "`customfield_3`",
+                "the body section `Notes`",
+                "'Notes' (customfield_3)",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_editmeta(&server).await;
+            let doc = document(
+                &format!("summary: Old summary\ncustom_fields:\n{custom_fields}"),
+                body,
+            );
+            let err = plan(&server, &doc).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("{first} and {second} both set field {field}; give it only once")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_value_replaces_both_of_a_documents_entries() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document(
+            "summary: Old summary\ncustom_fields:\n  Points: 5\n  customfield_1: 6\n",
+            "Body\n",
+        );
+        let explicit = BTreeMap::from([("customfield_1".to_string(), serde_json::json!(13))]);
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &issue(),
+            &explicit,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.fields["customfield_1"], serde_json::json!(13));
+        for name in ["`Points`", "`customfield_1`"] {
+            assert!(
+                plan.warnings.iter().any(|w| w.contains(name)),
+                "{:?}",
+                plan.warnings
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn two_entries_that_match_the_issue_send_nothing() {
+        let server = MockServer::start().await;
+        let doc = document(
+            "summary: Old summary\ncustom_fields:\n  Points: 8\n  customfield_1: 8\n",
+            "Body\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(request_paths(&server).await.is_empty());
     }
 }

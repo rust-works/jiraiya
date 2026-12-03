@@ -282,6 +282,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_field_given_twice_is_refused_before_anything_is_created() {
+        // Issue #599.
+        let server = MockServer::start().await;
+        let mut screen = crate::test_support::typed_values_screen();
+        screen["summary"] = serde_json::json!({"name": "Summary", "schema": {"type": "string"}});
+        crate::test_support::mount_create_screen(&server, "PROJ", "Task", screen).await;
+        mount_plain_clone(&server, 201, 201).await;
+
+        let err = jira_clone_yaml(
+            &client(&server),
+            &params(serde_json::json!({
+                "key": "PROJ-1", "custom_fields": {"Points": 5, "customfield_1": 8}
+            })),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            format!("{err:#}")
+                .contains("`Points` and `customfield_1` both set field 'Points' (customfield_1)"),
+            "{err:#}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.iter().all(|r| r.method.as_str() == "GET"),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_clone_returns_the_report_with_its_failures() {
         let server = MockServer::start().await;
         mount_plain_clone(&server, 201, 404).await;
