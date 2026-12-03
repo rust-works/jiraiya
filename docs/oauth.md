@@ -11,10 +11,10 @@ app of its own: you register one once (about five minutes) and tell jiraiya its
 client ID and secret. Use an API token instead when you do not want that, or
 for Server and Data Center, which OAuth 2.0 (3LO) does not cover.
 
-> Parts of this page are written from Atlassian's documentation and published
-> API descriptions, not from a login against a real app. [What is not
-> verified](#what-is-not-verified) lists them, and the [manual
-> checklist](#checking-it-against-a-real-app) is how to settle them.
+> jiraiya's tests run against mock servers, and parts of this page are written
+> from Atlassian's documentation and published API descriptions. A login against
+> a real app has settled much of it; [what is not verified](#what-is-not-verified)
+> lists the rest.
 
 ## 1. Register the app
 
@@ -198,10 +198,11 @@ a new one or to log in.
 
 ### What OAuth cannot do
 
-- **Confluence attachment downloads.** `/wiki/download/...` is served by the site
-  itself, which does not take an OAuth token, so `confluence attachment download`
-  and the attachments of `confluence download` fail with a message that says so. Use
-  an API token for them. (Jira attachments work.)
+- **`/wiki/download/...` links.** The site serves them itself and does not take
+  an OAuth token, so a request for one fails with a message that says so. Against
+  a real site, Confluence gave attachments a REST download link instead, and
+  `confluence attachment download` and `confluence download --include-attachments`
+  worked. If one fails with that message, use an API token for it.
 - **Server and Data Center.** OAuth 2.0 (3LO) is Cloud only.
 - **Development information** (`jira dev`, the `jira_dev` tool). It is not
   supported with an OAuth login: it uses internal endpoints
@@ -292,9 +293,10 @@ The default set leaves one out:
 - `manage:confluence-configuration`, a global-settings administrator scope, used
   only by `GET /wiki/rest/api/settings/systemInfo`. jiraiya reads the site's time
   zone there to check that a blog post's title is free on the day it is created
-  or published. Without the scope the command goes on, and says the title was
-  not checked; Confluence itself refuses a new post whose title is taken that
-  day. Renaming or restoring a blog post does not need it.
+  or published. Without the scope the command goes on without the check, which
+  `blog publish` and a `--dry-run` say and a plain `blog create` does not;
+  Confluence itself refuses a new post whose title is taken. Renaming or
+  restoring a blog post does not need it.
 
 To have the check, add the scope to the app under **Permissions** and name it
 with `--scope`, along with every other scope you want. `jiraiya auth status`
@@ -327,30 +329,28 @@ automatically.
 
 ## What is not verified
 
-The code was written against mock servers, not a real app. These are the facts it
-depends on that no test here can settle:
+The tests run against mock servers. By hand, against a real app and a test site,
+these worked: classic and granular scopes together in one app and one
+authorization request, `http://localhost:8976/callback` as the callback URL, the
+default set of scopes in one authorization URL, the Confluence gateway keeping
+`/wiki` in `/ex/confluence/{cloud ID}/wiki/...`, following the next-page links of
+a Confluence search, refreshing an expired access token, reads of Jira, Jira
+Software and Confluence, and a sample of writes (pages, blog posts, comments,
+labels, attachments, folders, transitions, watchers, sprints and versions).
 
-- Whether **one app and one authorization request may hold classic and granular
-  scopes together**. The table needs both: classic scopes for Jira platform and
-  Confluence v1, granular ones for Jira Software and Confluence v2. If Atlassian
-  refuses the mix, ask for one product's scopes at a time with `--scope`, in
-  separate profiles.
-- Whether the published descriptions **match what the live gateway enforces**,
-  including the assumed rows above.
-- Whether the **Confluence gateway keeps `/wiki`** in
-  `/ex/confluence/{cloud ID}/wiki/...`, as the code assumes, and what a
-  `_links.next` in a response looks like there: relative to the site, or
-  through the gateway (`https://api.atlassian.com/ex/confluence/{cloud ID}/wiki/...`
-  or `/ex/...`). jiraiya handles all of them the same way: it keeps only the
-  path, drops any `/ex/<product>/<cloud ID>` prefix and appends the rest to the
-  site, which the client maps to the gateway again as it sends the request.
-- That **`http://localhost:<port>/callback` is accepted as a callback URL**, and
-  how Atlassian treats `[::1]`; the listener serves both `127.0.0.1` and `[::1]`.
+Not settled:
+
+- Whether the published descriptions **match what the live gateway enforces** for
+  the operations that were not tried, including the assumed rows above.
+- The form of `_links.next` in **Confluence REST v2** listings. jiraiya keeps
+  only the path of a next-page link, drops any `/ex/<product>/<cloud ID>` prefix
+  and appends the rest to the site, which the client maps to the gateway again as
+  it sends the request.
+- How Atlassian treats `[::1]`; the listener serves both `127.0.0.1` and `[::1]`.
 - The **revocation endpoint**: `jiraiya logout` posts to
   `https://auth.atlassian.com/oauth/revoke`, which Atlassian does not document.
   A refusal is reported and the login is removed from the machine anyway.
   Revoke it at <https://id.atlassian.com/manage-profile/apps> to be sure.
-- That a **42-scope authorization URL** is accepted (it is about 1.5 KB).
 - Whether an app that is not shared may be authorized by accounts other than its
   owner (the console's **Distribution** page).
 - **PKCE** is not used. Atlassian does not document it for 3LO, and the app is a
@@ -372,8 +372,7 @@ With an app registered as above and a test site:
 4. Set `ATLASSIAN_OAUTH_EXPIRES_AT` in `settings.json` to a past time and run
    `jira read KEY-1`: it succeeds, `ATLASSIAN_OAUTH_REFRESH_TOKEN` has changed,
    and the file is still `0600`.
-5. Download a Jira attachment (works) and a Confluence one (fails with the
-   message that OAuth does not support it yet).
+5. Download a Jira attachment and a Confluence one; both work.
 6. `jiraiya logout`, then confirm the app no longer appears under
    <https://id.atlassian.com/manage-profile/apps>, or that a refresh with the old token fails.
 7. Repeat with `--scope read:jira-work offline_access` and `jira create ...`:

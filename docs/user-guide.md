@@ -374,7 +374,7 @@ jiraiya auth logout
   secret of. The tokens are kept in `settings.json` and refreshed on their own.
   It takes `--site`, `--scope`, `--port`, `--timeout` and `--no-browser`; see
   [signing in with OAuth](oauth.md) for the app, the scopes and what OAuth
-  cannot do (Confluence attachment downloads, Server and Data Center).
+  cannot do (`jira dev`, Server and Data Center).
 - **`status`** calls the current-user endpoint of the chosen service with the
   credentials in effect, and fails if they are not accepted. For an OAuth login
   it first shows the site, the scopes, when the access token expires and whether

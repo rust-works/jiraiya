@@ -21,9 +21,8 @@ const ROUTES: &[Route] = &[
     Route {
         prefix: "/wiki/download/",
         target: Target::Unsupported(
-            "Confluence attachment downloads (/wiki/download/...) are served by the site \
-             itself, which does not accept an OAuth token, so they are not supported with OAuth \
-             yet; use an API token (`jiraiya auth login`) to download attachments",
+            "Confluence `/wiki/download/...` links are served by the site itself, which does \
+             not accept an OAuth token; use an API token (`jiraiya auth login`) for this one",
         ),
     },
     Route {
@@ -326,12 +325,12 @@ mod tests {
     }
 
     #[test]
-    fn confluence_attachment_downloads_say_oauth_does_not_support_them_yet() {
+    fn confluence_download_links_say_oauth_cannot_fetch_them() {
         let message = refused(&format!(
             "{SITE}/wiki/download/attachments/123/a.png?version=1"
         ));
         assert!(
-            message.contains("not supported with OAuth yet"),
+            message.contains("does not accept an OAuth token"),
             "{message}"
         );
         assert!(message.contains("jiraiya auth login"), "{message}");

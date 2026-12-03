@@ -373,7 +373,7 @@ mod tests {
             .send(&Method::GET, &url, hop)
             .await
             .unwrap_err();
-        assert!(format!("{error:#}").contains("not supported with OAuth"));
+        assert!(format!("{error:#}").contains("does not accept an OAuth token"));
         assert!(fx.gateway.received_requests().await.unwrap().is_empty());
     }
 

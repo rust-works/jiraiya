@@ -109,7 +109,7 @@ To sign in with your browser instead, register an OAuth app once (about five
 minutes) and run `jiraiya login`; `jiraiya logout` signs out. The tokens are
 kept in `settings.json` and refreshed on their own, and the MCP server uses them
 too. See [docs/oauth.md](docs/oauth.md) for the app, the scopes it needs and what
-OAuth cannot do (Confluence attachment downloads, Server and Data Center).
+OAuth cannot do (`jira dev`, Server and Data Center).
 
 ### Server and Data Center (personal access tokens)
 

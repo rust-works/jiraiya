@@ -22048,12 +22048,12 @@ mod oauth_tests {
     }
 
     #[tokio::test]
-    async fn a_confluence_attachment_download_says_oauth_does_not_support_it_yet() {
+    async fn a_confluence_download_link_says_oauth_cannot_fetch_it() {
         let fx = Fixture::new().await;
         let url = format!("{}/wiki/download/attachments/1/x.txt", fx.site());
         let error = fx.client().get_bytes(&url).await.unwrap_err();
         assert!(
-            format!("{error:#}").contains("not supported with OAuth"),
+            format!("{error:#}").contains("does not accept an OAuth token"),
             "{error:#}"
         );
         assert!(fx.gateway.received_requests().await.unwrap().is_empty());
