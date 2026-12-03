@@ -649,12 +649,32 @@ text. A number field takes a decimal as a number. The other frontmatter keys,
 `labels:` among them, read as written
 ([above](#jira-frontmatter-fields)).
 
-Some other unquoted spellings are still read by value in `custom_fields:` and
-in lists written as text, so quote them too. `0x10`, `0o17`, `0b11` and `+5`
-are the whole numbers 16, 15, 3 and 5. In options, labels and other lists of
-strings, `True` is `true`; a component or version, or a mapping's `name` or
-`id`, refuses an unquoted `True` or `false`. A read quotes all of these, so its
-values write back as they are.
+A whole number stands for its digits wherever text or a name is taken: a text
+field is sent `Code: 2024` as `"2024"` (Jira refuses a number there), and an
+issue that holds the text `2024` is not written to.
+
+In `custom_fields:`, and in a list or mapping written as text, a whole number or
+boolean that YAML would read as something else than what is written is kept as
+written: `0x10` is the text `0x10`, not 16, and so are `0o17`, `0b11`, `+5`,
+`-0`, `True` and `FALSE`. A component, version, option or label is looked for,
+or sent, under that name. A number field takes `+5` as 5, and refuses `0x10`, as
+it does for `--set-field "Story Points=0x10"`. A raw ADF document is read as
+YAML throughout.
+
+Unquoted `true` and `false` are written as they read, and stay booleans:
+options, labels and other lists of strings take them as that text, a component
+or version, or a mapping's `name` or `id`, refuses them, and Jira refuses one
+for a text field. Quote them where text is meant.
+
+### Naming Each Field Once
+
+A field can be given by its display name or by its ID, but only once. Two
+entries, or an entry and a body section, that name one field are refused before
+anything is sent, with both named: in a document, in `--set-field` values and in
+the MCP field maps. On a write this includes an entry that matches the issue,
+since the other would be sent in its place. An explicit value (below) replaces
+every document value of its field, and two document values that both match the
+issue send nothing.
 
 ### Setting User Fields
 
@@ -924,7 +944,9 @@ An empty value is the same as an absent one. A document read with
 `custom_fields` entry or body section whose field is not on the create screen, or
 whose type a document cannot express (attachments, comments and similar), or a
 user named without an account ID, is skipped with a warning, as is a `parent` the create screen does not have. A
-name that is no field's is an error, as are two entries setting one field.
+name that is no field's is an error, as are two values for one field
+([above](#naming-each-field-once)); an empty `custom_fields` entry is no value
+on a create.
 `--set-field` values (and the `custom_fields` parameter without a document) are
 explicit: they must apply, and take precedence over the document, as on a write.
 Each document value one replaces (a `custom_fields` entry, body section or
