@@ -1050,6 +1050,12 @@ edited part is written back as it was read. Inline-comment `annotation` marks,
 extensions and macros, `localId`s, and nodes JFM cannot hold keep their exact
 ADF, which a read, edit and write of the whole document cannot promise.
 
+An edit that leaves the body as it is sends nothing. The edited body is compared
+with the one read as ADF, as for [Unchanged Writes](#unchanged-writes), and none
+of the checks of what a write would lose are made. The CLI prints `No changes
+detected`; the MCP tools reply `updated: false` and `unchanged: true`.
+`--version` (`version`) and the refusal of trashed content still apply.
+
 A **section** is a heading and the blocks that follow it in the same container,
 up to the next heading of the same or a higher level there, or the end of the
 container. The container is the body itself, a layout column, an expand, a

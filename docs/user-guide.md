@@ -1828,6 +1828,8 @@ jiraiya confluence patch 12345678 install.md --section Install --version 7
   refused, as `write` refuses it, unless `--overwrite-editor-draft` is given.
 - `--dry-run` shows the section or matches the edit applies to, the version it
   would write, and the change as a diff of the JFM.
+- An edit that leaves the body as it is, such as text replaced by itself,
+  sends nothing and says `No changes detected`. `jira patch` does the same.
 
 The MCP tools are `confluence_patch`, `confluence_blog_patch` and `jira_patch`
 (see [Section edits](mcp.md#section-edits-_patch-tools)).

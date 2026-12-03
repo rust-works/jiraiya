@@ -859,7 +859,10 @@ inline-comment highlights, macros, `localId`s, and nodes JFM cannot spell.
 The reply is YAML: `edit` (what was done), `target` (the heading, its level,
 its container and the blocks, or the matches), `matches`, `version` (the
 version written, for Confluence) and `diff`, a unified diff of the JFM. With
-`dry_run: true`, nothing is written and `updated` is `false`.
+`dry_run: true`, nothing is written and `updated` is `false`. An edit that
+leaves the body as it is, such as text replaced by itself, sends nothing: the
+reply has `updated: false` and `unchanged: true`, and `version` is the current
+one.
 
 A Confluence edit is written only if the page or blog post is still at the
 version it was read at; `version` also refuses one that has moved on from the

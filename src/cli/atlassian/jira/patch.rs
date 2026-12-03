@@ -108,6 +108,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_find_that_changes_nothing_sends_nothing() {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_issue(&server).await;
+        for dry_run in [false, true] {
+            let mut cmd = command();
+            cmd.args.replace = Some("Call".to_string());
+            cmd.args.dry_run = dry_run;
+            cmd.dispatch(|| AtlassianClient::new(&server.uri(), "u@t.com", "token"))
+                .await
+                .unwrap();
+        }
+        assert!(put_bodies(&server).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_personal_access_token_is_refused_before_any_request() {
         let server = wiremock::MockServer::start().await;
         let err = command()
