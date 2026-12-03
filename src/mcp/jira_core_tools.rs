@@ -1009,7 +1009,7 @@ async fn run_jira_bulk_create(
     fail_fast: bool,
 ) -> Result<String> {
     let report = run_bulk_create(client, issues, links, fail_fast).await;
-    TaskCall::current().record_if_cancelled(|| report.progress(issues.len(), links.len()));
+    TaskCall::current().record(report.progress(issues.len(), links.len()));
     yaml_result(&report)
 }
 

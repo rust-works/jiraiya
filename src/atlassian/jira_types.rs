@@ -1299,8 +1299,8 @@ pub struct AgileIssueResults {
 }
 
 impl AgileIssueResults {
-    /// How many issues were moved or ranked, and which were not, in one line:
-    /// the record of a call cancelled during its last request.
+    /// How many issues were moved or ranked, and which were not and why, in
+    /// one line: the record of a call cancelled during its last request.
     #[must_use]
     pub fn progress(&self) -> String {
         let mut progress = format!(
@@ -1308,11 +1308,17 @@ impl AgileIssueResults {
             self.succeeded,
             self.issues.len()
         );
-        let failed: Vec<&str> = self
+        let failed: Vec<String> = self
             .issues
             .iter()
             .filter(|r| !r.ok)
-            .map(|r| r.issue.as_str())
+            .map(|r| {
+                if r.errors.is_empty() {
+                    r.issue.clone()
+                } else {
+                    format!("{} ({})", r.issue, r.errors.join(", "))
+                }
+            })
             .collect();
         if !failed.is_empty() {
             progress.push_str(&format!("; failed: {}", failed.join(", ")));

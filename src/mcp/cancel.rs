@@ -265,7 +265,7 @@ impl TaskCall {
     /// `site` (Jira or Confluence) carries on with and `status_tool` reads,
     /// and returns the result's `failure` saying so.
     pub fn stopped_waiting(&self, site: &str, status_tool: &str, task_id: &str) -> String {
-        self.set_note(format!(
+        self.record(format!(
             "stopped waiting for task {task_id}, which continues on {site}"
         ));
         format!(
@@ -274,22 +274,17 @@ impl TaskCall {
         )
     }
 
-    /// Records, on a cancelled call, `done`: what a change of several
-    /// requests did with them (rust-works/jiraiya#582). The change has
-    /// stopped between two of them if the cancel came in time, or else sent
-    /// them all; either way the response, which says so, is dropped.
-    pub fn record_if_cancelled(&self, done: impl FnOnce() -> String) {
-        if self.ct.is_cancelled() {
-            self.set_note(done());
-        }
+    /// Notes `done`, what the call did, for the request log should the call be
+    /// cancelled: rmcp then drops the response, which says it. A change of
+    /// several requests notes it once it has sent its last
+    /// (rust-works/jiraiya#582). The token is not asked here, since a cancel
+    /// can still arrive before the call is recorded.
+    pub fn record(&self, done: String) {
+        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = Some(done);
     }
 
-    fn set_note(&self, note: String) {
-        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = Some(note);
-    }
-
-    /// What [`Self::stopped_waiting`] or [`Self::record_if_cancelled`]
-    /// recorded, if either did.
+    /// What [`Self::stopped_waiting`] or [`Self::record`] noted, if either
+    /// did.
     pub fn note(&self) -> Option<String> {
         self.note
             .lock()
@@ -504,16 +499,12 @@ mod tests {
         );
     }
 
-    /// rust-works/jiraiya#582: only a cancelled call's record needs to say
-    /// what it did.
+    /// rust-works/jiraiya#582: a cancel can arrive after a change has noted
+    /// what it did, and before the call is recorded.
     #[test]
-    fn what_a_change_did_is_recorded_only_on_a_cancelled_call() {
-        let ct = CancellationToken::new();
-        let call = TaskCall::with_token(ct.clone());
-        call.record_if_cancelled(|| "done".to_string());
-        assert_eq!(call.note(), None);
-        ct.cancel();
-        call.record_if_cancelled(|| "done".to_string());
+    fn what_a_change_did_is_noted_before_any_cancel() {
+        let call = TaskCall::default();
+        call.record("done".to_string());
         assert_eq!(call.note(), Some("done".to_string()));
     }
 
