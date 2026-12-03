@@ -128,20 +128,26 @@ emoji, and letters that look like other letters are left as they are.
 
 This covers `-o table` and the other views read on screen, `-o plain`,
 confirmation questions, dry runs, progress, warning and error messages, logs on
-stderr and `jiraiya log --format oneline`.
+stderr, `download.log`, the names of downloaded attachments and
+`jiraiya log --format oneline`.
 
-Data is left as it is, so that what you save or pipe is what the site holds:
+Data is left as it is, so that what you save or pipe is what the site holds. By
+output:
 
-| Output                                                   | Control characters                                                    |
-|----------------------------------------------------------|-----------------------------------------------------------------------|
-| `-o json` and `jsonl`                                    | C0 escaped as JSON requires; DEL, C1 and bidirectional controls as-is |
-| `-o yaml` and `yamls`, and the YAML that writes report   | Escaped by YAML, except the bidirectional controls                    |
-| `-o csv`                                                 | Removed, except tab, CR and LF; bidirectional controls kept           |
-| JFM and ADF from `read`, `template read` and `convert`   | As-is, on screen as in a file                                         |
-| Downloaded files and their names, `manifest.json`        | As-is                                                                 |
-| `download.log` and the request log file                  | As-is                                                                 |
-| `jiraiya log --format json` and `full`                   | As `-o json`                                                          |
-| MCP tool results and resources                           | As-is: they go to a program, not a terminal                           |
+| Output                                                    | Control characters                                                    |
+|-----------------------------------------------------------|-----------------------------------------------------------------------|
+| `-o json` and `jsonl`                                     | C0 escaped as JSON requires; DEL, C1 and bidirectional controls as-is |
+| `-o yaml` and `yamls`, and the YAML that writes report    | Escaped by YAML, except the bidirectional controls                    |
+| `-o csv`                                                  | Removed, except tab, CR and LF; bidirectional controls kept           |
+| JFM, ADF and storage format into a pipe or `--out-file`   | As-is                                                                 |
+| JFM and storage format printed on a terminal              | Removed, as in text read on screen, with a warning on stderr          |
+| ADF printed on a terminal                                 | As in a dry run: `\u` escapes, so it is the same JSON                 |
+| Content of downloaded files, `manifest.json`, `meta.json` | As-is                                                                 |
+| Names jiraiya gives downloaded attachments                | Removed, with the bidirectional controls; tab and line breaks spaced  |
+| `download.log`                                            | Removed, with the bidirectional controls; each entry on one line      |
+| The request log file                                      | As-is                                                                 |
+| `jiraiya log --format json` and `full`                    | As `-o json`                                                          |
+| MCP tool results and resources                            | As-is: they go to a program, not a terminal                           |
 
 Two MCP results share their wording with the command line, so they are sanitised
 too: the short name a dry run gives the target of a delete or removal, such as
@@ -152,10 +158,14 @@ characters as `\u` escapes rather than leaving them out, so it is still the JSON
 that would be sent. In a view of labelled lines, such as `jira version show`, the
 later lines of a long value are indented under it.
 
-`jiraiya jira read` and `jiraiya confluence read` therefore print a document with
-whatever it holds. For content you do not trust, save it with `--out-file` and
-open it in an editor, or read a page [as it shows](#reading-a-page-as-it-shows),
-which has them removed.
+A document, from `jira read`, `confluence read`, `blog read`, `template read` or
+`convert`, is data into a pipe or a file and text to read on a terminal. Saved
+with `--out-file`, redirected or piped, it holds exactly what the site holds, so
+writing it back changes nothing. Printed on a terminal, ADF is the same JSON with
+DEL, C1 and bidirectional characters as `\u` escapes, while JFM and storage
+format have the characters removed and a warning on stderr says how many. A copy
+taken from the screen then lacks them, so save or pipe a document you mean to
+write back.
 
 ### Keys, IDs and URLs
 
@@ -1506,7 +1516,9 @@ anything.
 `download` and `images` write to the current directory unless `--output-dir` is
 given. They never replace a file: if any destination exists, nothing is
 downloaded, unless `--overwrite` is passed. Attachments that share a name are
-each saved, with the attachment ID in the file name.
+each saved, with the attachment ID in the file name. A name is the final path
+component of the attachment's name, without
+[control and bidirectional characters](#text-from-the-site-in-your-terminal).
 
 ### Users
 
@@ -2642,8 +2654,9 @@ jiraiya confluence attachment delete att98765                  # to the trash
   renames it, and its comment (shown as the description) unless `--comment`
   gives another; `--comment ""` clears it. It also takes `--minor-edit`.
 - `download` writes to the attachment's name in the current directory, or to
-  `--out-file` (a directory keeps the name). It replaces a file only with
-  `--overwrite`.
+  `--out-file` (a directory keeps the name). The name loses its
+  [control and bidirectional characters](#text-from-the-site-in-your-terminal).
+  It replaces a file only with `--overwrite`.
 - `delete` moves an attachment to the trash. One that is already there is
   refused, with nothing deleted, by `--dry-run`, the question and `--force`
   alike. `delete --purge` permanently removes an attachment that is already in
