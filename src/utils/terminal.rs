@@ -13,9 +13,12 @@
 //!   direction without them.
 //!
 //! Data is not text to read, so it is left as it is: `json`, `yaml` and
-//! `jsonl` output, JFM and ADF, downloaded files and MCP results (but for the
-//! wording they share with the CLI). `csv`, which is data too, has the listing
-//! renderer's own rule.
+//! `jsonl` output, JFM and ADF, the content of downloaded files and MCP results
+//! (but for the wording they share with the CLI). `csv`, which is data too, has
+//! the listing renderer's own rule.
+//!
+//! The name of a downloaded file and a line of `download.log` are read too, so
+//! they go through [`line()`] (rust-works/jiraiya#587).
 //!
 //! The CLI prints through the `safe_*!` macros defined here, which pass the
 //! whole formatted text through [`block`]. A value that belongs on one line
@@ -359,16 +362,6 @@ mod tests {
             "cli/atlassian/jira/bulk.rs",
             "serde_norway::to_string(&report)",
             "YAML data",
-        ),
-        (
-            "cli/atlassian/confluence/download.rs",
-            "buf,",
-            "download.log, a file",
-        ),
-        (
-            "cli/atlassian/confluence/download.rs",
-            "incomplete,",
-            "download.log, a file",
         ),
         (
             "cli/atlassian/confluence/download.rs",

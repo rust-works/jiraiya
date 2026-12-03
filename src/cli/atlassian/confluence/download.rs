@@ -27,7 +27,7 @@ use crate::cli::atlassian::pasted_url;
 use crate::request_log;
 use crate::utils::download::{holds_a_file, replace_file, unwritten_destination};
 use crate::utils::path::{attachment_destinations, id_component};
-use crate::utils::terminal::{self, safe_eprintln};
+use crate::utils::terminal::{self, safe_eprintln, safe_write, safe_writeln};
 
 /// Behavior when a file already exists at the download target.
 #[derive(Clone, Debug, Default, ValueEnum)]
@@ -1368,7 +1368,7 @@ fn write_manifest(output_dir: &Path, manifest: &BTreeMap<String, ManifestEntry>)
         .with_context(|| format!("Failed to write {}", path.display()))
 }
 
-/// Appends a run block to the download log.
+/// Appends a run block to the download log, one line for each entry.
 fn write_log(
     output_dir: &Path,
     timestamp: &str,
@@ -1380,17 +1380,16 @@ fn write_log(
     let path = output_dir.join("download.log");
 
     let mut buf = String::new();
-    let _ = writeln!(buf, "\n=== {timestamp} ===");
+    let _ = safe_writeln!(buf, "\n=== {timestamp} ===");
     for entry in entries {
-        if entry.detail.is_empty() {
-            let _ = writeln!(buf, "[{}]  {}  {}", entry.action, entry.id, entry.path);
-        } else {
-            let _ = writeln!(
-                buf,
-                "[{}]  {}  {}  ({})",
-                entry.action, entry.id, entry.path, entry.detail
-            );
+        let mut text = format!("[{}]  {}  {}", entry.action, entry.id, entry.path);
+        if !entry.detail.is_empty() {
+            text.push_str(&format!("  ({})", entry.detail));
         }
+        // A path or an error can hold text from the site, which must not add
+        // a line of its own or act on a terminal that shows the log
+        // (rust-works/jiraiya#587).
+        let _ = safe_writeln!(buf, "{}", terminal::line(&text));
     }
     let downloaded = stats.downloaded.load(Ordering::Relaxed);
     let clobbered = stats.clobbered.load(Ordering::Relaxed);
@@ -1400,14 +1399,14 @@ fn write_log(
     let attachments_failed = stats.attachments_failed.load(Ordering::Relaxed);
     let mut incomplete = String::new();
     if attachments_failed > 0 {
-        let _ = write!(incomplete, ", {attachments_failed} attachment failures");
+        let _ = safe_write!(incomplete, ", {attachments_failed} attachment failures");
     }
     if unlisted > 0 {
-        let _ = write!(incomplete, ", {unlisted} children not listed");
+        let _ = safe_write!(incomplete, ", {unlisted} children not listed");
     }
     // A cancelled run lists only what finished before it stopped.
     let outcome = if cancelled { "cancelled" } else { "done" };
-    let _ = writeln!(
+    let _ = safe_writeln!(
         buf,
         "=== {outcome}: {downloaded} downloaded, {clobbered} clobbered, {skipped} skipped, {failed} failed{incomplete} ==="
     );
@@ -1705,6 +1704,34 @@ mod tests {
         // The second run was cancelled, and its summary says so.
         assert!(content.contains("=== done: 0 downloaded"), "{content}");
         assert!(content.contains("=== cancelled: 0 downloaded"), "{content}");
+    }
+
+    #[test]
+    fn write_log_writes_one_safe_line_for_each_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = vec![
+            LogEntry {
+                action: "attachment-failed".to_string(),
+                id: "att\u{1b}[2J-1".to_string(),
+                path: "a\u{202e}b.txt".to_string(),
+                detail: "HTTP 500\r\n[downloaded]  999  forged\u{7}\u{9b}".to_string(),
+            },
+            LogEntry {
+                action: "moved".to_string(),
+                id: "12345".to_string(),
+                path: "new/index.md".to_string(),
+                detail: String::new(),
+            },
+        ];
+        write_log(dir.path(), "run", &entries, &DownloadStats::new(), false);
+        let content = std::fs::read_to_string(dir.path().join("download.log")).unwrap();
+        assert_eq!(
+            content,
+            "\n=== run ===\n\
+             [attachment-failed]  att[2J-1  ab.txt  (HTTP 500 [downloaded]  999  forged)\n\
+             [moved]  12345  new/index.md\n\
+             === done: 0 downloaded, 0 clobbered, 0 skipped, 0 failed ===\n"
+        );
     }
 
     // ── backup_file ────────────────────────────────────────────────
@@ -3173,6 +3200,83 @@ mod tests {
         }
         let log = std::fs::read_to_string(at("download.log")).unwrap();
         assert!(log.contains("[missing]  12345"), "{log}");
+    }
+
+    /// Titles and error text from the site make safe file names and log
+    /// lines, and names that then collide are told apart
+    /// (rust-works/jiraiya#587).
+    #[tokio::test]
+    async fn hostile_attachment_titles_make_safe_file_names_and_log_lines() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        let attachment = |id: &str, title: &str| {
+            serde_json::json!({
+                "id": id,
+                "title": title,
+                "downloadLink": format!("/download/attachments/{id}")
+            })
+        };
+        mock_attachment_list(
+            &server,
+            "12345",
+            serde_json::json!({"results": [
+                attachment("att-1", "a\u{1b}[2J.txt"),
+                attachment("att-2", "a[2J\u{202e}.txt"),
+                attachment("att-3", "two\nlines\u{7}.bin"),
+                attachment("att-4", "gone\u{1b}.txt")
+            ]}),
+        )
+        .await;
+        for id in ["att-1", "att-2", "att-3"] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/download/attachments/{id}"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(id))
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/download/attachments/att-4"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(404)
+                    .set_body_string("no\u{1b}]0;title\u{7}\r\n[attachment]  forged"),
+            )
+            .mount(&server)
+            .await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let mut params = base_params(temp.path(), server.uri());
+        params.include_attachments = true;
+
+        run_download(&api, &params).await.unwrap_err();
+
+        let attachments = temp.path().join("12345-root-page/attachments");
+        let mut names: Vec<String> = std::fs::read_dir(&attachments)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a[2J-att-1.txt", "a[2J-att-2.txt", "two lines.bin"]);
+        for (name, body) in names.iter().zip(["att-1", "att-2", "att-3"]) {
+            let saved = std::fs::read_to_string(attachments.join(name)).unwrap();
+            assert_eq!(saved, body, "{name}");
+        }
+
+        let log = std::fs::read_to_string(temp.path().join("download.log")).unwrap();
+        let hidden: Vec<char> = log
+            .chars()
+            .filter(|c| terminal::is_removed_from_block(*c))
+            .collect();
+        assert!(hidden.is_empty(), "{hidden:?} in {log:?}");
+        assert!(
+            log.lines()
+                .all(|line| line.is_empty() || line.starts_with('[') || line.starts_with("===")),
+            "{log:?}"
+        );
+        assert!(!log.contains("\n[attachment]  forged"), "{log:?}");
+        assert!(log.contains("gone.txt"), "{log:?}");
+        assert!(log.contains("forged"), "{log:?}");
     }
 
     // ── blog posts ─────────────────────────────────────────────────
