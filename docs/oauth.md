@@ -272,9 +272,12 @@ depends on that no test here can settle:
 - Whether the published descriptions **match what the live gateway enforces**,
   including the assumed rows above.
 - Whether the **Confluence gateway keeps `/wiki`** in
-  `/ex/confluence/{cloud ID}/wiki/...`, as the code assumes, and whether a `_links.next`
-  in a response comes back relative to the site, to the gateway, or with `/ex/...`
-  in it (jiraiya accepts the first two and a URL on this login's own cloud ID).
+  `/ex/confluence/{cloud ID}/wiki/...`, as the code assumes, and what a
+  `_links.next` in a response looks like there: relative to the site, or
+  through the gateway (`https://api.atlassian.com/ex/confluence/{cloud ID}/wiki/...`
+  or `/ex/...`). jiraiya handles all of them the same way: it keeps only the
+  path, drops any `/ex/<product>/<cloud ID>` prefix and appends the rest to the
+  site, which the client maps to the gateway again as it sends the request.
 - That **`http://localhost:<port>/callback` is accepted as a callback URL**, and
   how Atlassian treats `[::1]`; the listener serves both `127.0.0.1` and `[::1]`.
 - The **revocation endpoint**: `jiraiya logout` posts to
