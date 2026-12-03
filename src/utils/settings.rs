@@ -2556,8 +2556,11 @@ mod tests {
             own.join(".jiraiya").join("settings.json")
         );
 
-        // The guard puts `HOME` back when it drops.
-        std::env::set_var("HOME", "/home/of-a-developer");
+        // The guard puts `HOME` back when it drops. The path must be absolute
+        // on every platform, which `/home/...` is not on Windows.
+        let developer = Path::new(env!("CARGO_MANIFEST_DIR")).join("home-of-a-developer");
+        assert!(developer.is_absolute(), "{developer:?}");
+        std::env::set_var("HOME", developer);
         let path = Settings::get_settings_path().unwrap();
         assert!(path.starts_with(std::env::temp_dir()), "{path:?}");
         assert!(!path.exists(), "{path:?}");
