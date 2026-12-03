@@ -657,8 +657,24 @@ Other long-running tools stop at the next safe point:
   Jira or Confluence: `jira_bulk_status` or `confluence_long_task_status`
   reads it. A call cancelled before the change was submitted submits nothing.
 
-Any other change to the site, `jira_bulk_create` among them, runs to its end,
-so that it is not left half made.
+A change made of several requests sends no request after the one in flight,
+which it waits for, so that what it did is known:
+
+| Tool                                                                       | Stops between                       |
+|----------------------------------------------------------------------------|-------------------------------------|
+| [`jira_bulk_create`](#bulk-create-jira_bulk_create)                        | issues and links                    |
+| `jira_clone`                                                               | clones, links and attachment copies |
+| `jira_sprint_add`, `jira_backlog_add`, `jira_board_add`, `jira_issue_rank` | batches of 50 issues                |
+| `confluence_label_add`                                                     | batches of 20 labels                |
+| `confluence_label_remove`                                                  | labels                              |
+
+Nothing is undone: what was made before the cancel stays, so a cancelled clone
+can lack some of its links, the `Cloners` one among them. Check the request log
+before retrying, or the retry may create issues a second time. A `jira_clone`
+cancelled while it still reads the original creates nothing. A request that
+jiraiya is retrying, after a rate limit for instance, counts as in flight.
+
+Any other change to the site runs to its end, so that it is not left half made.
 
 The MCP server library drops the response to a cancelled call, so the client
 never sees what it returned. When the client sends a `progressToken`, a call
@@ -666,7 +682,8 @@ that waits for a task first sends a progress notification naming the task's
 ID, so the client still has it after cancelling. The
 [request log](log.md) records a cancelled call with exit code 130 and what it
 left: for a wait, the task's ID; for a download, how many pages finished; for
-a read, that it stopped.
+a change of several requests, what it did and, if it stopped, how much it did
+not send; for a read, that it stopped.
 
 ### `profile` and `instance`
 
@@ -1142,7 +1159,9 @@ endpoint's create failed), and a `summary` (`issues_created`,
 `issues_failed`, `links_created`, `links_failed`, `stopped_early`).
 
 There is no rollback: Jira has no cross-call transaction. The report lists
-exactly what succeeded, so a retry can send only the remainder.
+exactly what succeeded, so a retry can send only the remainder. A
+[cancelled](#cancellation) call creates no further issue or link; since its
+report never reaches the client, read what it created in the request log.
 
 ### Bulk changes (`jira_move`, `jira_bulk_*`)
 
