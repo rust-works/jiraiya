@@ -2623,7 +2623,8 @@ escapes by hand.
 ### Backslash escapes
 
 In text, including that of a link or a `:span`, what a backslash means depends
-on what follows it:
+on what follows it. (Link text that starts with a bare `http://` or `https://`
+is the exception: all of it is taken as written, backslashes included.)
 
 | After the backslash                  | Read as                                     |
 |--------------------------------------|---------------------------------------------|
