@@ -749,15 +749,25 @@ pub(crate) fn load_credentials_from(
             .into());
         }
         // The login's cloud ID is the site it was made on: requests for
-        // another site would be sent to this one.
-        if let Some(configured) = scope.instance_url.as_deref() {
-            if configured.trim_end_matches('/') != instance_url.trim_end_matches('/') {
-                anyhow::bail!(
-                    "{instance_url} is not the site of the OAuth login ({configured}); a login \
-                     is for one site, so log in to the other with `jiraiya login --site`, in its \
-                     own profile if both are needed"
-                );
-            }
+        // another site would be sent to this one. So the site is the one
+        // recorded beside the cloud ID, never one from another layer.
+        let Some(site) = oauth_site(env) else {
+            anyhow::bail!(
+                "the OAuth login records no site for its cloud ID: {ATLASSIAN_INSTANCE_URL} is \
+                 not set where {} is (both in the process environment, or both in the same env \
+                 map of settings.json); set them together, unset an exported {}, or run \
+                 `jiraiya login`",
+                oauth::CLOUD_ID_VAR,
+                oauth::CLOUD_ID_VAR
+            );
+        };
+        let site = validate_instance_url(&site, allow_insecure_http)?;
+        if site != instance_url {
+            anyhow::bail!(
+                "{instance_url} is not the site of the OAuth login ({site}); a login is for one \
+                 site, so log in to the other with `jiraiya login --site`, in its own profile if \
+                 both are needed"
+            );
         }
         let auth = AtlassianAuth::OAuth(Box::new(login));
         auth.validate()?;
@@ -778,6 +788,13 @@ pub(crate) fn load_credentials_from(
     };
     auth.validate()?;
     Ok(AtlassianCredentials { instance_url, auth })
+}
+
+/// The site an OAuth login is for: [`ATLASSIAN_INSTANCE_URL`] as set where the
+/// login's cloud ID is, as written; `None` when that layer names none.
+fn oauth_site(env: &impl EnvSource) -> Option<String> {
+    env.var_beside(oauth::CLOUD_ID_VAR, ATLASSIAN_INSTANCE_URL)
+        .filter(|url| !url.trim().is_empty())
 }
 
 /// Names what [`load_credentials_from`] needs and `scope` lacks, each entry
@@ -882,10 +899,21 @@ pub struct OAuthStatus {
     pub access_token_expires: Option<String>,
     /// Whether a refresh token is present, so the login can be kept alive.
     pub has_refresh_token: bool,
+    /// Whether a site is recorded where the cloud ID is, without which the
+    /// login cannot be loaded.
+    #[serde(skip)]
+    site_recorded: bool,
     /// Why the tokens cannot be refreshed and written back, when they cannot:
     /// they come from the environment, or from a file, command or `_ENV`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<String>,
+}
+
+impl OAuthStatus {
+    /// Whether the login has a cloud ID and a site recorded with it.
+    fn has_site(&self) -> bool {
+        self.cloud_id.is_some() && self.site_recorded
+    }
 }
 
 /// Aggregate credential status across every known Atlassian scope.
@@ -1079,6 +1107,9 @@ fn configuration_state(scope: &AtlassianScopeStatus) -> ConfigurationState {
     let has_instance = scope.instance_url.is_some();
     if usize::from(has_token) + usize::from(has_pat) + usize::from(has_oauth) > 1 {
         ConfigurationState::Conflict
+    } else if has_oauth && !scope.oauth.as_ref().is_some_and(OAuthStatus::has_site) {
+        // No cloud ID, or none with a site: it cannot be loaded.
+        ConfigurationState::Incomplete
     } else if (has_pat || has_oauth || (has_token && has_email)) && has_instance {
         ConfigurationState::Configured
     } else if !has_email && !has_token && !has_pat && !has_oauth && !has_instance {
@@ -1163,6 +1194,7 @@ fn oauth_status(env: &impl EnvSource) -> OAuthStatus {
             .and_then(|value| value.trim().parse().ok())
             .map(oauth::format_expiry),
         has_refresh_token: secret_var_is_set(env, oauth::REFRESH_TOKEN_VAR),
+        site_recorded: oauth_site(env).is_some(),
         read_only: None,
     }
 }
@@ -3762,6 +3794,129 @@ mod tests {
         assert!(
             check_call_target_with(&stored, &MapEnv::new(), &target(None, Some(OAUTH_SITE)))
                 .is_ok()
+        );
+    }
+
+    /// A login as `jiraiya login` saves it: the site and the cloud ID together.
+    fn stored_login(site: &str) -> Settings {
+        settings(&format!(
+            r#"{{"env": {{"ATLASSIAN_INSTANCE_URL": "{site}",
+                         "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1",
+                         "ATLASSIAN_OAUTH_ACCESS_TOKEN": "{OAUTH_ACCESS}"}}}}"#
+        ))
+    }
+
+    fn load_error_of(stored: &Settings, raw: &MapEnv, call: &CallTarget) -> String {
+        format!(
+            "{:#}",
+            load_credentials_for_target(stored, raw, call).unwrap_err()
+        )
+    }
+
+    #[test]
+    fn an_exported_site_cannot_be_paired_with_a_stored_logins_cloud_id() {
+        let raw = MapEnv::new().with(ATLASSIAN_INSTANCE_URL, "https://other.atlassian.net");
+        let message = load_error_of(&stored_login(OAUTH_SITE), &raw, &CallTarget::default());
+        assert!(
+            message.contains("is not the site of the OAuth login"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn an_exported_cloud_id_cannot_be_paired_with_a_stored_site() {
+        let raw = MapEnv::new().with("ATLASSIAN_OAUTH_CLOUD_ID", "cloud-2");
+        let message = load_error_of(&stored_login(OAUTH_SITE), &raw, &CallTarget::default());
+        assert!(message.contains("records no site"), "{message}");
+        assert!(message.contains("ATLASSIAN_OAUTH_CLOUD_ID"), "{message}");
+    }
+
+    #[test]
+    fn an_oauth_login_with_no_recorded_site_takes_no_other() {
+        let stored = settings(&format!(
+            r#"{{"env": {{"ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1",
+                         "ATLASSIAN_OAUTH_ACCESS_TOKEN": "{OAUTH_ACCESS}"}}}}"#
+        ));
+        let error = load_credentials_from(
+            &stored.env_source_with(&MapEnv::new()),
+            None,
+            Some("https://other.atlassian.net"),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("records no site"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_login_exported_whole_or_a_token_beside_a_stored_site_still_loads() {
+        // Everything from the process environment.
+        let credentials =
+            load_credentials_for_target(&Settings::default(), &oauth_env(), &CallTarget::default())
+                .unwrap();
+        assert_eq!(oauth_login(&credentials).cloud_id, "cloud-1");
+        // An exported token beside the site and cloud ID the file holds.
+        let raw = MapEnv::new().with("ATLASSIAN_OAUTH_ACCESS_TOKEN", "exported");
+        let credentials =
+            load_credentials_for_target(&stored_login(OAUTH_SITE), &raw, &CallTarget::default())
+                .unwrap();
+        assert_eq!(credentials.instance_url, OAUTH_SITE);
+        // An exported site that names the same one changes nothing.
+        let raw = MapEnv::new().with(ATLASSIAN_INSTANCE_URL, "https://Example.atlassian.net:443/");
+        load_credentials_for_target(&stored_login(OAUTH_SITE), &raw, &CallTarget::default())
+            .unwrap();
+    }
+
+    #[test]
+    fn an_oauth_site_that_is_not_normalised_is_the_same_site() {
+        for written in [
+            "https://Example.Atlassian.net",
+            "https://example.atlassian.net:443",
+            "  https://example.atlassian.net/  ",
+            "HTTPS://EXAMPLE.ATLASSIAN.NET:443/",
+        ] {
+            let credentials = load_credentials_for_target(
+                &stored_login(written),
+                &MapEnv::new(),
+                &CallTarget::default(),
+            )
+            .unwrap_or_else(|error| panic!("{written}: {error:#}"));
+            assert_eq!(credentials.instance_url, OAUTH_SITE, "{written}");
+            load_credentials_from(
+                &stored_login(written).env_source_with(&MapEnv::new()),
+                None,
+                Some(OAUTH_SITE),
+            )
+            .unwrap_or_else(|error| panic!("{written}: {error:#}"));
+        }
+    }
+
+    #[test]
+    fn the_status_of_an_oauth_login_that_cannot_be_loaded_is_incomplete() {
+        // No cloud ID.
+        let env = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, OAUTH_SITE)
+            .with("ATLASSIAN_OAUTH_ACCESS_TOKEN", OAUTH_ACCESS);
+        assert_eq!(
+            scope_status_from(&env).configuration_state,
+            ConfigurationState::Incomplete
+        );
+        // A cloud ID exported without the site it is for.
+        let raw = MapEnv::new().with("ATLASSIAN_OAUTH_CLOUD_ID", "cloud-2");
+        let status = status_with(&stored_login(OAUTH_SITE), &raw, &CallTarget::default());
+        assert_eq!(
+            status.scopes[0].configuration_state,
+            ConfigurationState::Incomplete
+        );
+        let status = status_with(
+            &stored_login(OAUTH_SITE),
+            &MapEnv::new(),
+            &CallTarget::default(),
+        );
+        assert_eq!(
+            status.scopes[0].configuration_state,
+            ConfigurationState::Configured
         );
     }
 

@@ -302,6 +302,11 @@ impl EnvSource for SettingsEnv {
             .resolve_sources_with(&SystemEnv, self.active_profile.as_deref(), keys)
     }
 
+    fn var_beside(&self, anchor: &str, key: &str) -> Option<String> {
+        self.settings
+            .resolve_beside(&SystemEnv, self.active_profile.as_deref(), anchor, key)
+    }
+
     fn process_var(&self, key: &str) -> Option<String> {
         SystemEnv.var(key)
     }
@@ -384,6 +389,16 @@ impl<E: EnvSource> EnvSource for SettingsEnvRef<'_, E> {
                 .resolve_sources_with(&NoProcessEnv, profile, keys)
         } else {
             self.settings.resolve_sources_with(self.raw, profile, keys)
+        }
+    }
+
+    fn var_beside(&self, anchor: &str, key: &str) -> Option<String> {
+        let profile = self.active_profile.as_deref();
+        if self.settings_only && is_profile_only_key(anchor) {
+            self.settings
+                .resolve_beside(&NoProcessEnv, profile, anchor, key)
+        } else {
+            self.settings.resolve_beside(self.raw, profile, anchor, key)
         }
     }
 
@@ -898,6 +913,26 @@ impl Settings {
             .filter_map(|env| env.get(key).map(String::as_str))
             .filter(|value| !value.trim().is_empty())
             .collect()
+    }
+
+    /// `key` from the layer that supplies `anchor`: `raw` when it sets
+    /// `anchor`, otherwise the active profile's `env` map, or the base one
+    /// ([`EnvSource::var_beside`]).
+    fn resolve_beside<E: EnvSource>(
+        &self,
+        raw: &E,
+        active: Option<&str>,
+        anchor: &str,
+        key: &str,
+    ) -> Option<String> {
+        if raw.var(anchor).is_some() {
+            return raw.var(key);
+        }
+        let layer = match active {
+            Some(name) => self.profiles.get(name).map(|p| &p.env),
+            None => Some(&self.env),
+        };
+        layer.and_then(|env| env.get(key).cloned())
     }
 
     /// Like [`Settings::resolve_with`], but also reports which layer supplied
