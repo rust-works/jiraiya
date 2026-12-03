@@ -24683,6 +24683,17 @@ C
         ]);
     }
 
+    /// The exception the specification makes: link text that starts with a
+    /// bare URL is taken as written.
+    #[test]
+    fn a_link_text_that_starts_with_a_url_keeps_every_backslash() {
+        let doc = markdown_to_adf(r"[http://x.example/a\_b\c](https://y.example)").unwrap();
+        let text = &doc.content[0].content.as_ref().unwrap()[0];
+        assert_eq!(text.text.as_deref(), Some(r"http://x.example/a\_b\c"));
+        let written = adf_to_markdown(&doc).unwrap();
+        assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
+    }
+
     #[test]
     fn a_backslash_before_a_letter_is_text_in_every_inline_place() {
         for md in [
