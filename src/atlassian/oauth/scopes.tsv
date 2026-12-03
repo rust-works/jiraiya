@@ -16,6 +16,7 @@ jira-platform	POST	/rest/api/3/bulk/issues/fields	write:jira-work	spec
 jira-platform	POST	/rest/api/3/bulk/issues/move	write:jira-work	spec
 jira-platform	GET	/rest/api/3/bulk/issues/transition	read:jira-work	spec
 jira-platform	POST	/rest/api/3/bulk/issues/transition	write:jira-work	spec
+jira-platform	POST	/rest/api/3/bulk/issues/unwatch	write:jira-work	spec
 jira-platform	POST	/rest/api/3/bulk/issues/watch	write:jira-work	spec
 jira-platform	GET	/rest/api/3/bulk/queue/{taskId}	read:jira-work	spec
 jira-platform	POST	/rest/api/3/changelog/bulkfetch	read:jira-work	spec

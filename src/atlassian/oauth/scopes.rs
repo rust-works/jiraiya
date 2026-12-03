@@ -468,4 +468,14 @@ mod tests {
             assert!(page.matches(&format!("`{scope}`")).count() <= 1, "{scope}");
         }
     }
+
+    /// The bulk watch and unwatch operations are both in the table
+    /// (`jira_bulk.rs` calls both).
+    #[test]
+    fn bulk_watch_and_unwatch_need_the_work_scope() {
+        for verb in ["watch", "unwatch"] {
+            let op = find_operation("POST", &format!("/rest/api/3/bulk/issues/{verb}")).unwrap();
+            assert_eq!(op.scopes, ["write:jira-work"], "{verb}");
+        }
+    }
 }
