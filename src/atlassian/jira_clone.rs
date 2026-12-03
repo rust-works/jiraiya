@@ -26,6 +26,7 @@ use crate::atlassian::create::{
     create_planned_jira_issue, plan_create_fields, resolve_jira_create, ResolvedJiraCreate,
 };
 use crate::atlassian::document::{issue_to_jfm_document, JfmFrontmatter, NamedItem};
+use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED, NOT_SENT};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
 use crate::utils::path::{attachment_filename, id_component};
@@ -706,6 +707,36 @@ impl CloneReport {
     pub fn to_yaml(&self) -> Result<String> {
         serde_norway::to_string(self).context("Failed to serialize the clone report as YAML")
     }
+
+    /// What the clone made and what it did not, in one line: the record of a
+    /// cancelled call.
+    #[must_use]
+    pub fn progress(&self) -> String {
+        let clones: Vec<String> = self
+            .clones
+            .iter()
+            .map(|clone| {
+                let mut made = format!("{} as a clone of {}", clone.key, clone.original);
+                let links: Vec<String> = clone
+                    .links
+                    .iter()
+                    .map(|link| format!("{} {} {}", link.inward, link.link_type, link.outward))
+                    .collect();
+                if !links.is_empty() {
+                    made.push_str(&format!(", linked {}", links.join(" and ")));
+                }
+                if !clone.attachments.is_empty() {
+                    made.push_str(&format!(", attached {}", clone.attachments.join(" and ")));
+                }
+                made
+            })
+            .collect();
+        let mut progress = format!("Created {}.", clones.join("; "));
+        if !self.failed.is_empty() {
+            progress.push_str(&format!(" Not done: {}", self.failed.join("; ")));
+        }
+        progress
+    }
 }
 
 // ── the clone ──────────────────────────────────────────────────────────────
@@ -713,10 +744,14 @@ impl CloneReport {
 /// Creates every issue of `plan`, then links each to its original and copies
 /// its links and attachments.
 ///
+/// A cancelled clone ([`interrupt::requested`]) sends no further write: what
+/// it did not make is listed in [`CloneReport::failed`].
+///
 /// # Errors
 ///
-/// When the first clone cannot be created; nothing was created then. Any
-/// later failure (a sub-task's clone, a link, an attachment) is listed in
+/// When the first clone cannot be created, or the clone is cancelled before
+/// it is sent ([`Cancelled`]); nothing was created then. Any later failure (a
+/// sub-task's clone, a link, an attachment) is listed in
 /// [`CloneReport::failed`], and the rest goes on.
 pub async fn run_clone(client: &AtlassianClient, plan: ClonePlan) -> Result<CloneReport> {
     let ClonePlan {
@@ -732,6 +767,17 @@ pub async fn run_clone(client: &AtlassianClient, plan: ClonePlan) -> Result<Clon
     // Every issue first, so that links between them can join their clones.
     let mut created: Vec<Option<ClonedIssue>> = Vec::with_capacity(issues.len());
     for planned in &mut issues {
+        if interrupt::requested() {
+            if created.is_empty() {
+                return Err(Cancelled(NOTHING_SUBMITTED.to_string()).into());
+            }
+            report.failed.push(format!(
+                "sub-task {} was not cloned: {NOT_SENT}",
+                planned.original
+            ));
+            created.push(None);
+            continue;
+        }
         if let Some(top) = created.first().and_then(Option::as_ref) {
             if planned.fields.contains_key("parent") {
                 planned
@@ -773,10 +819,14 @@ pub async fn run_clone(client: &AtlassianClient, plan: ClonePlan) -> Result<Clon
             continue;
         };
         for link in links {
-            match client
-                .create_issue_link(&link.link_type, &link.inward, &link.outward)
-                .await
-            {
+            let made = if interrupt::requested() {
+                Err(anyhow::anyhow!(NOT_SENT))
+            } else {
+                client
+                    .create_issue_link(&link.link_type, &link.inward, &link.outward)
+                    .await
+            };
+            match made {
                 Ok(()) => clone.links.push(link),
                 Err(err) => report.failed.push(format!(
                     "link {} {} {} was not made: {err:#}",
@@ -797,7 +847,8 @@ pub async fn run_clone(client: &AtlassianClient, plan: ClonePlan) -> Result<Clon
 
 /// Downloads each attachment into a temporary directory, under its own name,
 /// and uploads those downloaded to `key` in one request. Returns the names
-/// uploaded, and what failed, one sentence each.
+/// uploaded, and what failed, one sentence each. A cancelled copy downloads
+/// no more and uploads nothing.
 async fn copy_attachments(
     client: &AtlassianClient,
     attachments: &[CopiedAttachment],
@@ -819,6 +870,9 @@ async fn copy_attachments(
     };
     let mut files: Vec<PathBuf> = Vec::with_capacity(attachments.len());
     for attachment in attachments {
+        if interrupt::requested() {
+            break;
+        }
         match download_attachment(client, attachment, dir.path()).await {
             Ok(path) => files.push(path),
             Err(err) => failed.push(format!(
@@ -826,6 +880,12 @@ async fn copy_attachments(
                 attachment.filename
             )),
         }
+    }
+    if interrupt::requested() {
+        failed.push(format!(
+            "the attachments of {original} were not copied to {key}: {NOT_SENT}"
+        ));
+        return (Vec::new(), failed);
     }
     if files.is_empty() {
         return (Vec::new(), failed);
@@ -912,9 +972,11 @@ pub(crate) mod test_mocks {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::interrupt::test_support::{cancelled, CancelOnRequest};
     use crate::atlassian::jira_deployment::ServerDcUnsupported;
     use crate::atlassian::jira_types::JiraCustomField;
     use serde_json::{json, Value};
+    use tokio_util::sync::CancellationToken;
     use wiremock::matchers::{body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -2205,5 +2267,191 @@ mod tests {
             }],
         };
         assert!(issue_links(&issue).is_empty());
+    }
+
+    // ── cancelled clones (rust-works/jiraiya#582) ──────────────────────────
+
+    /// Answers `verb at` with `response`, cancelling `token` as the request
+    /// arrives. Mounted before the other mocks, it is the one that answers.
+    async fn cancel_on(
+        server: &MockServer,
+        token: &CancellationToken,
+        verb: &str,
+        at: &str,
+        response: ResponseTemplate,
+    ) {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(CancelOnRequest {
+                token: token.clone(),
+                response,
+            })
+            .mount(server)
+            .await;
+    }
+
+    fn created_clone() -> ResponseTemplate {
+        ResponseTemplate::new(201).set_body_json(json!({
+            "id": "100", "key": "PROJ-10", "self": "https://example.atlassian.net/PROJ-10"
+        }))
+    }
+
+    /// Mocks what a clone of `PROJ-1` reads and writes, after any mocks that
+    /// are to answer in their place.
+    async fn mount_whole_clone(server: &MockServer) {
+        mount_original(server).await;
+        mount_create(server, "CLONE - Original", "PROJ-10").await;
+        mount_create(server, "Sub", "PROJ-11").await;
+        mount_links(server, 201).await;
+        mount_attachment_copy(server, "PROJ-10").await;
+    }
+
+    /// Plans the clone of `PROJ-1` with everything, then runs it as work that
+    /// `token` cancels.
+    async fn run_cancellable_clone(
+        server: &MockServer,
+        token: CancellationToken,
+    ) -> Result<CloneReport> {
+        let client = client(server);
+        let plan = plan_clone(&client, "PROJ-1", &everything()).await.unwrap();
+        interrupt::scope(token, run_clone(&client, plan)).await
+    }
+
+    /// How many writes and attachment downloads `server` has had.
+    async fn sent(server: &MockServer) -> [usize; 4] {
+        let count = |verb, at| async move { requests(server, verb, at).await.len() };
+        [
+            count("POST", "/rest/api/3/issue").await,
+            count("POST", "/rest/api/3/issueLink").await,
+            count("GET", "/rest/api/3/attachment/content/30").await,
+            count("POST", "/rest/api/3/issue/PROJ-10/attachments").await,
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_clone_cancelled_during_a_create_sends_nothing_after_it() {
+        let server = MockServer::start().await;
+        let token = CancellationToken::new();
+        cancel_on(
+            &server,
+            &token,
+            "POST",
+            "/rest/api/3/issue",
+            created_clone(),
+        )
+        .await;
+        mount_whole_clone(&server).await;
+
+        let report = run_cancellable_clone(&server, token).await.unwrap();
+
+        assert_eq!(sent(&server).await, [1, 0, 0, 0]);
+        assert_eq!(report.clones.len(), 1);
+        assert_eq!(
+            report.failed,
+            [
+                "sub-task PROJ-2 was not cloned: the request was cancelled",
+                "link PROJ-10 Cloners PROJ-1 was not made: the request was cancelled",
+                "link PROJ-10 Blocks PROJ-5 was not made: the request was cancelled",
+                "link PROJ-6 Relates PROJ-10 was not made: the request was cancelled",
+                "the attachments of PROJ-1 were not copied to PROJ-10: the request was cancelled",
+            ]
+        );
+        let progress = report.progress();
+        assert!(
+            progress.starts_with(
+                "Created PROJ-10 as a clone of PROJ-1. Not done: sub-task PROJ-2 was not cloned"
+            ),
+            "{progress}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clone_cancelled_during_a_link_makes_no_more() {
+        let server = MockServer::start().await;
+        let token = CancellationToken::new();
+        cancel_on(
+            &server,
+            &token,
+            "POST",
+            "/rest/api/3/issueLink",
+            ResponseTemplate::new(201),
+        )
+        .await;
+        mount_whole_clone(&server).await;
+
+        let report = run_cancellable_clone(&server, token).await.unwrap();
+
+        assert_eq!(sent(&server).await, [2, 1, 0, 0]);
+        let progress = report.progress();
+        assert!(
+            progress.starts_with(
+                "Created PROJ-10 as a clone of PROJ-1, linked PROJ-10 Cloners PROJ-1; \
+                 PROJ-11 as a clone of PROJ-2. Not done: link "
+            ),
+            "{progress}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clone_cancelled_during_a_download_uploads_nothing() {
+        let server = MockServer::start().await;
+        let token = CancellationToken::new();
+        cancel_on(
+            &server,
+            &token,
+            "GET",
+            "/rest/api/3/attachment/content/30",
+            ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()),
+        )
+        .await;
+        mount_whole_clone(&server).await;
+
+        let report = run_cancellable_clone(&server, token).await.unwrap();
+
+        let [_, _, downloads, uploads] = sent(&server).await;
+        assert_eq!((downloads, uploads), (1, 0));
+        assert!(report.failed.contains(
+            &"the attachments of PROJ-1 were not copied to PROJ-10: the request was cancelled"
+                .to_string()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_clone_cancelled_during_its_upload_names_what_it_attached() {
+        let server = MockServer::start().await;
+        let token = CancellationToken::new();
+        cancel_on(
+            &server,
+            &token,
+            "POST",
+            "/rest/api/3/issue/PROJ-10/attachments",
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "id": "31", "filename": "note.txt", "size": 5, "mimeType": "text/plain",
+                "content": "https://example.atlassian.net/rest/api/3/attachment/content/31"
+            }])),
+        )
+        .await;
+        mount_whole_clone(&server).await;
+
+        let report = run_cancellable_clone(&server, token).await.unwrap();
+
+        let progress = report.progress();
+        assert!(progress.contains(", attached note.txt"), "{progress}");
+    }
+
+    #[tokio::test]
+    async fn a_clone_already_cancelled_creates_nothing() {
+        let server = MockServer::start().await;
+        mount_whole_clone(&server).await;
+
+        let err = run_cancellable_clone(&server, cancelled())
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.downcast::<Cancelled>().unwrap().0,
+            "The request was cancelled before anything was submitted"
+        );
+        assert_eq!(sent(&server).await, [0, 0, 0, 0]);
     }
 }

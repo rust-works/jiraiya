@@ -125,6 +125,7 @@ use crate::atlassian::delete_target::{capitalised, missing_target};
 use crate::atlassian::editor_draft::EditorDraft;
 use crate::atlassian::error::{is_no_api_page, summarize_body, AtlassianError};
 use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, selectable_text};
+use crate::atlassian::interrupt::{self, Cancelled};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value, rest_next_url,
@@ -4949,6 +4950,11 @@ impl ConfluenceApi {
     /// it allows) is refused before anything is sent, so a bad name in a later
     /// batch leaves none added. Returns the names added, as Confluence stores
     /// them.
+    ///
+    /// A cancelled call ([`interrupt::requested`]) sends no further batch, and
+    /// fails with [`Cancelled`], naming the labels added. The first batch is
+    /// sent regardless: adding the labels can be the second step of a change,
+    /// such as a create from a template, that has already made its first.
     pub async fn add_labels(&self, page_id: &str, labels: &[String]) -> Result<Vec<String>> {
         let url = format!("{}/label", self.content_url(page_id)?);
         let names = label_names(labels)?;
@@ -4958,6 +4964,18 @@ impl ConfluenceApi {
         // (`labels.too.many.entries`), so more are sent in batches.
         let mut listed = Vec::new();
         for (batch, chunk) in names.chunks(LABELS_PER_REQUEST).enumerate() {
+            if batch > 0 && interrupt::requested() {
+                let added = batch * LABELS_PER_REQUEST;
+                return Err(Cancelled(format!(
+                    "The request was cancelled, so jiraiya sent no further request: added the \
+                     first {added} of {} labels to content {page_id} ({}); the other {} were not \
+                     sent",
+                    names.len(),
+                    names[..added].join(", "),
+                    names.len() - added
+                ))
+                .into());
+            }
             let body: Vec<ConfluenceAddLabelEntry> = chunk
                 .iter()
                 .map(|name| ConfluenceAddLabelEntry {
@@ -5021,7 +5039,9 @@ impl ConfluenceApi {
     /// names removed.
     ///
     /// Every name is checked before the first request, and every one is tried.
-    /// If any fail, the error says which were removed and which were not.
+    /// If any fail, the error says which were removed and which were not. A
+    /// cancelled call ([`interrupt::requested`]) tries no more, and fails with
+    /// [`Cancelled`], which says that too.
     pub async fn remove_labels(&self, page_id: &str, labels: &[String]) -> Result<Vec<String>> {
         self.remove_labels_from(ConfluenceContentType::Page, page_id, labels)
             .await
@@ -5038,7 +5058,24 @@ impl ConfluenceApi {
         let names = label_names(labels)?;
         let mut removed = Vec::new();
         let mut failed = Vec::new();
-        for name in &names {
+        for (index, name) in names.iter().enumerate() {
+            if interrupt::requested() {
+                let failures: Vec<String> = failed
+                    .iter()
+                    .map(|(name, error)| format!("{name}: {error:#}"))
+                    .collect();
+                return Err(Cancelled(format!(
+                    "The request was cancelled, so jiraiya sent no further request: removed {} \
+                     of {} label(s) from {content_type} {page_id}. Removed: {}. Not removed: {}. \
+                     Not tried: {}",
+                    removed.len(),
+                    names.len(),
+                    listed_or_none(&removed, ", "),
+                    listed_or_none(&failures, "; "),
+                    names[index..].join(", ")
+                ))
+                .into());
+            }
             match self.remove_label(page_id, name).await {
                 Ok(()) => removed.push(name.clone()),
                 Err(error) => failed.push((name, error)),
@@ -5053,11 +5090,7 @@ impl ConfluenceApi {
                 return Err(error);
             }
         }
-        let removed_list = if removed.is_empty() {
-            "none".to_string()
-        } else {
-            removed.join(", ")
-        };
+        let removed_list = listed_or_none(&removed, ", ");
         let failures: Vec<String> = failed
             .iter()
             .map(|(name, error)| format!("{name}: {error:#}"))
@@ -6375,6 +6408,15 @@ fn check_label_name(name: &str) -> Result<()> {
         anyhow::bail!("Invalid label name: it must not be empty");
     }
     Ok(())
+}
+
+/// `items` joined by `separator`, or `none`.
+fn listed_or_none(items: &[String], separator: &str) -> String {
+    if items.is_empty() {
+        "none".to_string()
+    } else {
+        items.join(separator)
+    }
 }
 
 /// The label names a request is about: each without surrounding whitespace
@@ -14388,6 +14430,112 @@ mod tests {
 
         // A name past the end of the response is lowercased, as stored ones are.
         assert_eq!(added, ["draft", "unlisted"]);
+    }
+
+    /// rust-works/jiraiya#582: the removal in flight is waited for, and no
+    /// further label is tried.
+    #[tokio::test]
+    async fn a_cancelled_removal_tries_no_more_labels_and_says_what_happened() {
+        use crate::atlassian::interrupt::test_support::CancelOnRequest;
+        use crate::atlassian::interrupt::{self, Cancelled};
+
+        let server = wiremock::MockServer::start().await;
+        let token = tokio_util::sync::CancellationToken::new();
+        wiremock::Mock::given(wiremock::matchers::query_param("name", "missing"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::query_param("name", "b"))
+            .respond_with(CancelOnRequest {
+                token: token.clone(),
+                response: wiremock::ResponseTemplate::new(204),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let labels = ["missing", "b", "c", "d"].map(String::from);
+
+        let api = ConfluenceApi::new(client);
+        let err = interrupt::scope(token, api.remove_labels("12345", &labels))
+            .await
+            .unwrap_err();
+
+        let detail = err.downcast::<Cancelled>().unwrap().0;
+        assert!(
+            detail.starts_with(
+                "The request was cancelled, so jiraiya sent no further request: removed 1 of 4 \
+                 label(s) from page 12345. Removed: b. Not removed: missing: "
+            ),
+            "{detail}"
+        );
+        assert!(detail.ends_with(". Not tried: c, d"), "{detail}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// rust-works/jiraiya#582: no further batch of labels is sent.
+    #[tokio::test]
+    async fn a_cancelled_add_sends_no_further_batch_and_names_the_labels_added() {
+        use crate::atlassian::interrupt::test_support::CancelOnRequest;
+        use crate::atlassian::interrupt::{self, Cancelled};
+
+        let server = wiremock::MockServer::start().await;
+        let token = tokio_util::sync::CancellationToken::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(CancelOnRequest {
+                token: token.clone(),
+                response: wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let labels: Vec<String> = (1..=45).map(|n| format!("l{n}")).collect();
+
+        let api = ConfluenceApi::new(client);
+        let err = interrupt::scope(token, api.add_labels("12345", &labels))
+            .await
+            .unwrap_err();
+
+        let detail = err.downcast::<Cancelled>().unwrap().0;
+        assert!(
+            detail.starts_with(
+                "The request was cancelled, so jiraiya sent no further request: added the first \
+                 20 of 45 labels to content 12345 (l1, l2, "
+            ),
+            "{detail}"
+        );
+        assert!(
+            detail.ends_with("l19, l20); the other 25 were not sent"),
+            "{detail}"
+        );
+    }
+
+    /// The first batch is sent even then: it may be the second step of a
+    /// change that has made its first.
+    #[tokio::test]
+    async fn a_cancelled_add_still_sends_its_first_batch() {
+        use crate::atlassian::interrupt::{self, test_support::cancelled};
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+
+        let api = ConfluenceApi::new(client);
+        let added = interrupt::scope(cancelled(), api.add_labels("12345", &["a".to_string()]))
+            .await
+            .unwrap();
+
+        assert_eq!(added, ["a"]);
     }
 
     #[tokio::test]

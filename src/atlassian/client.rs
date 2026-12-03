@@ -27,6 +27,7 @@ use crate::atlassian::confluence_types::{
 };
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::error::{is_site_unavailable_page, summarize_body, AtlassianError};
+use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
 use crate::atlassian::jira_deployment::{
     contains_adf, names_account_id, JiraUserId, ServerDcGap, TRANSITION_USER_FIELD,
 };
@@ -357,18 +358,18 @@ fn agile_issue_result(entry: AgileIssueStatusEntry) -> AgileIssueResult {
     }
 }
 
-/// The context for a move or rank request that failed after earlier requests
-/// succeeded: how many issues those already `done`, which issues they carried
+/// The account of a move or rank that ended after some of its requests: how
+/// many issues those already `done` before `ended`, which issues they carried
 /// (`sent`, the start of the `total` given), and which of those they did not do.
 fn partial_batch_summary(
     results: &[AgileIssueResult],
     sent: &[&str],
     total: usize,
     done: &str,
+    ended: &str,
 ) -> String {
     let succeeded = results.iter().filter(|r| r.ok).count();
-    let mut summary =
-        format!("{succeeded} of {total} issues were already {done} before this request failed");
+    let mut summary = format!("{succeeded} of {total} issues were already {done} before {ended}");
     let failed: Vec<&str> = results
         .iter()
         .filter(|r| !r.ok)
@@ -8845,6 +8846,89 @@ mod tests {
         assert!(message.contains("400"), "{message}");
     }
 
+    /// rust-works/jiraiya#582: the request in flight is waited for, and no
+    /// further batch is sent.
+    #[tokio::test]
+    async fn a_cancelled_move_sends_no_further_batch_and_says_how_far_it_got() {
+        use crate::atlassian::interrupt::test_support::CancelOnRequest;
+        use crate::atlassian::interrupt::{self, Cancelled};
+
+        let server = wiremock::MockServer::start().await;
+        let token = tokio_util::sync::CancellationToken::new();
+        wiremock::Mock::given(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .respond_with(CancelOnRequest {
+                token: token.clone(),
+                response: wiremock::ResponseTemplate::new(204),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let all = keys(1..=120);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = interrupt::scope(token, client.add_issues_to_sprint(10, &refs))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.downcast::<Cancelled>().unwrap().0,
+            "The request was cancelled, so jiraiya sent no further request: 100 of 120 issues \
+             were already added to sprint 10 before it was cancelled: the first 100 given, \
+             PROJ-1 to PROJ-100; the other 20 were not sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_move_already_cancelled_sends_nothing() {
+        use crate::atlassian::interrupt::test_support::cancelled;
+        use crate::atlassian::interrupt::{self, Cancelled};
+
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = interrupt::scope(
+            cancelled(),
+            client.rank_issues(&["PROJ-1"], &RankPosition::Before("PROJ-2".into())),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            err.downcast::<Cancelled>().unwrap().0,
+            "The request was cancelled before anything was submitted"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_progress_of_a_move_counts_the_issues_and_names_the_failures() {
+        use crate::atlassian::jira_types::{AgileIssueResult, AgileIssueResults};
+
+        let result = |issue: &str, ok| AgileIssueResult {
+            issue: issue.to_string(),
+            ok,
+            errors: Vec::new(),
+        };
+        let mut results = AgileIssueResults {
+            succeeded: 1,
+            failed: 0,
+            issues: vec![result("PROJ-1", true)],
+        };
+        assert_eq!(results.progress(), "1 of 1 issues succeeded");
+        results.failed = 1;
+        results.issues.push(result("PROJ-2", false));
+        assert_eq!(
+            results.progress(),
+            "1 of 2 issues succeeded; failed: PROJ-2"
+        );
+    }
+
     #[test]
     fn agile_issue_result_without_a_status_follows_the_errors() {
         let entry = |errors: Vec<String>| AgileIssueStatusEntry {
@@ -8948,13 +9032,14 @@ mod tests {
                 &[refused("PROJ-1"), refused("PROJ-2")],
                 &["PROJ-1", "PROJ-2"],
                 4,
-                "ranked"
+                "ranked",
+                "this request failed"
             ),
             "0 of 4 issues were already ranked before this request failed, and these were \
              not: PROJ-1, PROJ-2"
         );
         assert_eq!(
-            partial_batch_summary(&[], &["PROJ-1"], 4, "ranked"),
+            partial_batch_summary(&[], &["PROJ-1"], 4, "ranked", "this request failed"),
             "0 of 4 issues were already ranked before this request failed"
         );
     }
@@ -17555,7 +17640,9 @@ impl AtlassianClient {
     /// a status per issue when only some did. Any other answer fails the call;
     /// the error then says how many issues earlier requests had already
     /// `done`, since those are not undone: the issues those requests carried,
-    /// less any they did not do, which it names.
+    /// less any they did not do, which it names. A cancelled call
+    /// ([`interrupt::requested`]) sends no further request, and fails with
+    /// [`Cancelled`], which says the same.
     ///
     /// Ranking keeps the given order across requests: every batch ranked
     /// before an issue lands just after the batch before it, and a batch
@@ -17572,6 +17659,20 @@ impl AtlassianClient {
         let mut results = Vec::with_capacity(issues.len());
         let mut after_anchor: Option<String> = None;
         for (index, batch) in issues.chunks(AGILE_ISSUE_BATCH).enumerate() {
+            if interrupt::requested() {
+                if index == 0 {
+                    return Err(Cancelled(NOTHING_SUBMITTED.to_string()).into());
+                }
+                let sent = &issues[..index * AGILE_ISSUE_BATCH];
+                let summary =
+                    partial_batch_summary(&results, sent, issues.len(), done, "it was cancelled");
+                return Err(Cancelled(format!(
+                    "The request was cancelled, so jiraiya sent no further request: {summary}; \
+                     the other {} were not sent",
+                    issues.len() - sent.len()
+                ))
+                .into());
+            }
             let mut body = serde_json::json!({ "issues": batch });
             match position {
                 Some(RankPosition::Before(anchor)) => {
@@ -17609,6 +17710,7 @@ impl AtlassianClient {
                         sent,
                         issues.len(),
                         done,
+                        "this request failed",
                     )));
                 }
             };

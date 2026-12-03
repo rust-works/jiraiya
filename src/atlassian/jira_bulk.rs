@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::interrupt;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::JiraCreatedIssue;
 use crate::atlassian::query_literal::jql_literal;
@@ -1404,7 +1405,7 @@ pub struct BulkSummary {
     pub links_created: usize,
     /// Links that failed or were skipped.
     pub links_failed: usize,
-    /// Whether `fail_fast` stopped the batch.
+    /// Whether `fail_fast`, or a cancellation, stopped the batch.
     pub stopped_early: bool,
 }
 
@@ -1424,6 +1425,66 @@ impl BulkCreateReport {
     #[must_use]
     pub fn has_failures(&self) -> bool {
         self.summary.issues_failed > 0 || self.summary.links_failed > 0
+    }
+
+    /// What a batch of `issues` issues and `links` links did, and how many of
+    /// them it did not send, in one line: the record of a cancelled call.
+    #[must_use]
+    pub fn progress(&self, issues: usize, links: usize) -> String {
+        let created: Vec<String> = self
+            .issues
+            .iter()
+            .filter_map(|issue| {
+                let key = issue.key.as_ref()?;
+                Some(match &issue.alias {
+                    Some(alias) => format!("{alias}={key}"),
+                    None => key.clone(),
+                })
+            })
+            .collect();
+        let made: Vec<String> = self
+            .links
+            .iter()
+            .filter(|link| link.ok)
+            .map(|link| format!("{} {} {}", link.inward, link.link_type, link.outward))
+            .collect();
+        let failed_issues = self.issues.iter().enumerate().filter_map(|(n, issue)| {
+            let error = issue.error.as_ref()?;
+            Some(format!("issue {}: {error}", n + 1))
+        });
+        let failed_links = self.links.iter().filter_map(|link| {
+            let error = link.error.as_ref()?;
+            Some(format!(
+                "link {} {} {}: {error}",
+                link.inward, link.link_type, link.outward
+            ))
+        });
+        let failures: Vec<String> = failed_issues.chain(failed_links).collect();
+        let mut progress = format!(
+            "Issues: {} of {issues} created{}, {} failed, {} not sent. Links: {} of {links} \
+             made{}, {} failed or skipped, {} not sent.",
+            self.summary.issues_created,
+            in_brackets(&created),
+            self.summary.issues_failed,
+            issues.saturating_sub(self.issues.len()),
+            self.summary.links_created,
+            in_brackets(&made),
+            self.summary.links_failed,
+            links.saturating_sub(self.links.len()),
+        );
+        if !failures.is_empty() {
+            progress.push_str(&format!(" Failures: {}", failures.join("; ")));
+        }
+        progress
+    }
+}
+
+/// `items` as ` (a, b)`, or nothing when there are none.
+fn in_brackets(items: &[String]) -> String {
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", items.join(", "))
     }
 }
 
@@ -1455,6 +1516,10 @@ async fn create_one_issue(
 /// issue's new key; otherwise it is sent unchanged (an existing key). An
 /// endpoint that names an alias whose create failed records the link as a
 /// skipped error without an HTTP call.
+///
+/// A cancelled batch ([`interrupt::requested`]) sends no further request: the
+/// report holds what was sent, and has `stopped_early: true` if anything was
+/// left.
 pub async fn run_bulk_create(
     client: &AtlassianClient,
     issues: &[BulkIssueSpec],
@@ -1474,6 +1539,10 @@ pub async fn run_bulk_create(
     };
 
     for spec in issues {
+        if interrupt::requested() {
+            summary.stopped_early = true;
+            break;
+        }
         match create_one_issue(client, spec).await {
             Ok(created) => {
                 summary.issues_created += 1;
@@ -1522,6 +1591,10 @@ pub async fn run_bulk_create(
         };
 
         for link in links {
+            if interrupt::requested() {
+                summary.stopped_early = true;
+                break;
+            }
             let resolved = resolve(&link.inward)
                 .and_then(|inward| resolve(&link.outward).map(|outward| (inward, outward)));
             let outcome = match resolved {
@@ -1562,6 +1635,8 @@ pub async fn run_bulk_create(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::interrupt::test_support::{cancelled, CancelOnRequest};
+    use tokio_util::sync::CancellationToken;
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2666,5 +2741,183 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("400"), "{err}");
+    }
+
+    // ── cancelled bulk create (rust-works/jiraiya#582) ─────────────────────
+
+    fn issue_specs(aliases: &[&str]) -> Vec<BulkIssueSpec> {
+        aliases
+            .iter()
+            .map(|alias| {
+                serde_json::from_value(serde_json::json!({
+                    "alias": alias, "project": "PROJ", "summary": alias
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn blocks(inward: &str, outward: &str) -> BulkLinkSpec {
+        BulkLinkSpec {
+            link_type: "Blocks".to_string(),
+            inward: inward.to_string(),
+            outward: outward.to_string(),
+        }
+    }
+
+    fn created(key: &str) -> ResponseTemplate {
+        ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": "100", "key": key, "self": format!("https://example.atlassian.net/{key}")
+        }))
+    }
+
+    /// Mocks the create of the issue summarised `summary`.
+    fn create_of(summary: &str) -> wiremock::MockBuilder {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"fields": {"summary": summary}}),
+            ))
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_batch_waits_for_the_create_in_flight_and_sends_no_more() {
+        let server = MockServer::start().await;
+        let token = CancellationToken::new();
+        create_of("a")
+            .respond_with(created("PROJ-1"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        create_of("b")
+            .respond_with(CancelOnRequest {
+                token: token.clone(),
+                response: created("PROJ-2"),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        create_of("c")
+            .respond_with(created("PROJ-3"))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(path("/rest/api/3/issueLink"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        let issues = issue_specs(&["a", "b", "c"]);
+        let links = [blocks("a", "b")];
+        let report =
+            interrupt::scope(token, run_bulk_create(&client, &issues, &links, false)).await;
+
+        assert!(report.summary.stopped_early);
+        assert!(!report.has_failures());
+        assert_eq!(
+            report.progress(3, 1),
+            "Issues: 2 of 3 created (a=PROJ-1, b=PROJ-2), 0 failed, 1 not sent. \
+             Links: 0 of 1 made, 0 failed or skipped, 1 not sent."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_cancelled_among_its_links_makes_no_more() {
+        let server = MockServer::start().await;
+        let token = CancellationToken::new();
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issueLink"))
+            .respond_with(CancelOnRequest {
+                token: token.clone(),
+                response: ResponseTemplate::new(201),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        let links = [blocks("PROJ-1", "PROJ-2"), blocks("PROJ-3", "PROJ-4")];
+        let report = interrupt::scope(token, run_bulk_create(&client, &[], &links, false)).await;
+
+        assert!(report.summary.stopped_early);
+        assert_eq!(
+            report.progress(0, 2),
+            "Issues: 0 of 0 created, 0 failed, 0 not sent. Links: 1 of 2 made \
+             (PROJ-1 Blocks PROJ-2), 0 failed or skipped, 1 not sent."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_cancelled_during_its_last_request_has_left_nothing_out() {
+        let server = MockServer::start().await;
+        let token = CancellationToken::new();
+        create_of("a")
+            .respond_with(CancelOnRequest {
+                token: token.clone(),
+                response: created("PROJ-1"),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        let issues = issue_specs(&["a"]);
+        let report = interrupt::scope(token, run_bulk_create(&client, &issues, &[], false)).await;
+
+        assert!(!report.summary.stopped_early);
+        assert_eq!(report.summary.issues_created, 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_already_cancelled_sends_nothing() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+
+        let issues = issue_specs(&["a"]);
+        let links = [blocks("PROJ-1", "PROJ-2")];
+        let report = interrupt::scope(
+            cancelled(),
+            run_bulk_create(&client, &issues, &links, false),
+        )
+        .await;
+
+        assert!(report.summary.stopped_early);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(
+            report.progress(1, 1),
+            "Issues: 0 of 1 created, 0 failed, 1 not sent. Links: 0 of 1 made, \
+             0 failed or skipped, 1 not sent."
+        );
+    }
+
+    #[tokio::test]
+    async fn the_progress_of_a_batch_names_what_failed() {
+        let server = MockServer::start().await;
+        create_of("a")
+            .respond_with(ResponseTemplate::new(400).set_body_string("no such project"))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        let issues = issue_specs(&["a"]);
+        let links = [blocks("a", "PROJ-2")];
+        let progress = run_bulk_create(&client, &issues, &links, false)
+            .await
+            .progress(1, 1);
+
+        assert!(
+            progress.starts_with(
+                "Issues: 0 of 1 created, 1 failed, 0 not sent. Links: 0 of 1 made, \
+                 1 failed or skipped, 0 not sent. Failures: issue 1: "
+            ),
+            "{progress}"
+        );
+        assert!(progress.contains("no such project"), "{progress}");
+        assert!(
+            progress.ends_with("; link a Blocks PROJ-2: skipped: alias \"a\" was not created"),
+            "{progress}"
+        );
     }
 }
