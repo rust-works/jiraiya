@@ -89,6 +89,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceUpdateBody,
     ConfluenceUpdateCommentRequest,
     ConfluenceUpdateRequest,
+    ConfluenceUpdateResponse,
     ConfluenceUpdateVersion,
     ConfluenceV1AttachmentEntry,
     ConfluenceV1AttachmentResponse,
@@ -1152,7 +1153,7 @@ impl AtlassianApi for ConfluenceContent<'_> {
         body_adf: &'a ValidatedAdfDocument,
         title: Option<&'a str>,
         base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
         Box::pin(
             self.api
                 .update_content_of(self.content_type, id, body_adf, title, base_version),
@@ -1199,7 +1200,7 @@ impl AtlassianApi for ConfluenceApi {
         body_adf: &'a ValidatedAdfDocument,
         title: Option<&'a str>,
         base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
         Box::pin(self.update_content_of(
             ConfluenceContentType::Page,
             id,
@@ -1316,7 +1317,7 @@ impl ConfluenceApi {
         body_adf: &ValidatedAdfDocument,
         title: Option<&str>,
         base_version: Option<u32>,
-    ) -> Result<()> {
+    ) -> Result<Option<u32>> {
         self.require_cloud("Writing a Confluence page or blog post", Gap::RichText)?;
         // Fetch the current content to get its status, version number and title.
         let current = self.get_content_of(content_type, id).await?;
@@ -1398,7 +1399,16 @@ impl ConfluenceApi {
             return Err(confluence_write_error(status, body, body_adf));
         }
 
-        Ok(())
+        // Confluence can accept an update without making a version of it, and
+        // its answer names the version it holds (rust-works/jiraiya#596). An
+        // answer that cannot be read does not undo the update.
+        let held = response
+            .json::<ConfluenceUpdateResponse>()
+            .await
+            .ok()
+            .and_then(|answer| answer.version)
+            .map(|held| held.number);
+        Ok(held.filter(|&held| held == current_version && held != version))
     }
 }
 
@@ -8206,7 +8216,7 @@ mod tests {
     async fn update_based_on(
         base_version: Option<u32>,
         response: wiremock::ResponseTemplate,
-    ) -> (Result<()>, Vec<serde_json::Value>) {
+    ) -> (Result<Option<u32>>, Vec<serde_json::Value>) {
         use crate::atlassian::api::AtlassianApi;
 
         let (server, api) = setup_confluence_mock().await;
@@ -8236,6 +8246,29 @@ mod tests {
                 update_based_on(base_version, wiremock::ResponseTemplate::new(200)).await;
             result.unwrap();
             assert_eq!(sent[0]["version"]["number"], 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn update_content_reports_the_version_confluence_kept() {
+        // Issue rust-works/jiraiya#596: sent as version 4, over version 3.
+        let held = |number: u32| {
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"version": {"number": number}}))
+        };
+        for (response, kept) in [
+            (held(3), Some(3)),
+            (held(4), None),
+            // An answer that does not say leaves the update done.
+            (
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+                None,
+            ),
+            (wiremock::ResponseTemplate::new(200), None),
+        ] {
+            let (result, sent) = update_based_on(Some(3), response).await;
+            assert_eq!(result.unwrap(), kept);
+            assert_eq!(sent.len(), 1);
         }
     }
 
@@ -8296,7 +8329,7 @@ mod tests {
     }
 
     /// Updates a page in `status` at version 1, based on that version.
-    async fn update_page_in(status: &str) -> (Result<()>, Vec<serde_json::Value>) {
+    async fn update_page_in(status: &str) -> (Result<Option<u32>>, Vec<serde_json::Value>) {
         use crate::atlassian::api::AtlassianApi;
 
         let server = wiremock::MockServer::start().await;

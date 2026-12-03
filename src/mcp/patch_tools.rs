@@ -10,10 +10,11 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
-use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::api::{AtlassianApi, ContentMetadata};
 use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_MCP};
 use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
+use crate::atlassian::confluence_write::no_new_version_message;
 use crate::atlassian::content_patch::{
     parse_fragment, plan_patch, send_patch, PatchChecks, PatchPlan, PatchProduct,
 };
@@ -225,12 +226,14 @@ struct PatchReport<'a> {
     diff: &'a str,
 }
 
-/// Renders `plan`, sent or not, as the tool's YAML reply.
-fn report(plan: &PatchPlan, dry_run: bool) -> Result<String> {
+/// Renders `plan`, sent or not, as the tool's YAML reply. `kept` is the
+/// version the `noun` edited is still at when Confluence accepted the edit but
+/// made no new one.
+fn report(plan: &PatchPlan, noun: &str, dry_run: bool, kept: Option<u32>) -> Result<String> {
     let yaml = serde_norway::to_string(&PatchReport {
         id: &plan.id,
         dry_run,
-        updated: !dry_run && !plan.unchanged,
+        updated: !dry_run && !plan.unchanged && kept.is_none(),
         unchanged: plan.unchanged,
         edit: &plan.summary,
         target: &plan.target,
@@ -238,12 +241,14 @@ fn report(plan: &PatchPlan, dry_run: bool) -> Result<String> {
         version: if plan.unchanged {
             plan.base_version
         } else {
-            plan.next_version
+            kept.or(plan.next_version)
         },
         diff: &plan.diff,
     })
     .context("Failed to serialize the edit as YAML")?;
-    Ok(prepend_warnings_key(&plan.warnings, yaml))
+    let mut warnings = plan.warnings.clone();
+    warnings.extend(kept.map(|version| no_new_version_message(noun, &plan.id, version)));
+    Ok(prepend_warnings_key(&warnings, yaml))
 }
 
 /// Plans `edit` of the item `api` reads as `current`, and sends it unless it
@@ -256,10 +261,16 @@ async fn run(
     dry_run: bool,
 ) -> Result<String> {
     let plan = plan_patch(api, current, edit, checks).await?;
-    if !dry_run {
-        send_patch(api, &plan).await?;
-    }
-    report(&plan, dry_run)
+    let kept = if dry_run {
+        None
+    } else {
+        send_patch(api, &plan).await?
+    };
+    let noun = match &current.metadata {
+        ContentMetadata::Confluence { content_type, .. } => content_type.noun(),
+        ContentMetadata::Jira { .. } => "issue",
+    };
+    report(&plan, noun, dry_run, kept)
 }
 
 /// Edits the page or blog post `params.id`.
@@ -340,7 +351,9 @@ impl JiraiyaServer {
                        Returns YAML: the edit, its `target` (heading, level, container and \
                        blocks, or the matches), `matches`, the new `version` and a JFM `diff`. \
                        An edit that leaves the body as it is sends nothing, and returns \
-                       `updated: false`, `unchanged: true` and the current `version`. \
+                       `updated: false`, `unchanged: true` and the current `version`. When \
+                       Confluence accepts an edit but makes no new version, the reply has \
+                       `updated: false`, the `version` it is still at and a warning. \
                        Set `dry_run: true` to see that without writing. Use \
                        `confluence_blog_patch` for a blog post and `confluence_write` to \
                        replace a whole body. Mirrors `jiraiya confluence patch --force` (and \
@@ -809,6 +822,37 @@ mod tests {
         assert_eq!(yaml["unchanged"], true, "{reply}");
         assert!(yaml.get("version").is_none(), "{reply}");
         assert!(put_bodies(&server).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_patch_confluence_makes_no_version_for_says_so() {
+        // Issue rust-works/jiraiya#596.
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let server = wiremock::MockServer::start().await;
+            mount_sectioned_content(&server, content_type, "12345").await;
+            crate::test_support::mount_kept_version(&server, content_type.collection(), "12345", 3)
+                .await;
+            let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+            let params = ConfluencePatchParams {
+                id: "12345".to_string(),
+                edit: find("Call", "Use"),
+                ..ConfluencePatchParams::default()
+            };
+            let reply = patch_confluence(content_type, &params).await.unwrap();
+            let (yaml, warnings) = parse_with_warnings(&reply);
+            assert_eq!(yaml["updated"], false, "{reply}");
+            assert!(yaml.get("unchanged").is_none(), "{reply}");
+            assert_eq!(yaml["version"], 3, "{reply}");
+            assert_eq!(
+                warnings,
+                [format!(
+                    "Confluence accepted the update of {} 12345 but made no new version: it is \
+                     still at version 3",
+                    content_type.noun()
+                )]
+            );
+            assert_eq!(put_bodies(&server).await.len(), 1);
+        }
     }
 
     #[test]

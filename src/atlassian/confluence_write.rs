@@ -270,8 +270,8 @@ pub struct PageWritePlan {
     pub warnings: Vec<String>,
 
     /// Whether the write would leave the title and body as they are, so that
-    /// sending it would only add an identical version. The body is compared
-    /// as ADF, setting aside what Confluence keeps for itself.
+    /// there is nothing to send. The body is compared as ADF, setting aside
+    /// what Confluence keeps for itself.
     pub unchanged: bool,
 }
 
@@ -425,8 +425,33 @@ pub fn unchanged_message(
     force_hint: &str,
 ) -> String {
     format!(
-        "No changes detected: {content_type} {id} already has this title and body, so no new \
-         version was written. To write one anyway, {force_hint}"
+        "No changes detected: {content_type} {id} already has this title and body, so nothing \
+         was written. To send it anyway, {force_hint}"
+    )
+}
+
+/// Says that Confluence accepted an update of the `noun` (`page` or `blog
+/// post`) `id` without making a version of it, so that it is still at
+/// `version` (rust-works/jiraiya#596).
+pub fn no_new_version_message(noun: &str, id: &str, version: u32) -> String {
+    format!(
+        "Confluence accepted the update of {noun} {id} but made no new version: it is still at \
+         version {version}"
+    )
+}
+
+/// Says what became of an accepted write of the `content_type` `id`: that it
+/// was updated, or, with the version it was `kept` at, that Confluence made no
+/// new one.
+pub fn written_message(content_type: ConfluenceContentType, id: &str, kept: Option<u32>) -> String {
+    kept.map_or_else(
+        || format!("Updated {id} successfully."),
+        |version| {
+            format!(
+                "{}.",
+                no_new_version_message(content_type.noun(), id, version)
+            )
+        },
     )
 }
 
@@ -1440,8 +1465,21 @@ mod tests {
                 "7",
                 "pass --allow-unchanged"
             ),
-            "No changes detected: blog post 7 already has this title and body, so no new \
-             version was written. To write one anyway, pass --allow-unchanged"
+            "No changes detected: blog post 7 already has this title and body, so nothing \
+             was written. To send it anyway, pass --allow-unchanged"
+        );
+    }
+
+    #[test]
+    fn a_write_that_made_no_version_is_not_called_an_update() {
+        assert_eq!(
+            written_message(ConfluenceContentType::Page, "7", None),
+            "Updated 7 successfully."
+        );
+        assert_eq!(
+            written_message(ConfluenceContentType::BlogPost, "7", Some(2)),
+            "Confluence accepted the update of blog post 7 but made no new version: it is still \
+             at version 2."
         );
     }
 

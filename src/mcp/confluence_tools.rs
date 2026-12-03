@@ -40,7 +40,8 @@ use crate::atlassian::confluence_types::{
     SearchExcerpt, TitleOptions, WatchTarget, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
-    check_target, plan_page_write, unchanged_message, OnMismatch, OnStaleVersion, PageContent,
+    check_target, no_new_version_message, plan_page_write, unchanged_message, OnMismatch,
+    OnStaleVersion, PageContent,
 };
 use crate::atlassian::create::{
     prepend_warnings, resolve_confluence_create, DocumentSite, ShadowedField,
@@ -283,9 +284,10 @@ pub struct ConfluenceWriteParams {
     /// `false`.
     #[serde(default)]
     pub unlink_media: bool,
-    /// Writes a new version even when the content has the page's own title
-    /// and body. Without it such a write is skipped, since it would only add
-    /// an identical version, and the result says so. Defaults to `false`.
+    /// Sends the write even when the content has the page's own title and
+    /// body. Without it such a write is skipped, and the result says so.
+    /// Confluence may accept the sent write without making a new version, and
+    /// the result then says that. Defaults to `false`.
     #[serde(default)]
     pub allow_unchanged: bool,
     /// Writes even though the page's draft in the Confluence editor differs
@@ -2823,9 +2825,10 @@ impl JiraiyaServer {
                        since, the write fails with a version conflict — read the page again and \
                        reapply the change (`ignore_version: true` overwrites the newer version). \
                        A draft is updated as a draft; a trashed or archived page is not written. \
-                       Content with the page's own title and body is not written, as it would \
-                       only add an identical version: the result says no changes were detected \
-                       (`allow_unchanged: true` writes a new version anyway). \
+                       Content with the page's own title and body is not written: the result \
+                       says no changes were detected (`allow_unchanged: true` sends it anyway). \
+                       When Confluence accepts a write but makes no new version, the result \
+                       says which version the page is still at. \
                        Set `dry_run: true` first when uncertain about required fields or \
                        formatting — validates the input, reads the page, and returns the \
                        request that would be sent (method, path, body) without updating it. \
@@ -5203,8 +5206,13 @@ pub(super) async fn write_content(
 
     let mut report = warning_lines(&plan.warnings);
 
-    api.update_content(id, &adf, plan.title.as_deref(), plan.base_version)
+    let kept = api
+        .update_content(id, &adf, plan.title.as_deref(), plan.base_version)
         .await?;
+    if let Some(version) = kept {
+        report.push_str(&no_new_version_message(content_type.noun(), id, version));
+        return Ok(report);
+    }
     report.push_str(&format!("Updated {id}"));
     if plan.title.is_some() {
         report.push_str(&format!("\nTitle: {}", plan.describe_title()));
@@ -9530,11 +9538,28 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 result_text(&result),
-                "No changes detected: page 12345 already has this title and body, so no new \
-                 version was written. To write one anyway, set `allow_unchanged: true`"
+                "No changes detected: page 12345 already has this title and body, so nothing \
+                 was written. To send it anyway, set `allow_unchanged: true`"
             );
             assert!(sent_beyond_reads(&srv).await.is_empty());
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_reports_the_version_confluence_kept() {
+        // Issue rust-works/jiraiya#596.
+        let _lock = env_lock();
+        let (srv, _env) = mock_unchanged_page().await;
+        crate::test_support::mount_kept_version(&srv, "pages", "12345", 3).await;
+        let result = make_server()
+            .confluence_write(Parameters(unchanged_write(true, false)))
+            .await
+            .unwrap();
+        assert_eq!(
+            result_text(&result),
+            "Confluence accepted the update of page 12345 but made no new version: it is still \
+             at version 3"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

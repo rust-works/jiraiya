@@ -18,7 +18,8 @@ use crate::atlassian::confluence_api::{ConfluenceApi, EDIT_CLI};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
-    plan_page_write, unchanged_edit_message, OnMismatch, OnStaleVersion, PageContent,
+    plan_page_write, unchanged_edit_message, written_message, OnMismatch, OnStaleVersion,
+    PageContent,
 };
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
@@ -742,8 +743,7 @@ async fn apply_page_edit(
         } => ConfluenceContentType::BlogPost,
         _ => ConfluenceContentType::Page,
     };
-    // With nothing to write, none of the checks of a write apply, and a new
-    // version would only repeat the last one.
+    // With nothing to write, none of the checks of a write apply.
     if plan.unchanged || (untouched && plan.title.is_none()) {
         print_write_warnings(&plan.warnings);
         // What was typed and dropped exists only in the document (issue
@@ -811,9 +811,10 @@ async fn apply_page_edit(
     check_write_draft(api, id, &current, OnEditorDraft::Refuse(Some(draft_hint))).await?;
 
     print_write_warnings(&plan.warnings);
-    api.update_content(id, &validated, plan.title.as_deref(), plan.base_version)
+    let kept = api
+        .update_content(id, &validated, plan.title.as_deref(), plan.base_version)
         .await?;
-    safe_println!("Updated {id} successfully.");
+    safe_println!("{}", written_message(content_type, id, kept));
     Ok(())
 }
 
@@ -1097,11 +1098,12 @@ mod tests {
             body_adf: &'a ValidatedAdfDocument,
             _title: Option<&'a str>,
             base_version: Option<u32>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<u32>>> + Send + 'a>>
+        {
             *self.update_body.lock().unwrap() = serde_json::to_value(body_adf).ok();
             *self.update_called.lock().unwrap() = true;
             *self.update_base_version.lock().unwrap() = base_version;
-            Box::pin(async { Ok(()) })
+            Box::pin(async { Ok(None) })
         }
 
         fn verify_auth<'a>(

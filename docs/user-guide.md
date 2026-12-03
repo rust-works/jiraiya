@@ -1685,10 +1685,10 @@ the page first:
   Use `confluence move` to move a page.
 - Drafts stay drafts: `confluence publish` publishes one. Trashed and archived
   pages are not written.
-- A document with the page's own title and body is not written, since
-  Confluence would store it as a new, identical version. The write says
-  `No changes detected` and sends nothing; `--allow-unchanged` writes the new
-  version anyway (see
+- A document with the page's own title and body is not written, since there is
+  nothing to change. The write says `No changes detected` and sends nothing;
+  `--allow-unchanged` sends it anyway. Confluence may accept an update without
+  making a new version, and jiraiya then says so (see
   [Unchanged Writes](specs/jfm.md#unchanged-writes)). `edit` writes nothing
   either when you only respell the document, and has no such flag.
 - A body that drops the `annotation-id` span of an open inline comment is
@@ -1827,7 +1827,7 @@ jiraiya confluence patch 12345678 install.md --section Install --version 7
   [unpublished changes in the editor](#unpublished-changes-in-the-editor) is
   refused, as `write` refuses it, unless `--overwrite-editor-draft` is given.
 - `--dry-run` shows the section or matches the edit applies to, the version it
-  would write, and the change as a diff of the JFM.
+  would be sent as, and the change as a diff of the JFM.
 - An edit that leaves the body as it is, such as text replaced by itself,
   sends nothing and says `No changes detected`. `jira patch` does the same.
 

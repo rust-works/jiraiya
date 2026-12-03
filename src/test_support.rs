@@ -516,6 +516,28 @@ pub(crate) async fn mount_sectioned_content(
         .await;
 }
 
+/// Answers an update of content `id` of `collection` as Confluence does one it
+/// made no new version for: with the version it holds, ahead of any other mock
+/// of the update (issue rust-works/jiraiya#596).
+pub(crate) async fn mount_kept_version(
+    server: &wiremock::MockServer,
+    collection: &str,
+    id: &str,
+    version: u32,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/{collection}/{id}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": id, "version": {"number": version}})),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
 /// A body holding one paragraph of `text`.
 pub(crate) fn paragraph_body(text: &str) -> serde_json::Value {
     serde_json::json!({"version": 1, "type": "doc", "content": [

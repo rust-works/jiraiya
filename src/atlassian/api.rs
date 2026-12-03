@@ -90,13 +90,18 @@ pub trait AtlassianApi: Send + Sync {
     /// [`AtlassianError::VersionConflict`](crate::atlassian::error::AtlassianError::VersionConflict),
     /// changing nothing, when the item has moved on since; `None` accepts
     /// whatever is current. JIRA does not version issues and ignores it.
+    ///
+    /// A backend can accept an update without making a version of it, as
+    /// Confluence may when nothing it stores differs
+    /// (rust-works/jiraiya#596). The result is then the version the item is
+    /// still at; otherwise, and for a backend that cannot say, `None`.
     fn update_content<'a>(
         &'a self,
         id: &'a str,
         body_adf: &'a ValidatedAdfDocument,
         title: Option<&'a str>,
         base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>>;
 
     /// Verifies authentication and returns a display name.
     fn verify_auth<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;

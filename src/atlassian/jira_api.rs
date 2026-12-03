@@ -58,12 +58,13 @@ impl AtlassianApi for JiraApi {
         body_adf: &'a ValidatedAdfDocument,
         title: Option<&'a str>,
         _base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
         Box::pin(async move {
             self.client
                 .update_issue(id, body_adf, title)
                 .await
-                .context("Failed to update JIRA issue")
+                .context("Failed to update JIRA issue")?;
+            Ok(None)
         })
     }
 
