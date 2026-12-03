@@ -572,6 +572,14 @@ fn refuse_secret_commands<'a>(
     Ok(())
 }
 
+/// How long a settings write waits for another jiraiya process's.
+const SETTINGS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The lock a settings write holds ([`Settings::lock`]), released when it is
+/// dropped. Taking one is the only way to call the `*_locked` writers.
+#[derive(Debug)]
+pub(crate) struct SettingsLock(#[allow(dead_code)] crate::utils::fs::FileLock);
+
 impl Settings {
     /// Loads settings from the default location.
     pub fn load() -> Result<Self> {
@@ -960,6 +968,39 @@ impl Settings {
         vars: &[(&str, &str)],
         remove: &[&str],
     ) -> Result<()> {
+        // A file that cannot be read is reported as that, before the lock
+        // asks for the directory.
+        read_settings_file(path)?;
+        let lock = Self::lock(path)?;
+        Self::replace_env_vars_locked(&lock, path, profile, vars, remove)
+    }
+
+    /// Takes the lock every jiraiya write of the settings file at `path`
+    /// holds while it reads the file, changes it and writes it back, so that
+    /// two processes writing at once do not lose one of the changes. A write
+    /// that must also do other work between its read and its write (the
+    /// OAuth token refresh) takes the lock itself and writes with
+    /// [`Settings::replace_env_vars_locked`].
+    ///
+    /// The lock is on a companion file, `settings.json.lock`, which is not
+    /// replaced by a write.
+    pub(crate) fn lock(path: &Path) -> Result<SettingsLock> {
+        let mut name = path
+            .file_name()
+            .map_or_else(|| "settings.json".into(), std::ffi::OsStr::to_os_string);
+        name.push(".lock");
+        crate::utils::fs::lock_exclusive(&path.with_file_name(name), SETTINGS_LOCK_WAIT)
+            .map(SettingsLock)
+    }
+
+    /// [`Settings::replace_env_vars_in`] for a caller that holds `lock`.
+    pub(crate) fn replace_env_vars_locked(
+        _lock: &SettingsLock,
+        path: &Path,
+        profile: Option<&str>,
+        vars: &[(&str, &str)],
+        remove: &[&str],
+    ) -> Result<()> {
         let mut settings_value =
             read_settings_value(path)?.unwrap_or_else(|| serde_json::json!({}));
 
@@ -1040,6 +1081,20 @@ impl Settings {
     /// exist, the targeted map was absent, or it contained none of the keys
     /// (the file is left untouched).
     pub fn remove_env_vars_in(path: &Path, profile: Option<&str>, keys: &[&str]) -> Result<bool> {
+        if read_settings_file(path)?.is_none() {
+            return Ok(false);
+        }
+        let lock = Self::lock(path)?;
+        Self::remove_env_vars_locked(&lock, path, profile, keys)
+    }
+
+    /// [`Settings::remove_env_vars_in`] for a caller that holds `lock`.
+    pub(crate) fn remove_env_vars_locked(
+        _lock: &SettingsLock,
+        path: &Path,
+        profile: Option<&str>,
+        keys: &[&str],
+    ) -> Result<bool> {
         let Some(mut settings_value) = read_settings_value(path)? else {
             return Ok(false);
         };
@@ -1172,9 +1227,10 @@ fn read_settings_value(path: &Path) -> Result<Option<serde_json::Value>> {
 }
 
 /// The single hardened write site for the settings file: creates the parent
-/// directory `0700`, writes the pretty-printed JSON through a `0600` handle
-/// (no window where a fresh file is world-readable), and re-tightens a
-/// pre-existing looser-permission file on every write (issue #1128).
+/// directory `0700` and replaces the file in one step with a new owner-only
+/// (`0600`) one, so there is no window where a fresh file is world-readable
+/// and a failed or interrupted write leaves the old file whole (issue #603).
+/// A symbolic link at `path` is followed, so the link survives.
 fn write_settings(path: &Path, value: &serde_json::Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1183,32 +1239,8 @@ fn write_settings(path: &Path, value: &serde_json::Value) -> Result<()> {
     }
     let formatted =
         serde_json::to_string_pretty(value).context("Failed to serialize settings JSON")?;
-    write_file_0600(path, &formatted)
-        .with_context(|| format!("Failed to write {}", path.display()))?;
-    crate::utils::fs::set_file_0600(path)?;
-    Ok(())
-}
-
-/// Creates/truncates `path` with owner-only (`0600`) permissions on Unix.
-#[cfg(unix)]
-fn write_file_0600(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(contents.as_bytes())
-}
-
-/// Non-Unix fallback: a plain write ([`set_file_0600`](crate::utils::fs::set_file_0600)
-/// is a no-op there too).
-#[cfg(not(unix))]
-fn write_file_0600(path: &Path, contents: &str) -> std::io::Result<()> {
-    fs::write(path, contents)
+    crate::utils::fs::write_atomic_0600(path, formatted.as_bytes())
+        .with_context(|| format!("Failed to write {}", path.display()))
 }
 
 /// Returns an environment variable with fallback to settings, honouring the
@@ -1783,6 +1815,83 @@ mod tests {
         // A command in another map, or for a non-secret key, never blocks.
         Settings::upsert_env_vars_in(&path, None, &[("ATLASSIAN_API_TOKEN", "v")]).unwrap();
         Settings::upsert_env_vars_in(&path, None, &[("EXAMPLE_SETTING", "eu")]).unwrap();
+    }
+
+    /// rust-works/jiraiya#603: a write replaces the file in one step, so a
+    /// symbolic link at its path survives, and no temporary file is left.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_follows_a_symlinked_settings_file_and_leaves_no_temporary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("dotfiles/settings.json");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::write(&real, r#"{"env": {"KEEP": "me"}}"#).unwrap();
+        let link = tmp.path().join("home/.jiraiya/settings.json");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        Settings::upsert_env_vars_in(&link, None, &[("ATLASSIAN_PAT", "v")]).unwrap();
+        Settings::remove_env_vars_in(&link, None, &["KEEP"]).unwrap();
+
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let value = read_json(&real);
+        assert_eq!(value["env"]["ATLASSIAN_PAT"], "v");
+        assert!(value["env"].get("KEEP").is_none());
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for dir in [real.parent().unwrap(), link.parent().unwrap()] {
+            let leftovers: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        }
+    }
+
+    /// rust-works/jiraiya#603: two writers do not lose each other's changes.
+    #[test]
+    fn concurrent_writers_each_keep_their_own_change() {
+        let (_tmp, path) = temp_settings_path();
+        let path = std::sync::Arc::new(path);
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = std::sync::Arc::clone(&path);
+                std::thread::spawn(move || {
+                    let key = format!("KEY_{i}");
+                    Settings::upsert_env_vars_in(&path, None, &[(key.as_str(), "v")]).unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let value = read_json(&path);
+        for i in 0..8 {
+            assert_eq!(value["env"][format!("KEY_{i}")], "v", "KEY_{i}");
+        }
+    }
+
+    #[test]
+    fn a_held_lock_blocks_a_second_taker_until_it_is_released() {
+        let (_tmp, path) = temp_settings_path();
+        let first = Settings::lock(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(path.with_file_name(format!("{name}.lock")).exists());
+        let waiter = std::thread::spawn(move || {
+            Settings::lock(&path).map(drop).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!waiter.is_finished());
+        drop(first);
+        waiter.join().unwrap();
     }
 
     #[test]
@@ -3112,6 +3221,8 @@ mod tests {
 
         assert_eq!(read_json(path)["env"]["A_KEY"], "a");
         fs::remove_file(path).unwrap();
+        // The lock file the write took stays beside the file it guards.
+        fs::remove_file(format!("{name}.lock")).unwrap();
     }
 
     #[test]
