@@ -165,7 +165,9 @@ writing it back changes nothing. Printed on a terminal, ADF is the same JSON wit
 DEL, C1 and bidirectional characters as `\u` escapes, while JFM and storage
 format have the characters removed and a warning on stderr says how many. A copy
 taken from the screen then lacks them, so save or pipe a document you mean to
-write back.
+write back. A `--rendered` read is not such a document: it is a
+[read-only view](#reading-a-page-as-it-shows), with these characters removed
+wherever it goes.
 
 ### Keys, IDs and URLs
 
