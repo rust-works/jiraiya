@@ -216,6 +216,29 @@ platform's granular set that the agile API also lists, `read:project:jira`,
 `read:hierarchical-content:confluence`, `read:content.metadata:confluence`,
 `read:task:confluence`, `write:task:confluence`.
 
+### Admin-level scopes in the default set
+
+A few operations are listed under an administrator-level scope even though they
+only read, because that is the scope Atlassian's description gives them:
+
+- `manage:jira-configuration`: `GET /rest/api/3/priority/search` (`jira
+  priority list`) and `GET /rest/api/3/field/{fieldId}/context` with its
+  `/option` listing (`jira field options`);
+- `manage:confluence-configuration`: `GET /wiki/rest/api/settings/systemInfo`;
+- `manage:jira-project`: creating, changing and deleting project components and
+  versions. These are writes, but a token with it can also change projects
+  beyond them.
+
+The default set includes all of them, so the token the default login asks for can
+do more than a read-only use needs. To narrow it, name the scopes you want with
+`--scope` (it replaces the default set; keep `offline_access`), and leave those
+out; the commands that need them are then refused with an error naming the
+scope. The set was not tiered: asking for the least is your choice.
+
+```bash
+jiraiya login --scope "read:jira-work write:jira-work read:jira-user offline_access"
+```
+
 ### Where the table comes from
 
 The scopes were read on 2026-12-03 from the `security` entry of each operation in
