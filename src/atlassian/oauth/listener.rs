@@ -741,19 +741,28 @@ mod tests {
     async fn a_port_taken_on_the_ipv6_loopback_alone_is_refused() {
         // Another process listens on `[::1]`, where `localhost` may resolve
         // first, so the redirect and its code would go to it.
-        let Ok(other) = std::net::TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))
-        else {
-            // No IPv6 loopback here: nothing to take.
+        for _ in 0..20 {
+            let Ok(other) = std::net::TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))
+            else {
+                // No IPv6 loopback here: nothing to take.
+                return;
+            };
+            let port = other.local_addr().unwrap().port();
+            let error = match CallbackListener::bind(port).await {
+                Ok(_) => panic!("bound beside another listener on [::1]:{port}"),
+                Err(error) => format!("{error:#}"),
+            };
+            // The port was picked for `[::1]` alone, and another test may hold
+            // it on `127.0.0.1`: that is not the case this one is about.
+            if error.contains(&format!("127.0.0.1:{port}")) {
+                continue;
+            }
+            assert!(error.contains(&format!("[::1]:{port}")), "{error}");
+            assert!(error.contains("--port"), "{error}");
+            assert!(error.contains("JIRAIYA_OAUTH_REDIRECT_PORT"), "{error}");
             return;
-        };
-        let port = other.local_addr().unwrap().port();
-        let error = match CallbackListener::bind(port).await {
-            Ok(_) => panic!("bound beside another listener on [::1]:{port}"),
-            Err(error) => format!("{error:#}"),
-        };
-        assert!(error.contains(&format!("[::1]:{port}")), "{error}");
-        assert!(error.contains("--port"), "{error}");
-        assert!(error.contains("JIRAIYA_OAUTH_REDIRECT_PORT"), "{error}");
+        }
+        panic!("no port picked for [::1] was free on 127.0.0.1");
     }
 
     /// The redirect as a browser with a large `localhost` cookie jar sends it.
