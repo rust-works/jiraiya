@@ -13,7 +13,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 
-use super::error::tool_error;
+use super::cancel::{tool_error_or_cancelled, TaskCall};
 use super::server::JiraiyaServer;
 use super::truncate::build_truncated_result;
 use crate::atlassian::client::AtlassianClient;
@@ -85,14 +85,21 @@ impl JiraCloneParams {
 /// Plans the clone and returns the dry run's preview or, having cloned, the
 /// report, each with the warnings in it.
 async fn jira_clone_yaml(client: &AtlassianClient, params: &JiraCloneParams) -> Result<String> {
-    let plan = plan_clone(client, &params.key, &params.options()?).await?;
+    let call = TaskCall::current();
+    let options = params.options()?;
+    // Planning only reads, so a cancel there drops it and creates nothing.
+    let plan = call
+        .read_before_submitting(plan_clone(client, &params.key, &options))
+        .await?;
     for warning in &plan.warnings {
         tracing::warn!("{warning}");
     }
     if params.dry_run {
         return plan.dry_run_yaml();
     }
-    run_clone(client, plan).await?.to_yaml()
+    let report = run_clone(client, plan).await?;
+    call.record_if_cancelled(|| report.progress());
+    report.to_yaml()
 }
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `jira_clone_tool_router` fn.
@@ -138,7 +145,7 @@ impl JiraiyaServer {
             jira_clone_yaml(&client, &params).await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(yaml))
     }
 }

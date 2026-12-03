@@ -21,6 +21,7 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::cancel::{tool_error_or_cancelled, TaskCall};
 use super::catalogue_cache::CatalogueCache;
 use super::dry_run::{dry_run_outcome_yaml, dry_run_request_yaml};
 use super::error::tool_error;
@@ -36,7 +37,9 @@ use crate::atlassian::jira_label::{
     add_issue_labels, plan_label_removal, remove_planned_labels, requested_labels,
 };
 use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole, NotifySent};
-use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject, RankPosition};
+use crate::atlassian::jira_types::{
+    AgileBoard, AgileIssueResults, JiraAttachment, JiraProject, RankPosition,
+};
 use crate::atlassian::jira_types::{
     JiraVersionRelease, JiraVisibilityChange, JiraWorklog, WorklogEstimate, WorklogEstimateMode,
     WorklogWrite, WorklogWriteOptions,
@@ -494,7 +497,7 @@ pub(crate) async fn board_add_yaml(
     let results = client
         .move_issues_to_board(board_id, &issues, position.as_ref())
         .await?;
-    serde_norway::to_string(&results).context("Failed to serialize results as YAML")
+    agile_results_yaml(&results)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -529,6 +532,13 @@ pub struct IssueRankParams {
     /// Rank the issues immediately after this issue. Give this or `before`.
     #[serde(default)]
     pub after: Option<String>,
+}
+
+/// The results of a move or rank as YAML, recorded as well on a cancelled call
+/// (rust-works/jiraiya#582).
+fn agile_results_yaml(results: &AgileIssueResults) -> Result<String> {
+    TaskCall::current().record_if_cancelled(|| results.progress());
+    serde_norway::to_string(results).context("Failed to serialize results as YAML")
 }
 
 /// The issue list as `&str`s, refusing an empty one.
@@ -585,7 +595,7 @@ pub(crate) async fn backlog_add_yaml(
         }
         None => client.move_issues_to_backlog(&issues).await?,
     };
-    serde_norway::to_string(&results).context("Failed to serialize results as YAML")
+    agile_results_yaml(&results)
 }
 
 pub(crate) async fn issue_rank_yaml(
@@ -598,7 +608,7 @@ pub(crate) async fn issue_rank_yaml(
     let position = optional_rank_position(before, after)?
         .ok_or_else(|| anyhow!("Give `before` or `after`: the issue to rank next to."))?;
     let results = client.rank_issues(&issues, &position).await?;
-    serde_norway::to_string(&results).context("Failed to serialize results as YAML")
+    agile_results_yaml(&results)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -739,7 +749,7 @@ pub(crate) async fn sprint_add_yaml(
 ) -> Result<String> {
     let issues = issue_refs(issue_keys)?;
     let results = client.add_issues_to_sprint(sprint_id, &issues).await?;
-    serde_norway::to_string(&results).context("Failed to serialize results as YAML")
+    agile_results_yaml(&results)
 }
 
 pub(crate) async fn sprint_create_yaml(
@@ -2826,7 +2836,7 @@ impl JiraiyaServer {
             .await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -2864,7 +2874,7 @@ impl JiraiyaServer {
             .await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -2892,7 +2902,7 @@ impl JiraiyaServer {
             issue_rank_yaml(&client, &params.issue_keys, params.before, params.after).await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -3015,7 +3025,7 @@ impl JiraiyaServer {
             sprint_add_yaml(&client, params.sprint_id, &params.issue_keys).await
         })
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(yaml))
     }
 

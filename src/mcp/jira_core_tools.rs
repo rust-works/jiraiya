@@ -47,6 +47,7 @@ use crate::cli::atlassian::jira::read::{dedupe_keys, issue_adf_value, render_jfm
 use crate::cli::atlassian::jira::transition::TransitionComment;
 use crate::cli::atlassian::jira::visibility::Caller;
 
+use super::cancel::TaskCall;
 use super::catalogue_cache::CatalogueCache;
 use super::content_input::{require_content_input, resolve_content_input};
 use super::dry_run::dry_run_request_yaml;
@@ -1007,7 +1008,9 @@ async fn run_jira_bulk_create(
     links: &[BulkLinkSpec],
     fail_fast: bool,
 ) -> Result<String> {
-    yaml_result(&run_bulk_create(client, issues, links, fail_fast).await)
+    let report = run_bulk_create(client, issues, links, fail_fast).await;
+    TaskCall::current().record_if_cancelled(|| report.progress(issues.len(), links.len()));
+    yaml_result(&report)
 }
 
 /// Builds the would-be `POST /rest/api/3/issue` request for a create dry-run,
