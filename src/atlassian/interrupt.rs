@@ -28,15 +28,18 @@ tokio::task_local! {
 }
 
 /// Runs `fut` as work that `token` asks to stop.
-pub async fn scope<F: Future>(token: CancellationToken, fut: F) -> F::Output {
-    TOKEN.scope(token, fut).await
+///
+/// Not an `async fn`, which would hold `fut` twice and make a large future of
+/// the command around it.
+pub fn scope<F: Future>(token: CancellationToken, fut: F) -> impl Future<Output = F::Output> {
+    TOKEN.scope(token, fut)
 }
 
 /// Runs `fut` to its end, whatever asks the work around it to stop: a later
 /// step of a change that has made its first, which stopping would leave half
 /// made.
-pub async fn run_to_end<F: Future>(fut: F) -> F::Output {
-    TOKEN.scope(CancellationToken::new(), fut).await
+pub fn run_to_end<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    scope(CancellationToken::new(), fut)
 }
 
 /// Whether the work in progress has been asked to stop, so that it should send
