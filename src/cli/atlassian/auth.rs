@@ -7,9 +7,11 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::auth::{self, AtlassianAuth, AtlassianCredentials, AuthMode};
 use crate::atlassian::client::{AtlassianClient, AuthService};
-use crate::utils::env::SystemEnv;
+use crate::atlassian::oauth::token::AuthServer;
+use crate::atlassian::oauth::{self, store as oauth_store, Endpoints, OAuthCredentials};
+use crate::utils::env::{EnvSource, SystemEnv};
 use crate::utils::settings::{active_profile_from, profile_suffix, Settings};
-use crate::utils::terminal::{self, safe_print, safe_println};
+use crate::utils::terminal::{self, safe_print, safe_println, safe_writeln};
 
 #[cfg(any(unix, windows))]
 mod hidden_input;
@@ -27,7 +29,7 @@ pub struct AuthCommand {
 pub enum AuthSubcommands {
     /// Configures Atlassian credentials interactively.
     Login(LoginCommand),
-    /// Removes Atlassian credentials from settings.json.
+    /// Removes Atlassian credentials from settings.json, revoking an OAuth login.
     Logout(LogoutCommand),
     /// Shows the current authentication status (mirrors the `atlassian_auth_status` MCP tool).
     Status(StatusCommand),
@@ -38,7 +40,7 @@ impl AuthCommand {
     pub async fn execute(self) -> Result<()> {
         match self.command {
             AuthSubcommands::Login(cmd) => cmd.execute(),
-            AuthSubcommands::Logout(cmd) => cmd.execute(),
+            AuthSubcommands::Logout(cmd) => cmd.run().await,
             AuthSubcommands::Status(cmd) => cmd.execute().await,
         }
     }
@@ -70,6 +72,7 @@ impl LoginCommand {
             AuthMode::Bearer => AtlassianAuth::Bearer {
                 token: prompt_secret("Personal Access Token: ")?.into(),
             },
+            AuthMode::OAuth => anyhow::bail!("an OAuth login is made with `jiraiya login`"),
         };
         check_login_sources_for(
             &path,
@@ -107,12 +110,19 @@ fn check_login_sources(
     auth: &AtlassianAuth,
     raw: &impl crate::utils::env::EnvSource,
 ) -> Result<()> {
+    // A token of another kind in the process environment would conflict with
+    // the one saved, so each kind is named, the OAuth login's included.
+    let oauth_tokens = [
+        crate::atlassian::oauth::ACCESS_TOKEN_VAR,
+        crate::atlassian::oauth::REFRESH_TOKEN_VAR,
+    ];
     let (selected, opposite) = match auth {
         AtlassianAuth::Basic { .. } => (auth::ATLASSIAN_API_TOKEN, auth::ATLASSIAN_PAT),
         AtlassianAuth::Bearer { .. } => (auth::ATLASSIAN_PAT, auth::ATLASSIAN_API_TOKEN),
+        AtlassianAuth::OAuth(_) => anyhow::bail!("an OAuth login is made with `jiraiya login`"),
     };
     Settings::ensure_secrets_replaceable(path, profile, &[selected], raw)?;
-    for key in [selected, opposite] {
+    for key in [selected, opposite].into_iter().chain(oauth_tokens) {
         if crate::utils::secret_env::secret_var_is_set(raw, key) {
             anyhow::bail!(
                 "{key} has a process environment source; unset it before saving credentials"
@@ -147,11 +157,29 @@ fn save_login_to(
     Ok(())
 }
 
-/// Removes Atlassian credentials.
+/// Removes Atlassian credentials, and revokes an OAuth login at Atlassian.
 #[derive(Parser)]
 pub struct LogoutCommand;
 
 impl LogoutCommand {
+    /// Signs out: revokes an OAuth login at Atlassian, as far as that works,
+    /// then removes the credentials from settings.json
+    /// ([`LogoutCommand::execute`]).
+    // patchcov: coverage ignore reason="process-bound: reads the real settings and environment and contacts Atlassian; revoke_login and run_logout are the tested seams"
+    pub async fn run(self) -> Result<()> {
+        let path = Settings::get_settings_path()?;
+        let profile = active_profile_from(&SystemEnv);
+        revoke_login(
+            &path,
+            profile.as_deref(),
+            &SystemEnv,
+            &Endpoints::default(),
+            &mut io::stderr(),
+        )
+        .await;
+        self.execute()
+    } // patchcov: coverage end
+
     /// Removes Atlassian credential keys from settings.json — from the active
     /// profile's `env` map when a profile is selected (issue #1116).
     pub fn execute(self) -> Result<()> {
@@ -160,6 +188,50 @@ impl LogoutCommand {
             active_profile_from(&SystemEnv).as_deref(),
         )
     }
+}
+
+/// Asks Atlassian to revoke the OAuth login the profile holds in
+/// `settings.json`, and says how it went. Never fails: the credentials are
+/// removed from this machine either way.
+///
+/// The refresh token is the one revoked (the access token only lives an
+/// hour). Atlassian does not document the revocation endpoint, so a refusal
+/// only means the login has to be removed in the account's app settings.
+async fn revoke_login(
+    settings_path: &std::path::Path,
+    profile: Option<&str>,
+    raw: &(dyn EnvSource + Sync),
+    endpoints: &Endpoints,
+    err: &mut (dyn Write + Send),
+) {
+    let Ok(settings) = Settings::load_from_path(settings_path) else {
+        return;
+    };
+    let tokens = oauth_store::stored_tokens(&settings, profile);
+    let Some(token) = tokens.refresh.or(tokens.access) else {
+        return;
+    };
+    let app = match profile {
+        Some(name) => oauth_store::app_credentials(&settings.profile_env_source_with(&raw, name)),
+        None => oauth_store::app_credentials(&settings.env_source_with(&raw)),
+    };
+    let revoked = match app {
+        Ok(app) => match AuthServer::new(endpoints.clone()) {
+            Ok(server) => server.revoke(&app, &token).await.map_err(|e| e.to_string()),
+            Err(error) => Err(format!("{error:#}")),
+        },
+        Err(error) => Err(format!("{error:#}")),
+    };
+    let _ = match revoked {
+        Ok(()) => safe_writeln!(err, "Revoked the OAuth login at Atlassian."),
+        Err(reason) => safe_writeln!(
+            err,
+            "Could not revoke the OAuth login at Atlassian ({}); it is removed from this machine \
+             and its tokens expire on their own. To revoke it now, remove the app's access at \
+             https://id.atlassian.com/manage-profile/apps",
+            terminal::line(&reason)
+        ),
+    };
 }
 
 /// Removes Atlassian credential keys from an explicit settings-file path and
@@ -196,8 +268,45 @@ impl StatusCommand {
         let credentials = auth::load_credentials()?;
         let client = AtlassianClient::from_credentials(&credentials)?;
         safe_println!("Authentication: {:?}", credentials.auth.mode());
+        if let AtlassianAuth::OAuth(login) = &credentials.auth {
+            describe_oauth(login, &credentials.instance_url, &mut io::stdout().lock())?;
+        }
         run_auth_status(&client, &credentials.instance_url, self.service).await
     }
+}
+
+/// What an OAuth login is: its site, scopes and expiry, and whether it can be
+/// refreshed. Never a token.
+fn describe_oauth(login: &OAuthCredentials, instance_url: &str, out: &mut dyn Write) -> Result<()> {
+    safe_writeln!(out, "Site: {instance_url} (cloud ID {})", login.cloud_id)?;
+    if login.scopes.is_empty() {
+        safe_writeln!(out, "Scopes: not recorded")?;
+    } else {
+        safe_writeln!(out, "Scopes: {}", login.scopes.join(" "))?;
+    }
+    match login.expires_at {
+        Some(at) => {
+            let left = at - oauth::now_unix();
+            let when = oauth::format_expiry(at);
+            if left > 0 {
+                safe_writeln!(
+                    out,
+                    "Access token expires: {when} (in {} minutes)",
+                    left / 60
+                )?;
+            } else {
+                safe_writeln!(out, "Access token expired: {when}")?;
+            }
+        }
+        None => safe_writeln!(out, "Access token expires: unknown")?,
+    }
+    let refresh = match (&login.home.read_only, &login.refresh_token) {
+        (_, None) => "none: run `jiraiya login` when the access token expires".to_string(),
+        (Some(reason), Some(_)) => format!("not refreshed here, it is read-only ({reason})"),
+        (None, Some(_)) => "refreshed automatically".to_string(),
+    };
+    safe_writeln!(out, "Refresh token: {refresh}")?;
+    Ok(())
 }
 
 /// Verifies authentication and displays the current user.
@@ -732,5 +841,284 @@ mod tests {
         assert!(
             check_login_sources_for(&path, Some("p"), &credentials, true, &MapEnv::new()).is_err()
         );
+    }
+
+    // ---- OAuth logins (issue #606) ----
+
+    mod oauth_logins {
+        use super::*;
+        use crate::atlassian::oauth::{now_unix, OAuthRuntime, TokenHome};
+        use crate::test_support::env::MapEnv;
+        use crate::utils::secret::Secret;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const REFRESH: &str = "refresh-secret-value";
+        const SECRET: &str = "client-secret-value";
+
+        fn endpoints(server: &MockServer) -> Endpoints {
+            Endpoints {
+                auth_base: server.uri(),
+                api_base: server.uri(),
+            }
+        }
+
+        fn settings_file(contents: &serde_json::Value) -> (tempfile::TempDir, std::path::PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            std::fs::write(&path, contents.to_string()).unwrap();
+            (dir, path)
+        }
+
+        fn logged_in(env: &serde_json::Value) -> serde_json::Value {
+            let mut map = serde_json::json!({
+                "ATLASSIAN_OAUTH_ACCESS_TOKEN": "access-secret-value",
+                "ATLASSIAN_OAUTH_REFRESH_TOKEN": REFRESH,
+                "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1",
+                "JIRAIYA_OAUTH_CLIENT_ID": "client-1",
+                "JIRAIYA_OAUTH_CLIENT_SECRET": SECRET,
+            });
+            map.as_object_mut()
+                .unwrap()
+                .extend(env.as_object().unwrap().clone());
+            map
+        }
+
+        async fn revoke(
+            path: &std::path::Path,
+            profile: Option<&str>,
+            server: &MockServer,
+        ) -> String {
+            let mut err = Vec::new();
+            revoke_login(path, profile, &MapEnv::new(), &endpoints(server), &mut err).await;
+            let text = String::from_utf8(err).unwrap();
+            for secret in [REFRESH, SECRET, "access-secret-value"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+            text
+        }
+
+        #[tokio::test]
+        async fn logging_out_revokes_the_refresh_token() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/oauth/revoke"))
+                .and(body_partial_json(serde_json::json!({
+                    "token": REFRESH,
+                    "client_id": "client-1",
+                })))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (_dir, path) =
+                settings_file(&serde_json::json!({"env": logged_in(&serde_json::json!({}))}));
+            assert_eq!(
+                revoke(&path, None, &server).await,
+                "Revoked the OAuth login at Atlassian.\n"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_refused_revocation_is_reported_and_does_not_stop_the_logout() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/oauth/revoke"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            let (_dir, path) =
+                settings_file(&serde_json::json!({"env": logged_in(&serde_json::json!({}))}));
+            let text = revoke(&path, None, &server).await;
+            assert!(text.contains("Could not revoke"), "{text}");
+            assert!(
+                text.contains("https://id.atlassian.com/manage-profile/apps"),
+                "{text}"
+            );
+            // The credentials are removed from the machine regardless.
+            assert!(run_logout(&path, None).is_ok());
+            let saved: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved["env"], serde_json::json!({}));
+        }
+
+        #[tokio::test]
+        async fn a_login_whose_app_is_gone_is_removed_without_a_revocation() {
+            let server = MockServer::start().await;
+            let (_dir, path) = settings_file(&serde_json::json!({"env": {
+                "ATLASSIAN_OAUTH_ACCESS_TOKEN": "access-secret-value",
+            }}));
+            let text = revoke(&path, None, &server).await;
+            assert!(text.contains("Could not revoke"), "{text}");
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn no_oauth_login_means_nothing_to_revoke_and_nothing_said() {
+            let server = MockServer::start().await;
+            let (_dir, path) = settings_file(&serde_json::json!({"env": {
+                "ATLASSIAN_API_TOKEN": "t",
+            }}));
+            assert_eq!(revoke(&path, None, &server).await, "");
+            // No file at all, or one that is not JSON, is nothing to revoke either.
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(
+                revoke(&dir.path().join("none.json"), None, &server).await,
+                ""
+            );
+            std::fs::write(dir.path().join("bad.json"), "{").unwrap();
+            assert_eq!(
+                revoke(&dir.path().join("bad.json"), None, &server).await,
+                ""
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_profile_revokes_its_own_login() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/oauth/revoke"))
+                .and(body_partial_json(
+                    serde_json::json!({"token": "work-refresh"}),
+                ))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (_dir, path) = settings_file(&serde_json::json!({
+                "env": logged_in(&serde_json::json!({})),
+                "profiles": {"work": {"env": logged_in(&serde_json::json!({
+                    "ATLASSIAN_OAUTH_REFRESH_TOKEN": "work-refresh"
+                }))}},
+            }));
+            let text = revoke(&path, Some("work"), &server).await;
+            assert!(text.contains("Revoked"), "{text}");
+        }
+
+        #[tokio::test]
+        async fn an_access_token_alone_is_revoked_in_place_of_a_refresh_token() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/oauth/revoke"))
+                .and(body_partial_json(
+                    serde_json::json!({"token": "only-access"}),
+                ))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (_dir, path) = settings_file(&serde_json::json!({"env": {
+                "ATLASSIAN_OAUTH_ACCESS_TOKEN": "only-access",
+                "JIRAIYA_OAUTH_CLIENT_ID": "client-1",
+                "JIRAIYA_OAUTH_CLIENT_SECRET": SECRET,
+            }}));
+            let mut err = Vec::new();
+            revoke_login(&path, None, &MapEnv::new(), &endpoints(&server), &mut err).await;
+            assert!(String::from_utf8(err).unwrap().contains("Revoked"));
+        }
+
+        fn login(
+            read_only: Option<&str>,
+            refresh: bool,
+            expires_in: Option<i64>,
+        ) -> OAuthCredentials {
+            OAuthCredentials {
+                access_token: Some(Secret::new("access-secret-value")),
+                refresh_token: refresh.then(|| Secret::new(REFRESH)),
+                expires_at: expires_in.map(|seconds| now_unix() + seconds),
+                cloud_id: "cloud-1".to_string(),
+                scopes: vec!["read:jira-work".to_string(), "offline_access".to_string()],
+                home: TokenHome {
+                    settings_path: None,
+                    profile: None,
+                    read_only: read_only.map(str::to_string),
+                },
+                runtime: OAuthRuntime::default(),
+            }
+        }
+
+        fn described(login: &OAuthCredentials) -> String {
+            let mut out = Vec::new();
+            describe_oauth(login, "https://example.atlassian.net", &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                !text.contains(REFRESH) && !text.contains("access-secret-value"),
+                "{text}"
+            );
+            text
+        }
+
+        #[test]
+        fn the_status_describes_the_site_the_scopes_and_the_expiry() {
+            let text = described(&login(None, true, Some(3600)));
+            assert!(
+                text.contains("Site: https://example.atlassian.net (cloud ID cloud-1)"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Scopes: read:jira-work offline_access"),
+                "{text}"
+            );
+            assert!(text.contains("Access token expires: "), "{text}");
+            assert!(text.contains("minutes)"), "{text}");
+            assert!(
+                text.contains("Refresh token: refreshed automatically"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn the_status_says_what_it_does_not_know_or_cannot_do() {
+            let mut unknown = login(None, false, None);
+            unknown.scopes.clear();
+            let text = described(&unknown);
+            assert!(text.contains("Scopes: not recorded"), "{text}");
+            assert!(text.contains("Access token expires: unknown"), "{text}");
+            assert!(
+                text.contains("Refresh token: none: run `jiraiya login`"),
+                "{text}"
+            );
+
+            let text = described(&login(None, true, Some(-30)));
+            assert!(text.contains("Access token expired: "), "{text}");
+
+            let text = described(&login(
+                Some("it comes from the environment"),
+                true,
+                Some(60),
+            ));
+            assert!(
+                text.contains(
+                    "not refreshed here, it is read-only (it comes from the environment)"
+                ),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn an_api_token_login_refuses_an_exported_oauth_token_and_an_oauth_login_is_not_its_to_save(
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            let basic = AtlassianAuth::Basic {
+                email: "me@example.com".to_string(),
+                api_token: "t".into(),
+            };
+            let exported = MapEnv::new().with("ATLASSIAN_OAUTH_REFRESH_TOKEN", "x");
+            let error = check_login_sources(&path, None, &basic, &exported).unwrap_err();
+            assert!(
+                error.to_string().contains("ATLASSIAN_OAUTH_REFRESH_TOKEN"),
+                "{error:#}"
+            );
+            let error = check_login_sources(
+                &path,
+                None,
+                &AtlassianAuth::OAuth(Box::new(login(None, true, None))),
+                &MapEnv::new(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("`jiraiya login`"), "{error:#}");
+        }
     }
 }

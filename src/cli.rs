@@ -61,6 +61,10 @@ pub enum Commands {
     Confluence(atlassian::confluence::ConfluenceCommand),
     /// Converts between JFM markdown and ADF JSON.
     Convert(atlassian::convert::ConvertCommand),
+    /// Signs in to Atlassian Cloud with OAuth 2.0 in the browser.
+    Login(atlassian::login::LoginCommand),
+    /// Signs out: removes the stored credentials, revoking an OAuth login.
+    Logout(atlassian::auth::LogoutCommand),
     /// Manages Atlassian Cloud credentials.
     Auth(atlassian::auth::AuthCommand),
     /// Search the local invocation + HTTP request log.
@@ -205,6 +209,8 @@ impl Commands {
             Self::Jira(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Confluence(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Convert(cmd) => cmd.execute(),
+            Self::Login(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Logout(cmd) => cmd.run().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Auth(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Log(log_cmd) => log_cmd.execute(),
             Self::Resources(resources_cmd) => resources_cmd.execute(),
@@ -698,6 +704,43 @@ mod tests {
         ] {
             assert_eq!(call_target_of(argv), selected(instance), "{argv:?}");
         }
+    }
+
+    /// `login` and `logout` are top-level commands (rust-works/jiraiya#606) whose
+    /// only global flag is `--profile`: they have no `--instance`.
+    #[test]
+    fn login_and_logout_are_top_level_commands_that_take_only_the_profile_flag() {
+        assert!(matches!(
+            Cli::try_parse_from(["jiraiya", "login", "--no-browser", "--port", "9000"])
+                .unwrap()
+                .command,
+            Commands::Login(_)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["jiraiya", "logout"]).unwrap().command,
+            Commands::Logout(_)
+        ));
+        for argv in [
+            &["jiraiya", "--profile", "work", "login"][..],
+            &["jiraiya", "login", "--profile", "work"],
+            &["jiraiya", "logout", "--profile", "work"],
+        ] {
+            let target = call_target_of(argv).unwrap();
+            assert_eq!(target.profile.as_deref(), Some("work"), "{argv:?}");
+            assert_eq!(target.instance, None, "{argv:?}");
+        }
+        assert_eq!(call_target_of(&["jiraiya", "login"]), None);
+        assert!(
+            Cli::try_parse_from(["jiraiya", "login", "--instance", "https://x.atlassian.net"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "jiraiya",
+            "logout",
+            "--instance",
+            "https://x.atlassian.net"
+        ])
+        .is_err());
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::atlassian::error::AtlassianError;
 use crate::atlassian::instance_url::{
     allow_insecure_http, is_cloud_url, validate_instance_url, ALLOW_INSECURE_HTTP_ENV,
 };
+use crate::atlassian::oauth::{self, store as oauth_store, OAuthCredentials};
 use crate::atlassian::pasted_url;
 use crate::utils::env::{EnvSource, SystemEnv};
 use crate::utils::secret::Secret;
@@ -54,6 +55,8 @@ pub enum AtlassianAuth {
         /// Personal Access Token.
         token: Secret,
     },
+    /// Cloud OAuth 2.0 (3LO) login made with `jiraiya login`.
+    OAuth(Box<OAuthCredentials>),
 }
 
 /// Non-secret authentication mode.
@@ -65,6 +68,24 @@ pub enum AuthMode {
     Basic,
     /// Personal Access Token without email.
     Bearer,
+    /// An OAuth 2.0 login. Not a choice of `auth login --auth-mode`: it is made
+    /// with `jiraiya login`.
+    #[value(skip)]
+    #[serde(rename = "oauth")]
+    OAuth,
+}
+
+impl AuthMode {
+    /// The deployment the mode is for: a Cloud site for an API token and for
+    /// an OAuth login (which Atlassian offers for Cloud only), Server or Data
+    /// Center for a personal access token.
+    #[must_use]
+    pub const fn deployment(self) -> Self {
+        match self {
+            Self::Basic | Self::OAuth => Self::Basic,
+            Self::Bearer => Self::Bearer,
+        }
+    }
 }
 
 impl AtlassianAuth {
@@ -74,6 +95,7 @@ impl AtlassianAuth {
         match self {
             Self::Basic { .. } => AuthMode::Basic,
             Self::Bearer { .. } => AuthMode::Bearer,
+            Self::OAuth(_) => AuthMode::OAuth,
         }
     }
 
@@ -87,6 +109,7 @@ impl AtlassianAuth {
                 api_token.expose_secret()
             }
             Self::Bearer { token } => token.expose_secret(),
+            Self::OAuth(credentials) => return validate_oauth(credentials),
         };
         if token.trim().is_empty() {
             anyhow::bail!("Atlassian token must not be blank");
@@ -96,6 +119,30 @@ impl AtlassianAuth {
         }
         Ok(())
     }
+}
+
+/// [`AtlassianAuth::validate`] for an OAuth login: a site to use it on, a
+/// token, and no token with characters a header cannot carry.
+fn validate_oauth(credentials: &OAuthCredentials) -> Result<()> {
+    if !credentials.is_usable() {
+        anyhow::bail!(
+            "an OAuth login needs a site ({}) and an access token or a refresh token",
+            oauth::CLOUD_ID_VAR
+        );
+    }
+    for token in [&credentials.access_token, &credentials.refresh_token]
+        .into_iter()
+        .flatten()
+    {
+        let token = token.expose_secret();
+        if token.trim().is_empty() {
+            anyhow::bail!("Atlassian token must not be blank");
+        }
+        if token.chars().any(char::is_control) {
+            anyhow::bail!("Atlassian token contains invalid control characters");
+        }
+    }
+    Ok(())
 }
 
 /// Atlassian credentials for one instance.
@@ -133,7 +180,9 @@ pub fn load_credentials() -> Result<AtlassianCredentials> {
     let credentials = if target.is_empty() && active_profile_from(&SystemEnv).is_none() {
         load_credentials_with_instance(instance_override().as_deref())?
     } else {
-        with_loaded_settings(|settings| load_credentials_for_target(settings, &SystemEnv, &target))?
+        locate_tokens(with_loaded_settings(|settings| {
+            load_credentials_for_target(settings, &SystemEnv, &target)
+        })?)
     };
     pasted_url::check_pasted_urls(&credentials.instance_url)?;
     Ok(credentials)
@@ -281,7 +330,8 @@ pub(crate) fn load_credentials_for_target(
     let instance = target.instance.as_deref();
     let Some(profile) = target.profile.as_deref() else {
         let env = settings.env_source_with(raw);
-        return load_credentials_from(&env, None, instance);
+        return load_credentials_from(&env, None, instance)
+            .map(|credentials| attach_tokens_home(credentials, settings, raw, None));
     };
     let process_wide = active_profile_from(raw).as_deref() == Some(profile);
     let ignored = if process_wide {
@@ -302,7 +352,12 @@ pub(crate) fn load_credentials_for_target(
             if let Some(warning) = ignored_credentials_warning(&ignored, profile) {
                 warn_once(&IGNORED_WARNINGS, warning);
             }
-            Ok(credentials)
+            Ok(attach_tokens_home(
+                credentials,
+                settings,
+                raw,
+                Some(profile),
+            ))
         }
         Err(mut e) => {
             // Name what the process environment sets for a missing value:
@@ -340,13 +395,18 @@ fn ignored_process_credentials(
         .chain([ALLOW_INSECURE_HTTP_ENV])
         .filter(|key| raw.var(key).is_some_and(|v| !v.trim().is_empty()))
         .map(|key| (key, key.to_string()));
-    let secrets = [ATLASSIAN_API_TOKEN, ATLASSIAN_PAT]
-        .into_iter()
-        .flat_map(|key| {
-            secret_vars_set(raw, key)
-                .into_iter()
-                .map(move |name| (key, name))
-        });
+    let secrets = [
+        ATLASSIAN_API_TOKEN,
+        ATLASSIAN_PAT,
+        oauth::ACCESS_TOKEN_VAR,
+        oauth::REFRESH_TOKEN_VAR,
+    ]
+    .into_iter()
+    .flat_map(|key| {
+        secret_vars_set(raw, key)
+            .into_iter()
+            .map(move |name| (key, name))
+    });
     plain.chain(secrets).collect()
 }
 
@@ -468,23 +528,27 @@ pub(crate) fn check_call_target_with(
                      {ATLASSIAN_INSTANCE_OVERRIDE_ENV}; configured: {known}"
                 );
             }
-            let (own, has_pat) = match target.profile.as_deref() {
-                Some(profile) => (
+            let (own, has_pat, has_oauth) = if let Some(profile) = target.profile.as_deref() {
+                let env = settings.profile_env_source_with(raw, profile);
+                (
                     own_instance.iter().cloned().collect(),
-                    secret_var_is_set(
-                        &settings.profile_env_source_with(raw, profile),
-                        ATLASSIAN_PAT,
-                    ),
-                ),
-                None => (
+                    secret_var_is_set(&env, ATLASSIAN_PAT),
+                    has_oauth_tokens(&env),
+                )
+            } else {
+                let env = settings.env_source_with(raw);
+                (
                     server_instance_urls(settings, raw),
-                    secret_var_is_set(&settings.env_source_with(raw), ATLASSIAN_PAT),
-                ),
+                    secret_var_is_set(&env, ATLASSIAN_PAT),
+                    has_oauth_tokens(&env),
+                )
             };
             // An Atlassian account's API token works on every Cloud site it
             // belongs to, and Atlassian runs them all; any other pairing would
-            // hand one party's credentials to another.
+            // hand one party's credentials to another. An OAuth login is for
+            // the one site it was made on.
             let cloud_to_cloud = !has_pat
+                && !has_oauth
                 && is_cloud_url(&wanted)
                 && !own.is_empty()
                 && own.iter().all(|url| is_cloud_url(url));
@@ -591,8 +655,43 @@ pub fn load_credentials_with_instance(
             };
             return load_credentials_for_target(settings, &SystemEnv, &target);
         }
-        load_credentials_from(&settings.env_source(), None, instance_override)
+        let env = settings.env_source();
+        load_credentials_from(&env, None, instance_override)
+            .map(|credentials| attach_tokens_home(credentials, settings, &SystemEnv, None))
+            .map(locate_tokens)
     })
+}
+
+/// Where an OAuth login's tokens live, so that a refresh can write them back:
+/// the profile and whether they are read-only (see [`oauth_store::home_for`]).
+fn attach_tokens_home(
+    mut credentials: AtlassianCredentials,
+    settings: &Settings,
+    raw: &impl EnvSource,
+    profile: Option<&str>,
+) -> AtlassianCredentials {
+    if let AtlassianAuth::OAuth(login) = &mut credentials.auth {
+        login.home = oauth_store::home_for(settings, raw, profile);
+    }
+    credentials
+}
+
+/// Completes an OAuth login's home with the settings file the credentials were
+/// loaded from, the default one. Credentials of any other kind pass unchanged.
+fn locate_tokens(mut credentials: AtlassianCredentials) -> AtlassianCredentials {
+    if let AtlassianAuth::OAuth(login) = &mut credentials.auth {
+        login.home = oauth_store::with_path(
+            std::mem::take(&mut login.home),
+            Settings::get_settings_path().ok(),
+        );
+    }
+    credentials
+}
+
+/// Whether `env` sets an OAuth token, in any of its forms.
+fn has_oauth_tokens(env: &impl EnvSource) -> bool {
+    secret_var_is_set(env, oauth::ACCESS_TOKEN_VAR)
+        || secret_var_is_set(env, oauth::REFRESH_TOKEN_VAR)
 }
 
 /// Resolves credentials through an injected layered environment source.
@@ -607,6 +706,14 @@ pub(crate) fn load_credentials_from(
     let allow_insecure_http = allow_insecure_http(env);
     let scope = scope_status_with(env, allow_insecure_http);
     if scope.configuration_state == ConfigurationState::Conflict {
+        if scope.has_oauth {
+            anyhow::bail!(
+                "an OAuth login ({}) conflicts with {ATLASSIAN_API_TOKEN} or {ATLASSIAN_PAT}; \
+                 configure only one: `jiraiya login` replaces an API token or a PAT, and \
+                 `jiraiya auth login` replaces an OAuth login",
+                oauth::ACCESS_TOKEN_VAR
+            );
+        }
         anyhow::bail!(
             "ATLASSIAN_PAT and ATLASSIAN_API_TOKEN conflict; configure only one token source"
         );
@@ -629,6 +736,33 @@ pub(crate) fn load_credentials_from(
         }
         .into());
     };
+    if scope.has_oauth {
+        let login = oauth_store::credentials_from(env)?
+            .ok_or_else(|| anyhow::anyhow!("the OAuth login is not set"))?;
+        if login.cloud_id.is_empty() {
+            return Err(AtlassianError::CredentialsNotFound {
+                nothing_set: false,
+                missing: vec![oauth::CLOUD_ID_VAR.to_string()],
+                profile: profile.map(str::to_owned),
+                ignored: Vec::new(),
+            }
+            .into());
+        }
+        // The login's cloud ID is the site it was made on: requests for
+        // another site would be sent to this one.
+        if let Some(configured) = scope.instance_url.as_deref() {
+            if configured.trim_end_matches('/') != instance_url.trim_end_matches('/') {
+                anyhow::bail!(
+                    "{instance_url} is not the site of the OAuth login ({configured}); a login \
+                     is for one site, so log in to the other with `jiraiya login --site`, in its \
+                     own profile if both are needed"
+                );
+            }
+        }
+        let auth = AtlassianAuth::OAuth(Box::new(login));
+        auth.validate()?;
+        return Ok(AtlassianCredentials { instance_url, auth });
+    }
     // Every value checked above is set, and a set secret source resolves to
     // a value or an error; the blank fallbacks are only a guard, which
     // `validate` refuses.
@@ -656,6 +790,7 @@ fn missing_credentials(scope: &AtlassianScopeStatus, has_instance: bool) -> Vec<
         missing.push(ATLASSIAN_INSTANCE_URL.to_string());
     }
     match (scope.has_pat, scope.has_email, scope.has_token) {
+        _ if scope.has_oauth => {}
         (true, ..) | (false, true, true) => {}
         // Named, not built with the resolver's helpers: only the resolver
         // may spell out a `_COMMAND` companion in code (ADR-0090).
@@ -704,6 +839,13 @@ pub struct AtlassianScopeStatus {
     pub has_token: bool,
     /// Whether a PAT source is present, without resolving it.
     pub has_pat: bool,
+    /// Whether an OAuth login's token is present, in any form, without
+    /// resolving it. Omitted when there is none.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_oauth: bool,
+    /// What the OAuth login is, when there is one; never a token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthStatus>,
     /// Unambiguous selected authentication mode, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_mode: Option<AuthMode>,
@@ -723,6 +865,27 @@ pub struct AtlassianScopeStatus {
     /// valid or not set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_url_error: Option<String>,
+}
+
+/// What an OAuth login is, for a status: the site, what it may do and when
+/// the access token expires. Never a token.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct OAuthStatus {
+    /// The cloud ID of the site the login is for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_id: Option<String>,
+    /// The scopes the token was issued with, if recorded.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// When the access token expires, as an RFC 3339 time, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_token_expires: Option<String>,
+    /// Whether a refresh token is present, so the login can be kept alive.
+    pub has_refresh_token: bool,
+    /// Why the tokens cannot be refreshed and written back, when they cannot:
+    /// they come from the environment, or from a file, command or `_ENV`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<String>,
 }
 
 /// Aggregate credential status across every known Atlassian scope.
@@ -817,11 +980,14 @@ pub(crate) fn status_with(
         );
         scope
     };
+    let mut scope = scope;
+    note_read_only(&mut scope, settings, raw, target.profile.as_deref());
     let profiles = settings
         .profile_names()
         .into_iter()
         .map(|name| {
             let mut scope = profile_scope_status(settings, raw, name);
+            note_read_only(&mut scope, settings, raw, Some(name));
             if scope.instance_url.is_some() {
                 scope.instance_source = Some(format!(
                     "{ATLASSIAN_INSTANCE_URL} from {}",
@@ -835,6 +1001,20 @@ pub(crate) fn status_with(
         settings_error: None,
         scopes: vec![scope],
         profiles,
+    }
+}
+
+/// Records on an OAuth login's status why its tokens cannot be refreshed, when
+/// they cannot: they are read from the environment or a file, command or
+/// `_ENV` form.
+fn note_read_only(
+    scope: &mut AtlassianScopeStatus,
+    settings: &Settings,
+    raw: &impl EnvSource,
+    profile: Option<&str>,
+) {
+    if let Some(oauth) = &mut scope.oauth {
+        oauth.read_only = oauth_store::read_only_reason(settings, raw, profile);
     }
 }
 
@@ -893,14 +1073,15 @@ fn configuration_state(scope: &AtlassianScopeStatus) -> ConfigurationState {
         has_email,
         has_token,
         has_pat,
+        has_oauth,
         ..
     } = *scope;
     let has_instance = scope.instance_url.is_some();
-    if has_token && has_pat {
+    if usize::from(has_token) + usize::from(has_pat) + usize::from(has_oauth) > 1 {
         ConfigurationState::Conflict
-    } else if (has_pat || (has_token && has_email)) && has_instance {
+    } else if (has_pat || has_oauth || (has_token && has_email)) && has_instance {
         ConfigurationState::Configured
-    } else if !has_email && !has_token && !has_pat && !has_instance {
+    } else if !has_email && !has_token && !has_pat && !has_oauth && !has_instance {
         ConfigurationState::Missing
     } else {
         ConfigurationState::Incomplete
@@ -941,9 +1122,11 @@ fn scope_status_with(env: &impl EnvSource, allow_insecure_http: bool) -> Atlassi
         .is_some_and(|v| !v.trim().is_empty());
     let has_token = secret_var_is_set(env, ATLASSIAN_API_TOKEN);
     let has_pat = secret_var_is_set(env, ATLASSIAN_PAT);
-    let auth_mode = match (has_token, has_pat) {
-        (true, false) => Some(AuthMode::Basic),
-        (false, true) => Some(AuthMode::Bearer),
+    let has_oauth = has_oauth_tokens(env);
+    let auth_mode = match (has_token, has_pat, has_oauth) {
+        (true, false, false) => Some(AuthMode::Basic),
+        (false, true, false) => Some(AuthMode::Bearer),
+        (false, false, true) => Some(AuthMode::OAuth),
         _ => None,
     };
     let mut scope = AtlassianScopeStatus {
@@ -952,6 +1135,8 @@ fn scope_status_with(env: &impl EnvSource, allow_insecure_http: bool) -> Atlassi
         has_email,
         has_token,
         has_pat,
+        has_oauth,
+        oauth: has_oauth.then(|| oauth_status(env)),
         auth_mode,
         configuration_state: ConfigurationState::Missing,
         instance_url,
@@ -960,6 +1145,26 @@ fn scope_status_with(env: &impl EnvSource, allow_insecure_http: bool) -> Atlassi
     };
     scope.configuration_state = configuration_state(&scope);
     scope
+}
+
+/// The OAuth login `env` holds, without resolving any token source.
+fn oauth_status(env: &impl EnvSource) -> OAuthStatus {
+    OAuthStatus {
+        cloud_id: env
+            .var(oauth::CLOUD_ID_VAR)
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty()),
+        scopes: env
+            .var(oauth::SCOPES_VAR)
+            .map(|scopes| scopes.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default(),
+        access_token_expires: env
+            .var(oauth::EXPIRES_AT_VAR)
+            .and_then(|value| value.trim().parse().ok())
+            .map(oauth::format_expiry),
+        has_refresh_token: secret_var_is_set(env, oauth::REFRESH_TOKEN_VAR),
+        read_only: None,
+    }
 }
 
 /// Saves Atlassian credentials to `~/.jiraiya/settings.json`.
@@ -998,14 +1203,27 @@ pub(crate) fn save_credentials_to(
                 (ATLASSIAN_EMAIL, email.as_str()),
                 (ATLASSIAN_API_TOKEN, api_token.expose_secret()),
             ]);
-            vec![ATLASSIAN_PAT]
+            [vec![ATLASSIAN_PAT], oauth_login_keys()].concat()
         }
         AtlassianAuth::Bearer { token } => {
             vars.push((ATLASSIAN_PAT, token.expose_secret()));
-            vec![ATLASSIAN_EMAIL, ATLASSIAN_API_TOKEN]
+            [
+                vec![ATLASSIAN_EMAIL, ATLASSIAN_API_TOKEN],
+                oauth_login_keys(),
+            ]
+            .concat()
+        }
+        AtlassianAuth::OAuth(_) => {
+            anyhow::bail!("an OAuth login is saved by `jiraiya login`, not by `auth login`")
         }
     };
     Settings::replace_env_vars_in(settings_path, profile, &vars, &remove)
+}
+
+/// The keys of an OAuth login's tokens and site, which a Basic or PAT login
+/// replaces: two credentials in one map would conflict.
+fn oauth_login_keys() -> Vec<&'static str> {
+    oauth_store::LOGIN_KEYS.to_vec()
 }
 
 /// Checks an instance URL about to be saved to `settings_path` with
@@ -1064,11 +1282,16 @@ pub(crate) fn remove_credentials_at(
         settings_path,
         profile,
         &[
-            ATLASSIAN_INSTANCE_URL,
-            ATLASSIAN_EMAIL,
-            ATLASSIAN_API_TOKEN,
-            ATLASSIAN_PAT,
-        ],
+            &[
+                ATLASSIAN_INSTANCE_URL,
+                ATLASSIAN_EMAIL,
+                ATLASSIAN_API_TOKEN,
+                ATLASSIAN_PAT,
+            ][..],
+            &oauth_store::LOGIN_KEYS,
+            &oauth_store::APP_KEYS,
+        ]
+        .concat(),
     )
 }
 
@@ -3261,5 +3484,358 @@ mod tests {
         let raw = MapEnv::new().with(crate::utils::settings::PROFILE_ENV_VAR, "oss");
         let status = status_with(&settings, &raw, &CallTarget::default());
         assert_eq!(status.scopes[0].profile.as_deref(), Some("oss"));
+    }
+
+    // ---- OAuth 2.0 logins (issue #606) ----
+
+    const OAUTH_SITE: &str = "https://example.atlassian.net";
+    const OAUTH_ACCESS: &str = "oauth-access-secret";
+    const OAUTH_REFRESH: &str = "oauth-refresh-secret";
+
+    /// The environment a `jiraiya login` leaves in `settings.json`.
+    fn oauth_env() -> MapEnv {
+        MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, OAUTH_SITE)
+            .with("ATLASSIAN_OAUTH_ACCESS_TOKEN", OAUTH_ACCESS)
+            .with("ATLASSIAN_OAUTH_REFRESH_TOKEN", OAUTH_REFRESH)
+            .with("ATLASSIAN_OAUTH_CLOUD_ID", "cloud-1")
+            .with("ATLASSIAN_OAUTH_SCOPES", "read:jira-work offline_access")
+            .with("ATLASSIAN_OAUTH_EXPIRES_AT", "1800000000")
+    }
+
+    fn oauth_login(credentials: &AtlassianCredentials) -> &OAuthCredentials {
+        match &credentials.auth {
+            AtlassianAuth::OAuth(login) => login,
+            other => panic!("not an OAuth login: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_oauth_login_is_loaded_from_the_environment() {
+        let credentials = load_credentials_from(&oauth_env(), None, None).unwrap();
+        assert_eq!(credentials.instance_url, OAUTH_SITE);
+        assert_eq!(credentials.auth.mode(), AuthMode::OAuth);
+        // The deployment is Cloud, as for an API token.
+        assert_eq!(credentials.auth.mode().deployment(), AuthMode::Basic);
+        assert_eq!(AuthMode::Bearer.deployment(), AuthMode::Bearer);
+        let login = oauth_login(&credentials);
+        assert_eq!(login.cloud_id, "cloud-1");
+        assert_eq!(login.scopes, ["read:jira-work", "offline_access"]);
+        assert_eq!(login.expires_at, Some(1_800_000_000));
+        assert_eq!(
+            login.access_token.as_ref().unwrap().expose_secret(),
+            OAUTH_ACCESS
+        );
+        credentials.auth.validate().unwrap();
+        let shown = format!("{credentials:?}");
+        assert!(
+            !shown.contains(OAUTH_ACCESS) && !shown.contains(OAUTH_REFRESH),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn an_oauth_login_with_only_a_refresh_token_is_usable() {
+        let env = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, OAUTH_SITE)
+            .with("ATLASSIAN_OAUTH_REFRESH_TOKEN", OAUTH_REFRESH)
+            .with("ATLASSIAN_OAUTH_CLOUD_ID", "cloud-1");
+        let credentials = load_credentials_from(&env, None, None).unwrap();
+        assert!(oauth_login(&credentials).access_token.is_none());
+    }
+
+    #[test]
+    fn an_oauth_login_without_a_site_id_is_incomplete() {
+        let env = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, OAUTH_SITE)
+            .with("ATLASSIAN_OAUTH_ACCESS_TOKEN", OAUTH_ACCESS);
+        let error = load_credentials_from(&env, None, None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("ATLASSIAN_OAUTH_CLOUD_ID"),
+            "{error:#}"
+        );
+        assert!(!format!("{error:#}").contains(OAUTH_ACCESS));
+    }
+
+    #[test]
+    fn an_oauth_login_and_an_api_token_conflict() {
+        for (key, value) in [(ATLASSIAN_API_TOKEN, "api"), (ATLASSIAN_PAT, "pat")] {
+            let env = oauth_env()
+                .with(ATLASSIAN_EMAIL, "me@example.com")
+                .with(key, value);
+            let message = format!("{:#}", load_credentials_from(&env, None, None).unwrap_err());
+            assert!(message.contains("an OAuth login"), "{message}");
+            assert!(message.contains("`jiraiya login`"), "{message}");
+            assert!(
+                !message.contains(OAUTH_ACCESS) && !message.contains(value),
+                "{message}"
+            );
+            let status = scope_status_from(&env);
+            assert_eq!(status.configuration_state, ConfigurationState::Conflict);
+            assert_eq!(status.auth_mode, None);
+        }
+    }
+
+    #[test]
+    fn an_oauth_login_is_for_the_site_it_was_made_on() {
+        let env = oauth_env();
+        let same =
+            load_credentials_from(&env, None, Some("https://example.atlassian.net/")).unwrap();
+        assert_eq!(same.instance_url, OAUTH_SITE);
+        let error =
+            load_credentials_from(&env, None, Some("https://other.atlassian.net")).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("is not the site of the OAuth login"),
+            "{message}"
+        );
+        assert!(message.contains(OAUTH_SITE), "{message}");
+    }
+
+    #[test]
+    fn an_oauth_login_with_a_bad_token_is_refused() {
+        let blank = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, OAUTH_SITE)
+            .with("ATLASSIAN_OAUTH_CLOUD_ID", "cloud-1")
+            .with("ATLASSIAN_OAUTH_ACCESS_TOKEN", "   ");
+        assert!(load_credentials_from(&blank, None, None).is_err());
+        let control = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, OAUTH_SITE)
+            .with("ATLASSIAN_OAUTH_CLOUD_ID", "cloud-1")
+            .with("ATLASSIAN_OAUTH_ACCESS_TOKEN", "a\nb");
+        let message = format!(
+            "{:#}",
+            load_credentials_from(&control, None, None).unwrap_err()
+        );
+        assert!(message.contains("control characters"), "{message}");
+
+        let nothing = AtlassianAuth::OAuth(Box::new(OAuthCredentials {
+            access_token: None,
+            refresh_token: None,
+            expires_at: None,
+            cloud_id: String::new(),
+            scopes: Vec::new(),
+            home: oauth::TokenHome::default(),
+            runtime: oauth::OAuthRuntime::default(),
+        }));
+        assert!(nothing.validate().is_err());
+    }
+
+    #[test]
+    fn the_status_of_an_oauth_login_names_the_site_and_never_a_token() {
+        let status = scope_status_from(&oauth_env());
+        assert!(status.has_oauth && !status.has_token && !status.has_pat);
+        assert_eq!(status.auth_mode, Some(AuthMode::OAuth));
+        assert_eq!(status.configuration_state, ConfigurationState::Configured);
+        let oauth = status.oauth.as_ref().unwrap();
+        assert_eq!(oauth.cloud_id.as_deref(), Some("cloud-1"));
+        assert_eq!(oauth.scopes, ["read:jira-work", "offline_access"]);
+        assert!(oauth.has_refresh_token);
+        assert_eq!(
+            oauth.access_token_expires.as_deref(),
+            Some("2027-01-15T08:00:00Z")
+        );
+        let yaml = serde_norway::to_string(&status).unwrap();
+        let json = serde_json::to_string(&status).unwrap();
+        for shown in [yaml, json] {
+            assert!(
+                !shown.contains(OAUTH_ACCESS) && !shown.contains(OAUTH_REFRESH),
+                "{shown}"
+            );
+            assert!(shown.contains("oauth"), "{shown}");
+        }
+        // A status without a login says nothing about one.
+        let none = serde_json::to_string(&scope_status_from(&MapEnv::new())).unwrap();
+        assert!(!none.contains("oauth"), "{none}");
+    }
+
+    #[test]
+    fn an_oauth_login_with_no_site_is_incomplete_and_one_with_no_token_is_not_oauth() {
+        let env = MapEnv::new().with("ATLASSIAN_OAUTH_ACCESS_TOKEN", OAUTH_ACCESS);
+        assert_eq!(
+            scope_status_from(&env).configuration_state,
+            ConfigurationState::Incomplete
+        );
+        let env = MapEnv::new().with(ATLASSIAN_INSTANCE_URL, OAUTH_SITE);
+        let status = scope_status_from(&env);
+        assert!(!status.has_oauth);
+        assert!(status.oauth.is_none());
+    }
+
+    #[test]
+    fn the_status_says_when_an_oauth_login_cannot_be_refreshed() {
+        let stored = settings(&format!(
+            r#"{{"env": {{"ATLASSIAN_INSTANCE_URL": "{OAUTH_SITE}",
+                         "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1",
+                         "ATLASSIAN_OAUTH_ACCESS_TOKEN": "{OAUTH_ACCESS}",
+                         "ATLASSIAN_OAUTH_REFRESH_TOKEN_COMMAND": "/does/not/run"}},
+               "profiles": {{"p": {{"env": {{"ATLASSIAN_INSTANCE_URL": "{OAUTH_SITE}",
+                         "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1",
+                         "ATLASSIAN_OAUTH_ACCESS_TOKEN": "{OAUTH_ACCESS}"}}}}}}}}"#
+        ));
+        let status = status_with(&stored, &MapEnv::new(), &CallTarget::default());
+        let oauth = status.scopes[0].oauth.as_ref().unwrap();
+        assert!(oauth
+            .read_only
+            .as_deref()
+            .unwrap()
+            .contains("ATLASSIAN_OAUTH_REFRESH_TOKEN_COMMAND"));
+        // The profile's tokens are in the file: they can be written back.
+        let profile = status.profiles[0].oauth.as_ref().unwrap();
+        assert_eq!(profile.read_only, None);
+
+        let exported = MapEnv::new().with("ATLASSIAN_OAUTH_ACCESS_TOKEN", "from-the-process");
+        let status = status_with(&stored, &exported, &CallTarget::default());
+        let reason = status.scopes[0]
+            .oauth
+            .as_ref()
+            .unwrap()
+            .read_only
+            .clone()
+            .unwrap();
+        assert!(reason.contains("process environment"), "{reason}");
+        assert!(!reason.contains("from-the-process"));
+    }
+
+    #[test]
+    fn a_profile_keeps_an_oauth_login_apart_and_ignores_exported_tokens() {
+        let stored = settings(&format!(
+            r#"{{"profiles": {{"p": {{"env": {{"ATLASSIAN_INSTANCE_URL": "{OAUTH_SITE}",
+                         "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1",
+                         "ATLASSIAN_OAUTH_ACCESS_TOKEN": "{OAUTH_ACCESS}"}}}}}}}}"#
+        ));
+        let exported = MapEnv::new().with("ATLASSIAN_OAUTH_REFRESH_TOKEN", "exported");
+        let credentials =
+            load_credentials_for_target(&stored, &exported, &target(Some("p"), None)).unwrap();
+        let login = oauth_login(&credentials);
+        assert_eq!(login.home.profile.as_deref(), Some("p"));
+        assert!(login.refresh_token.is_none());
+        assert_eq!(login.home.read_only, None);
+        // The exported token is named as ignored.
+        let ignored = ignored_process_credentials(&exported, false);
+        assert_eq!(
+            ignored,
+            [(
+                "ATLASSIAN_OAUTH_REFRESH_TOKEN",
+                "ATLASSIAN_OAUTH_REFRESH_TOKEN".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn without_a_profile_the_login_knows_what_made_it_read_only() {
+        let stored = settings(r#"{"env": {}}"#);
+        let raw = oauth_env();
+        let credentials =
+            load_credentials_for_target(&stored, &raw, &CallTarget::default()).unwrap();
+        let login = oauth_login(&credentials);
+        assert!(login
+            .home
+            .read_only
+            .as_deref()
+            .unwrap()
+            .contains("process environment"));
+        assert_eq!(login.home.settings_path, None);
+        // With the settings location attached, it can be refreshed only when it
+        // is writable.
+        let located = locate_tokens(credentials);
+        assert!(
+            oauth_login(&located).home.settings_path.is_some()
+                || Settings::get_settings_path().is_err()
+        );
+    }
+
+    #[test]
+    fn an_oauth_login_reaches_only_its_own_site_across_a_call_target() {
+        let stored = settings(&format!(
+            r#"{{"env": {{"ATLASSIAN_INSTANCE_URL": "{OAUTH_SITE}",
+                         "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1",
+                         "ATLASSIAN_OAUTH_ACCESS_TOKEN": "{OAUTH_ACCESS}"}}}}"#
+        ));
+        let other = "https://other.atlassian.net";
+        // An API token reaches every Cloud site of its account; an OAuth login
+        // is for one.
+        let message = check_error(&stored, &MapEnv::new(), &target(None, Some(other)));
+        assert!(message.contains("is not a configured site"), "{message}");
+        assert!(
+            check_call_target_with(&stored, &MapEnv::new(), &target(None, Some(OAUTH_SITE)))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn saving_an_api_token_or_a_pat_removes_an_oauth_login() {
+        for (auth, key) in [
+            (
+                AtlassianAuth::Basic {
+                    email: "me@example.com".to_string(),
+                    api_token: "t".into(),
+                },
+                "ATLASSIAN_API_TOKEN",
+            ),
+            (AtlassianAuth::Bearer { token: "p".into() }, "ATLASSIAN_PAT"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            fs::write(
+                &path,
+                r#"{"env": {"ATLASSIAN_OAUTH_ACCESS_TOKEN": "a", "ATLASSIAN_OAUTH_REFRESH_TOKEN": "r",
+                    "ATLASSIAN_OAUTH_CLOUD_ID": "c", "ATLASSIAN_OAUTH_SCOPES": "s",
+                    "ATLASSIAN_OAUTH_EXPIRES_AT": "1", "JIRAIYA_OAUTH_CLIENT_ID": "id"}}"#,
+            )
+            .unwrap();
+            let credentials = AtlassianCredentials {
+                instance_url: OAUTH_SITE.to_string(),
+                auth,
+            };
+            save_credentials_to(&path, None, &credentials).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            let env = saved["env"].as_object().unwrap();
+            assert!(env.contains_key(key));
+            assert!(
+                !env.keys().any(|k| k.starts_with("ATLASSIAN_OAUTH_")),
+                "{env:?}"
+            );
+            // The app stays, so the next `jiraiya login` still works.
+            assert_eq!(env["JIRAIYA_OAUTH_CLIENT_ID"], "id");
+        }
+    }
+
+    #[test]
+    fn an_oauth_login_is_not_saved_by_auth_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = load_credentials_from(&oauth_env(), None, None).unwrap();
+        let error =
+            save_credentials_to(&dir.path().join("settings.json"), None, &credentials).unwrap_err();
+        assert!(format!("{error:#}").contains("`jiraiya login`"));
+    }
+
+    #[test]
+    fn logging_out_removes_the_oauth_login_and_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"env": {"ATLASSIAN_INSTANCE_URL": "u", "ATLASSIAN_OAUTH_ACCESS_TOKEN": "a",
+                "ATLASSIAN_OAUTH_CLOUD_ID": "c", "JIRAIYA_OAUTH_CLIENT_ID": "id",
+                "JIRAIYA_OAUTH_CLIENT_SECRET": "s", "KEEP": "me"}}"#,
+        )
+        .unwrap();
+        assert!(remove_credentials_at(&path, None).unwrap());
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["env"], serde_json::json!({"KEEP": "me"}));
+    }
+
+    #[test]
+    fn the_oauth_mode_is_named_oauth_and_is_not_a_choice_of_auth_login() {
+        assert_eq!(
+            serde_json::to_string(&AuthMode::OAuth).unwrap(),
+            "\"oauth\""
+        );
+        assert!(<AuthMode as clap::ValueEnum>::value_variants()
+            .iter()
+            .all(|mode| *mode != AuthMode::OAuth));
     }
 }

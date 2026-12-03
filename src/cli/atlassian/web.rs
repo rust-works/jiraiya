@@ -114,7 +114,7 @@ fn numeric_id<'a>(what: &str, value: &'a str) -> Result<&'a str> {
 /// query holding `&` would be cut short.
 pub(crate) fn cql_search_url(instance_url: &str, mode: AuthMode, cql: &str) -> String {
     let page = match mode {
-        AuthMode::Basic => "search",
+        AuthMode::Basic | AuthMode::OAuth => "search",
         AuthMode::Bearer => "dosearchsite.action",
     };
     format!(
@@ -130,7 +130,7 @@ pub(crate) fn cql_search_url(instance_url: &str, mode: AuthMode, cql: &str) -> S
 /// [`crate::atlassian::confluence_deployment`].
 fn confluence_base(instance_url: &str, mode: AuthMode) -> String {
     match mode {
-        AuthMode::Basic => format!("{instance_url}/wiki"),
+        AuthMode::Basic | AuthMode::OAuth => format!("{instance_url}/wiki"),
         AuthMode::Bearer => instance_url.to_string(),
     }
 }

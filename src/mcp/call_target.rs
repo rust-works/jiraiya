@@ -206,7 +206,9 @@ mod tests {
     /// skip their site check. Each file below spawns only after the client
     /// is built (`confluence/download.rs` hands its tasks the API), outside a
     /// tool call (the CLI, the server runtime), to run a secret helper whose
-    /// credentials are already chosen (`secret_env/command.rs`), or in tests.
+    /// credentials are already chosen (`secret_env/command.rs`), to wait on a lock
+    /// or a socket without touching credentials (`utils/fs.rs`, `utils/settings.rs`,
+    /// `atlassian/oauth/session.rs`, `atlassian/oauth/listener.rs`), or in tests.
     /// A new file that spawns must be checked the same way, then added here.
     #[test]
     fn work_that_spawns_does_not_load_credentials_itself() {
@@ -218,15 +220,20 @@ mod tests {
             "task::spawn(",
             ".spawn(async",
         ];
-        const CHECKED: [&str; 8] = [
+        const CHECKED: [&str; 13] = [
             "src/atlassian/adf_schema/drift.rs",
+            "src/atlassian/oauth/listener.rs",
+            "src/atlassian/oauth/session.rs",
             "src/cli/atlassian/auth/hidden_input.rs",
             "src/cli/atlassian/confluence/download.rs",
+            "src/cli/atlassian/login.rs",
             "src/mcp/cancel.rs",
             "src/mcp/catalogue_cache.rs",
             "src/mcp/runtime.rs",
+            "src/utils/fs.rs",
             "src/utils/http.rs",
             "src/utils/secret_env/command.rs",
+            "src/utils/settings.rs",
         ];
         fn visit(dir: &std::path::Path, found: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap() {
