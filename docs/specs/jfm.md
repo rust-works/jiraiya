@@ -408,16 +408,6 @@ successfully, and the `confluence_write` and `confluence_blog_write` MCP tools
 return the same message. A dry run reports it in place of the request.
 `--allow-unchanged` (`allow_unchanged: true` over MCP) sends the update anyway.
 
-Sending an update does not promise a version. Confluence may accept one that
-changes nothing it stores and keep the version it has: seen with pages and blog
-posts of headings and paragraphs, while a page with a panel, a task list and an
-expand got new versions. A draft stays at version 1 either way. When
-Confluence's answer to a write, `edit` or [section edit](#section-edits) names
-the version that was there before, jiraiya says that no new version was made
-and which one the page or blog post is still at, in place of reporting an
-update; the `*_patch` tools then reply `updated: false` with that `version` and
-a warning.
-
 The document's frontmatter is checked first, so a document that describes
 another page, or asks for a change a write cannot make, is still refused. The
 body is compared as ADF with the page's stored body, so a document read and
@@ -441,12 +431,24 @@ version published while the editor was open. The frontmatter is still checked.
 An edit that has nothing to write, but whose body converts with a warning that
 the markdown the editor was given does not (an image title added, say), is not
 done with: what was typed is lost in the conversion, so the edit reports that
-nothing was written and keeps the document.
+nothing was written and keeps the document. It keeps it too when Confluence
+accepts its update without making a new version (see the end of this section),
+as the document is then the only copy of what was typed.
 
 An edit has no `--allow-unchanged`. To send an unchanged body anyway, write it
 back as ADF, which does not convert it through JFM: `confluence read ID --format
 adf --out-file body.json`, then `confluence write ID body.json --format adf
 --allow-unchanged` (`blog read` and `blog write` for a blog post).
+
+Sending an update does not promise a version. Confluence may accept one that
+changes nothing it stores and keep the version it has: seen with pages and blog
+posts of headings and paragraphs, while a page with a panel, a task list and an
+expand got new versions. A draft stays at version 1 either way. When
+Confluence's answer to a write, `edit` or [section edit](#section-edits) names
+the version that was there before, jiraiya says that no new version was made
+and which one the page or blog post is still at, in place of reporting an
+update; the `*_patch` tools then reply `updated: false` with that `version` and
+a warning.
 
 #### Older Versions
 
