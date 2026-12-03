@@ -870,6 +870,7 @@ mod tests {
         let rejected: anyhow::Error = AtlassianError::CredentialsRejected {
             status: 200,
             reason: "AUTHENTICATED_FAILED".to_string(),
+            oauth: false,
         }
         .into();
         assert!(stops_the_run(&rejected.context("reading")));

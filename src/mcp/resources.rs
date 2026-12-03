@@ -752,6 +752,7 @@ mod tests {
             AtlassianError::CredentialsRejected {
                 status: 404,
                 reason: "AUTHENTICATED_FAILED".to_string(),
+                oauth: false,
             },
         ];
         for failure in failures {
