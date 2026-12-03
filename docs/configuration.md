@@ -426,8 +426,9 @@ The file is deleted once its content has been applied, when you quit without a
 failed change, and when there is nothing to apply: nothing was edited, or the
 edit only respells the document. An edit that would send nothing but whose
 conversion warns about something typed, such as an image title, which ADF has
-no place for, counts as a change that cannot be applied. The file is kept, and
-its path printed, if
+no place for, counts as a change that cannot be applied, as does one Confluence
+accepts without making a new version. The file is kept, and its path printed,
+if
 you leave after a change failed or if input ends while it holds unapplied
 edits; in both cases the command exits with an error. End of input never
 applies anything.

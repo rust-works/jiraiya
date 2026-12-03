@@ -125,7 +125,7 @@ pub struct PatchPlan {
 /// An edit that leaves the body as it is (rust-works/jiraiya#598) is planned
 /// as [`PatchPlan::unchanged`]. It writes nothing, so the checks of what a
 /// write would lose, which read the inline comments and the editor's draft,
-/// are not made.
+/// are not made, nor are the warnings about what it would change given.
 pub async fn plan_patch(
     api: &dyn AtlassianApi,
     current: &ContentItem,
@@ -187,16 +187,16 @@ pub async fn plan_patch(
                 checks.on_unknown_media,
             )?);
         }
-        if let PatchEdit::ReplaceSection { content, .. }
-        | PatchEdit::AppendToSection { content, .. } = edit
-        {
-            let inserted = AdfDocument {
-                content: content.clone(),
-                ..AdfDocument::new()
-            };
-            warnings.extend(link_warnings(&inserted, LinkWrite::Update));
-        }
         if !unchanged {
+            if let PatchEdit::ReplaceSection { content, .. }
+            | PatchEdit::AppendToSection { content, .. } = edit
+            {
+                let inserted = AdfDocument {
+                    content: content.clone(),
+                    ..AdfDocument::new()
+                };
+                warnings.extend(link_warnings(&inserted, LinkWrite::Update));
+            }
             warnings.extend(check_write_anchors(api, &id, current, &body, checks.on_detach).await?);
             warnings.extend(check_write_draft(api, &id, current, checks.on_editor_draft).await?);
         }
@@ -812,6 +812,25 @@ mod tests {
         assert!(plan.unchanged);
         send_patch(&api, &plan).await.unwrap();
         assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_changes_nothing_warns_of_nothing_a_write_would_do() {
+        // A link Confluence would replace on an update.
+        let link = "[x](tel:+1)";
+        let inserted = parse_fragment(link, false, PatchProduct::Confluence).unwrap();
+        let doc = AdfDocument {
+            content: inserted.clone(),
+            ..AdfDocument::new()
+        };
+        assert_eq!(link_warnings(&doc, LinkWrite::Update).len(), 1);
+        let mut page_body = body();
+        page_body["content"][2] = serde_json::to_value(&inserted[0]).unwrap();
+        let server = mock_page_with(3, "current", &page_body).await;
+        let edit = replace("Install", link);
+        let plan = patch_page(&server, &edit, REFUSE).await.unwrap();
+        assert!(plan.unchanged);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     }
 
     #[tokio::test]

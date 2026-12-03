@@ -18,7 +18,7 @@ use crate::atlassian::confluence_api::{ConfluenceApi, EDIT_CLI};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
-    plan_page_write, unchanged_edit_message, written_message, OnMismatch, OnStaleVersion,
+    no_new_version_message, plan_page_write, unchanged_edit_message, OnMismatch, OnStaleVersion,
     PageContent,
 };
 use crate::atlassian::convert::markdown_to_adf;
@@ -687,22 +687,23 @@ fn only_respelt(edited: &AdfDocument, shown: &str) -> bool {
         .is_some_and(|shown| same_body(edited, &shown))
 }
 
-/// Whether converting `edited`, the body of the document the editor returned,
-/// warns of something that converting `shown`, the markdown the editor was
-/// given, does not: it holds something typed since that the conversion drops
-/// or does not read as it was meant.
-fn warns_anew(edited: &str, shown: &str) -> bool {
+/// The warnings that converting `edited`, the body of the document the editor
+/// returned, gives and converting `shown`, the markdown the editor was given,
+/// does not: what has been typed since that the conversion drops or does not
+/// read as it was meant.
+fn new_warnings(edited: &str, shown: &str) -> Vec<String> {
     let warned = |markdown| warnings::probe(|| markdown_to_adf(markdown)).1;
     let shown = warned(shown);
-    warned(edited)
-        .iter()
-        .any(|warning| !shown.contains(warning))
+    let mut new = warned(edited);
+    new.retain(|warning| !shown.contains(warning));
+    new
 }
 
 /// Writes the page document the editor returned, checked against `original`,
 /// the page the editor was given. Nothing is sent when the edit changes
 /// neither the title nor the body, and that is an error, so that the document
-/// is kept, when the conversion warns about what was typed.
+/// is kept, when the conversion warns about what was typed. So is an update
+/// that Confluence accepts without making a new version.
 async fn apply_page_edit(
     id: &str,
     api: &dyn AtlassianApi,
@@ -748,14 +749,16 @@ async fn apply_page_edit(
         print_write_warnings(&plan.warnings);
         // What was typed and dropped exists only in the document (issue
         // rust-works/jiraiya#597).
-        if content
+        let lost = content
             .source
             .as_deref()
-            .is_some_and(|edited| warns_anew(edited, &shown.body))
-        {
+            .map(|edited| new_warnings(edited, &shown.body))
+            .unwrap_or_default();
+        if !lost.is_empty() {
             bail!(
-                "Nothing was written: apart from what the warnings above are about, the edit \
-                 changes neither the title nor the body of {content_type} {id}"
+                "Nothing was written: the edit changes neither the title nor the body of \
+                 {content_type} {id}, and converting it warns: {}",
+                lost.join("; ")
             );
         }
         safe_println!("{}", unchanged_edit_message(content_type, id));
@@ -814,7 +817,15 @@ async fn apply_page_edit(
     let kept = api
         .update_content(id, &validated, plan.title.as_deref(), plan.base_version)
         .await?;
-    safe_println!("{}", written_message(content_type, id, kept));
+    // The edit said something the content did not, and Confluence stored no
+    // change: the document is the only copy of it.
+    if let Some(version) = kept {
+        bail!(
+            "{}",
+            no_new_version_message(content_type.noun(), id, version)
+        );
+    }
+    safe_println!("Updated {id} successfully.");
     Ok(())
 }
 
@@ -893,12 +904,16 @@ async fn apply_jira_edit(
 
     // As for a page: what was typed and dropped exists only in the document
     // (issue rust-works/jiraiya#597).
-    if description.is_none() && plan.fields.is_empty() && warns_anew(&after.body, &before.body) {
-        print_write_warnings(&plan.warnings);
-        bail!(
-            "Nothing was written: apart from what the warnings above are about, the edit changes \
-             nothing in {key} that can be written"
-        );
+    if description.is_none() && plan.fields.is_empty() {
+        let lost = new_warnings(&after.body, &before.body);
+        if !lost.is_empty() {
+            print_write_warnings(&plan.warnings);
+            bail!(
+                "Nothing was written: the edit changes nothing in {key} that can be written, and \
+                 converting it warns: {}",
+                lost.join("; ")
+            );
+        }
     }
 
     run_write_jira_document(key, description.as_ref(), &plan, true, client).await
@@ -1026,6 +1041,8 @@ mod tests {
         inline_comments: Vec<ConfluenceComment>,
         /// The editor's draft of the content.
         editor_draft: Option<EditorDraft>,
+        /// The version an update is answered as having kept.
+        kept_version: Option<u32>,
     }
 
     impl MockApi {
@@ -1052,6 +1069,7 @@ mod tests {
                 update_body: std::sync::Mutex::new(None),
                 inline_comments: Vec::new(),
                 editor_draft: None,
+                kept_version: None,
             }
         }
 
@@ -1075,6 +1093,7 @@ mod tests {
                 update_body: std::sync::Mutex::new(None),
                 inline_comments: Vec::new(),
                 editor_draft: None,
+                kept_version: None,
             }
         }
 
@@ -1103,7 +1122,7 @@ mod tests {
             *self.update_body.lock().unwrap() = serde_json::to_value(body_adf).ok();
             *self.update_called.lock().unwrap() = true;
             *self.update_base_version.lock().unwrap() = base_version;
-            Box::pin(async { Ok(None) })
+            Box::pin(async { Ok(self.kept_version) })
         }
 
         fn verify_auth<'a>(
@@ -2701,11 +2720,15 @@ mod tests {
         let err = apply_edit(&api, &api.content, &[TITLE_IMAGE])
             .await
             .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Nothing was written: apart from what the warnings above are about, the edit changes \
-             neither the title nor the body of page 12345"
+        let message = err.to_string();
+        assert!(
+            message.starts_with(
+                "Nothing was written: the edit changes neither the title nor the body of page \
+                 12345, and converting it warns: "
+            ),
+            "{message}"
         );
+        assert!(message.contains("\"A caption\" is dropped"), "{message}");
         assert!(!api.was_update_called());
     }
 
@@ -2724,17 +2747,40 @@ mod tests {
         assert!(!file.exists());
     }
 
+    #[tokio::test]
+    async fn confluence_edit_confluence_makes_no_version_for_keeps_the_file() {
+        // Issue rust-works/jiraiya#596.
+        let mut api = MockApi::confluence_page(None);
+        api.kept_version = Some(1);
+        let (result, file) =
+            drive_page_edit(&api, "e\na\nq\n", &[("title: Test Page", "title: T")]).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("were not applied"), "{err}");
+        assert!(api.was_update_called());
+        assert!(file.exists());
+        fs::remove_dir_all(file.parent().unwrap()).unwrap();
+
+        let err = apply_edit(&api, &api.content, &[("title: Test Page", "title: T")])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Confluence accepted the update of page 12345 but made no new version: it is still at \
+             version 1"
+        );
+    }
+
     #[test]
     fn only_a_warning_the_shown_markdown_does_not_give_is_new() {
         let titled = "![a](https://example.com/a.png \"one\")\n";
         let ((), reported) = warnings::collect_sync(|| {
-            assert!(!warns_anew(titled, titled));
-            assert!(!warns_anew("Plain\n", titled));
-            assert!(warns_anew(titled, "Plain\n"));
-            assert!(warns_anew(
-                &format!("{titled}\n![b](https://example.com/b.png \"two\")\n"),
-                titled
-            ));
+            assert!(new_warnings(titled, titled).is_empty());
+            assert!(new_warnings("Plain\n", titled).is_empty());
+            assert_eq!(new_warnings(titled, "Plain\n").len(), 1);
+            let both = format!("{titled}\n![b](https://example.com/b.png \"two\")\n");
+            let new = new_warnings(&both, titled);
+            assert!(new.len() == 1 && new[0].contains("two"), "{new:?}");
         });
         // Comparing says nothing itself.
         assert!(reported.is_empty(), "{reported:?}");
@@ -2778,10 +2824,13 @@ mod tests {
         let err = apply_jira_edit("PROJ-1", client, issue, shown, &changed)
             .await
             .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Nothing was written: apart from what the warnings above are about, the edit changes \
-             nothing in PROJ-1 that can be written"
+        let message = err.to_string();
+        assert!(
+            message.starts_with(
+                "Nothing was written: the edit changes nothing in PROJ-1 that can be written, and \
+                 converting it warns: "
+            ),
+            "{message}"
         );
     }
 
