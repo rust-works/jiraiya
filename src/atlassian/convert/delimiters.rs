@@ -213,6 +213,8 @@ impl Rendered {
     /// Escapes the characters beside delimiter runs that would otherwise stop
     /// them opening or closing as written: the document text just inside
     /// first, which is always enough for `*`, then for `_` the text outside.
+    /// Only space and punctuation can be escaped: the parser keeps a backslash
+    /// before a letter or digit as text.
     fn escape_edges(&mut self) {
         // Right to left, so that an escape moves no run still to be seen.
         for run in self.runs().iter().rev() {
@@ -237,7 +239,7 @@ impl Rendered {
                     (after_side, before_side)
                 };
                 let fix = |wanted: bool, (at, flank): (Option<usize>, Flank)| {
-                    at.filter(|&at| wanted && self.escapable(at, flank, outside))
+                    at.filter(|&at| wanted && self.escapable(at, flank))
                 };
                 let mut fixes: Vec<usize> = fix(opens && !can_open, open_side)
                     .into_iter()
@@ -308,16 +310,11 @@ impl Rendered {
     }
 
     /// Whether the document text at byte `at`, of class `flank`, can be escaped
-    /// to let a delimiter run beside it flank on that side.  Inside a run only
-    /// space and punctuation need it; outside, a letter may, though not `n`,
-    /// as `\n` is a line break.
-    fn escapable(&self, at: usize, flank: Flank, outside: bool) -> bool {
-        let wanted = match flank {
-            Flank::Space | Flank::Punctuation => true,
-            Flank::Other => outside && !self.text[at..].starts_with('n'),
-            Flank::Syntax => false,
-        };
-        wanted && self.literal.get(at) == Some(&true) && !self.text[at..].starts_with('\\')
+    /// to let a delimiter run beside it flank on that side.
+    fn escapable(&self, at: usize, flank: Flank) -> bool {
+        matches!(flank, Flank::Space | Flank::Punctuation)
+            && self.literal.get(at) == Some(&true)
+            && !self.text[at..].starts_with('\\')
     }
 
     /// The pairs of delimiters, as written, that the parser would not make.
@@ -429,8 +426,7 @@ fn written_pairs(delimiters: &[Delimiter]) -> Vec<(usize, usize)> {
 }
 
 /// An empty span, which reads as nothing.  Between a letter and a delimiter
-/// run, it lets the run open or close where the letter cannot be escaped, as
-/// `\n` is a line break.
+/// run, it lets the run open or close, as a letter cannot be escaped.
 const SEPARATOR: &str = "[]{underline}";
 
 /// How many choices of delimiters [`settle_emphasis`] tries for a text, before
@@ -453,8 +449,8 @@ const MIN_DELIMITER_TRIALS: usize = 8;
 /// escaped where that lets it open or close (`**\\ a**`), and while the parser
 /// would still pair some delimiters otherwise than they were written, pairs
 /// near them are written with the other character (`**a**_b**c**d_`).  Where
-/// that is not enough, as an `_` cannot open or close beside a letter that has
-/// no escape, [`SEPARATOR`] is written between them.
+/// that is not enough, as an `_` cannot open or close beside a letter,
+/// [`SEPARATOR`] is written between them.
 fn settle_emphasis(written: Rendered) -> Rendered {
     let (settled, read) = choose_delimiters(written.clone());
     if read {
@@ -652,31 +648,51 @@ mod tests {
         ]);
     }
 
+    /// A backslash before a letter or digit is text (rust-works/jiraiya#543),
+    /// so none is written to let a run open or close there.
     #[test]
-    fn a_letter_beside_an_underscore_run_is_escaped() {
-        check(&[(
-            &[("a", ""), ("_", "e"), ("a", "e"), ("a", "")],
-            r"\a_\__*a*a",
-        )]);
+    fn a_separator_stands_beside_a_letter_beside_an_underscore_run() {
+        check(&[
+            (
+                &[("a", ""), ("_", "e"), ("a", "e"), ("a", "")],
+                r"a[]{underline}_\__*a*a",
+            ),
+            (
+                &[("an", ""), ("_", "e"), ("b", "e"), ("n", "")],
+                r"an[]{underline}_\__*b*n",
+            ),
+            (
+                &[("a_b", ""), ("b", "e"), ("a", "e"), ("a_b", "")],
+                r"a_b[]{underline}_b_*a*a_b",
+            ),
+        ]);
+    }
+
+    /// Punctuation outside ASCII can be escaped, as in CJK text.
+    #[test]
+    fn punctuation_outside_ascii_inside_a_run_is_escaped() {
+        check(&[
+            (&[("重要：", "s"), ("次", "")], r"**重要\：**次"),
+            (&[("a", ""), ("。b", "e")], r"a*\。b*"),
+            (&[("a€", "s"), ("b", "")], r"**a\€**b"),
+        ]);
+    }
+
+    /// The `/` of a URL escaped for a delimiter leaves the URL text.
+    #[test]
+    fn a_url_ending_a_run_stays_text() {
+        check(&[
+            (&[("see http://", "s"), ("x", "")], r"**see \http:/\/**x"),
+            (&[("https://", "s"), ("x", "")], r"**\https:/\/**x"),
+        ]);
     }
 
     #[test]
     fn an_underscore_inside_a_word_is_escaped_beside_an_escape() {
         check(&[
             (&[("a\n_b", "")], r"a\n\_b"),
-            (
-                &[("a_b", ""), ("b", "e"), ("a", "e"), ("a_b", "")],
-                r"a\_\b_b_*a*a_b",
-            ),
+            (&[("a__http://", "")], r"a\_\_\http://"),
         ]);
-    }
-
-    #[test]
-    fn a_separator_stands_beside_a_letter_that_has_no_escape() {
-        check(&[(
-            &[("an", ""), ("_", "e"), ("b", "e"), ("n", "")],
-            r"an[]{underline}_\__*b*n",
-        )]);
     }
 
     /// Text which would read as an emoji once the delimiters and escapes are

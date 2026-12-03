@@ -437,6 +437,12 @@ const TRIGGERS: &[&str] = &[
     "\\",
     "\\\\",
     "\\n",
+    "\\a",
+    "C:\\dir\\file",
+    "\\ ",
+    "\\。",
+    "\\h",
+    "\\ttp://",
     "[",
     "]",
     "(",
@@ -813,11 +819,16 @@ fn emphasis_changing_inside_words_survives() {
     } else {
         200_000
     };
-    // Letters (`n` among them, which has no escape), spaces, punctuation and
-    // what reads as syntax beside a delimiter.
+    // Letters and digits (which have no escape), spaces, punctuation,
+    // backslashes and what reads as syntax beside a delimiter.
     const TEXTS: &[&str] = &[
         "a",
         "n",
+        "h",
+        "1",
+        "\\",
+        "\\a",
+        "http://",
         "é",
         "Ⓐ",
         " ",
