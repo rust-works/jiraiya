@@ -131,6 +131,10 @@ pub(crate) async fn run_patch(
 ) -> Result<()> {
     let plan = plan_patch(api, current, edit, checks).await?;
     print_write_warnings(&plan.warnings);
+    if plan.unchanged {
+        safe_println!("{}", unchanged_patch_message(api, noun, &plan.id));
+        return Ok(());
+    }
     print_plan(&plan, noun, args.dry_run);
     if args.dry_run {
         return Ok(());
@@ -141,6 +145,19 @@ pub(crate) async fn run_patch(
     send_patch(api, &plan).await?;
     safe_println!("Updated {noun} {}.", plan.id);
     Ok(())
+}
+
+/// Says that the edit of the `noun` `id` was not sent, as it changes nothing.
+fn unchanged_patch_message(api: &dyn AtlassianApi, noun: &str, id: &str) -> String {
+    let part = if api.backend_name() == "jira" {
+        "description"
+    } else {
+        "body"
+    };
+    format!(
+        "No changes detected: the edit leaves the {part} of {noun} {id} as it is, so nothing was \
+         sent."
+    )
 }
 
 /// Prints what `plan` changes.
@@ -265,6 +282,25 @@ mod tests {
             args.edit(PatchProduct::Confluence).unwrap(),
             PatchEdit::ReplaceSection { content, .. } if content.is_empty()
         ));
+    }
+
+    #[test]
+    fn the_unchanged_message_names_what_was_left_as_it_is() {
+        use crate::atlassian::client::AtlassianClient;
+        use crate::atlassian::confluence_api::ConfluenceApi;
+        use crate::atlassian::jira_api::JiraApi;
+
+        let client = || AtlassianClient::new("https://example.atlassian.net", "u@t.com", "t");
+        assert_eq!(
+            unchanged_patch_message(&ConfluenceApi::new(client().unwrap()), "blog post", "7"),
+            "No changes detected: the edit leaves the body of blog post 7 as it is, so nothing \
+             was sent."
+        );
+        assert_eq!(
+            unchanged_patch_message(&JiraApi::new(client().unwrap()), "issue", "PROJ-1"),
+            "No changes detected: the edit leaves the description of issue PROJ-1 as it is, so \
+             nothing was sent."
+        );
     }
 
     #[test]

@@ -213,6 +213,9 @@ struct PatchReport<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dry_run: bool,
     updated: bool,
+    /// Set when the edit leaves the body as it is, so that nothing is sent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unchanged: bool,
     edit: &'a str,
     target: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -227,11 +230,16 @@ fn report(plan: &PatchPlan, dry_run: bool) -> Result<String> {
     let yaml = serde_norway::to_string(&PatchReport {
         id: &plan.id,
         dry_run,
-        updated: !dry_run,
+        updated: !dry_run && !plan.unchanged,
+        unchanged: plan.unchanged,
         edit: &plan.summary,
         target: &plan.target,
         matches: plan.matches,
-        version: plan.next_version,
+        version: if plan.unchanged {
+            plan.base_version
+        } else {
+            plan.next_version
+        },
         diff: &plan.diff,
     })
     .context("Failed to serialize the edit as YAML")?;
@@ -331,6 +339,8 @@ impl JiraiyaServer {
                        `overwrite_editor_draft: true` (ask the user first). \
                        Returns YAML: the edit, its `target` (heading, level, container and \
                        blocks, or the matches), `matches`, the new `version` and a JFM `diff`. \
+                       An edit that leaves the body as it is sends nothing, and returns \
+                       `updated: false`, `unchanged: true` and the current `version`. \
                        Set `dry_run: true` to see that without writing. Use \
                        `confluence_blog_patch` for a blog post and `confluence_write` to \
                        replace a whole body. Mirrors `jiraiya confluence patch --force` (and \
@@ -392,7 +402,9 @@ impl JiraiyaServer {
                        is written back exactly as it is in ADF, and only the description is \
                        sent. JIRA has no version lock, so the description is read again just \
                        before the update and the edit refused if it changed meanwhile. Returns \
-                       YAML: the edit, its `target`, `matches` and a JFM `diff`. Set \
+                       YAML: the edit, its `target`, `matches` and a JFM `diff`. An edit that \
+                       leaves the description as it is sends nothing, and returns \
+                       `updated: false` and `unchanged: true`. Set \
                        `dry_run: true` to see that without writing. Use `jira_write` to \
                        replace the whole description. Mirrors `jiraiya jira patch --force` \
                        (and `--dry-run`).",
@@ -757,6 +769,46 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_patch_that_changes_nothing_sends_nothing_and_says_so() {
+        // Issue rust-works/jiraiya#598.
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let server = wiremock::MockServer::start().await;
+            mount_sectioned_content(&server, content_type, "12345").await;
+            let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+            for dry_run in [true, false] {
+                let params = ConfluencePatchParams {
+                    id: "12345".to_string(),
+                    edit: PatchEditParams {
+                        dry_run,
+                        ..find("Call", "Call")
+                    },
+                    ..ConfluencePatchParams::default()
+                };
+                let reply = patch_confluence(content_type, &params).await.unwrap();
+                let (yaml, _) = parse_with_warnings(&reply);
+                assert_eq!(yaml["updated"], false, "{reply}");
+                assert_eq!(yaml["unchanged"], true, "{reply}");
+                assert_eq!(yaml["version"], 3, "{reply}");
+            }
+            assert!(put_bodies(&server).await.is_empty());
+        }
+
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_issue(&server).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let params = JiraPatchParams {
+            key: "PROJ-1".to_string(),
+            edit: find("Call", "Call"),
+        };
+        let reply = patch_jira(&params).await.unwrap();
+        let (yaml, _) = parse_with_warnings(&reply);
+        assert_eq!(yaml["updated"], false, "{reply}");
+        assert_eq!(yaml["unchanged"], true, "{reply}");
+        assert!(yaml.get("version").is_none(), "{reply}");
+        assert!(put_bodies(&server).await.is_empty());
     }
 
     #[test]

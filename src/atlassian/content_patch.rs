@@ -9,6 +9,7 @@
 use anyhow::{bail, Context, Result};
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
+use crate::atlassian::adf_compare;
 use crate::atlassian::adf_patch::{apply_patch, jfm_diff, PatchEdit};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
@@ -96,8 +97,12 @@ pub struct PatchPlan {
     read_body: Option<serde_json::Value>,
     /// The version of the page or blog post the edit was made on.
     pub base_version: Option<u32>,
-    /// The version the write will make, for a page or blog post.
+    /// The version the write will make, for a page or blog post; `None` when
+    /// there is nothing to write.
     pub next_version: Option<u32>,
+    /// Whether the edit leaves the body as it is, so that nothing is sent.
+    /// The body is compared as ADF, setting aside what carries no content.
+    pub unchanged: bool,
     /// Warnings to show with the edit.
     pub warnings: Vec<String>,
     /// The change as a unified diff of the JFM.
@@ -115,6 +120,11 @@ pub struct PatchPlan {
 /// them (rust-works/jiraiya#483), or is published and has a draft in the
 /// Confluence editor that differs from it and `checks.on_editor_draft`
 /// refuses that (rust-works/jiraiya#485).
+///
+/// An edit that leaves the body as it is (rust-works/jiraiya#598) is planned
+/// as [`PatchPlan::unchanged`]. It writes nothing, so the checks of what a
+/// write would lose, which read the inline comments and the editor's draft,
+/// are not made.
 pub async fn plan_patch(
     api: &dyn AtlassianApi,
     current: &ContentItem,
@@ -155,6 +165,11 @@ pub async fn plan_patch(
         _ => AdfDocument::new(),
     };
     let patched = apply_patch(&before, edit)?;
+    let unchanged = adf_compare::same_body(
+        &patched.doc,
+        &serde_json::to_value(&before).context("Failed to serialize ADF document")?,
+    );
+    let next_version = next_version.filter(|_| !unchanged);
     let diff = jfm_diff(&before, &patched.doc)?;
     let body = ValidatedAdfDocument::try_new(patched.doc)?;
 
@@ -162,13 +177,15 @@ pub async fn plan_patch(
     if let ContentMetadata::Confluence { content_type, .. } = current.metadata {
         // The untouched blocks are written back too, so media in the trash
         // anywhere in the body would be unlinked, not only in the edited part.
-        warnings.extend(check_unknown_media(
-            &body,
-            BodyWrite::Document,
-            content_type,
-            &id,
-            checks.on_unknown_media,
-        )?);
+        if !unchanged {
+            warnings.extend(check_unknown_media(
+                &body,
+                BodyWrite::Document,
+                content_type,
+                &id,
+                checks.on_unknown_media,
+            )?);
+        }
         if let PatchEdit::ReplaceSection { content, .. }
         | PatchEdit::AppendToSection { content, .. } = edit
         {
@@ -178,8 +195,10 @@ pub async fn plan_patch(
             };
             warnings.extend(link_warnings(&inserted, LinkWrite::Update));
         }
-        warnings.extend(check_write_anchors(api, &id, current, &body, checks.on_detach).await?);
-        warnings.extend(check_write_draft(api, &id, current, checks.on_editor_draft).await?);
+        if !unchanged {
+            warnings.extend(check_write_anchors(api, &id, current, &body, checks.on_detach).await?);
+            warnings.extend(check_write_draft(api, &id, current, checks.on_editor_draft).await?);
+        }
     }
 
     Ok(PatchPlan {
@@ -191,12 +210,13 @@ pub async fn plan_patch(
         read_body: current.body_adf.clone(),
         base_version,
         next_version,
+        unchanged,
         warnings,
         diff,
     })
 }
 
-/// Sends `plan`.
+/// Sends `plan`, unless it is [`PatchPlan::unchanged`].
 ///
 /// A page or blog post is updated on condition that it is still at the
 /// version the edit was made on, so a change made since is refused with a
@@ -205,6 +225,9 @@ pub async fn plan_patch(
 /// a change made between that read and the update is still overwritten.
 /// Only the description of an issue is sent.
 pub async fn send_patch(api: &dyn AtlassianApi, plan: &PatchPlan) -> Result<()> {
+    if plan.unchanged {
+        return Ok(());
+    }
     if api.backend_name() == "jira" {
         let now = api.get_content(&plan.id).await?;
         if !same_body(now.body_adf.as_ref(), plan.read_body.as_ref()) {
@@ -728,6 +751,85 @@ mod tests {
         );
         assert!(same_body(None, Some(&json!(null))));
         assert!(!same_body(None, Some(&json!({}))));
+    }
+
+    // ── Edits that change nothing (rust-works/jiraiya#598) ──────────
+
+    /// Edits of [`body`] and [`description`] that leave them as they are:
+    /// text replaced by itself, and a section given the body it has.
+    fn no_ops(heading: &str, has: &str, product: PatchProduct) -> [PatchEdit; 2] {
+        [
+            PatchEdit::FindReplace {
+                section: None,
+                find: has.to_string(),
+                replace: has.to_string(),
+                matches: Matches::Only,
+            },
+            PatchEdit::ReplaceSection {
+                section: section(heading),
+                content: parse_fragment(has, false, product).unwrap(),
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_page_or_blog_post_edit_that_changes_nothing_sends_and_checks_nothing() {
+        for edit in no_ops("Install", "Run it.", PatchProduct::Confluence) {
+            // Version 3, so that a sent update would have been version 4.
+            let server = mock_page(3, "current").await;
+            let plan = patch_page(&server, &edit, REFUSE).await.unwrap();
+            assert!(plan.unchanged, "{edit:?}");
+            assert_eq!(plan.base_version, Some(3));
+            assert_eq!(plan.next_version, None);
+            assert_eq!(plan.diff, "");
+            assert!(sent(&server).await.is_empty());
+            let paths: Vec<String> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.url.path().to_string())
+                .collect();
+            assert!(
+                !paths.iter().any(|p| p.ends_with("/inline-comments")),
+                "{paths:?}"
+            );
+        }
+
+        let server = MockServer::start().await;
+        crate::test_support::mount_sectioned_content(&server, ConfluenceContentType::BlogPost, "7")
+            .await;
+        let confluence = confluence(&server);
+        let api = confluence.content(ConfluenceContentType::BlogPost);
+        let current = api.get_content("7").await.unwrap();
+        let [edit, _] = no_ops("Install", "Run it.", PatchProduct::Confluence);
+        let plan = plan_patch(&api, &current, &edit, REFUSE).await.unwrap();
+        assert!(plan.unchanged);
+        send_patch(&api, &plan).await.unwrap();
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_changes_nothing_still_checks_the_version_read() {
+        let server = mock_page(3, "current").await;
+        let checks = PatchChecks {
+            expected_version: Some(2),
+            ..REFUSE
+        };
+        let [edit, _] = no_ops("Install", "Run it.", PatchProduct::Confluence);
+        let err = patch_page(&server, &edit, checks).await.unwrap_err();
+        assert!(err.to_string().starts_with("Version conflict"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_issue_edit_that_changes_nothing_sends_nothing() {
+        for edit in no_ops("Steps", "One.", PatchProduct::Jira) {
+            let server = mock_issue(&description(), &description()).await;
+            let plan = patch_issue(&server, &edit).await.unwrap();
+            assert!(plan.unchanged, "{edit:?}");
+            // Nor is the description read a second time.
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
     }
 
     // ── Fragments ───────────────────────────────────────────────────

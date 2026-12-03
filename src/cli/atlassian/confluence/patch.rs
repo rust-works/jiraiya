@@ -195,6 +195,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_find_that_changes_nothing_sends_nothing() {
+        for dry_run in [false, true] {
+            let (result, sent) = patch(|cmd| {
+                cmd.args.section = None;
+                cmd.args.file = None;
+                cmd.args.find = Some("Call".to_string());
+                cmd.args.replace = Some("Call".to_string());
+                cmd.args.dry_run = dry_run;
+            })
+            .await;
+            result.unwrap();
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_edit_over_unpublished_editor_changes_needs_overwrite_editor_draft() {
         for overwrite in [false, true] {
             let server = wiremock::MockServer::start().await;
