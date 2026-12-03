@@ -8,6 +8,7 @@ use crate::atlassian::confluence_template::{ConfluenceTemplatePage, TemplateForm
 use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal::{print_document, Document};
 
 /// Lists and reads Confluence page templates. Create a page from one with
 /// `confluence create --template`.
@@ -142,11 +143,12 @@ impl ReadCommand {
 /// Fetches and prints a template's body.
 async fn run_read(api: &ConfluenceApi, cmd: &ReadCommand) -> Result<()> {
     let rendered = api.read_template(&cmd.id, cmd.format).await?;
-    if rendered.ends_with('\n') {
-        print!("{rendered}");
-    } else {
-        println!("{rendered}");
-    }
+    let document = match cmd.format {
+        TemplateFormat::Adf => Document::Json,
+        TemplateFormat::Jfm | TemplateFormat::Storage => Document::Text,
+    };
+    let end = if rendered.ends_with('\n') { "" } else { "\n" };
+    print_document(&format!("{rendered}{end}"), document);
     Ok(())
 }
 

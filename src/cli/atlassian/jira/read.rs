@@ -15,7 +15,7 @@ use crate::cli::atlassian::helpers::{
 };
 use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::web::{self, WebArgs};
-use crate::utils::terminal::safe_eprintln;
+use crate::utils::terminal::{safe_eprintln, Document};
 
 /// Fetches one or more JIRA issues and outputs them as JFM markdown or ADF
 /// JSON.
@@ -165,7 +165,7 @@ pub(crate) async fn run_read_many(
         .bulk_fetch_issues(keys, selection.unwrap_or_default())
         .await?;
 
-    let (text, failure) = match format {
+    let (text, document, failure) = match format {
         ContentFormat::Jfm => {
             let rendered = render_jfm(entries, instance_url);
             let documents: Vec<&str> = rendered
@@ -175,7 +175,8 @@ pub(crate) async fn run_read_many(
                     BulkOutcome::Failed(_) => None,
                 })
                 .collect();
-            (documents.join("\n"), bulk_failure_error(&rendered))
+            let failure = bulk_failure_error(&rendered);
+            (documents.join("\n"), Document::Text, failure)
         }
         ContentFormat::Adf => {
             let items: Vec<AdfItem> = entries
@@ -194,10 +195,10 @@ pub(crate) async fn run_read_many(
                 .collect();
             let text =
                 serde_json::to_string_pretty(&items).context("Failed to serialize ADF JSON")?;
-            (text, bulk_failure_error(&entries))
+            (text, Document::Json, bulk_failure_error(&entries))
         }
     };
-    output_text(&text, out_file)?;
+    output_text(&text, document, out_file)?;
     if let Some(path) = out_file {
         safe_eprintln!("Saved to: {path}");
     }

@@ -13,9 +13,12 @@
 //!   direction without them.
 //!
 //! Data is not text to read, so it is left as it is: `json`, `yaml` and
-//! `jsonl` output, JFM and ADF, the content of downloaded files and MCP results
-//! (but for the wording they share with the CLI). `csv`, which is data too, has
-//! the listing renderer's own rule.
+//! `jsonl` output, the content of downloaded files and MCP results (but for the
+//! wording they share with the CLI). `csv`, which is data too, has the listing
+//! renderer's own rule. A document (JFM, ADF, a template's storage format) is
+//! data into a pipe or a file and text to read on a terminal, so
+//! [`print_document`] keeps it byte for byte only where standard output is not
+//! a terminal (rust-works/jiraiya#586).
 //!
 //! The name of a downloaded file and a line of `download.log` are read too, so
 //! they go through [`line()`] (rust-works/jiraiya#587).
@@ -25,7 +28,9 @@
 //! goes through [`line()`] first, so that it cannot add lines of its own. A
 //! test below fails on a print that does neither.
 
+use std::borrow::Cow;
 use std::fmt;
+use std::io::{IsTerminal as _, Write as _};
 
 use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::fmt::format::{DefaultFields, FormatFields, Writer};
@@ -162,12 +167,66 @@ macro_rules! safe_writeln {
 
 pub(crate) use {safe_eprintln, safe_print, safe_println, safe_write, safe_writeln};
 
+/// What a document given to [`print_document`] is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Document {
+    /// Markup read as text: JFM, or a template's storage format.
+    Text,
+    /// Serialized JSON, such as ADF.
+    Json,
+}
+
+/// Prints a document, read or converted, to standard output
+/// (rust-works/jiraiya#586).
+///
+/// Into a pipe or a file it is written byte for byte. A terminal is shown JSON
+/// with what [`block`] removes written as `\u` escapes, which is the same JSON,
+/// and text through [`block`], with a warning on standard error when that
+/// leaves something out.
+pub fn print_document(text: &str, document: Document) {
+    let (shown, warning) = for_stdout(text, document, std::io::stdout().is_terminal());
+    ::std::print!("{shown}");
+    if let Some(warning) = warning {
+        // The warning follows the whole document, not all but its last line.
+        let _ = std::io::stdout().flush();
+        safe_eprintln!("{warning}");
+    }
+}
+
+/// What [`print_document`] writes to standard output, and the warning that
+/// goes with it, if any.
+fn for_stdout(text: &str, document: Document, is_terminal: bool) -> (Cow<'_, str>, Option<String>) {
+    if !is_terminal {
+        return (Cow::Borrowed(text), None);
+    }
+    match document {
+        Document::Json => (Cow::Owned(json(text)), None),
+        Document::Text => {
+            // A CRLF is shown as the line break it is, so it is not counted.
+            let hidden = text
+                .replace("\r\n", "\n")
+                .chars()
+                .filter(|c| is_removed_from_block(*c))
+                .count();
+            let warning = (hidden > 0).then(|| {
+                let start = if text.ends_with('\n') { "" } else { "\n" };
+                format!(
+                    "{start}warning: {hidden} control or bidirectional character(s) of the \
+                     document are not shown as they are on a terminal. Redirect or pipe \
+                     standard output to get the document unchanged."
+                )
+            });
+            (Cow::Owned(block(text)), warning)
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::utils::secret_env::tests::production_sources;
-    use std::io::{self, Write as _};
+    use std::io;
 
     /// Every C0 and C1 control character, DEL and every bidirectional control.
     fn unsafe_characters() -> Vec<char> {
@@ -297,6 +356,67 @@ mod tests {
     }
 
     #[test]
+    fn a_document_that_is_not_for_a_terminal_is_unchanged() {
+        let hostile: String = unsafe_characters().iter().collect();
+        let text = format!("a{hostile}\r\nb");
+        for document in [Document::Text, Document::Json] {
+            let (shown, warning) = for_stdout(&text, document, false);
+            assert_eq!(shown, text);
+            assert_eq!(warning, None);
+        }
+    }
+
+    #[test]
+    fn a_terminal_is_shown_no_character_it_acts_on_and_told_so() {
+        for c in unsafe_characters() {
+            if matches!(c, '\t' | '\n') {
+                continue;
+            }
+            let text = format!("a{c}b\n");
+            let (shown, warning) = for_stdout(&text, Document::Text, true);
+            assert_eq!(shown, block(&text), "{c:?}");
+            assert!(!shown.chars().any(is_removed_from_block), "{shown:?}");
+            let warning = warning.unwrap();
+            assert!(warning.starts_with("warning: 1 control"), "{warning:?}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_is_not_warned_of_a_document_it_shows_whole() {
+        for text in ["", "# Title\n\n\tשלום\n", "a\r\nb\r\n"] {
+            let (shown, warning) = for_stdout(text, Document::Text, true);
+            assert_eq!(shown, block(text));
+            assert_eq!(warning, None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_warning_starts_a_line_of_its_own() {
+        let (_, warning) = for_stdout("a\u{1b}\u{7}", Document::Text, true);
+        let warning = warning.unwrap();
+        assert!(warning.starts_with("\nwarning: 2 control"), "{warning:?}");
+    }
+
+    #[test]
+    fn a_terminal_is_shown_the_same_json() {
+        let value = serde_json::json!({"text": unsafe_characters().iter().collect::<String>()});
+        let text = serde_json::to_string_pretty(&value).unwrap();
+        let (shown, warning) = for_stdout(&text, Document::Json, true);
+        assert_eq!(warning, None);
+        assert!(!shown.chars().any(is_removed_from_block), "{shown:?}");
+        let read: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(read, value);
+    }
+
+    #[test]
+    fn print_document_writes_either_kind() {
+        // These write to the test's captured output. The integration test
+        // `document_terminal_test` runs them against a terminal and a pipe.
+        print_document("a\u{1b}b\n", Document::Text);
+        print_document("{}", Document::Json);
+    }
+
+    #[test]
     fn the_macros_pass_all_they_write_through_block() {
         let name = "a\u{1b}[2J\rb";
         let mut out = Vec::new();
@@ -324,26 +444,6 @@ mod tests {
             "cli/atlassian/format.rs",
             "terminal::block(&text)",
             "the table form, sanitised here",
-        ),
-        (
-            "cli/atlassian/helpers.rs",
-            "\"{text}\"",
-            "JFM or ADF as read, which is data",
-        ),
-        (
-            "cli/atlassian/convert.rs",
-            "\"{json}\"",
-            "a converted document",
-        ),
-        (
-            "cli/atlassian/convert.rs",
-            "\"{markdown}\"",
-            "a converted document",
-        ),
-        (
-            "cli/atlassian/confluence/template.rs",
-            "\"{rendered}\"",
-            "a template's body, which is data",
         ),
         (
             "cli/atlassian/confluence/move_page.rs",
@@ -499,8 +599,9 @@ mod tests {
     }
 
     /// Text from the site reaches a terminal only through [`line()`] and
-    /// [`block`]. A table or a listing does that itself; anything else prints
-    /// with a `safe_*!` macro.
+    /// [`block`]. A table or a listing does that itself, and a document goes
+    /// through [`print_document`]; anything else prints with a `safe_*!`
+    /// macro.
     #[test]
     fn every_print_is_sanitised_or_listed() {
         let sources = production_sources();

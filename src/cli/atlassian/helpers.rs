@@ -37,7 +37,7 @@ use crate::cli::confirm::ask;
 
 use super::edit_session::{edit_and_apply, OpenEditor, ReadLine};
 use super::format::ContentFormat;
-use crate::utils::terminal::{self, safe_eprintln, safe_print, safe_println};
+use crate::utils::terminal::{self, safe_eprintln, safe_print, safe_println, Document};
 
 /// Fetches content and outputs it in the specified format.
 pub async fn run_read(
@@ -69,12 +69,12 @@ pub fn render_content_item(
                 item.body_adf.as_ref().unwrap_or(&serde_json::Value::Null),
             )
             .context("Failed to serialize ADF JSON")?;
-            output_text(&json, output)?;
+            output_text(&json, Document::Json, output)?;
         }
         ContentFormat::Jfm => {
             let doc = content_item_to_document(item, instance_url)?;
             let rendered = doc.render()?;
-            output_text(&rendered, output)?;
+            output_text(&rendered, Document::Text, output)?;
 
             if let Some(path) = output {
                 safe_eprintln!("Saved to: {path}");
@@ -103,12 +103,12 @@ pub async fn run_read_jira_with_fields(
 
     match format {
         ContentFormat::Adf => {
-            output_text(&issue_fields_json(&issue)?, output)?;
+            output_text(&issue_fields_json(&issue)?, Document::Json, output)?;
         }
         ContentFormat::Jfm => {
             let doc = issue_to_jfm_document(&issue, instance_url)?;
             let rendered = doc.render()?;
-            output_text(&rendered, output)?;
+            output_text(&rendered, Document::Text, output)?;
 
             if let Some(path) = output {
                 safe_eprintln!("Saved to: {path}");
@@ -897,15 +897,14 @@ pub fn create_client_from(
     Ok((client, instance_url))
 }
 
-/// Writes text to a file or stdout.
-pub fn output_text(text: &str, file: Option<&str>) -> Result<()> {
+/// Writes a document to a file, as it is, or prints it to stdout
+/// ([`terminal::print_document`]).
+pub fn output_text(text: &str, document: Document, file: Option<&str>) -> Result<()> {
     match file {
         Some(path) => {
             fs::write(path, text).with_context(|| format!("Failed to write to {path}"))?;
         }
-        None => {
-            print!("{text}");
-        }
+        None => terminal::print_document(text, document),
     }
     Ok(())
 }
@@ -1106,7 +1105,7 @@ mod tests {
         let file_path = temp_dir.path().join("output.txt");
         let path_str = file_path.to_str().unwrap();
 
-        output_text("hello world", Some(path_str)).unwrap();
+        output_text("hello world", Document::Text, Some(path_str)).unwrap();
 
         let content = fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "hello world");
@@ -1114,7 +1113,7 @@ mod tests {
 
     #[test]
     fn output_text_to_stdout() {
-        assert!(output_text("test", None).is_ok());
+        assert!(output_text("test", Document::Text, None).is_ok());
     }
 
     #[test]
@@ -1124,7 +1123,7 @@ mod tests {
         let path_str = file_path.to_str().unwrap();
 
         fs::write(&file_path, "old content").unwrap();
-        output_text("new content", Some(path_str)).unwrap();
+        output_text("new content", Document::Text, Some(path_str)).unwrap();
 
         let content = fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "new content");
@@ -1132,7 +1131,7 @@ mod tests {
 
     #[test]
     fn output_text_invalid_path() {
-        let result = output_text("data", Some("/nonexistent_dir/file.txt"));
+        let result = output_text("data", Document::Text, Some("/nonexistent_dir/file.txt"));
         assert!(result.is_err());
     }
 
@@ -1482,6 +1481,44 @@ mod tests {
         assert!(out_path.exists());
         let content = fs::read_to_string(&out_path).unwrap();
         assert!(content.contains("PROJ-1"));
+    }
+
+    /// A document saved from a read holds the site's characters, so writing it
+    /// back changes nothing (rust-works/jiraiya#586).
+    #[tokio::test]
+    async fn a_saved_read_of_hostile_content_writes_back_unchanged() {
+        let text = |text: &str| serde_json::json!({"type": "text", "text": text});
+        let adf_body = serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [
+                {"type": "paragraph", "content": [text("a\u{1b}[2J\u{7}\0\u{7f}\u{9b}b")]},
+                {"type": "paragraph", "content": [text("c\r\u{202e}\u{2066}\u{200f}d")]},
+                {"type": "codeBlock", "content": [text("\u{1b}]0;title\u{7}")]}
+            ]
+        });
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        for (format, name) in [
+            (ContentFormat::Jfm, "out.md"),
+            (ContentFormat::Adf, "out.json"),
+        ] {
+            let api = MockApi::jira_issue(Some(adf_body.clone()));
+            let out_path = temp_dir.path().join(name);
+            let out = out_path.to_str().unwrap();
+            run_read(
+                "PROJ-1",
+                Some(out),
+                &format,
+                &api,
+                "https://org.atlassian.net",
+            )
+            .await
+            .unwrap();
+
+            let (adf, _, _) = prepare_write(Some(out), &format).unwrap();
+            assert_eq!(serde_json::to_value(&adf).unwrap(), adf_body, "{format:?}");
+        }
     }
 
     #[tokio::test]
