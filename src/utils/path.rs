@@ -28,11 +28,23 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 /// so it goes through [`terminal::line`], which removes control and
 /// bidirectional characters (rust-works/jiraiya#587), and then only its final
 /// path component is kept, to prevent a malicious title (e.g.
-/// `../../etc/passwd`) from escaping the destination directory. Falls back to
-/// the attachment ID when that leaves no usable file name.
+/// `../../etc/passwd`) from escaping the destination directory. A name that had
+/// to be sanitised does not end in a space or a dot. Falls back to the
+/// attachment ID when this leaves no usable file name.
 pub(crate) fn attachment_filename(title: &str, id: &str) -> String {
     // Sanitised first, since removing a character can leave `..`.
-    final_component(&terminal::line(title))
+    let line = terminal::line(title);
+    let sanitised = line != title;
+    final_component(&line)
+        .map(|name| {
+            // Windows drops these from the end of a name, which would make one
+            // file of this attachment and one named without them.
+            if sanitised {
+                name.trim_end_matches([' ', '.']).to_string()
+            } else {
+                name
+            }
+        })
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| fallback_filename(id))
 }
@@ -174,6 +186,24 @@ mod tests {
             ".\u{200e}",
         ] {
             assert_eq!(attachment_filename(title, "7"), "attachment-7", "{title:?}");
+        }
+    }
+
+    #[test]
+    fn a_sanitised_name_does_not_end_in_a_space_or_a_dot() {
+        for (title, expected) in [
+            ("a.txt\n", "a.txt"),
+            ("a.txt\t\r\n", "a.txt"),
+            ("a.txt \u{1b}", "a.txt"),
+            ("a.txt.\u{202e}", "a.txt"),
+            (" \u{1b}.env", " .env"),
+            ("...\u{7}", "attachment-7"),
+        ] {
+            assert_eq!(attachment_filename(title, "7"), expected, "{title:?}");
+        }
+        // A title with nothing to remove is kept as it is.
+        for title in ["a.txt ", "a.txt.", "..."] {
+            assert_eq!(attachment_filename(title, "7"), title);
         }
     }
 
