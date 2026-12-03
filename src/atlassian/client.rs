@@ -21740,6 +21740,8 @@ mod oauth_tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::atlassian::confluence_api::ConfluenceApi;
+    use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
     use crate::atlassian::oauth::{now_unix, Endpoints, OAuthCredentials, OAuthRuntime, TokenHome};
     use crate::request_log::{test_sink, RequestLogContext, CTX};
     use crate::test_support::env::MapEnv;
@@ -21795,6 +21797,99 @@ mod oauth_tests {
         fn client(&self) -> AtlassianClient {
             AtlassianClient::with_auth(&self.site(), &self.credentials(&[])).unwrap()
         }
+    }
+
+    /// The mismatch answer of the gateway, for `path` under Confluence.
+    async fn mount_scope_mismatch(fx: &Fixture, wiki_path: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/ex/confluence/{CLOUD}{wiki_path}")))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "code": 401,
+                "message": "Unauthorized; scope does not match",
+            })))
+            .expect(1)
+            .mount(&fx.gateway)
+            .await;
+    }
+
+    async fn mount_json(fx: &Fixture, wiki_path: &str, body: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path(format!("/ex/confluence/{CLOUD}{wiki_path}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&fx.gateway)
+            .await;
+    }
+
+    /// The reason a blog post's title was left unchecked: short, naming the
+    /// scope that would allow it and none the token has.
+    fn assert_short_note(note: &str) {
+        for part in [
+            "the title was not checked against the blog posts of space",
+            "the site's time zone could not be read",
+            "`manage:confluence-configuration`",
+        ] {
+            assert!(note.contains(part), "{part}: {note}");
+        }
+        assert!(!note.contains("read:page:confluence"), "{note}");
+        assert!(!note.contains("systemInfo"), "{note}");
+        assert!(note.len() < 350, "{} bytes: {note}", note.len());
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_is_created_unchecked_when_the_site_settings_are_refused() {
+        let fx = Fixture::new().await;
+        mount_json(
+            &fx,
+            "/wiki/api/v2/spaces",
+            serde_json::json!({"results": [{"id": "98765", "key": "ENG"}]}),
+        )
+        .await;
+        mount_scope_mismatch(&fx, "/wiki/rest/api/settings/systemInfo").await;
+        let auth = fx.credentials(&["read:page:confluence", "write:page:confluence"]);
+        let client = AtlassianClient::with_auth(&fx.site(), &auth).unwrap();
+        let check = ConfluenceApi::new(client)
+            .check_new_content(
+                ConfluenceContentType::BlogPost,
+                "ENG",
+                "Title",
+                None,
+                PageStatus::Current,
+            )
+            .await
+            .unwrap();
+        assert_eq!(check.space_id, "98765");
+        assert_short_note(&check.unchecked.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_blog_draft_is_published_unchecked_when_the_site_settings_are_refused() {
+        let fx = Fixture::new().await;
+        mount_json(
+            &fx,
+            "/wiki/api/v2/blogposts/777",
+            serde_json::json!({
+                "id": "777", "title": "Plan", "status": "draft", "spaceId": "98765",
+                "version": {"number": 1},
+                "body": {"atlas_doc_format": {
+                    "value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"
+                }},
+            }),
+        )
+        .await;
+        mount_json(
+            &fx,
+            "/wiki/api/v2/spaces/98765",
+            serde_json::json!({"id": "98765", "key": "ENG"}),
+        )
+        .await;
+        mount_scope_mismatch(&fx, "/wiki/rest/api/settings/systemInfo").await;
+        let auth = fx.credentials(&["read:page:confluence", "write:page:confluence"]);
+        let client = AtlassianClient::with_auth(&fx.site(), &auth).unwrap();
+        let update = ConfluenceApi::new(client)
+            .plan_publish_of(ConfluenceContentType::BlogPost, "777", None)
+            .await
+            .unwrap();
+        assert_short_note(&update.unchecked.unwrap());
     }
 
     #[tokio::test]

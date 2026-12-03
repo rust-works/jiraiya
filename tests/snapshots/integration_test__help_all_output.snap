@@ -4275,7 +4275,7 @@ Usage: login [OPTIONS]
 
 Options:
       --site <URL_OR_NAME>  The site to sign in to when the login reaches several: its URL or its name. A single site is chosen without asking
-      --scope <SCOPES>      The scopes to request, separated by spaces or commas; repeat the flag to add more. Replaces the default set, which covers every Jira and Confluence operation jiraiya has plus `offline_access` for a refresh token. See `docs/oauth.md` for what each product needs
+      --scope <SCOPES>      The scopes to request, separated by spaces or commas; repeat the flag to add more. Replaces the default set, which covers the Jira and Confluence operations jiraiya has, without the global-settings scope `manage:confluence-configuration`, plus `offline_access` for a refresh token. See `docs/oauth.md` for what each product needs
       --port <PORT>         The loopback port to wait on for the redirect, which must be the one in the app's callback URL. Defaults to `JIRAIYA_OAUTH_REDIRECT_PORT`, then 8976
       --timeout <SECONDS>   How long to wait for the browser to return, in seconds [default: 300]
       --no-browser          Prints the URL to open instead of opening it. It is printed anyway when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux

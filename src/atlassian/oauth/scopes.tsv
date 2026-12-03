@@ -94,8 +94,8 @@ jira-platform	PUT	/rest/api/3/version/{id}	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/version/{id}/relatedIssueCounts	read:jira-work	spec
 jira-platform	POST	/rest/api/3/version/{id}/removeAndSwap	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/version/{id}/unresolvedIssueCount	read:jira-work	spec
-jira-platform	GET	/rest/dev-status/1.0/issue/detail	read:jira-work	assumed: not in the published spec (an undocumented endpoint); taken to need the work scope
-jira-platform	GET	/rest/dev-status/1.0/issue/summary	read:jira-work	assumed: not in the published spec (an undocumented endpoint); taken to need the work scope
+jira-platform	GET	/rest/dev-status/1.0/issue/detail	read:jira-work	assumed: not in the published spec (an undocumented endpoint); listed with the work scope, and not supported with OAuth (see summary)
+jira-platform	GET	/rest/dev-status/1.0/issue/summary	read:jira-work	assumed: not in the published spec (an undocumented endpoint); listed with the work scope, but a token holding it was refused
 jira-software	POST	/rest/agile/1.0/backlog/issue	write:board-scope:jira-software	spec
 jira-software	POST	/rest/agile/1.0/backlog/{boardId}/issue	write:board-scope:jira-software	spec
 jira-software	GET	/rest/agile/1.0/board	read:board-scope:jira-software read:project:jira	spec
