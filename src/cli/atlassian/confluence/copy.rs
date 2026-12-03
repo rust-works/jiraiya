@@ -753,6 +753,7 @@ mod tests {
 
         std::env::set_var("ATLASSIAN_INSTANCE_URL", server.uri());
         std::env::set_var("ATLASSIAN_EMAIL", "test@example.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
 
         // Ensure no global --instance override leaks in from another test.
@@ -763,6 +764,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
 
         assert!(result.is_ok(), "got: {result:?}");

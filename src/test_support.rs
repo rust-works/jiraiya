@@ -1137,19 +1137,94 @@ pub(crate) async fn mount_project_priorities(
 /// under their own independent mutex) in issue #1465.
 pub(crate) static HOME_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The `HOME` that [`redirect_home`] replaced, and the empty directory now
+/// standing in for it.
+static HOME_REDIRECT: std::sync::Mutex<Option<(Option<std::ffi::OsString>, tempfile::TempDir)>> =
+    std::sync::Mutex::new(None);
+
+/// Points `HOME` at an empty directory until [`restore_home`], so that a test
+/// that sets credentials in the process environment does not merge the
+/// developer's own `~/.jiraiya/settings.json` into them: a login saved there
+/// (an OAuth login, a PAT) would conflict with the token the test sets.
+///
+/// For the tests that already hold [`HOME_ENV_MUTEX`] (through
+/// `AUTH_ENV_MUTEX`) and set `ATLASSIAN_*` themselves, where taking a
+/// [`HomeGuard`] would deadlock. Calling it again before the restore does
+/// nothing, and neither does a `HOME` that is already in the temporary
+/// directory.
+///
+/// # Panics
+///
+/// When nobody holds [`HOME_ENV_MUTEX`], which would let another test read the
+/// redirected `HOME`.
+#[allow(clippy::unwrap_used)]
+pub(crate) fn redirect_home() {
+    assert!(
+        HOME_ENV_MUTEX.try_lock().is_err(),
+        "redirect_home needs HOME_ENV_MUTEX (AUTH_ENV_MUTEX) held"
+    );
+    let mut redirect = HOME_REDIRECT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A test that already pointed `HOME` at a directory of its own (a
+    // `HomeGuard`, `clear_credentials`) keeps it.
+    let isolated = std::env::var_os("HOME").is_some_and(|home| {
+        ISOLATED_HOME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|own| *own == home)
+    });
+    if redirect.is_none() && !isolated {
+        let previous = std::env::var_os("HOME");
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        *redirect = Some((previous, home));
+    }
+}
+
+/// The `HOME` a guard of its own has set, if one is live: [`redirect_home`]
+/// leaves it alone.
+static ISOLATED_HOME: std::sync::Mutex<Option<std::ffi::OsString>> = std::sync::Mutex::new(None);
+
+/// Records the `HOME` a test guard has pointed at a directory of its own, or
+/// that it no longer does (`None`). Call it with [`HOME_ENV_MUTEX`] held.
+pub(crate) fn note_isolated_home(home: Option<&std::path::Path>) {
+    *ISOLATED_HOME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        home.map(|path| path.as_os_str().to_owned());
+}
+
+/// Puts back the `HOME` that [`redirect_home`] replaced. Nothing to do when it
+/// was not redirected.
+pub(crate) fn restore_home() {
+    assert!(
+        HOME_ENV_MUTEX.try_lock().is_err(),
+        "restore_home needs HOME_ENV_MUTEX (AUTH_ENV_MUTEX) held"
+    );
+    let mut redirect = HOME_REDIRECT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((previous, _home)) = redirect.take() {
+        match previous {
+            Some(previous) => std::env::set_var("HOME", previous),
+            None => std::env::remove_var("HOME"), // patchcov: coverage ignore-line reason="runs only if the test process started without HOME"
+        }
+    }
+}
+
 /// Points `HOME` at a fresh, empty directory for the life of the guard,
 /// holding [`HOME_ENV_MUTEX`] and restoring the previous `HOME` on drop.
 ///
 /// For tests of a path parameter that expands `~`. On Windows a test build
 /// reads the home directory from `HOME` too (`utils::path::home_dir`).
-#[cfg(feature = "mcp")]
 pub(crate) struct HomeGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     previous: Option<std::ffi::OsString>,
     home: tempfile::TempDir,
 }
 
-#[cfg(feature = "mcp")]
 impl HomeGuard {
     pub(crate) fn new() -> Self {
         let lock = HOME_ENV_MUTEX
@@ -1158,6 +1233,7 @@ impl HomeGuard {
         let previous = std::env::var_os("HOME");
         let home = tempfile::tempdir().unwrap();
         std::env::set_var("HOME", home.path());
+        note_isolated_home(Some(home.path()));
         Self {
             _lock: lock,
             previous,
@@ -1171,9 +1247,9 @@ impl HomeGuard {
     }
 }
 
-#[cfg(feature = "mcp")]
 impl Drop for HomeGuard {
     fn drop(&mut self) {
+        note_isolated_home(None);
         match self.previous.take() {
             Some(previous) => std::env::set_var("HOME", previous),
             None => std::env::remove_var("HOME"), // patchcov: coverage ignore-line reason="runs only if the test process started without HOME; a test cannot unset it safely while other tests read it"
@@ -1412,6 +1488,7 @@ pub(crate) mod atlassian_env {
             let prev_email = std::env::var("ATLASSIAN_EMAIL").ok();
             let prev_token = std::env::var("ATLASSIAN_API_TOKEN").ok();
             std::env::set_var("HOME", tmp.path());
+            crate::test_support::note_isolated_home(Some(tmp.path()));
             std::env::set_var("XDG_CONFIG_HOME", tmp.path().join("xdg"));
             std::env::set_var("ATLASSIAN_INSTANCE_URL", instance_url);
             std::env::set_var("ATLASSIAN_EMAIL", email);
@@ -1430,6 +1507,7 @@ pub(crate) mod atlassian_env {
 
     impl Drop for AtlassianEnvGuard {
         fn drop(&mut self) {
+            crate::test_support::note_isolated_home(None);
             restore("HOME", self.prev_home.as_deref());
             restore("XDG_CONFIG_HOME", self.prev_xdg.as_deref());
             restore("ATLASSIAN_INSTANCE_URL", self.prev_url.as_deref());

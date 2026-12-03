@@ -1383,6 +1383,7 @@ pub(crate) mod test_util {
                 tempfile::TempDir::new_in("tmp").unwrap()
             };
             std::env::set_var("HOME", dir.path());
+            crate::test_support::note_isolated_home(Some(dir.path()));
             for key in [
                 PROFILE_ENV_VAR,
                 ATLASSIAN_INSTANCE_URL,
@@ -1412,6 +1413,7 @@ pub(crate) mod test_util {
                 tempfile::TempDir::new_in("tmp").unwrap()
             };
             std::env::set_var("HOME", dir.path());
+            crate::test_support::note_isolated_home(Some(dir.path()));
             std::env::set_var(ATLASSIAN_INSTANCE_URL, instance_url);
             std::env::set_var(ATLASSIAN_EMAIL, "test@example.com");
             std::env::set_var(ATLASSIAN_API_TOKEN, "test-token");
@@ -1431,6 +1433,7 @@ pub(crate) mod test_util {
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
+            crate::test_support::note_isolated_home(None);
             for (k, v) in &self.snapshot {
                 match v {
                     Some(val) => std::env::set_var(k, val),

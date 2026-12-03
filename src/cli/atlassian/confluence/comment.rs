@@ -2463,12 +2463,14 @@ mod tests {
     fn set_atlassian_env(uri: &str) {
         std::env::set_var(crate::atlassian::auth::ATLASSIAN_INSTANCE_URL, uri);
         std::env::set_var(crate::atlassian::auth::ATLASSIAN_EMAIL, "user@test.com");
+        crate::test_support::redirect_home();
         std::env::set_var(crate::atlassian::auth::ATLASSIAN_API_TOKEN, "t");
     }
 
     fn clear_atlassian_env() {
         std::env::remove_var(crate::atlassian::auth::ATLASSIAN_INSTANCE_URL);
         std::env::remove_var(crate::atlassian::auth::ATLASSIAN_EMAIL);
+        crate::test_support::restore_home();
         std::env::remove_var(crate::atlassian::auth::ATLASSIAN_API_TOKEN);
     }
 

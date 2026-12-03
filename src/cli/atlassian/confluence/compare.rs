@@ -1550,6 +1550,7 @@ mod tests {
         let _lock = env_lock();
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "u@t.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake");
 
         let cmd = CompareCommand {
@@ -1571,6 +1572,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -1579,6 +1581,7 @@ mod tests {
         let _lock = env_lock();
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "u@t.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake");
 
         let cur = Cursor {
@@ -1597,6 +1600,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -1648,6 +1652,7 @@ mod tests {
 
         std::env::set_var("ATLASSIAN_INSTANCE_URL", server.uri());
         std::env::set_var("ATLASSIAN_EMAIL", "u@t.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake");
 
         let cur = Cursor {
@@ -1666,6 +1671,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -1724,6 +1730,7 @@ mod tests {
 
         std::env::set_var("ATLASSIAN_INSTANCE_URL", server.uri());
         std::env::set_var("ATLASSIAN_EMAIL", "u@t.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake");
 
         let cmd = CompareCommand {
@@ -1743,6 +1750,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -1751,6 +1759,7 @@ mod tests {
         let _lock = env_lock();
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "u@t.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake");
 
         let cmd = CompareSectionCommand {
@@ -1762,6 +1771,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -1770,6 +1780,7 @@ mod tests {
         let _lock = env_lock();
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "u@t.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake");
 
         let group = CompareCommandGroup {
@@ -1791,6 +1802,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -1799,6 +1811,7 @@ mod tests {
         let _lock = env_lock();
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "u@t.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake");
 
         let cur = Cursor {
@@ -1819,6 +1832,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 

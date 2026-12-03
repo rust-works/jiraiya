@@ -547,6 +547,7 @@ mod tests {
         mount_folder_restore(&server, "556", u64::MAX).await;
         std::env::set_var(ATLASSIAN_INSTANCE_URL, server.uri());
         std::env::set_var(ATLASSIAN_EMAIL, "user@test.com");
+        crate::test_support::redirect_home();
         std::env::set_var(ATLASSIAN_API_TOKEN, "fake-token");
 
         let mut results = Vec::new();
@@ -565,6 +566,7 @@ mod tests {
 
         std::env::remove_var(ATLASSIAN_INSTANCE_URL);
         std::env::remove_var(ATLASSIAN_EMAIL);
+        crate::test_support::restore_home();
         std::env::remove_var(ATLASSIAN_API_TOKEN);
         for result in results {
             result.unwrap();

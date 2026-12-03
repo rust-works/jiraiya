@@ -406,6 +406,7 @@ mod tests {
 
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "test@example.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
 
         let cmd = ConfluenceCommand {
@@ -421,6 +422,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -436,6 +438,7 @@ mod tests {
         crate::test_support::mount_folder(&server, "555", "current").await;
         std::env::set_var("ATLASSIAN_INSTANCE_URL", server.uri());
         std::env::set_var("ATLASSIAN_EMAIL", "test@example.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
 
         let cmd = ConfluenceCommand {
@@ -451,6 +454,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
         assert!(result.is_ok(), "{:?}", result.err());
     }
@@ -539,6 +543,7 @@ mod tests {
 
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "test@example.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
 
         let cmd = ConfluenceCommand {
@@ -558,6 +563,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -605,6 +611,7 @@ mod tests {
 
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "test@example.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
 
         let cmd = ConfluenceCommand {
@@ -621,6 +628,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -639,6 +647,7 @@ mod tests {
 
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "test@example.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
 
         let cmd = ConfluenceCommand {
@@ -655,6 +664,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -669,6 +679,7 @@ mod tests {
 
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "test@example.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
 
         let cmd = ConfluenceCommand {
@@ -686,6 +697,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -745,6 +757,7 @@ mod tests {
 
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "test@example.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
 
         let cmd = ConfluenceCommand {
@@ -769,6 +782,7 @@ mod tests {
 
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
@@ -780,12 +794,14 @@ mod tests {
     fn set_dead_credentials() {
         std::env::set_var("ATLASSIAN_INSTANCE_URL", "http://127.0.0.1:1");
         std::env::set_var("ATLASSIAN_EMAIL", "test@example.com");
+        crate::test_support::redirect_home();
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
     }
 
     fn clear_credentials_env() {
         std::env::remove_var("ATLASSIAN_INSTANCE_URL");
         std::env::remove_var("ATLASSIAN_EMAIL");
+        crate::test_support::restore_home();
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 

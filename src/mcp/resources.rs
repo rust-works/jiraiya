@@ -892,6 +892,7 @@ mod tests {
     impl EnvGuard {
         fn set(pairs: &[(&'static str, String)]) -> Self {
             let keys = pairs.iter().map(|(k, _)| *k).collect();
+            crate::test_support::redirect_home();
             for (k, v) in pairs {
                 std::env::set_var(k, v);
             }
@@ -901,6 +902,7 @@ mod tests {
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
+            crate::test_support::restore_home();
             for k in &self.keys {
                 std::env::remove_var(k);
             }
