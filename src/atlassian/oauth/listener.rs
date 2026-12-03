@@ -4,9 +4,11 @@
 //! once the user has consented. This listens for that one request, and takes
 //! care that nothing else can be mistaken for it:
 //!
-//! - it binds `127.0.0.1` only, so nothing off the machine can reach it, and
-//!   also `[::1]` on the same port when that is available, because `localhost`
-//!   may resolve to either (a machine without IPv6 simply has one listener);
+//! - it binds the loopback addresses only, so nothing off the machine can reach
+//!   it: `127.0.0.1`, and `[::1]` on the same port, because `localhost` may
+//!   resolve to either (a machine without an IPv6 loopback simply has one
+//!   listener; one that has it, with the port taken there, is refused, since
+//!   the redirect could reach whoever holds it);
 //! - it answers only `GET /callback` with a `Host` of `localhost`, `127.0.0.1`
 //!   or `[::1]` and its own port, which is what a browser sends and a page
 //!   that rebinds a name to loopback does not;
@@ -15,11 +17,15 @@
 //!   a stray or hostile request cannot end the login;
 //! - the first request that passes ends the wait, so a code is taken once.
 //!
+//! A request whose headers are too large to read is answered with a page that
+//! says so, and the wait goes on.
+//!
 //! The reply is a fixed page that echoes nothing from the request, with headers
 //! that stop it being cached, sniffed or framed. Each connection is handled on
 //! its own, so a browser's idle speculative connection does not delay the real
 //! one.
 
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -32,8 +38,17 @@ use tokio::task::JoinSet;
 /// The path the redirect arrives on.
 pub const CALLBACK_PATH: &str = "/callback";
 
-/// The most of a request that is read; a browser's is a few hundred bytes.
-const MAX_REQUEST_BYTES: usize = 8192;
+/// The most of a request that is read. A browser sends every cookie it holds
+/// for `localhost`, whatever the port, so other local applications' cookies
+/// can make the redirect much larger than its URL.
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
+/// How much more of a refused, oversized request is taken in and dropped, so
+/// that closing the connection does not reset it before the page arrives.
+const MAX_DRAINED_BYTES: usize = 1024 * 1024;
+
+/// How long that draining may take.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long a connection has to send its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,6 +71,14 @@ const DENIED_PAGE: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=
 const REFUSED_PAGE: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <title>jiraiya</title></head><body><h1>Not the sign-in redirect</h1>\
 <p>This address is used only to finish a jiraiya login.</p>\
+</body></html>";
+
+/// The page for a request whose headers are too large to read.
+const TOO_LARGE_PAGE: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<title>jiraiya</title></head><body><h1>Request too large</h1>\
+<p>jiraiya could not read this request: the browser sent too much, most likely cookies kept for \
+localhost. Delete the cookies for localhost, then reload this page. Or run the login again with \
+--no-browser and open the URL in a private window.</p>\
 </body></html>";
 
 /// Why the wait for the redirect ended without a code.
@@ -91,25 +114,39 @@ impl CallbackListener {
     ///
     /// # Errors
     ///
-    /// When `127.0.0.1:port` cannot be bound, which the message explains for
-    /// the usual cause, a port in use.
+    /// When `127.0.0.1:port` cannot be bound, or `[::1]:port` cannot on a
+    /// machine that has an IPv6 loopback; the message explains the usual
+    /// cause, a port in use.
     pub async fn bind(port: u16) -> Result<Self> {
+        // A port the system picks for `127.0.0.1` may be taken on `[::1]`, so
+        // with `0` another is picked; a port asked for is that port or none.
+        let attempts = if port == 0 { 8 } else { 1 };
+        let mut attempt = 1;
+        loop {
+            match Self::bind_once(port).await {
+                Err(_) if attempt < attempts => attempt += 1,
+                result => return result,
+            }
+        }
+    }
+
+    async fn bind_once(port: u16) -> Result<Self> {
         let v4 = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
             .await
-            .with_context(|| {
-                format!(
-                    "cannot listen on 127.0.0.1:{port} for the login redirect; if something else \
-                     uses that port, pick another with `--port` or JIRAIYA_OAUTH_REDIRECT_PORT \
-                     and register `http://localhost:<port>/callback` as the app's callback URL"
-                )
-            })?;
+            .with_context(|| cannot_listen(&format!("127.0.0.1:{port}")))?;
         let port = v4.local_addr()?.port();
         let mut listeners = vec![v4];
-        // `localhost` may be `::1` first. A machine with no IPv6, or with
-        // another listener there, still has the IPv4 one.
-        if let Ok(v6) = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await {
-            listeners.push(v6);
-        }
+        // `localhost` may be `::1` first.
+        let v6 = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await;
+        let has_loopback = match &v6 {
+            Ok(_) => true,
+            Err(_) => TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))
+                .await
+                .is_ok(),
+        };
+        let v6 = optional_ipv6(v6, has_loopback)
+            .with_context(|| cannot_listen(&format!("[::1]:{port}")))?;
+        listeners.extend(v6);
         Ok(Self { listeners, port })
     }
 
@@ -179,14 +216,45 @@ impl CallbackListener {
     }
 }
 
+/// Why `address` could not be listened on, and what to do.
+fn cannot_listen(address: &str) -> String {
+    format!(
+        "cannot listen on {address} for the login redirect; if something else uses that port, \
+         pick another with `--port` or JIRAIYA_OAUTH_REDIRECT_PORT and register \
+         `http://localhost:<port>/callback` as the app's callback URL"
+    )
+}
+
+/// What the `[::1]` bind came to: the listener; nothing, on a machine without
+/// an IPv6 loopback (`has_loopback` says whether any port can be bound there);
+/// or the error, when the loopback is there and this port is not to be had.
+fn optional_ipv6<L>(bound: io::Result<L>, has_loopback: bool) -> io::Result<Option<L>> {
+    match bound {
+        Ok(listener) => Ok(Some(listener)),
+        Err(_) if !has_loopback => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Reads one request from `stream`, answers it, and says what it was.
 async fn serve(mut stream: TcpStream, port: u16, state: &str) -> Hit {
-    let Some(request) = tokio::time::timeout(REQUEST_TIMEOUT, read_head(&mut stream))
-        .await
-        .ok()
-        .flatten()
-    else {
-        return Hit::Ignored;
+    let request = match tokio::time::timeout(REQUEST_TIMEOUT, read_head(&mut stream)).await {
+        Ok(Head::Read(request)) => request,
+        Ok(Head::TooLarge) => {
+            tracing::warn!(
+                "the browser's request was too large to read (more than {MAX_REQUEST_BYTES} \
+                 bytes, most likely cookies for localhost); still waiting for the redirect"
+            );
+            respond(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                TOO_LARGE_PAGE,
+            )
+            .await;
+            drain(&mut stream).await;
+            return Hit::Ignored;
+        }
+        Ok(Head::Unusable) | Err(_) => return Hit::Ignored,
     };
     let (status, page, hit) = judge(&request, port, state);
     respond(&mut stream, status, page).await;
@@ -200,24 +268,45 @@ struct RequestHead {
     host: Option<String>,
 }
 
+/// What reading a request came to.
+enum Head {
+    /// The request line and `Host` header.
+    Read(RequestHead),
+    /// The headers did not end within [`MAX_REQUEST_BYTES`].
+    TooLarge,
+    /// The connection closed, or what it sent is not a request.
+    Unusable,
+}
+
 /// Reads up to the end of the headers, or gives up.
-async fn read_head(stream: &mut TcpStream) -> Option<RequestHead> {
+async fn read_head(stream: &mut TcpStream) -> Head {
     let mut buffer = Vec::with_capacity(1024);
-    let mut chunk = [0_u8; 1024];
+    let mut chunk = [0_u8; 4096];
+    let mut searched = 0;
     loop {
-        let read = stream.read(&mut chunk).await.ok()?;
-        if read == 0 {
-            return None;
-        }
+        let read = match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return Head::Unusable,
+            Ok(read) => read,
+        };
         buffer.extend_from_slice(&chunk[..read]);
-        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            buffer.truncate(end);
+        if let Some(end) = buffer[searched..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            buffer.truncate(searched + end);
             break;
         }
+        // The end may straddle two reads.
+        searched = buffer.len().saturating_sub(3);
         if buffer.len() > MAX_REQUEST_BYTES {
-            return None;
+            return Head::TooLarge;
         }
     }
+    parse_head(buffer).map_or(Head::Unusable, Head::Read)
+}
+
+/// The request line and `Host` header of the headers in `buffer`.
+fn parse_head(buffer: Vec<u8>) -> Option<RequestHead> {
     let text = String::from_utf8(buffer).ok()?;
     let mut lines = text.split("\r\n");
     let mut request_line = lines.next()?.split(' ');
@@ -233,6 +322,21 @@ async fn read_head(stream: &mut TcpStream) -> Option<RequestHead> {
         target,
         host,
     })
+}
+
+/// Takes in and drops the rest of a refused request, within bounds.
+async fn drain(stream: &mut TcpStream) {
+    let mut chunk = [0_u8; 4096];
+    let mut drained = 0;
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
+        while drained < MAX_DRAINED_BYTES {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => drained += read,
+            }
+        }
+    })
+    .await;
 }
 
 /// What to answer a request with, and what it amounts to.
@@ -631,6 +735,87 @@ mod tests {
         );
         assert!(error.contains("--port"), "{error}");
         assert!(error.contains("JIRAIYA_OAUTH_REDIRECT_PORT"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_port_taken_on_the_ipv6_loopback_alone_is_refused() {
+        // Another process listens on `[::1]`, where `localhost` may resolve
+        // first, so the redirect and its code would go to it.
+        let Ok(other) = std::net::TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))
+        else {
+            // No IPv6 loopback here: nothing to take.
+            return;
+        };
+        let port = other.local_addr().unwrap().port();
+        let error = match CallbackListener::bind(port).await {
+            Ok(_) => panic!("bound beside another listener on [::1]:{port}"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains(&format!("[::1]:{port}")), "{error}");
+        assert!(error.contains("--port"), "{error}");
+        assert!(error.contains("JIRAIYA_OAUTH_REDIRECT_PORT"), "{error}");
+    }
+
+    /// The redirect as a browser with a large `localhost` cookie jar sends it.
+    async fn get_with_cookies(addr: &str, host: &str, target: &str, cookies: usize) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: {host}\r\nCookie: a={}\r\n\r\n",
+            "x".repeat(cookies)
+        );
+        // The listener may answer before it has read everything.
+        let _ = stream.write_all(request.as_bytes()).await;
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response).await;
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_redirect_with_many_cookies_is_still_taken() {
+        let (listener, addr) = listener().await;
+        let host = format!("localhost:{}", listener.port());
+        let waiting = wait(&listener, 5);
+        let response = get_with_cookies(
+            &addr,
+            &host,
+            &format!("{CALLBACK_PATH}?code=ok&state={STATE}"),
+            32 * 1024,
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(waiting.await.unwrap().unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn a_request_too_large_to_read_is_answered_with_an_error_page() {
+        let (listener, addr) = listener().await;
+        let host = format!("localhost:{}", listener.port());
+        let waiting = wait(&listener, 10);
+        let target = format!("{CALLBACK_PATH}?code=big&state={STATE}");
+        let response = get_with_cookies(&addr, &host, &target, 200 * 1024).await;
+        assert!(response.starts_with("HTTP/1.1 431"), "{response}");
+        assert!(response.contains("cookies"), "{response}");
+        assert!(!response.contains("code=big") && !response.contains("xxxx"));
+        // The wait goes on: a reload without the cookies finishes the login.
+        assert!(!waiting.is_finished());
+        get(
+            &addr,
+            &host,
+            &format!("{CALLBACK_PATH}?code=ok&state={STATE}"),
+        )
+        .await;
+        assert_eq!(waiting.await.unwrap().unwrap(), "ok");
+    }
+
+    #[test]
+    fn only_a_machine_without_an_ipv6_loopback_does_without_it() {
+        let taken = || -> io::Result<u8> { Err(io::ErrorKind::AddrInUse.into()) };
+        assert_eq!(optional_ipv6(Ok(1_u8), true).unwrap(), Some(1));
+        assert_eq!(optional_ipv6(taken(), false).unwrap(), None);
+        assert_eq!(
+            optional_ipv6(taken(), true).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
     }
 
     #[test]
