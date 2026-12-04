@@ -856,7 +856,8 @@ async fn plan_document_custom_fields(
         // The field is found first: a section that an explicit value replaces
         // is not converted, so its Markdown cannot fail the create.
         let (id, _) = resolve_section_field(screen, section).map_err(on_create_screen)?;
-        if explicit.contains_key(&id) {
+        // An explicit summary replaces it too, as it does an entry.
+        if explicit.contains_key(&id) || (id == "summary" && create.summary_explicit) {
             if !section.body.trim().is_empty() {
                 plan.overridden(create, &section.name);
             }
@@ -2544,6 +2545,26 @@ mod tests {
                 assert_eq!(plan.warnings, replaced(&[name]), "{flag}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_summary_replaces_a_summary_body_section_with_a_warning() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {"name": "Summary", "schema": {"type": "string", "system": "summary"}},
+            }),
+        )
+        .await;
+        let doc = "---\nproject: PROJ\nsummary: S\n---\n\nB\n\n---\n\
+                   <!-- field: Summary (summary) -->\n\nTheirs\n";
+        let create = resolve_jira_create(doc, None, Some("Mine"), None, Vec::new()).unwrap();
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(plan.warnings, replaced(&["Summary"]));
     }
 
     #[tokio::test]
