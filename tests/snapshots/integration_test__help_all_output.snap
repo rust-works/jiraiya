@@ -1718,7 +1718,7 @@ Arguments:
 Options:
       --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
       --allow-mismatch          Writes a document that describes another page, site or content type, applying only its title and body
-      --ignore-version          Overwrites the page even when it has changed since the version the document was read at
+      --ignore-version          Overwrites the page even when it has changed since the document was read: it is at another version or, for a live doc, no longer has the content of the document's `digest`
       --detach-comments         Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
       --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is refused
       --allow-unchanged         Sends the write even when the document has the page's own title and body. Without it such a write is skipped. Confluence may accept the sent write without making a new version, and the command then says so

@@ -10,7 +10,9 @@ use std::pin::Pin;
 use anyhow::Result;
 
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
-use crate::atlassian::confluence_types::{ConfluenceComment, ConfluenceContentType};
+use crate::atlassian::confluence_types::{
+    ConfluenceComment, ConfluenceContentType, HISTORICAL_STATUS,
+};
 use crate::atlassian::editor_draft::EditorDraft;
 
 /// A content item fetched from an Atlassian Cloud API.
@@ -72,6 +74,20 @@ pub enum ContentMetadata {
         /// (rust-works/jiraiya#736).
         live_doc: bool,
     },
+}
+
+impl ContentItem {
+    /// Whether a read of this gives a `digest` of what it holds: a read of a
+    /// live doc, whose version does not say whether it has changed since
+    /// (rust-works/jiraiya#736). A read of an older version gives none, as it
+    /// is not a reading of what the live doc holds.
+    pub(crate) fn is_held_by_digest(&self) -> bool {
+        matches!(
+            &self.metadata,
+            ContentMetadata::Confluence { live_doc: true, status, .. }
+                if status.as_deref() != Some(HISTORICAL_STATUS)
+        )
+    }
 }
 
 /// Trait for Atlassian content backends.
