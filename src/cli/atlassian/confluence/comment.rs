@@ -2081,6 +2081,48 @@ mod tests {
         }
     }
 
+    /// rust-works/jiraiya#728: a comment that cannot be read after the answer
+    /// is not deleted, and the refusal says which read failed.
+    #[tokio::test]
+    async fn a_comment_not_read_again_after_the_answer_is_not_deleted() {
+        let server = wiremock::MockServer::start().await;
+        let route = "/wiki/api/v2/footer-comments/555";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(route))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(comment_555(1, "As asked.")),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(route))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        crate::test_support::mount_delete_target(
+            &server,
+            &format!("{route}/children"),
+            serde_json::json!({"results": []}),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let (result, _) =
+            delete_555(&server, CommentKindArg::Footer, false, false, false, "y\n").await;
+
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.starts_with("Nothing was deleted: the read made again after your answer failed: "),
+            "{err}"
+        );
+        assert!(err.contains("500"), "{err}");
+    }
+
     /// rust-works/jiraiya#490: the dry run refuses a comment of the other
     /// kind, and one that does not exist, and deletes nothing.
     #[tokio::test]

@@ -380,6 +380,8 @@ impl AtlassianClient {
             &[
                 ("its name", "/name"),
                 ("its description", "/description"),
+                ("its start date", "/startDate"),
+                ("its release date", "/releaseDate"),
                 ("whether it is released", "/released"),
                 ("whether it is archived", "/archived"),
             ],
@@ -404,7 +406,12 @@ impl AtlassianClient {
         };
         let held = compared(
             &component,
-            &[("its name", "/name"), ("its description", "/description")],
+            &[
+                ("its name", "/name"),
+                ("its description", "/description"),
+                ("its lead", "/lead/accountId"),
+                ("its default assignee", "/assigneeType"),
+            ],
         );
         Ok(DeleteTarget::new(target, "component", &details, held))
     }
@@ -500,6 +507,7 @@ impl AtlassianClient {
                 ("its title", "/object/title"),
                 ("its URL", "/object/url"),
                 ("its summary", "/object/summary"),
+                ("its relationship", "/relationship"),
             ],
         );
         Ok(DeleteTarget::new(target, "remote link", &details, held))
@@ -607,6 +615,8 @@ impl AtlassianClient {
             ("its name", json!(sprint.name)),
             ("its state", json!(sprint.state)),
             ("its goal", json!(sprint.goal)),
+            ("its start date", json!(sprint.start_date)),
+            ("its end date", json!(sprint.end_date)),
         ];
         let details = [sprint.name, sprint.state];
         Ok(DeleteTarget::new(target, "sprint", &details, held))
@@ -1261,11 +1271,14 @@ mod tests {
             (
                 "version",
                 json!({"id": "1", "name": "1.0", "description": "First", "released": false,
-                       "archived": false, "overdue": false}),
+                       "archived": false, "overdue": false, "startDate": "2026-11-01",
+                       "releaseDate": "2026-11-30"}),
             ),
             (
                 "component",
-                json!({"id": "1", "name": "Backend", "project": "PROJ", "description": "Core"}),
+                json!({"id": "1", "name": "Backend", "project": "PROJ", "description": "Core",
+                       "lead": {"accountId": "a1", "displayName": "A User"},
+                       "assigneeType": "PROJECT_DEFAULT"}),
             ),
             (
                 "comment",
@@ -1280,7 +1293,8 @@ mod tests {
             ),
             (
                 "remote link",
-                json!({"id": 1, "object": {"url": "https://example.com", "title": "Design",
+                json!({"id": 1, "relationship": "relates to",
+                       "object": {"url": "https://example.com", "title": "Design",
                        "summary": "Plan", "status": {"resolved": false}}}),
             ),
             (
@@ -1290,7 +1304,9 @@ mod tests {
             ),
             (
                 "sprint",
-                json!({"id": 1, "name": "Sprint 1", "state": "future", "goal": "Ship"}),
+                json!({"id": 1, "name": "Sprint 1", "state": "future", "goal": "Ship",
+                       "startDate": "2026-11-02T09:00:00.000Z",
+                       "endDate": "2026-11-16T09:00:00.000Z"}),
             ),
         ]
     }
@@ -1322,7 +1338,21 @@ mod tests {
                 json!(true),
                 "whether it is archived",
             ),
+            (
+                "version",
+                "/startDate",
+                json!("2026-11-05"),
+                "its start date",
+            ),
+            ("version", "/releaseDate", Value::Null, "its release date"),
             ("component", "/name", json!("Frontend"), "its name"),
+            ("component", "/lead/accountId", json!("b2"), "its lead"),
+            (
+                "component",
+                "/assigneeType",
+                json!("UNASSIGNED"),
+                "its default assignee",
+            ),
             ("component", "/description", Value::Null, "its description"),
             ("comment", "/body", doc.clone(), "its body"),
             (
@@ -1357,6 +1387,24 @@ mod tests {
             ("sprint", "/name", json!("Sprint 2"), "its name"),
             ("sprint", "/state", json!("active"), "its state"),
             ("sprint", "/goal", json!("Rest"), "its goal"),
+            (
+                "sprint",
+                "/startDate",
+                json!("2026-11-03T09:00:00.000Z"),
+                "its start date",
+            ),
+            (
+                "sprint",
+                "/endDate",
+                json!("2026-11-17T09:00:00.000Z"),
+                "its end date",
+            ),
+            (
+                "remote link",
+                "/relationship",
+                json!("blocks"),
+                "its relationship",
+            ),
         ];
         for (kind, pointer, value, named) in cases {
             let before = of(kind);
@@ -1424,6 +1472,7 @@ mod tests {
             ("comment", "/body", filled),
             ("remote link", "/object/status", json!({"resolved": true})),
             ("filter", "/favourite", json!(true)),
+            ("component", "/lead/displayName", json!("Renamed User")),
         ] {
             let before = of(kind);
             let after = with(&before, pointer, value);

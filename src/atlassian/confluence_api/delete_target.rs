@@ -186,6 +186,23 @@ impl CommentDeleteTarget {
         Ok(())
     }
 
+    /// Refuses this comment, naming its replies, when it has any and
+    /// `on_replies` does not allow deleting it with them.
+    pub(super) fn refuse_replies(&self, on_replies: OnReplies) -> Result<()> {
+        if let (Some(replies), OnReplies::Refuse(how)) = (&self.replies, on_replies) {
+            let how = how
+                .map(|how| format!(". To delete it anyway, {how}"))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "Not deleting {}: it has {}. {}{how}",
+                self.name,
+                replies.listed,
+                replies.consequence
+            );
+        }
+        Ok(())
+    }
+
     /// Whether `other` has the same replies, with the same fate, as this
     /// reading: whether a question that named these named those.
     #[must_use]
@@ -301,6 +318,18 @@ impl ConfluenceApi {
         kind: CommentKind,
         on_replies: OnReplies,
     ) -> Result<CommentDeleteTarget> {
+        let target = self.read_comment_delete_target(comment_id, kind).await?;
+        target.refuse_replies(on_replies)?;
+        Ok(target)
+    }
+
+    /// [`Self::comment_delete_target`] before its replies are held against
+    /// the delete: every failure here is of a read, or of what a read found.
+    pub(super) async fn read_comment_delete_target(
+        &self,
+        comment_id: &str,
+        kind: CommentKind,
+    ) -> Result<CommentDeleteTarget> {
         let mut name = format!("{kind} comment {comment_id}");
         // The comment as Cloud gives it, which says whether it is a reply.
         let mut read = None;
@@ -332,16 +361,6 @@ impl ConfluenceApi {
             ReplyFate::on_cloud(kind, comment["parentCommentId"].as_str())
         });
         let replies = (!ids.is_empty()).then(|| OrphanedReplies::new(&ids, kind, fate));
-        if let (Some(replies), OnReplies::Refuse(how)) = (&replies, on_replies) {
-            let how = how
-                .map(|how| format!(". To delete it anyway, {how}"))
-                .unwrap_or_default();
-            anyhow::bail!(
-                "Not deleting {name}: it has {}. {}{how}",
-                replies.listed,
-                replies.consequence
-            );
-        }
         let mark = read.as_ref().and_then(|comment| own_mark(kind, comment));
         Ok(CommentDeleteTarget {
             name,

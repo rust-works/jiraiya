@@ -123,7 +123,9 @@ use crate::atlassian::confluence_types::{
     WatchTarget,
     PAGE_CONTENT_TYPE,
 };
-use crate::atlassian::delete_target::{capitalised, missing_target, missing_target_of};
+use crate::atlassian::delete_target::{
+    capitalised, missing_target, missing_target_of, UNREAD_AFTER_ANSWER,
+};
 use crate::atlassian::editor_draft::EditorDraft;
 use crate::atlassian::error::{is_no_api_page, summarize_body, AtlassianError};
 use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, selectable_text};
@@ -5206,9 +5208,12 @@ impl ConfluenceApi {
         on_replies: OnReplies,
         asked: Option<&CommentDeleteTarget>,
     ) -> Result<CommentDeleteTarget> {
-        let target = self
-            .comment_delete_target(comment_id, kind, on_replies)
-            .await?;
+        let read = self.read_comment_delete_target(comment_id, kind).await;
+        let target = match asked {
+            Some(_) => read.context(UNREAD_AFTER_ANSWER)?,
+            None => read?,
+        };
+        target.refuse_replies(on_replies)?;
         if let Some(asked) = asked {
             asked.ensure_unchanged(&target)?;
         }

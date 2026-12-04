@@ -401,11 +401,11 @@ Delete PROJ-123 (Fix login)? [y/N]
   | `jira bulk delete`          | the key or summary of an issue or sub-task, or a sub-task was added                           |
   | `jira comment delete`       | the body                                                                                      |
   | `jira worklog delete`       | the time spent, start time or comment                                                         |
-  | `jira version delete`       | the name or description, or whether it is released or archived                                |
-  | `jira component delete`     | the name or description                                                                       |
-  | `jira sprint delete`        | the name, state or goal                                                                       |
+  | `jira version delete`       | the name, description or dates, or whether it is released or archived                         |
+  | `jira component delete`     | the name, description, lead or default assignee                                               |
+  | `jira sprint delete`        | the name, state, goal or dates                                                                |
   | `jira filter delete`        | the name, description or JQL                                                                  |
-  | `jira link remote delete`   | the title, URL or summary                                                                     |
+  | `jira link remote delete`   | the title, URL, summary or relationship                                                       |
   | `confluence comment delete` | the body (resolving or reopening alone does not stop it; replies are as [below](#comments-1)) |
 
   What Jira computes, and what others add around an item (the issues of a
