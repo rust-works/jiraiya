@@ -3146,7 +3146,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn edit_warns_of_the_archived_version_the_issues_keep() {
-        // Issue #754: in the dry run and the real run, from the flags and
+        // rust-works/jiraiya#754: in the dry run and the real run, from the flags and
         // from `--edits`.
         let server = MockServer::start().await;
         crate::test_support::mount_bulk_archived_holder(&server).await;

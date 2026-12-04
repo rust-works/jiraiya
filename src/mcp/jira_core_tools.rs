@@ -11270,7 +11270,7 @@ mod tests {
 
     #[tokio::test]
     async fn jira_edit_names_an_archived_version_the_issue_holds() {
-        // Issue #754: the edit screen lists no archived version.
+        // rust-works/jiraiya#754: the edit screen lists no archived version.
         let server = MockServer::start().await;
         crate::test_support::mount_project_values(&server).await;
         crate::test_support::mount_issue_with_named_lists(&server).await;
