@@ -273,7 +273,8 @@ pub struct PageWritePlan {
     /// Those of [`Self::warnings`] that decline something the document asks
     /// for, rather than inform. `confluence edit` keeps its document when
     /// there are any (issue rust-works/jiraiya#616). What Confluence will
-    /// change in a link or a table cell is for [`body_warnings`] to say.
+    /// change in a link, a table cell or an inline file is for
+    /// [`body_warnings`] to say.
     pub not_applied: Vec<String>,
 
     /// Whether the write would leave the title and body as they are, so that
@@ -837,6 +838,23 @@ mod tests {
         );
         assert!(
             plan.warnings[1].contains("no border on a table cell"),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn an_inline_file_border_is_reported() {
+        // Issue #697: Confluence drops it, and the write said nothing. Only an
+        // `adf-unsupported` node gives an inline file a mark in JFM.
+        let written = content(
+            "Body",
+            r##"a :adf-unsupported[]{json="{\"type\":\"mediaInline\",\"attrs\":{\"id\":\"f-1\",\"collection\":\"c\"},\"marks\":[{\"type\":\"border\",\"attrs\":{\"color\":\"#ff0000\",\"size\":2}}]}"}"##,
+        );
+        let plan = plan(&written, OnMismatch::Refuse(None)).unwrap();
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(
+            plan.warnings[0].contains("no border on an inline file"),
             "{:?}",
             plan.warnings
         );

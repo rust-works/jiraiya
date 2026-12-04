@@ -434,7 +434,7 @@ anything.
 
 Part of an edit may not be applied although the document is valid: text that
 conversion drops (such as an image title, which ADF has no place for), a link
-that Confluence will change or a table cell border it will not store, and a value that is declined (such as an emptied
+that Confluence will change or a table cell or inline file border it will not store, and a value that is declined (such as an emptied
 title or summary, or a changed read-only field). The warning says which. If
 nothing else is left to send, this counts as a change that cannot be applied, as
 does one Confluence accepts without making a new version. If the rest is

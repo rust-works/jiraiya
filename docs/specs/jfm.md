@@ -454,8 +454,9 @@ then the only copy of that part. Part of it is not applied when:
 - its body converts with a warning that the markdown the editor was given does
   not (an image title added, say);
 - its body has a link that Confluence will change, or a link title it will not
-  store (see [Links](#links)), or a [table cell border](#cell-borders) it will
-  not store, and the markdown the editor was given has no such warning. A
+  store (see [Links](#links)), or a [table cell border](#cell-borders) or an
+  [inline file border](#border-mark-on-media) it will not store, and the
+  markdown the editor was given has no such warning. A
   [relative address of a space, page or blog
   post](#relative-addresses-of-spaces-pages-and-blog-posts) that is stored in
   full and goes where it did is warned of, but applied;
@@ -1510,6 +1511,9 @@ ADF v1.
 > | `inlineExtension`                                                              | `annotation`, `dataConsumer`, `fragment`       |
 > | `mediaInline`                                                                  | `annotation`, `border`, `dataConsumer`, `link` |
 > | `date`, `emoji`, `hardBreak`, `inlineCard`, `mention`, `placeholder`, `status` | `annotation`                                   |
+>
+> Confluence does not keep a `border` on every `mediaInline` (see
+> [Border Mark on Media](#border-mark-on-media)).
 >
 > `annotation` (an inline comment) is accepted on all of them because
 > Confluence accepts it, although the ADF schema lists it only for text and
@@ -2623,7 +2627,9 @@ page), and Jira refuses the write with an opaque 400.
 | list, task list, decision list, quote, nested expand       | anywhere                                                                 | none                            |
 
 A paragraph or heading takes `align` or `indent`, not both: Confluence answers
-both with a 500.
+both with a 500. "Quote" in the paragraph row that takes none means a paragraph
+directly in one: the paragraph of a list item in a quote is in a list item, and
+keeps `fontSize`.
 
 The Confluence editor puts `{breakout=wide breakoutWidth=760}` on every panel
 and divider it inserts, so a panel and a rule take `breakout` where Confluence
@@ -3007,6 +3013,11 @@ For external inline media:
 Text with :media-inline[]{type=external url=https://example.com/file.pdf alt=document} here.
 ```
 
+The directive holds no marks. An inline comment on a `mediaInline` is the span
+around it (see [Annotation](#annotation-inline-comments)). One with any other
+mark, such as a `link` or a [`border`](#border-mark-on-media), is written as
+`:adf-unsupported[]`, which keeps it.
+
 ### Border Mark on Media
 
 The `border` mark on a media node is expressed as additional attributes on the
@@ -3019,6 +3030,21 @@ image:
 When parsing, `border-color` defaults to `#000000` and `border-size` defaults
 to `1` when only one is present. A `border-size` that is not a number is read
 as if it were not written.
+
+Confluence keeps the mark on a `media` node, in a `mediaSingle` or a
+`mediaGroup`, but not on every [`mediaInline`](#mediainline)
+(rust-works/jiraiya#697):
+
+- A page or blog post, created or updated, keeps it only on an inline image,
+  one of `type` `image` that names an image file. From any other, an image file
+  of `type` `file` or of no `type` included, it drops the mark, saying the write
+  succeeded. A page or blog post write, create or patch warns of the border on a
+  `mediaInline` of any `type` but `image` and `external`, and still sends it.
+  One of `type` `image` that names another kind of file loses the border without
+  a warning, as the document does not say what the file is.
+- A comment keeps it. An inline image stays where it is; Confluence moves any
+  other inline file out of its paragraph into a `mediaGroup`, whose `media`
+  carries the border.
 
 ## `localId` Preservation
 
