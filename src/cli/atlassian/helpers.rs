@@ -3615,8 +3615,10 @@ mod tests {
             let api = draft("Test Page", "Saved meanwhile.");
             let err = apply_page_edit("12345", &api, SITE, &original, &rewritten)
                 .await
-                .unwrap_err()
-                .to_string();
+                .unwrap_err();
+            // So the session says that accepting again cannot succeed.
+            assert!(err.is::<crate::atlassian::recheck::DraftMovedOn>());
+            let err = err.to_string();
             assert!(
                 err.contains(": its body changed since the write was planned"),
                 "{err}"
