@@ -2984,7 +2984,8 @@ jiraiya confluence attachment delete att98765                  # to the trash
   gives another; `--comment ""` clears it. It also takes `--minor-edit`. An
   attachment in the trash is refused, with nothing uploaded: Confluence would
   leave it there and add the file as a new attachment. Restore it from the
-  trash in Confluence first, or add the file with `upload`.
+  trash first (restoring its page, if that is there too, brings it back), or
+  add the file to a page that is not in the trash with `upload`.
 - `download` writes to the attachment's name in the current directory, or to
   `--out-file` (a directory keeps the name). The name loses its
   [control and bidirectional characters](#text-from-the-site-in-your-terminal),
