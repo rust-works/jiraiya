@@ -2162,7 +2162,7 @@ Deletes many issues at once, permanently (mirrors the `jira_bulk_delete` MCP too
 Usage: delete [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL. The keys are read first, so that an issue named twice is taken once, under its current key
 
 Options:
       --jql <JQL>  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2182,7 +2182,7 @@ Edits fields on many issues at once (mirrors the `jira_bulk_edit` MCP tool)
 Usage: edit [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL. The keys are read first, so that an issue named twice is taken once, under its current key
 
 Options:
       --jql <JQL>                  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2207,7 +2207,7 @@ Lists the fields a set of issues can be bulk edited in (mirrors the `jira_bulk_f
 Usage: fields [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL. The keys are read first, so that an issue named twice is taken once, under its current key
 
 Options:
       --jql <JQL>        Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2241,7 +2241,7 @@ Transitions many issues at once (mirrors the `jira_bulk_transition` MCP tool)
 Usage: transition [OPTIONS] --transition <NAME|ID> [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL. The keys are read first, so that an issue named twice is taken once, under its current key
 
 Options:
       --jql <JQL>             Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2262,7 +2262,7 @@ Lists the transitions a set of issues can take in bulk (mirrors the `jira_bulk_t
 Usage: transitions [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL. The keys are read first, so that an issue named twice is taken once, under its current key
 
 Options:
       --jql <JQL>        Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2279,7 +2279,7 @@ Stops watching many issues at once (mirrors the `jira_bulk_unwatch` MCP tool)
 Usage: unwatch [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL. The keys are read first, so that an issue named twice is taken once, under its current key
 
 Options:
       --jql <JQL>  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -2297,7 +2297,7 @@ Watches many issues at once (mirrors the `jira_bulk_watch` MCP tool)
 Usage: watch [OPTIONS] [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL. The keys are read first, so that an issue named twice is taken once, under its current key
 
 Options:
       --jql <JQL>  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
@@ -3186,7 +3186,7 @@ Moves issues to another project, issue type or parent (mirrors the `jira_move` M
 Usage: move [OPTIONS] --project <KEY> --type <NAME|ID> [KEY]...
 
 Arguments:
-  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL. The keys are read first, so that an issue named twice is taken once, under its current key
 
 Options:
       --jql <JQL>                   Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues

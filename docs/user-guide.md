@@ -1120,12 +1120,12 @@ Keys you name are read before anything else (one request for each 100, more
 where Jira's answer leaves a key unaccounted for), so that each issue is taken
 once, under its current key. Jira refuses a bulk operation that names one issue
 twice, as by its key and its ID, or by an old key beside the current one, and
-changes nothing; only the first of those names is kept, and a warning names the
-other. Jira's bulk move also refuses any key but the current one as Jira spells
-it, so a key in another case is sent as Jira spells it, and a moved issue's old
-key is replaced by the current one, with a warning. An issue ID is sent as
-given, and so is a name that matches no issue, for the operation to refuse.
-`--jql` needs no such read. These reads are made with `--force` too.
+changes nothing; the issue is taken once, and a warning names the second name.
+Jira's bulk move also refuses any key but the current one as Jira spells it, so
+a key in another case and an issue ID are replaced by the key, and so is a
+moved issue's old key, with a warning. A name that matches no issue is sent as
+given, for the operation to refuse. `--jql` needs no such read. These reads are
+made with `--force` too.
 
 ```bash
 # Move to another project or issue type (a name or ID the destination offers)

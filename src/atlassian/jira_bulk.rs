@@ -60,11 +60,12 @@ const MAX_PAGES: usize = 100;
 /// issues `jql` matches (exactly one of the two).
 ///
 /// Keys are trimmed, blanks dropped and duplicates (in any case) removed,
-/// keeping the first occurrence's position. They are then read, so that an
-/// issue named twice, as by its key and its ID, is selected once, and a key in
-/// another case or a moved issue's old key is replaced by the current one;
-/// either is reported as a warning. A query's search returns each issue once,
-/// under its key.
+/// keeping the first occurrence's position. They are then read, so that each
+/// issue is selected once, under its current key: one named twice, as by its
+/// key and its ID, is taken once, and an ID, a key in another case and a moved
+/// issue's old key are replaced by the key. A name dropped, and an old key
+/// replaced, are reported as warnings. A query's search returns each issue
+/// once, under its key.
 ///
 /// # Errors
 ///
@@ -113,15 +114,14 @@ pub async fn resolve_issue_selection(
 }
 
 /// The issues `names` (keys or IDs) stand for, each once, in the order first
-/// named, spelled as every bulk operation takes them.
+/// named, by their current keys as Jira spells them.
 ///
 /// Jira refuses a bulk operation that names one issue twice, as by its key and
-/// its ID, so only the first name of an issue is kept. Its bulk move also
-/// refuses any key but the current one as Jira spells it, so a key in another
-/// case and a moved issue's old key are replaced by that; an ID stays as it
-/// is. A name Jira returns no issue for is kept, for the operation to refuse.
-/// A name dropped, or replaced by another key, is reported as a warning
-/// ([`warnings::report`]).
+/// its ID, and its bulk move any other spelling of a key. Naming each by its
+/// key also lets [`ensure_every_issue_grouped`] check an issue named by its
+/// ID, and a preview name it. A name Jira returns no issue for is kept, for
+/// the operation to refuse. A name dropped, and a key replaced by another, are
+/// reported as warnings ([`warnings::report`]).
 async fn name_each_issue_once(client: &AtlassianClient, names: Vec<String>) -> Result<Vec<String>> {
     let read = client
         .read_named_issues(&names)
@@ -141,18 +141,14 @@ async fn name_each_issue_once(client: &AtlassianClient, names: Vec<String>) -> R
             ));
             continue;
         }
-        let sent = if name == issue.id {
-            name.clone()
-        } else {
-            issue.key
-        };
-        if !sent.eq_ignore_ascii_case(&name) {
+        if name != issue.id && !issue.key.eq_ignore_ascii_case(&name) {
             warnings::report(format!(
-                "{name} is now {sent}: the issue has moved, and is taken under its current key"
+                "{name} is now {}: the issue has moved, and is taken under its current key",
+                issue.key
             ));
         }
         first.insert(issue.id, name);
-        selected.push(sent);
+        selected.push(issue.key);
     }
     Ok(selected)
 }
@@ -1726,9 +1722,9 @@ mod tests {
         (selected.unwrap(), warnings)
     }
 
-    /// An issue named by its key and its ID is selected once, under whichever
-    /// came first, and one Jira returns nothing for is kept for the operation
-    /// to refuse (rust-works/jiraiya#711).
+    /// An issue named by its key and its ID is selected once, by its key, and
+    /// one Jira returns nothing for is kept for the operation to refuse
+    /// (rust-works/jiraiya#711).
     #[tokio::test]
     async fn selection_takes_an_issue_named_by_key_and_id_once() {
         let server = MockServer::start().await;
@@ -1738,7 +1734,7 @@ mod tests {
         mount_names(&server, &["P-404"], &[]).await;
         let client = mock_client(&server.uri());
         let (selected, warnings) = selected_with_warnings(&client, &names).await;
-        assert_eq!(selected, keys(&["10001", "P-2", "P-404"]));
+        assert_eq!(selected, keys(&["P-1", "P-2", "P-404"]));
         assert_eq!(
             warnings,
             [
@@ -1746,6 +1742,27 @@ mod tests {
                 "P-2 and 10002 name the same issue, which is taken once",
             ]
         );
+    }
+
+    /// An issue named by its ID is named by its key, so that a transition
+    /// listing that leaves it out is caught.
+    #[tokio::test]
+    async fn selection_names_an_issue_given_by_id_by_its_key() {
+        let server = MockServer::start().await;
+        mount_names(
+            &server,
+            &["10001", "Q-1"],
+            &[("10001", "P-1"), ("2", "Q-1")],
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        let (selected, warnings) = selected_with_warnings(&client, &["10001", "Q-1"]).await;
+        assert_eq!(selected, keys(&["P-1", "Q-1"]));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let err = ensure_every_issue_grouped(&selected, &[group(&["Q-1"], &[("1", "Done")])])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1 issue (P-1)"), "{err}");
     }
 
     /// A moved issue's old key, and a key in lower case, are replaced by the

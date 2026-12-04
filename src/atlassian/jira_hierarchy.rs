@@ -197,14 +197,19 @@ fn type_names(types: &[JiraIssueType]) -> String {
     names.join(", ")
 }
 
-/// What a failure to read a parent is reported with, which says nothing
-/// against the parent, as a refusal does.
+/// What a failure to read a parent, or what judging it takes, is reported
+/// with, which says nothing against the parent, as a refusal does.
 #[derive(Debug)]
-pub struct ParentUnread(String);
+pub struct ParentUnread {
+    /// How the parent is named.
+    parent: String,
+    /// What failed to be done with it: `read` or `check`.
+    failed: &'static str,
+}
 
 impl fmt::Display for ParentUnread {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Failed to read the parent {}", self.0)
+        write!(f, "Failed to {} the parent {}", self.failed, self.parent)
     }
 }
 
@@ -237,7 +242,10 @@ impl ParentIssue {
                 Some(AtlassianError::ApiRequestFailed { status: 404, .. }) => {
                     anyhow!("the parent {reference} does not exist, or you cannot see it")
                 }
-                _ => err.context(ParentUnread(reference.to_string())),
+                _ => err.context(ParentUnread {
+                    parent: reference.to_string(),
+                    failed: "read",
+                }),
             })?;
         let project = project_of(place.project.as_deref(), &place.key);
         Ok(Self {
@@ -352,15 +360,18 @@ async fn check_epic_project(
 }
 
 /// Reads `project`, to tell whether the parent `parent` can be given to an
-/// issue; a failure says nothing against the parent ([`ParentUnread`]).
+/// issue; a failure is no refusal of the parent ([`ParentUnread`]).
 async fn read_parents_project(
     client: &AtlassianClient,
     project: &str,
     parent: &str,
 ) -> Result<JiraProjectDetails> {
     client.get_project(project).await.map_err(|err| {
-        err.context(format!("Failed to read project {project}, to check it"))
-            .context(ParentUnread(parent.to_string()))
+        err.context(format!("Failed to read project {project}"))
+            .context(ParentUnread {
+                parent: parent.to_string(),
+                failed: "check",
+            })
     })
 }
 
@@ -1328,9 +1339,11 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(err.downcast_ref::<ParentUnread>().is_some(), "{err:#}");
+            let err = format!("{err:#}");
             assert!(
-                format!("{err:#}").contains("Failed to read project GONE"),
-                "{err:#}"
+                err.starts_with("Failed to check the parent ")
+                    && err.contains(": Failed to read project GONE: "),
+                "{err}"
             );
         }
     }
