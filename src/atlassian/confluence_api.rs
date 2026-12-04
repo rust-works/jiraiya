@@ -5946,8 +5946,10 @@ impl ConfluenceApi {
     /// adds the file as a new attachment, and answers with the trashed one as
     /// it was (rust-works/jiraiya#726). So that such an answer cannot pass for
     /// success when the attachment is trashed after it was read, Cloud
-    /// answering with a version no higher than the one read is an error. Server
-    /// and Data Center, where this has not been tried, are not held to it.
+    /// answering with a version no higher than the one read is an error. That
+    /// misses one given a version by someone else, and then trashed, in the
+    /// same window. Server and Data Center, where this has not been tried, are
+    /// not held to it.
     ///
     /// Returns the updated attachment metadata, after checking that it
     /// describes `attachment_id`.
@@ -5971,8 +5973,9 @@ impl ConfluenceApi {
         if current.status.as_deref() == Some("trashed") {
             anyhow::bail!(
                 "Attachment {attachment_id} is in the trash, and Confluence would add the file \
-                 as a new attachment instead of a version of it. Restore it from the trash in \
-                 Confluence first, or add the file with `confluence attachment upload` (MCP: \
+                 as a new attachment instead of a version of it. Restore it from the trash first \
+                 (with its page, if that is there too). A page that is not in the trash also \
+                 takes the file as a new attachment, with `confluence attachment upload` (MCP: \
                  `confluence_attachment_upload`). Nothing was uploaded."
             );
         }

@@ -4401,9 +4401,9 @@ impl JiraiyaServer {
                        on the MCP server's filesystem (streamed from disk), resolved as for \
                        `confluence_attachment_upload`. The attachment keeps \
                        its name unless `filename` renames it. Fails without uploading if the \
-                       attachment is in the trash (restore it in Confluence, or add the file \
-                       with `confluence_attachment_upload`) or is not on `page_id`, or another \
-                       attachment there has its current or new name. \
+                       attachment is in the trash (restore it first, with its page if that is \
+                       there too) or is not on `page_id`, or another attachment there has its \
+                       current or new name. \
                        Optional `comment` / `minor_edit` as with upload. Returns YAML describing \
                        the updated attachment. Mirrors `jiraiya confluence attachment \
                        update`.",
