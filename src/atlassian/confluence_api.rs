@@ -46,6 +46,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceAttachmentPage,
     ConfluenceAttachmentsResponse,
     ConfluenceBlogPostEntry,
+    ConfluenceBody,
     ConfluenceChildEntry,
     ConfluenceComment,
     ConfluenceCommentDetail,
@@ -1274,6 +1275,33 @@ impl ConfluenceContent<'_> {
             .check_title_change(self.content_type, id, current, title)
             .await
     }
+}
+
+/// Refuses to restore a version of page or blog post `id` unless its `status`
+/// is that of a published one.
+fn require_restorable_version(
+    content_type: ConfluenceContentType,
+    id: &str,
+    status: &str,
+) -> Result<()> {
+    let what = content_type.capitalized();
+    match status {
+        "current" => Ok(()),
+        "trashed" => anyhow::bail!(
+            "{what} {id} is trashed: restore it from the trash first, then restore the version"
+        ),
+        other => anyhow::bail!(
+            "{what} {id} is {other}: only the versions of a published {content_type} can be \
+             restored"
+        ),
+    }
+}
+
+/// The ADF of `body`, JSON in a string as Confluence sends it; `None` when it
+/// sent none.
+fn adf_text(body: Option<ConfluenceBody>) -> Option<String> {
+    body.and_then(|body| body.atlas_doc_format)
+        .map(|adf| adf.value)
 }
 
 impl AtlassianApi for ConfluenceContent<'_> {
@@ -3994,6 +4022,29 @@ impl ConfluenceApi {
         .await
     }
 
+    /// `restore` with the title and body the page or blog post has now, read
+    /// as its plan reads them, so that its editor draft can be checked again
+    /// (rust-works/jiraiya#555). Fails when it is no longer published.
+    pub(crate) async fn reread_version_restore(
+        &self,
+        restore: &VersionRestore,
+    ) -> Result<VersionRestore> {
+        let content_type = restore.content_type;
+        let page = self
+            .fetch_content(
+                content_type,
+                &restore.page_id,
+                "?body-format=atlas_doc_format",
+            )
+            .await?;
+        require_restorable_version(content_type, &restore.page_id, &page.status)?;
+        Ok(VersionRestore {
+            title: page.title,
+            current_body: adf_text(page.body),
+            ..restore.clone()
+        })
+    }
+
     /// Plans restoring `version` of page or blog post `id` on the server,
     /// which makes a new version with that version's body (and, with
     /// `restore_title`, its title). `message` describes the new version.
@@ -4024,18 +4075,8 @@ impl ConfluenceApi {
             .fetch_content(content_type, id, "?body-format=atlas_doc_format")
             .await;
         let page = self.hint_first_read(page, content_type, id, hint).await?;
+        require_restorable_version(content_type, id, &page.status)?;
         let what = content_type.capitalized();
-        match page.status.as_str() {
-            "current" => {}
-            "trashed" => anyhow::bail!(
-                "{what} {id} is trashed: restore it from the trash first, then restore the \
-                 version"
-            ),
-            other => anyhow::bail!(
-                "{what} {id} is {other}: only the versions of a published {content_type} can be \
-                 restored"
-            ),
-        }
         let current_version = page.version.as_ref().map_or(1, |v| v.number);
         if current_version <= 1 {
             anyhow::bail!(
@@ -4065,10 +4106,7 @@ impl ConfluenceApi {
             current_version,
             version,
             unchecked,
-            current_body: page
-                .body
-                .and_then(|body| body.atlas_doc_format)
-                .map(|adf| adf.value),
+            current_body: adf_text(page.body),
             request: ConfluenceVersionRestoreRequest {
                 operation_key: "restore",
                 params: ConfluenceVersionRestoreParams {

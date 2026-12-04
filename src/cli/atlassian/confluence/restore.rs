@@ -198,7 +198,7 @@ mod tests {
     use crate::atlassian::client::AtlassianClient;
     use clap::CommandFactory;
     use std::io::Cursor;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use wiremock::matchers::{method, path, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -825,6 +825,66 @@ mod tests {
             "{error}"
         );
         assert_eq!((reads, restores), (2, 0));
+    }
+
+    /// Serves page 12345 as `status` with the body `body`, which need not be
+    /// JSON, once `from` is set, ahead of the page [`setup`] mocks.
+    async fn mount_page_once(
+        server: &MockServer,
+        status: &str,
+        body: &str,
+        from: &Arc<AtomicBool>,
+    ) {
+        let from = Arc::clone(from);
+        Mock::given(method("GET"))
+            .and(move |_: &wiremock::Request| from.load(Ordering::SeqCst))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param_is_missing("get-draft"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Plan", "status": status, "spaceId": "404",
+                "version": {"number": 4},
+                "body": {"atlas_doc_format": {"value": body}}
+            })))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_body_that_cannot_be_parsed_is_restored_over_once_confirmed() {
+        // A likely reason to restore, so the second read is as lenient as the
+        // plan's, and needs no more requests than it.
+        let (server, api) = setup("current").await;
+        mount_page_once(&server, "current", "not JSON", &Arc::new(true.into())).await;
+        let mut cmd = command(Some(2));
+        cmd.force = false;
+        let (result, _) = run(&api, cmd, b"y\n").await;
+        result.unwrap();
+        assert_eq!(sent(&server, "POST").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_trashed_while_the_prompt_waits_is_not_restored() {
+        let (server, api) = setup("current").await;
+        let asked = Arc::new(AtomicBool::new(false));
+        mount_page_once(&server, "trashed", "{}", &asked).await;
+        let mut cmd = command(Some(2));
+        cmd.force = false;
+        let mut reader = crate::test_support::Answer::new("y\n", &asked);
+        let error = cmd
+            .execute_with_io(
+                ConfluenceContentType::Page,
+                &api,
+                &mut reader,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().starts_with("Page 12345 is trashed"),
+            "{error}"
+        );
+        assert!(sent(&server, "POST").await.is_empty());
     }
 
     #[tokio::test]
