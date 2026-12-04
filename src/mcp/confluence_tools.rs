@@ -337,8 +337,8 @@ pub struct ConfluenceDeleteParams {
 pub struct ConfluencePublishParams {
     /// Confluence page ID.
     pub id: String,
-    /// return the would-be request (method, path, body) without publishing
-    /// the page. Defaults to `false`.
+    /// When true, return the would-be request (method, path, body) without
+    /// publishing the page. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -372,8 +372,8 @@ pub struct ConfluenceRestoreParams {
     /// to `false`.
     #[serde(default)]
     pub overwrite_editor_draft: bool,
-    /// return the would-be request (method, path, body) without restoring
-    /// anything, after the checks the restore makes, inline comments
+    /// When true, return the would-be request (method, path, body) without
+    /// restoring anything, after the checks the restore makes, inline comments
     /// included. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,

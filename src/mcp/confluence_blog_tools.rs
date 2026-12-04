@@ -255,8 +255,8 @@ pub struct ConfluenceBlogDeleteParams {
 pub struct ConfluenceBlogPublishParams {
     /// Confluence blog post ID.
     pub id: String,
-    /// return the would-be request (method, path, body) without publishing
-    /// the blog post. Defaults to `false`.
+    /// When true, return the would-be request (method, path, body) without
+    /// publishing the blog post. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -290,8 +290,8 @@ pub struct ConfluenceBlogRestoreParams {
     /// Defaults to `false`.
     #[serde(default)]
     pub overwrite_editor_draft: bool,
-    /// return the would-be request (method, path, body) without restoring
-    /// anything, after the checks the restore makes, inline comments
+    /// When true, return the would-be request (method, path, body) without
+    /// restoring anything, after the checks the restore makes, inline comments
     /// included. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
