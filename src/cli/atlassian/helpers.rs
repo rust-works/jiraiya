@@ -33,7 +33,7 @@ use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
-    plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
+    compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
 use crate::atlassian::recheck::{check_write_of, reread_for_write, Replaced};
 use crate::atlassian::warnings;
@@ -351,10 +351,11 @@ pub fn confirm_apply() -> Result<bool> {
 ///
 /// `description_adf` is `None` for assignee-only, reporter-only, or
 /// fields-only updates that must not overwrite the existing description.
-/// A body is compared with the issue's description and left out when it says
-/// the same (issue rust-works/jiraiya#544); when that leaves nothing, nothing
-/// is sent. Goes direct to the client rather than through [`AtlassianApi`]
-/// since the trait does not model custom fields.
+/// A description, given as that body or among `custom_fields`, is compared
+/// with the issue's and left out when it says the same (issues
+/// rust-works/jiraiya#544 and #650); when that leaves nothing, nothing is
+/// sent. Goes direct to the client rather than through [`AtlassianApi`] since
+/// the trait does not model custom fields.
 pub async fn run_write_jira_with_resolved_fields(
     key: &str,
     description_adf: Option<&ValidatedAdfDocument>,
@@ -363,6 +364,7 @@ pub async fn run_write_jira_with_resolved_fields(
     custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
     client: &AtlassianClient,
 ) -> Result<()> {
+    let mut custom_fields = custom_fields.clone();
     let description = match description_adf {
         Some(body) => {
             // Refused here as the write would be, rather than by the read.
@@ -370,7 +372,7 @@ pub async fn run_write_jira_with_resolved_fields(
             let compared = DescriptionEffect::read(client, key, body).await;
             Some(compared.unwrap_or_else(|| DescriptionEffect::unread(body)))
         }
-        None => None,
+        None => compare_description_field(client, key, &mut custom_fields).await?,
     };
     let description_adf =
         description_adf.filter(|_| description.is_some_and(DescriptionEffect::sends));
@@ -385,7 +387,7 @@ pub async fn run_write_jira_with_resolved_fields(
     if !force {
         safe_print!(
             "{}",
-            describe_jira_fields_write(key, title, description, custom_fields)
+            describe_jira_fields_write(key, title, description, &custom_fields)
         );
         if !confirm_apply()? {
             return Ok(());
@@ -395,7 +397,7 @@ pub async fn run_write_jira_with_resolved_fields(
     let title_ref = if title.is_empty() { None } else { Some(title) };
 
     client
-        .update_issue_with_custom_fields(key, description_adf, title_ref, custom_fields)
+        .update_issue_with_custom_fields(key, description_adf, title_ref, &custom_fields)
         .await?;
     safe_println!("Updated {key} successfully.");
 
@@ -414,11 +416,13 @@ fn description_effect(clears: bool) -> &'static str {
 
 /// Renders the confirmation summary of a JIRA write with resolved fields.
 /// A description set through the fields (`--set-field`) gets the same line
-/// as a body, rather than being counted among the custom fields.
+/// as a body, rather than being counted among the custom fields. `compared`
+/// is what the write does to the description, when that is known; without it
+/// the description is as `custom_fields` set it.
 fn describe_jira_fields_write(
     key: &str,
     title: &str,
-    body: Option<DescriptionEffect>,
+    compared: Option<DescriptionEffect>,
     custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> String {
     let mut out = format!("About to update {key}:\n");
@@ -426,7 +430,7 @@ fn describe_jira_fields_write(
         out.push_str(&format!("  Title: {}\n", terminal::line(title)));
     }
     let field_description = custom_fields.get("description");
-    if let Some(effect) = body {
+    if let Some(effect) = compared {
         out.push_str(&format!("  Description: ({})\n", effect.label()));
     } else if let Some(value) = field_description {
         out.push_str(&format!(

@@ -17,7 +17,9 @@ use crate::atlassian::jira_hierarchy::{
 };
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
-use crate::atlassian::jira_write::{plan_document_fields, DescriptionEffect, JiraDocument};
+use crate::atlassian::jira_write::{
+    compare_description_field, plan_document_fields, DescriptionEffect, JiraDocument,
+};
 use crate::atlassian::pasted_url::{check_unread_pasted_urls, offline_reason};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
@@ -86,7 +88,8 @@ pub struct WriteCommand {
     /// Overrides values
     /// from the frontmatter `custom_fields:` map for the same name. Setting
     /// the description this way needs `--no-content` (or no FILE), since a
-    /// document's body is the description.
+    /// document's body is the description; it is sent only when it differs
+    /// from the issue's.
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
 
@@ -96,9 +99,9 @@ pub struct WriteCommand {
 
     /// Shows what would change without writing. With a document or a raw ADF
     /// body, reads the issue to compare it; with `--set-field`, reads its edit
-    /// screen to check the values, and a new parent is read and refused when
-    /// it does not exist or cannot hold the issue. Otherwise no API calls are
-    /// made.
+    /// screen to check the values, a new parent is read and refused when it
+    /// does not exist or cannot hold the issue, and the issue is read to
+    /// compare a description set that way. Otherwise no API calls are made.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -255,8 +258,9 @@ impl WriteCommand {
     }
 
     /// The fields a dry run without a document shows as being sent, keyed by
-    /// field ID, less the user fields, which have lines of their own. `None`
-    /// when the issue could not be read to resolve the `--set-field` values.
+    /// field ID, less the user fields, which have lines of their own, and a
+    /// description that says what the issue's does. `None` when the issue
+    /// could not be read to resolve the `--set-field` values.
     async fn dry_run_fields<F>(
         &self,
         scalars: &Scalars,
@@ -273,8 +277,10 @@ impl WriteCommand {
         } else {
             match make_client() {
                 Ok(client) => {
-                    let fields = self.explicit_fields(&client, scalars, &mut None).await?;
+                    let mut fields = self.explicit_fields(&client, scalars, &mut None).await?;
                     check_new_parent(&client, &self.key, &fields).await?;
+                    // As the write does; the preview then lists what is sent.
+                    compare_description_field(&client, &self.key, &mut fields).await?;
                     fields
                 }
                 // The rest of the input can still be checked offline.
@@ -2121,7 +2127,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_field_description_dry_run_reads_the_edit_screen_only() {
+    async fn set_field_description_dry_run_reads_the_edit_screen_and_the_issue() {
         // Issue #201: the dry run resolves the name to the description field,
         // which its output then reports as overwritten.
         let server = wiremock::MockServer::start().await;
@@ -2144,18 +2150,164 @@ mod tests {
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
+        // Each dry run reads the edit screen, then the issue, to compare the
+        // description (issue rust-works/jiraiya#650); that read fails here.
         let requests = server.received_requests().await.unwrap();
         let calls: Vec<_> = requests
             .iter()
             .map(|r| (r.method.as_str(), r.url.path()))
             .collect();
-        assert!(
-            calls
-                .iter()
-                .all(|call| *call == ("GET", "/rest/api/3/issue/PROJ-1/editmeta")),
-            "{calls:?}"
+        let dry_run = [
+            ("GET", "/rest/api/3/issue/PROJ-1/editmeta"),
+            ("GET", "/rest/api/3/issue/PROJ-1"),
+        ];
+        assert_eq!(calls, [dry_run, dry_run].concat());
+    }
+
+    // ── an unchanged description set as a field (rust-works/jiraiya#650) ──
+
+    /// A write of `--set-field <set>` for each of `sets` to PROJ-1.
+    fn fields_write(sets: &[&str]) -> WriteCommand {
+        let mut c = cmd("PROJ-1");
+        c.set_fields = sets.iter().map(ToString::to_string).collect();
+        c
+    }
+
+    /// [`mount_description`] with an edit screen that has the description.
+    async fn mount_described_issue(description: serde_json::Value) -> wiremock::MockServer {
+        let server = mount_description(description).await;
+        mount_description_editmeta(&server).await;
+        server
+    }
+
+    #[tokio::test]
+    async fn an_identical_description_field_sends_nothing() {
+        for (stored, set) in [
+            (stored_body(), "Description=Body"),
+            (serde_json::Value::Null, "description="),
+        ] {
+            let server = mount_described_issue(stored).await;
+            // Without `--force` too: there is nothing to confirm.
+            for force in [true, false] {
+                let mut c = fields_write(&[set]);
+                c.force = force;
+                c.execute_with_client(mock_client(&server.uri()))
+                    .await
+                    .unwrap();
+            }
+            let (methods, puts) = traffic(&server).await;
+            assert_eq!(methods, ["GET", "GET", "GET", "GET"], "{set}");
+            assert!(puts.is_empty(), "{puts:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_different_description_field_is_sent() {
+        for (stored, set) in [
+            (serde_json::Value::Null, "description=Body"),
+            (stored_body(), "description="),
+            (stored_body(), "description=Other"),
+        ] {
+            let server = mount_described_issue(stored).await;
+            let mut c = fields_write(&[set]);
+            c.force = true;
+            c.execute_with_client(mock_client(&server.uri()))
+                .await
+                .unwrap();
+            let (methods, puts) = traffic(&server).await;
+            assert_eq!(methods, ["GET", "GET", "PUT"], "{set}");
+            assert!(puts[0].get("description").is_some(), "{puts:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_identical_description_field_is_left_out_beside_a_user_field() {
+        let server = mount_described_issue(stored_body()).await;
+        let mut c = fields_write(&["description=Body"]);
+        c.assignee = Some("000000000000000000abc123".to_string());
+        c.force = true;
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(
+            traffic(&server).await.1,
+            [serde_json::json!({"assignee": {"accountId": "000000000000000000abc123"}})]
         );
-        assert_eq!(calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_description_field_is_sent_when_the_issue_cannot_be_read() {
+        let server = wiremock::MockServer::start().await;
+        mount_description_editmeta(&server).await;
+        mount_put(&server).await;
+        let mut c = fields_write(&["description=Body"]);
+        c.force = true;
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+        let (methods, puts) = traffic(&server).await;
+        assert_eq!(methods, ["GET", "GET", "PUT"]);
+        assert!(puts[0]["description"].is_object(), "{puts:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_leaves_an_identical_description_field_out() {
+        for (set, listed) in [("description=Body", false), ("description=Other", true)] {
+            let server = mount_described_issue(stored_body()).await;
+            let mut c = fields_write(&[set]);
+            c.dry_run = true;
+            let scalars = parse_set_fields(&c.set_fields).unwrap();
+            let fields = c
+                .dry_run_fields(&scalars, || Ok(mock_client(&server.uri())))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(fields.contains_key("description"), listed, "{set}");
+            c.execute_with_client(mock_client(&server.uri()))
+                .await
+                .unwrap();
+            assert!(traffic(&server).await.1.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_description_field_dry_run_is_refused_on_server_as_the_write_is() {
+        use crate::atlassian::jira_deployment::ServerDcUnsupported;
+        for dry_run in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            // Server names the edit screen under its own API version.
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/rest/api/2/issue/PROJ-1/editmeta",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "fields": {"description": {
+                            "name": "Description",
+                            "schema": {"type": "string", "system": "description"}
+                        }}
+                    }),
+                ))
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::with_auth(
+                &server.uri(),
+                &crate::atlassian::auth::AtlassianAuth::Bearer {
+                    token: "pat".into(),
+                },
+            )
+            .unwrap();
+            let mut c = fields_write(&["description=Body"]);
+            c.dry_run = dry_run;
+            c.force = true;
+            let err = c.execute_with_client(client).await.unwrap_err();
+            assert!(
+                err.downcast_ref::<ServerDcUnsupported>().is_some(),
+                "dry_run={dry_run}: {err:#}"
+            );
+            // The edit screen is the only thing read.
+            assert_eq!(traffic(&server).await.0, ["GET"]);
+        }
     }
 
     // ── an unchanged description (issue #486) ─────────────────────────
