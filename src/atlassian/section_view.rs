@@ -69,8 +69,8 @@ pub struct SectionSource {
     pub version: Option<u32>,
     /// Which heading was read. `None` when the frontmatter does not say.
     pub at: Option<ReadAt>,
-    /// The digest of the body of a Jira section as read (see
-    /// [`body_digest`]). `None` when the frontmatter does not say.
+    /// The digest of the body of a Jira section as read: of the blocks below
+    /// its heading. `None` when the frontmatter does not say.
     pub digest: Option<String>,
 }
 
