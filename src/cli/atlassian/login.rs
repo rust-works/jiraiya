@@ -254,10 +254,12 @@ pub(crate) async fn run_login(
             return Err(error);
         }
     };
-    report(&signed, &site, &grant, setup.profile, out)?;
+    // Before anything goes to `out`: if that fails, a later login cannot say
+    // this again, the replaced tokens being gone.
     if signed.replaced {
         report_replaced_login(Replacement::OAuthLogin, err)?;
     }
+    report(&signed, &site, &grant, setup.profile, out)?;
     if !store::app_is_in_settings(&settings, setup.profile) {
         safe_writeln!(
             err,
@@ -957,7 +959,8 @@ mod tests {
         assert_eq!(fx.stored()["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"], REFRESH);
         let err = fx.err.text();
         for expected in [
-            "has not been revoked at Atlassian",
+            "jiraiya did not revoke the OAuth login that was replaced",
+            "Unless you have removed the app's access since that login was made",
             "https://id.atlassian.com/manage-profile/apps",
             "every login that account made with that app",
             "if the new login is one of them, run `jiraiya login` again",
@@ -969,6 +972,40 @@ mod tests {
         let shown = format!("{}{err}", fx.out.text());
         assert!(!shown.contains("earlier-"), "{shown}");
         fx.assert_no_secrets_shown();
+    }
+
+    /// A standard output nobody reads any more.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_note_of_a_replaced_login_does_not_depend_on_standard_output() {
+        let fx = Fixture::new().await;
+        fx.write_settings(&an_earlier_login());
+        let env = MapEnv::new();
+        run_login(
+            &fx.options(),
+            &fx.setup(&env, None),
+            &Browser::new(Visit::Approve),
+            None,
+            &mut Closed,
+            &mut fx.err.clone(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(fx.stored()["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"], REFRESH);
+        let err = fx.err.text();
+        assert!(err.contains("that was replaced"), "{err}");
     }
 
     #[tokio::test]
