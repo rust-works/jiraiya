@@ -114,8 +114,11 @@ impl DraftChange {
                  edits leaves the version number as it was, so a document read earlier would \
                  replace them without a version conflict"
             }
-            // A restore replaces the body whatever was read before.
-            Self::Restore { .. } => "Wait, then try again",
+            // A restore replaces the body whatever was read before, so what
+            // gets published meanwhile is worth a look first.
+            Self::Restore { .. } => {
+                "Wait, read what was published, then restore if you still want to"
+            }
         };
         format!(
             "it is a live doc, which has no Publish or Update button, as Confluence publishes \
@@ -461,9 +464,9 @@ mod tests {
             err.ends_with(
                 "Nothing was restored: it is a live doc, which has no Publish or Update button, \
                  as Confluence publishes its edits by itself, about half a minute after they are \
-                 made. Wait, then try again. A draft that still differs after that may only be \
-                 out of date, as after a title restore. To restore it anyway, pass \
-                 --overwrite-editor-draft"
+                 made. Wait, read what was published, then restore if you still want to. A draft \
+                 that still differs after that may only be out of date, as after a title restore. \
+                 To restore it anyway, pass --overwrite-editor-draft"
             ),
             "{err}"
         );

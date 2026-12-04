@@ -3870,7 +3870,7 @@ impl ConfluenceApi {
         // Published content in the answer is not a draft of its own.
         Ok(
             (page.status == PageStatus::Draft.as_str()).then(|| EditorDraft {
-                live_doc: page.subtype.as_deref() == Some("live"),
+                live_doc: page.is_live_doc(),
                 title: page.title,
                 body: page
                     .body
@@ -3927,6 +3927,11 @@ impl ConfluenceApi {
         let what = content_type.capitalized();
         match draft.status.as_str() {
             "draft" => {}
+            "current" if draft.is_live_doc() => anyhow::bail!(
+                "{what} {id} is already published, so nothing was published: only a draft that \
+                 has never been published can be. It is a live doc, whose edits Confluence \
+                 publishes by itself, about half a minute after they are made"
+            ),
             "current" => anyhow::bail!(
                 "{what} {id} is already published, so nothing was published: only a draft that \
                  has never been published can be. The API cannot publish a published \
@@ -19072,6 +19077,20 @@ mod tests {
             assert!(error.contains("after checking them there"), "{error}");
             // Its editor draft is not read.
             assert_eq!(sent(&server, "GET").await.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_published_live_doc_is_not_sent_to_the_editor_to_publish() {
+            let mut live = page("current", 1, "Live", Some(&adf("published")));
+            live["subtype"] = serde_json::json!("live");
+            let (_server, api) = server_with(live).await;
+            let error = api.plan_publish("12345").await.unwrap_err().to_string();
+            assert_eq!(
+                error,
+                "Page 12345 is already published, so nothing was published: only a draft that \
+                 has never been published can be. It is a live doc, whose edits Confluence \
+                 publishes by itself, about half a minute after they are made"
+            );
         }
 
         #[tokio::test]

@@ -383,6 +383,11 @@ pub(crate) struct ConfluencePageResponse {
 }
 
 impl ConfluencePageResponse {
+    /// Whether this is a live doc.
+    pub(crate) fn is_live_doc(&self) -> bool {
+        self.subtype.as_deref() == Some("live")
+    }
+
     /// The publication date in a blog post's web link, if it has one. A
     /// draft's link carries none, and neither does a page's.
     pub(crate) fn link_date(&self) -> Option<jiff::civil::Date> {
