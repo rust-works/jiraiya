@@ -2457,6 +2457,8 @@ pub(crate) struct ConfluenceLongTaskRef {
 #[derive(Deserialize)]
 pub(crate) struct ConfluencePageStatus {
     #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
     pub(crate) status: Option<String>,
     #[serde(rename = "parentId", default)]
     pub(crate) parent_id: Option<String>,

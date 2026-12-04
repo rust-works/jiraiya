@@ -7,7 +7,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::atlassian::confluence_api::{
-    former_parent_note, ConfluenceApi, ContentRemoval, DELETE_CLI,
+    former_parent_note, ChildrenMove, ConfluenceApi, ContentRemoval, DELETE_CLI,
 };
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::create_client;
@@ -16,6 +16,10 @@ use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome}
 use crate::utils::terminal::{self, safe_writeln};
 
 /// Deletes a Confluence page.
+///
+/// On Confluence Cloud the pages and folders under it are not deleted: they
+/// move up to its parent, and restoring the page does not move them back. The
+/// question and `--dry-run` say where they go.
 #[derive(Parser)]
 pub struct DeleteCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.
@@ -75,7 +79,7 @@ impl DeleteCommand {
         if !self.force || self.dry_run {
             // When the ID is the other content type's, the read's error names
             // the command that deletes it.
-            let (title, status) = api
+            let subject = api
                 .hint_content_type(
                     api.removal_subject(content_type, &self.id).await,
                     content_type,
@@ -83,9 +87,10 @@ impl DeleteCommand {
                     DELETE_CLI,
                 )
                 .await?;
-            let title = terminal::line(&title);
+            let title = terminal::line(&subject.title);
+            let status = &subject.status;
             let removal =
-                ContentRemoval::plan(content_type, &self.id, &status, self.purge, self.draft)
+                ContentRemoval::plan(content_type, &self.id, status, self.purge, self.draft)
                     .map_err(|e| {
                         if self.dry_run {
                             let verb = if self.draft { "Discarding" } else { "Deleting" };
@@ -97,8 +102,15 @@ impl DeleteCommand {
                             e
                         }
                     })?;
-            let (prompt, dry_run_message) =
-                removal_messages(content_type, &self.id, &title, &status, removal);
+            let children = api.children_move(content_type, removal, subject.parent.as_ref());
+            let (prompt, dry_run_message) = removal_messages(
+                content_type,
+                &self.id,
+                &title,
+                status,
+                removal,
+                children.as_ref(),
+            );
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -168,15 +180,16 @@ impl DeleteCommand {
 
 /// The confirmation question and the dry-run line for `removal` of
 /// `content_type` `id`, titled `title`, whose status is `status`: each says
-/// what the delete will do.
+/// what the delete will do, and where `children` go.
 fn removal_messages(
     content_type: ConfluenceContentType,
     id: &str,
     title: &str,
     status: &str,
     removal: ContentRemoval,
+    children: Option<&ChildrenMove>,
 ) -> (String, String) {
-    match removal {
+    let (mut question, mut dry_run) = match removal {
         ContentRemoval::Trash => {
             // Name any status but the usual one, such as an archived page.
             let status = if status == "current" {
@@ -185,14 +198,14 @@ fn removal_messages(
                 format!("{status} ")
             };
             (
-                format!("Move {status}{content_type} {id} ({title}) to the trash? [y/N] "),
+                format!("Move {status}{content_type} {id} ({title}) to the trash?"),
                 format!("Would move {status}{content_type} {id} ({title}) to the trash."),
             )
         }
         ContentRemoval::TrashThenPurge => (
             format!(
                 "Delete {content_type} {id} ({title}) permanently? It is moved to the trash, \
-                 then purged, and cannot be restored. [y/N] "
+                 then purged, and cannot be restored."
             ),
             format!(
                 "Would delete {content_type} {id} ({title}) permanently: move it to the trash, \
@@ -202,7 +215,7 @@ fn removal_messages(
         ContentRemoval::Purge => (
             format!(
                 "Purge trashed {content_type} {id} ({title})? It is deleted permanently and \
-                 cannot be restored. [y/N] "
+                 cannot be restored."
             ),
             format!("Would purge trashed {content_type} {id} ({title}): delete it permanently."),
         ),
@@ -211,12 +224,17 @@ fn removal_messages(
             (
                 format!(
                     "Discard {draft} {id} ({title})? It is deleted permanently, not moved to the \
-                     trash. [y/N] "
+                     trash."
                 ),
                 format!("Would discard {draft} {id} ({title}) permanently."),
             )
         }
+    };
+    if let Some(children) = children {
+        question = format!("{question} {}", children.when_asked());
+        dry_run = format!("{dry_run} {}", children.in_a_dry_run());
     }
+    (format!("{question} [y/N] "), dry_run)
 }
 
 #[cfg(test)]
@@ -429,7 +447,9 @@ mod tests {
         let out = String::from_utf8(output).unwrap();
         assert_eq!(
             out,
-            "Would move page 12345 (Architecture Overview) to the trash.\n"
+            "Would move page 12345 (Architecture Overview) to the trash. Any pages and folders \
+             under it would move up to the top level of the space, not be deleted, and a restore \
+             would not move them back.\n"
         );
         assert!(!out.contains("Deleted page 12345"));
     }
@@ -460,7 +480,8 @@ mod tests {
         assert_eq!(
             out,
             "Would delete page 12345 (Architecture Overview) permanently: move it to the trash, \
-             then purge it.\n"
+             then purge it. Any pages and folders under it would move up to the top level of the \
+             space, not be deleted.\n"
         );
     }
 
@@ -493,7 +514,11 @@ mod tests {
         .await
         .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.starts_with("Move page 12345 (Architecture Overview) to the trash? [y/N] "));
+        assert!(out.starts_with(
+            "Move page 12345 (Architecture Overview) to the trash? Any pages and folders under it \
+             are not deleted: they move up to the top level of the space, and a restore does not \
+             move them back. [y/N] "
+        ));
         assert!(out.contains("Deleted page 12345"));
     }
 
@@ -574,6 +599,77 @@ mod tests {
                 assert!(out.ends_with(&done), "{out}");
             }
         }
+    }
+
+    /// The question and the dry run say where a page's children go: up to
+    /// the page or folder it is under, as the result names it afterwards.
+    #[tokio::test]
+    async fn the_question_and_the_dry_run_name_where_the_children_move_up_to() {
+        for kind in ["page", "folder"] {
+            let (server, api) = page_under(kind, "456").await;
+            let dry_run = DeleteCommand {
+                id: "12345".to_string(),
+                force: false,
+                dry_run: true,
+                purge: false,
+                draft: false,
+            };
+            let (result, out) = run_with(&api, dry_run, b"").await;
+            result.unwrap();
+            assert_eq!(
+                out,
+                format!(
+                    "Would move page 12345 (Notes) to the trash. Any pages and folders under it \
+                     would move up to {kind} 456, not be deleted, and a restore would not move \
+                     them back.\n"
+                )
+            );
+            assert!(crate::test_support::writes_sent(&server).await.is_empty());
+
+            let asked = DeleteCommand {
+                id: "12345".to_string(),
+                force: false,
+                dry_run: false,
+                purge: false,
+                draft: false,
+            };
+            let (result, out) = run_with(&api, asked, b"n\n").await;
+            result.unwrap();
+            assert!(
+                out.starts_with(&format!(
+                    "Move page 12345 (Notes) to the trash? Any pages and folders under it are \
+                     not deleted: they move up to {kind} 456, and a restore does not move them \
+                     back. [y/N] "
+                )),
+                "{out}"
+            );
+            assert!(crate::test_support::writes_sent(&server).await.is_empty());
+        }
+    }
+
+    /// Server and Data Center do not read a page's parent, so say nothing of
+    /// where its children go; and a blog post has none.
+    #[tokio::test]
+    async fn no_children_are_mentioned_where_there_is_nothing_to_say() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "type": "page", "status": "current", "title": "News"
+            })))
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+        let cmd = DeleteCommand {
+            id: "12345".to_string(),
+            force: false,
+            dry_run: true,
+            purge: false,
+            draft: false,
+        };
+        let (result, out) = run_with(&api, cmd, b"").await;
+        result.unwrap();
+        assert_eq!(out, "Would move page 12345 (News) to the trash.\n");
     }
 
     #[tokio::test]
@@ -1199,31 +1295,31 @@ mod tests {
             (
                 "current",
                 false,
-                "Would move {} to the trash.\n",
-                "Move {} to the trash? [y/N] ",
+                "Would move {} to the trash.@DRY@\n",
+                "Move {} to the trash?@ASK@ [y/N] ",
                 &[None],
             ),
             (
                 "archived",
                 false,
-                "Would move archived {} to the trash.\n",
-                "Move archived {} to the trash? [y/N] ",
+                "Would move archived {} to the trash.@DRY@\n",
+                "Move archived {} to the trash?@ASK@ [y/N] ",
                 &[None],
             ),
             (
                 "current",
                 true,
-                "Would delete {} permanently: move it to the trash, then purge it.\n",
+                "Would delete {} permanently: move it to the trash, then purge it.@DRY@\n",
                 "Delete {} permanently? It is moved to the trash, then purged, and cannot be \
-                 restored. [y/N] ",
+                 restored.@ASK@ [y/N] ",
                 &[None, Some("purge=true")],
             ),
             (
                 "archived",
                 true,
-                "Would delete {} permanently: move it to the trash, then purge it.\n",
+                "Would delete {} permanently: move it to the trash, then purge it.@DRY@\n",
                 "Delete {} permanently? It is moved to the trash, then purged, and cannot be \
-                 restored. [y/N] ",
+                 restored.@ASK@ [y/N] ",
                 &[None, Some("purge=true")],
             ),
             (
@@ -1238,6 +1334,25 @@ mod tests {
             let name = named(content_type);
             for (status, purge, dry_run_line, question, queries) in cases {
                 let case = format!("{content_type} {status} purge={purge}");
+                // A page's children move up, unless it is already in the trash;
+                // a blog post has none.
+                let (dry, ask) = match (content_type, status) {
+                    (ConfluenceContentType::BlogPost, _) | (_, "trashed") => ("", ""),
+                    (_, _) if purge => (
+                        " Any pages and folders under it would move up to the top level of the \
+                         space, not be deleted.",
+                        " Any pages and folders under it are not deleted: they move up to the \
+                         top level of the space.",
+                    ),
+                    _ => (
+                        " Any pages and folders under it would move up to the top level of the \
+                         space, not be deleted, and a restore would not move them back.",
+                        " Any pages and folders under it are not deleted: they move up to the \
+                         top level of the space, and a restore does not move them back.",
+                    ),
+                };
+                let dry_run_line = dry_run_line.replace("@DRY@", dry);
+                let question = question.replace("@ASK@", ask);
 
                 let (server, api, cmd) = site_with(content_type, status).await;
                 let dry_run = DeleteCommand {

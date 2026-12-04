@@ -1221,6 +1221,16 @@ mod server_tests {
 
     // ── changes of several requests (rust-works/jiraiya#582) ───────────────
 
+    /// Answers the read of page 12345's labels, which a label change makes
+    /// first, to tell what the ID is.
+    async fn mount_page_labels(site: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345/labels"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(site)
+            .await;
+    }
+
     /// Answers `verb endpoint` with `response` at once `quick` times, and from
     /// then on after [`HELD`]. Mounted before other mocks of the endpoint, it
     /// answers in their place.
@@ -1399,6 +1409,7 @@ mod server_tests {
         let site = MockServer::start().await;
         let _home = guard.set_credentials(&site.uri());
         let endpoint = "/wiki/rest/api/content/12345/label";
+        mount_page_labels(&site).await;
         mount_held_after(&site, "DELETE", endpoint, 1, ResponseTemplate::new(204)).await;
 
         let arguments = json!({"id": "12345", "labels": ["a", "b", "c"], "confirm": true});
@@ -1433,6 +1444,7 @@ mod server_tests {
         for (tool, arguments, endpoint, response, expected) in [backlog, labels] {
             let site = MockServer::start().await;
             let _home = guard.set_credentials(&site.uri());
+            mount_page_labels(&site).await;
             mount_held_after(&site, "POST", endpoint, 0, response).await;
 
             let error = cancel_while_writing(&site, tool, arguments, endpoint, 1).await;

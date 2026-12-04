@@ -795,12 +795,6 @@ mod tests {
         v1!(
             s,
             c,
-            c.content_status(Page, "12345"),
-            "GET /rest/api/content/12345?status=any"
-        );
-        v1!(
-            s,
-            c,
             c.plan_removal(Page, "12345", true, false),
             "GET /rest/api/content/12345?status=any"
         );

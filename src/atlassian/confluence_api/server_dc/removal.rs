@@ -176,7 +176,7 @@ mod tests {
     use super::super::tests::{pat, sent, CONTEXT};
     use super::*;
     use crate::atlassian::confluence_api::ContentRemoval::{Discard, Purge, Trash, TrashThenPurge};
-    use crate::atlassian::confluence_api::OnReplies;
+    use crate::atlassian::confluence_api::{OnReplies, RemovalSubject};
     use crate::atlassian::confluence_types::ConfluenceContentType::{BlogPost, Page};
 
     /// Answers `GET {CONTEXT}/rest/api/content/{id}` with `body`.
@@ -324,7 +324,11 @@ mod tests {
         let api = pat(&server);
         assert_eq!(
             api.removal_subject(Page, "12345").await.unwrap(),
-            ("A title".to_string(), "current".to_string())
+            RemovalSubject {
+                title: "A title".to_string(),
+                status: "current".to_string(),
+                parent: None,
+            }
         );
         let error = api.removal_subject(Page, "777").await.unwrap_err();
         assert_eq!(
@@ -491,6 +495,67 @@ mod tests {
         assert_eq!(
             sent(&server).await.last().unwrap(),
             "DELETE /confluence/rest/api/content/c1"
+        );
+    }
+
+    /// Server and Data Center read what a label command's ID is from v1, which
+    /// shows content of any type: a blog post's ID given as a page's is a blog
+    /// post's, and anything but a page or blog post is refused.
+    #[tokio::test]
+    async fn the_labels_of_the_content_an_id_names_are_found_on_server_and_dc() {
+        use crate::atlassian::confluence_api::LABELS_CLI;
+        let server = MockServer::start().await;
+        content(&server, "1", json!({"id": "1", "type": "page"})).await;
+        content(&server, "2", json!({"id": "2", "type": "blogpost"})).await;
+        content(&server, "3", json!({"id": "3", "type": "attachment"})).await;
+        content(&server, "4", json!({"id": "4"})).await;
+        for id in ["1", "2", "4"] {
+            Mock::given(method("GET"))
+                .and(path(format!("{CONTEXT}/rest/api/content/{id}/label")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "results": [{"id": "9", "name": "news", "prefix": "global"}],
+                    "start": 0, "limit": 200, "size": 1, "_links": {}
+                })))
+                .mount(&server)
+                .await;
+        }
+        let api = pat(&server);
+        for (id, asked, found) in [
+            ("1", Page, Page),
+            ("2", Page, BlogPost),
+            ("2", BlogPost, BlogPost),
+            // v1 does not say: the asked type stands.
+            ("4", BlogPost, BlogPost),
+        ] {
+            let (is, labels) = api.find_labels(asked, id, LABELS_CLI, None).await.unwrap();
+            assert_eq!((is, labels.len()), (found, 1), "{id} as {asked}");
+        }
+        let error = api
+            .find_labels(BlogPost, "1", LABELS_CLI, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "1 is a page, not a blog post: drop `--blog` for a page"
+        );
+        let error = api
+            .find_labels(Page, "3", LABELS_CLI, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("is of type attachment, not a page or blog post"),
+            "{error}"
+        );
+        // No such content: the label request answers.
+        let error = api
+            .find_labels(Page, "5", LABELS_CLI, Some("removed"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Page 5 does not exist, or you cannot see it, so nothing was removed"
         );
     }
 }

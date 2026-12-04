@@ -122,7 +122,7 @@ use crate::atlassian::confluence_types::{
     WatchTarget,
     PAGE_CONTENT_TYPE,
 };
-use crate::atlassian::delete_target::{capitalised, missing_target};
+use crate::atlassian::delete_target::{capitalised, missing_target, missing_target_of};
 use crate::atlassian::editor_draft::EditorDraft;
 use crate::atlassian::error::{is_no_api_page, summarize_body, AtlassianError};
 use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, selectable_text};
@@ -527,6 +527,17 @@ const OTHER_MCP: OtherContentAdvice = OtherContentAdvice {
               `confluence_comment_edit` or `confluence_comment_delete`",
 };
 
+/// What Confluence says of an ID that is not, or may not be, the content type
+/// it was asked for as.
+enum OtherTarget {
+    /// It is something else: what to say of it.
+    Is(String),
+    /// Confluence's answer does not say: the advice, as a possibility.
+    MayBe(String),
+    /// It is nothing there is advice for.
+    Unnamed,
+}
+
 /// Content that is neither a page nor a blog post.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OtherContent {
@@ -583,6 +594,19 @@ pub const BLOG_FLAG_MCP: ContentTypeHint = ContentTypeHint {
     page: "drop `blog: true` for a page",
     folder: "use `confluence_folder_get` or `confluence_children` for a folder",
     other: OTHER_MCP,
+};
+
+/// The hint of `confluence label`, which takes a page's ID without `--blog`
+/// and a blog post's with or without it: see [`ConfluenceApi::find_labels`].
+pub const LABELS_CLI: ContentTypeHint = ContentTypeHint {
+    folder: "jiraiya labels only pages and blog posts (`confluence folder get` shows a folder)",
+    ..BLOG_FLAG_CLI
+};
+
+/// The hint of the `confluence_label_*` tools: see [`LABELS_CLI`].
+pub const LABELS_MCP: ContentTypeHint = ContentTypeHint {
+    folder: "jiraiya labels only pages and blog posts (`confluence_folder_get` shows a folder)",
+    ..BLOG_FLAG_MCP
 };
 
 /// The hint of `confluence download`, with or without `--blog`. Without it a
@@ -776,6 +800,58 @@ pub fn former_parent_note(
     Some(format!(
         "It was under {parent}; a restore from the trash puts it under the space's home page."
     ))
+}
+
+/// Where the pages and folders under a page go when it is deleted: they are
+/// not deleted with it. Made by [`ConfluenceApi::children_move`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildrenMove {
+    /// The deleted page's parent, as `page 123`, or the top level of the
+    /// space.
+    to: String,
+    /// Whether the page goes to the trash, so that it can be restored.
+    restorable: bool,
+}
+
+impl ChildrenMove {
+    /// The sentence a question about the delete says.
+    pub fn when_asked(&self) -> String {
+        let restore = if self.restorable {
+            ", and a restore does not move them back"
+        } else {
+            ""
+        };
+        format!(
+            "Any pages and folders under it are not deleted: they move up to {}{restore}.",
+            self.to
+        )
+    }
+
+    /// The sentence a dry run of the delete says.
+    pub fn in_a_dry_run(&self) -> String {
+        let restore = if self.restorable {
+            ", and a restore would not move them back"
+        } else {
+            ""
+        };
+        format!(
+            "Any pages and folders under it would move up to {}, not be deleted{restore}.",
+            self.to
+        )
+    }
+}
+
+/// What [`ConfluenceApi::removal_subject`] reads of a page or blog post
+/// before its delete is confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalSubject {
+    /// The title.
+    pub title: String,
+    /// The status; `current` when Confluence does not say.
+    pub status: String,
+    /// The page or folder it sits under, which is not read on Server and Data
+    /// Center.
+    pub parent: Option<ContentParent>,
 }
 
 /// An update that makes page `id` current, carrying `title`, the ADF `body`
@@ -1006,20 +1082,51 @@ impl ConfluenceApi {
             Err(error) if may_be_another_content_type(&error) => error,
             result => return result,
         };
+        Err(match self.other_target(content_type, id, hint).await {
+            OtherTarget::Is(why) | OtherTarget::MayBe(why) => error.context(why),
+            OtherTarget::Unnamed => error,
+        })
+    }
+
+    /// What to say, with `hint`'s advice, of an ID `id` that Confluence says
+    /// is not `content_type` content but something else, or `None` when it
+    /// does not say so. For a refusal made before the ID was read, whose
+    /// advice would be wrong for such an ID: unlike
+    /// [`Self::hint_content_type`], it offers no possibility.
+    pub async fn other_target_named(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        hint: ContentTypeHint,
+    ) -> Option<String> {
+        match self.other_target(content_type, id, hint).await {
+            OtherTarget::Is(why) => Some(why),
+            OtherTarget::MayBe(_) | OtherTarget::Unnamed => None,
+        }
+    }
+
+    /// What ID `id` is, asked for as `content_type` content that it may not
+    /// be, as [`Self::hint_content_type`] says it.
+    async fn other_target(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        hint: ContentTypeHint,
+    ) -> OtherTarget {
         let other = content_type.other();
         let advice = hint.advice(other);
-        Err(match self.is_content_of(other, id).await {
-            Some(true) => error.context(format!(
+        match self.is_content_of(other, id).await {
+            Some(true) => OtherTarget::Is(format!(
                 "{id} is a {}, not a {}: {advice}",
                 other.noun(),
                 content_type.noun()
             )),
-            Some(false) => {
-                self.name_other_content(error, id, content_type.noun(), hint)
-                    .await
-            }
-            None => error.context(format!("If {id} is a {}, {advice}", other.noun())),
-        })
+            Some(false) => self
+                .other_content_named(id, content_type.noun(), hint)
+                .await
+                .map_or(OtherTarget::Unnamed, OtherTarget::Is),
+            None => OtherTarget::MayBe(format!("If {id} is a {}, {advice}", other.noun())),
+        }
     }
 
     /// [`Self::hint_content_type`] for a request that takes a page's ID and a
@@ -1049,14 +1156,26 @@ impl ConfluenceApi {
         wanted: &str,
         hint: ContentTypeHint,
     ) -> anyhow::Error {
-        match self.other_content(id).await {
-            Some(kind) => error.context(format!(
-                "{id} is {}, not a {wanted}: {}",
-                kind.described(),
-                hint.advice_for(kind)
-            )),
+        match self.other_content_named(id, wanted, hint).await {
+            Some(why) => error.context(why),
             None => error,
         }
+    }
+
+    /// What to say of `id`, with `hint`'s advice, when it is neither a page
+    /// nor a blog post. `wanted` is what was asked for.
+    async fn other_content_named(
+        &self,
+        id: &str,
+        wanted: &str,
+        hint: ContentTypeHint,
+    ) -> Option<String> {
+        let kind = self.other_content(id).await?;
+        Some(format!(
+            "{id} is {}, not a {wanted}: {}",
+            kind.described(),
+            hint.advice_for(kind)
+        ))
     }
 
     /// [`Self::hint_content_type`] with `hint`, or `result` unchanged without
@@ -3231,26 +3350,84 @@ impl ConfluenceApi {
         Ok(())
     }
 
-    /// The title and status (`current` when Confluence does not say) of page
-    /// or blog post `id`, read before deleting it is confirmed.
+    /// The title, status and parent of page or blog post `id`, read before
+    /// deleting it is confirmed. Its body is not read.
     ///
-    /// On Confluence Cloud the item is read as [`AtlassianApi::get_content`]
-    /// reads it. On Server and Data Center its body is not read:
-    /// `GET /rest/api/content/{id}?status=any` gives the title and status.
+    /// On Server and Data Center `GET /rest/api/content/{id}?status=any`
+    /// gives the title and status, and the parent is not read.
     pub async fn removal_subject(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
-    ) -> Result<(String, String)> {
+    ) -> Result<RemovalSubject> {
         if self.client.is_confluence_server_dc() {
-            return self.v1_removal_subject(content_type, id).await;
+            let (title, status) = self.v1_removal_subject(content_type, id).await?;
+            return Ok(RemovalSubject {
+                title,
+                status,
+                parent: None,
+            });
         }
-        let item = self.content(content_type).get_content(id).await?;
-        let status = match &item.metadata {
-            ContentMetadata::Confluence { status, .. } => status.clone(),
-            ContentMetadata::Jira { .. } => None, // patchcov: coverage ignore-line reason="unreachable: a Confluence content read always returns Confluence metadata"
+        let response = self
+            .client
+            .get_json(&self.content_v2_url(content_type, id)?)
+            .await?;
+        if response.status().as_u16() == 404 {
+            // The 404 stays beneath the message, so that
+            // [`Self::hint_content_type`] can tell the ID may be the other
+            // content type's.
+            let body = response.text().await.unwrap_or_default();
+            return Err(anyhow::Error::from(AtlassianError::ApiRequestFailed {
+                status: 404,
+                body,
+            })
+            .context(format!(
+                "{} {id} not found or insufficient permissions. \
+                 Confluence returns 404 when the API user cannot see the {content_type}.",
+                content_type.capitalized()
+            )));
+        }
+        let item: ConfluencePageStatus = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence content response",
+        )
+        .await?;
+        Ok(RemovalSubject {
+            title: item.title.clone(),
+            status: item.status.clone().unwrap_or_else(|| "current".to_string()),
+            parent: item.parent(),
+        })
+    }
+
+    /// Where the pages and folders under `content_type` content go when
+    /// `removal` deletes it from under `parent`: up to that parent, or to the
+    /// top level of the space.
+    ///
+    /// `None` when there is nothing to say: a blog post holds nothing, a page
+    /// being purged from the trash lost them when it was trashed, what a
+    /// discarded draft's become is not known, and on Server and Data Center
+    /// the parent is not read.
+    pub fn children_move(
+        &self,
+        content_type: ConfluenceContentType,
+        removal: ContentRemoval,
+        parent: Option<&ContentParent>,
+    ) -> Option<ChildrenMove> {
+        let restorable = match removal {
+            ContentRemoval::Trash => true,
+            ContentRemoval::TrashThenPurge => false,
+            ContentRemoval::Purge | ContentRemoval::Discard => return None,
         };
-        Ok((item.title, status.unwrap_or_else(|| "current".to_string())))
+        if !content_type.is_page() || self.client.is_confluence_server_dc() {
+            return None;
+        }
+        Some(ChildrenMove {
+            to: parent.map_or_else(
+                || "the top level of the space".to_string(),
+                ToString::to_string,
+            ),
+            restorable,
+        })
     }
 
     /// The path of each `DELETE` that `removal` of page or blog post `id`
@@ -3387,51 +3564,15 @@ impl ConfluenceApi {
     }
 
     /// The status of page or blog post `id` (`current` when Confluence does
-    /// not say), read before it is deleted or discarded.
-    pub async fn content_status(
-        &self,
-        content_type: ConfluenceContentType,
-        id: &str,
-    ) -> Result<String> {
-        Ok(self.content_state(content_type, id).await?.0)
-    }
-
-    /// [`Self::content_status`], with the page or folder the content sits
-    /// under. On Server and Data Center the parent is not read.
+    /// not say), with the page or folder it sits under, read before it is
+    /// deleted or discarded. See [`Self::removal_subject`].
     async fn content_state(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<(String, Option<ContentParent>)> {
-        if self.client.is_confluence_server_dc() {
-            return Ok((self.v1_removal_subject(content_type, id).await?.1, None));
-        }
-        let response = self
-            .client
-            .get_json(&self.content_v2_url(content_type, id)?)
-            .await?;
-        if response.status().as_u16() == 404 {
-            // The 404 stays beneath the message, so that
-            // [`Self::hint_content_type`] can tell the ID may be the other
-            // content type's.
-            let body = response.text().await.unwrap_or_default();
-            return Err(anyhow::Error::from(AtlassianError::ApiRequestFailed {
-                status: 404,
-                body,
-            })
-            .context(format!(
-                "{} {id} not found or insufficient permissions. \
-                 Confluence returns 404 when the API user cannot see the {content_type}.",
-                content_type.capitalized()
-            )));
-        }
-        let item: ConfluencePageStatus = AtlassianClient::parse_json(
-            AtlassianClient::ensure_success(response).await?,
-            "Failed to parse Confluence content response",
-        )
-        .await?;
-        let status = item.status.clone().unwrap_or_else(|| "current".to_string());
-        Ok((status, item.parent()))
+        let subject = self.removal_subject(content_type, id).await?;
+        Ok((subject.status, subject.parent))
     }
 
     /// `DELETE /wiki/api/v2/{pages,blogposts}/{id}`, with `query` when given.
@@ -4955,7 +5096,7 @@ impl ConfluenceApi {
     ///
     /// Adding and removing labels need no such form: [`Self::add_labels`] and
     /// [`Self::remove_labels`] use the v1 content resource, which takes the
-    /// ID of any content.
+    /// ID of any content. [`Self::find_labels`] tells what the ID is first.
     pub async fn get_labels_of(
         &self,
         content_type: ConfluenceContentType,
@@ -4976,6 +5117,111 @@ impl ConfluenceApi {
                 prefix: entry.prefix,
             })
             .collect())
+    }
+
+    /// The labels of content `id`, which a label command was given as `asked`
+    /// content, with what it is.
+    ///
+    /// An ID given as a page's may be a blog post's, as the requests that add
+    /// and remove labels take either: when no page has it, the blog post's
+    /// labels are read. One given as a blog post's must be a blog post's. An
+    /// ID that is anything else fails, saying what it is with `hint`'s advice
+    /// ([`LABELS_CLI`], [`LABELS_MCP`]). A read for a removal gives `done`
+    /// (`removed`), so that a missing ID's error says nothing was.
+    pub async fn find_labels(
+        &self,
+        asked: ConfluenceContentType,
+        id: &str,
+        hint: ContentTypeHint,
+        done: Option<&str>,
+    ) -> Result<(ConfluenceContentType, Vec<ConfluenceLabel>)> {
+        let missing = |error: anyhow::Error| match done {
+            Some(done) => missing_target_of(error, &format!("{asked} {id}"), done),
+            None => error,
+        };
+        if self.client.is_confluence_server_dc() {
+            let found = self.v1_label_content_type(asked, id, hint).await?;
+            let labels = self.v1_labels(id).await.map_err(missing)?;
+            return Ok((found, labels));
+        }
+        let error = match self.get_labels_of(asked, id).await {
+            Ok(labels) => return Ok((asked, labels)),
+            Err(error) if !may_be_another_content_type(&error) => return Err(error),
+            Err(error) => error,
+        };
+        let why = if asked.is_page() {
+            let blog_post = ConfluenceContentType::BlogPost;
+            match self.get_labels_of(blog_post, id).await {
+                Ok(labels) => return Ok((blog_post, labels)),
+                Err(other) if !may_be_another_content_type(&other) => return Err(other),
+                Err(_) => self
+                    .other_content_named(id, "page or blog post", hint)
+                    .await
+                    .map_or(OtherTarget::Unnamed, OtherTarget::Is),
+            }
+        } else {
+            self.other_target(asked, id, hint).await
+        };
+        Err(match why {
+            OtherTarget::Is(why) | OtherTarget::MayBe(why) => error.context(why),
+            OtherTarget::Unnamed => missing(error),
+        })
+    }
+
+    /// What content `id`, given to a label command as `asked` content, is on
+    /// Server and Data Center, whose v1 calls take any content's ID: see
+    /// [`Self::find_labels`].
+    ///
+    /// An ID v1 does not show, such as a draft's, is taken as `asked`, and
+    /// left to the label request to answer.
+    async fn v1_label_content_type(
+        &self,
+        asked: ConfluenceContentType,
+        id: &str,
+        hint: ContentTypeHint,
+    ) -> Result<ConfluenceContentType> {
+        let found = match self.read_v1_content(id).await {
+            Ok(content) => content.content_type,
+            Err(error) if is_not_found(&error) => return Ok(asked),
+            Err(error) => return Err(error),
+        };
+        let page = ConfluenceContentType::Page;
+        let blog_post = ConfluenceContentType::BlogPost;
+        match found.as_deref() {
+            None => Ok(asked),
+            Some(found) if found == blog_post.as_str() => Ok(blog_post),
+            Some(found) if found == page.as_str() && asked == page => Ok(page),
+            Some(found) if found == page.as_str() => anyhow::bail!(
+                "{id} is a {}, not a {}: {}",
+                page.noun(),
+                asked.noun(),
+                hint.page
+            ),
+            Some(found) => anyhow::bail!(
+                "Confluence content {id} is of type {found}, not a page or blog post: jiraiya \
+                 labels only pages and blog posts"
+            ),
+        }
+    }
+
+    /// Adds labels to content `id`, which a label command was given as
+    /// `asked` content, and returns what it is with the names added, as
+    /// Confluence stores them.
+    ///
+    /// The names are checked as [`Self::add_labels`] checks them, before the
+    /// ID is read. Content that is neither a page nor a blog post is refused,
+    /// and so is a page's ID given as a blog post's (see
+    /// [`Self::find_labels`]), with nothing added.
+    pub async fn add_labels_to(
+        &self,
+        asked: ConfluenceContentType,
+        id: &str,
+        labels: &[String],
+        hint: ContentTypeHint,
+    ) -> Result<(ConfluenceContentType, Vec<String>)> {
+        check_labels_can_be_added(&label_names(labels)?)?;
+        let (found, _) = self.find_labels(asked, id, hint, None).await?;
+        Ok((found, self.add_labels(id, labels).await?))
     }
 
     /// Adds one or more labels to a Confluence page.
@@ -20990,6 +21236,56 @@ mod tests {
             error.to_string(),
             "Confluence task 777 has not finished after 0 s (40%)"
         );
+    }
+
+    // ── children_move ───────────────────────────────────────────────
+
+    #[test]
+    fn a_trashed_pages_children_move_up_to_its_parent_or_the_top_of_the_space() {
+        use ContentRemoval::{Discard, Purge, Trash, TrashThenPurge};
+        let api = ConfluenceApi::new(
+            AtlassianClient::new("https://example.atlassian.net", "u@t.com", "tok").unwrap(),
+        );
+        let page = ConfluenceContentType::Page;
+        let parent = ContentParent {
+            id: "456".to_string(),
+            content_type: Some("folder".to_string()),
+        };
+        let to = |removal, parent| api.children_move(page, removal, parent);
+        let moved = to(Trash, Some(&parent)).unwrap();
+        assert_eq!(
+            moved.when_asked(),
+            "Any pages and folders under it are not deleted: they move up to folder 456, and a \
+             restore does not move them back."
+        );
+        assert_eq!(
+            moved.in_a_dry_run(),
+            "Any pages and folders under it would move up to folder 456, not be deleted, and a \
+             restore would not move them back."
+        );
+        // The restore is not one for a page that is purged.
+        let purged = to(TrashThenPurge, None).unwrap();
+        assert_eq!(
+            purged.when_asked(),
+            "Any pages and folders under it are not deleted: they move up to the top level of \
+             the space."
+        );
+        assert_eq!(
+            purged.in_a_dry_run(),
+            "Any pages and folders under it would move up to the top level of the space, not be \
+             deleted."
+        );
+        // Nothing is said of a page already in the trash, or of a draft.
+        assert_eq!(to(Purge, Some(&parent)), None);
+        assert_eq!(to(Discard, Some(&parent)), None);
+        // A blog post holds nothing.
+        assert_eq!(
+            api.children_move(ConfluenceContentType::BlogPost, Trash, Some(&parent)),
+            None
+        );
+        // Server and Data Center do not read the parent.
+        let pat = ConfluenceApi::new(crate::test_support::pat_client("https://host.example.com"));
+        assert_eq!(pat.children_move(page, Trash, None), None);
     }
 
     // ── hint_content_type ───────────────────────────────────────────

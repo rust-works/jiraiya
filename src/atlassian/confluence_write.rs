@@ -8,8 +8,8 @@
 //! or content type is refused unless the caller allows it, and so is one read
 //! at a version the page has since moved on from.
 //!
-//! Nothing here sends a request. Callers read the page, plan the write against
-//! it and send the result themselves.
+//! Only [`name_refused_target`] sends a request. Callers read the page, plan
+//! the write against it and send the result themselves.
 
 use std::collections::BTreeSet;
 
@@ -18,6 +18,7 @@ use anyhow::{bail, Result};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::same_body;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
+use crate::atlassian::confluence_api::{ConfluenceApi, ContentTypeHint};
 use crate::atlassian::confluence_links::{check_attributes, link_warnings, LinkWrite};
 use crate::atlassian::confluence_types::{
     check_page_title, ConfluenceContentType, PageStatus, HISTORICAL_STATUS,
@@ -334,6 +335,59 @@ pub fn check_target(
             }
             Ok(mismatches)
         }
+    }
+}
+
+/// Whether `content` describes something other than the `target` content `id`.
+///
+/// [`check_target`] then refuses it for that, and not for a title that is too
+/// long. A caller reads `id` only then, to tell which it is: see
+/// [`name_refused_target`].
+pub fn describes_other_target(
+    content: &PageContent,
+    id: &str,
+    target: ConfluenceContentType,
+) -> bool {
+    content
+        .frontmatter
+        .as_ref()
+        .is_some_and(|frontmatter| !target_mismatches(frontmatter, id, target, None).is_empty())
+}
+
+/// `refusal` of a document for another kind of content, or an error saying
+/// what `id` is.
+///
+/// `refusal` is a [`check_target`] failure of writing `content` to the
+/// `target` content `id` (see [`describes_other_target`]). When Confluence
+/// says `id` is something else's, the error says what, with `hint`'s advice,
+/// and what else would refuse the document there.
+///
+/// The refusal would otherwise be answered with how to write the document
+/// anyway, which cannot work for an ID that is not `target` content. It stands
+/// when Confluence does not say what the ID is.
+pub async fn name_refused_target(
+    refusal: anyhow::Error,
+    content: &PageContent,
+    api: &ConfluenceApi,
+    target: ConfluenceContentType,
+    id: &str,
+    hint: ContentTypeHint,
+) -> anyhow::Error {
+    let Some(why) = api.other_target_named(target, id, hint).await else {
+        return refusal;
+    };
+    let also = content
+        .frontmatter
+        .as_ref()
+        .map(|frontmatter| target_mismatches(frontmatter, id, target.other(), None))
+        .unwrap_or_default();
+    if also.is_empty() {
+        anyhow::anyhow!("{why}")
+    } else {
+        anyhow::anyhow!(
+            "{why}. The document would be refused there too: {}",
+            also.join("; ")
+        )
     }
 }
 

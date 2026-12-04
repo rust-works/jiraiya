@@ -22,10 +22,10 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{
-    former_parent_note, version_restore_path, ConfluenceApi, ContentRemoval, OnReplies,
-    RestrictionSubject, ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP,
-    LONG_TASK_WAIT_INTERVAL, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP, RESTORED_PAGE_PLACE,
-    RESTORE_MCP, WRITE_MCP,
+    former_parent_note, label_names, version_restore_path, ConfluenceApi, ContentRemoval,
+    OnReplies, RestrictionSubject, ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP,
+    LABELS_MCP, LONG_TASK_WAIT_INTERVAL, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP,
+    RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{
@@ -35,13 +35,13 @@ use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
-    ConfluenceContentType, ConfluenceLongTask, ConfluenceSpacePage, CopiedPage, CopyDestination,
-    CopyItem, CopyOptions, CrossSpaceMove, MovePosition, NewFolder, PageStatus, PageSummaryPage,
-    SearchExcerpt, TitleOptions, WatchTarget, PAGE_CONTENT_TYPE,
+    ConfluenceContentType, ConfluenceLongTask, ConfluenceSpacePage, ContentParent, CopiedPage,
+    CopyDestination, CopyItem, CopyOptions, CrossSpaceMove, MovePosition, NewFolder, PageStatus,
+    PageSummaryPage, SearchExcerpt, TitleOptions, WatchTarget, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
-    check_target, no_new_version_message, plan_page_write, unchanged_message, OnMismatch,
-    OnStaleVersion, PageContent,
+    check_target, describes_other_target, name_refused_target, no_new_version_message,
+    plan_page_write, unchanged_message, OnMismatch, OnStaleVersion, PageContent,
 };
 use crate::atlassian::create::{
     prepend_warnings, resolve_confluence_create, DocumentSite, ShadowedField,
@@ -858,9 +858,10 @@ pub struct ConfluenceCommentResolveParams {
 /// Parameters for the `confluence_label_list` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceLabelListParams {
-    /// Confluence page ID, or blog post ID with `blog: true`.
+    /// Confluence page or blog post ID.
     pub id: String,
-    /// The ID is a blog post's. Defaults to `false` (a page).
+    /// The ID is a blog post's: a page's is then refused. Defaults to `false`,
+    /// with which the ID may be either.
     #[serde(default)]
     pub blog: bool,
     /// Maximum number of labels to return (0 = unlimited).
@@ -871,9 +872,10 @@ pub struct ConfluenceLabelListParams {
 /// Parameters for the `confluence_label_add` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceLabelAddParams {
-    /// Confluence page ID, or blog post ID with `blog: true`.
+    /// Confluence page or blog post ID.
     pub id: String,
-    /// The ID is a blog post's. Defaults to `false` (a page).
+    /// The ID is a blog post's: a page's is then refused. Defaults to `false`,
+    /// with which the ID may be either.
     #[serde(default)]
     pub blog: bool,
     /// Labels to add. A label cannot contain a space or a comma
@@ -891,9 +893,10 @@ pub struct ConfluenceLabelAddParams {
 /// explicitly opt in.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceLabelRemoveParams {
-    /// Confluence page ID, or blog post ID with `blog: true`.
+    /// Confluence page or blog post ID.
     pub id: String,
-    /// The ID is a blog post's. Defaults to `false` (a page).
+    /// The ID is a blog post's: a page's is then refused. Defaults to `false`,
+    /// with which the ID may be either.
     #[serde(default)]
     pub blog: bool,
     /// Labels to remove.
@@ -2037,14 +2040,7 @@ pub async fn list_labels_yaml(
     id: &str,
     limit: usize,
 ) -> Result<String> {
-    let mut labels = api
-        .hint_content_type(
-            api.get_labels_of(content_type, id).await,
-            content_type,
-            id,
-            BLOG_FLAG_MCP,
-        )
-        .await?;
+    let (_, mut labels) = api.find_labels(content_type, id, LABELS_MCP, None).await?;
     if limit > 0 {
         labels.truncate(limit);
     }
@@ -2052,7 +2048,8 @@ pub async fn list_labels_yaml(
 }
 
 /// Adds labels to a Confluence page or blog post and returns a YAML
-/// confirmation. The request is the same for either; `content_type` names it.
+/// confirmation, which names what the ID is (see
+/// [`ConfluenceApi::find_labels`]).
 pub async fn add_labels_result(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
@@ -2063,7 +2060,9 @@ pub async fn add_labels_result(
         anyhow::bail!("`labels` must contain at least one label");
     }
 
-    let added = api.add_labels(id, labels).await?;
+    let (content_type, added) = api
+        .add_labels_to(content_type, id, labels, LABELS_MCP)
+        .await?;
     TaskCall::current().record(format!("Added {} to {content_type} {id}", added.join(", ")));
     let result = MutationResult {
         ok: true,
@@ -2075,7 +2074,8 @@ pub async fn add_labels_result(
 }
 
 /// Removes labels from a Confluence page or blog post and returns a YAML
-/// confirmation. The requests are the same for either; `content_type` names it.
+/// confirmation, which names what the ID is (see
+/// [`ConfluenceApi::find_labels`]).
 pub async fn remove_labels_result(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
@@ -2092,6 +2092,11 @@ pub async fn remove_labels_result(
         );
     }
 
+    // A bad name is refused before the ID is read.
+    label_names(labels)?;
+    let (content_type, _) = api
+        .find_labels(content_type, id, LABELS_MCP, Some("removed"))
+        .await?;
     let removed = api.remove_labels_from(content_type, id, labels).await?;
     TaskCall::current().record(format!(
         "Removed {} from {content_type} {id}",
@@ -2888,7 +2893,9 @@ impl JiraiyaServer {
         description = "Delete a Confluence page. By default the page is moved to the space's \
                        trash, from which `confluence_restore` restores it, under the space's \
                        home page; the result names the page or folder it was under, which the \
-                       trash does not keep. Set `purge: true` to \
+                       trash does not keep. The pages and folders under it are not deleted: \
+                       they move up to its parent, and a restore does not move them back. Set \
+                       `purge: true` to \
                        delete it permanently instead (requires space admin; a page already in \
                        the trash can only be purged). A draft that has never been published is \
                        not deleted but discarded, with `draft: true`: it is deleted permanently \
@@ -3887,8 +3894,8 @@ impl JiraiyaServer {
 
     /// Lists labels on a Confluence page or blog post.
     #[tool(
-        description = "List labels on a Confluence page, or a blog post with \
-                       `blog: true` (auto-paginated). \
+        description = "List labels on a Confluence page or blog post (auto-paginated); \
+                       `blog: true` says the `id` is a blog post's. \
                        `limit` of 0 returns every label. Mirrors \
                        `jiraiya confluence label list`.",
         annotations(
@@ -3918,8 +3925,9 @@ impl JiraiyaServer {
 
     /// Adds labels to a Confluence page.
     #[tool(
-        description = "Add one or more labels to a Confluence page, or a blog post with \
-                       `blog: true`. Mirrors \
+        description = "Add one or more labels to a Confluence page or blog post; \
+                       `blog: true` says the `id` is a blog post's. A folder or other \
+                       content is refused. The result names what the `id` is. Mirrors \
                        `jiraiya confluence label add`.",
         annotations(
             title = "Add Confluence labels",
@@ -3948,8 +3956,8 @@ impl JiraiyaServer {
 
     /// Removes labels from a Confluence page.
     #[tool(
-        description = "Remove one or more labels from a Confluence page, or a blog post \
-                       with `blog: true`. Destructive \
+        description = "Remove one or more labels from a Confluence page or blog post; \
+                       `blog: true` says the `id` is a blog post's. Destructive \
                        operation: callers must explicitly pass `confirm: true` for the \
                        removal to proceed; otherwise the tool refuses with an error. \
                        Mirrors `jiraiya confluence label remove`.",
@@ -5144,8 +5152,26 @@ pub(super) async fn write_content(
     } else {
         OnDetach::Refuse(Some("set `detach_comments: true`"))
     };
-    // Refuse what can be refused without a request.
-    check_target(&content, id, content_type, None, on_mismatch)?;
+    // Refuse what can be refused without reading the content.
+    if let Err(refusal) = check_target(&content, id, content_type, None, on_mismatch) {
+        // A document for another kind of content may be written to an ID that
+        // is not the tool's: say so rather than how to write it.
+        if describes_other_target(&content, id, content_type) {
+            if let Ok((client, _)) = create_client() {
+                let api = ConfluenceApi::new(client);
+                return Err(name_refused_target(
+                    refusal,
+                    &content,
+                    &api,
+                    content_type,
+                    id,
+                    WRITE_MCP,
+                )
+                .await);
+            }
+        }
+        return Err(refusal);
+    }
     let media_warnings = check_unknown_media(
         &content.adf,
         BodyWrite::Document,
@@ -5316,17 +5342,23 @@ struct DeleteDryRunRequest {
     path: String,
 }
 
-/// Renders `removal` of `content_type` `id` as a dry-run preview in YAML.
+/// Renders `removal` of `content_type` `id`, from under `parent`, as a
+/// dry-run preview in YAML.
 fn delete_dry_run_yaml(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
     id: &str,
     removal: ContentRemoval,
+    parent: Option<&ContentParent>,
 ) -> Result<String> {
+    let children = api
+        .children_move(content_type, removal, parent)
+        .map(|children| format!(" {}", children.in_a_dry_run()))
+        .unwrap_or_default();
     let preview = DeleteDryRun {
         dry_run: true,
         outcome: format!(
-            "{} {id} would be {}.",
+            "{} {id} would be {}.{children}",
             content_type.capitalized(),
             removal.outcome()
         ),
@@ -5361,7 +5393,15 @@ pub(super) async fn delete_or_discard(
             ConfluenceContentType::Page => "confluence_delete",
             ConfluenceContentType::BlogPost => "confluence_blog_delete",
         };
-        anyhow::bail!("{tool} deletes a {content_type} — pass `confirm: true` to proceed.");
+        let children = if content_type.is_page() {
+            " The pages and folders under it are not deleted, but move up: `dry_run: true` says \
+             where."
+        } else {
+            ""
+        };
+        anyhow::bail!(
+            "{tool} deletes a {content_type} — pass `confirm: true` to proceed.{children}"
+        );
     }
     if draft && purge {
         anyhow::bail!(
@@ -5393,20 +5433,20 @@ async fn delete_or_discard_with(
         api.ensure_removal_supported(draft)?;
         // When the ID is the other content type's, the first read's error
         // names the tool that deletes it.
-        let status = api
+        let subject = api
             .hint_content_type(
-                api.content_status(content_type, id).await,
+                api.removal_subject(content_type, id).await,
                 content_type,
                 id,
                 DELETE_MCP,
             )
             .await?;
-        let removal =
-            ContentRemoval::plan(content_type, id, &status, purge, draft).with_context(|| {
+        let removal = ContentRemoval::plan(content_type, id, &subject.status, purge, draft)
+            .with_context(|| {
                 let verb = if draft { "Discarding" } else { "Deleting" };
                 format!("{verb} {content_type} {id} would be refused")
             })?;
-        return delete_dry_run_yaml(api, content_type, id, removal);
+        return delete_dry_run_yaml(api, content_type, id, removal, subject.parent.as_ref());
     }
     let (removal, parent) = api
         .hint_content_type(
@@ -7622,6 +7662,51 @@ mod tests {
             assert!(message.contains("allow_mismatch"), "{message}");
             assert!(sent.is_empty());
         }
+    }
+
+    /// A blog post's document written to a blog post's ID with
+    /// `confluence_write` is refused, naming `confluence_blog_write` rather
+    /// than `allow_mismatch`, which cannot write it; a page's keeps its way
+    /// out.
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_names_the_blog_tool_for_a_blog_posts_id() {
+        let _lock = env_lock();
+        let post = format!(
+            "---\n{}\n---\n\nBody\n",
+            OWN_PAGE.replace("page_id", "content_type: blogpost\npage_id")
+        );
+        for dry_run in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_read_as_the_other_type(
+                &server,
+                "12345",
+                ConfluenceContentType::Page,
+            )
+            .await;
+            let _env = EnvGuard::set(&server.uri());
+            let content = post.replace("INSTANCE", &server.uri());
+            let message =
+                run_confluence_write("12345", &content, ContentFormat::Jfm, false, false, dry_run)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+            assert_eq!(
+                message,
+                "12345 is a blog post, not a page: use `confluence_blog_write` for a blog post"
+            );
+        }
+
+        let server = wiremock::MockServer::start().await;
+        mock_page(&server, "12345").await;
+        crate::test_support::mount_content_type(&server, "12345", Some("page")).await;
+        let _env = EnvGuard::set(&server.uri());
+        let content = post.replace("INSTANCE", &server.uri());
+        let message =
+            run_confluence_write("12345", &content, ContentFormat::Jfm, false, false, false)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(message.contains("allow_mismatch"), "{message}");
     }
 
     /// A document saved with CRLF line endings, a byte-order mark or a leading
@@ -12083,11 +12168,29 @@ mod tests {
         assert!(err.to_string().contains("404"));
     }
 
+    /// Answers the read of page 12345's labels, `names`, that a label change
+    /// makes first, to tell what the ID is.
+    async fn mount_page_labels(server: &wiremock::MockServer, names: &[&str]) {
+        let results: Vec<serde_json::Value> = names
+            .iter()
+            .map(|name| serde_json::json!({"id": "1", "name": name, "prefix": "global"}))
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345/labels"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": results})),
+            )
+            .mount(server)
+            .await;
+    }
+
     // ── add_labels_result ──────────────────────────────────────────
 
     #[tokio::test]
     async fn add_labels_result_posts_and_returns_confirmation() {
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &[]).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/label",
@@ -12184,6 +12287,7 @@ mod tests {
     #[tokio::test]
     async fn add_labels_result_api_error_propagates() {
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &[]).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/label",
@@ -12223,6 +12327,7 @@ mod tests {
     #[tokio::test]
     async fn remove_labels_result_deletes_each_label_with_confirm() {
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft", "old"]).await;
         for label in &["draft", "old"] {
             wiremock::Mock::given(wiremock::matchers::method("DELETE"))
                 .and(wiremock::matchers::path(
@@ -12266,6 +12371,7 @@ mod tests {
     #[tokio::test]
     async fn remove_labels_result_api_error_propagates() {
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft"]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/label",
@@ -14664,6 +14770,39 @@ mod tests {
         std::fs::remove_dir_all(std::path::Path::new(log).parent().unwrap()).unwrap();
     }
 
+    /// The refusal of a page delete without `confirm` says where the page's
+    /// children go and how to see where; a blog post's has none to say.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_delete_without_confirm_says_its_children_move_up() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&srv.uri());
+        let options = DeleteOptions {
+            confirm: false,
+            purge: false,
+            draft: false,
+            dry_run: false,
+        };
+        let page = delete_or_discard(ConfluenceContentType::Page, "12345", options)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            page,
+            "confluence_delete deletes a page \u{2014} pass `confirm: true` to proceed. The pages \
+             and folders under it are not deleted, but move up: `dry_run: true` says where."
+        );
+        let post = delete_or_discard(ConfluenceContentType::BlogPost, "777", options)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            post,
+            "confluence_blog_delete deletes a blog post \u{2014} pass `confirm: true` to proceed."
+        );
+        assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn confluence_destructive_handlers_without_confirm_send_nothing() {
         let _lock = env_lock();
@@ -15480,10 +15619,9 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(method("GET"))
             .and(path_regex(r"^/wiki/api/v2/(pages/12345|blogposts/777)$"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"status": status})),
-            )
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"status": status, "parentId": "456", "parentType": "folder"}),
+            ))
             .mount(&server)
             .await;
         wiremock::Mock::given(method("DELETE"))
@@ -15561,28 +15699,50 @@ mod tests {
         ] {
             let what = content_type.capitalized();
             let path = format!("/wiki/api/v2/{}/{id}", content_type.collection());
+            // What a page's children do, which a blog post has none of.
+            let kids = |note: &str| {
+                if content_type.is_page() {
+                    format!(" Any pages and folders under it would move up to folder 456{note}")
+                } else {
+                    String::new()
+                }
+            };
+            let restore = kids(", not be deleted, and a restore would not move them back.");
+            let purged = kids(", not be deleted.");
             for (status, purge, draft, outcome, queries) in [
-                ("current", false, false, "moved to the trash", vec![""]),
-                ("archived", false, false, "moved to the trash", vec![""]),
+                (
+                    "current",
+                    false,
+                    false,
+                    format!("moved to the trash.{restore}"),
+                    vec![""],
+                ),
+                (
+                    "archived",
+                    false,
+                    false,
+                    format!("moved to the trash.{restore}"),
+                    vec![""],
+                ),
                 (
                     "current",
                     true,
                     false,
-                    "moved to the trash, then purged (deleted permanently)",
+                    format!("moved to the trash, then purged (deleted permanently).{purged}"),
                     vec!["", "?purge=true"],
                 ),
                 (
                     "trashed",
                     true,
                     false,
-                    "purged from the trash (deleted permanently)",
+                    "purged from the trash (deleted permanently).".to_string(),
                     vec!["?purge=true"],
                 ),
                 (
                     "draft",
                     false,
                     true,
-                    "discarded (deleted permanently, not moved to the trash)",
+                    "discarded (deleted permanently, not moved to the trash).".to_string(),
                     vec!["?draft=true"],
                 ),
             ] {
@@ -15599,7 +15759,7 @@ mod tests {
                 assert_eq!(
                     yaml,
                     format!(
-                        "dry_run: true\noutcome: {what} {id} would be {outcome}.\n\
+                        "dry_run: true\noutcome: {what} {id} would be {outcome}\n\
                          requests:\n{requests}"
                     )
                 );
@@ -16072,7 +16232,8 @@ mod tests {
             "/wiki/api/v2/blogposts/777/labels",
             serde_json::json!({"results": [{"id": "1", "name": "news", "prefix": "global"}]}),
         )
-        .expect(1)
+        // Listed, then read to say what the ID is before an add and a removal.
+        .expect(3)
         .mount(&server)
         .await;
         for kind in ["footer-comments", "inline-comments"] {
@@ -16484,7 +16645,6 @@ mod tests {
                 "comment_list_inline",
                 "comment_add",
                 "comment_add_inline",
-                "label_list",
             ] {
                 let server = wiremock::MockServer::start().await;
                 mount_read_as_the_other_type(&server, "777", asked).await;
@@ -16517,12 +16677,108 @@ mod tests {
                         )
                         .await
                     }
-                    _ => list_labels_yaml(&api, asked, "777", 0).await,
+                    _ => unreachable!("{tool}"),
                 };
                 assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
                 assert_other_type_probed(&server, "777", asked).await;
             }
         }
+    }
+
+    /// A page's ID given with `blog: true` is refused by every label tool,
+    /// saying to drop it, and a blog post's ID given without it is read as a
+    /// blog post's and named so.
+    #[tokio::test]
+    async fn the_label_tools_tell_a_pages_id_from_a_blog_posts() {
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        let blog = ConfluenceContentType::BlogPost;
+        let hint = other_type_hint("777", blog, LABELS_MCP);
+        let labels = ["news".to_string()];
+        for tool in ["list", "add", "remove"] {
+            let server = wiremock::MockServer::start().await;
+            mount_read_as_the_other_type(&server, "777", blog).await;
+            let api = phase2d_mock_api(&server);
+            let result = match tool {
+                "list" => list_labels_yaml(&api, blog, "777", 0).await,
+                "add" => add_labels_result(&api, blog, "777", &labels).await,
+                _ => remove_labels_result(&api, blog, "777", &labels, true).await,
+            };
+            assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
+            assert_other_type_probed(&server, "777", blog).await;
+            assert!(crate::test_support::writes_sent(&server).await.is_empty());
+        }
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/labels",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results": [{"id": "1", "name": "news", "prefix": "global"}]}),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/777/label"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/777/label"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let api = phase2d_mock_api(&server);
+        let page = ConfluenceContentType::Page;
+        let yaml = list_labels_yaml(&api, page, "777", 0).await.unwrap();
+        assert!(yaml.contains("news"), "{yaml}");
+        let yaml = add_labels_result(&api, page, "777", &labels).await.unwrap();
+        assert!(
+            yaml.contains("Added 1 label(s) to blog post 777."),
+            "{yaml}"
+        );
+        let yaml = remove_labels_result(&api, page, "777", &labels, true)
+            .await
+            .unwrap();
+        assert!(
+            yaml.contains("Removed 1 label(s) from blog post 777."),
+            "{yaml}"
+        );
+    }
+
+    /// A folder or other content is refused by every label tool, naming it,
+    /// with nothing changed.
+    #[tokio::test]
+    async fn the_label_tools_refuse_a_folder() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_read_as_other_content(&server, "777", "folder").await;
+        let api = phase2d_mock_api(&server);
+        let labels = ["news".to_string()];
+        for blog in [false, true] {
+            let asked = ConfluenceContentType::from_blog_flag(blog);
+            let expected = format!(
+                "777 is a folder, not a {}: jiraiya labels only pages and blog posts \
+                 (`confluence_folder_get` shows a folder)",
+                if blog {
+                    "blog post"
+                } else {
+                    "page or blog post"
+                }
+            );
+            for (tool, result) in [
+                ("list", list_labels_yaml(&api, asked, "777", 0).await),
+                ("add", add_labels_result(&api, asked, "777", &labels).await),
+                (
+                    "remove",
+                    remove_labels_result(&api, asked, "777", &labels, true).await,
+                ),
+            ] {
+                assert_eq!(result.unwrap_err().to_string(), expected, "{tool} {blog}");
+            }
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
