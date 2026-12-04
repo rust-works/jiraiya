@@ -1117,6 +1117,9 @@ async fn download_page_attachments(
 ) -> usize {
     // The title as the progress lines show it.
     let shown = terminal::line(title);
+    // Pages download side by side, so each line about an attachment says whose
+    // it is.
+    let owner = format!("of {id} - {shown}");
     let attachments = match drain_attachments(api, content_type, id).await {
         Ok(list) => list,
         Err(e) => {
@@ -1136,7 +1139,7 @@ async fn download_page_attachments(
 
     let att_dir = dir.join("attachments");
     if let Err(e) = tokio::fs::create_dir_all(&att_dir).await {
-        safe_eprintln!("  WARNING: failed to create attachments dir for {id}: {e}");
+        safe_eprintln!("  WARNING: failed to create the attachments dir {owner}: {e}");
         return attachments.len();
     }
 
@@ -1167,7 +1170,7 @@ async fn download_page_attachments(
             Ok(bytes) => bytes,
             Err(e) => {
                 safe_eprintln!(
-                    "  WARNING: failed to download attachment {}: {e}",
+                    "  WARNING: failed to download attachment {} ({owner}): {e}",
                     terminal::line(&att.title)
                 );
                 failures += 1;
@@ -1190,7 +1193,7 @@ async fn download_page_attachments(
                 }
                 Err(e) => {
                     safe_eprintln!(
-                        "  WARNING: failed to back up attachment {}: {e:#}",
+                        "  WARNING: failed to back up attachment {} ({owner}): {e:#}",
                         terminal::line(&att.title)
                     );
                     failures += 1;
@@ -1202,17 +1205,13 @@ async fn download_page_attachments(
         }
         let entry = match replace_file(&dest, &bytes) {
             Ok(()) => {
-                safe_eprintln!(
-                    "    Attachment: {} - {}",
-                    att.id,
-                    terminal::line(&att.title)
-                );
+                safe_eprintln!("{}", attachment_line(att, &owner));
                 written.push(dest.clone());
                 log("attachment", String::new())
             }
             Err(e) => {
                 safe_eprintln!(
-                    "  WARNING: failed to write attachment {}: {e}",
+                    "  WARNING: failed to write attachment {} ({owner}): {e}",
                     terminal::line(&att.title)
                 );
                 failures += 1;
@@ -1222,6 +1221,16 @@ async fn download_page_attachments(
         log_entries.lock().await.push(entry);
     }
     failures
+}
+
+/// The progress line for a saved attachment. `owner` names the page or blog
+/// post it is of.
+fn attachment_line(attachment: &ConfluenceAttachment, owner: &str) -> String {
+    format!(
+        "    Attachment: {} - {} ({owner})",
+        attachment.id,
+        terminal::line(&attachment.title)
+    )
 }
 
 /// Where under the backup directory the copy of `file` goes: its path below the
@@ -2308,6 +2317,26 @@ mod tests {
         );
         assert!(temp.path().join("12345-root-page/index.md").exists());
         assert!(!temp.path().join("12345-root-page/attachments").exists());
+    }
+
+    /// Pages download side by side, so each line about an attachment names its
+    /// page (rust-works/jiraiya#505).
+    #[test]
+    fn an_attachment_line_names_its_page() {
+        let attachment: ConfluenceAttachment = ConfluenceAttachment {
+            id: "att-1".to_string(),
+            title: "a\u{1b}\n.txt".to_string(),
+            media_type: None,
+            file_size: None,
+            download_url: None,
+            version: None,
+            page_id: None,
+            file_id: None,
+        };
+        assert_eq!(
+            attachment_line(&attachment, "of 12345 - Root Page"),
+            "    Attachment: att-1 - a .txt (of 12345 - Root Page)"
+        );
     }
 
     // ── download_page_attachments / drain_attachments edge paths ───
