@@ -440,8 +440,8 @@ pub fn external_inline_media_warning(doc: &AdfDocument) -> Option<String> {
 /// Confluence keeps a `mediaSingle` for an image or a video. One holding any
 /// other file it stores as a file card, saying the write succeeded: a
 /// `mediaGroup`, without its layout, width or caption, or, on a page whose
-/// node has a link, a `mediaInline` with that link; a comment drops the link
-/// (rust-works/jiraiya#724). Only a `__fileMimeType`, which Confluence adds to
+/// node has a link, a `mediaInline` with that link and no border; a comment
+/// drops the link (rust-works/jiraiya#724). Only a `__fileMimeType`, which Confluence adds to
 /// the ADF of media it returns and JFM does not carry, says what a file is, so
 /// one without it is not reported.
 pub fn file_media_single_warning(doc: &AdfDocument, write: LinkWrite) -> Option<String> {
@@ -467,7 +467,7 @@ pub fn file_media_single_warning(doc: &AdfDocument, write: LinkWrite) -> Option<
     let lost = if write == LinkWrite::Comment {
         "layout, width, caption or link"
     } else {
-        "layout, width or caption"
+        "layout, width or caption, nor, if it has a link, a border"
     };
     Some(format!(
         "Confluence keeps a `mediaSingle` only for an image or a video, so {counted} holding \
@@ -1601,7 +1601,7 @@ mod tests {
         assert_eq!(inline_file_border_warning(&doc, LinkWrite::Update), None);
     }
 
-    /// An inline file with a `link` and one without, each the file ID `id`.
+    /// An inline file of file ID `id` with a `link`.
     fn linked_file(id: &str) -> serde_json::Value {
         serde_json::json!({"type": "mediaInline", "attrs": {"id": id, "collection": "c"},
             "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}]})
@@ -1806,7 +1806,9 @@ mod tests {
         for write in [LinkWrite::Create, LinkWrite::Update] {
             assert_eq!(
                 body_warnings(&doc, write),
-                [warning("layout, width or caption")],
+                [warning(
+                    "layout, width or caption, nor, if it has a link, a border"
+                )],
                 "{write:?}"
             );
         }
