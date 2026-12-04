@@ -5571,7 +5571,7 @@ mod tests {
             );
             assert_eq!(planned.fields.len(), usize::from(sent.is_some()));
             let warned = read_only_warning("Notes (customfield_4)");
-            assert_eq!(planned.warnings, [warned.clone()]);
+            assert_eq!(planned.warnings, std::slice::from_ref(&warned));
             assert_eq!(planned.not_applied, [warned]);
         }
         // A field of a team-managed project is not told apart from the
