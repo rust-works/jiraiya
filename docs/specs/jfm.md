@@ -780,7 +780,12 @@ is still detached.
 `jira read --fields "Due date,customfield_10016"` adds the listed fields to the
 document, and `--all-fields` adds every field that has a value. Rich-text values
 become sections after the description; the rest go in `custom_fields:`, keyed by
-field name, or by ID when several fields share a name. An option reads as its
+field name, or by ID when several fields share a name: two the issue holds, or a
+custom field whose name the site gives another field in the same place (another
+field of the whole site, or of the same team-managed project), whether or not
+the issue holds it. Keyed by name, a create from the document could put the
+value into that other field. To tell, such a read also reads the site's field
+list; when it cannot, it warns and keys by name. An option reads as its
 value, a user as their display name and account ID (below), an issue (an
 issue-link field) as its key, and each component or version in a list as its
 name (below). The parent is always read, as the `parent` frontmatter key, and
@@ -1129,7 +1134,24 @@ parent`). Other epics of another project are left to Jira. A parent the issue
 already has is not checked. The write itself leaves this to Jira, which refuses
 it without changing anything.
 `instance` is compared as for a
-[Confluence write](#writing-a-confluence-document-back). A changed
+[Confluence write](#writing-a-confluence-document-back).
+
+A write does not put a custom field's value into another field that shares its
+name or ID:
+
+- A body section whose tagged field is not on the edit screen is not written to
+  the screen's field of that name: when the issue holds a value under the tagged
+  ID, and also when it holds none (the field was cleared since the read, or the
+  section was added by hand) if the two are both fields of the whole site or
+  both of one team-managed project.
+- A `custom_fields:` entry keyed by name is not written to the screen's field of
+  that name when the issue holds the name's value only in a field the screen
+  lacks. Key the entry by the screen field's ID to set that one.
+- In a document without a `key` whose `instance` is another site, custom field
+  IDs are read as on a [create](#creating-from-frontmatter): a value given only
+  by an ID is not written.
+
+Each is reported with a warning. A changed
 `custom_fields` value for a field that is not on the edit screen, or whose type a
 document cannot express (comments, worklogs, attachments, issue links, the
 assignee or reporter under `custom_fields:`, time tracking and similar), is
@@ -1230,9 +1252,21 @@ A body section is for the field whose ID its tag gives. When the create screen
 lacks that field but has another of the tag's name, and the two are both fields
 of the whole site or both of one team-managed project, the section is skipped
 with a warning rather than put into the other. The name alone finds the field
-when the tag's ID is no field of the site, when the document's `instance` is
-another site, and between a team-managed project's field and one outside that
-project, as when an issue is copied into another team-managed project.
+when the tag's ID is no field of the site, and between a team-managed project's
+field and one outside that project, as when an issue is copied into another
+team-managed project.
+
+A custom field ID names a field of one site only. In a document whose
+`instance` is another site, a section's tagged ID counts only when the screen's
+field of that ID has the tag's name; otherwise the name alone finds the field. A
+`custom_fields:` entry keyed only by a custom field ID, or a section with no
+name but the ID, is skipped with a warning: remove the `instance` line if the
+IDs are this site's. A system field such as `duedate` has the same ID
+everywhere. A document without an `instance` is taken as this site's.
+
+`jira clone` also knows which field each `custom_fields:` entry was read from,
+though its name is the key. It copies the value into that field when the create
+screen has it, and applies the rule for sections above when it does not.
 
 `--set-field` values (and the `custom_fields` parameter without a document) are
 explicit: they must apply, and take precedence over the document, as on a write.
