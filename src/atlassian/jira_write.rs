@@ -22,7 +22,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::same_document;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
-use crate::atlassian::convert::adf_to_markdown;
+use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use crate::atlassian::custom_fields::{
     accepts_document_value, flow_collection, list_items, mapping_text, name_or_id_text,
     number_from_text, on_edit_screen, resolve_custom_fields, user_list_elements,
@@ -37,6 +37,7 @@ use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_types::{
     AssignableScope, EditMeta, FieldSelection, JiraIssue, JiraUserSearchResult,
 };
+use crate::atlassian::warnings;
 
 /// Frontmatter keys a `type: jira` document may carry.
 pub(crate) const FRONTMATTER_KEYS: [&str; 15] = [
@@ -238,6 +239,12 @@ pub struct FieldPlan {
     pub changes: BTreeMap<String, FieldChange>,
     /// Requested changes that will not be applied.
     pub warnings: Vec<String>,
+    /// What the write leaves out of what the document asks for: those of
+    /// [`Self::warnings`] that decline a value, and what converting a custom
+    /// field value warns about that converting the held value does not. A
+    /// warning that only informs is not here. `jira edit` keeps its document
+    /// when this is not empty (issue rust-works/jiraiya#616).
+    pub not_applied: Vec<String>,
     /// What the write does to the description, which travels apart from
     /// [`Self::fields`]. Set by [`Self::set_description`].
     pub description: DescriptionEffect,
@@ -284,9 +291,16 @@ impl FieldPlan {
             .map(|(_, change)| change)
     }
 
+    /// Warns that a value the document asks for is not applied, for the
+    /// reason `warning` gives.
+    fn decline(&mut self, warning: String) {
+        self.not_applied.push(warning.clone());
+        self.warnings.push(warning);
+    }
+
     /// Notes that a document value lost to an explicit flag or parameter.
     fn overridden(&mut self, name: &str) {
-        self.warnings.push(overridden_warning(name));
+        self.decline(overridden_warning(name));
     }
 }
 
@@ -430,7 +444,7 @@ async fn plan_standard_fields(
 
     if wanted.summary != current.summary {
         if wanted.summary.trim().is_empty() {
-            plan.warnings.push(format!(
+            plan.decline(format!(
                 "`summary` cannot be empty; kept {}",
                 preview_str(&current.summary)
             ));
@@ -463,7 +477,7 @@ async fn plan_standard_fields(
             continue;
         }
         if requested.is_empty() {
-            plan.warnings.push(format!(
+            plan.decline(format!(
                 "`{name}` cannot be cleared from a document; kept {}",
                 preview_str(existing)
             ));
@@ -497,8 +511,8 @@ async fn plan_standard_fields(
 
     if let Some(status) = wanted.status.as_deref().filter(|s| !s.trim().is_empty()) {
         let existing = current.status.as_deref().unwrap_or_default();
-        if !status.trim().eq_ignore_ascii_case(existing) {
-            plan.warnings.push(format!(
+        if !status.trim().eq_ignore_ascii_case(existing.trim()) {
+            plan.decline(format!(
                 "`status` is read-only here and stays {}; use `jira transition` (MCP: \
                  `jira_transition`) to move the issue to {}",
                 preview_optional(existing),
@@ -510,7 +524,7 @@ async fn plan_standard_fields(
     if let Some(project) = wanted.project.as_deref().filter(|p| !p.trim().is_empty()) {
         let existing = current.key.rsplit_once('-').map_or("", |(p, _)| p);
         if !project.trim().eq_ignore_ascii_case(existing) {
-            plan.warnings.push(format!(
+            plan.decline(format!(
                 "`project` is read-only here; a write cannot move {} to project {}",
                 current.key,
                 preview_str(project)
@@ -548,9 +562,9 @@ async fn plan_parent(
         None => editmeta.insert(client.get_editmeta(key).await?),
     };
     match editmeta.fields.get("parent") {
-        None => plan.warnings.push(read_only_warning("parent")),
+        None => plan.decline(read_only_warning("parent")),
         Some(field) if requested.is_empty() && field.required => {
-            plan.warnings.push(format!(
+            plan.decline(format!(
                 "`parent` is required on {key}'s edit screen (as a sub-task's is) and cannot \
                  be removed; kept {}",
                 preview_str(existing)
@@ -619,7 +633,7 @@ async fn check_named_fields(
             None => {
                 plan.fields.remove("issuetype");
                 plan.changes.remove("issuetype");
-                plan.warnings.push(read_only_warning("issue_type"));
+                plan.decline(read_only_warning("issue_type"));
             }
             // Nothing to check against.
             Some(field) if field.allowed_values.is_empty() => {}
@@ -776,7 +790,7 @@ async fn plan_reporter(
     let wanted = &document.frontmatter;
     let name = wanted.reporter.as_deref().unwrap_or_default().trim();
     let existing = current.reporter.as_deref().unwrap_or_default();
-    let name_changed = !name.is_empty() && name != existing;
+    let name_changed = !name.is_empty() && name != existing.trim();
     let id = wanted
         .reporter_account_id
         .as_deref()
@@ -822,7 +836,7 @@ async fn plan_reporter(
             preview_str(id),
         );
     } else if name_changed {
-        plan.warnings.push(format!(
+        plan.decline(format!(
             "`reporter` is not looked up by name, so the reporter stays {}; give the new \
              reporter's account ID in `reporter_account_id` (find it with `jira user search`, \
              MCP: `jira_user_search`)",
@@ -1060,7 +1074,7 @@ async fn plan_custom_fields(
     for (name, value, existing) in scalars {
         let ids = matching_ids(editmeta, name);
         if ids.is_empty() && !existing.is_empty() {
-            plan.warnings.push(read_only_warning(name));
+            plan.decline(read_only_warning(name));
             continue;
         }
         if let [id] = ids.as_slice() {
@@ -1075,7 +1089,7 @@ async fn plan_custom_fields(
         if let [id] = ids.as_slice() {
             if let Some(field) = editmeta.fields.get(*id) {
                 if !accepts_document_value(field) {
-                    plan.warnings.push(format!(
+                    plan.decline(format!(
                         "`{name}` cannot be written from a document (field type `{}`); the \
                          document's value was skipped",
                         field.schema.kind
@@ -1103,12 +1117,15 @@ async fn plan_custom_fields(
             (id.to_string(), empty)
         } else {
             let one = BTreeMap::from([(name.clone(), value.clone())]);
-            match resolve_custom_fields(&one, &[], editmeta) {
+            let (resolved, warned) =
+                warnings::observe(|| resolve_custom_fields(&one, &[], editmeta));
+            plan.not_applied.extend(newly_warned(warned, &existing));
+            match resolved {
                 Ok(resolved) => single(resolved, name)?,
                 // A user named without an account ID, as a document read
                 // before account IDs were given has them, is not looked up.
                 Err(err) if err.downcast_ref::<UserWithoutAccountId>().is_some() => {
-                    plan.warnings.push(user_without_account_id_warning(name));
+                    plan.decline(user_without_account_id_warning(name));
                     continue;
                 }
                 Err(err) => return Err(on_edit_screen(err)),
@@ -1137,14 +1154,13 @@ async fn plan_custom_fields(
             && (editmeta.fields.contains_key(&section.id)
                 || !matching_ids(editmeta, &section.name).is_empty());
         if !known_to_editmeta && !existing.is_empty() {
-            plan.warnings.push(read_only_warning(&section.name));
+            plan.decline(read_only_warning(&section.name));
             continue;
         }
         let one = std::slice::from_ref(section);
-        let (id, payload) = single(
-            resolve_custom_fields(&BTreeMap::new(), one, editmeta).map_err(on_edit_screen)?,
-            &section.name,
-        )?;
+        let (resolved, warned) =
+            warnings::observe(|| resolve_custom_fields(&BTreeMap::new(), one, editmeta));
+        let (id, payload) = single(resolved.map_err(on_edit_screen)?, &section.name)?;
         if id == "description" {
             bail!(
                 "The body section for `{}` is the description; put that text in the document \
@@ -1156,6 +1172,7 @@ async fn plan_custom_fields(
             plan.overridden(&section.name);
             continue;
         }
+        plan.not_applied.extend(newly_warned(warned, &existing));
         plan.set(
             &id,
             &section.name,
@@ -1166,6 +1183,33 @@ async fn plan_custom_fields(
     }
 
     Ok(())
+}
+
+/// Those of `warned`, the warnings of converting a document's value for a
+/// field, that converting what the field holds, as a read renders it, does not
+/// give: what the write drops of what has been written since.
+fn newly_warned(mut warned: Vec<String>, held: &[serde_json::Value]) -> Vec<String> {
+    if warned.is_empty() {
+        return warned;
+    }
+    // Only what the document says is being written, so nothing is said here.
+    let ((), shown) = warnings::probe(|| {
+        for markdown in held.iter().filter_map(rich_text_markdown) {
+            // Only its warnings are wanted.
+            let _ = markdown_to_adf(&markdown);
+        }
+    });
+    warned.retain(|warning| !shown.contains(warning));
+    warned
+}
+
+/// The markdown a read gives for `value`, if it is rich text.
+fn rich_text_markdown(value: &serde_json::Value) -> Option<String> {
+    if !is_adf_document(value) {
+        return None;
+    }
+    let document: AdfDocument = serde_json::from_value(value.clone()).ok()?;
+    warnings::discard(|| adf_to_markdown(&document)).ok()
 }
 
 /// Whether the issue holds a value under the section's own ID, a field the
@@ -1671,6 +1715,63 @@ mod tests {
             &mut None,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_declined_value_is_recorded_as_not_applied() {
+        // Issue rust-works/jiraiya#616. The issue is not on another site, so
+        // every warning here declines something.
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document(
+            "key: PROJ-1\nsummary: ''\nstatus: Done\nproject: OTHER\nreporter: Someone Else\n\
+             parent: PROJ-2\ncustom_fields:\n  Created: '2026-02-02'\n",
+            "Body\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(plan.warnings.len(), 6, "{:?}", plan.warnings);
+        assert_eq!(plan.not_applied, plan.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_warning_that_only_informs_is_not_recorded_as_not_applied() {
+        // Another site without a `key`, and names not looked up because their
+        // account IDs changed too.
+        let server = MockServer::start().await;
+        mount_reporter_editmeta(&server).await;
+        let doc = JiraDocument::parse(&format!(
+            "---\ntype: jira\ninstance: https://other.example.com\nsummary: Old summary\n\
+             assignee: Bob\nassignee_account_id: {BOB_ID}\nreporter: Bob\n\
+             reporter_account_id: {BOB_ID}\n---\n\nBody\n"
+        ))
+        .unwrap();
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(plan.warnings.len(), 3, "{:?}", plan.warnings);
+        assert!(plan.not_applied.is_empty(), "{:?}", plan.not_applied);
+    }
+
+    #[test]
+    fn only_a_warning_the_held_value_does_not_give_is_new_to_a_field() {
+        let titled = "![a](https://example.com/a.png \"one\")\n";
+        let warned = warnings::probe(|| markdown_to_adf(titled)).1;
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        // What the held value reads as no longer has the title ADF dropped,
+        // and a value that is not rich text gives nothing.
+        let image = warnings::discard(|| markdown_to_adf(titled)).unwrap();
+        let held = [serde_json::to_value(image).unwrap(), serde_json::json!(8.0)];
+        let ((), reported) = warnings::collect_sync(|| {
+            assert_eq!(newly_warned(warned.clone(), &held), warned);
+            assert!(newly_warned(Vec::new(), &held).is_empty());
+        });
+        assert!(reported.is_empty(), "{reported:?}");
+        // One the held value's own markdown gives is not new.
+        let linked = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "table", "content": [{"type": "tableRow", "content": []}]}]});
+        let shown = rich_text_markdown(&linked).unwrap();
+        let again = warnings::probe(|| markdown_to_adf(&shown)).1;
+        assert!(!again.is_empty(), "{shown:?}");
+        assert!(newly_warned(again, &[linked]).is_empty());
     }
 
     #[tokio::test]

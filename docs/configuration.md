@@ -422,16 +422,23 @@ request the server rejects), the error is shown and the menu returns, so the
 file can be edited and accepted again. After a Confluence version conflict,
 accepting again cannot succeed: quit and start a new edit.
 
-The file is deleted once its content has been applied, when you quit without a
-failed change, and when there is nothing to apply: nothing was edited, or the
-edit only respells the document. An edit that would send nothing but whose
-conversion warns about something typed, such as an image title, which ADF has
-no place for, counts as a change that cannot be applied, as does one Confluence
-accepts without making a new version. The file is kept, and its path printed,
-if
-you leave after a change failed or if input ends while it holds unapplied
-edits; in both cases the command exits with an error. End of input never
-applies anything.
+The file is deleted once all of its content has been applied, when you quit
+without a failed change, and when there is nothing to apply: nothing was edited,
+or the edit only respells the document. The file is kept, and its path printed,
+if you leave after a change failed or if input ends while it holds unapplied
+edits; in both cases the command exits with an error. End of input never applies
+anything.
+
+Part of an edit may not be applied although the document is valid: text that
+conversion drops (such as an image title, which ADF has no place for) or a link
+that Confluence will change, and a value that is declined (such as an emptied
+title or summary, or a changed read-only field). The warning says which. If
+nothing else is left to send, this counts as a change that cannot be applied, as
+does one Confluence accepts without making a new version. If the rest is
+written, the command ends there instead of returning to the menu: it keeps the
+file, says what is missing and exits with an error, so that you can run `edit`
+again and copy it over. [Writing a document back](specs/jfm.md#writing-a-jira-document-back)
+has the details.
 
 ## Request log
 

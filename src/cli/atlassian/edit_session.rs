@@ -2,8 +2,8 @@
 //! temporary file and the accept/show/edit/quit menu over it.
 //!
 //! The file holds work that exists nowhere else, so it is deleted only once
-//! that work is applied or deliberately discarded. Every other way out of a
-//! session leaves it on disk and says where it is.
+//! all of that work is applied, or it is deliberately discarded. Every other
+//! way out of a session leaves it on disk and says where it is.
 
 use std::fs;
 use std::future::Future;
@@ -22,6 +22,27 @@ pub(crate) type ReadLine<'a> = dyn FnMut(&mut String) -> io::Result<usize> + Sen
 
 /// Opens the user's editor on a file.
 pub(crate) type OpenEditor<'a> = dyn FnMut(&Path) -> Result<()> + Send + 'a;
+
+/// What became of a change that did not fail to apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Applied {
+    /// There is nothing left to apply, so the document is no longer needed.
+    Whole,
+    /// It was written without these parts of it, each said in the words of
+    /// the warning that reported it.
+    InPart(Vec<String>),
+}
+
+impl Applied {
+    /// A change that was written without `missing`.
+    pub(crate) fn without(missing: Vec<String>) -> Self {
+        if missing.is_empty() {
+            Self::Whole
+        } else {
+            Self::InPart(missing)
+        }
+    }
+}
 
 /// How the user left the menu without a change to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +169,17 @@ impl EditSession {
         }
     }
 
+    /// The failure that ends a session whose accepted change was written
+    /// without `missing`, keeping the file, which alone holds that.
+    fn applied_in_part(&self, missing: &[String]) -> anyhow::Error {
+        anyhow!(
+            "Only part of the edit was applied: {}. The edited document is kept in {}: to add \
+             what is missing, run `edit` again and copy it from there",
+            missing.join("; "),
+            self.file.display()
+        )
+    }
+
     /// Ends a session the user left without applying anything, keeping the file
     /// if it holds work that would otherwise be lost.
     fn leave(self, departure: Departure) -> Result<()> {
@@ -187,7 +219,8 @@ impl EditSession {
 
 /// Lets the user edit `original`, and applies the result with `apply` until it
 /// succeeds or the user leaves. A change that fails to apply is reported and
-/// the menu shown again; leaving after that is an error.
+/// the menu shown again; leaving after that is an error. So is a change that is
+/// applied only in part, which ends the session at once and keeps the file.
 pub(crate) async fn edit_and_apply<F, Fut>(
     id: &str,
     original: String,
@@ -197,7 +230,7 @@ pub(crate) async fn edit_and_apply<F, Fut>(
 ) -> Result<()>
 where
     F: FnMut(String) -> Fut + Send,
-    Fut: Future<Output = Result<()>> + Send,
+    Fut: Future<Output = Result<Applied>> + Send,
 {
     let mut session = EditSession::create(id, original)?;
     loop {
@@ -206,10 +239,13 @@ where
             .with_context(|| format!("The document is kept in {}", session.file.display()))?;
         match choice {
             Choice::Accept(content) => match apply(content).await {
-                Ok(()) => {
+                Ok(Applied::Whole) => {
                     session.discard();
                     return Ok(());
                 }
+                // The menu is not shown again: the session is tied to the
+                // content as it was before this write.
+                Ok(Applied::InPart(missing)) => return Err(session.applied_in_part(&missing)),
                 Err(err) => session.reject(&err),
             },
             Choice::Leave(departure) => return session.leave(departure),
@@ -246,7 +282,7 @@ mod tests {
     /// Runs a session over [`ORIGINAL`] answering the menu with `input`. Each
     /// use of the editor writes the next of `edits`; `apply` fails for as long
     /// as `outcomes` says to.
-    async fn drive(input: &str, edits: &[&str], outcomes: &[Result<(), &str>]) -> Run {
+    async fn drive(input: &str, edits: &[&str], outcomes: &[Result<Applied, &str>]) -> Run {
         let mut input = input.as_bytes();
         let mut edits = edits.iter();
         let file = Mutex::new(PathBuf::new());
@@ -267,6 +303,7 @@ mod tests {
                 let outcome = outcomes
                     .next()
                     .expect("an apply outcome")
+                    .clone()
                     .map_err(str::to_string);
                 async move { outcome.map_err(|message| anyhow!(message)) }
             },
@@ -282,7 +319,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_applied_change_deletes_the_file() {
-        let run = drive("e\na\n", &["changed\n"], &[Ok(())]).await;
+        let run = drive("e\na\n", &["changed\n"], &[Ok(Applied::Whole)]).await;
         run.result.as_ref().unwrap();
         assert_eq!(run.applied, ["changed\n"]);
         assert_eq!(run.kept(), None);
@@ -293,7 +330,7 @@ mod tests {
         let run = drive(
             "e\na\ne\na\n",
             &["bad\n", "good\n"],
-            &[Err("invalid"), Ok(())],
+            &[Err("invalid"), Ok(Applied::Whole)],
         )
         .await;
         run.result.as_ref().unwrap();
@@ -313,6 +350,42 @@ mod tests {
             );
             assert_eq!(run.kept().as_deref(), Some("bad\n"), "{input:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_change_applied_in_part_keeps_the_file_and_fails_at_once() {
+        // Issue rust-works/jiraiya#616. The answers left over are not read:
+        // the session ends with the write.
+        for outcomes in [
+            vec![Ok(Applied::InPart(vec!["a".to_string(), "b".to_string()]))],
+            vec![
+                Err("invalid"),
+                Ok(Applied::InPart(vec!["a".to_string(), "b".to_string()])),
+            ],
+        ] {
+            let input = "e\na\n".repeat(outcomes.len()) + "q\n";
+            let run = drive(&input, &["changed\n", "changed\n"], &outcomes).await;
+            let message = run.result.as_ref().unwrap_err().to_string();
+            assert_eq!(
+                message,
+                format!(
+                    "Only part of the edit was applied: a; b. The edited document is kept in {}: \
+                     to add what is missing, run `edit` again and copy it from there",
+                    run.file.display()
+                )
+            );
+            assert_eq!(run.applied.len(), outcomes.len());
+            assert_eq!(run.kept().as_deref(), Some("changed\n"));
+        }
+    }
+
+    #[test]
+    fn a_change_without_anything_missing_is_applied_whole() {
+        assert_eq!(Applied::without(Vec::new()), Applied::Whole);
+        assert_eq!(
+            Applied::without(vec!["a".to_string()]),
+            Applied::InPart(vec!["a".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -374,7 +447,7 @@ mod tests {
             },
             |content| {
                 applied.lock().unwrap().push(content);
-                async { Ok(()) }
+                async { Ok(Applied::Whole) }
             },
         )
         .await
@@ -390,7 +463,7 @@ mod tests {
             ORIGINAL.to_string(),
             &mut |line| io::BufRead::read_line(&mut input, line),
             &mut |_| Err(anyhow!("no editor")),
-            |_| async { Ok(()) },
+            |_| async { Ok(Applied::Whole) },
         )
         .await
         .unwrap();
@@ -418,7 +491,7 @@ mod tests {
                 fs::write(path, "changed\n")?;
                 Ok(())
             },
-            |_| async { Ok(()) },
+            |_| async { Ok(Applied::Whole) },
         )
         .await
         .unwrap_err();

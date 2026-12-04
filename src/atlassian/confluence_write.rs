@@ -269,6 +269,12 @@ pub struct PageWritePlan {
     /// What the document asked for that will not be applied.
     pub warnings: Vec<String>,
 
+    /// Those of [`Self::warnings`] that decline something the document asks
+    /// for, rather than inform. `confluence edit` keeps its document when
+    /// there are any (issue rust-works/jiraiya#616). What Confluence will
+    /// change in a link is for [`link_warnings`] to say.
+    pub not_applied: Vec<String>,
+
     /// Whether the write would leave the title and body as they are, so that
     /// there is nothing to send. The body is compared as ADF, setting aside
     /// what Confluence keeps for itself.
@@ -369,6 +375,7 @@ pub fn plan_page_write(
         base_version,
         current_title: current.title.clone(),
         warnings: Vec::new(),
+        not_applied: Vec::new(),
         unchanged: false,
     };
     plan.warnings
@@ -407,9 +414,15 @@ pub fn plan_page_write(
         Some(_) => {}
         // A document with no `title` line leaves the title alone.
         None if content.omits_title() => {}
-        None => plan
-            .warnings
-            .push("the document's title is empty; the current title is kept".to_string()),
+        None => {
+            let warning = "the document's title is empty; the current title is kept".to_string();
+            // A title that was empty to begin with, as a draft's may be, was
+            // not asked to change.
+            if !current.title.trim().is_empty() {
+                plan.not_applied.push(warning.clone());
+            }
+            plan.warnings.push(warning);
+        }
     }
     plan.unchanged = unchanged(&plan, content, current);
 
@@ -844,6 +857,17 @@ mod tests {
         .unwrap();
         assert_eq!(plan.title, None);
         assert!(plan.warnings[0].contains("title is empty"));
+        // Issue rust-works/jiraiya#616: the document asked for it.
+        assert_eq!(plan.not_applied, plan.warnings);
+    }
+
+    #[test]
+    fn an_empty_title_of_content_without_one_declines_nothing() {
+        let mut target = page();
+        target.title = String::new();
+        let plan = plan_on(&content("title: Old Title", "title: ''"), &target);
+        assert!(plan.warnings[0].contains("title is empty"));
+        assert!(plan.not_applied.is_empty(), "{:?}", plan.not_applied);
     }
 
     #[test]

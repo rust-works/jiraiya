@@ -605,7 +605,7 @@ jiraiya jira edit PROJ-123
 Fetches the issue, opens it in your editor and offers to accept, show, edit or
 quit. Only what you changed is sent: respelling the description's markdown is
 not a change. See [editor](configuration.md#editor) for the editor variables and
-what happens to the file when a change fails.
+what happens to the file when a change fails or is applied only in part.
 
 ### Searching
 
