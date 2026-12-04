@@ -6,7 +6,6 @@
 //! single implementation.
 
 use super::truncate::{build_record_result, build_truncated_result, whole_document_result};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -61,7 +60,7 @@ use crate::cli::atlassian::confluence::comment::{
     replies_left_out, reply_headline, reply_notes, CommentKindFilter,
 };
 use crate::cli::atlassian::confluence::download::{
-    run_download_until, DownloadCancelled, DownloadParams, ManifestEntry, OnConflict,
+    run_download_until, DownloadCancelled, DownloadParams, Downloaded, OldCopy, OnConflict,
 };
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
@@ -1278,6 +1277,9 @@ struct DownloadSummary {
     output_dir: String,
     page_count: usize,
     pages: Vec<DownloadSummaryEntry>,
+    /// What became of the old files of pages put in another directory.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    old_copies: Vec<OldCopy>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1463,11 +1465,9 @@ fn serialize_search_results(
 }
 
 /// Build the download summary from the pages `run_download` reports.
-fn build_download_summary(
-    output_dir: &std::path::Path,
-    downloaded: BTreeMap<String, ManifestEntry>,
-) -> Result<String> {
+fn build_download_summary(output_dir: &std::path::Path, downloaded: Downloaded) -> Result<String> {
     let pages: Vec<DownloadSummaryEntry> = downloaded
+        .pages
         .into_iter()
         .map(|(id, entry)| DownloadSummaryEntry {
             id,
@@ -1480,6 +1480,7 @@ fn build_download_summary(
         output_dir: output_dir.to_string_lossy().to_string(),
         page_count: pages.len(),
         pages,
+        old_copies: downloaded.old_copies,
     };
     serde_norway::to_string(&summary).context("Failed to serialize download summary")
 }
@@ -3337,7 +3338,10 @@ impl JiraiyaServer {
                        Either `id` (root page or folder) or `space` (space key) must be \
                        provided. With `blog: true`, `id` is a blog post's, downloaded on its own \
                        with its attachments if asked. Existing files are backed up before being replaced; see \
-                       `on_conflict`. \
+                       `on_conflict`. The old files of a page renamed or moved since an \
+                       earlier download into the directory are moved under its `.backups/` \
+                       (`skip` leaves them); `old_copies` in the result says what became of \
+                       them. \
                        Set `include_attachments: true` to also fetch each page's attachment \
                        binaries into an `attachments/` subdirectory beside its content file. \
                        Pages inside folders are included. Fails if any page could not be \
@@ -5754,7 +5758,9 @@ async fn run_confluence_download(
 )]
 mod tests {
     use super::*;
+    use crate::cli::atlassian::confluence::download::ManifestEntry;
     use crate::mcp::warnings_yaml::parse_with_warnings;
+    use std::collections::BTreeMap;
 
     /// Writes `content` to page `id`, as `confluence_write` does, without
     /// detaching inline comments.
@@ -5958,8 +5964,9 @@ mod tests {
     #[test]
     fn build_download_summary_without_pages_is_empty() {
         let tmp = tempfile::tempdir().unwrap();
-        let yaml = build_download_summary(tmp.path(), BTreeMap::new()).unwrap();
+        let yaml = build_download_summary(tmp.path(), Downloaded::default()).unwrap();
         assert!(yaml.contains("page_count: 0"));
+        assert!(!yaml.contains("old_copies"), "{yaml}");
     }
 
     #[test]
@@ -5984,7 +5991,11 @@ mod tests {
             ("67890".to_string(), entry("Child", "67890-child/index.md")),
         ]);
 
-        let yaml = build_download_summary(tmp.path(), pages).unwrap();
+        let downloaded = Downloaded {
+            pages,
+            old_copies: Vec::new(),
+        };
+        let yaml = build_download_summary(tmp.path(), downloaded).unwrap();
         assert!(yaml.contains("page_count: 2"), "{yaml}");
         assert!(yaml.contains("Root Page"), "{yaml}");
         assert!(yaml.contains("Child"), "{yaml}");

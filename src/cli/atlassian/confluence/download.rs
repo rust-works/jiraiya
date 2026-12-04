@@ -1,6 +1,10 @@
 //! CLI command for recursively downloading Confluence page trees, and single
 //! blog posts.
 
+mod old_copies;
+
+pub use old_copies::OldCopy;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -94,6 +98,9 @@ pub struct DownloadCommand {
     pub include_attachments: bool,
 
     /// What to do when a page or attachment file already exists.
+    ///
+    /// The old files of a page renamed or moved since the last download are
+    /// moved under `.backups/`, or left where they are with `skip`.
     #[arg(long, value_enum, default_value_t = OnConflict::Backup)]
     pub on_conflict: OnConflict,
 }
@@ -267,12 +274,22 @@ impl std::fmt::Display for DownloadCancelled {
 
 impl std::error::Error for DownloadCancelled {}
 
-/// Recursively downloads a Confluence page tree, and returns the manifest
-/// entries of the pages this run found or put in place, by page ID.
-pub async fn run_download(
-    api: &Arc<ConfluenceApi>,
-    params: &DownloadParams,
-) -> Result<BTreeMap<String, ManifestEntry>> {
+/// What a finished download did.
+#[derive(Debug, Default)]
+pub struct Downloaded {
+    /// The manifest entries of the pages this run found or put in place, by
+    /// page ID.
+    pub pages: BTreeMap<String, ManifestEntry>,
+    /// The old copies of pages this run put in another directory.
+    pub old_copies: Vec<OldCopy>,
+}
+
+/// Recursively downloads a Confluence page tree.
+///
+/// A page that the manifest records in another directory, and that was renamed
+/// or moved on the site since, has its old files moved into the run's backup
+/// directory once the manifest is written ([`OldCopy`]).
+pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> Result<Downloaded> {
     run_download_until(api, params, &CancellationToken::new()).await
 }
 
@@ -286,13 +303,14 @@ pub async fn run_download(
 /// (A backup copy or directory creation already handed to `tokio::fs` runs on
 /// a blocking thread, and completes even so.) Once the walk has started,
 /// `manifest.json` and `download.log` are then written for the pages that
-/// finished, and the run fails with [`DownloadCancelled`]. Dropping the
+/// finished, the old copies of any of them that moved are seen to as at the end
+/// of a whole run, and the run fails with [`DownloadCancelled`]. Dropping the
 /// future also aborts the tasks, as they belong to its [`JoinSet`].
 pub async fn run_download_until(
     api: &Arc<ConfluenceApi>,
     params: &DownloadParams,
     cancel: &CancellationToken,
-) -> Result<BTreeMap<String, ManifestEntry>> {
+) -> Result<Downloaded> {
     // With no permits, no page would ever be fetched.
     if params.concurrency == 0 {
         anyhow::bail!("Invalid concurrency 0: it must be at least 1");
@@ -359,7 +377,7 @@ pub async fn run_download_until(
     };
     if roots.is_empty() {
         eprintln!("No pages to download.");
-        return Ok(BTreeMap::new());
+        return Ok(Downloaded::default());
     }
     for root in roots {
         let dir = params
@@ -480,15 +498,17 @@ pub async fn run_download_until(
         } else {
             if let Some(entry) = previous {
                 if entry.path != relative_path {
-                    // Page moved — download to new path (old path becomes orphan)
+                    // Download to the new path. The page need not have moved:
+                    // this run may be rooted elsewhere. The old files are seen
+                    // to once every page is in place.
                     safe_eprintln!(
-                        "  Moved: {} - {} (was: {})",
+                        "  New path: {} - {} (was: {})",
                         task.id,
                         terminal::line(&task.title),
                         terminal::line(&entry.path)
                     );
                     log_entries.lock().await.push(LogEntry {
-                        action: "moved".to_string(),
+                        action: "new-path".to_string(),
                         id: task.id.clone(),
                         path: relative_path.clone(),
                         detail: format!("was: {}", entry.path),
@@ -552,9 +572,22 @@ pub async fn run_download_until(
 
     // Write manifest
     let manifest = manifest_entries.lock().await.clone();
-    let manifest_error = save_manifest(&config, &params.output_dir, old_manifest, &manifest)
+    let manifest_error = save_manifest(&config, &params.output_dir, &old_manifest, &manifest)
         .await
         .err();
+
+    // Only a manifest that records the new paths lets the old files go.
+    let old_copies = if manifest_error.is_none() {
+        old_copies::retire_old_copies(&config, &old_manifest, &manifest).await
+    } else {
+        Vec::new()
+    };
+    for copy in &old_copies {
+        for line in copy.progress() {
+            safe_eprintln!("{line}");
+        }
+        log_entries.lock().await.push(old_copy_log_entry(copy));
+    }
 
     // Write log
     let entries = log_entries.lock().await;
@@ -614,7 +647,33 @@ pub async fn run_download_until(
         );
     }
 
-    Ok(manifest)
+    Ok(Downloaded {
+        pages: manifest,
+        old_copies,
+    })
+}
+
+/// The `download.log` entry for what became of a page's old copy.
+fn old_copy_log_entry(copy: &OldCopy) -> LogEntry {
+    let mut detail = Vec::new();
+    if let Some(moved_to) = &copy.moved_to {
+        detail.push(format!("to: {moved_to}"));
+        if !copy.left.is_empty() {
+            detail.push(format!("still there: {}", copy.left.join(", ")));
+        }
+    }
+    detail.extend(copy.reason.clone());
+    LogEntry {
+        action: if copy.moved_to.is_some() {
+            "old-moved"
+        } else {
+            "old-left"
+        }
+        .to_string(),
+        id: copy.id.clone(),
+        path: copy.path.clone(),
+        detail: detail.join("; "),
+    }
 }
 
 /// The record of downloaded pages in the output directory.
@@ -622,6 +681,9 @@ const MANIFEST_FILE: &str = "manifest.json";
 
 /// The metadata file beside each downloaded page.
 const META_FILE: &str = "meta.json";
+
+/// The directory beside a page's content file that holds its attachments.
+const ATTACHMENTS_DIR: &str = "attachments";
 
 /// How many unlisted items the final error describes.
 const MAX_REPORTED_PROBLEMS: usize = 5;
@@ -1137,7 +1199,7 @@ async fn download_page_attachments(
         return 0;
     }
 
-    let att_dir = dir.join("attachments");
+    let att_dir = dir.join(ATTACHMENTS_DIR);
     if let Err(e) = tokio::fs::create_dir_all(&att_dir).await {
         safe_eprintln!("  WARNING: failed to create the attachments dir {owner}: {e}");
         return attachments.len();
@@ -1336,7 +1398,7 @@ fn load_manifest(output_dir: &Path) -> BTreeMap<String, ManifestEntry> {
 async fn save_manifest(
     config: &DownloadConfig,
     output_dir: &Path,
-    previous: BTreeMap<String, ManifestEntry>,
+    previous: &BTreeMap<String, ManifestEntry>,
     entries: &BTreeMap<String, ManifestEntry>,
 ) -> Result<()> {
     // Nothing may have been written, as when a filter matches no page.
@@ -1352,8 +1414,9 @@ async fn save_manifest(
         );
     }
     let mut manifest: BTreeMap<String, ManifestEntry> = previous
-        .into_iter()
+        .iter()
         .filter(|(_, entry)| output_dir.join(&entry.path).is_file())
+        .map(|(id, entry)| (id.clone(), entry.clone()))
         .collect();
     manifest.extend(entries.clone());
     write_manifest(output_dir, &manifest)
@@ -2168,7 +2231,7 @@ mod tests {
     }
 
     /// Default parameters for tests — override the fields you care about.
-    fn base_params(output_dir: &Path, instance_url: String) -> DownloadParams {
+    pub(super) fn base_params(output_dir: &Path, instance_url: String) -> DownloadParams {
         DownloadParams {
             id: Some("12345".to_string()),
             blog: false,
@@ -2186,7 +2249,7 @@ mod tests {
         }
     }
 
-    fn build_arc_api(server: &wiremock::MockServer) -> Arc<ConfluenceApi> {
+    pub(super) fn build_arc_api(server: &wiremock::MockServer) -> Arc<ConfluenceApi> {
         let client =
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
                 .unwrap();
@@ -2590,7 +2653,7 @@ mod tests {
 
             let mut params = base_params(temp.path(), server.uri());
             params.resume = true;
-            let found = run_download(&api, &params).await.unwrap();
+            let found = run_download(&api, &params).await.unwrap().pages;
 
             assert_eq!(
                 std::fs::read_to_string(at("12345-root-page/index.md")).unwrap(),
@@ -2603,7 +2666,7 @@ mod tests {
                 log.contains("[skipped]  12345  12345-root-page/index.md  (resume)"),
                 "{separator}: {log}"
             );
-            assert!(!log.contains("[moved]"), "{separator}: {log}");
+            assert!(!log.contains("[new-path]"), "{separator}: {log}");
             // The rewritten manifest records `/`, for this run's page and an
             // earlier run's alike.
             let written: serde_json::Value =
@@ -2636,6 +2699,11 @@ mod tests {
         assert!(run_download(&api, &params).await.is_ok());
 
         assert!(temp.path().join("12345-root-page/index.md").exists());
+        let log = std::fs::read_to_string(temp.path().join("download.log")).unwrap();
+        assert!(
+            log.contains("[new-path]  12345  12345-root-page/index.md  (was: 12345-old-name/"),
+            "{log}"
+        );
     }
 
     #[tokio::test]
@@ -3138,7 +3206,7 @@ mod tests {
     // ── resume, manifest and existing files ────────────────────────
 
     /// Mocks one attachment on page `id`, whose content is `body`.
-    async fn mock_one_attachment(server: &wiremock::MockServer, id: &str, body: &str) {
+    pub(super) async fn mock_one_attachment(server: &wiremock::MockServer, id: &str, body: &str) {
         mock_attachment_list(
             server,
             id,
@@ -3374,7 +3442,8 @@ mod tests {
 
         let manifest = run_download(&api, &blog_params(temp.path(), server.uri()))
             .await
-            .unwrap();
+            .unwrap()
+            .pages;
 
         let jfm = std::fs::read_to_string(at(BLOG_FILE)).unwrap();
         assert!(jfm.contains("content_type: blogpost"), "{jfm}");
@@ -3657,7 +3726,7 @@ mod tests {
             let mut params = base_params(temp.path(), server.uri());
             params.title_filter = Some("matches nothing".to_string());
             params.resume = resume;
-            let downloaded = run_download(&api, &params).await.unwrap();
+            let downloaded = run_download(&api, &params).await.unwrap().pages;
 
             assert!(downloaded.is_empty());
             // The entry whose file is gone is dropped.
@@ -3668,7 +3737,8 @@ mod tests {
         // A later run adds to it, and reports only its own pages.
         let downloaded = run_download(&api, &base_params(temp.path(), server.uri()))
             .await
-            .unwrap();
+            .unwrap()
+            .pages;
         assert_eq!(downloaded.keys().collect::<Vec<_>>(), ["12345"]);
         assert_eq!(
             load_manifest(temp.path()).keys().collect::<Vec<_>>(),
@@ -3736,7 +3806,7 @@ mod tests {
         let mut params = base_params(temp.path(), server.uri());
         params.id = Some("200".to_string());
 
-        let downloaded = run_download(&api, &params).await.unwrap();
+        let downloaded = run_download(&api, &params).await.unwrap().pages;
 
         assert!(temp
             .path()
