@@ -1109,6 +1109,19 @@ mod tests {
     }
 
     #[test]
+    fn blank_lines_in_an_item_stay_blank_and_a_bare_link_mark_adds_nothing() {
+        assert_eq!(
+            plain(serde_json::json!([
+                {"type": "bulletList", "content": [{"type": "listItem", "content": [
+                    {"type": "codeBlock", "content": [{"type": "text", "text": "a\n\nb"}]}]}]},
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "bare", "marks": [{"type": "link"}]}]},
+            ])),
+            "- a\n\n  b\n\nbare"
+        );
+    }
+
+    #[test]
     fn container_nodes_render_their_content() {
         assert_eq!(
             render(serde_json::json!([

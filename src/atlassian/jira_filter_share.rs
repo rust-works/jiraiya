@@ -1370,6 +1370,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn each_target_is_described_as_it_was_named() {
+        for (spec, described) in [
+            ("project:PROJ", "project PROJ"),
+            ("project:PROJ:Developers", "project PROJ, role Developers"),
+            ("group:devs", "group devs"),
+            ("group-id:g-1", "group g-1"),
+            ("user:acc-1", "user acc-1"),
+            ("authenticated", "all logged-in users"),
+            ("global", "everyone (public)"),
+        ] {
+            assert_eq!(
+                spec.parse::<FilterShareSpec>().unwrap().describe(),
+                described
+            );
+        }
+    }
+
+    #[test]
     fn a_permission_is_for_the_target_it_names() {
         let group = FilterSharePermission {
             group_name: Some("Devs".to_string()),
