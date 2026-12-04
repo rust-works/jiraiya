@@ -760,6 +760,9 @@ impl DeleteCommand {
             .delete_page_comment(&self.comment_id, kind, on_replies)
             .await?;
         safe_writeln!(writer, "Deleted comment {}.", self.comment_id)?;
+        if let Some(note) = deleted.mark_note() {
+            safe_writeln!(writer, "{note}")?;
+        }
         // Replies the question did not name: under `--force`, or posted while
         // it waited.
         if asked.as_ref() != Some(&deleted) {
@@ -1928,6 +1931,50 @@ mod tests {
                 delete_555(&server, CommentKindArg::Inline, true, force, false, answer).await;
             result.unwrap();
             assert!(out.ends_with("Deleted comment 555.\n"), "{out}");
+        }
+    }
+
+    /// rust-works/jiraiya#683: Cloud leaves the mark of a deleted inline
+    /// comment in the body, so the delete says so, after it and not before.
+    #[tokio::test]
+    async fn delete_comment_says_the_highlight_mark_stays() {
+        for dry_run in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_delete_target(
+                &server,
+                "/wiki/api/v2/inline-comments/555",
+                serde_json::json!({
+                    "id": "555", "pageId": "12345",
+                    "properties": {"inlineMarkerRef": "m-1"}
+                }),
+            )
+            .await;
+            crate::test_support::mount_delete_target(
+                &server,
+                "/wiki/api/v2/inline-comments/555/children",
+                serde_json::json!({"results": []}),
+            )
+            .await;
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/555"))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .expect(u64::from(!dry_run))
+                .mount(&server)
+                .await;
+            let (result, out) =
+                delete_555(&server, CommentKindArg::Inline, false, true, dry_run, "").await;
+            result.unwrap();
+            if dry_run {
+                assert_eq!(out, "Would delete inline comment 555 on page 12345.\n");
+            } else {
+                assert!(
+                    out.starts_with(
+                        "Deleted comment 555.\nConfluence keeps its highlight mark, \
+                         annotation-id m-1, in the body"
+                    ),
+                    "{out}"
+                );
+            }
         }
     }
 

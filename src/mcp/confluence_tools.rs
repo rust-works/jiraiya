@@ -1984,7 +1984,8 @@ pub async fn edit_comment_result(
 
 /// Deletes a comment and returns the outcome as YAML. Refuses without an
 /// explicit `confirm`, and refuses a comment with replies without
-/// `orphan_replies`, which reports them under `warnings`.
+/// `orphan_replies`, which reports them under `warnings`. The message names a
+/// highlight mark the delete leaves in the body (rust-works/jiraiya#683).
 pub async fn delete_comment_result(
     api: &ConfluenceApi,
     comment_id: &str,
@@ -2005,9 +2006,13 @@ pub async fn delete_comment_result(
     let deleted = api
         .delete_page_comment(comment_id, kind, on_replies)
         .await?;
+    let mut message = format!("Comment {comment_id} deleted.");
+    if let Some(note) = deleted.mark_note() {
+        message = format!("{message} {note}");
+    }
     let result = MutationResult {
         ok: true,
-        message: format!("Comment {comment_id} deleted."),
+        message,
         id: comment_id,
         labels: &[],
     };
@@ -3693,9 +3698,12 @@ impl JiraiyaServer {
                        replies, moving those of a footer comment up a level (to the comment it \
                        replied to, or to the top) and making those of an inline comment \
                        separate inline comments anchored to no text; on Server and Data Center \
-                       they may be deleted too. Irreversible: pass `confirm: true` to \
-                       authorise — without it the tool refuses and makes no API call. Returns \
-                       YAML, with a `warnings` key naming any replies left behind. Mirrors \
+                       they may be deleted too. Cloud keeps the highlight mark of a deleted \
+                       inline comment in the body, though page view no longer shows it. \
+                       Irreversible: pass `confirm: true` to authorise — without it the tool \
+                       refuses and makes no API call. Returns YAML, whose `message` names such \
+                       a mark's `annotation-id`, with a `warnings` key naming any replies left \
+                       behind. Mirrors \
                        `jiraiya confluence comment delete`.",
         annotations(
             title = "Delete Confluence comment",
@@ -11932,6 +11940,49 @@ mod tests {
             "{yaml}"
         );
         assert!(yaml.contains("ok: true"), "{yaml}");
+    }
+
+    /// rust-works/jiraiya#683: the result names the mark the delete leaves.
+    #[tokio::test]
+    async fn delete_comment_result_says_the_highlight_mark_stays() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/inline-comments/c9",
+            serde_json::json!({"id": "c9", "properties": {"inlineMarkerRef": "m-1"}}),
+        )
+        .await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/inline-comments/c9/children",
+            serde_json::json!({"results": []}),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/c9"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = delete_comment_result(
+            &phase2d_mock_api(&server),
+            "c9",
+            CommentKind::Inline,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        let result: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        let message = result["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(
+                "Comment c9 deleted. Confluence keeps its highlight mark, annotation-id m-1, \
+                 in the body"
+            ),
+            "{message}"
+        );
     }
 
     /// rust-works/jiraiya#496: every comment tool given a footer comment as an
