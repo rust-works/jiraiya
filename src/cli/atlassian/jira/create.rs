@@ -578,9 +578,7 @@ mod tests {
             dry_run: true,
         };
 
-        let Err(err) = cmd.resolve_params() else {
-            panic!("the body was taken");
-        };
+        let err = cmd.resolve_params().expect_err("the body was taken");
         assert!(err.to_string().contains("`breakout` on a `rule`"), "{err}");
     }
 
