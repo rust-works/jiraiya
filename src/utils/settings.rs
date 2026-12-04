@@ -2910,9 +2910,17 @@ mod tests {
 
     #[test]
     fn load_mcp_checked_reads_the_default_location() {
-        // Whatever the developer's settings hold, the call must not panic;
-        // the path-specific behaviour is pinned above.
-        let _ = Settings::load_mcp_checked();
+        let guard = HomeGuard::take();
+        let dir = guard.dir.path().join(".jiraiya");
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{ "mcp": { "log_level": "trace" } }"#,
+        )
+        .unwrap();
+        let (settings, failure) = Settings::load_mcp_checked().unwrap();
+        assert_eq!(settings.log_level.as_deref(), Some("trace"));
+        assert_eq!(failure, None);
     }
 
     #[test]

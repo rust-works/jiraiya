@@ -7,8 +7,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::io::Write;
-use std::process::Command;
 
 use jiraiya::atlassian::adf_schema::drift::NPM_LATEST_URL_ENV;
 use serde_json::json;
@@ -82,8 +83,7 @@ async fn binary_fetches_via_env_url_and_writes_outputs() {
         .write_all(b"")
         .unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift");
-    let output = Command::new(exe)
+    let output = common::binary(env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift"))
         .args([
             "--format",
             "both",
@@ -145,8 +145,7 @@ async fn binary_reports_version_only_bump_as_no_drift() {
         .await;
 
     let workdir = tempfile::tempdir().unwrap();
-    let exe = env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift");
-    let output = Command::new(exe)
+    let output = common::binary(env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift"))
         .args(["--output-dir", workdir.path().to_str().unwrap()])
         .env(NPM_LATEST_URL_ENV, format!("{}/latest", server.uri()))
         .env_remove("GITHUB_OUTPUT")
@@ -178,8 +177,7 @@ async fn binary_exits_nonzero_on_npm_5xx() {
         .await;
 
     let workdir = tempfile::tempdir().unwrap();
-    let exe = env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift");
-    let output = Command::new(exe)
+    let output = common::binary(env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift"))
         .args(["--output-dir", workdir.path().to_str().unwrap()])
         .env(NPM_LATEST_URL_ENV, format!("{}/latest", server.uri()))
         .env_remove("GITHUB_OUTPUT")
@@ -196,8 +194,10 @@ async fn binary_exits_nonzero_on_npm_5xx() {
 
 #[test]
 fn binary_help_succeeds() {
-    let exe = env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift");
-    let output = Command::new(exe).arg("--help").output().expect("spawn");
+    let output = common::binary(env!("CARGO_BIN_EXE_jiraiya-adf-schema-drift"))
+        .arg("--help")
+        .output()
+        .expect("spawn");
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("--format"));

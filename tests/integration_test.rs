@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::fs;
 
 use anyhow::Result;
@@ -22,14 +24,55 @@ fn help_all_golden() -> Result<()> {
 
 // ── CLI binary invocation tests ─────────────────────────────────
 
-/// The `jiraiya` binary with the request log off, for a test that does not
-/// look at the log: without it, every run would append to the developer's
-/// real log (rust-works/jiraiya#225). Tests of the log point `JIRAIYA_LOG_FILE` at a temp file
-/// instead.
+/// The `jiraiya` binary as [`common::binary`] runs it, with no settings, no
+/// credentials and the request log off.
 fn jiraiya_unlogged() -> std::process::Command {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"));
-    command.env("JIRAIYA_LOG_DISABLE", "1");
-    command
+    common::binary(env!("CARGO_BIN_EXE_jiraiya"))
+}
+
+/// [`jiraiya_unlogged`] with the request log on and written to `log`, for the
+/// tests of the log.
+fn jiraiya_logging_to(log: &std::path::Path) -> std::process::Command {
+    common::logged_binary(env!("CARGO_BIN_EXE_jiraiya"), log)
+}
+
+/// The positive control for every test that runs the binary with no settings
+/// (rust-works/jiraiya#604): the settings it reads are those under `HOME`, on
+/// Windows too, so pointing `HOME` elsewhere does keep it from the
+/// developer's.
+#[test]
+fn binary_reads_the_settings_under_its_home() {
+    let home = TempDir::new().unwrap();
+    let run = || {
+        jiraiya_unlogged()
+            .env("HOME", home.path())
+            .args(["jira", "open", "PROJ-1", "--print"])
+            .output()
+            .expect("failed to run binary")
+    };
+
+    let output = run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("credentials not configured"), "{stderr}");
+
+    fs::create_dir(home.path().join(".jiraiya")).unwrap();
+    fs::write(
+        home.path().join(".jiraiya/settings.json"),
+        r#"{"env":{
+            "ATLASSIAN_INSTANCE_URL":"https://planted.atlassian.net",
+            "ATLASSIAN_EMAIL":"user@example.com",
+            "ATLASSIAN_API_TOKEN":"made-up"
+        }}"#,
+    )
+    .unwrap();
+    let output = run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "https://planted.atlassian.net/browse/PROJ-1\n"
+    );
 }
 
 #[test]
@@ -51,7 +94,6 @@ fn binary_prints_conversion_warnings_as_warning_lines() {
     let input = dir.path().join("in.md");
     std::fs::write(&input, "![a](https://example.com/a.png \"img title\")\n").unwrap();
     let output = jiraiya_unlogged()
-        .env_remove("RUST_LOG")
         .args(["convert", "to-adf", "--compact"])
         .arg(&input)
         .output()
@@ -75,7 +117,6 @@ fn binary_warns_of_an_attribute_a_span_ignores() {
     let input = dir.path().join("in.md");
     std::fs::write(&input, ":span[x]{color=#ff0000 underline}\n").unwrap();
     let output = jiraiya_unlogged()
-        .env_remove("RUST_LOG")
         .args(["convert", "to-adf", "--compact"])
         .arg(&input)
         .output()
@@ -100,7 +141,6 @@ fn binary_warns_of_an_attribute_a_directive_ignores() {
     let input = dir.path().join("in.md");
     std::fs::write(&input, ":::panel{type=note foo=1}\nx\n:::\n").unwrap();
     let output = jiraiya_unlogged()
-        .env_remove("RUST_LOG")
         .args(["convert", "to-adf", "--compact"])
         .arg(&input)
         .output()
@@ -129,7 +169,6 @@ fn binary_warns_of_attributes_a_block_image_and_attribute_line_ignore() {
     )
     .unwrap();
     let output = jiraiya_unlogged()
-        .env_remove("RUST_LOG")
         .args(["convert", "to-adf", "--compact"])
         .arg(&input)
         .output()
@@ -165,7 +204,6 @@ fn binary_warns_of_delimiters_left_as_text() {
     let input = dir.path().join("in.md");
     std::fs::write(&input, "**Note: **text\n\na * b * c and `**x **`\n").unwrap();
     let output = jiraiya_unlogged()
-        .env_remove("RUST_LOG")
         .args(["convert", "to-adf", "--compact"])
         .arg(&input)
         .output()
@@ -180,8 +218,8 @@ fn binary_warns_of_delimiters_left_as_text() {
 #[test]
 fn binary_dry_run_warns_of_delimiters_left_as_text() {
     // Issue #564: a dry run of a write says so too, here without credentials.
-    let home = tempfile::tempdir().unwrap();
-    let input = home.path().join("page.md");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("page.md");
     std::fs::write(
         &input,
         "---\ntype: confluence\ninstance: https://example.atlassian.net\npage_id: \"123456\"\n\
@@ -189,10 +227,6 @@ fn binary_dry_run_warns_of_delimiters_left_as_text() {
     )
     .unwrap();
     let output = jiraiya_unlogged()
-        .env_clear()
-        .env("JIRAIYA_LOG_DISABLE", "1")
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .args(["confluence", "write", "123456", "--dry-run"])
         .arg(&input)
         .output()
@@ -351,9 +385,8 @@ fn binary_stops_quietly_when_its_output_is_closed() {
     ] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+        let output = jiraiya_logging_to(&log)
             .args(args)
-            .env("JIRAIYA_LOG_FILE", &log)
             .stdout(writer)
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -419,17 +452,7 @@ async fn binary_create_warns_of_a_document_value_a_set_field_replaces() {
     .unwrap();
     let create = |site: Option<&str>, dry_run: bool| {
         let mut command = jiraiya_unlogged();
-        for (name, _) in std::env::vars_os() {
-            let name = name.to_string_lossy();
-            if name.starts_with("ATLASSIAN_") || name.starts_with("JIRAIYA_") {
-                command.env_remove(name.as_ref());
-            }
-        }
         command
-            .env("JIRAIYA_LOG_DISABLE", "1")
-            .env("HOME", dir.path())
-            .env("USERPROFILE", dir.path())
-            .env_remove("RUST_LOG")
             .args(["jira", "create"])
             .arg(&document)
             .args(["--set-field", "Story point estimate=5"])
@@ -541,16 +564,11 @@ async fn issue_reads_and_writes_are_logged() {
             "--force",
         ],
     ] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+        let output = jiraiya_logging_to(&log)
             .args(&args)
-            .env("JIRAIYA_LOG_FILE", &log)
-            .env("HOME", dir.path())
             .env("ATLASSIAN_EMAIL", "user@test.com")
             .env("ATLASSIAN_API_TOKEN", "token")
             .env("ATLASSIAN_INSTANCE_URL", server.uri())
-            .env_remove("ATLASSIAN_PAT")
-            .env_remove("JIRAIYA_INSTANCE")
-            .env_remove("JIRAIYA_PROFILE")
             .output()
             .expect("failed to run binary");
         assert!(
@@ -617,22 +635,14 @@ async fn headers_and_bodies_are_logged_when_asked_and_never_the_token() {
     .unwrap();
     let records = |asked: bool| -> Vec<serde_json::Value> {
         let log = dir.path().join(format!("log-{asked}.jsonl"));
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"));
+        let mut command = jiraiya_logging_to(&log);
         command
             .args(["jira", "write", "PROJ-1"])
             .arg(&document)
             .arg("--force")
-            .env("JIRAIYA_LOG_FILE", &log)
-            .env("HOME", dir.path())
             .env("ATLASSIAN_EMAIL", "user@test.com")
             .env("ATLASSIAN_API_TOKEN", "token-secret")
-            .env("ATLASSIAN_INSTANCE_URL", server.uri())
-            .env_remove("ATLASSIAN_PAT")
-            .env_remove("JIRAIYA_INSTANCE")
-            .env_remove("JIRAIYA_PROFILE")
-            .env_remove("JIRAIYA_LOG_DISABLE")
-            .env_remove("JIRAIYA_LOG_HEADERS")
-            .env_remove("JIRAIYA_LOG_BODIES");
+            .env("ATLASSIAN_INSTANCE_URL", server.uri());
         if asked {
             command
                 .env("JIRAIYA_LOG_HEADERS", "1")
@@ -706,22 +716,11 @@ fn binary_adf_dry_run_shows_the_task_ids_a_write_fills_in() {
         r#"{"version":1,"type":"doc","content":[{"type":"taskList","content":[{"type":"taskItem","attrs":{"state":"TODO","localId":null},"content":[{"type":"text","text":"t"}]}]}]}"#,
     )
     .unwrap();
-    let mut command = jiraiya_unlogged();
-    command
+    let output = jiraiya_unlogged()
         .args(["jira", "write", "PROJ-1", "--format", "adf", "--dry-run"])
         .arg(&input)
-        .env("HOME", dir.path());
-    for var in [
-        "ATLASSIAN_EMAIL",
-        "ATLASSIAN_API_TOKEN",
-        "ATLASSIAN_INSTANCE_URL",
-        "ATLASSIAN_PAT",
-        "JIRAIYA_INSTANCE",
-        "JIRAIYA_PROFILE",
-    ] {
-        command.env_remove(var);
-    }
-    let output = command.output().expect("failed to run binary");
+        .output()
+        .expect("failed to run binary");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}");
     let json = stdout
@@ -759,18 +758,11 @@ fn binary_refuses_an_invalid_instance_url_before_any_request() {
         ("http://jira.invalid", None, "JIRAIYA_ALLOW_INSECURE_HTTP=1"),
         ("http://example.atlassian.net", Some("1"), "unencrypted"),
     ] {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"));
+        let mut command = jiraiya_logging_to(&log);
         command
             .args(["jira", "--instance", instance, "read", "PROJ-1"])
-            .env("JIRAIYA_LOG_FILE", &log)
-            .env("HOME", dir.path())
             .env("ATLASSIAN_EMAIL", "user@test.com")
-            .env("ATLASSIAN_API_TOKEN", "token")
-            .env_remove("ATLASSIAN_INSTANCE_URL")
-            .env_remove("ATLASSIAN_PAT")
-            .env_remove("JIRAIYA_INSTANCE")
-            .env_remove("JIRAIYA_PROFILE")
-            .env_remove("JIRAIYA_ALLOW_INSECURE_HTTP");
+            .env("ATLASSIAN_API_TOKEN", "token");
         if let Some(value) = opt_in {
             command.env("JIRAIYA_ALLOW_INSECURE_HTTP", value);
         }
@@ -796,22 +788,12 @@ fn jiraiya_headless(
     instance: &str,
     credential: &str,
 ) -> std::process::Command {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"));
-    for (name, _) in std::env::vars_os() {
-        let name = name.to_string_lossy();
-        if name.starts_with("ATLASSIAN_") || name.starts_with("JIRAIYA_") {
-            command.env_remove(name.as_ref());
-        }
-    }
+    let mut command = jiraiya_logging_to(&dir.join("log.jsonl"));
     command
-        .env("HOME", dir)
-        .env("USERPROFILE", dir)
         .env("PATH", dir)
         .env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
-        .env_remove("RUST_LOG")
-        .env("JIRAIYA_LOG_FILE", dir.join("log.jsonl"))
         .env("ATLASSIAN_INSTANCE_URL", instance);
     if credential == "ATLASSIAN_API_TOKEN" {
         command.env("ATLASSIAN_EMAIL", "user@example.com");
@@ -924,9 +906,8 @@ fn binary_completions_unknown_shell_fails() {
 /// Runs the binary with `JIRAIYA_LOG_FILE` pointed at a temp file and the
 /// given args, returning the spawned process output.
 fn run_with_log(log_file: &std::path::Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    jiraiya_logging_to(log_file)
         .args(args)
-        .env("JIRAIYA_LOG_FILE", log_file)
         .output()
         .expect("failed to run binary")
 }
@@ -978,14 +959,12 @@ fn jiraiya_log_reads_back_records_byte_identically() {
 fn invocation_command_line_redacts_url_query_secrets() {
     // A secret carried in a URL query/fragment must not reach the log via the
     // invocation record's argv (#1162). The command fails before any network
-    // call (no credentials in a hermetic HOME), but the invocation record is
-    // written on the error path too.
+    // call (there are no credentials), but the invocation record is written on
+    // the error path too.
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("log.jsonl");
-    let home = dir.path().join("home");
-    fs::create_dir(&home).unwrap();
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_logging_to(&log)
         .args([
             "jira",
             "read",
@@ -993,13 +972,6 @@ fn invocation_command_line_redacts_url_query_secrets() {
             "--instance",
             "https://example.invalid/?access_token=hunter2&sig=deadbeef&page=3",
         ])
-        .env("JIRAIYA_LOG_FILE", &log)
-        .env("HOME", &home)
-        .env_remove("ATLASSIAN_EMAIL")
-        .env_remove("ATLASSIAN_API_TOKEN")
-        .env_remove("ATLASSIAN_PAT")
-        .env_remove("ATLASSIAN_INSTANCE_URL")
-        .env_remove("JIRAIYA_PROFILE")
         .output()
         .expect("failed to run binary");
     assert!(
@@ -1024,9 +996,8 @@ fn log_disable_appends_nothing() {
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("log.jsonl");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_logging_to(&log)
         .arg("help-all")
-        .env("JIRAIYA_LOG_FILE", &log)
         .env("JIRAIYA_LOG_DISABLE", "1")
         .output()
         .expect("failed to run binary");
@@ -1058,9 +1029,8 @@ fn bodies_flag_creates_parent_and_writes_record() {
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("nested").join("log.jsonl");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_logging_to(&log)
         .arg("help-all")
-        .env("JIRAIYA_LOG_FILE", &log)
         .env("JIRAIYA_LOG_BODIES", "1")
         .output()
         .expect("failed to run binary");
@@ -1180,9 +1150,8 @@ fn log_auto_rotates_at_size_cap() {
     // A cap smaller than a single invocation record forces a rotation on
     // every write past the first; keep only two rotated files.
     for _ in 0..5 {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+        let output = jiraiya_logging_to(&log)
             .arg("help-all")
-            .env("JIRAIYA_LOG_FILE", &log)
             .env("JIRAIYA_LOG_MAX_SIZE", "100")
             .env("JIRAIYA_LOG_KEEP_FILES", "2")
             .output()
@@ -1335,20 +1304,9 @@ async fn text_from_the_site_is_sanitised_for_the_terminal_and_kept_as_data() {
         .mount(&server)
         .await;
 
-    let dir = TempDir::new().unwrap();
     let run = |args: &[&str]| {
-        let mut command = jiraiya_unlogged();
-        for (name, _) in std::env::vars_os() {
-            let name = name.to_string_lossy();
-            if name.starts_with("ATLASSIAN_") || name == "JIRAIYA_PROFILE" {
-                command.env_remove(name.as_ref());
-            }
-        }
-        let output = command
+        let output = jiraiya_unlogged()
             .args(args)
-            .env_remove("JIRAIYA_INSTANCE")
-            .env_remove("RUST_LOG")
-            .env("HOME", dir.path())
             .env("ATLASSIAN_EMAIL", "user@test.com")
             .env("ATLASSIAN_API_TOKEN", "token")
             .env("ATLASSIAN_INSTANCE_URL", server.uri())
@@ -1480,20 +1438,10 @@ async fn a_declined_write_shows_the_change_without_control_characters() {
     )
     .unwrap();
     let run = |args: &[&str], answers: &str| {
-        let mut command = jiraiya_unlogged();
-        for (name, _) in std::env::vars_os() {
-            let name = name.to_string_lossy();
-            if name.starts_with("ATLASSIAN_") || name == "JIRAIYA_PROFILE" {
-                command.env_remove(name.as_ref());
-            }
-        }
-        let mut child = command
+        let mut child = jiraiya_unlogged()
             .args(args)
-            .env_remove("JIRAIYA_INSTANCE")
-            .env_remove("RUST_LOG")
             // A program that fails, for the editor's menu.
             .env("JIRAIYA_EDITOR", "false")
-            .env("HOME", dir.path())
             .env("TMPDIR", dir.path())
             .env("ATLASSIAN_EMAIL", "user@test.com")
             .env("ATLASSIAN_API_TOKEN", "token")

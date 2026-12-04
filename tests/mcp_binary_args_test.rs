@@ -8,13 +8,13 @@
 #![cfg(feature = "mcp")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::process::{Command, Output, Stdio};
+mod common;
+
+use std::process::{Output, Stdio};
 
 fn run_mcp(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_jiraiya-mcp"))
+    common::binary(env!("CARGO_BIN_EXE_jiraiya-mcp"))
         .args(args)
-        // Keep the developer's real request log out of it (rust-works/jiraiya#225).
-        .env("JIRAIYA_LOG_DISABLE", "1")
         .stdin(Stdio::null())
         .output()
         .expect("failed to run jiraiya-mcp")

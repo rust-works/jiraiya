@@ -20,8 +20,6 @@ use rmcp::{
     ClientHandler, RoleClient,
 };
 
-use jiraiya::mcp::JiraiyaServer;
-
 #[derive(Clone, Default)]
 struct TestClient;
 
@@ -31,13 +29,8 @@ async fn spawn_server() -> (
     rmcp::service::RunningService<RoleClient, TestClient>,
     tokio::task::JoinHandle<Result<()>>,
 ) {
-    // The server runs in this process, built without cfg(test), so its tool
-    // calls would append to the developer's real request log
-    // (rust-works/jiraiya#225). Nothing here reads the log, and no test
-    // unsets this, so setting it for the whole process is safe.
-    std::env::set_var("JIRAIYA_LOG_DISABLE", "1");
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-    let server = JiraiyaServer::new();
+    let server = common::server();
     let server_handle = tokio::spawn(async move {
         let service = server.serve(server_transport).await?;
         service.waiting().await?;
@@ -162,7 +155,7 @@ async fn all_tools_advertise_descriptions_and_param_schemas() -> Result<()> {
     let tools = client.list_tools(Option::default()).await?;
     assert!(
         tools.tools.len() >= 90,
-        "unexpectedly few tools ({}) — did a tool_router get dropped from JiraiyaServer::new()?",
+        "unexpectedly few tools ({}) — did a tool_router get dropped from the server's constructor?",
         tools.tools.len()
     );
 
@@ -732,6 +725,7 @@ impl AtlassianEnvGuard {
     /// env vars to the given values, suppressing any real credentials
     /// in the process for the duration of the guard.
     fn new(instance_url: &str, email: &str, token: &str) -> Result<Self> {
+        common::sandbox_env();
         let guard = ATLASSIAN_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -760,7 +754,7 @@ impl AtlassianEnvGuard {
     /// Variant that clears every Atlassian env var so `create_client()`
     /// will fail with a credentials-not-found error.
     fn empty() -> Result<Self> {
-        refuse_real_settings_on_windows();
+        common::sandbox_env();
         let guard = ATLASSIAN_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -794,25 +788,6 @@ impl Drop for AtlassianEnvGuard {
         restore_env("ATLASSIAN_INSTANCE_URL", self.prev_url.as_deref());
         restore_env("ATLASSIAN_EMAIL", self.prev_email.as_deref());
         restore_env("ATLASSIAN_API_TOKEN", self.prev_token.as_deref());
-    }
-}
-
-/// Fails the test on a Windows machine that has a real
-/// `~\.jiraiya\settings.json`.
-///
-/// On Windows the library finds the home directory without reading `HOME`, so
-/// pointing `HOME` at a temporary directory cannot hide that file. A test that
-/// expects no credentials would load the real ones and could send requests to
-/// a real site (rust-works/jiraiya#331). On Unix the temporary `HOME` hides it.
-fn refuse_real_settings_on_windows() {
-    #[cfg(windows)]
-    if let Some(home) = dirs::home_dir() {
-        let settings = home.join(".jiraiya").join("settings.json");
-        assert!(
-            !settings.exists(),
-            "{} exists, and a test cannot hide it on Windows; move it aside to run these tests",
-            settings.display()
-        );
     }
 }
 
@@ -1620,15 +1595,7 @@ async fn mcp_binary_handshakes_and_exits() -> Result<()> {
     use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
 
-    let bin = env!("CARGO_BIN_EXE_jiraiya-mcp");
-    let mut child = Command::new(bin)
-        // Keep the developer's real request log out of it (rust-works/jiraiya#225).
-        .env("JIRAIYA_LOG_DISABLE", "1")
-        // Nor a tool selection of theirs (rust-works/jiraiya#441).
-        .env_remove("JIRAIYA_MCP_READ_ONLY")
-        .env_remove("JIRAIYA_MCP_TOOLSETS")
-        .env_remove("JIRAIYA_MCP_ENABLED_TOOLS")
-        .env_remove("JIRAIYA_MCP_DISABLED_TOOLS")
+    let mut child = Command::from(common::binary(env!("CARGO_BIN_EXE_jiraiya-mcp")))
         .stdin(Stdio::piped())
         // Nothing reads them, so a pipe could fill and stall the server.
         .stdout(Stdio::null())
@@ -1667,15 +1634,7 @@ async fn mcp_binary_reports_error_on_bad_handshake() -> Result<()> {
     use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
 
-    let bin = env!("CARGO_BIN_EXE_jiraiya-mcp");
-    let mut child = Command::new(bin)
-        // Keep the developer's real request log out of it (rust-works/jiraiya#225).
-        .env("JIRAIYA_LOG_DISABLE", "1")
-        // Nor a tool selection of theirs (rust-works/jiraiya#441).
-        .env_remove("JIRAIYA_MCP_READ_ONLY")
-        .env_remove("JIRAIYA_MCP_TOOLSETS")
-        .env_remove("JIRAIYA_MCP_ENABLED_TOOLS")
-        .env_remove("JIRAIYA_MCP_DISABLED_TOOLS")
+    let mut child = Command::from(common::binary(env!("CARGO_BIN_EXE_jiraiya-mcp")))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1708,12 +1667,10 @@ async fn list_tools_includes_atlassian_auth_status() -> Result<()> {
     Ok(())
 }
 
-// Unix only: it plants settings.json under a `HOME` it sets in-process, and
-// on Windows the library finds the home directory without reading `HOME`.
-#[cfg(unix)]
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn atlassian_auth_status_never_leaks_secrets() -> Result<()> {
+    common::sandbox_env();
     let _lock = ATLASSIAN_ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1792,15 +1749,7 @@ async fn mcp_binary_stdout_is_pure_json_rpc() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::process::Command;
 
-    let bin = env!("CARGO_BIN_EXE_jiraiya-mcp");
-    let mut child = Command::new(bin)
-        // Keep the developer's real request log out of it (rust-works/jiraiya#225).
-        .env("JIRAIYA_LOG_DISABLE", "1")
-        // Nor a tool selection of theirs (rust-works/jiraiya#441).
-        .env_remove("JIRAIYA_MCP_READ_ONLY")
-        .env_remove("JIRAIYA_MCP_TOOLSETS")
-        .env_remove("JIRAIYA_MCP_ENABLED_TOOLS")
-        .env_remove("JIRAIYA_MCP_DISABLED_TOOLS")
+    let mut child = Command::from(common::binary(env!("CARGO_BIN_EXE_jiraiya-mcp")))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // Only stdout is checked; an unread stderr pipe could fill and stall
@@ -2956,9 +2905,8 @@ async fn spawn_selected_server(
     rmcp::service::RunningService<RoleClient, TestClient>,
     tokio::task::JoinHandle<Result<()>>,
 ) {
-    std::env::set_var("JIRAIYA_LOG_DISABLE", "1");
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-    let server = JiraiyaServer::with_tool_selection(selection).unwrap();
+    let server = common::server_with(selection).unwrap();
     let server_handle =
         tokio::spawn(async move { jiraiya::mcp::serve_server(server, server_transport).await });
     let client = TestClient.serve(client_transport).await.unwrap();
@@ -3109,14 +3057,7 @@ async fn mcp_binary_in_read_only_mode_refuses_a_write() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::process::Command;
 
-    let home = tempfile::tempdir()?;
-    let bin = env!("CARGO_BIN_EXE_jiraiya-mcp");
-    let mut child = Command::new(bin)
-        .env("JIRAIYA_LOG_DISABLE", "1")
-        .env("HOME", home.path())
-        .env_remove("JIRAIYA_MCP_ENABLED_TOOLS")
-        .env_remove("JIRAIYA_MCP_DISABLED_TOOLS")
-        .env_remove("JIRAIYA_MCP_TOOLSETS")
+    let mut child = Command::from(common::binary(env!("CARGO_BIN_EXE_jiraiya-mcp")))
         .env("JIRAIYA_MCP_READ_ONLY", "true")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -3178,14 +3119,7 @@ async fn mcp_binary_refuses_an_unknown_toolset() -> Result<()> {
     use std::process::Stdio;
     use tokio::process::Command;
 
-    let home = tempfile::tempdir()?;
-    let bin = env!("CARGO_BIN_EXE_jiraiya-mcp");
-    let child = Command::new(bin)
-        .env("JIRAIYA_LOG_DISABLE", "1")
-        .env("HOME", home.path())
-        .env_remove("JIRAIYA_MCP_ENABLED_TOOLS")
-        .env_remove("JIRAIYA_MCP_DISABLED_TOOLS")
-        .env_remove("JIRAIYA_MCP_READ_ONLY")
+    let child = Command::from(common::binary(env!("CARGO_BIN_EXE_jiraiya-mcp")))
         .env("JIRAIYA_MCP_TOOLSETS", "jira-core,jira-everything")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3205,7 +3139,6 @@ async fn mcp_binary_refuses_an_unknown_toolset() -> Result<()> {
 }
 
 /// [`run_mcp`] with `settings` as the `settings.json`.
-#[cfg(unix)]
 async fn run_mcp_with_settings(
     settings: &str,
     env: &[(&str, &str)],
@@ -3219,7 +3152,6 @@ async fn run_mcp_with_settings(
 /// environment, calls each of `calls` (a tool name and its arguments), and
 /// returns their results in order and everything it wrote to stderr. Every
 /// stdout line must be a JSON-RPC frame.
-#[cfg(unix)]
 async fn run_mcp(
     settings: Option<&str>,
     env: &[(&str, &str)],
@@ -3234,16 +3166,7 @@ async fn run_mcp(
         std::fs::create_dir_all(home.path().join(".jiraiya"))?;
         std::fs::write(home.path().join(".jiraiya/settings.json"), settings)?;
     }
-    let mut command = Command::new(env!("CARGO_BIN_EXE_jiraiya-mcp"));
-    // The developer's credentials, selections and log filter stay out of it.
-    for (name, _) in std::env::vars_os() {
-        let text = name.to_string_lossy();
-        if text.starts_with("ATLASSIAN_") || text.starts_with("JIRAIYA_") || text == "RUST_LOG" {
-            command.env_remove(&name);
-        }
-    }
-    let mut child = command
-        .env("JIRAIYA_LOG_DISABLE", "1")
+    let mut child = Command::from(common::binary(env!("CARGO_BIN_EXE_jiraiya-mcp")))
         .env("HOME", home.path())
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
@@ -3302,11 +3225,11 @@ async fn run_mcp(
 
 /// rust-works/jiraiya#522: the server reports a `settings.json` it ignores,
 /// once, on stderr and in `atlassian_auth_status`, without quoting the file.
-// Unix only: on Windows the binary does not find the home directory through
-// `HOME`.
-#[cfg(unix)]
 #[tokio::test]
 async fn mcp_binary_warns_about_a_malformed_settings_file() -> Result<()> {
+    use std::path::MAIN_SEPARATOR as SEPARATOR;
+
+    let named = format!("{SEPARATOR}.jiraiya{SEPARATOR}settings.json: ");
     for (settings, detail) in [
         (
             r#"{ "env": { "ATLASSIAN_API_TOKEN": "sekrit" "#,
@@ -3326,7 +3249,7 @@ async fn mcp_binary_warns_about_a_malformed_settings_file() -> Result<()> {
         );
         assert!(
             stderr.contains("WARN")
-                && stderr.contains("/.jiraiya/settings.json: ")
+                && stderr.contains(&named)
                 && stderr.contains(detail)
                 && stderr.contains("falling back to default settings"),
             "{stderr}"
@@ -3335,17 +3258,13 @@ async fn mcp_binary_warns_about_a_malformed_settings_file() -> Result<()> {
         let status = results[0]["content"][0]["text"].as_str().unwrap();
         let parsed: serde_norway::Value = serde_norway::from_str(status)?;
         let error = parsed["settings_error"].as_str().unwrap();
-        assert!(
-            error.contains("/.jiraiya/settings.json: ") && error.contains(detail),
-            "{status}"
-        );
+        assert!(error.contains(&named) && error.contains(detail), "{status}");
         assert!(!status.contains("sekrit"), "{status}");
     }
     Ok(())
 }
 
 /// rust-works/jiraiya#522: a `settings.json` that loads is not reported.
-#[cfg(unix)]
 #[tokio::test]
 async fn mcp_binary_is_silent_about_a_valid_settings_file() -> Result<()> {
     let calls = [
@@ -3369,7 +3288,6 @@ async fn mcp_binary_is_silent_about_a_valid_settings_file() -> Result<()> {
 
 /// rust-works/jiraiya#522: a call that fails for want of something an ignored
 /// `settings.json` may hold says that the file is ignored.
-#[cfg(unix)]
 #[tokio::test]
 async fn mcp_binary_errors_say_that_the_settings_file_is_ignored() -> Result<()> {
     let settings = r#"{ "profiles": { "work": { "env": {} } }, "env": "sekrit" }"#;
@@ -3412,7 +3330,6 @@ async fn mcp_binary_errors_say_that_the_settings_file_is_ignored() -> Result<()>
 
 /// rust-works/jiraiya#441 and #522: a broken file that configures the tool
 /// selection still stops the server, and the error does not quote it.
-#[cfg(unix)]
 #[tokio::test]
 async fn mcp_binary_refuses_a_broken_selection_without_quoting_it() -> Result<()> {
     use std::process::Stdio;
@@ -3424,12 +3341,8 @@ async fn mcp_binary_refuses_a_broken_selection_without_quoting_it() -> Result<()
         home.path().join(".jiraiya/settings.json"),
         r#"{ "mcp": { "read_only": "sekrit" } }"#,
     )?;
-    let child = Command::new(env!("CARGO_BIN_EXE_jiraiya-mcp"))
-        .env("JIRAIYA_LOG_DISABLE", "1")
+    let child = Command::from(common::binary(env!("CARGO_BIN_EXE_jiraiya-mcp")))
         .env("HOME", home.path())
-        .env_remove("RUST_LOG")
-        .env_remove("JIRAIYA_PROFILE")
-        .env_remove("JIRAIYA_INSTANCE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3481,16 +3394,7 @@ async fn assert_mcp_binary_refuses_to_start(
     let root_reads = locked
         .as_ref()
         .is_some_and(|path| std::fs::File::open(path).is_ok());
-    let mut command = Command::new(env!("CARGO_BIN_EXE_jiraiya-mcp"));
-    // The developer's credentials, selections and log filter stay out of it.
-    for (name, _) in std::env::vars_os() {
-        let text = name.to_string_lossy();
-        if text.starts_with("ATLASSIAN_") || text.starts_with("JIRAIYA_") || text == "RUST_LOG" {
-            command.env_remove(&name);
-        }
-    }
-    let child = command
-        .env("JIRAIYA_LOG_DISABLE", "1")
+    let child = Command::from(common::binary(env!("CARGO_BIN_EXE_jiraiya-mcp")))
         .env("HOME", home.path())
         .envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::null())
@@ -3625,7 +3529,6 @@ async fn mcp_binary_refuses_a_selection_variable_it_would_not_read() -> Result<(
 
 /// rust-works/jiraiya#588: with no `settings.json`, the server starts with the
 /// defaults and says nothing about it.
-#[cfg(unix)]
 #[tokio::test]
 async fn mcp_binary_takes_a_missing_settings_file_as_the_defaults() -> Result<()> {
     let calls = [("atlassian_auth_status", serde_json::json!({}))];
