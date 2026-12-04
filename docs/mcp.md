@@ -1336,6 +1336,10 @@ where that call would fail before writing. These read from the site:
 | `confluence_folder_delete`      | the folder's status                                                                                                                                                                                               |
 | `confluence_folder_restore`     | the folder; the folders of its space that may hold its title, found by search and under the home page                                                                                                             |
 
+`jira_edit`, and a `jira_write` document, also read the versions the issue holds
+when they set Fix versions or Affects versions
+(see [archived versions](specs/jfm.md#archived-versions)).
+
 The other dry runs make no API calls. Without credentials, `confluence_create`,
 `confluence_write` and their blog post counterparts return the preview with a
 warning that only the input was checked. A create's dry run then does not check

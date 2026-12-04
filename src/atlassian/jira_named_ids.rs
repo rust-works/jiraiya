@@ -102,7 +102,9 @@ async fn check_in_project(
             match issue_project(client, key).await {
                 Ok(project) => project,
                 Err(err) => {
-                    tracing::warn!("IDs not checked: the project of {key} was not read: {err:#}");
+                    warnings::report(format!(
+                        "IDs not checked: the project of {key} was not read: {err:#}"
+                    ));
                     return Ok(Vec::new());
                 }
             }
@@ -112,9 +114,9 @@ async fn check_in_project(
         match client.get_project_components(&project).await {
             Ok(components) => Some(components.into_iter().map(|c| c.id).collect()),
             Err(err) => {
-                tracing::warn!(
+                warnings::report(format!(
                     "IDs not checked: the components of {project} were not read: {err:#}"
-                );
+                ));
                 None
             }
         }
@@ -125,7 +127,9 @@ async fn check_in_project(
         match client.get_project_versions(&project, None, None).await {
             Ok(list) => Some(list.versions),
             Err(err) => {
-                tracing::warn!("IDs not checked: the versions of {project} were not read: {err:#}");
+                warnings::report(format!(
+                    "IDs not checked: the versions of {project} were not read: {err:#}"
+                ));
                 None
             }
         }

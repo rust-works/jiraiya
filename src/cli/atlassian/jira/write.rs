@@ -103,7 +103,8 @@ pub struct WriteCommand {
     /// body, reads the issue to compare it; with `--set-field`, reads its edit
     /// screen to check the values, a new parent is read and refused when it
     /// does not exist or cannot hold the issue, and the issue is read to
-    /// compare a description set that way. Otherwise no API calls are made.
+    /// compare a description set that way, or to check the archived versions
+    /// of Fix versions or Affects versions. Otherwise no API calls are made.
     #[arg(long)]
     pub dry_run: bool,
 }
