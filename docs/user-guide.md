@@ -1901,6 +1901,23 @@ should show can be uploaded to it once it exists, and added with a write.
 `--unlink-media` creates it anyway. See
 [media Confluence cannot find](specs/jfm.md#media-confluence-cannot-find).
 
+They also refuse images and inline files that show a stored file, as a read of
+another page holds them (`id=UUID collection=contentId-…`): a new page has no
+attachments, so none of them would show. To link to the attachments where they
+are, create the page without the media and add them with `write`. To give the new
+page copies, create it with `--unlink-media` and upload to it a file of the same
+name as each:
+
+```bash
+jiraiya confluence attachment list 12345678 -o yaml     # the source page: each file_id's name
+jiraiya confluence create copy.md --unlink-media        # prints the new page's ID
+jiraiya confluence attachment upload 23456789 diagram.png
+```
+
+External images (`![alt](https://…)`) are not affected, and neither are `write`
+and comments. See
+[media on a new page or blog post](specs/jfm.md#media-on-a-new-page-or-blog-post).
+
 `move` moves a page or a [folder](#folders), with everything under it. The
 target is a page or a folder too: the new parent with `append`, and a sibling
 with `before` and `after`. What moves goes to the target's space, whatever the

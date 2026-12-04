@@ -519,7 +519,9 @@ attachment does not repair. Remove the media from the document; a file the new
 page should show can be uploaded to it once it exists, and added with a write.
 `--unlink-media` (`unlink_media: true` over MCP) creates it anyway, with a
 warning. A create from a template (`create --template`, `template_id`) checks the
-template body once it is read, before anything is created.
+template body once it is read, before anything is created. A create also refuses
+media that reads healthy elsewhere: see
+[Media on a New Page or Blog Post](#media-on-a-new-page-or-blog-post).
 
 A comment body is checked too (`confluence comment add`, `add-inline`, `reply`
 and `edit`, and their MCP tools), before any request, since Confluence stores
@@ -539,6 +541,37 @@ which page the attachment is on, so a reference to another page's attachment
 would point at this page instead. Such a node is refused too. A `__fileName` of
 `UNKNOWN_ATTACHMENT`, which a comment can read back once the reference is lost,
 names no file, and the refusal does not give it as a name.
+
+#### Media on a New Page or Blog Post
+
+An image or inline file that shows a stored file names it by file ID, and the
+page it is attached to in `collection`:
+
+```markdown
+![](){type=file id=UUID collection=contentId-12345678}
+```
+
+A page or blog post that is being created has no attachments yet, and Confluence
+Cloud keeps such media on a create by file name alone, as an attachment of the
+new content, whatever the `collection` says. So a create from another page's read
+would leave every one of them reading as `id=UNKNOWN_MEDIA_ID`. `confluence
+create`, `confluence blog create` and their MCP tools, dry runs and creates from
+a template included, therefore refuse any `media` of type `file` or `link`, and
+any `mediaInline` but an `external` one, naming each and the content its
+`collection` names. External media (`![alt](https://…)`) is sent as it is.
+
+There are two ways to keep the media:
+
+- Remove them from the document, create it, and add them with `confluence write`.
+  A write to a page that exists keeps a link to the attachment where it is (the
+  new page has no copy, so the media is lost if that attachment goes, and shows
+  only to those who can view its page).
+- Create with `--unlink-media` (`unlink_media: true` over MCP), then upload to
+  the new page a file of the same name as each. The media then show, as the new
+  page's own attachments. `confluence attachment list` on the page they came
+  from, with `-o yaml`, gives the name for each `file_id`.
+
+A write, and a comment, keep such a link, so neither is refused.
 
 #### Inline Comments
 
@@ -1855,7 +1888,9 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
   `UNKNOWN_MEDIA_ID` and Jira refuses the write. Media read as
   `id=UNKNOWN_MEDIA_ID` name an attachment Confluence cannot find, and a write
   or create of a page or blog post, or a comment, holding them is refused (see
-  [Media Confluence Cannot Find](#media-confluence-cannot-find))
+  [Media Confluence Cannot Find](#media-confluence-cannot-find)). A create also
+  refuses media of a stored file (see
+  [Media on a New Page or Blog Post](#media-on-a-new-page-or-blog-post))
 - A card URL that the brackets cannot hold, one with an unmatched bracket, a
   backslash or a backtick, goes in an attribute: `:card[]{url="..."}`
 

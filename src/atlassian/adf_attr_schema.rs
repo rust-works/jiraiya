@@ -793,6 +793,17 @@ fn validate_card_source(
     }
 }
 
+/// Whether a node of `node_type`, with the `type` attribute `media_type`, is
+/// media that names a stored file: a `media` of type `file` or `link`, or a
+/// `mediaInline` of any type but `external`.
+pub(crate) fn media_names_a_file(node_type: &str, media_type: Option<&str>) -> bool {
+    match node_type {
+        "media" => matches!(media_type, Some("file" | "link")),
+        "mediaInline" => media_type != Some("external"),
+        _ => false,
+    }
+}
+
 /// Reports a `media` of type `file` or `link`, or a `mediaInline` of any type
 /// but `external`, without the `id` and `collection` that name its file.
 ///
@@ -807,12 +818,7 @@ fn validate_media_ids(
     out: &mut Vec<AdfSchemaViolation>,
 ) {
     let media_type = attrs.and_then(|a| a.get("type")).and_then(Value::as_str);
-    let names_a_file = match node_type {
-        "media" => matches!(media_type, Some("file" | "link")),
-        "mediaInline" => media_type != Some("external"),
-        _ => false,
-    };
-    if !names_a_file {
+    if !media_names_a_file(node_type, media_type) {
         return;
     }
     for attr_name in ["id", "collection"] {

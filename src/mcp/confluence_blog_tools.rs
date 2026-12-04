@@ -145,10 +145,13 @@ pub struct ConfluenceBlogCreateParams {
     /// Ignored for the `document` path (a document is always JFM).
     #[serde(default)]
     pub format: Option<String>,
-    /// Creates from a body holding media whose attachment Confluence cannot
-    /// find (`id=UNKNOWN_MEDIA_ID`, as for an attachment in the trash), which
-    /// Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without
-    /// it such a create (and its dry run) is refused. Defaults to `false`.
+    /// Creates from a body holding media the new blog post would not show:
+    /// media of a stored file, such as a page's attachment, which Confluence
+    /// keeps by file name alone (a file of that name uploaded to the blog post
+    /// then shows), and media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`), which it stores as `UNKNOWN_ATTACHMENT`.
+    /// Without it such a create (and its dry run) is refused. Defaults to
+    /// `false`.
     #[serde(default)]
     pub unlink_media: bool,
     /// When true, validate and return the would-be request (method, path,
@@ -473,11 +476,16 @@ impl JiraiyaServer {
                        `content_type: blogpost`) is refused, and so is one with a `parent_id`, as \
                        a blog post has no parent page. A `document` whose `instance` names another \
                        site is created with a warning. `content` is the body alone: one that \
-                       opens with frontmatter is refused. A body holding media whose attachment \
-                       Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as when it is in the \
-                       trash) is refused, dry run included, unless `unlink_media: true`, as \
-                       Confluence would store each as `UNKNOWN_ATTACHMENT`, a broken \
-                       reference. The body/document also accept a path form \
+                       opens with frontmatter is refused. A body holding media the new blog post \
+                       would not show is refused, dry run included, unless \
+                       `unlink_media: true`: media of a stored file, as a read of a page holds \
+                       (`collection=contentId-...`), since a new blog post has no attachments, \
+                       and media whose attachment Confluence cannot find \
+                       (`id=UNKNOWN_MEDIA_ID`). To keep stored files, create without that \
+                       media and add it with `confluence_blog_write`, which links the \
+                       attachment where it is, or set `unlink_media: true` and then upload \
+                       files of the same names to the new blog post. The body/document also \
+                       accept a path form \
                        (`content_path`/`document_path`). The blog post is published unless the \
                        document says `status: draft`. A space holds one blog post per title a \
                        day, so a published blog post's title is looked up among the blog posts \
