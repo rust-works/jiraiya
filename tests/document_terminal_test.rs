@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -198,6 +198,66 @@ async fn serialized_output_is_the_same_data_on_a_terminal_and_in_a_pipe() {
         };
         assert_eq!(read(&shown), read(&output), "{format}");
     }
+}
+
+/// `log --follow` prints what is appended, and ends quietly when its reader
+/// goes away.
+#[test]
+fn a_followed_log_is_unchanged_in_a_pipe_until_the_pipe_closes() {
+    let home = tempfile::TempDir::new().unwrap();
+    let log = home.path().join("log.jsonl");
+    let line = format!(
+        "{}\n",
+        json!({"id": "1", "kind": "http", "url": HOSTILE_NAME})
+    );
+    std::fs::write(&log, &line).unwrap();
+    let mut child = jiraiya(home.path(), &["log", "--follow", "--output", "json"])
+        .env("JIRAIYA_LOG_FILE", &log)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Read on a thread, so that a line that never comes fails the test. It
+    // closes the pipe once it has both lines.
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut first = String::new();
+        output.read_line(&mut first).unwrap();
+        sender.send(first).unwrap();
+        let mut second = String::new();
+        output.read_line(&mut second).unwrap();
+        drop(output);
+        sender.send(second).unwrap();
+    });
+    let mut next = || {
+        receiver
+            .recv_timeout(common::deadline())
+            .unwrap_or_else(|e| {
+                let _ = child.kill();
+                panic!("no line from the followed log: {e}");
+            })
+    };
+    // The line already there, then one appended while the log is followed.
+    let mut append = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    assert_eq!(next(), line);
+    append.write_all(line.as_bytes()).unwrap();
+    assert_eq!(next(), line);
+
+    // The next line has nowhere to go.
+    append.write_all(line.as_bytes()).unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() >= common::deadline() {
+            let _ = child.kill();
+            panic!("the command did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
 }
 
 /// A record of the request log holds what the site sent, such as a name in a

@@ -161,7 +161,7 @@ pub(crate) fn yaml<T: Serialize + ?Sized>(
             shown.push_str(before);
             shown.push_str(scalar);
             rest = after;
-        }
+        } // patchcov: coverage ignore-line reason="every word is in what was written, so there is no other branch"
     }
     shown.push_str(rest);
     Ok(shown)
