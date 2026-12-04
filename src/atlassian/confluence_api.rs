@@ -22111,10 +22111,39 @@ mod tests {
             }
         }
 
+        #[test]
+        fn a_refused_home_page_listing_is_logged() {
+            let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let server = MockServer::start().await;
+                    crate::test_support::mount_folder_restore(&server, "555", 1).await;
+                    // The listing of the home page's children is refused.
+                    crate::test_support::mount_home_page(&server, serde_json::json!([])).await;
+                    Mock::given(method("GET"))
+                        .and(path(crate::test_support::HOME_PAGE_CHILDREN))
+                        .respond_with(ResponseTemplate::new(403))
+                        .with_priority(1)
+                        .mount(&server)
+                        .await;
+                    folder_api(&server).restore_folder("555").await.unwrap();
+                });
+            });
+
+            assert!(
+                logs.contains("The folders under page 200 were not listed"),
+                "{logs}"
+            );
+        }
+
         #[tokio::test]
         async fn a_folder_without_a_version_or_title_is_restored_unchecked_at_version_two() {
             let server = MockServer::start().await;
             mount_folder_space(&server).await;
+            crate::test_support::mount_home_page(&server, serde_json::json!([])).await;
             let mut folder = crate::test_support::trashed_folder_json("555");
             folder["title"] = serde_json::json!("");
             folder.as_object_mut().unwrap().remove("version");
@@ -22131,6 +22160,9 @@ mod tests {
 
             assert_eq!(restore.body()["version"]["number"], 2);
             assert!(folder_title_searches(&server).await.is_empty());
+            assert!(!requested_paths(&server)
+                .await
+                .contains(&crate::test_support::HOME_PAGE_CHILDREN.to_string()));
         }
 
         #[tokio::test]
