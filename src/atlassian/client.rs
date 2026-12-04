@@ -19256,22 +19256,13 @@ impl AtlassianClient {
     /// them all), the removal is sent and the watcher count read again to tell
     /// whether it changed anything.
     pub async fn remove_watcher_if_present(&self, key: &str, account_id: &str) -> Result<bool> {
-        let kind = self.jira_user_id();
         self.require_account_id("The watcher", account_id)?;
         let before = self.get_watchers(key).await?;
-        let listed = before
-            .watchers
-            .iter()
-            .any(|w| kind.matches(w.id(), account_id));
-        let complete = watcher_list_complete(&before);
-        if !listed && complete {
-            // The list settles that nothing is to be removed; the lookup only
-            // tells a mistyped account ID apart, so its own failure is moot.
-            if matches!(self.jira_account_exists(account_id).await, Ok(Some(false))) {
-                return Err(unknown_watcher_account(key, account_id, kind));
-            }
-            return Ok(false);
-        }
+        let listed = match self.watching_in(&before, key, account_id).await? {
+            Some(false) => return Ok(false),
+            Some(true) => true,
+            None => false,
+        };
         if let Err(err) = self.remove_watcher(key, account_id).await {
             return Err(self.explain_watcher_failure(err, key, account_id).await);
         }
@@ -19279,6 +19270,37 @@ impl AtlassianClient {
             return Ok(true);
         }
         Ok(self.get_watchers(key).await?.watch_count < before.watch_count)
+    }
+
+    /// Whether `account_id` is among the watchers `list` of issue `key`:
+    /// `Some(true)` when listed, `Some(false)` when the list is complete and
+    /// does not have it, and `None` when the list shows only some of the
+    /// watchers (the caller may not be allowed to see them all), so it cannot
+    /// say. An account Jira does not know is an error, as a removal of it is,
+    /// so a dry run agrees with the removal it previews.
+    pub(crate) async fn watching_in(
+        &self,
+        list: &JiraWatcherList,
+        key: &str,
+        account_id: &str,
+    ) -> Result<Option<bool>> {
+        let kind = self.jira_user_id();
+        if list
+            .watchers
+            .iter()
+            .any(|w| kind.matches(w.id(), account_id))
+        {
+            return Ok(Some(true));
+        }
+        if !watcher_list_complete(list) {
+            return Ok(None);
+        }
+        // The list settles that nothing is to be removed; the lookup only
+        // tells a mistyped account ID apart, so its own failure is moot.
+        if matches!(self.jira_account_exists(account_id).await, Ok(Some(false))) {
+            return Err(unknown_watcher_account(key, account_id, kind));
+        }
+        Ok(Some(false))
     }
 
     /// Replaces the 400, 401 or 404 of a failed watcher change with an

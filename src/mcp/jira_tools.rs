@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::cancel::{tool_error_or_cancelled, TaskCall};
 use super::catalogue_cache::CatalogueCache;
-use super::dry_run::{dry_run_outcome_yaml, dry_run_request_yaml};
+use super::dry_run::{dry_run_no_change_yaml, dry_run_outcome_yaml, dry_run_request_yaml};
 use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::server::JiraiyaServer;
@@ -44,7 +44,7 @@ use crate::atlassian::jira_types::{
     JiraVersionRelease, JiraVisibilityChange, JiraWorklog, WorklogEstimate, WorklogEstimateMode,
     WorklogWrite, WorklogWriteOptions,
 };
-use crate::atlassian::request_url::path_segment;
+use crate::atlassian::request_url::{path_segment, query_value};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::changelog::collect_changelogs;
 use crate::cli::atlassian::jira::read::dedupe_keys;
@@ -1255,9 +1255,14 @@ pub struct WatcherRemoveParams {
     /// resolve a name or email to one.
     pub account_id: String,
     /// Must be `true` to confirm this destructive operation; without it the
-    /// tool refuses. Defaults to `false`.
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read the watchers and return the would-be request (method,
+    /// path), or say there is nothing to remove, without removing anyone (and
+    /// without requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 pub(crate) async fn watcher_list_yaml(client: &AtlassianClient, key: &str) -> Result<String> {
@@ -1295,7 +1300,31 @@ pub(crate) async fn watcher_remove_yaml(
     key: &str,
     account_id: &str,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
+    if dry_run {
+        // A dry run previews the request, so it neither mutates nor needs the
+        // destructive `confirm` guard. It reads the watchers to name the
+        // watcher, and fails on an issue that does not exist
+        // (rust-works/jiraiya#542).
+        let path = client.jira_api_path(&format!(
+            "issue/{}/watchers?{}={}",
+            path_segment("issue key", key)?,
+            client.jira_user_id().param(),
+            query_value(account_id)
+        ));
+        return match client.watcher_removal_target(key, account_id).await? {
+            Some(target) => dry_run_outcome_yaml(
+                format!("{} would be removed from {key}.", capitalised(&target)),
+                "DELETE",
+                path,
+                None,
+            ),
+            None => dry_run_no_change_yaml(format!(
+                "{account_id} is not watching {key}; nothing would be removed."
+            )),
+        };
+    }
     if !confirm {
         return Err(anyhow!(
             "Refusing to remove watcher {account_id} from {key}: pass `confirm: true` to authorise this destructive operation."
@@ -1421,9 +1450,14 @@ pub struct VoteRemoveParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
     /// Must be `true` to confirm this destructive operation; without it the
-    /// tool refuses. Defaults to `false`.
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read the votes and return the would-be request (method,
+    /// path), or say there is no vote to withdraw, without withdrawing it (and
+    /// without requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 pub(crate) async fn vote_list_yaml(client: &AtlassianClient, key: &str) -> Result<String> {
@@ -1440,7 +1474,27 @@ pub(crate) async fn vote_remove_yaml(
     client: &AtlassianClient,
     key: &str,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
+    if dry_run {
+        // As for a watcher: it reads the votes, so an issue that does not
+        // exist fails and one not voted for has nothing to withdraw
+        // (rust-works/jiraiya#542).
+        let path =
+            client.jira_api_path(&format!("issue/{}/votes", path_segment("issue key", key)?));
+        return if client.vote_removal_target(key).await? {
+            dry_run_outcome_yaml(
+                format!("Your vote on {key} would be withdrawn."),
+                "DELETE",
+                path,
+                None,
+            )
+        } else {
+            dry_run_no_change_yaml(format!(
+                "You have not voted for {key}; nothing would be withdrawn."
+            ))
+        };
+    }
     if !confirm {
         return Err(anyhow!(
             "Refusing to withdraw your vote from {key}: pass `confirm: true` to authorise this destructive operation."
@@ -3622,7 +3676,10 @@ impl JiraiyaServer {
         description = "Withdraw your vote from a JIRA issue. Destructive operation: callers \
                        must explicitly pass `confirm: true` for the withdrawal to proceed; \
                        otherwise the tool refuses with an error. Returns YAML `{status: ok, \
-                       changed}`; `changed: false` means you had not voted. Mirrors \
+                       changed}`; `changed: false` means you had not voted. With `dry_run: \
+                       true` (no `confirm` needed) it reads the votes and returns the DELETE it \
+                       would send, or `changed: false` when you have not voted; it fails on an \
+                       issue that does not exist. Mirrors \
                        `jiraiya jira vote remove`.",
         annotations(
             title = "Remove Jira vote",
@@ -3638,7 +3695,7 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            vote_remove_yaml(&client, &params.key, params.confirm).await
+            vote_remove_yaml(&client, &params.key, params.confirm, params.dry_run).await
         })
         .await
         .map_err(tool_error)?;
@@ -3781,7 +3838,10 @@ impl JiraiyaServer {
                        `confirm: true` for the removal to proceed; otherwise the tool \
                        refuses with an error. Returns YAML `{status: ok, changed}`; \
                        `changed: false` means the user was not watching the issue. A user Jira \
-                       does not know is an error. Mirrors `jiraiya jira watcher remove`.",
+                       does not know is an error. With `dry_run: true` (no `confirm` needed) \
+                       it reads the watchers and returns the DELETE it would send, or \
+                       `changed: false` when the user is not watching; it fails on an issue \
+                       that does not exist. Mirrors `jiraiya jira watcher remove`.",
         annotations(
             title = "Remove Jira watcher",
             read_only_hint = false,
@@ -3796,7 +3856,14 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            watcher_remove_yaml(&client, &params.key, &params.account_id, params.confirm).await
+            watcher_remove_yaml(
+                &client,
+                &params.key,
+                &params.account_id,
+                params.confirm,
+                params.dry_run,
+            )
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -6733,7 +6800,7 @@ mod tests {
     async fn watcher_remove_yaml_requires_confirm_true() {
         let server = MockServer::start().await;
         let client = mock_client(&server.uri());
-        let err = watcher_remove_yaml(&client, "PROJ-1", "abc", false)
+        let err = watcher_remove_yaml(&client, "PROJ-1", "abc", false, false)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -6752,7 +6819,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = watcher_remove_yaml(&client, "PROJ-1", "000000000000000000000abc", true)
+        let yaml = watcher_remove_yaml(&client, "PROJ-1", "000000000000000000000abc", true, false)
             .await
             .unwrap();
         assert_eq!(yaml, "status: ok\nchanged: true\n");
@@ -6776,7 +6843,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = watcher_remove_yaml(&client, "PROJ-1", "000000000000000000000abc", true)
+        let yaml = watcher_remove_yaml(&client, "PROJ-1", "000000000000000000000abc", true, false)
             .await
             .unwrap();
         assert_eq!(yaml, "status: ok\nchanged: false\n");
@@ -6792,10 +6859,99 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = watcher_remove_yaml(&client, "PROJ-1", "000000000000000000000abc", true)
+        let err = watcher_remove_yaml(&client, "PROJ-1", "000000000000000000000abc", true, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn watcher_remove_yaml_dry_run_names_the_watcher_without_confirm() {
+        let server = MockServer::start().await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
+        let yaml = watcher_remove_yaml(
+            &mock_client(&server.uri()),
+            "PROJ-1",
+            "000000000000000000000abc",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            yaml,
+            "dry_run: true\noutcome: Watcher 000000000000000000000abc would be \
+             removed from PROJ-1.\nmethod: DELETE\npath: \
+             /rest/api/3/issue/PROJ-1/watchers?accountId=000000000000000000000abc\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn watcher_remove_yaml_dry_run_says_when_the_user_is_not_watching() {
+        let server = MockServer::start().await;
+        mount_watchers(&server, &["other"]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"accountId": "000000000000000000000abc", "displayName": "A", "active": true}),
+            ))
+            .mount(&server)
+            .await;
+        let yaml = watcher_remove_yaml(
+            &mock_client(&server.uri()),
+            "PROJ-1",
+            "000000000000000000000abc",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            yaml,
+            "dry_run: true\noutcome: 000000000000000000000abc is not watching PROJ-1; nothing \
+             would be removed.\nchanged: false\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn watcher_remove_yaml_dry_run_fails_on_a_missing_issue() {
+        let server = MockServer::start().await;
+        let err = watcher_remove_yaml(
+            &mock_client(&server.uri()),
+            "PROJ-1",
+            "000000000000000000000abc",
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(
+                "Issue PROJ-1 does not exist, or you cannot see it, so nothing was removed"
+            ),
+            "{err:#}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_watcher_remove_handler_takes_dry_run() {
+        let server = MockServer::start().await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
+        let (_g, _home) = handler_env(&server);
+        let result = JiraiyaServer::new()
+            .jira_watcher_remove(Parameters(WatcherRemoveParams {
+                key: "PROJ-1".to_string(),
+                account_id: "000000000000000000000abc".to_string(),
+                confirm: false,
+                dry_run: true,
+            }))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     // ── votes ──────────────────────────────────────────────────────
@@ -6880,7 +7036,7 @@ mod tests {
     #[tokio::test]
     async fn vote_remove_yaml_requires_confirm_true() {
         let server = MockServer::start().await;
-        let err = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", false)
+        let err = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", false, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("confirm: true"), "{err}");
@@ -6892,7 +7048,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_votes(&server, 1, true).await;
         mount_vote_write(&server, "DELETE", 1).await;
-        let yaml = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", true)
+        let yaml = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", true, false)
             .await
             .unwrap();
         assert_eq!(yaml, "status: ok\nchanged: true\n");
@@ -6903,7 +7059,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_votes(&server, 1, false).await;
         mount_vote_write(&server, "DELETE", 0).await;
-        let yaml = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", true)
+        let yaml = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", true, false)
             .await
             .unwrap();
         assert_eq!(yaml, "status: ok\nchanged: false\n");
@@ -6918,10 +7074,70 @@ mod tests {
             .respond_with(ResponseTemplate::new(403).set_body_string("denied"))
             .mount(&server)
             .await;
-        let err = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", true)
+        let err = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", true, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn vote_remove_yaml_dry_run_previews_a_withdrawal_without_confirm() {
+        let server = MockServer::start().await;
+        mount_votes(&server, 1, true).await;
+        let yaml = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", false, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            yaml,
+            "dry_run: true\noutcome: Your vote on PROJ-1 would be withdrawn.\nmethod: DELETE\n\
+             path: /rest/api/3/issue/PROJ-1/votes\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn vote_remove_yaml_dry_run_says_when_there_is_no_vote() {
+        let server = MockServer::start().await;
+        mount_votes(&server, 1, false).await;
+        let yaml = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", false, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            yaml,
+            "dry_run: true\noutcome: You have not voted for PROJ-1; nothing would be \
+             withdrawn.\nchanged: false\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn vote_remove_yaml_dry_run_fails_on_a_missing_issue() {
+        let server = MockServer::start().await;
+        let err = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", false, true)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Jira could not read the votes on PROJ-1"),
+            "{err:#}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_vote_remove_handler_takes_dry_run() {
+        let server = MockServer::start().await;
+        mount_votes(&server, 1, true).await;
+        let (_g, _home) = handler_env(&server);
+        let result = JiraiyaServer::new()
+            .jira_vote_remove(Parameters(VoteRemoveParams {
+                key: "PROJ-1".to_string(),
+                confirm: false,
+                dry_run: true,
+            }))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     /// The three vote tools, driven through `create_client()`.
@@ -6942,6 +7158,7 @@ mod tests {
             srv.jira_vote_remove(Parameters(VoteRemoveParams {
                 key: key(),
                 confirm: true,
+                dry_run: false,
             }))
             .await,
         ] {
@@ -6963,6 +7180,7 @@ mod tests {
             srv.jira_vote_remove(Parameters(VoteRemoveParams {
                 key: key(),
                 confirm: false,
+                dry_run: false,
             }))
             .await,
         ]

@@ -3987,7 +3987,7 @@ Arguments:
 
 Options:
       --force    Skips the confirmation prompt
-      --dry-run  Prints what would be withdrawn without making any API calls
+      --dry-run  Prints what would be withdrawn without withdrawing it. Reads the issue's votes
   -h, --help     Print help
 
 
@@ -4055,7 +4055,7 @@ Arguments:
 Options:
       --user <USER>  Account ID of the user to remove, or on Server/Data Center their user name (not a display name or email: `jira user search` finds one)
       --force        Skips the confirmation prompt
-      --dry-run      Prints what would be removed without making any API calls
+      --dry-run      Prints what would be removed without removing it. Reads the issue's watchers
   -h, --help         Print help
 
 
