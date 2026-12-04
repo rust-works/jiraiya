@@ -244,6 +244,8 @@ tool exposed that was meant to be hidden:
 - a selection variable whose value is not UTF-8;
 - a `JIRAIYA_MCP_*` variable in an `env` map of `settings.json`, the base one
   or a profile's: the selection is never read from those maps;
+- a selection anywhere else outside the `mcp` section of `settings.json`; see
+  [A selection in the wrong place](#a-selection-in-the-wrong-place);
 - a `settings.json` that cannot be read, or one that does not parse (a
   `"read_only": "true"` string, for example) and may configure the selection;
   see [A settings file that cannot be
@@ -271,6 +273,30 @@ listed and served only while `jira_read` is exposed, and `confluence://`
 resources only while `confluence_read` is. Otherwise a read is refused with
 the tool's reason. `jiraiya://` resources are always served. Read-only mode
 keeps both read tools, so it keeps every resource.
+
+### A selection in the wrong place
+
+The server reads the selection in `settings.json` from the top-level `mcp`
+section only; there is no per-profile one. It does not start over a file that
+loads and puts a selection somewhere else, where it would have no effect:
+
+- a top-level key that is `mcp` but for its case, `-`, `_` or spaces, such as
+  `MCP`, whatever it holds;
+- a selection key, or a likely misspelling of one, anywhere else outside `mcp`:
+  at the top level, in a profile (`profiles.work.mcp.read_only`) or in another
+  section at any depth (`mcpp.read_only`). Written as `mcp.read_only` or as the
+  variable (`JIRAIYA_MCP_READ_ONLY`, in a pasted client configuration for
+  example), it counts too;
+- one of `read_only`, `toolsets`, `enabled_tools` or `disabled_tools`, written
+  just so, in an `env` map with a value that is not blank.
+
+The names of profiles are yours to choose and are not searched, and other keys
+the server does not know are still ignored. The error names the key and never
+its value:
+
+```text
+Error: settings.json has profiles.work.mcp.read_only outside the mcp section, where the server does not read it, so the server does not start; set mcp.read_only in the top-level mcp section instead, or remove the key
+```
 
 ### Toolsets
 
@@ -1387,6 +1413,10 @@ assistant's context, use `jira_read_to_file` or `confluence_read_to_file` (with
   `cannot be read`, set `HOME` in the client's `env` block to a directory.
   See [A settings file that cannot be
   loaded](#a-settings-file-that-cannot-be-loaded).
+- **The server exits at once with `outside the mcp section` (or `has a MCP
+  key`).** `settings.json` puts a tool selection where the server does not read
+  it. Move it into the top-level `mcp` section, or remove it. See
+  [A selection in the wrong place](#a-selection-in-the-wrong-place).
 - **Profiles or settings have no effect.** `settings.json` may not load.
   Look for the warning on stderr, or for `settings_error` in
   `atlassian_auth_status`; see

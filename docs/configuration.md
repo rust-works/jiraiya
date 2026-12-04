@@ -462,7 +462,9 @@ field is optional.
 | `disabled_tools`     | Tools to hide by name                                               | none; `JIRAIYA_MCP_DISABLED_TOOLS` overrides it |
 
 The tool selection is not read from the `env` maps: a `JIRAIYA_MCP_*` variable
-set in one stops the server.
+set in one stops the server. So does a selection anywhere else outside the
+top-level `mcp` section, in a profile for example, or a miscased `mcp`; see
+[A selection in the wrong place](mcp.md#a-selection-in-the-wrong-place).
 
 `log_level` and the tool selection are read once at start-up, so a change needs
 a server restart. `max_response_bytes` is read per tool call. See
