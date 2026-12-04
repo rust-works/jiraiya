@@ -454,7 +454,7 @@ pub fn plan_page_write(
             Some(warning) => plan.warnings.push(warning),
             None => plan
                 .warnings
-                .extend(check_digest(frontmatter, current, on_stale)?),
+                .extend(check_digest(frontmatter, target, current, on_stale)?),
         }
         // Without a `page_id` the document is not tied to a page, so another
         // site is only worth mentioning.
@@ -710,24 +710,21 @@ fn check_version(
 /// compare.
 fn check_digest(
     frontmatter: &ConfluenceFrontmatter,
+    target: ConfluenceContentType,
     current: &ContentItem,
     on_stale: OnStaleVersion,
 ) -> Result<Option<String>> {
-    let ContentMetadata::Confluence {
-        content_type,
-        live_doc,
-        ..
-    } = &current.metadata
-    else {
-        return Ok(None);
-    };
-    let noun = content_type.noun();
+    let noun = target.noun();
     let id = &current.id;
     let read = frontmatter.digest.as_deref().map(str::trim);
     let Some(read) = read.filter(|digest| !digest.is_empty()) else {
         // A document with no `version` does not say it was read from the
         // content.
-        return Ok((*live_doc && frontmatter.version.is_some()).then(|| {
+        let live_doc = matches!(
+            current.metadata,
+            ContentMetadata::Confluence { live_doc: true, .. }
+        );
+        return Ok((live_doc && frontmatter.version.is_some()).then(|| {
             format!(
                 "{noun} {id} is a live doc, whose editor publishes edits without a new version, \
                  and the document gives no `digest`, so whether the {noun} was edited since the \
@@ -1825,19 +1822,19 @@ mod tests {
             "{}",
             render(&item)
         );
-        if let ContentMetadata::Confluence { live_doc, .. } = &mut item.metadata {
-            *live_doc = false;
-        }
+        let metadata = |status: &str, live_doc| ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::Page,
+            space_key: "ENG".to_string(),
+            status: Some(status.to_string()),
+            version: Some(1),
+            parent_id: None,
+            live_doc,
+        };
+        item.metadata = metadata("current", false);
         assert!(!render(&item).contains("digest"), "{}", render(&item));
 
         // A read of an older version is not one of what the live doc holds.
-        if let ContentMetadata::Confluence {
-            live_doc, status, ..
-        } = &mut item.metadata
-        {
-            *live_doc = true;
-            *status = Some("historical".to_string());
-        }
+        item.metadata = metadata("historical", true);
         assert!(!render(&item).contains("digest"), "{}", render(&item));
         let section = crate::atlassian::section_view::section_document(
             &ContentItem {

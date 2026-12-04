@@ -188,10 +188,12 @@ pub fn section_document(
         _ => AdfDocument::new(),
     };
     let section = read_section(&body, selector)?;
-    let digest = (matches!(item.metadata, ContentMetadata::Jira { .. })
-        || item.is_held_by_digest())
-    .then(|| section_digest(item, &section))
-    .transpose()?;
+    let held = matches!(item.metadata, ContentMetadata::Jira { .. }) || item.is_held_by_digest();
+    let digest = if held {
+        Some(section_digest(item, &section)?)
+    } else {
+        None
+    };
     let markdown = adf_to_markdown(&AdfDocument {
         content: section.blocks,
         ..AdfDocument::new()
