@@ -1,5 +1,8 @@
 //! Filesystem path helpers: the home directory, and sanitising names from
 //! the server.
+//!
+//! The rules for a Windows file name are chosen by a parameter, so that they
+//! are tested on every platform.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -32,37 +35,98 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 /// `../../etc/passwd`) from escaping the destination directory. A name that had
 /// to be sanitised does not end in a space or a dot. Falls back to the
 /// attachment ID when this leaves no usable file name.
+///
+/// On Windows the name is also one that a file can have there, so that the
+/// content goes to a file of that name (rust-works/jiraiya#619):
+/// [`WINDOWS_RESERVED`] characters become `_`, no name ends in a space or a
+/// dot, and a device's name gets `_` in front.
 pub(crate) fn attachment_filename(title: &str, id: &str) -> String {
+    attachment_filename_on(title, id, cfg!(windows))
+}
+
+/// [`attachment_filename`] on Windows if `windows`, and elsewhere if not.
+fn attachment_filename_on(title: &str, id: &str, windows: bool) -> String {
     // Sanitised first, since removing a character can leave `..`.
     let line = terminal::line(title);
-    let sanitised = line != title;
-    final_component(&line)
-        .map(|name| {
+    let name = if windows {
+        windows_filename(&line)
+    } else {
+        let sanitised = line != title;
+        final_component(&line, &['/']).map(|name| {
             // Windows drops these from the end of a name, which would make one
             // file of this attachment and one named without them.
             if sanitised {
-                name.trim_end_matches([' ', '.']).to_string()
+                without_trailing_dots_and_spaces(name).to_string()
             } else {
-                name
+                name.to_string()
             }
         })
-        .filter(|name| !name.trim().is_empty())
+    };
+    name.filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| fallback_filename(id))
 }
 
-/// [`attachment_filename`] for a temporary file that only carries an
-/// attachment to another upload, which names it after the file: the title's
-/// characters are kept as the site holds them.
-pub(crate) fn upload_filename(title: &str, id: &str) -> String {
-    final_component(title).unwrap_or_else(|| fallback_filename(id))
+/// The characters, besides control characters and the separators `/` and `\`,
+/// that Windows does not allow in a file name. After a name, `:` addresses
+/// another stream of that file on NTFS.
+const WINDOWS_RESERVED: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
+
+/// The final component of `line` as the name of a Windows file, possibly
+/// empty, if there is one.
+fn windows_filename(line: &str) -> Option<String> {
+    // Replaced before the path is split: Windows reads a leading `a:` as a
+    // drive, which would cut it off the name.
+    let line = line.replace(|c| WINDOWS_RESERVED.contains(&c), "_");
+    let name = without_trailing_dots_and_spaces(final_component(&line, &['/', '\\'])?);
+    Some(if names_a_windows_device(name) {
+        format!("_{name}")
+    } else {
+        name.to_string()
+    })
 }
 
-/// The last component of `title` as a path, if it can name a file.
-fn final_component(title: &str) -> Option<String> {
-    Path::new(title)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty() && s != "." && s != "..")
+/// `name` as Windows would store it, which drops these from its end.
+fn without_trailing_dots_and_spaces(name: &str) -> &str {
+    name.trim_end_matches([' ', '.'])
+}
+
+/// Whether Windows may open a device rather than a file for `name`: what comes
+/// before its first dot, less trailing spaces, is a device's name, in any case.
+fn names_a_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    port.is_some_and(|number| {
+        let mut digits = number.chars();
+        matches!(
+            digits.next(),
+            Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
+        ) && digits.next().is_none()
+    })
+}
+
+/// The name to give the copy of an attachment on the site: the title's
+/// characters are kept as the site holds them, less any path before a `/`. It
+/// need not name a local file.
+pub(crate) fn upload_filename(title: &str, id: &str) -> String {
+    final_component(title, &['/']).map_or_else(|| fallback_filename(id), str::to_string)
+}
+
+/// The last component of `title` as a path divided by `separators`, if it can
+/// name a file.
+fn final_component<'a>(title: &'a str, separators: &[char]) -> Option<&'a str> {
+    title
+        .split(|c| separators.contains(&c))
+        .rfind(|part| !matches!(*part, "" | "."))
+        .filter(|part| *part != "..")
 }
 
 /// The name of an attachment whose title gives none.
@@ -91,9 +155,18 @@ pub(crate) fn attachment_destinations<'a>(
     dir: &Path,
     attachments: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Vec<PathBuf> {
+    attachment_destinations_on(dir, attachments, cfg!(windows))
+}
+
+/// [`attachment_destinations`] on Windows if `windows`, and elsewhere if not.
+fn attachment_destinations_on<'a>(
+    dir: &Path,
+    attachments: impl IntoIterator<Item = (&'a str, &'a str)>,
+    windows: bool,
+) -> Vec<PathBuf> {
     let named: Vec<(String, &str)> = attachments
         .into_iter()
-        .map(|(title, id)| (attachment_filename(title, id), id))
+        .map(|(title, id)| (attachment_filename_on(title, id, windows), id))
         .collect();
     let mut uses: HashMap<String, usize> = HashMap::new();
     for (name, _) in &named {
@@ -202,15 +275,181 @@ mod tests {
         ] {
             assert_eq!(attachment_filename(title, "7"), expected, "{title:?}");
         }
-        // A title with nothing to remove is kept as it is.
+        // Off Windows, a title with nothing to remove is kept as it is.
         for title in ["a.txt ", "a.txt.", "..."] {
-            assert_eq!(attachment_filename(title, "7"), title);
+            assert_eq!(attachment_filename_on(title, "7", false), title);
         }
     }
 
     #[test]
+    fn names_off_windows_keep_what_only_windows_refuses() {
+        for title in [
+            "a:b.txt",
+            "C:x",
+            "a<b>c\"d|e?f*g",
+            "a\\b.txt",
+            "NUL",
+            "con.txt",
+            " a. ",
+        ] {
+            assert_eq!(attachment_filename_on(title, "7", false), title);
+        }
+    }
+
+    #[test]
+    fn a_windows_name_has_no_reserved_character() {
+        for (title, expected) in [
+            ("a:b.txt", "a_b.txt"),
+            // Not a drive, which would cut the first two characters off.
+            ("C:x", "C_x"),
+            ("notes.txt::$DATA", "notes.txt__$DATA"),
+            ("a<b>c\"d|e?f*g", "a_b_c_d_e_f_g"),
+            ("what? (v2).png", "what_ (v2).png"),
+            ("..\\..\\x.txt", "x.txt"),
+            ("\\\\server\\share\\x/", "x"),
+            ("C:\\Windows\\win.ini", "win.ini"),
+            ("dir/.\\a.txt\\.", "a.txt"),
+            ("diagram.png", "diagram.png"),
+            (".env", ".env"),
+            ("Zoë שלום.png", "Zoë שלום.png"),
+        ] {
+            assert_eq!(
+                attachment_filename_on(title, "7", true),
+                expected,
+                "{title:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_windows_name_does_not_end_in_a_space_or_a_dot() {
+        for (title, expected) in [
+            ("a.txt.", "a.txt"),
+            ("a.txt ", "a.txt"),
+            ("a.txt . ..", "a.txt"),
+            (" a", " a"),
+            ("...", "attachment-7"),
+            (".. ", "attachment-7"),
+            (" . ", "attachment-7"),
+            ("..", "attachment-7"),
+            ("x\\..", "attachment-7"),
+            ("dir/...", "attachment-7"),
+            ("", "attachment-7"),
+        ] {
+            assert_eq!(
+                attachment_filename_on(title, "7", true),
+                expected,
+                "{title:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_windows_name_is_not_a_devices() {
+        for device in [
+            "CON",
+            "prn",
+            "Aux",
+            "NUL",
+            "NUL.txt",
+            "nul.tar.gz",
+            "NUL .txt",
+            "CONIN$",
+            "conout$",
+            "COM0",
+            "com9.log",
+            "LPT1",
+            "COM\u{b9}",
+            "lpt\u{b3}.txt",
+        ] {
+            assert_eq!(
+                attachment_filename_on(device, "7", true),
+                format!("_{device}"),
+                "{device:?}"
+            );
+        }
+        assert_eq!(attachment_filename_on("x/NUL. ", "7", true), "_NUL");
+        for name in [
+            "CONSOLE", "NULL.txt", "a.NUL", " NUL", ".NUL", "_NUL", "COM", "COM10", "LPTx",
+            "COMa.txt",
+        ] {
+            assert_eq!(attachment_filename_on(name, "7", true), name, "{name:?}");
+        }
+    }
+
+    /// Titles that Windows would not store under their own names.
+    const AWKWARD_ON_WINDOWS: [&str; 14] = [
+        "a.txt.",
+        "b.txt ",
+        "c:d.txt",
+        "E:f",
+        "notes::$DATA",
+        "g<h>i\"j|k?l*m",
+        "NUL",
+        "nul.txt",
+        "CON .log",
+        "AUX",
+        "COM1",
+        "LPT\u{b9}",
+        "CONOUT$",
+        "...",
+    ];
+
+    #[test]
+    fn a_windows_name_is_the_name_of_the_file_written() {
+        // On Windows this is the check itself; elsewhere it shows the names
+        // can be written.
+        for title in AWKWARD_ON_WINDOWS {
+            let dir = tempfile::tempdir().unwrap();
+            let name = attachment_filename_on(title, "7", true);
+            std::fs::write(dir.path().join(&name), title).unwrap();
+
+            let listed: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(listed, [name.as_str()], "{title:?}");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(&name)).unwrap(),
+                title
+            );
+        }
+    }
+
+    /// Why Windows needs rules of its own (rust-works/jiraiya#619).
+    #[cfg(windows)]
+    #[test]
+    fn windows_stores_these_names_as_something_else() {
+        for (name, stored) in [
+            ("a.txt.", &["a.txt"][..]),
+            ("a.txt ", &["a.txt"]),
+            ("ab:c", &["ab"]),
+            ("NUL", &[]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(name), "x").unwrap();
+            let listed: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(listed, stored, "{name:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a?b"), "x").unwrap_err();
+    }
+
+    #[test]
     fn upload_filename_keeps_the_characters_of_the_title() {
-        for title in ["a\u{200f}b.txt", "a\u{1b}b", "  "] {
+        // On Windows too, whose rules are for local files only.
+        for title in [
+            "a\u{200f}b.txt",
+            "a\u{1b}b",
+            "  ",
+            "a:b?.txt",
+            "NUL",
+            "a.txt.",
+            "a\\b",
+        ] {
             assert_eq!(upload_filename(title, "7"), title);
         }
         assert_eq!(upload_filename("../x\u{202e}", "7"), "x\u{202e}");
@@ -302,6 +541,28 @@ mod tests {
                 "attachment-4-4",
                 "attachment-4-5",
             ]
+        );
+    }
+
+    #[test]
+    fn destinations_tell_apart_names_that_windows_would_store_as_one() {
+        let attachments = [
+            ("a.txt", "1"),
+            ("a.txt.", "2"),
+            ("A.TXT ", "3"),
+            ("b:c", "4"),
+            ("b?c", "5"),
+            ("nul", "6"),
+            ("_NUL", "8"),
+        ];
+        let names: Vec<String> =
+            attachment_destinations_on(Path::new("d"), attachments.iter().copied(), true)
+                .into_iter()
+                .map(|path| path.strip_prefix("d").unwrap().display().to_string())
+                .collect();
+        assert_eq!(
+            names,
+            ["a-1.txt", "a-2.txt", "A-3.TXT", "b_c-4", "b_c-5", "_nul-6", "_NUL-8"]
         );
     }
 

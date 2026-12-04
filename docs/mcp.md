@@ -988,7 +988,9 @@ overwritten. Only the description is sent.
 `confluence_attachment_download` refuse to replace an existing file, and
 download nothing, unless `overwrite` is `true`. Jira attachments that share a
 file name each get their ID in it. A name taken from an attachment loses its
-control and bidirectional characters. `confluence_download` takes `on_conflict`:
+control and bidirectional characters, and on Windows is
+[changed to one a file can have](user-guide.md#attachment-file-names-on-windows).
+`confluence_download` takes `on_conflict`:
 `backup` (default) copies an existing page or attachment file under `.backups/`
 before replacing it, `skip` leaves it and `overwrite` replaces it. Without an
 output path, these tools write to a new temporary directory, which is left in
