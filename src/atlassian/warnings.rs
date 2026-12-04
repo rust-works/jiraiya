@@ -14,7 +14,8 @@
 //! - inside [`discard`] (a parse that only probes whether text would read as
 //!   syntax), it is dropped;
 //! - inside [`probe`] (a conversion repeated to learn what it says), it is
-//!   handed back to the caller, and neither printed nor logged;
+//!   handed back to the caller, and neither printed nor logged ([`observe`]
+//!   reports it too);
 //! - outside all of these, it is logged with [`tracing::warn!`].
 //!
 //! The scope is task-local, like [`crate::request_log::CTX`], so concurrent
@@ -112,6 +113,18 @@ pub fn probe<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     })
 }
 
+/// Runs `f`, reporting its warnings as usual, through the active scope, once
+/// it returns, and returning them as well, each once.
+///
+/// It is for work whose caller has to know what was lost in it.
+pub fn observe<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let (output, warnings) = probe(f);
+    for warning in &warnings {
+        report(warning.clone());
+    }
+    (output, warnings)
+}
+
 /// Runs `future` with each warning it reports printed on stderr as a
 /// `warning: …` line.
 pub async fn print_to_stderr<F: Future>(future: F) -> F::Output {
@@ -173,6 +186,22 @@ mod tests {
             assert!(outer.is_empty(), "{outer:?}");
         });
         assert!(!logs.contains("probed"), "{logs}");
+    }
+
+    #[test]
+    fn observing_hands_back_its_warnings_and_reports_them() {
+        let (handed, reported) = collect_sync(|| {
+            report("before");
+            let (output, observed) = observe(|| {
+                report("observed");
+                report("observed");
+                7
+            });
+            assert_eq!(output, 7);
+            observed
+        });
+        assert_eq!(handed, ["observed"]);
+        assert_eq!(reported, ["before", "observed"]);
     }
 
     #[test]

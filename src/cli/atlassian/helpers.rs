@@ -15,6 +15,7 @@ use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, EDIT_CLI};
+use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
@@ -36,7 +37,7 @@ use crate::atlassian::jira_write::{
 use crate::atlassian::warnings;
 use crate::cli::confirm::ask;
 
-use super::edit_session::{edit_and_apply, OpenEditor, ReadLine};
+use super::edit_session::{edit_and_apply, Applied, OpenEditor, ReadLine};
 use super::format::ContentFormat;
 use crate::utils::terminal::{self, safe_eprintln, safe_print, safe_println, Document};
 
@@ -687,30 +688,47 @@ fn only_respelt(edited: &AdfDocument, shown: &str) -> bool {
         .is_some_and(|shown| same_body(edited, &shown))
 }
 
-/// The warnings that converting `edited`, the body of the document the editor
-/// returned, gives and converting `shown`, the markdown the editor was given,
-/// does not: what has been typed since that the conversion drops or does not
-/// read as it was meant.
-fn new_warnings(edited: &str, shown: &str) -> Vec<String> {
-    let warned = |markdown| warnings::probe(|| markdown_to_adf(markdown)).1;
+/// The warnings that `warned` gives of `edited`, the body of the document the
+/// editor returned, and not of `shown`, the markdown the editor was given:
+/// what has been typed since that is dropped or not read as it was meant.
+fn new_warnings(edited: &str, shown: &str, warned: fn(&str) -> Vec<String>) -> Vec<String> {
     let shown = warned(shown);
     let mut new = warned(edited);
     new.retain(|warning| !shown.contains(warning));
     new
 }
 
+/// What converting `markdown` warns about, without reporting it.
+fn conversion_warnings(markdown: &str) -> Vec<String> {
+    warnings::probe(|| markdown_to_adf(markdown)).1
+}
+
+/// What converting `markdown`, the body of a page or blog post, and updating
+/// it with the result warns about, without reporting it: what the conversion
+/// loses and what Confluence will change in the links.
+fn page_body_warnings(markdown: &str) -> Vec<String> {
+    let (adf, mut warned) = warnings::probe(|| markdown_to_adf(markdown));
+    if let Ok(adf) = adf {
+        warned.extend(link_warnings(&adf, LinkWrite::Update));
+    }
+    warned
+}
+
 /// Writes the page document the editor returned, checked against `original`,
-/// the page the editor was given. Nothing is sent when the edit changes
-/// neither the title nor the body, and that is an error, so that the document
-/// is kept, when the conversion warns about what was typed. So is an update
-/// that Confluence accepts without making a new version.
+/// the page the editor was given. Part of the edit is not applied when the
+/// plan declines it, or when what was typed is dropped by the conversion or
+/// will be changed by Confluence. An update sent without it answers
+/// [`Applied::InPart`]. Nothing is sent when the edit changes neither the
+/// title nor the body, and that is an error, so that the document is kept,
+/// when part of it is not applied. So is an update that Confluence accepts
+/// without making a new version.
 async fn apply_page_edit(
     id: &str,
     api: &dyn AtlassianApi,
     instance_url: &str,
     original: &ContentItem,
     final_content: &str,
-) -> Result<()> {
+) -> Result<Applied> {
     use tracing::debug;
 
     let content = PageContent::from_document(final_content)?;
@@ -744,25 +762,24 @@ async fn apply_page_edit(
         } => ConfluenceContentType::BlogPost,
         _ => ConfluenceContentType::Page,
     };
+    // What was asked for and will not be in the content exists only in the
+    // document (issues rust-works/jiraiya#597 and #616).
+    let mut lost = std::mem::take(&mut plan.not_applied);
+    if let Some(edited) = content.source.as_deref() {
+        lost.extend(new_warnings(edited, &shown.body, page_body_warnings));
+    }
     // With nothing to write, none of the checks of a write apply.
     if plan.unchanged || (untouched && plan.title.is_none()) {
         print_write_warnings(&plan.warnings);
-        // What was typed and dropped exists only in the document (issue
-        // rust-works/jiraiya#597).
-        let lost = content
-            .source
-            .as_deref()
-            .map(|edited| new_warnings(edited, &shown.body))
-            .unwrap_or_default();
         if !lost.is_empty() {
             bail!(
                 "Nothing was written: the edit changes neither the title nor the body of \
-                 {content_type} {id}, and converting it warns: {}",
+                 {content_type} {id}, and not all of it can be applied: {}",
                 lost.join("; ")
             );
         }
         safe_println!("{}", unchanged_edit_message(content_type, id));
-        return Ok(());
+        return Ok(Applied::Whole);
     }
     let validated = match &original.body_adf {
         Some(adf) if untouched => ValidatedAdfDocument::try_new(
@@ -826,7 +843,7 @@ async fn apply_page_edit(
         );
     }
     safe_println!("Updated {id} successfully.");
-    Ok(())
+    Ok(Applied::without(lost))
 }
 
 /// Interactive fetch-edit-push cycle for a JIRA issue. Applies every writable
@@ -835,29 +852,52 @@ async fn apply_page_edit(
 pub async fn run_jira_edit(key: &str, client: &AtlassianClient, instance_url: &str) -> Result<()> {
     safe_println!("Fetching {key}...");
     let issue = client.get_issue(key).await?;
-    let original_content = issue_to_jfm_document(&issue, instance_url)?.render()?;
+    run_jira_edit_with(
+        key,
+        client,
+        &issue,
+        instance_url,
+        &mut read_stdin_line,
+        &mut open_editor,
+    )
+    .await
+}
 
-    let (issue, original) = (&issue, original_content.as_str());
+/// [`run_jira_edit`] of `issue`, the issue already read as `key`, with the
+/// terminal injected.
+async fn run_jira_edit_with(
+    key: &str,
+    client: &AtlassianClient,
+    issue: &JiraIssue,
+    instance_url: &str,
+    read_line: &mut ReadLine<'_>,
+    editor: &mut OpenEditor<'_>,
+) -> Result<()> {
+    let original_content = issue_to_jfm_document(issue, instance_url)?.render()?;
+
+    let original = original_content.as_str();
     edit_and_apply(
         key,
         original_content.clone(),
-        &mut read_stdin_line,
-        &mut open_editor,
+        read_line,
+        editor,
         |edited| async move { apply_jira_edit(key, client, issue, original, &edited).await },
     )
     .await
 }
 
 /// Writes the difference between the document the editor was given and the one
-/// it returned. Finding nothing to send is an error, so that the document is
-/// kept, when the conversion warns about what was typed.
+/// it returned. Part of the edit is not applied when the plan declines it, or
+/// when what was typed is dropped by the conversion. A write sent without it
+/// answers [`Applied::InPart`]. Finding nothing to send is an error, so that
+/// the document is kept, when part of the edit is not applied.
 async fn apply_jira_edit(
     key: &str,
     client: &AtlassianClient,
     original: &JiraIssue,
     original_content: &str,
     final_content: &str,
-) -> Result<()> {
+) -> Result<Applied> {
     let before = JiraDocument::parse(original_content)?;
     let after = JiraDocument::parse(final_content)?;
 
@@ -902,21 +942,21 @@ async fn apply_jira_edit(
     .await?;
     plan.set_description(effect, original);
 
-    // As for a page: what was typed and dropped exists only in the document
-    // (issue rust-works/jiraiya#597).
-    if description.is_none() && plan.fields.is_empty() {
-        let lost = new_warnings(&after.body, &before.body);
-        if !lost.is_empty() {
-            print_write_warnings(&plan.warnings);
-            bail!(
-                "Nothing was written: the edit changes nothing in {key} that can be written, and \
-                 converting it warns: {}",
-                lost.join("; ")
-            );
-        }
+    // As for a page: what was asked for and will not be in the issue exists
+    // only in the document (issues rust-works/jiraiya#597 and #616).
+    let mut lost = std::mem::take(&mut plan.not_applied);
+    lost.extend(new_warnings(&after.body, &before.body, conversion_warnings));
+    if description.is_none() && plan.fields.is_empty() && !lost.is_empty() {
+        print_write_warnings(&plan.warnings);
+        bail!(
+            "Nothing was written: the edit changes nothing in {key} that can be written, and not \
+             all of it can be applied: {}",
+            lost.join("; ")
+        );
     }
 
-    run_write_jira_document(key, description.as_ref(), &plan, true, client).await
+    run_write_jira_document(key, description.as_ref(), &plan, true, client).await?;
+    Ok(Applied::without(lost))
 }
 
 /// Reads one menu answer. Stdin is not held locked between answers because
@@ -2362,14 +2402,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn jira_edit_of_a_read_only_field_sends_nothing() {
-        assert!(edited("status: To Do", "status: Done").await.is_empty());
-    }
-
     /// Applies an edit of the mock Confluence page's document, with `from`
     /// replaced by `to`. Returns the result and whether an update was sent.
-    async fn page_edit(from: &str, to: &str) -> (Result<()>, bool) {
+    async fn page_edit(from: &str, to: &str) -> (Result<Applied>, bool) {
         const SITE: &str = "https://example.atlassian.net";
         let api = MockApi::confluence_page(None);
         let original = content_item_to_document(&api.content, SITE)
@@ -2443,7 +2478,7 @@ mod tests {
         api: &MockApi,
         original: &ContentItem,
         replacements: &[(&str, &str)],
-    ) -> Result<()> {
+    ) -> Result<Applied> {
         const SITE: &str = "https://example.atlassian.net";
         let document = content_item_to_document(original, SITE)
             .unwrap()
@@ -2761,7 +2796,7 @@ mod tests {
         assert!(
             message.starts_with(
                 "Nothing was written: the edit changes neither the title nor the body of page \
-                 12345, and converting it warns: "
+                 12345, and not all of it can be applied: "
             ),
             "{message}"
         );
@@ -2812,6 +2847,8 @@ mod tests {
     fn only_a_warning_the_shown_markdown_does_not_give_is_new() {
         let titled = "![a](https://example.com/a.png \"one\")\n";
         let ((), reported) = warnings::collect_sync(|| {
+            let new_warnings =
+                |edited: &str, shown: &str| new_warnings(edited, shown, conversion_warnings);
             assert!(new_warnings(titled, titled).is_empty());
             assert!(new_warnings("Plain\n", titled).is_empty());
             assert_eq!(new_warnings(titled, "Plain\n").len(), 1);
@@ -2865,22 +2902,497 @@ mod tests {
         assert!(
             message.starts_with(
                 "Nothing was written: the edit changes nothing in PROJ-1 that can be written, and \
-                 converting it warns: "
+                 not all of it can be applied: "
             ),
             "{message}"
         );
     }
 
+    // ── an edit applied only in part (issue rust-works/jiraiya#616) ──
+
+    /// What a driven `jira edit` session did.
+    struct JiraRun {
+        result: Result<()>,
+        /// The session's document, if it was kept.
+        kept: Option<String>,
+        /// The session's file.
+        file: std::path::PathBuf,
+        /// The field payloads of the updates sent.
+        sent: Vec<serde_json::Value>,
+    }
+
+    impl JiraRun {
+        /// The error of a session that wrote only part of the edit, and kept
+        /// the document.
+        fn applied_in_part(&self) -> String {
+            let message = self.result.as_ref().unwrap_err().to_string();
+            assert!(
+                message.starts_with("Only part of the edit was applied: "),
+                "{message}"
+            );
+            assert!(
+                message.contains(&self.file.display().to_string()),
+                "{message}"
+            );
+            assert!(self.kept.is_some());
+            message
+        }
+
+        /// The error of a session that wrote nothing, was quit, and kept the
+        /// document.
+        fn not_applied(&self) {
+            let message = self.result.as_ref().unwrap_err().to_string();
+            assert!(message.contains("were not applied"), "{message}");
+            assert!(
+                message.contains(&self.file.display().to_string()),
+                "{message}"
+            );
+            assert!(self.kept.is_some());
+            assert!(self.sent.is_empty(), "{:?}", self.sent);
+        }
+    }
+
+    /// Drives `jira edit` of `issue`: the document is edited with `edit`,
+    /// accepted, and the session quit if the menu returns. `server` answers
+    /// the requests.
+    async fn drive_jira_edit(
+        server: &wiremock::MockServer,
+        issue: &JiraIssue,
+        edit: impl Fn(&str) -> String + Send + Sync,
+    ) -> JiraRun {
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let mut input: &[u8] = b"e\na\nq\n";
+        let mut file = std::path::PathBuf::new();
+        let result = run_jira_edit_with(
+            "PROJ-1",
+            &client,
+            issue,
+            &server.uri(),
+            &mut |line| io::BufRead::read_line(&mut input, line),
+            &mut |path| {
+                path.clone_into(&mut file);
+                let document = fs::read_to_string(path)?;
+                fs::write(path, edit(&document))?;
+                Ok(())
+            },
+        )
+        .await;
+        let kept = fs::read_to_string(&file).ok();
+        if kept.is_some() {
+            fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        }
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json::<serde_json::Value>().unwrap()["fields"].clone())
+            .collect();
+        JiraRun {
+            result,
+            kept,
+            file,
+            sent,
+        }
+    }
+
     #[tokio::test]
-    async fn jira_edit_with_a_field_to_write_beside_a_dropped_change_writes_it() {
+    async fn jira_edit_with_a_field_to_write_beside_a_dropped_change_keeps_the_file() {
         let issue = JiraIssue {
             description_adf: Some(image_body()),
             ..edit_issue()
         };
-        assert_eq!(
-            edited_issue(&issue, &[TITLE_IMAGE, ("- old", "- new")]).await,
-            [serde_json::json!({"labels": ["new"]})]
+        let server = wiremock::MockServer::start().await;
+        let run = drive_jira_edit(&server, &issue, |document| {
+            replaced(document, &[TITLE_IMAGE, ("- old", "- new")])
+        })
+        .await;
+        let message = run.applied_in_part();
+        assert!(message.contains("\"A caption\" is dropped"), "{message}");
+        assert_eq!(run.sent, [serde_json::json!({"labels": ["new"]})]);
+        assert!(run.kept.unwrap().contains("A caption"));
+    }
+
+    #[tokio::test]
+    async fn jira_edit_with_a_body_change_beside_a_dropped_change_keeps_the_file() {
+        let issue = JiraIssue {
+            description_adf: Some(image_body()),
+            ..edit_issue()
+        };
+        let server = wiremock::MockServer::start().await;
+        let run = drive_jira_edit(&server, &issue, |document| {
+            replaced(document, &[TITLE_IMAGE, ("\nBody", "\nNew body")])
+        })
+        .await;
+        run.applied_in_part();
+        assert!(run.sent[0]["description"].is_object(), "{:?}", run.sent);
+    }
+
+    #[tokio::test]
+    async fn jira_edit_applied_whole_leaves_nothing_behind() {
+        let server = wiremock::MockServer::start().await;
+        let run = drive_jira_edit(&server, &edit_issue(), |document| {
+            replaced(document, &[("- old", "- new")])
+        })
+        .await;
+        run.result.unwrap();
+        assert_eq!(run.kept, None);
+        assert_eq!(run.sent.len(), 1);
+    }
+
+    /// Edits of the document of [`edit_issue`] that the planner declines, and
+    /// what it says of each.
+    const DECLINED: [(&str, &str, &str); 6] = [
+        ("summary: Title", "summary: ''", "`summary` cannot be empty"),
+        ("status: To Do", "status: Done", "`status` is read-only"),
+        (
+            "status: To Do",
+            "status: To Do\nproject: OTHER",
+            "`project` is read-only",
+        ),
+        (
+            "priority: Medium",
+            "priority: ''",
+            "`priority` cannot be cleared",
+        ),
+        (
+            "issue_type: Task",
+            "issue_type: ''",
+            "`issue_type` cannot be cleared",
+        ),
+        (
+            "status: To Do",
+            "status: To Do\nreporter: Someone Else",
+            "`reporter` is not looked up by name",
+        ),
+    ];
+
+    #[tokio::test]
+    async fn jira_edit_whose_only_change_is_declined_keeps_the_file() {
+        for (from, to, said) in DECLINED {
+            let server = wiremock::MockServer::start().await;
+            let run = drive_jira_edit(&server, &edit_issue(), |document| {
+                replaced(document, &[(from, to)])
+            })
+            .await;
+            run.not_applied();
+
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            let original = issue_to_jfm_document(&edit_issue(), &server.uri())
+                .unwrap()
+                .render()
+                .unwrap();
+            let changed = replaced(&original, &[(from, to)]);
+            let message = apply_jira_edit("PROJ-1", &client, &edit_issue(), &original, &changed)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "Nothing was written: the edit changes nothing in PROJ-1 that can be \
+                     written, and not all of it can be applied: {said}"
+                )),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn jira_edit_with_a_field_to_write_beside_a_declined_one_keeps_the_file() {
+        for (from, to, said) in DECLINED {
+            let server = wiremock::MockServer::start().await;
+            let run = drive_jira_edit(&server, &edit_issue(), |document| {
+                replaced(document, &[("- old", "- new"), (from, to)])
+            })
+            .await;
+            let message = run.applied_in_part();
+            assert!(message.contains(said), "{message}");
+            assert_eq!(run.sent, [serde_json::json!({"labels": ["new"]})]);
+        }
+    }
+
+    #[tokio::test]
+    async fn jira_edit_does_not_decline_a_line_left_as_a_padded_value_was_read() {
+        let issue = JiraIssue {
+            status: Some("To Do ".to_string()),
+            reporter: Some("Rita Example ".to_string()),
+            ..edit_issue()
+        };
+        let server = wiremock::MockServer::start().await;
+        let run = drive_jira_edit(&server, &issue, |document| {
+            replaced(document, &[("- old", "- new")])
+        })
+        .await;
+        run.result.unwrap();
+        assert_eq!(run.kept, None);
+    }
+
+    /// An issue whose rich-text custom field `Notes` holds [`image_body`],
+    /// with the requests that reading it and its edit screen answer.
+    async fn mount_notes(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "key": "PROJ-1",
+                    "fields": {"summary": "Title", "labels": ["old"],
+                        "customfield_1": image_body(), "customfield_2": image_body()},
+                    "names": {"customfield_1": "Notes", "customfield_2": "Hidden"}
+                })),
+            )
+            .mount(server)
+            .await;
+        let textarea = "com.atlassian.jira.plugin.system.customfieldtypes:textarea";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "fields": {"customfield_1": {"name": "Notes",
+                        "schema": {"type": "string", "custom": textarea}}}
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// `document` with a body section for custom field `id`, named `name`.
+    fn with_section(document: &str, name: &str, id: &str, body: &str) -> String {
+        format!("{document}\n---\n<!-- field: {name} ({id}) -->\n\n{body}")
+    }
+
+    /// `document` with `Notes` given as a `custom_fields:` entry of `markdown`.
+    fn with_entry(document: &str, markdown: &str) -> String {
+        let entry = format!(
+            "summary: Title\ncustom_fields:\n  Notes: {}\n",
+            serde_json::json!(markdown)
         );
+        replaced(document, &[("summary: Title\n", &entry)])
+    }
+
+    /// What [`image_body`] reads as, with a title typed on the image.
+    const TITLED_NOTES: &str = "Body\n\n![shot](https://example.com/a.png \"Typed caption\")\n";
+
+    #[tokio::test]
+    async fn jira_edit_of_a_hand_added_value_with_a_dropped_addition_keeps_the_file() {
+        for entry in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            mount_notes(&server).await;
+            let run = drive_jira_edit(&server, &edit_issue(), |document| {
+                if entry {
+                    with_entry(document, TITLED_NOTES)
+                } else {
+                    with_section(document, "Notes", "customfield_1", TITLED_NOTES)
+                }
+            })
+            .await;
+            let message = run.applied_in_part();
+            assert!(
+                message.contains("\"Typed caption\" is dropped"),
+                "{message}"
+            );
+            // The field is sent as it was: only the caption was new.
+            assert_eq!(
+                run.sent,
+                [serde_json::json!({"customfield_1": image_body()})]
+            );
+            assert!(run.kept.unwrap().contains("Typed caption"));
+        }
+    }
+
+    #[tokio::test]
+    async fn jira_edit_of_a_hand_added_value_written_whole_leaves_nothing_behind() {
+        for entry in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            mount_notes(&server).await;
+            let run = drive_jira_edit(&server, &edit_issue(), |document| {
+                let markdown = "Rewritten\n";
+                if entry {
+                    with_entry(document, markdown)
+                } else {
+                    with_section(document, "Notes", "customfield_1", markdown)
+                }
+            })
+            .await;
+            run.result.unwrap();
+            assert_eq!(run.kept, None, "{entry}");
+            assert_eq!(run.sent.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn jira_edit_of_a_hand_added_value_that_cannot_be_written_keeps_the_file() {
+        // The field `Hidden` holds a value and is not on the edit screen.
+        let server = wiremock::MockServer::start().await;
+        mount_notes(&server).await;
+        let run = drive_jira_edit(&server, &edit_issue(), |document| {
+            with_section(document, "Hidden", "customfield_2", "Typed\n")
+        })
+        .await;
+        run.not_applied();
+
+        let server = wiremock::MockServer::start().await;
+        mount_notes(&server).await;
+        let run = drive_jira_edit(&server, &edit_issue(), |document| {
+            let document = replaced(document, &[("- old", "- new")]);
+            with_section(&document, "Hidden", "customfield_2", "Typed\n")
+        })
+        .await;
+        let message = run.applied_in_part();
+        assert!(message.contains("`Hidden` is not editable"), "{message}");
+        assert_eq!(run.sent, [serde_json::json!({"labels": ["new"]})]);
+    }
+
+    /// The mock page or blog post, holding [`image_body`].
+    fn image_content(content_type: ConfluenceContentType) -> MockApi {
+        let mut api = MockApi::confluence_page(Some(image_body()));
+        if let ContentMetadata::Confluence {
+            content_type: current,
+            ..
+        } = &mut api.content.metadata
+        {
+            *current = content_type;
+        }
+        api
+    }
+
+    /// Asserts that the driven session wrote only part of the edit and kept
+    /// `file`, and removes it. Returns the error.
+    fn assert_applied_in_part(api: &MockApi, result: Result<()>, file: &std::path::Path) -> String {
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.starts_with("Only part of the edit was applied: "),
+            "{message}"
+        );
+        assert!(message.contains(&file.display().to_string()), "{message}");
+        assert!(api.was_update_called());
+        assert!(file.exists());
+        fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        message
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_that_writes_beside_a_dropped_addition_keeps_the_file() {
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            // The title changed, and the body sent as read; or the body changed.
+            for change in [
+                ("title: Test Page", "title: Renamed"),
+                ("\nBody", "\nNew body"),
+            ] {
+                let api = image_content(content_type);
+                let edits = [TITLE_IMAGE, change];
+                let mut input: &[u8] = b"e\na\nq\n";
+                let mut file = std::path::PathBuf::new();
+                let result = run_edit_with(
+                    "12345",
+                    &api,
+                    api.content.clone(),
+                    "https://example.atlassian.net",
+                    &mut |line| io::BufRead::read_line(&mut input, line),
+                    &mut |path| {
+                        path.clone_into(&mut file);
+                        let content = fs::read_to_string(path)?;
+                        fs::write(path, replaced(&content, &edits))?;
+                        Ok(())
+                    },
+                )
+                .await;
+                let message = assert_applied_in_part(&api, result, &file);
+                assert!(message.contains("\"A caption\" is dropped"), "{message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_that_writes_a_link_confluence_will_change_keeps_the_file() {
+        for (to, said) in [
+            (
+                "[x](sftp://example.com/a)",
+                "Confluence will store the address",
+            ),
+            (
+                "[x](https://example.com/ \"tip\")",
+                "Confluence discards a link's title",
+            ),
+        ] {
+            let api = image_content(ConfluenceContentType::Page);
+            let to = format!("\n{to}");
+            let (result, file) = drive_page_edit(&api, "e\na\n", &[("\nBody", &to)]).await;
+            let message = assert_applied_in_part(&api, result, &file);
+            assert!(message.contains(said), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_beside_a_link_the_content_already_had_is_applied_whole() {
+        let body = markdown_to_adf("Body [x](sftp://example.com/a)\n").unwrap();
+        let api = MockApi::confluence_page(Some(serde_json::to_value(body).unwrap()));
+        let applied = apply_edit(&api, &api.content, &[("Body", "New body")])
+            .await
+            .unwrap();
+        assert_eq!(applied, Applied::Whole);
+        assert!(api.was_update_called());
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_whose_only_change_is_an_emptied_title_keeps_the_file() {
+        let api = MockApi::confluence_page(None);
+        let (result, file) =
+            drive_page_edit(&api, "e\na\nq\n", &[("title: Test Page", "title: ''")]).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("were not applied"), "{err}");
+        assert!(err.contains(&file.display().to_string()), "{err}");
+        assert!(!api.was_update_called());
+        assert!(file.exists());
+        fs::remove_dir_all(file.parent().unwrap()).unwrap();
+
+        let err = apply_edit(&api, &api.content, &[("title: Test Page", "title: ''")])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Nothing was written: the edit changes neither the title nor the body of page 12345, \
+             and not all of it can be applied: the document's title is empty; the current title \
+             is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_that_writes_beside_an_emptied_title_keeps_the_file() {
+        let api = image_content(ConfluenceContentType::Page);
+        let applied = apply_edit(
+            &api,
+            &api.content,
+            &[("title: Test Page", "title: ''"), ("\nBody", "\nNew body")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            applied,
+            Applied::InPart(vec![
+                "the document's title is empty; the current title is kept".to_string()
+            ])
+        );
+        assert!(api.was_update_called());
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_of_content_without_a_title_does_not_decline_it() {
+        let mut api = image_content(ConfluenceContentType::Page);
+        api.content.title = String::new();
+        let applied = apply_edit(&api, &api.content, &[("\nBody", "\nNew body")])
+            .await
+            .unwrap();
+        assert_eq!(applied, Applied::Whole);
+        assert!(api.was_update_called());
     }
 
     #[tokio::test]

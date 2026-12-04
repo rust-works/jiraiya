@@ -432,12 +432,23 @@ and with a new title the stored body is sent as it was read. When there is
 nothing to write, none of the checks of a write apply, so the edit is not
 refused for the editor's draft, for media Confluence cannot find or for a
 version published while the editor was open. The frontmatter is still checked.
-An edit that has nothing to write, but whose body converts with a warning that
-the markdown the editor was given does not (an image title added, say), is not
-done with: what was typed is lost in the conversion, so the edit reports that
-nothing was written and keeps the document. It keeps it too when Confluence
-accepts its update without making a new version (see the end of this section),
-as the document is then the only copy of what was typed.
+
+An edit is not done with while part of it is not applied, as the document is
+then the only copy of that part. Part of it is not applied when:
+
+- its body converts with a warning that the markdown the editor was given does
+  not (an image title added, say);
+- its body has a link that Confluence will change, or a link title it will not
+  store (see [Links](#links)), and the markdown the editor was given has no
+  such warning;
+- its title was emptied, which keeps the current one.
+
+When there is then nothing to write, the edit reports that nothing was written
+and keeps the document. When the rest is written, the edit reports the update,
+keeps the document, ends without returning to the menu and exits with an error
+that says what is missing: run `edit` again and copy it from the document. An
+edit also keeps the document when Confluence accepts its update without making
+a new version (see the end of this section).
 
 An edit has no `--allow-unchanged`. To send an unchanged body anyway, write it
 back as ADF, which does not convert it through JFM: `confluence read ID --format
@@ -881,9 +892,19 @@ description nor any field changes, nothing is sent. `jira edit` first checks
 whether the body's text changed. A changed body is left out too when it
 converts to the same ADF as the markdown the editor was given, even one that
 does not convert back to the description; otherwise it is compared the same way.
-When that leaves nothing to send, but the body converts with a warning that the
-markdown the editor was given does not (an image title added, say), `jira edit`
-reports that nothing was written and keeps the document.
+
+`jira edit` keeps its document while part of the edit is not applied: a value
+reported as skipped, read-only or kept (an emptied `summary`, a changed
+`status`, a field that is not on the edit screen), or text that the conversion
+drops, whether in the body (an image title added, say; a warning that the
+markdown the editor was given does not give) or in a custom field value or
+section (a warning that the field's current value, as read, does not give). A
+warning that only informs, such as of an `assignee` not looked up because
+`assignee_account_id` changed with it, does not count. When there is then
+nothing to send, it reports that nothing was written. When the rest is written,
+it reports the update, ends without returning to the menu and exits with an
+error that says what is missing: run `jira edit` again and copy it from the
+document.
 
 The assignee has two keys. When `assignee_account_id` differs from the issue's
 assignee, it decides: the issue is assigned to that account ID, without looking
