@@ -227,7 +227,11 @@ post's to a page. A document with neither a `page_id` nor a `content_type` may
 be written to either. To copy its title and body onto the target anyway, pass
 `--allow-mismatch` (`allow_mismatch: true` over MCP). Only
 the title and body are then applied, with a warning; `confluence edit` has no
-such override. Confluence requires titles to be unique within a space, so change
+such override. That does not help when the target's ID is of another kind of
+content: `confluence write` given a blog post's ID refuses a blog post's document
+by saying the ID is a blog post's and to use `confluence blog write`
+(`confluence_blog_write`), and `blog write` does the same for a page's ID, so
+the override is offered only for an ID of the kind the command writes. Confluence requires titles to be unique within a space, so change
 the `title` when copying a page within one.
 
 #### Page Titles

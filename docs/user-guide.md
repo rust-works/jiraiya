@@ -338,7 +338,9 @@ Delete PROJ-123 (Fix login)? [y/N]
   `jira delete` and `confluence delete` also check the sub-tasks or the status,
   and `confluence attachment delete` the status.
   `--force` without `--dry-run` skips these reads, as it skips the question,
-  except the status read that stops a delete of what is already in the trash:
+  except the status read that stops a delete of what is already in the trash
+  and the read of a label command's content that says what it is (a blog post,
+  or a folder that is refused):
   `confluence delete` and `blog delete` always make it, and `confluence
   attachment delete` makes it without `--purge` (on Server and Data Center,
   with it too). `confluence comment delete` makes all its checks either way.
@@ -2027,9 +2029,16 @@ jiraiya confluence delete 12345678 --draft       # discard a draft; asks first
 Deleting moves a page to the space trash, from which `confluence restore`
 restores it, though not to its old place (see
 [drafts, the trash and old versions](#drafts-the-trash-and-old-versions)). On
-Confluence Cloud the page's child pages are not deleted with it: they move up to
-its parent. The trash does not keep that parent, so the result names the page or
-folder the deleted page was under:
+Confluence Cloud the page's child pages, and the folders under it, are not
+deleted with it: they move up to its parent, or to the top level of the space
+when it has none, and restoring the page does not move them back. The question
+and `--dry-run` say where they go (`Would move page 12345678 (Release plan) to
+the trash. Any pages and folders under it would move up to page 23456789, not be
+deleted, and a restore would not move them back.`); a purge of a page already in
+the trash, a draft and a blog post have no such sentence, and neither does a
+Server or Data Center delete, which does not read the parent. The trash does not
+keep that parent, so the result names the page or folder the deleted page was
+under:
 
 ```text
 Deleted page 12345678 from https://example.atlassian.net. It was under page 23456789; a restore from the trash puts it under the space's home page.
@@ -2156,7 +2165,10 @@ Blog posts are read, written, created and deleted as pages are, and the same
 checks apply. A blog post's document says `content_type: blogpost` in its
 frontmatter, so `confluence write` refuses to write it to a page, and `blog
 write` refuses a page's document (`--allow-mismatch` writes only the title and
-body either way). `create` and `blog create` refuse each other's documents in
+body either way). Given the ID of a blog post, `confluence write` refuses such a
+document by saying that the ID is a blog post's and to use `blog write`, not by
+offering `--allow-mismatch`, which would only fail; `blog write` does the same
+for a page's ID. `create` and `blog create` refuse each other's documents in
 the same way. A blog post has no parent page: `blog create` refuses a document
 with a `parent_id`. A space holds one blog post per title a day, so `blog
 create` and a `blog write` that renames a post look the title up among the blog
@@ -2193,9 +2205,10 @@ jiraiya confluence download 23456789 --blog --include-attachments
 
 Replies, edits, deletes, `resolve` and `reopen` take a comment ID, so they need
 no `--blog`, and neither does `compare section`: its cursor says whether it
-came from a blog post. `label add` and `label remove` send the same request for
-a page or a blog post, so for them `--blog` only changes what the output calls
-the content. A blog post is restored with `blog restore`.
+came from a blog post. `label list`, `add` and `remove` take either ID without
+`--blog` and say which it is; `--blog` refuses a page's ID (see
+[labels](#labels-watchers-and-restrictions)). A blog post is restored with
+`blog restore`.
 
 Without `--blog`, the other commands ask for a page, and Confluence answers a
 blog post's ID as it would a page that does not exist. When that happens, jiraiya
@@ -2538,7 +2551,8 @@ the page, so it too is refused for
 jiraiya confluence label list 12345678
 jiraiya confluence label add 12345678 --labels architecture,reviewed
 jiraiya confluence label remove 12345678 --labels draft
-jiraiya confluence label list 23456789 --blog              # a blog post
+jiraiya confluence label list 23456789                     # a blog post's, too
+jiraiya confluence label list 23456789 --blog              # a blog post, and no page
 
 jiraiya confluence watcher status 12345678                 # you, or --account-id ID
 jiraiya confluence watcher add 12345678
@@ -2551,6 +2565,14 @@ jiraiya confluence restriction grant 12345678 --operation update --account-id AC
 jiraiya confluence restriction grant 12345678 --operation read --group developers
 jiraiya confluence restriction revoke 12345678 --operation read --group developers
 ```
+
+The label commands take a page's or a blog post's ID, and the output says which
+it is (`Added 1 label(s) to blog post 23456789: news.`). `--blog` says the ID is
+a blog post's, and a page's is then refused, saying to drop it. A folder,
+whiteboard, database, embed, slide, attachment or comment is refused by all
+three, with or without `--blog`, naming what it is. To tell them apart each reads
+the content's labels before it changes anything, `label remove --force` too, and
+`label add` after checking its names.
 
 `label add` prints the labels as Confluence stores them. Before sending anything
 it refuses a name containing a space, which Confluence would split into several
