@@ -3612,8 +3612,9 @@ impl ConfluenceApi {
     /// [`Self::plan_removal`], in order. Only a purge follows another
     /// request, the move to the trash, so its failure says the item was left
     /// in the trash, and names the `parent` the plan read (see
-    /// [`former_parent_note`]). A cancelled call sends no purge after the
-    /// move to the trash ([`ensure_removal_not_stopped`]).
+    /// [`former_parent_note`]). A cancelled call ([`interrupt::requested`])
+    /// sends no purge after the move to the trash, and fails with
+    /// [`Cancelled`].
     pub async fn send_removal(
         &self,
         content_type: ConfluenceContentType,
