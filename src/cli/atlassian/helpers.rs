@@ -707,11 +707,11 @@ fn conversion_warnings(markdown: &str) -> Vec<String> {
 /// it with the result warns about, without reporting it: what the conversion
 /// loses and what Confluence will change in the links.
 fn page_body_warnings(markdown: &str) -> Vec<String> {
-    let (adf, mut warned) = warnings::probe(|| markdown_to_adf(markdown));
-    if let Ok(adf) = adf {
-        warned.extend(link_warnings(&adf, LinkWrite::Update));
-    }
-    warned
+    let (adf, warned) = warnings::probe(|| markdown_to_adf(markdown));
+    let links = adf
+        .into_iter()
+        .flat_map(|adf| link_warnings(&adf, LinkWrite::Update));
+    warned.into_iter().chain(links).collect()
 }
 
 /// Writes the page document the editor returned, checked against `original`,
@@ -765,9 +765,8 @@ async fn apply_page_edit(
     // What was asked for and will not be in the content exists only in the
     // document (issues rust-works/jiraiya#597 and #616).
     let mut lost = std::mem::take(&mut plan.not_applied);
-    if let Some(edited) = content.source.as_deref() {
-        lost.extend(new_warnings(edited, &shown.body, page_body_warnings));
-    }
+    let edited = content.source.as_deref().unwrap_or_default();
+    lost.extend(new_warnings(edited, &shown.body, page_body_warnings));
     // With nothing to write, none of the checks of a write apply.
     if plan.unchanged || (untouched && plan.title.is_none()) {
         print_write_warnings(&plan.warnings);
