@@ -27,7 +27,7 @@ use super::dry_run::{dry_run_no_change_yaml, dry_run_outcome_yaml, dry_run_reque
 use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::server::JiraiyaServer;
-use crate::atlassian::adf_validated::body_to_validated_adf;
+use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::{board_types, AtlassianClient};
 use crate::atlassian::delete_target::capitalised;
 use crate::atlassian::error::with_subtask_delete_hint;
@@ -37,6 +37,7 @@ use crate::atlassian::jira_hierarchy::{check_changed_parent, check_parent_remova
 use crate::atlassian::jira_label::{
     add_issue_labels, plan_label_removal, remove_planned_labels, requested_labels,
 };
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole, NotifySent};
 use crate::atlassian::jira_types::{
     AgileBoard, AgileIssueResults, JiraAttachment, JiraProject, RankPosition,
@@ -2062,6 +2063,16 @@ impl WorklogDeleteParams {
     }
 }
 
+/// A JFM worklog comment as the ADF to send, refused when Jira would refuse
+/// one of its marks.
+fn worklog_comment_adf(comment: Option<&str>) -> Result<Option<ValidatedAdfDocument>> {
+    let adf = comment.map(body_to_validated_adf).transpose()?;
+    if let Some(adf) = &adf {
+        check_marks(adf)?;
+    }
+    Ok(adf)
+}
+
 pub(crate) async fn worklog_add_yaml(
     client: &AtlassianClient,
     key: &str,
@@ -2070,7 +2081,7 @@ pub(crate) async fn worklog_add_yaml(
     comment: Option<&str>,
     options: &WorklogWriteOptions,
 ) -> Result<String> {
-    let comment = comment.map(body_to_validated_adf).transpose()?;
+    let comment = worklog_comment_adf(comment)?;
     let created = client
         .add_worklog(key, time_spent, started, comment.as_ref(), options)
         .await?;
@@ -2118,7 +2129,7 @@ pub(crate) async fn worklog_update_yaml(
              `visibility`, `clear_visibility: true`, or `adjust_estimate: new`."
         ));
     }
-    let comment = comment.map(body_to_validated_adf).transpose()?;
+    let comment = worklog_comment_adf(comment)?;
     let updated = client
         .update_worklog(
             key,
@@ -8366,6 +8377,24 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn worklog_add_and_update_yaml_refuse_a_mark_jira_refuses() {
+        let client = mock_client("http://127.0.0.1:1");
+        let options = WorklogWriteOptions::default();
+        let wide = Some("***\n{breakout=wide}\n");
+        let errors = [
+            worklog_add_yaml(&client, "PROJ-1", "1h", None, wide, &options)
+                .await
+                .unwrap_err(),
+            worklog_update_yaml(&client, "PROJ-1", "100", None, None, wide, &options)
+                .await
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert!(err.to_string().contains("`breakout` on a `rule`"), "{err}");
+        }
     }
 
     #[tokio::test]

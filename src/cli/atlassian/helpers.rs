@@ -30,6 +30,7 @@ use crate::atlassian::document::{
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
     plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
@@ -946,6 +947,9 @@ async fn apply_jira_edit(
             .sends()
             .then(|| ValidatedAdfDocument::try_new_with_source(adf, Some(&after.body)))
             .transpose()?;
+        if let Some(adf) = &validated {
+            check_marks(adf)?;
+        }
         (validated, effect)
     };
 
@@ -2411,6 +2415,28 @@ mod tests {
 
         let sent = edited_issue(&issue, &[("\nBody", "\nNew body")]).await;
         assert!(sent[0]["description"].is_object(), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn jira_edit_refuses_a_description_with_a_mark_jira_refuses() {
+        // Nothing is mounted: a request would fail with another error.
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let issue = edit_issue();
+        let original = issue_to_jfm_document(&issue, &server.uri())
+            .unwrap()
+            .render()
+            .unwrap();
+        let changed = replaced(&original, &[("\nBody", "\n> Body\n> {fontSize=small}")]);
+        let err = apply_jira_edit("PROJ-1", &client, &issue, &original, &changed)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`fontSize` on a `paragraph` in a `blockquote`"),
+            "{err}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

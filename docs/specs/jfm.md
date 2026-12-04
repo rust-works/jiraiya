@@ -2580,9 +2580,10 @@ with a [warning](#conversion-warnings). The line holds nothing but its `{…}`:
 a line with text after it, such as `{align=center} more`, is text.
 
 `align`, `indent`, `breakout` and `fontSize` are marks, and a block takes only
-the marks Confluence and Jira keep on it where it stands. Any other is refused
-before any request, in JFM and in ADF input: Confluence drops it while saying
-the write succeeded (for a list it also appends a junk
+those in this table where it stands (a Jira write takes fewer, see "Marks Jira
+refuses" below). Any other is refused before any request, in JFM and
+in ADF input: Confluence drops it while saying the write succeeded (for a list
+it also appends a junk
 `__confluenceADFMigrationUnsupportedContentInternalExtension__` block to the
 page), and Jira refuses the write with an opaque 400.
 
@@ -2609,14 +2610,30 @@ both with a 500.
 The Confluence editor puts `{breakout=wide breakoutWidth=760}` on every panel
 and divider it inserts, so a panel and a rule take `breakout` where Confluence
 keeps it although the pinned schema gives neither any marks: a page holding one
-writes back as it was read. Jira refuses either with a 400, as it does a code
-block's `breakout` in a quote or panel; these are kept here because Confluence
-stores them.
+writes back as it was read.
 
 ```markdown
 ---
 {breakout=wide breakoutWidth=760}
 ```
+
+**Marks Jira refuses.** Some of these marks Jira answers with an HTTP 400 that
+names neither the mark nor the node. A Jira description, comment, worklog
+comment or rich-text field holding one is refused before it is sent, by the CLI
+and the MCP tools, dry runs included, with an error that names both. This
+applies to a body copied from a Confluence page, too.
+
+| Mark                        | Refused on, in Jira                         |
+|-----------------------------|---------------------------------------------|
+| `breakout`                  | any panel or rule                           |
+| `breakout`                  | a code block directly in a quote or a panel |
+| `fontSize`                  | a paragraph directly in a quote or a panel  |
+| `border`, `backgroundColor` | a table cell or header (the mark, in ADF)   |
+
+Jira keeps `breakout` on a code block, an expand and a layout section at the
+top level, and `fontSize` on a paragraph elsewhere, in a list in a quote or
+panel included. A cell's `bg=` is its `background` attribute, not a mark, and
+is kept. Confluence writes are not affected.
 
 **An attrs line ends a list.** A list runs until a line that is not one of
 its own items, and a trailing `{…}` line is such a line — so the attrs

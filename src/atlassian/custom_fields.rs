@@ -20,6 +20,7 @@ use crate::atlassian::jira_bulk::BulkFieldOption;
 use crate::atlassian::jira_bulk_edit::{pick_option, pick_option_by_name};
 use crate::atlassian::jira_hierarchy::check_parent_text;
 use crate::atlassian::jira_label::check_label;
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{EditMeta, EditMetaField};
 
 #[cfg(test)]
@@ -91,8 +92,7 @@ pub fn resolve_custom_fields(
                 field.name, id
             )
         })?;
-        let value = serde_json::to_value(&validated)
-            .context("Failed to serialize custom field ADF document")?;
+        let value = field_document(&validated, &field.name, &id)?;
         out.insert(id, value);
     }
 
@@ -316,7 +316,7 @@ fn adf_mapping_to_api_value(
     })?;
     let validated = ValidatedAdfDocument::try_new(doc)
         .with_context(|| format!("Custom field '{name}' ({id}) failed ADF nesting validation"))?;
-    serde_json::to_value(&validated).context("Failed to serialize custom field ADF document")
+    field_document(&validated, name, id)
 }
 
 /// Shared conversion: empty → `null`; otherwise JFM → validated ADF JSON.
@@ -327,7 +327,14 @@ fn string_to_rich_text_api_value(s: &str, field_name: &str, id: &str) -> Result<
     let validated = markdown_to_validated_adf(s).with_context(|| {
         format!("Custom field '{field_name}' ({id}) failed ADF nesting validation")
     })?;
-    serde_json::to_value(&validated).context("Failed to serialize custom field ADF document")
+    field_document(&validated, field_name, id)
+}
+
+/// The API value of a rich-text field holding `adf`, refused when Jira would
+/// refuse one of its marks (see [`check_marks`]).
+fn field_document(adf: &ValidatedAdfDocument, name: &str, id: &str) -> Result<serde_json::Value> {
+    check_marks(adf).with_context(|| format!("Field '{name}' ({id}) cannot be sent"))?;
+    serde_json::to_value(adf).context("Failed to serialize custom field ADF document")
 }
 
 /// Applies JFM → ADF conversion in-place to string values targeting rich-text
@@ -2253,6 +2260,48 @@ content:
         assert!(msg.contains("Acceptance Criteria"));
         assert!(msg.contains("ADF nesting validation"));
         assert!(msg.contains("`expand` cannot be a child of `panel`"));
+    }
+
+    #[test]
+    fn a_rich_text_value_with_a_mark_jira_refuses_is_refused() {
+        let editmeta = meta(&[(
+            "customfield_10088",
+            "Acceptance Criteria",
+            "string",
+            Some(CUSTOM_TEXTAREA),
+        )]);
+        let wide = "***\n{breakout=wide}\n";
+        let raw = "{type: doc, version: 1, content: [{type: rule, marks: \
+                   [{type: breakout, attrs: {mode: wide}}]}]}";
+        let section = [CustomFieldSection {
+            name: "Acceptance Criteria".to_string(),
+            id: "customfield_10088".to_string(),
+            body: wide.to_string(),
+        }];
+        let scalar = |value: &str| {
+            BTreeMap::from([(
+                "Acceptance Criteria".to_string(),
+                serde_norway::Value::String(value.to_string()),
+            )])
+        };
+        let mut passed_through = BTreeMap::from([(
+            "customfield_10088".to_string(),
+            serde_json::Value::String(wide.to_string()),
+        )]);
+        for err in [
+            resolve_custom_fields(&scalar(wide), &[], &editmeta).unwrap_err(),
+            resolve_custom_fields(&scalar(raw), &[], &editmeta).unwrap_err(),
+            resolve_custom_fields(&BTreeMap::new(), &section, &editmeta).unwrap_err(),
+            convert_textarea_string_values(&mut passed_through, &editmeta).unwrap_err(),
+        ] {
+            let message = format!("{err:#}");
+            assert!(
+                message.starts_with(
+                    "Field 'Acceptance Criteria' (customfield_10088) cannot be sent: Jira refuses"
+                ),
+                "{message}"
+            );
+        }
     }
 
     #[test]

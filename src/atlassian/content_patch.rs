@@ -25,6 +25,7 @@ use crate::atlassian::document::declares_jfm_frontmatter;
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::recheck::recheck_write;
 use crate::atlassian::section_view::{take_section_view, SectionRead, SectionSource};
 
@@ -314,6 +315,10 @@ pub async fn plan_patch(
     let next_version = next_version.filter(|_| !unchanged);
     let diff = jfm_diff(&before, &patched.doc)?;
     let body = ValidatedAdfDocument::try_new(patched.doc)?;
+    // The whole body is checked, as new content may land in a quote or panel.
+    if matches!(current.metadata, ContentMetadata::Jira { .. }) && !unchanged {
+        check_marks(&body)?;
+    }
 
     let mut warnings = patched.warnings;
     if let ContentMetadata::Confluence { content_type, .. } = current.metadata {
@@ -907,6 +912,28 @@ mod tests {
             err,
             "The description of PROJ-1 changed while the edit was being made. Nothing was \
              written: make the edit again"
+        );
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_issue_edit_refuses_a_mark_jira_refuses_where_the_content_lands() {
+        // The code block is at the top level of the new content, where Jira
+        // takes its `breakout`, and in a panel once it is in the description
+        // (issue rust-works/jiraiya#529).
+        let panel = json!({"version": 1, "type": "doc", "content": [
+            {"type": "panel", "attrs": {"panelType": "info"}, "content": [
+                {"type": "heading", "attrs": {"level": 2},
+                 "content": [{"type": "text", "text": "Steps"}]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "One."}]}
+            ]}
+        ]});
+        let server = mock_issue(&panel, &panel).await;
+        let edit = jira_replace("Steps", "```\ncode\n```\n{breakout=wide}\n");
+        let err = patch_issue(&server, &edit).await.unwrap_err().to_string();
+        assert!(
+            err.contains("`breakout` on a `codeBlock` in a `panel`"),
+            "{err}"
         );
         assert!(sent(&server).await.is_empty());
     }

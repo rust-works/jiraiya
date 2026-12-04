@@ -1,0 +1,355 @@
+//! The block marks Jira refuses that the shared ADF validator accepts
+//! (issue rust-works/jiraiya#529).
+//!
+//! [`crate::atlassian::adf_mark_schema`] serves both products, so it takes a
+//! block mark that Confluence stores. Jira answers a document holding one of
+//! the marks below with an HTTP 400 (`INVALID_INPUT`, or "not valid Atlassian
+//! Document Format") that names neither the mark nor the node, so [`check_marks`]
+//! refuses it first. It is the Jira counterpart of the Confluence-only
+//! [`crate::atlassian::confluence_links::check_dates`].
+//!
+//! It is run where a Jira body or rich-text value is read, so that a dry run
+//! refuses it too, and again by the client functions that send one, so that no
+//! path sends it.
+
+use std::collections::BTreeMap;
+
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
+
+use crate::atlassian::adf::{AdfDocument, AdfNode};
+
+/// A block mark Jira refuses.
+struct Refused {
+    /// The mark.
+    mark: &'static str,
+    /// The nodes it is refused on.
+    nodes: &'static [&'static str],
+    /// The parents it is refused under; `None` is every parent.
+    parents: Option<&'static [&'static str]>,
+    /// How to remove it.
+    remedy: &'static str,
+}
+
+/// Where a code block loses its `breakout` and a paragraph its `fontSize`.
+const QUOTE_OR_PANEL: &[&str] = &["blockquote", "panel"];
+
+/// The table cells, which take no marks in Jira.
+const CELLS: &[&str] = &["tableCell", "tableHeader"];
+
+const REMOVE_BREAKOUT: &str =
+    "delete `breakout` and `breakoutWidth` from the `{…}` line after the block";
+
+/// Each mark here was written to a Jira issue and refused, beside controls that
+/// Jira stored: `breakout` on a code block, an expand and a layout section at
+/// the top level, and `fontSize` on a paragraph at the top level, in a list item
+/// (of a list in a panel or quote too), an expand, a nested expand, a layout
+/// column, a table cell or header and a bodied macro.
+const REFUSED: &[Refused] = &[
+    Refused {
+        mark: "breakout",
+        nodes: &["panel", "rule"],
+        parents: None,
+        remedy: REMOVE_BREAKOUT,
+    },
+    Refused {
+        mark: "breakout",
+        nodes: &["codeBlock"],
+        parents: Some(QUOTE_OR_PANEL),
+        remedy: REMOVE_BREAKOUT,
+    },
+    Refused {
+        mark: "fontSize",
+        nodes: &["paragraph"],
+        parents: Some(QUOTE_OR_PANEL),
+        remedy: "delete `fontSize` from the `{…}` line after the paragraph",
+    },
+    Refused {
+        mark: "border",
+        nodes: CELLS,
+        parents: None,
+        remedy: "delete `border-color` and `border-size` from the table cell",
+    },
+    Refused {
+        mark: "backgroundColor",
+        nodes: CELLS,
+        parents: None,
+        remedy: "give a table cell's colour as its `background` attribute (`bg=`) instead",
+    },
+];
+
+/// The refused marks found in a document: each once, as it is named in the
+/// error, and how to remove them.
+#[derive(Default)]
+struct Found {
+    marks: Vec<String>,
+    remedies: Vec<&'static str>,
+}
+
+impl Found {
+    /// Adds the refused marks of `nodes`, children of `parent`, at any depth.
+    fn visit(&mut self, parent: &str, nodes: &[AdfNode]) {
+        for node in nodes {
+            for mark in node.marks.iter().flatten() {
+                let refused = REFUSED.iter().find(|refused| {
+                    refused.mark == mark.mark_type
+                        && refused.nodes.contains(&node.node_type.as_str())
+                        && refused
+                            .parents
+                            .is_none_or(|parents| parents.contains(&parent))
+                });
+                let Some(refused) = refused else {
+                    continue;
+                };
+                let mut name = format!("`{}` on a `{}`", refused.mark, node.node_type);
+                if refused.parents.is_some() {
+                    name.push_str(&format!(" in a `{parent}`"));
+                }
+                if !self.marks.contains(&name) {
+                    self.marks.push(name);
+                }
+                if !self.remedies.contains(&refused.remedy) {
+                    self.remedies.push(refused.remedy);
+                }
+            }
+            if let Some(content) = &node.content {
+                self.visit(&node.node_type, content);
+            }
+        }
+    }
+}
+
+/// Refuses `doc`, a body to be sent to Jira, when it holds a block mark Jira
+/// refuses, naming each mark and the node it is on.
+pub fn check_marks(doc: &AdfDocument) -> Result<()> {
+    let mut found = Found::default();
+    found.visit(&doc.doc_type, &doc.content);
+    if found.marks.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "Jira refuses these block marks, with an HTTP 400 that does not name them: {}. Remove \
+         them: in JFM, {}",
+        found.marks.join(", "),
+        found.remedies.join("; ")
+    )
+}
+
+/// [`check_marks`] for each of `fields`, Jira field values keyed by field ID,
+/// that is an ADF document. Any other value is left for Jira to judge.
+pub(crate) fn check_field_marks(fields: &BTreeMap<String, Value>) -> Result<()> {
+    for (id, value) in fields {
+        if value.get("type").and_then(Value::as_str) != Some("doc") {
+            continue;
+        }
+        let Ok(doc) = serde_json::from_value::<AdfDocument>(value.clone()) else {
+            continue;
+        };
+        check_marks(&doc).with_context(|| format!("The field `{id}` cannot be sent"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
+
+    /// A document of `content`.
+    fn doc(content: Value) -> AdfDocument {
+        serde_json::from_value(json!({"version": 1, "type": "doc", "content": content})).unwrap()
+    }
+
+    fn breakout() -> Value {
+        json!([{"type": "breakout", "attrs": {"mode": "wide", "width": 760}}])
+    }
+
+    fn small() -> Value {
+        json!([{"type": "fontSize", "attrs": {"fontSize": "small"}}])
+    }
+
+    fn paragraph(marks: Value) -> Value {
+        json!({"type": "paragraph", "marks": marks, "content": [{"type": "text", "text": "a"}]})
+    }
+
+    fn code(marks: Value) -> Value {
+        json!({"type": "codeBlock", "marks": marks, "content": [{"type": "text", "text": "c"}]})
+    }
+
+    fn panel(content: Value) -> Value {
+        json!({"type": "panel", "attrs": {"panelType": "info"}, "content": content})
+    }
+
+    fn quote(content: Value) -> Value {
+        json!({"type": "blockquote", "content": content})
+    }
+
+    fn expand(content: Value) -> Value {
+        json!({"type": "expand", "attrs": {"title": "e"}, "content": content})
+    }
+
+    fn table(cell_type: &str, marks: Value, content: Value) -> Value {
+        json!({"type": "table", "content": [{"type": "tableRow", "content": [
+            {"type": cell_type, "marks": marks, "content": content}
+        ]}]})
+    }
+
+    /// The message `content` is refused with, having passed the shared
+    /// validator.
+    fn refusal(content: Value) -> String {
+        let doc = doc(content);
+        ValidatedAdfDocument::try_new(doc.clone()).unwrap();
+        check_marks(&doc).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn each_refused_mark_is_named_with_its_node() {
+        let mut wide_panel = panel(json!([paragraph(json!([]))]));
+        wide_panel["marks"] = breakout();
+        let wide_rule = json!({"type": "rule", "marks": breakout()});
+        let border = json!([{"type": "border", "attrs": {"color": "#ff0000", "size": 2}}]);
+        let colour = json!([{"type": "backgroundColor", "attrs": {"color": "#ff0000"}}]);
+        let plain = json!([paragraph(json!([]))]);
+        for (content, named, remedy) in [
+            (
+                json!([wide_panel]),
+                "`breakout` on a `panel`.",
+                "`breakoutWidth`",
+            ),
+            (json!([wide_rule]), "`breakout` on a `rule`.", "`breakout`"),
+            (
+                json!([panel(json!([paragraph(json!([])), wide_rule]))]),
+                "`breakout` on a `rule`.",
+                "`breakout`",
+            ),
+            (
+                json!([quote(json!([code(breakout())]))]),
+                "`breakout` on a `codeBlock` in a `blockquote`.",
+                "`breakout`",
+            ),
+            (
+                json!([expand(json!([panel(json!([code(breakout())]))]))]),
+                "`breakout` on a `codeBlock` in a `panel`.",
+                "`breakout`",
+            ),
+            (
+                json!([quote(json!([paragraph(small())]))]),
+                "`fontSize` on a `paragraph` in a `blockquote`.",
+                "delete `fontSize`",
+            ),
+            (
+                json!([table(
+                    "tableCell",
+                    json!([]),
+                    json!([panel(json!([paragraph(small())]))])
+                )]),
+                "`fontSize` on a `paragraph` in a `panel`.",
+                "delete `fontSize`",
+            ),
+            (
+                json!([table("tableCell", border.clone(), plain.clone())]),
+                "`border` on a `tableCell`.",
+                "`border-color`",
+            ),
+            (
+                json!([table("tableHeader", border, plain.clone())]),
+                "`border` on a `tableHeader`.",
+                "`border-size`",
+            ),
+            (
+                json!([table("tableCell", colour.clone(), plain.clone())]),
+                "`backgroundColor` on a `tableCell`.",
+                "(`bg=`)",
+            ),
+            (
+                json!([table("tableHeader", colour, plain)]),
+                "`backgroundColor` on a `tableHeader`.",
+                "(`bg=`)",
+            ),
+        ] {
+            let message = refusal(content);
+            assert!(message.starts_with("Jira refuses"), "{message}");
+            assert!(message.contains(named), "{named}: {message}");
+            assert!(message.contains(remedy), "{remedy}: {message}");
+        }
+    }
+
+    #[test]
+    fn every_mark_is_listed_once() {
+        let message = refusal(json!([
+            quote(json!([code(breakout()), paragraph(small())])),
+            quote(json!([code(breakout())])),
+            {"type": "rule", "marks": breakout()},
+        ]));
+        assert_eq!(
+            message,
+            "Jira refuses these block marks, with an HTTP 400 that does not name them: \
+             `breakout` on a `codeBlock` in a `blockquote`, `fontSize` on a `paragraph` in a \
+             `blockquote`, `breakout` on a `rule`. Remove them: in JFM, delete `breakout` and \
+             `breakoutWidth` from the `{…}` line after the block; delete `fontSize` from the \
+             `{…}` line after the paragraph"
+        );
+    }
+
+    #[test]
+    fn what_jira_stores_passes() {
+        let mut wide_expand = expand(json!([paragraph(small())]));
+        wide_expand["marks"] = breakout();
+        let list = json!({"type": "bulletList", "content": [
+            {"type": "listItem", "content": [paragraph(small())]}
+        ]});
+        let stored = doc(json!([
+            paragraph(small()),
+            code(breakout()),
+            wide_expand,
+            {"type": "layoutSection", "marks": breakout(), "content": [
+                {"type": "layoutColumn", "attrs": {"width": 50}, "content": [paragraph(small())]},
+                {"type": "layoutColumn", "attrs": {"width": 50}, "content": [paragraph(json!([]))]}
+            ]},
+            panel(json!([code(json!([])), list])),
+            quote(json!([list])),
+            table("tableHeader", json!([]), json!([paragraph(small())])),
+            {"type": "rule"},
+        ]));
+        ValidatedAdfDocument::try_new(stored.clone()).unwrap();
+        check_marks(&stored).unwrap();
+    }
+
+    #[test]
+    fn jfm_attribute_lines_are_refused() {
+        for jfm in [
+            ":::panel{type=info}\nWide.\n:::\n{breakout=wide breakoutWidth=760}\n",
+            "***\n{breakout=wide}\n",
+            "> ```\n> code\n> ```\n> {breakout=wide}\n",
+            ":::panel{type=info}\nSmall.\n{fontSize=small}\n:::\n",
+        ] {
+            let adf = body_to_validated_adf(jfm).unwrap();
+            assert!(check_marks(&adf).is_err(), "{jfm}");
+        }
+    }
+
+    #[test]
+    fn field_values_that_are_documents_are_checked() {
+        let refused = json!({"version": 1, "type": "doc", "content": [
+            {"type": "rule", "marks": breakout()}
+        ]});
+        let mut fields = BTreeMap::from([
+            ("customfield_1".to_string(), json!("{breakout=wide}")),
+            ("customfield_2".to_string(), Value::Null),
+            ("customfield_3".to_string(), json!({"type": "doc"})),
+            ("labels".to_string(), json!(["a"])),
+        ]);
+        check_field_marks(&fields).unwrap();
+
+        fields.insert("customfield_4".to_string(), refused);
+        let message = format!("{:#}", check_field_marks(&fields).unwrap_err());
+        assert!(
+            message.starts_with("The field `customfield_4` cannot be sent: Jira refuses"),
+            "{message}"
+        );
+        assert!(message.contains("`breakout` on a `rule`"), "{message}");
+    }
+}

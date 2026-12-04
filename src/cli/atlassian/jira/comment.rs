@@ -8,6 +8,7 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::convert::adf_to_markdown;
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityChange};
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::refuse_view;
@@ -250,6 +251,7 @@ fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<Vali
         }
     };
     check_comment_body(&validated, &input_name(file))?;
+    check_marks(&validated)?;
     Ok(validated)
 }
 
@@ -448,6 +450,19 @@ mod tests {
     }
 
     // ── print_comments ─────────────────────────────────────────────
+
+    #[test]
+    fn a_comment_with_a_mark_jira_refuses_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("comment.md");
+        std::fs::write(&file, "> Small.\n> {fontSize=small}\n").unwrap();
+        let err = parse_comment_input(file.to_str(), ContentFormat::Jfm).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`fontSize` on a `paragraph` in a `blockquote`"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn comments_listing_without_comments() {

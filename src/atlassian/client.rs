@@ -32,6 +32,7 @@ use crate::atlassian::jira_deployment::{
     contains_adf, names_account_id, JiraUserId, ServerDcGap, TRANSITION_USER_FIELD,
 };
 use crate::atlassian::jira_hierarchy::find_issue_type;
+use crate::atlassian::jira_marks::{check_field_marks, check_marks};
 use crate::atlassian::jira_types::{
     AgileBoard, AgileBoardColumn, AgileBoardColumnStatus, AgileBoardConfig,
     AgileBoardConfigResponse, AgileBoardEstimation, AgileBoardList, AgileBoardListResponse,
@@ -774,11 +775,13 @@ fn author_names(author: Option<JiraCommentAuthor>) -> (String, Option<String>) {
 
 /// The request body for adding or editing a comment: the ADF `body`, and a
 /// `visibility` key when the restriction is set (an object) or removed
-/// (`null`). Without the key, Jira keeps an edited comment's restriction.
+/// (`null`). Without the key, Jira keeps an edited comment's restriction. A
+/// body with a mark Jira refuses is an error (see [`check_marks`]).
 fn comment_body(
     body_adf: &ValidatedAdfDocument,
     visibility: Option<&impl serde::Serialize>,
 ) -> Result<serde_json::Value> {
+    check_marks(body_adf)?;
     let mut body = serde_json::json!({ "body": body_adf });
     if let Some(v) = visibility {
         body["visibility"] =
@@ -2241,6 +2244,64 @@ mod tests {
             .update_issue_with_custom_fields("ACME-1", Some(&adf), Some("New title"), &custom)
             .await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn no_jira_send_carries_a_mark_jira_refuses() {
+        // Issue rust-works/jiraiya#529: the shared validator takes these, and
+        // Jira answers them with a 400 that names nothing.
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let adf = crate::atlassian::adf_validated::body_to_validated_adf("***\n{breakout=wide}\n")
+            .unwrap();
+        let none = std::collections::BTreeMap::new();
+        let fields = std::collections::BTreeMap::from([(
+            "customfield_10088".to_string(),
+            serde_json::to_value(&adf).unwrap(),
+        )]);
+        let options = WorklogWriteOptions::default();
+
+        let errors = [
+            client.update_issue("ACME-1", &adf, None).await.unwrap_err(),
+            client
+                .update_issue_with_custom_fields("ACME-1", None, None, &fields)
+                .await
+                .unwrap_err(),
+            client
+                .create_issue("ACME", "Task", "S", Some(&adf), &[])
+                .await
+                .unwrap_err(),
+            client
+                .create_issue_with_custom_fields("ACME", "Task", Some("S"), None, &[], &fields)
+                .await
+                .unwrap_err(),
+            client.add_comment("ACME-1", &adf, None).await.unwrap_err(),
+            client
+                .update_comment("ACME-1", "1", &adf, None)
+                .await
+                .unwrap_err(),
+            client
+                .add_worklog("ACME-1", "1h", None, Some(&adf), &options)
+                .await
+                .unwrap_err(),
+            client
+                .update_worklog("ACME-1", "1", None, None, Some(&adf), &options)
+                .await
+                .unwrap_err(),
+            client
+                .do_transition_with_fields("ACME-1", "1", &none, Some(&adf), None)
+                .await
+                .unwrap_err(),
+            client
+                .do_transition_with_fields("ACME-1", "1", &fields, None, None)
+                .await
+                .unwrap_err(),
+        ];
+        for err in errors {
+            let message = format!("{err:#}");
+            assert!(message.contains("`breakout` on a `rule`"), "{message}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -14833,6 +14894,10 @@ impl AtlassianClient {
         if fields.is_empty() {
             anyhow::bail!("update_issue_with_custom_fields: no fields to update");
         }
+        if let Some(adf) = description_adf {
+            check_marks(adf)?;
+        }
+        check_field_marks(custom_fields)?;
 
         let body = serde_json::json!({ "fields": fields });
 
@@ -14925,6 +14990,10 @@ impl AtlassianClient {
             (None, false) => anyhow::bail!("the new issue has no summary; supply one"),
             _ => {}
         }
+        if let Some(adf) = description_adf {
+            check_marks(adf)?;
+        }
+        check_field_marks(custom_fields)?;
         let url = format!("{}/rest/api/3/issue", self.instance_url);
 
         let mut fields = serde_json::Map::new();
@@ -15669,6 +15738,9 @@ impl AtlassianClient {
         if comment.is_some_and(|adf| !adf.content.is_empty()) {
             self.require_jira_cloud("A Jira worklog comment", ServerDcGap::RichText)?;
         }
+        if let Some(adf) = comment {
+            check_marks(adf)?;
+        }
         let url = format!(
             "{}/worklog{}",
             self.issue_url(key)?,
@@ -15808,8 +15880,9 @@ impl AtlassianClient {
         comment: Option<&ValidatedAdfDocument>,
         options: &WorklogWriteOptions,
     ) -> Result<JiraWorklog> {
-        if comment.is_some() {
+        if let Some(adf) = comment {
             self.require_jira_cloud("A Jira worklog comment", ServerDcGap::RichText)?;
+            check_marks(adf)?;
         }
         let url = format!(
             "{}{}",
@@ -16012,6 +16085,7 @@ impl AtlassianClient {
         if fields.values().any(names_account_id) {
             self.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
         }
+        check_field_marks(fields)?;
         let url = format!("{}/transitions", self.issue_url(key)?);
 
         let mut body = serde_json::json!({

@@ -28,6 +28,7 @@ use crate::atlassian::document::{
 use crate::atlassian::jira_create_check::NewIssue;
 use crate::atlassian::jira_hierarchy::check_parent_input;
 use crate::atlassian::jira_label::check_labels;
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{
     AssignableScope, CreateScreen, EditMeta, JiraCreatedIssue, JiraField,
 };
@@ -431,6 +432,7 @@ pub fn resolve_jira_create(
 
     let (body_md, custom_sections) = split_custom_sections(&raw_body);
     let adf = markdown_to_validated_adf(&body_md)?;
+    check_marks(&adf)?;
 
     let mut shadowed = Vec::new();
 
@@ -1252,6 +1254,15 @@ mod tests {
     use super::*;
     use crate::atlassian::account_id::ACCOUNT_ID_FORMS;
     use crate::atlassian::jira_write::MATCH_RULE;
+
+    #[test]
+    fn a_description_with_a_mark_jira_refuses_is_refused() {
+        let document = "---\nproject: PROJ\nsummary: S\n---\n\n***\n{breakout=wide}\n";
+        let Err(err) = resolve_jira_create(document, None, None, None, Vec::new()) else {
+            panic!("the description was taken");
+        };
+        assert!(err.to_string().contains("`breakout` on a `rule`"), "{err}");
+    }
 
     #[test]
     fn a_parent_url_is_refused_before_anything_is_read() {
