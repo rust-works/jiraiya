@@ -497,6 +497,35 @@ pub enum Sub {
     }
 
     #[test]
+    fn only_a_tuple_variant_that_wraps_a_type_is_read() {
+        assert_eq!(wrapped_type(""), None);
+        assert_eq!(wrapped_type("(), "), None);
+        assert_eq!(tuple_variant("Empty()"), None);
+        assert_eq!(tuple_variant("lower(RestoreCommand),"), None);
+        assert_eq!(tuple_variant("Unit,"), None);
+        assert_eq!(
+            tuple_variant("Restore(restore::RestoreCommand),"),
+            Some((
+                "Restore".to_string(),
+                "RestoreCommand".to_string(),
+                Some("restore".to_string())
+            ))
+        );
+        // A documented variant with nothing to wrap is passed over.
+        let en = "\
+#[derive(Subcommand)]
+pub enum Sub {
+    /// Runs on its own.
+    Unit,
+    /// Restores a thing.
+    Restore(RestoreCommand),
+}
+";
+        let (variants, problems) = check(&[LONG_STRUCT, en]);
+        assert_eq!((variants, problems.len()), (1, 1), "{problems:?}");
+    }
+
+    #[test]
     fn samples_in_a_test_module_are_not_read() {
         let en = "\
 #[cfg(test)]
