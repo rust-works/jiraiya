@@ -278,6 +278,16 @@ mod tests {
         assert!(document.contains("content_type: blogpost\n"), "{document}");
         assert!(document.ends_with("## Usage\n\nCall it.\n"), "{document}");
 
+        // Without `--out-file` the section goes to standard output.
+        BlogCommand {
+            command: BlogSubcommands::Read(
+                blog::ReadCommand::try_parse_from(["read", "777", "--section", "Usage"]).unwrap(),
+            ),
+        }
+        .execute()
+        .await
+        .unwrap();
+
         let err = read("Nope").execute().await.unwrap_err().to_string();
         assert_eq!(
             err,
