@@ -7,9 +7,8 @@
 
 use anyhow::Result;
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock as Content},
-    schemars, tool, tool_router, ErrorData as McpError,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
+    ErrorData as McpError,
 };
 use serde::Deserialize;
 
@@ -19,14 +18,15 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
 
 use super::confluence_tools::{
-    check_restore_params, create_content, delete_or_discard, parse_format, parse_read_as,
-    publish_text, read_content, read_result, restore_text, write_content, ConfluenceCreateParams,
-    ConfluenceRestoreParams, DeleteOptions, WriteOptions,
+    change_result, check_restore_params, create_content, delete_or_discard, parse_format,
+    parse_read_as, publish_text, read_content, read_result, restore_text, write_content,
+    ConfluenceCreateParams, ConfluenceRestoreParams, DeleteOptions, WriteOptions,
 };
 use super::content_input::require_content_input;
 use super::error::tool_error;
 use super::output_file::prepare_output_file;
 use super::server::JiraiyaServer;
+use super::truncate::build_truncated_result;
 
 // ── Parameter structs ───────────────────────────────────────────────
 
@@ -380,7 +380,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: fetch a blog post as JFM markdown (default) or ADF JSON.
@@ -460,7 +460,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(summary)]))
+        Ok(build_truncated_result(summary))
     }
 
     /// Tool: create a new blog post.
@@ -496,10 +496,11 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceBlogCreateParams>,
     ) -> Result<CallToolResult, McpError> {
+        let dry_run = params.dry_run;
         let text = create_content(ConfluenceContentType::BlogPost, &create_params(params))
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        Ok(change_result(dry_run, text))
     }
 
     /// Tool: update a blog post's body (and optionally title).
@@ -564,7 +565,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        Ok(change_result(params.dry_run, text))
     }
 
     /// Tool: delete a blog post. Destructive — requires `confirm: true`.
@@ -604,7 +605,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        Ok(change_result(params.dry_run, text))
     }
 
     /// Tool: publish a draft blog post.
@@ -650,7 +651,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        Ok(change_result(params.dry_run, text))
     }
 
     /// Tool: restore a blog post from the trash, or an earlier version.
@@ -691,6 +692,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceBlogRestoreParams>,
     ) -> Result<CallToolResult, McpError> {
         let params = ConfluenceRestoreParams::from(params);
+        let dry_run = params.dry_run;
         let text = (async {
             check_restore_params(ConfluenceContentType::BlogPost, &params)?;
             let (client, _url) = create_client()?;
@@ -703,7 +705,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        Ok(change_result(dry_run, text))
     }
 }
 
@@ -2089,5 +2091,133 @@ mod tests {
             }))
             .await
             .is_err());
+    }
+
+    // ── max_response_bytes (rust-works/jiraiya#568) ──
+
+    use crate::mcp::truncate::capping::{cap_responses_at, cut_answer, texts};
+
+    const CUT: &str = "\n\n[output truncated]";
+
+    #[tokio::test]
+    async fn reads_are_capped_but_not_the_document_to_write_back() {
+        let (_server, _guard, home) = mock_site().await;
+        let _cap = cap_responses_at(4);
+        let tools = JiraiyaServer::new();
+        let read = || ConfluenceBlogReadParams {
+            id: "777".to_string(),
+            format: None,
+            version: None,
+            rendered: None,
+        };
+
+        let listed = tools
+            .confluence_blog_list(Parameters(ConfluenceBlogListParams {
+                space: Some("ENG".to_string()),
+                status: None,
+                sort: None,
+                cursor: None,
+                limit: None,
+            }))
+            .await
+            .unwrap();
+        assert!(cut_answer(&listed).ends_with(CUT));
+
+        let summary = tools
+            .confluence_blog_read_to_file(Parameters(ConfluenceBlogReadToFileParams {
+                read: read(),
+                output_file: home.path().join("post.md").to_str().unwrap().to_string(),
+                overwrite: None,
+            }))
+            .await
+            .unwrap();
+        assert!(cut_answer(&summary).ends_with(CUT));
+
+        let source = tools
+            .confluence_blog_read(Parameters(read()))
+            .await
+            .unwrap();
+        assert_eq!(source.content.len(), 1);
+        assert!(text(&source).contains("Hello"));
+    }
+
+    #[tokio::test]
+    async fn a_change_under_a_small_cap_keeps_what_it_did() {
+        let (_server, _guard, _home) = mock_site().await;
+        let _cap = cap_responses_at(1);
+        let tools = JiraiyaServer::new();
+
+        let created = tools
+            .confluence_blog_create(Parameters(create(None)))
+            .await
+            .unwrap();
+        assert_eq!(texts(&created), ["888"]);
+
+        // The warning in front of the record is what is cut.
+        let linked = "[desk](https://example.com \"the desk\")";
+        let written = tools
+            .confluence_blog_write(Parameters(write(linked)))
+            .await
+            .unwrap();
+        assert_eq!(cut_answer(&written), format!("{CUT}\nUpdated 777"));
+
+        let mut preview = write(linked);
+        preview.dry_run = true;
+        let previewed = tools
+            .confluence_blog_write(Parameters(preview))
+            .await
+            .unwrap();
+        assert!(cut_answer(&previewed).ends_with(CUT));
+
+        let deleted = tools
+            .confluence_blog_delete(Parameters(ConfluenceBlogDeleteParams {
+                id: "777".to_string(),
+                confirm: true,
+                purge: None,
+                draft: None,
+                dry_run: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(texts(&deleted), ["Deleted blog post 777"]);
+    }
+
+    #[tokio::test]
+    async fn a_publish_under_a_small_cap_keeps_what_it_did() {
+        let (_server, _guard, _home) = lifecycle_site("draft", 1, None, false).await;
+        let _cap = cap_responses_at(1);
+        let published = JiraiyaServer::new()
+            .confluence_blog_publish(Parameters(ConfluenceBlogPublishParams {
+                id: "777".to_string(),
+                dry_run: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            cut_answer(&published),
+            format!("{CUT}\nPublished blog post 777 (Launch) as version 1.")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restore_under_a_small_cap_keeps_what_it_did() {
+        let (_server, _guard, _home) = lifecycle_site("trashed", 2, None, true).await;
+        let _cap = cap_responses_at(1);
+        let tools = JiraiyaServer::new();
+
+        let previewed = tools
+            .confluence_blog_restore(Parameters(restore(None, true)))
+            .await
+            .unwrap();
+        assert!(cut_answer(&previewed).ends_with(CUT));
+
+        let restored = tools
+            .confluence_blog_restore(Parameters(restore(None, false)))
+            .await
+            .unwrap();
+        assert_eq!(
+            cut_answer(&restored),
+            format!("{CUT}\nRestored blog post 777 (Launch) from the trash.")
+        );
     }
 }

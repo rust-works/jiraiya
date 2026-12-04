@@ -6,15 +6,15 @@
 
 use anyhow::{anyhow, Context, Result};
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock as Content},
-    schemars, tool, tool_router, ErrorData as McpError,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
+    ErrorData as McpError,
 };
 use serde::Deserialize;
 
 use super::error::tool_error;
 use super::jira_filter_share_tools::{share_specs, FilterShareTarget, TargetList};
 use super::server::JiraiyaServer;
+use super::truncate::{build_record_result, build_truncated_result, confirmation_result};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_filter::{FilterListScope, FilterUpdate};
 use crate::cli::atlassian::helpers::create_client;
@@ -229,6 +229,14 @@ pub(crate) async fn filter_favourite_yaml(
     serde_norway::to_string(&filter).context("Failed to serialize filter as YAML")
 }
 
+/// The answer of a write that returns the filter, `yaml`: the cap never cuts
+/// its first line, the filter's `id`, which for a new filter the caller has
+/// nowhere else.
+fn filter_change_result(yaml: String) -> CallToolResult {
+    let id = yaml.find('\n').map_or(yaml.len(), |end| end + 1);
+    build_record_result(yaml, 0..id)
+}
+
 #[allow(missing_docs)] // #[tool_router] generates a pub `jira_filter_tool_router` fn.
 #[tool_router(router = jira_filter_tool_router, vis = "pub")]
 impl JiraiyaServer {
@@ -258,7 +266,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: get one saved filter.
@@ -285,7 +293,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: create a saved filter.
@@ -316,7 +324,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(filter_change_result(yaml))
     }
 
     /// Tool: update a saved filter.
@@ -345,7 +353,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(filter_change_result(yaml))
     }
 
     /// Tool: delete a saved filter.
@@ -373,7 +381,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(confirmation_result(yaml))
     }
 
     /// Tool: add or remove a favourite filter.
@@ -399,7 +407,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(filter_change_result(yaml))
     }
 }
 
@@ -873,5 +881,94 @@ mod tests {
             }))
             .await
             .is_err());
+    }
+
+    // ── max_response_bytes (rust-works/jiraiya#568) ──
+
+    use crate::mcp::truncate::capping::{cap_responses_at, cut_answer, texts};
+
+    #[tokio::test]
+    async fn filter_answers_are_capped_but_keep_what_a_write_did() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [filter_json("10000", "Bugs")], "isLast": true, "total": 1
+            })))
+            .mount(&server)
+            .await;
+        for (verb, route) in [
+            ("POST", "/rest/api/3/filter"),
+            ("PUT", "/rest/api/3/filter/10000"),
+            ("PUT", "/rest/api/3/filter/10000/favourite"),
+        ] {
+            Mock::given(method(verb))
+                .and(path(route))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")),
+                )
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let (_guard, _home) = handler_env(&server);
+        let _cap = cap_responses_at(1);
+        let tools = JiraiyaServer::new();
+        let id = || "10000".to_string();
+
+        let listed = tools
+            .jira_filter_list(Parameters(list_params(serde_json::json!({}))))
+            .await
+            .unwrap();
+        assert!(cut_answer(&listed).ends_with("[output truncated]"));
+        let got = tools
+            .jira_filter_get(Parameters(FilterGetParams { filter_id: id() }))
+            .await
+            .unwrap();
+        assert_eq!(cut_answer(&got), "i\n\n[output truncated]");
+
+        let kept = "id: '10000'\n\n\n[output truncated]";
+        let created = tools
+            .jira_filter_create(Parameters(
+                serde_json::from_value(serde_json::json!({"name": "Bugs", "jql": "type = Bug"}))
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cut_answer(&created), kept);
+        let updated = tools
+            .jira_filter_update(Parameters(
+                serde_json::from_value(serde_json::json!({"filter_id": "10000", "name": "Bugs"}))
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cut_answer(&updated), kept);
+        let favourited = tools
+            .jira_filter_favourite(Parameters(FilterFavouriteParams {
+                filter_id: id(),
+                favourite: true,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cut_answer(&favourited), kept);
+
+        let deleted = tools
+            .jira_filter_delete(Parameters(FilterDeleteParams {
+                filter_id: id(),
+                confirm: true,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(texts(&deleted), ["status: ok\n"]);
     }
 }
