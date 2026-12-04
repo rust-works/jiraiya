@@ -2,7 +2,9 @@
 //!
 //! Surfaces a one-line `Hint:` suggestion suitable for the `Diagnosis:` line
 //! emitted by [`crate::atlassian::error::AtlassianError::ApiRequestFailedWithDiagnosis`]
-//! when Confluence rejects a write with HTTP 500.
+//! when Confluence rejects a write with HTTP 500. A mark refused by local
+//! validation ([`crate::atlassian::adf_validated::AdfValidationError`]) gives
+//! the same hint.
 //!
 //! Hints are advisory: returning `None` means we have no specific remediation
 //! to suggest, and the diagnosis line still names the violation. Hints
@@ -27,6 +29,7 @@ pub fn hint_for(violation: &AdfSchemaViolation) -> Option<&'static str> {
             actual,
             ..
         } => arity_hint(parent_type, expected, *actual),
+        AdfSchemaViolation::MissingText { .. } => Some("give the node its `text`, or remove it"),
         AdfSchemaViolation::MissingAttr {
             node_type,
             attr_name,
@@ -163,7 +166,7 @@ fn disallowed_mark_hint(mark_type: &str, parent_type: &str) -> Option<&'static s
             _,
             "date" | "emoji" | "hardBreak" | "inlineCard" | "mention" | "placeholder" | "status",
         ) => Some(
-            "this inline node takes only an `annotation` mark (an inline comment); \
+            "this inline node takes only an `annotation` mark (a Confluence inline comment); \
              move the formatting or link to the text around it",
         ),
         (_, "inlineExtension") => {
@@ -186,7 +189,10 @@ fn disallowed_mark_hint(mark_type: &str, parent_type: &str) -> Option<&'static s
         {
             Some("alignment/indentation block marks are accepted on paragraph/heading only")
         }
-        (_, "codeBlock") => Some("codeBlock text is literal and accepts no marks; remove the mark"),
+        (_, "codeBlock") => Some(
+            "codeBlock text is literal and takes no marks, and the block itself only \
+             `breakout`; remove the mark",
+        ),
         ("border" | "backgroundColor", _)
             if parent_type != "tableCell" && parent_type != "tableHeader" =>
         {

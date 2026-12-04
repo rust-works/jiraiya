@@ -20,6 +20,7 @@ use std::ops::Deref;
 use serde::Serialize;
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
+use crate::atlassian::adf_hints;
 use crate::atlassian::adf_schema::{validate_document, AdfSchemaViolation};
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::markdown_body;
@@ -266,6 +267,10 @@ impl std::fmt::Display for AdfValidationError {
                         "hint: adjust the number of children to match the schema's quantifier.",
                     );
                 }
+                AdfSchemaViolation::MissingText { .. } => {
+                    out.push_str(&format!("invalid ADF node — {v}.\n"));
+                    out.push_str("hint: give the node its `text`, or remove the node.");
+                }
                 AdfSchemaViolation::MissingAttr { .. } | AdfSchemaViolation::InvalidAttr { .. } => {
                     out.push_str(&format!("invalid ADF attribute — {v}.\n"));
                     out.push_str("hint: fix the offending attribute on the node before retrying.");
@@ -273,7 +278,14 @@ impl std::fmt::Display for AdfValidationError {
                 AdfSchemaViolation::DisallowedMark { .. }
                 | AdfSchemaViolation::InvalidMarkAttr { .. } => {
                     out.push_str(&format!("invalid ADF mark — {v}.\n"));
-                    out.push_str("hint: remove or correct the offending mark before retrying.");
+                    match adf_hints::hint_for(v) {
+                        Some(hint) => out.push_str(&format!("hint: {hint}.")),
+                        None => {
+                            out.push_str(
+                                "hint: remove or correct the offending mark before retrying.",
+                            );
+                        }
+                    }
                 }
                 AdfSchemaViolation::ForbiddenMarkCombination { inline_index, .. } => {
                     out.push_str(&format!("invalid ADF mark combination — {v}.\n"));
@@ -798,6 +810,50 @@ mod tests {
         assert!(msg.contains("invalid ADF mark"), "got: {msg}");
         assert!(msg.contains("'code' mark"), "got: {msg}");
         assert!(msg.contains("hint: remove or correct"), "got: {msg}");
+    }
+
+    /// A mark the hints know of is given their advice, not the general one.
+    #[test]
+    fn error_display_for_a_disallowed_mark_gives_its_hint() {
+        let err = AdfValidationError::new(vec![AdfSchemaViolation::DisallowedMark {
+            mark_type: "strong".to_string(),
+            parent_type: "mention".to_string(),
+            inline_index: Some(0),
+            path: vec![0, 0],
+        }]);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("hint: this inline node takes only an `annotation` mark"),
+            "got: {msg}"
+        );
+        assert!(!msg.contains("remove or correct"), "got: {msg}");
+        assert!(msg.ends_with("around it."), "got: {msg}");
+    }
+
+    #[test]
+    fn a_text_node_without_text_is_refused() {
+        let doc = |text: serde_json::Value| {
+            let mut node = serde_json::json!({"type": "text"});
+            if !text.is_null() {
+                node["text"] = text;
+            }
+            serde_json::from_value::<AdfDocument>(serde_json::json!({
+                "version": 1, "type": "doc",
+                "content": [{"type": "paragraph", "content": [node]}]
+            }))
+            .unwrap()
+        };
+        let err = ValidatedAdfDocument::try_new(doc(serde_json::Value::Null)).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(
+                "invalid ADF node — ADF schema violation at /0/0: 'text' node has no 'text'"
+            ),
+            "got: {msg}"
+        );
+        assert!(msg.contains("hint: give the node its `text`"), "got: {msg}");
+        // Both products take empty text.
+        ValidatedAdfDocument::try_new(doc(serde_json::json!(""))).unwrap();
     }
 
     #[test]

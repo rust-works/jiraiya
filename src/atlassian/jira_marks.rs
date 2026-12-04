@@ -1,8 +1,9 @@
-//! The block marks Jira refuses that the shared ADF validator accepts in some
-//! document (issue rust-works/jiraiya#529).
+//! The marks Jira refuses that the shared ADF validator accepts in some
+//! document (issue rust-works/jiraiya#529): block marks, and an `annotation`
+//! on an inline node other than text (rust-works/jiraiya#508).
 //!
 //! [`crate::atlassian::adf_mark_schema`] serves both products, so it takes a
-//! block mark that Confluence stores. Jira answers a document holding one of
+//! mark that Confluence stores. Jira answers a document holding one of
 //! the marks below with an HTTP 400 (`INVALID_INPUT`, or "not valid Atlassian
 //! Document Format") that names neither the mark nor the node, so [`check_marks`]
 //! refuses it first. It is the Jira counterpart of the Confluence-only
@@ -23,7 +24,7 @@ use serde_json::Value;
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 
-/// A block mark Jira refuses.
+/// A mark Jira refuses.
 struct Refused {
     /// The mark.
     mark: &'static str,
@@ -41,6 +42,19 @@ const QUOTE_OR_PANEL: &[&str] = &["blockquote", "panel"];
 /// The table cells, which take no marks in Jira.
 const CELLS: &[&str] = &["tableCell", "tableHeader"];
 
+/// The inline nodes other than text, on which Jira refuses an inline comment's
+/// `annotation`. `mediaInline` is left to Jira, which was not probed with one.
+const ANNOTATED_INLINE: &[&str] = &[
+    "date",
+    "emoji",
+    "hardBreak",
+    "inlineCard",
+    "inlineExtension",
+    "mention",
+    "placeholder",
+    "status",
+];
+
 const BREAKOUT_REMEDY: &str =
     "`breakout` (in JFM, `breakout` and `breakoutWidth` on the `{…}` line after the block)";
 
@@ -48,8 +62,17 @@ const BREAKOUT_REMEDY: &str =
 /// Jira stored: `breakout` on a code block, an expand and a layout section at
 /// the top level, and `fontSize` on a paragraph at the top level, in a list item
 /// (of a list in a panel or quote too), an expand, a nested expand, a layout
-/// column, a table cell or header and a bodied macro.
+/// column, a table cell or header and a bodied macro. `annotation` was refused
+/// on each of [`ANNOTATED_INLINE`], beside text that Jira stored with it.
 const REFUSED: &[Refused] = &[
+    Refused {
+        mark: "annotation",
+        nodes: ANNOTATED_INLINE,
+        parents: None,
+        remedy: "`annotation` (an inline comment's mark, which Jira keeps on text only; in JFM, \
+                 the `[…]{annotation-id=…}` span around the node, or the `marks` of an \
+                 `:adf-unsupported` node)",
+    },
     Refused {
         mark: "breakout",
         nodes: &["panel", "rule"],
@@ -125,7 +148,7 @@ impl Found {
     }
 }
 
-/// Refuses `doc`, a body to be sent to Jira, when it holds a block mark Jira
+/// Refuses `doc`, a body to be sent to Jira, when it holds a mark Jira
 /// refuses, naming each mark and the node it is on.
 pub fn check_marks(doc: &AdfDocument) -> Result<()> {
     let mut found = Found::default();
@@ -134,7 +157,7 @@ pub fn check_marks(doc: &AdfDocument) -> Result<()> {
         return Ok(());
     }
     bail!(
-        "Jira refuses these block marks, with an HTTP 400 that does not name them: {}. Delete \
+        "Jira refuses these marks, with an HTTP 400 that does not name them: {}. Delete \
          {}",
         found.marks.join(", "),
         found.remedies.join("; ")
@@ -290,6 +313,33 @@ mod tests {
     }
 
     #[test]
+    fn an_annotation_is_refused_on_inline_nodes_other_than_text() {
+        let annotation = json!([{"type": "annotation",
+            "attrs": {"id": "a-1", "annotationType": "inlineComment"}}]);
+        let line = |node: Value| json!([{"type": "paragraph", "content": [node]}]);
+        for node in [
+            json!({"type": "hardBreak"}),
+            json!({"type": "status", "attrs": {"text": "OK", "color": "green"}}),
+            json!({"type": "date", "attrs": {"timestamp": "0"}}),
+            json!({"type": "emoji", "attrs": {"shortName": ":x:"}}),
+            json!({"type": "inlineCard", "attrs": {"url": "https://example.com"}}),
+            json!({"type": "mention", "attrs": {"id": "a1"}}),
+            json!({"type": "placeholder", "attrs": {"text": "p"}}),
+            json!({"type": "inlineExtension",
+                "attrs": {"extensionType": "com.example", "extensionKey": "k"}}),
+        ] {
+            let named = format!("`annotation` on a `{}`.", node["type"].as_str().unwrap());
+            let mut node = node;
+            node["marks"] = annotation.clone();
+            let message = refusal(line(node));
+            assert!(message.contains(&named), "{named}: {message}");
+            assert!(message.contains("annotation-id"), "{message}");
+        }
+        let text = json!({"type": "text", "text": "a", "marks": annotation});
+        check_marks(&doc(line(text))).unwrap();
+    }
+
+    #[test]
     fn every_mark_is_listed_once() {
         let message = refusal(json!([
             quote(json!([code(breakout())])),
@@ -299,7 +349,7 @@ mod tests {
         ]));
         assert_eq!(
             message,
-            "Jira refuses these block marks, with an HTTP 400 that does not name them: \
+            "Jira refuses these marks, with an HTTP 400 that does not name them: \
              `breakout` on a `codeBlock` in a `blockquote`, `fontSize` on a `paragraph` in a \
              `panel`, `breakout` on a `rule`. Delete `breakout` (in JFM, `breakout` and \
              `breakoutWidth` on the `{…}` line after the block); `fontSize` (in JFM, on the \

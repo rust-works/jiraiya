@@ -2810,12 +2810,16 @@ such a description creates nothing.
 | `breakout`                  | a code block directly in a quote or a panel |
 | `fontSize`                  | a paragraph directly in a quote or a panel  |
 | `border`, `backgroundColor` | a table cell or header                      |
+| `annotation`                | an inline node other than text (see below)  |
 
 Jira keeps `breakout` on a code block, an expand and a layout section at the
 top level, and `fontSize` on a paragraph elsewhere, in a list in a quote or
 panel included. A cell's `bg=` is its `background` attribute, not a mark, and
-is kept. These refusals are for Jira writes only. A paragraph directly in a
-quote takes no `fontSize` in a Confluence write either, as the table above says.
+is kept. An inline comment's `annotation` is kept on text, and refused on a
+`date`, `emoji`, `hardBreak`, `inlineCard`, `inlineExtension`, `mention`,
+`placeholder` or `status`; remove the `[…]{annotation-id=…}` span around the
+node. These refusals are for Jira writes only. A paragraph directly in a quote
+takes no `fontSize` in a Confluence write either, as the table above says.
 
 **An attrs line ends a list.** A list runs until a line that is not one of
 its own items, and a trailing `{…}` line is such a line — so the attrs
