@@ -99,8 +99,8 @@ pub struct CreateCommand {
     /// The field must be on the create screen or the command errors listing
     /// the accepted fields; for option fields a value outside the allowed set
     /// is rejected up front, and for a component or version a name the screen
-    /// does not list, or lists twice (an unlisted numeric ID is sent for JIRA
-    /// to judge). Run `jiraiya jira project create-meta`
+    /// does not list, or lists twice, and an unlisted numeric ID the project
+    /// does not have. Run `jiraiya jira project create-meta`
     /// to list accepted fields, their types, and allowed values. Overrides the
     /// document's value for the same field (a `custom_fields:` entry, body
     /// section or frontmatter key), whether the two give its name or its ID,

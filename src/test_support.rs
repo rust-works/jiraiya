@@ -1181,6 +1181,44 @@ pub(crate) async fn assert_content_type_looked_up(server: &wiremock::MockServer,
 /// The issue type ID that [`mount_create_screen`] gives its issue type.
 pub(crate) const CREATE_SCREEN_ISSUE_TYPE_ID: &str = "10001";
 
+/// Mocks the components and versions project `PROJ` has, version `10` (`0.9`)
+/// archived, and the read of the project of issue `PROJ-1`, so that an ID a
+/// screen does not list is looked for among them (issue #576).
+pub(crate) async fn mount_project_values(server: &wiremock::MockServer) {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    // Ahead of any other read of the issue, whenever that is mounted.
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .and(query_param("fields", "project"))
+        .respond_with(ok(serde_json::json!({
+            "id": "1", "key": "PROJ-1", "fields": {"project": {"key": "PROJ"}}
+        })))
+        .with_priority(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/project/PROJ/components"))
+        .respond_with(ok(serde_json::json!([
+            {"id": "20", "name": "Backend"},
+            {"id": "21", "name": "API"},
+            {"id": "22", "name": "Web"}
+        ])))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/project/PROJ/versions"))
+        .respond_with(ok(serde_json::json!([
+            {"id": "10", "name": "0.9", "released": true, "archived": true},
+            {"id": "11", "name": "1.0", "released": false, "archived": false},
+            {"id": "12", "name": "2.0", "released": false, "archived": false}
+        ])))
+        .mount(server)
+        .await;
+}
+
 /// Mocks the read of issue `PROJ-1`, which has two components, a fix version
 /// and an archived affected version, each as Jira gives one (issue #525).
 pub(crate) async fn mount_issue_with_named_lists(server: &wiremock::MockServer) {

@@ -12,6 +12,7 @@ use crate::atlassian::custom_fields::{names_user_field, parse_set_fields};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
 use crate::atlassian::jira_marks::check_marks;
+use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
 use crate::atlassian::jira_types::{
     JiraAuthoredComment, JiraComment, JiraTransition, JiraVisibility,
 };
@@ -178,6 +179,9 @@ async fn run_execute_transition(
         metas.get(&matched_id),
         "`jira write --set-field`",
     )?;
+    if let Some(screen) = metas.get(&matched_id) {
+        check_unlisted_ids(client, WriteTarget::Issue(key), screen, &resolved.fields).await?;
+    }
 
     // The comment rides in the transition when it has a screen, else it is
     // posted separately (a restricted one before the transition).
@@ -1899,5 +1903,25 @@ mod tests {
             }),
         };
         assert!(matches!(cmd.command, TransitionSubcommands::Execute(_)));
+    }
+
+    #[tokio::test]
+    async fn run_execute_transition_refuses_a_version_the_project_lacks() {
+        // Issue #576.
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(&server, crate::test_support::named_lists_screen()).await;
+        crate::test_support::mount_project_values(&server).await;
+        refuse_transition_post(&server).await;
+
+        let client = mock_client(&server.uri());
+        let set_fields = vec!["Fix versions=99".to_string()];
+        let err = run_execute_transition(&client, "PROJ-1", "Resolve", &set_fields, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("project PROJ has no version with the ID 99"),
+            "{err:#}"
+        );
     }
 }

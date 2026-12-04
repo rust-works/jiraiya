@@ -41,6 +41,7 @@ use crate::atlassian::jira_hierarchy::{
     check_changed_parent, check_explicit_parent, check_explicit_type, removes_parent,
 };
 use crate::atlassian::jira_marks::{check_field_marks, check_marks};
+use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
 use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
     JiraVisibilityType,
@@ -1276,13 +1277,16 @@ async fn resolve_on_edit_screen(
     key: &str,
     scalars: &std::collections::BTreeMap<String, serde_norway::Value>,
 ) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
-    let cached = cache.editmeta(client, key).await?;
-    if let Ok(resolved) = resolve_custom_fields(scalars, &[], &cached) {
-        return Ok(resolved);
-    }
-    cache.forget_editmeta(key).await;
-    let current = cache.editmeta(client, key).await?;
-    resolve_custom_fields(scalars, &[], &current).map_err(on_edit_screen)
+    let mut screen = cache.editmeta(client, key).await?;
+    let resolved = if let Ok(resolved) = resolve_custom_fields(scalars, &[], &screen) {
+        resolved
+    } else {
+        cache.forget_editmeta(key).await;
+        screen = cache.editmeta(client, key).await?;
+        resolve_custom_fields(scalars, &[], &screen).map_err(on_edit_screen)?
+    };
+    check_unlisted_ids(client, WriteTarget::Issue(key), &screen, &resolved).await?;
+    Ok(resolved)
 }
 
 /// Updates a JIRA issue. Any combination of description (`content`),
@@ -1541,6 +1545,9 @@ async fn run_jira_transition(
         metas.get(&matched.id),
         "the `jira_edit` tool",
     )?;
+    if let Some(screen) = metas.get(&matched.id) {
+        check_unlisted_ids(client, WriteTarget::Issue(key), screen, &resolved.fields).await?;
+    }
 
     // The comment rides in the transition when it has a screen, else it is
     // posted separately (a restricted one before the transition).
@@ -11001,5 +11008,62 @@ mod tests {
             .await;
         assert_eq!(transition.unwrap_err().message, refusal("`comment`"));
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn jira_edit_and_jira_transition_refuse_a_component_the_project_lacks() {
+        // Issue #576.
+        let server = MockServer::start().await;
+        crate::test_support::mount_project_values(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": crate::test_support::named_lists_screen()
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cache = mock_cache();
+        mount_transitions(
+            &server,
+            "PROJ-1",
+            serde_json::json!({"transitions": [{
+                "id": "21", "name": "Done", "hasScreen": true,
+                "fields": crate::test_support::named_lists_screen()
+            }]}),
+        )
+        .await;
+        for verb in ["PUT", "POST"] {
+            Mock::given(method(verb))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        let client = mock_client(&server.uri());
+        let fields = edit_fields(&[("Components", serde_json::json!(["99"]))]);
+        let refused = "project PROJ has no component with the ID 99";
+
+        // The edit screen is read once: a cached one that takes the ID is not
+        // read again, since the project's list is.
+        for dry_run in [true, false] {
+            let err = run_jira_edit(&client, &cache, "PROJ-1", &fields, dry_run)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(refused), "{err:#}");
+        }
+        let err = run_jira_transition(
+            &client,
+            "PROJ-1",
+            Some("Done"),
+            None,
+            None,
+            None,
+            Some(&fields),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(refused), "{err:#}");
     }
 }
