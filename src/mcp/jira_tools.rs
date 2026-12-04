@@ -1307,13 +1307,14 @@ pub(crate) async fn watcher_remove_yaml(
         // destructive `confirm` guard. It reads the watchers to name the
         // watcher, and fails on an issue that does not exist
         // (rust-works/jiraiya#542).
+        let target = client.watcher_removal_target(key, account_id).await?;
         let path = client.jira_api_path(&format!(
             "issue/{}/watchers?{}={}",
             path_segment("issue key", key)?,
             client.jira_user_id().param(),
             query_value(account_id)
         ));
-        return match client.watcher_removal_target(key, account_id).await? {
+        return match target {
             Some(target) => dry_run_outcome_yaml(
                 format!("{} would be removed from {key}.", capitalised(&target)),
                 "DELETE",
@@ -6933,6 +6934,22 @@ mod tests {
             ),
             "{err:#}"
         );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// `confirm` does not turn a dry run into a removal.
+    #[tokio::test]
+    async fn remove_yaml_dry_run_sends_no_write_even_with_confirm() {
+        let server = MockServer::start().await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
+        mount_votes(&server, 1, true).await;
+        let client = mock_client(&server.uri());
+        watcher_remove_yaml(&client, "PROJ-1", "000000000000000000000abc", true, true)
+            .await
+            .unwrap();
+        vote_remove_yaml(&client, "PROJ-1", true, true)
+            .await
+            .unwrap();
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
