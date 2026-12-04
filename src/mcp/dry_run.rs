@@ -76,6 +76,24 @@ pub fn dry_run_outcome_yaml(
     })
 }
 
+/// A dry run that read its target and found nothing to change, so it would
+/// send no request: `dry_run: true`, an `outcome` saying why, and
+/// `changed: false`.
+pub fn dry_run_no_change_yaml(outcome: String) -> Result<String> {
+    #[derive(Serialize)]
+    struct NoChange {
+        dry_run: bool,
+        outcome: String,
+        changed: bool,
+    }
+    serde_norway::to_string(&NoChange {
+        dry_run: true,
+        outcome,
+        changed: false,
+    })
+    .context("Failed to serialize dry-run preview as YAML")
+}
+
 fn render(req: DryRunRequest) -> Result<String> {
     serde_norway::to_string(&req).context("Failed to serialize dry-run preview as YAML")
 }
@@ -112,6 +130,15 @@ mod tests {
             yaml,
             "dry_run: true\noutcome: Link 42 would be removed.\nmethod: DELETE\n\
              path: /rest/api/3/issueLink/42\n"
+        );
+    }
+
+    #[test]
+    fn a_dry_run_with_nothing_to_change_sends_no_request() {
+        let yaml = dry_run_no_change_yaml("Nothing would be removed.".to_string()).unwrap();
+        assert_eq!(
+            yaml,
+            "dry_run: true\noutcome: Nothing would be removed.\nchanged: false\n"
         );
     }
 

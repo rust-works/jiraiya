@@ -254,6 +254,48 @@ impl AtlassianClient {
             .map_err(|err| missing_target(err, &target))?;
         Ok(named(&target, &[sprint.name, sprint.state]))
     }
+
+    /// Reads the watchers of issue `key` to name the watcher `user` that a
+    /// removal would take off it: `watcher abc123 (A User)`.
+    ///
+    /// `None` means `user` is not watching the issue, so there is nothing to
+    /// remove. When Jira lists only some of the watchers (the caller may not
+    /// see them all) it cannot say, and the watcher is named by `user` alone:
+    /// the removal itself finds out. A missing issue fails, and so does a
+    /// `user` Jira does not know, as the removal does.
+    ///
+    /// `GET /rest/api/3/issue/{key}/watchers`.
+    pub async fn watcher_removal_target(&self, key: &str, user: &str) -> Result<Option<String>> {
+        self.require_account_id("The watcher", user)?;
+        let list = self
+            .get_watchers(key)
+            .await
+            .map_err(|err| missing_target_of(err, &format!("issue {key}"), "removed"))?;
+        let target = format!("watcher {user}");
+        match self.watching_in(&list, key, user).await? {
+            Some(false) => Ok(None),
+            Some(true) => {
+                let kind = self.jira_user_id();
+                let name = list
+                    .watchers
+                    .iter()
+                    .find(|w| kind.matches(w.id(), user))
+                    .map(|w| w.display_name.clone())
+                    .filter(|name| name != user);
+                Ok(Some(named(&target, &name.into_iter().collect::<Vec<_>>())))
+            }
+            None => Ok(Some(target)),
+        }
+    }
+
+    /// Reads the votes on issue `key` and says whether the current user has
+    /// voted, so a withdrawal has a vote to take. A missing issue fails, as
+    /// does one whose votes cannot be read.
+    ///
+    /// `GET /rest/api/3/issue/{key}/votes`.
+    pub async fn vote_removal_target(&self, key: &str) -> Result<bool> {
+        Ok(self.get_votes(key).await?.has_voted)
+    }
 }
 
 #[cfg(test)]
@@ -578,5 +620,166 @@ mod tests {
             .await
             .is_err());
         assert!(client.issue_link_delete_target("a/b").await.is_err());
+    }
+
+    const WATCHERS: &str = "/rest/api/3/issue/PROJ-1/watchers";
+    const FRED: &str = "000000000000000000000abc";
+
+    /// Answers `GET .../PROJ-1/watchers` with `watchers` and a `watchCount`.
+    async fn serve_watchers(server: &MockServer, watchers: Value, count: u32) {
+        serve(
+            server,
+            WATCHERS,
+            serde_json::json!({"watchCount": count, "watchers": watchers}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_watcher_is_named_from_the_list() {
+        let server = MockServer::start().await;
+        serve_watchers(
+            &server,
+            serde_json::json!([{"accountId": FRED, "displayName": "A User"}]),
+            1,
+        )
+        .await;
+        let target = mock_client(&server.uri())
+            .watcher_removal_target("PROJ-1", FRED)
+            .await
+            .unwrap();
+        assert_eq!(target, Some(format!("watcher {FRED} (A User)")));
+    }
+
+    #[tokio::test]
+    async fn a_watcher_whose_name_is_their_id_is_named_by_it() {
+        let server = MockServer::start().await;
+        serve_watchers(
+            &server,
+            serde_json::json!([{"accountId": FRED, "displayName": FRED}]),
+            1,
+        )
+        .await;
+        let target = mock_client(&server.uri())
+            .watcher_removal_target("PROJ-1", FRED)
+            .await
+            .unwrap();
+        assert_eq!(target, Some(format!("watcher {FRED}")));
+    }
+
+    /// A complete list without the user says there is nothing to remove.
+    #[tokio::test]
+    async fn a_user_who_is_not_watching_has_nothing_to_remove() {
+        let server = MockServer::start().await;
+        serve_watchers(
+            &server,
+            serde_json::json!([{"accountId": "other", "displayName": "B"}]),
+            1,
+        )
+        .await;
+        serve(
+            &server,
+            "/rest/api/3/user",
+            serde_json::json!({"accountId": FRED, "displayName": "A"}),
+        )
+        .await;
+        let target = mock_client(&server.uri())
+            .watcher_removal_target("PROJ-1", FRED)
+            .await
+            .unwrap();
+        assert_eq!(target, None);
+    }
+
+    /// A list that shows fewer watchers than there are cannot say, so the
+    /// watcher is named by the user given and the removal finds out.
+    #[tokio::test]
+    async fn a_partial_list_cannot_say_who_is_watching() {
+        let server = MockServer::start().await;
+        serve_watchers(&server, serde_json::json!([]), 3).await;
+        let target = mock_client(&server.uri())
+            .watcher_removal_target("PROJ-1", FRED)
+            .await
+            .unwrap();
+        assert_eq!(target, Some(format!("watcher {FRED}")));
+    }
+
+    /// An account Jira does not know is refused, as its removal is.
+    #[tokio::test]
+    async fn an_unknown_watcher_account_is_refused() {
+        let server = MockServer::start().await;
+        serve_watchers(&server, serde_json::json!([]), 0).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let err = mock_client(&server.uri())
+            .watcher_removal_target("PROJ-1", FRED)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Jira found no user"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_watcher_read_on_a_missing_issue_says_so() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(WATCHERS))
+            .respond_with(ResponseTemplate::new(404).set_body_string("Not here"))
+            .mount(&server)
+            .await;
+        let err = mock_client(&server.uri())
+            .watcher_removal_target("PROJ-1", FRED)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "Issue PROJ-1 does not exist, or you cannot see it, so nothing was removed"
+            ),
+            "{err}"
+        );
+        assert!(chain(&err).contains("Not here"), "{}", chain(&err));
+    }
+
+    #[tokio::test]
+    async fn a_name_that_cannot_be_a_watcher_is_refused_before_any_read() {
+        let client = mock_client("http://127.0.0.1:1");
+        let err = client
+            .watcher_removal_target("PROJ-1", "Some Name")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("is not an account ID"), "{err}");
+        assert!(client.watcher_removal_target("a/b", FRED).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_vote_is_there_to_withdraw_when_hasvoted_is_set() {
+        for has_voted in [true, false] {
+            let server = MockServer::start().await;
+            serve(
+                &server,
+                "/rest/api/3/issue/PROJ-1/votes",
+                serde_json::json!({"votes": 1, "hasVoted": has_voted}),
+            )
+            .await;
+            let found = mock_client(&server.uri())
+                .vote_removal_target("PROJ-1")
+                .await
+                .unwrap();
+            assert_eq!(found, has_voted);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vote_read_on_a_missing_issue_fails() {
+        let server = MockServer::start().await;
+        let err = mock_client(&server.uri())
+            .vote_removal_target("PROJ-1")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Jira could not read the votes on PROJ-1"),
+            "{err:#}"
+        );
     }
 }

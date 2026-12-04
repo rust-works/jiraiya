@@ -1080,7 +1080,7 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
 `jira_create`, `jira_clone`, `jira_write`, `jira_edit`, `jira_assign`,
 `jira_link_create`, `jira_link_parent`, `jira_link_remove`,
 `jira_link_remote_create`,
-`jira_link_remote_delete`, `jira_move`, `jira_bulk_transition`,
+`jira_link_remote_delete`, `jira_watcher_remove`, `jira_vote_remove`, `jira_move`, `jira_bulk_transition`,
 `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`,
 `jira_patch`, `confluence_create`, `confluence_write`, `confluence_patch`,
 `confluence_delete`, `confluence_publish`, `confluence_restore`,
@@ -1123,6 +1123,15 @@ does not exist fails the dry run (`Link 99999 does not exist, or you cannot
 see it, so nothing was removed`), as a `keys` entry that names no issue fails
 the dry run of `jira_bulk_delete`.
 
+The dry runs of `jira_watcher_remove` and `jira_vote_remove` read the issue's
+watchers or votes and return the `DELETE` they would send with an `outcome`
+(`outcome: Watcher 5b10ac8d (A User) would be removed from PROJ-1.`). When the
+user is not watching, or you have not voted, nothing would be sent, so they
+return `changed: false` with an `outcome` that says so instead of a request. An
+issue that does not exist fails the dry run. When Jira lists only some of an
+issue's watchers, the read cannot tell whether the user is one, and the dry run
+previews the removal.
+
 A clone creates several issues and links, so the dry run of `jira_clone`
 returns `dry_run: true` and a list of `clones` instead: each issue it would
 create, with its `original`, the `create` request (`method`, `path` and
@@ -1144,6 +1153,8 @@ where that call would fail before writing. These read from the site:
 | `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names                      |
 | `jira_link_remove`            | the link, to name it                                                                                                                                                 |
 | `jira_link_remote_delete`     | the remote link, to name it                                                                                                                                          |
+| `jira_watcher_remove`         | the issue's watchers, to name the watcher and tell whether they watch                                                                                                |
+| `jira_vote_remove`            | the issue's votes, to tell whether you have voted                                                                                                                    |
 | `jira_bulk_delete`            | the issues `jql` matches, or the issues `keys` names, to refuse a key that names none; their sub-tasks                                                               |
 | `jira_bulk_watch`             | the issues `jql` matches                                                                                                                                             |
 | `jira_bulk_unwatch`           | the issues `jql` matches                                                                                                                                             |

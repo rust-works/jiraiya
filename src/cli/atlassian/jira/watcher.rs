@@ -125,7 +125,8 @@ pub struct RemoveCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be removed without making any API calls.
+    /// Prints what would be removed without removing it. Reads the issue's
+    /// watchers.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -148,8 +149,30 @@ impl RemoveCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         path_segment("issue key", &self.key)?;
-        let prompt = format!("Remove watcher {} from {}? [y/N] ", self.user, self.key);
-        let dry_run_message = format!("Would remove watcher {} from {}.", self.user, self.key);
+        // Read the watchers first, so a missing issue fails here and a user
+        // who is not watching is not asked about (rust-works/jiraiya#542).
+        // `--force` alone skips the read, as it skips the prompt.
+        let target = if !self.force || self.dry_run {
+            let Some(named) = client.watcher_removal_target(&self.key, &self.user).await? else {
+                safe_writeln!(
+                    writer,
+                    "{} is not watching {}; nothing {}.",
+                    self.user,
+                    self.key,
+                    if self.dry_run {
+                        "would be removed"
+                    } else {
+                        "was removed"
+                    }
+                )?;
+                return Ok(());
+            };
+            named
+        } else {
+            format!("watcher {}", self.user)
+        };
+        let prompt = format!("Remove {target} from {}? [y/N] ", self.key);
+        let dry_run_message = format!("Would remove {target} from {}.", self.key);
 
         let outcome = guard_destructive_with_io(
             &GuardOptions {
@@ -617,15 +640,17 @@ mod tests {
         assert!(out.contains("Removed watcher 000000000000000000000abc from PROJ-1."));
     }
 
+    /// The dry run reads the watchers (rust-works/jiraiya#542) and sends no
+    /// write.
     #[tokio::test]
-    async fn remove_execute_dry_run_skips_api() {
+    async fn remove_execute_dry_run_reads_the_watchers_and_sends_no_write() {
         let server = wiremock::MockServer::start().await;
-        // No mocks; any call would 404 (wiremock default) and surface as an error.
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
 
         let client = mock_client(&server.uri());
         let cmd = RemoveCommand {
             key: "PROJ-1".to_string(),
-            user: "abc".to_string(),
+            user: "000000000000000000000abc".to_string(),
             force: false,
             dry_run: true,
         };
@@ -635,8 +660,122 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would remove watcher abc from PROJ-1."));
-        assert!(!out.contains("Removed watcher"));
+        assert_eq!(
+            out,
+            "Would remove watcher 000000000000000000000abc from PROJ-1.\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// The watcher is named by the display name Jira lists.
+    #[tokio::test]
+    async fn remove_execute_names_the_watcher_from_the_list() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/watchers",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "watchCount": 1,
+                    "watchers": [{"accountId": "000000000000000000000abc", "displayName": "A User"}]
+                })),
+            )
+            .mount(&server)
+            .await;
+        let cmd = RemoveCommand {
+            dry_run: true,
+            force: false,
+            ..force_remove("000000000000000000000abc")
+        };
+        let client = mock_client(&server.uri());
+        let mut output = Vec::<u8>::new();
+        cmd.execute_with_io(&client, &mut std::io::Cursor::new(Vec::new()), &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Would remove watcher 000000000000000000000abc (A User) from PROJ-1.\n"
+        );
+    }
+
+    /// A user who is not watching has nothing to remove: the dry run says so,
+    /// and the prompt is not asked.
+    #[tokio::test]
+    async fn remove_execute_dry_run_and_prompt_say_when_not_watching() {
+        for (dry_run, said) in [(true, "would be removed"), (false, "was removed")] {
+            let server = wiremock::MockServer::start().await;
+            mount_watchers(&server, &["other"]).await;
+            mount_user_lookup(&server, 200).await;
+            let cmd = RemoveCommand {
+                dry_run,
+                force: false,
+                ..force_remove("000000000000000000000abc")
+            };
+            let client = mock_client(&server.uri());
+            let mut output = Vec::<u8>::new();
+            // No answer is given: asking would fail on the end of the input.
+            cmd.execute_with_io(&client, &mut std::io::Cursor::new(Vec::new()), &mut output)
+                .await
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(output).unwrap(),
+                format!("000000000000000000000abc is not watching PROJ-1; nothing {said}.\n")
+            );
+            assert!(crate::test_support::writes_sent(&server).await.is_empty());
+        }
+    }
+
+    /// A missing issue fails the dry run and the prompt, and sends nothing
+    /// else.
+    #[tokio::test]
+    async fn remove_execute_on_a_missing_issue_fails_before_asking() {
+        for dry_run in [true, false] {
+            let server = wiremock::MockServer::start().await;
+            let cmd = RemoveCommand {
+                dry_run,
+                force: false,
+                ..force_remove("000000000000000000000abc")
+            };
+            let client = mock_client(&server.uri());
+            let err = cmd
+                .execute_with_io(
+                    &client,
+                    &mut std::io::Cursor::new(b"y\n".to_vec()),
+                    &mut Vec::<u8>::new(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains(
+                    "Issue PROJ-1 does not exist, or you cannot see it, so nothing was removed"
+                ),
+                "{err:#}"
+            );
+            assert!(crate::test_support::writes_sent(&server).await.is_empty());
+        }
+    }
+
+    /// A user that cannot name a watcher is refused, as the removal refuses it.
+    #[tokio::test]
+    async fn remove_execute_dry_run_refuses_a_display_name() {
+        let server = wiremock::MockServer::start().await;
+        let cmd = RemoveCommand {
+            dry_run: true,
+            force: false,
+            ..force_remove("Some Name")
+        };
+        let client = mock_client(&server.uri());
+        let err = cmd
+            .execute_with_io(
+                &client,
+                &mut std::io::Cursor::new(Vec::new()),
+                &mut Vec::<u8>::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("is not an account ID"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -670,14 +809,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_execute_prompt_no_skips_api() {
+    async fn remove_execute_prompt_no_sends_no_write() {
         let server = wiremock::MockServer::start().await;
-        // No mocks; any call would surface as an error.
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
 
         let client = mock_client(&server.uri());
         let cmd = RemoveCommand {
             key: "PROJ-1".to_string(),
-            user: "abc".to_string(),
+            user: "000000000000000000000abc".to_string(),
             force: false,
             dry_run: false,
         };
@@ -689,6 +828,7 @@ mod tests {
         let out = String::from_utf8(output).unwrap();
         assert!(out.contains("Cancelled."));
         assert!(!out.contains("Removed watcher"));
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
@@ -754,10 +894,11 @@ mod tests {
     async fn remove_execute_dry_run_propagates_guard_error() {
         use crate::test_support::failing_io::FailingWriter;
         let server = wiremock::MockServer::start().await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
         let client = mock_client(&server.uri());
         let cmd = RemoveCommand {
             key: "PROJ-1".to_string(),
-            user: "abc".to_string(),
+            user: "000000000000000000000abc".to_string(),
             force: false,
             dry_run: true,
         };

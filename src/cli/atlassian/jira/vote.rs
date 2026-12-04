@@ -119,7 +119,8 @@ pub struct RemoveCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be withdrawn without making any API calls.
+    /// Prints what would be withdrawn without withdrawing it. Reads the
+    /// issue's votes.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -142,6 +143,23 @@ impl RemoveCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         path_segment("issue key", &self.key)?;
+        // Read the votes first, so a missing issue fails here and an issue
+        // you have not voted for is not asked about
+        // (rust-works/jiraiya#542). `--force` alone skips the read, as it
+        // skips the prompt.
+        if (!self.force || self.dry_run) && !client.vote_removal_target(&self.key).await? {
+            safe_writeln!(
+                writer,
+                "You have not voted for {}; nothing {}.",
+                self.key,
+                if self.dry_run {
+                    "would be withdrawn"
+                } else {
+                    "was withdrawn"
+                }
+            )?;
+            return Ok(());
+        }
         let prompt = format!("Withdraw your vote from {}? [y/N] ", self.key);
         let dry_run_message = format!("Would withdraw your vote from {}.", self.key);
 
@@ -632,31 +650,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_prompt_no_sends_nothing() {
+    async fn remove_prompt_no_sends_no_write() {
         let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 1, true).await;
         let cmd = RemoveCommand {
             force: false,
             ..force_remove()
         };
         let out = run_remove(&server, cmd, b"n\n").await.unwrap();
         assert!(out.contains("Cancelled."), "{out}");
-        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
+    /// The dry run reads the votes (rust-works/jiraiya#542) and sends no
+    /// write.
     #[tokio::test]
-    async fn remove_dry_run_sends_nothing() {
+    async fn remove_dry_run_reads_the_votes_and_sends_no_write() {
         let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 1, true).await;
         let cmd = RemoveCommand {
             force: false,
             dry_run: true,
             ..force_remove()
         };
         let out = run_remove(&server, cmd, b"").await.unwrap();
-        assert!(
-            out.contains("Would withdraw your vote from PROJ-1."),
-            "{out}"
+        assert_eq!(out, "Would withdraw your vote from PROJ-1.\n");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_dry_run_without_a_vote_says_there_is_nothing_to_withdraw() {
+        let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 1, false).await;
+        let cmd = RemoveCommand {
+            force: false,
+            dry_run: true,
+            ..force_remove()
+        };
+        let out = run_remove(&server, cmd, b"").await.unwrap();
+        assert_eq!(
+            out,
+            "You have not voted for PROJ-1; nothing would be withdrawn.\n"
         );
-        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// `--dry-run` wins over `--force`, and reads all the same.
+    #[tokio::test]
+    async fn remove_dry_run_with_force_still_reads() {
+        let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 1, false).await;
+        let cmd = RemoveCommand {
+            dry_run: true,
+            ..force_remove()
+        };
+        let out = run_remove(&server, cmd, b"").await.unwrap();
+        assert!(out.contains("nothing would be withdrawn"), "{out}");
+    }
+
+    /// An issue not voted for is not asked about.
+    #[tokio::test]
+    async fn remove_prompt_without_a_vote_asks_nothing() {
+        let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 1, false).await;
+        let cmd = RemoveCommand {
+            force: false,
+            ..force_remove()
+        };
+        // No answer is given: asking would fail on the end of the input.
+        let out = run_remove(&server, cmd, b"").await.unwrap();
+        assert_eq!(
+            out,
+            "You have not voted for PROJ-1; nothing was withdrawn.\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// A missing issue fails the dry run and the prompt, and sends nothing
+    /// else.
+    #[tokio::test]
+    async fn remove_on_a_missing_issue_fails_before_asking() {
+        for dry_run in [true, false] {
+            let server = wiremock::MockServer::start().await;
+            let cmd = RemoveCommand {
+                force: false,
+                dry_run,
+                ..force_remove()
+            };
+            let err = run_remove(&server, cmd, b"y\n").await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("Jira could not read the votes on PROJ-1"),
+                "{err:#}"
+            );
+            assert!(crate::test_support::writes_sent(&server).await.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -707,6 +794,7 @@ mod tests {
     #[tokio::test]
     async fn remove_dry_run_propagates_guard_error() {
         let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 1, true).await;
         let client = mock_client(&server.uri());
         let cmd = RemoveCommand {
             force: false,
