@@ -566,7 +566,7 @@ mod tests {
             ] {
                 shown_yaml(&text);
                 shown_yaml(&vec![text.clone(), "after".to_string()]);
-                let map = std::collections::BTreeMap::from([(text.clone(), vec![text.clone()])]);
+                let map = std::collections::BTreeMap::from([(text.clone(), vec![text])]);
                 shown_yaml(&map);
             }
         }
