@@ -1092,7 +1092,9 @@ pub struct ConfluenceComment {
     pub resolution_status: Option<String>,
     /// For inline comments: the `id` of the `annotation` mark this comment is
     /// anchored to inside the page ADF (Confluence's `inlineMarkerRef`). `None`
-    /// for footer comments. Used to locate — and re-anchor — the highlighted run.
+    /// for footer comments, and for an inline comment anchored to no text,
+    /// whose marker Confluence leaves empty or out. Used to locate — and
+    /// re-anchor — the highlighted run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inline_marker_ref: Option<String>,
     /// For inline comments: Confluence's `inlineOriginalSelection`, the

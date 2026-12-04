@@ -79,13 +79,17 @@ pub enum CommentSubcommands {
     /// Inline-comment anchors do NOT follow text edits: when the annotated text is
     /// rewritten, Confluence keeps the mark on whatever original characters survive.
     /// This compares each comment's currently-anchored text against the reviewer's
-    /// original highlight and reports the drift. Read-only.
+    /// original highlight and reports the drift. A comment with no marker, such as
+    /// a reply left behind when the first comment of its thread is deleted, is
+    /// reported as `UNANCHORED`. Read-only.
     Audit(AuditCommand),
     /// Moves an inline comment's anchor to a new text run (mirrors the `confluence_comment_reanchor` MCP tool).
     ///
     /// Operates entirely on ADF (it never round-trips through JFM, which would
     /// discard the annotation marks the anchor depends on). Destructive — the page
     /// or blog post is updated — so it prompts for confirmation unless `--force`.
+    /// A comment that `audit` reports as `UNANCHORED` has no marker to move, and
+    /// is refused.
     ///
     /// A published page or blog post whose draft in the Confluence editor differs
     /// from it, and may hold unpublished changes, is not updated (dry run
@@ -840,6 +844,7 @@ fn drift_label(status: DriftStatus) -> &'static str {
         DriftStatus::Torn => "TORN",
         DriftStatus::MarkLost => "MARK LOST",
         DriftStatus::Drifted => "DRIFTED",
+        DriftStatus::Unanchored => "UNANCHORED",
     }
 }
 
@@ -862,6 +867,9 @@ fn render_drifts(drifts: &[CommentDrift]) -> String {
             block.push_str(&format!("  original:  {:?}\n", drift.original_selection));
             match &drift.current_anchored_text {
                 Some(text) => block.push_str(&format!("  current:   {text:?}\n")),
+                None if drift.status == DriftStatus::Unanchored => {
+                    block.push_str("  current:   (anchored to no text)\n");
+                }
                 None => block.push_str("  current:   (mark not present)\n"),
             }
             if let Some(suggestion) = &drift.suggested_new_anchor {
@@ -2898,7 +2906,7 @@ mod tests {
             comment_id: id.to_string(),
             author: "alice".to_string(),
             created: "2026-04-01T10:00:00.000Z".to_string(),
-            marker_ref: "marker-1".to_string(),
+            marker_ref: Some("marker-1".to_string()),
             status,
             original_selection: "original text".to_string(),
             current_anchored_text: Some("current text".to_string()),
@@ -2925,7 +2933,16 @@ mod tests {
         drifted.suggested_new_anchor = Some("original text".to_string());
         let mut torn = sample_drift("c2", DriftStatus::Torn);
         torn.resolution_status = Some("open".to_string());
-        let drifts = vec![sample_drift("c1", DriftStatus::Ok), torn, lost, drifted];
+        let mut unanchored = sample_drift("c5", DriftStatus::Unanchored);
+        unanchored.marker_ref = None;
+        unanchored.current_anchored_text = None;
+        let drifts = vec![
+            sample_drift("c1", DriftStatus::Ok),
+            torn,
+            lost,
+            drifted,
+            unanchored,
+        ];
         let listing = drifts_listing(&drifts);
         assert_eq!(
             listing.csv_view(),
@@ -2933,7 +2950,8 @@ mod tests {
              c1,OK,,original text,current text,,\r\n\
              c2,TORN,open,original text,current text,,\r\n\
              c3,MARK LOST,,original text,,original text,2\r\n\
-             c4,DRIFTED,,original text,current text,original text,0\r\n"
+             c4,DRIFTED,,original text,current text,original text,0\r\n\
+             c5,UNANCHORED,,original text,,,\r\n"
         );
         let table = listing.table_view();
         assert!(table.contains("--- c2 | TORN | open ---\n"), "{table}");
@@ -2943,6 +2961,13 @@ mod tests {
         );
         assert!(
             table.contains("  suggested: \"original text\" (appears 2x in the current version)\n"),
+            "{table}"
+        );
+        assert!(
+            table.contains(
+                "--- c5 | UNANCHORED ---\n  original:  \"original text\"\n  \
+                 current:   (anchored to no text)\n"
+            ),
             "{table}"
         );
     }

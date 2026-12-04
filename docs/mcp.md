@@ -505,7 +505,8 @@ as a possibility.
 that is not of the `kind` given, saying which it is. `confluence_comment_resolve`
 and `confluence_comment_reopen` refuse a footer comment, and
 `confluence_comment_reanchor` says when the comment is a footer comment, a reply
-or on another page. `confluence_comment_delete` also refuses a comment that has
+or on another page, and refuses one that `confluence_comment_audit` reports as
+`unanchored` (it has no marker). `confluence_comment_delete` also refuses a comment that has
 replies unless `orphan_replies: true`; with it, the result lists them under
 [`warnings`](#warnings). Cloud keeps those replies and moves them (see
 [Comments](user-guide.md#comments-1) for where).

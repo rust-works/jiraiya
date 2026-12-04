@@ -2585,7 +2585,10 @@ jiraiya confluence comment reopen 555
 Edits to a page can leave an inline comment's anchor behind. `audit` reports
 anchors that drifted, and `reanchor` moves one (`--blog` for a blog post's).
 Given a footer comment, a reply or a comment on another page, `reanchor` says
-which it is and changes nothing:
+which it is and changes nothing. An inline comment with no marker, such as a
+reply left behind when the first comment of its thread is deleted, is anchored
+to no text: `audit` reports it as `UNANCHORED`, and `reanchor` refuses it, as
+it has no highlight to move. Use `add-inline` to comment on the text again.
 
 ```bash
 jiraiya confluence comment audit 12345678

@@ -4689,7 +4689,14 @@ impl ConfluenceApi {
                 None => (None, None),
             };
             let (inline_marker_ref, inline_original_selection) = match c.properties {
-                Some(p) => (p.inline_marker_ref, p.inline_original_selection),
+                Some(p) => (
+                    // Cloud sends an empty marker for a comment anchored to
+                    // no text, such as a reply left behind when the first
+                    // comment of its thread is deleted. Taken as a marker, it
+                    // would match every mark with an empty ID.
+                    p.inline_marker_ref.filter(|marker| !marker.is_empty()),
+                    p.inline_original_selection,
+                ),
                 None => (None, None),
             };
             all_comments.push(ConfluenceComment {
@@ -8169,6 +8176,37 @@ mod tests {
         let comments = api.get_page_inline_comments("12345").await.unwrap();
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0].inline_marker_ref.as_deref(), Some("marker-abc"));
+        assert_eq!(
+            comments[0].inline_original_selection.as_deref(),
+            Some("the original highlight")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_inline_marker_is_read_as_none() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/inline-comments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "id": "ic1",
+                        "properties": {
+                            "inlineMarkerRef": "",
+                            "inlineOriginalSelection": "the original highlight"
+                        }
+                    }]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let api = mock_confluence_api(&server);
+        let comments = api.get_page_inline_comments("12345").await.unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].inline_marker_ref, None);
         assert_eq!(
             comments[0].inline_original_selection.as_deref(),
             Some("the original highlight")

@@ -3460,7 +3460,8 @@ impl JiraiyaServer {
                        original `author` and `created` time, its `version`, \
                        `updated`/`updated_by` once edited, and Confluence's \
                        `resolution_status`. Inline comments include their \
-                       `inline_marker_ref` and `inline_original_selection` (the \
+                       `inline_marker_ref` (left out for one anchored to no text) \
+                       and `inline_original_selection` (the \
                        highlight as Confluence stores it, which it can rewrite on a \
                        page edit); note that inline-comment \
                        anchors do NOT follow text edits — use `confluence_comment_audit` \
@@ -3841,8 +3842,10 @@ impl JiraiyaServer {
                        against the reviewer's original highlight (read from the version \
                        the comment was made on) and returns YAML with a per-comment \
                        `resolution_status` and `status` \
-                       (`ok`/`torn`/`mark_lost`/`drifted`), the original vs. \
+                       (`ok`/`torn`/`mark_lost`/`drifted`/`unanchored`), the original vs. \
                        current anchored text, and a `suggested_new_anchor` for drifted comments. \
+                       An `unanchored` comment has no marker, such as a reply left behind when \
+                       the first comment of its thread is deleted, and cannot be re-anchored. \
                        Read-only — fix drift with `confluence_comment_reanchor`. Mirrors \
                        `jiraiya confluence comment audit`.",
         annotations(
@@ -3876,7 +3879,8 @@ impl JiraiyaServer {
                        update — the fix for a comment \
                        flagged as `drifted`/`mark_lost` by `confluence_comment_audit`. Pass the \
                        inline `comment_id` (that of the comment that starts the thread: a \
-                       footer comment or a reply is refused) and the exact `anchor_text` to \
+                       footer comment or a reply is refused, and so is a comment the audit \
+                       reports as `unanchored`) and the exact `anchor_text` to \
                        move it to; \
                        `match_index` (1-based) disambiguates when the text occurs more than once. \
                        The anchor may span multiple runs (e.g. a phrase split by bold) but not a \
@@ -13792,6 +13796,36 @@ mod tests {
         .unwrap();
         assert!(yaml.contains("ic1"), "got: {yaml}");
         assert!(yaml.contains("mark_lost"), "got: {yaml}");
+    }
+
+    #[tokio::test]
+    async fn audit_comments_yaml_reports_an_empty_marker_as_unanchored() {
+        let server = wiremock::MockServer::start().await;
+        mock_page_with_anchor(&server, "12345", "some page text").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/inline-comments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        {"id": "ic1", "version": {"authorId": "a", "createdAt": "t"},
+                         "properties": {"inlineMarkerRef": "", "inlineOriginalSelection": "old"}}
+                    ]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let yaml = audit_comments_yaml(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("status: unanchored"), "got: {yaml}");
+        assert!(!yaml.contains("marker_ref"), "got: {yaml}");
     }
 
     #[tokio::test]
