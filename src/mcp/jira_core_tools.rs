@@ -1277,15 +1277,21 @@ async fn resolve_on_edit_screen(
     key: &str,
     scalars: &std::collections::BTreeMap<String, serde_norway::Value>,
 ) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
-    let mut screen = cache.editmeta(client, key).await?;
-    let resolved = if let Ok(resolved) = resolve_custom_fields(scalars, &[], &screen) {
-        resolved
-    } else {
-        cache.forget_editmeta(key).await;
-        screen = cache.editmeta(client, key).await?;
-        resolve_custom_fields(scalars, &[], &screen).map_err(on_edit_screen)?
-    };
-    check_unlisted_ids(client, WriteTarget::Issue(key), &screen, &resolved).await?;
+    let target = WriteTarget::Issue(key);
+    let cached = cache.editmeta(client, key).await?;
+    if let Ok(resolved) = resolve_custom_fields(scalars, &[], &cached) {
+        // A name of digits the cached screen lacks was taken for an ID.
+        if check_unlisted_ids(client, target, &cached, &resolved)
+            .await
+            .is_ok()
+        {
+            return Ok(resolved);
+        }
+    }
+    cache.forget_editmeta(key).await;
+    let current = cache.editmeta(client, key).await?;
+    let resolved = resolve_custom_fields(scalars, &[], &current).map_err(on_edit_screen)?;
+    check_unlisted_ids(client, target, &current, &resolved).await?;
     Ok(resolved)
 }
 
@@ -11011,6 +11017,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_jira_edit_reads_the_screen_again_for_a_new_version_named_in_digits() {
+        // Issue #576: the cached screen lacks the name, so it is taken for an
+        // ID that the project does not have.
+        let server = MockServer::start().await;
+        let screen = |versions: serde_json::Value| {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {"fixVersions": {"name": "Fix versions",
+                    "schema": {"type": "array", "items": "version"},
+                    "allowedValues": versions}}
+            }))
+        };
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(screen(serde_json::json!([{"id": "11", "name": "1.0"}])))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(screen(serde_json::json!([{"id": "13", "name": "2025"}])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        crate::test_support::mount_project_values(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {"fixVersions": [{"id": "13"}]}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fields = edit_fields(&[("Fix versions", serde_json::json!(["2025"]))]);
+
+        run_jira_edit(
+            &mock_client(&server.uri()),
+            &mock_cache(),
+            "PROJ-1",
+            &fields,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn jira_edit_and_jira_transition_refuse_a_component_the_project_lacks() {
         // Issue #576.
         let server = MockServer::start().await;
@@ -11020,7 +11074,6 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "fields": crate::test_support::named_lists_screen()
             })))
-            .expect(1)
             .mount(&server)
             .await;
         let cache = mock_cache();
@@ -11044,8 +11097,6 @@ mod tests {
         let fields = edit_fields(&[("Components", serde_json::json!(["99"]))]);
         let refused = "project PROJ has no component with the ID 99";
 
-        // The edit screen is read once: a cached one that takes the ID is not
-        // read again, since the project's list is.
         for dry_run in [true, false] {
             let err = run_jira_edit(&client, &cache, "PROJ-1", &fields, dry_run)
                 .await

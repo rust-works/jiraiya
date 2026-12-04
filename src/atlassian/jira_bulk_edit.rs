@@ -156,7 +156,8 @@ impl ProjectValues {
 ///
 /// # Errors
 ///
-/// When a request fails, or as [`refuse_archived`].
+/// When a request fails, the project has none of what a field is given, or as
+/// [`refuse_archived`].
 async fn add_project_options(
     client: &AtlassianClient,
     keys: &[String],
@@ -219,11 +220,19 @@ async fn add_project_options(
         })
         .collect();
     for (id, list) in &wanted {
-        let options = match list {
-            ProjectValues::Components => &components,
-            ProjectValues::Versions => &versions,
+        let (options, noun) = match list {
+            ProjectValues::Components => (&components, "component"),
+            ProjectValues::Versions => (&versions, "version"),
         };
         for field in fields.iter_mut().filter(|f| &f.id == id) {
+            // Left without options, a number would be sent as an ID.
+            if options.is_empty() {
+                bail!(
+                    "Cannot change field \"{}\" ({id}) in a bulk edit: project {project} has no \
+                     {noun}s",
+                    field.name
+                );
+            }
             field.options.clone_from(options);
         }
     }
@@ -1715,6 +1724,34 @@ mod tests {
             Shape::of(&format!("{CUSTOM}multiversion")),
             Some(Shape::Multi(Multi::Versions))
         );
+    }
+
+    #[tokio::test]
+    async fn a_project_with_no_versions_takes_no_version_id() {
+        let server = MockServer::start().await;
+        mount_bulk_fields(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "1", "key": "P-1", "fields": {"project": {"key": "P"}}}),
+            ))
+            .mount(&server)
+            .await;
+        for list in ["versions", "components"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/3/project/P/{list}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+        }
+
+        for (field, noun) in [("Fix versions", "version"), ("Components", "component")] {
+            let err = resolve_field_edits(&client(&server), &issues(), &[set(field, "99")])
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("project P has no {noun}s")), "{err}");
+        }
     }
 
     #[tokio::test]

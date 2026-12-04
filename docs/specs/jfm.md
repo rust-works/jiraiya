@@ -917,7 +917,8 @@ leave out archived versions, so an all-digit ID it does not list (as text, a
 number or an `id`) is looked for among all the project's versions, and sent as
 written for Jira to judge when it is one of them. One that is not, such as
 another project's, is refused before the write, in a dry run too, since Jira
-refuses it. If the project's versions cannot be read, the ID is sent as written.
+refuses it. If the project's versions cannot be read, the ID is sent as written,
+with a warning.
 `null` or an empty value clears the field. A multi-version picker takes a list of
 versions, as the Fix versions field does
 ([below](#setting-components-and-versions)).

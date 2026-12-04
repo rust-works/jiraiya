@@ -10,7 +10,7 @@
 //! for Jira to judge.
 //!
 //! The check only ever adds a refusal Jira would make: when the project or its
-//! list cannot be read, the ID is sent as written.
+//! list cannot be read, the ID is sent as written, with a warning.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,7 +61,7 @@ pub(crate) async fn check_unlisted_ids(
         WriteTarget::Issue(key) => match issue_project(client, key).await {
             Ok(project) => project,
             Err(err) => {
-                tracing::debug!("the project of {key} was not read: {err:#}");
+                tracing::warn!("IDs not checked: the project of {key} was not read: {err:#}");
                 return Ok(());
             }
         },
@@ -70,7 +70,9 @@ pub(crate) async fn check_unlisted_ids(
         match client.get_project_components(&project).await {
             Ok(components) => Some(components.into_iter().map(|c| c.id).collect()),
             Err(err) => {
-                tracing::debug!("the components of {project} were not read: {err:#}");
+                tracing::warn!(
+                    "IDs not checked: the components of {project} were not read: {err:#}"
+                );
                 None
             }
         }
@@ -81,7 +83,7 @@ pub(crate) async fn check_unlisted_ids(
         match client.get_project_versions(&project, None, None).await {
             Ok(list) => Some(list.versions.into_iter().map(|v| v.id).collect()),
             Err(err) => {
-                tracing::debug!("the versions of {project} were not read: {err:#}");
+                tracing::warn!("IDs not checked: the versions of {project} were not read: {err:#}");
                 None
             }
         }
@@ -141,8 +143,9 @@ fn refuse_foreign(
             let noun = one.named.noun();
             bail!(
                 "Field '{}' ({}): project {project} has no {noun} with the ID {}, so Jira would \
-                 refuse it. `jira {command} list --project {project}` (MCP: `{tool}`) lists its \
-                 {noun}s",
+                 refuse it. Digits the screen lists no name for are read as an ID; \
+                 `jira {command} list --project {project}` (MCP: `{tool}`) lists the project's \
+                 {noun}s and their IDs",
                 one.field_name,
                 one.field_id,
                 one.id
