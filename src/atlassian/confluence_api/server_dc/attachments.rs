@@ -159,7 +159,7 @@ impl ConfluenceApi {
     }
 
     /// [`Self::v1_attachment`] that also finds one in the trash
-    /// (`?status=any`), as [`Self::v1_delete_attachment`] reads it: what a
+    /// (`?status=any`), as [`Self::v1_plan_attachment_removal`] reads it: what a
     /// delete's dry run reads, since a trashed attachment can be purged
     /// (rust-works/jiraiya#490).
     pub(in crate::atlassian::confluence_api) async fn v1_attachment_any(
@@ -181,16 +181,17 @@ impl ConfluenceApi {
         Ok(found.into())
     }
 
-    /// [`Self::delete_attachment`] on Server and Data Center. The attachment
-    /// is read first (`GET /rest/api/content/{id}?status=any`), since v1
-    /// deletes any content by ID. Then `DELETE /rest/api/content/{id}` moves
-    /// it to the trash, and with `purge`, `DELETE ...?status=trashed` purges
-    /// it from there. An attachment already in the trash needs `purge`.
-    pub(in crate::atlassian::confluence_api) async fn v1_delete_attachment(
+    /// [`Self::plan_attachment_removal`] on Server and Data Center. The
+    /// attachment is read (`GET /rest/api/content/{id}?status=any`) and
+    /// checked to be one, since v1 deletes any content by ID. The plan's
+    /// `DELETE /rest/api/content/{id}` moves it to the trash, and its
+    /// `DELETE ...?status=trashed` purges it from there. An attachment already
+    /// in the trash needs `purge`.
+    pub(in crate::atlassian::confluence_api) async fn v1_plan_attachment_removal(
         &self,
         id: &str,
         purge: bool,
-    ) -> Result<()> {
+    ) -> Result<ContentRemoval> {
         let Some(found) = self
             .v1_content::<super::V1Content>(id, "?status=any")
             .await?
@@ -201,8 +202,7 @@ impl ConfluenceApi {
             );
         };
         ensure_attachment(id, found.content_type.as_deref())?;
-        let removal = ContentRemoval::plan_attachment(id, found.status.as_deref(), purge)?;
-        self.v1_remove(id, "Attachment", removal).await
+        ContentRemoval::plan_attachment(id, found.status.as_deref(), purge)
     }
 }
 
