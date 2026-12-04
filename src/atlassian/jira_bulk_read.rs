@@ -2,9 +2,11 @@
 //! `POST /rest/api/3/issue/bulkfetch` and `POST /rest/api/3/changelog/bulkfetch`.
 //!
 //! A bulk move reads the issues it selects the same way
-//! (`AtlassianClient::read_current_issues`), since `issue/bulkfetch` reads the
-//! issues themselves while a JQL search reads an index that lags behind writes
-//! (rust-works/jiraiya#656).
+//! (`AtlassianClient::read_current_issues`), and a move's and a delete's
+//! previews read their sub-tasks so (`AtlassianClient::read_current_subtasks`),
+//! since `issue/bulkfetch` reads the issues themselves while a JQL search reads
+//! an index that lags behind writes (rust-works/jiraiya#656,
+//! rust-works/jiraiya#692).
 //!
 //! Both are Jira Cloud endpoints. Under a personal access token (Server or
 //! Data Center) both reads are refused before anything is sent.
@@ -34,10 +36,13 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{bail, Context, Result};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::atlassian::client::{changelog_entry, AtlassianClient};
 use crate::atlassian::jira_bulk::is_missing;
+use crate::atlassian::jira_bulk_move::StatusRaw;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{
     FieldSelection, JiraChangelogEntry, JiraChangelogEntryResponse, JiraChangelogItemResponse,
@@ -345,6 +350,44 @@ pub(crate) struct CurrentIssues {
     pub(crate) missing: Vec<String>,
 }
 
+/// An entry of a `subtasks` field.
+#[derive(Debug, Deserialize)]
+pub(crate) struct SubtaskRaw {
+    #[serde(default)]
+    pub(crate) id: String,
+    pub(crate) key: String,
+    #[serde(default)]
+    pub(crate) fields: SubtaskFieldsRaw,
+}
+
+/// The fields Jira gives with a [`SubtaskRaw`], as far as they are read.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct SubtaskFieldsRaw {
+    #[serde(default)]
+    pub(crate) status: Option<StatusRaw>,
+}
+
+/// What [`AtlassianClient::read_current_subtasks`] found.
+pub(crate) struct CurrentSubtasks {
+    /// The issues read, as in [`CurrentIssues::issues`], each with those of
+    /// its sub-tasks that were not asked for themselves.
+    pub(crate) issues: Vec<(JiraIssueEnvelope, Vec<SubtaskRaw>)>,
+    /// The keys or IDs asked for that name no issue the caller can see.
+    pub(crate) missing: Vec<String>,
+}
+
+/// Takes the field `name` out of `issue`; one left out reads as empty.
+pub(crate) fn field_of<T: Default + DeserializeOwned>(
+    issue: &mut JiraIssueEnvelope,
+    name: &str,
+) -> Result<T> {
+    match issue.fields.remove(name) {
+        None | Some(Value::Null) => Ok(T::default()),
+        Some(value) => serde_json::from_value(value)
+            .with_context(|| format!("Failed to parse the {name} of issue {}", issue.key)),
+    }
+}
+
 impl AtlassianClient {
     /// Reads `fields` of the issues `keys` names (keys or IDs) as they are
     /// now, in requests of up to [`BULK_FETCH_ISSUES_MAX`] keys.
@@ -393,6 +436,50 @@ impl AtlassianClient {
             }
         }
         Ok(CurrentIssues { issues, missing })
+    }
+
+    /// Reads `fields` and the sub-tasks of the issues `keys` names, as
+    /// [`Self::read_current_issues`] reads them, from the `subtasks` field of
+    /// each: a search would miss a sub-task just created.
+    ///
+    /// A sub-task that is asked for itself is left out, so that it is not
+    /// counted twice: one `keys` names by its key in any case or by its ID, or
+    /// by another key that reads as it, such as the one it had before it
+    /// moved.
+    ///
+    /// # Errors
+    ///
+    /// When a request fails or a `subtasks` field cannot be parsed; a key that
+    /// names no issue is not an error.
+    pub(crate) async fn read_current_subtasks(
+        &self,
+        keys: &[String],
+        fields: &[String],
+    ) -> Result<CurrentSubtasks> {
+        let mut fields = fields.to_vec();
+        fields.push("subtasks".to_string());
+        let read = self.read_current_issues(keys, &fields).await?;
+        let named: HashSet<String> = keys
+            .iter()
+            .cloned()
+            .chain(
+                read.issues
+                    .iter()
+                    .flat_map(|i| [i.key.clone(), i.id.clone()]),
+            )
+            .map(|k| k.to_ascii_uppercase())
+            .collect();
+        let mut issues = Vec::with_capacity(read.issues.len());
+        for mut issue in read.issues {
+            let mut subtasks: Vec<SubtaskRaw> = field_of(&mut issue, "subtasks")?;
+            subtasks
+                .retain(|s| !named.contains(&s.key.to_ascii_uppercase()) && !named.contains(&s.id));
+            issues.push((issue, subtasks));
+        }
+        Ok(CurrentSubtasks {
+            issues,
+            missing: read.missing,
+        })
     }
 
     /// `GET /rest/api/3/issue/{key}` with `fields`, as Jira answers it.

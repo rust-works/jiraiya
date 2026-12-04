@@ -738,11 +738,7 @@ impl DeleteCommand {
         let summary = if self.write.force && !self.write.dry_run {
             format!("permanently delete {selected} ({})", describe_keys(&keys))
         } else {
-            // Keys Jira does not know would be named as if they were to go
-            // (rust-works/jiraiya#490); a query only returns issues that exist.
-            if !self.selection.keys.is_empty() {
-                client.check_bulk_delete_keys(&keys).await?;
-            }
+            // This also refuses a key that names no issue.
             let subtasks = client.bulk_delete_subtasks(&keys).await?;
             format!(
                 "permanently delete {}",
@@ -1036,7 +1032,7 @@ pub(crate) mod tests {
     use crate::atlassian::jira_bulk::BulkTransitionOption;
     use crate::cli::atlassian::format::Columnar;
     use crate::test_support::failing_io::{assert_every_write_failure_propagates, FailingWriter};
-    use crate::test_support::mount_bulk_delete_keys;
+    use crate::test_support::{issue_with_subtasks, mount_delete_read, mount_delete_selection};
     use std::io::Cursor;
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2164,42 +2160,16 @@ pub(crate) mod tests {
             .await;
     }
 
-    /// Answers the sub-task search for `parents` with `subtasks`, once.
-    async fn mount_subtasks(server: &MockServer, parents: &[&str], subtasks: &[&str]) {
-        let listed = parents
-            .iter()
-            .map(|k| format!("\"{k}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let issues: Vec<serde_json::Value> = subtasks
-            .iter()
-            .map(|k| serde_json::json!({"id": "1", "key": k}))
-            .collect();
-        Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .and(body_json(serde_json::json!({
-                "jql": format!(
-                    "parent in ({listed}) AND issuetype in subTaskIssueTypes() ORDER BY key"
-                ),
-                "maxResults": 100,
-                "fields": ["key"],
-            })))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": issues})),
-            )
-            .expect(1)
-            .mount(server)
-            .await;
-    }
-
-    /// A search that must never be sent.
-    async fn refuse_searches(server: &MockServer) {
-        Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(0)
-            .mount(server)
-            .await;
+    /// A search and a read of the selected issues that must never be sent.
+    async fn refuse_lookups(server: &MockServer) {
+        for route in ["/rest/api/3/search/jql", "/rest/api/3/issue/bulkfetch"] {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(server)
+                .await;
+        }
     }
 
     async fn run_with_input(
@@ -2228,7 +2198,7 @@ pub(crate) mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        refuse_searches(&server).await;
+        refuse_lookups(&server).await;
         let client = mock_client(&server.uri());
         let cmd = delete_cmd(BulkWriteArgs {
             no_notify: true,
@@ -2245,8 +2215,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn delete_prompt_counts_and_names_the_issues_and_their_subtasks_and_cancels() {
         let server = MockServer::start().await;
-        mount_bulk_delete_keys(&server, &["P-1", "Q-1"], &["P-1", "Q-1"]).await;
-        mount_subtasks(&server, &["P-1", "Q-1"], &["P-2", "P-3", "Q-2"]).await;
+        mount_delete_selection(&server, &["P-1", "Q-1"], &["P-2", "P-3", "Q-2"]).await;
         refuse_writes(&server).await;
         let client = mock_client(&server.uri());
         let cmd = delete_cmd(BulkWriteArgs::default());
@@ -2260,11 +2229,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn delete_stops_before_the_prompt_when_the_subtask_search_fails() {
+    async fn delete_stops_before_the_prompt_when_the_subtask_read_fails() {
         let server = MockServer::start().await;
-        mount_bulk_delete_keys(&server, &["P-1", "Q-1"], &["P-1", "Q-1"]).await;
         Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
             .respond_with(ResponseTemplate::new(400))
             .expect(1)
             .mount(&server)
@@ -2283,8 +2251,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn delete_without_an_answer_fails_and_sends_nothing() {
         let server = MockServer::start().await;
-        mount_bulk_delete_keys(&server, &["P-1", "Q-1"], &["P-1", "Q-1"]).await;
-        mount_subtasks(&server, &["P-1", "Q-1"], &[]).await;
+        mount_delete_selection(&server, &["P-1", "Q-1"], &[]).await;
         refuse_writes(&server).await;
         let client = mock_client(&server.uri());
         let cmd = delete_cmd(BulkWriteArgs::default());
@@ -2301,7 +2268,12 @@ pub(crate) mod tests {
     async fn delete_refuses_keys_that_name_no_issue() {
         for dry_run in [false, true] {
             let server = MockServer::start().await;
-            mount_bulk_delete_keys(&server, &["P-1", "Q-1"], &["P-1"]).await;
+            mount_delete_read(
+                &server,
+                &["P-1", "Q-1"],
+                vec![issue_with_subtasks("10001", "P-1", &[])],
+            )
+            .await;
             refuse_writes(&server).await;
             let client = mock_client(&server.uri());
             let cmd = delete_cmd(BulkWriteArgs {
@@ -2317,11 +2289,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// `--force` alone skips the look-up, as it skips the sub-task search.
+    /// `--force` alone skips the read of the issues and their sub-tasks.
     #[tokio::test]
     async fn a_forced_delete_does_not_look_the_keys_up() {
         let server = MockServer::start().await;
-        refuse_searches(&server).await;
+        refuse_lookups(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/bulk/issues/delete"))
             .respond_with(
@@ -2354,8 +2326,7 @@ pub(crate) mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        mount_bulk_delete_keys(&server, &["P-1", "Q-1"], &["P-1", "Q-1"]).await;
-        mount_subtasks(&server, &["P-1", "Q-1"], &[]).await;
+        mount_delete_selection(&server, &["P-1", "Q-1"], &[]).await;
         let client = mock_client(&server.uri());
         let cmd = delete_cmd(BulkWriteArgs::default());
         let (result, out) = run_with_input(&cmd, &client, b"y\n").await;
@@ -2374,7 +2345,7 @@ pub(crate) mod tests {
         let server = MockServer::start().await;
         mount_jql(&server).await;
         // P-3 is a sub-task of P-1 and selected itself, so it is not counted again.
-        mount_subtasks(&server, &["P-1", "P-2", "P-3"], &["P-3", "P-4"]).await;
+        mount_delete_selection(&server, &["P-1", "P-2", "P-3"], &["P-3", "P-4"]).await;
         refuse_writes(&server).await;
         let client = mock_client(&server.uri());
         let cmd = DeleteCommand {

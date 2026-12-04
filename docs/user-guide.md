@@ -333,8 +333,8 @@ Delete PROJ-123 (Fix login)? [y/N]
   nothing and asking nothing, when the user is not watching or you have not
   voted; `confluence comment delete` also refuses
   a comment of the other `--kind`, and
-  [one that has replies](#comments-1). `jira bulk delete` with keys looks them up
-  and names any that do not exist. `confluence label remove` reads the labels
+  [one that has replies](#comments-1). `jira bulk delete` reads the selected
+  issues and their sub-tasks, and names any it cannot read. `confluence label remove` reads the labels
   and leaves out, naming them, those not on the page; `confluence watcher
   remove` and `confluence restriction revoke` read whether the watch or the
   restriction is there, and say so, removing nothing, when it is not.
@@ -1156,12 +1156,13 @@ jiraiya jira bulk create batch.yaml
   sub-tasks they have, naming up to ten of each
   (`Permanently delete the 3 issues the JQL query matches (PROJ-1, PROJ-2,
   PROJ-3) and their 2 sub-tasks (PROJ-4, PROJ-5)? [y/N]`, or `…, which have no
-  sub-tasks?`). The sub-tasks are those a `parent in (…) AND issuetype in
-  subTaskIssueTypes()` search finds; one you cannot browse is not counted, and
-  one the selection names itself is counted once. Keys are looked up first,
-  and a key that names no issue you can see stops the command, naming it. The
-  issues it asks about are
-  the ones it deletes: the query is not run again after the question.
+  sub-tasks?`). The sub-tasks are read from the `subtasks` field of each
+  selected issue, not searched for, since a search misses a sub-task just
+  created; one you cannot browse may not be listed there, and one the
+  selection names itself is counted once. A selected issue that cannot be read
+  (a key that names no issue you can see, or one the query still returns just
+  after it was deleted) stops the command, naming it. The issues it asks about
+  are the ones it deletes: the query is not run again after the question.
   `--force` skips the question (and the look-ups), and `--dry-run`
   shows the same counts and the request without deleting anything. `--wait`
   and `jira bulk status` report Jira's count, which leaves the sub-tasks out.

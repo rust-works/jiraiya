@@ -789,29 +789,33 @@ pub(crate) async fn mount_delete_target(
         .await;
 }
 
-/// Answers the bulk delete's look-up of `keys` (`key in (…)`) with the
-/// issues `found`, once (rust-works/jiraiya#490).
-pub(crate) async fn mount_bulk_delete_keys(
-    server: &wiremock::MockServer,
-    keys: &[&str],
-    found: &[&str],
-) {
-    let listed = keys
+/// Issue `key`, with ID `id`, as the bulk delete reads it, with the sub-tasks
+/// given as `(ID, key)`.
+pub(crate) fn issue_with_subtasks(
+    id: &str,
+    key: &str,
+    subtasks: &[(&str, &str)],
+) -> serde_json::Value {
+    let subtasks: Vec<serde_json::Value> = subtasks
         .iter()
-        .map(|k| format!("\"{k}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let issues: Vec<serde_json::Value> = found
-        .iter()
-        .enumerate()
-        .map(|(n, k)| serde_json::json!({"id": format!("{}", 10000 + n), "key": k}))
+        .map(|(id, key)| serde_json::json!({"id": id, "key": key}))
         .collect();
+    serde_json::json!({"id": id, "key": key, "fields": {"subtasks": subtasks}})
+}
+
+/// Answers the bulk delete's read of the issues `selected` and their sub-tasks
+/// with `issues`, once (rust-works/jiraiya#692). A key it gives no issue for
+/// is then read on its own, which an unmocked server answers 404.
+pub(crate) async fn mount_delete_read(
+    server: &wiremock::MockServer,
+    selected: &[&str],
+    issues: Vec<serde_json::Value>,
+) {
     wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+        .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
         .and(wiremock::matchers::body_json(serde_json::json!({
-            "jql": format!("key in ({listed})"),
-            "maxResults": 100,
-            "fields": ["key"],
+            "issueIdsOrKeys": selected,
+            "fields": ["subtasks"],
         })))
         .respond_with(
             wiremock::ResponseTemplate::new(200)
@@ -820,6 +824,37 @@ pub(crate) async fn mount_bulk_delete_keys(
         .expect(1)
         .mount(server)
         .await;
+}
+
+/// [`mount_delete_read`] where every issue of `selected` is read, the first
+/// with the sub-tasks `subtasks`. A sub-task that is selected itself has the
+/// ID its selected issue does.
+pub(crate) async fn mount_delete_selection(
+    server: &wiremock::MockServer,
+    selected: &[&str],
+    subtasks: &[&str],
+) {
+    let id = |key: &str| {
+        selected
+            .iter()
+            .position(|k| *k == key)
+            .map_or_else(|| format!("2{key}"), |n| format!("{}", 10000 + n))
+    };
+    let ids: Vec<String> = subtasks.iter().map(|k| id(k)).collect();
+    let subtasks: Vec<(&str, &str)> = ids
+        .iter()
+        .map(String::as_str)
+        .zip(subtasks.iter().copied())
+        .collect();
+    let issues = selected
+        .iter()
+        .enumerate()
+        .map(|(n, key)| {
+            let own: &[(&str, &str)] = if n == 0 { &subtasks } else { &[] };
+            issue_with_subtasks(&id(key), key, own)
+        })
+        .collect();
+    mount_delete_read(server, selected, issues).await;
 }
 
 /// The methods and paths of every request `server` received other than a

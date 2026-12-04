@@ -1379,9 +1379,13 @@ needs Jira's global bulk change permission.
   parent that has sub-tasks without refusing it. Jira's task counts only the
   selected issues (a live delete of two parents and two sub-tasks reported 2),
   so the 1,000-issue limit is applied to the selection alone; a selection whose
-  sub-tasks take it past 1,000 has not been tried. The tool finds them with a `parent in (…) AND issuetype in subTaskIssueTypes()`
-  search: one the caller cannot browse is not counted,
-  and one the selection names itself is counted once. Its dry run returns an
+  sub-tasks take it past 1,000 has not been tried. The tool reads them from the
+  `subtasks` field of each selected issue instead of searching for them, since
+  a search misses a sub-task just created: one the caller cannot browse may
+  not be listed there, and one the selection names itself is counted once. A
+  selected issue that cannot be read (a key that names no issue you can see,
+  or one `jql` still returns just after it was deleted) is refused, naming it,
+  and nothing is deleted. Its dry run returns an
   `outcome` sentence naming up to ten of the selected issues and of their
   sub-tasks, `issue_count` (the selected issues and their sub-tasks together)
   and `subtask_count`, beside the request:
