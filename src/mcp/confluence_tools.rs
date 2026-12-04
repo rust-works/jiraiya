@@ -2658,7 +2658,7 @@ async fn attachment_delete_preview(
     attachment_id: &str,
     purge: bool,
 ) -> Result<String> {
-    let AttachmentDeleteTarget { name, status } =
+    let AttachmentDeleteTarget { name, status, .. } =
         api.attachment_delete_target(attachment_id).await?;
     let (removal, paths) = api
         .attachment_removal(attachment_id, status.as_deref(), purge)
