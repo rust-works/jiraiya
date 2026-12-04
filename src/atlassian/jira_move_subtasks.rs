@@ -38,6 +38,7 @@ use crate::atlassian::jira_bulk::{describe_keys, subtask_count, ProjectIssueType
 use crate::atlassian::jira_bulk_move::StatusRaw;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{CreateMetaField, JiraIssueEnvelope, JiraIssueTypeStatuses};
+use crate::atlassian::request_url::path_segment;
 
 /// The fields a create screen requires that a moved sub-task needs no value of
 /// its own for: the move sets the first three, and every issue has the others.
@@ -94,7 +95,8 @@ pub struct MoveDestination<'a> {
     pub parent: Option<&'a str>,
 }
 
-/// A selected issue's `project` field.
+/// A project, as a selected issue's `project` field or the project itself
+/// gives it.
 #[derive(Debug, Default, Deserialize)]
 struct ProjectRaw {
     #[serde(default)]
@@ -278,23 +280,49 @@ async fn read_subtasks(
         .map(|k| k.to_ascii_uppercase())
         .collect();
     let mut subtasks = Vec::new();
+    let mut destination: Option<String> = None;
     for mut issue in read.issues {
         let own: ProjectRaw = field_of(&mut issue, "project")?;
-        let changes_project = !(own.key.eq_ignore_ascii_case(project) || own.id == project);
-        let entries: Vec<SubtaskRaw> = field_of(&mut issue, "subtasks")?;
-        subtasks.extend(
-            entries
-                .into_iter()
-                .filter(|s| !named.contains(&s.key.to_ascii_uppercase()) && !named.contains(&s.id))
-                .map(|s| Subtask {
-                    key: s.key,
-                    parent: issue.key.clone(),
-                    status: s.fields.status,
-                    changes_project,
-                }),
-        );
+        let mut entries: Vec<SubtaskRaw> = field_of(&mut issue, "subtasks")?;
+        entries.retain(|s| !named.contains(&s.key.to_ascii_uppercase()) && !named.contains(&s.id));
+        if entries.is_empty() {
+            continue;
+        }
+        let mut changes_project = !(own.key.eq_ignore_ascii_case(project) || own.id == project);
+        if changes_project {
+            // A renamed project still answers to its former key, which none
+            // of its issues read as, so the IDs decide.
+            let id = match &destination {
+                Some(id) => id,
+                None => destination.insert(project_id(client, project).await?),
+            };
+            changes_project = id.is_empty() || *id != own.id;
+        }
+        subtasks.extend(entries.into_iter().map(|s| Subtask {
+            key: s.key,
+            parent: issue.key.clone(),
+            status: s.fields.status,
+            changes_project,
+        }));
     }
     Ok(subtasks)
+}
+
+/// The ID of the project `project` names.
+async fn project_id(client: &AtlassianClient, project: &str) -> Result<String> {
+    let url = client.jira_api_url(&format!(
+        "project/{}",
+        path_segment("project key", project)?
+    ));
+    let response = client.get_json(&url).await?;
+    let read: ProjectRaw = AtlassianClient::parse_json(
+        AtlassianClient::ensure_success(response)
+            .await
+            .with_context(|| format!("Failed to read project {project}"))?,
+        "Failed to parse JIRA project response",
+    )
+    .await?;
+    Ok(read.id)
 }
 
 /// Takes the field `name` out of `issue`; one left out reads as empty.
@@ -380,11 +408,23 @@ async fn project_change_notes(
             fields.push(field.field_id.clone());
         }
     }
-    let values = client
+    let read = client
         .read_current_issues(&keys, &fields)
         .await
-        .context("Failed to read the sub-tasks' fields")?
-        .issues;
+        .context("Failed to read the sub-tasks' fields")?;
+    if !read.missing.is_empty() {
+        notes.push(format!(
+            "Could not read the fields of {}, so the required fields left empty and the \
+             components and versions lost are not told for {}.",
+            describe_keys(&read.missing),
+            if read.missing.len() == 1 {
+                "it"
+            } else {
+                "them"
+            }
+        ));
+    }
+    let values = read.issues;
 
     for (issue_type, required) in types.iter().zip(&required) {
         let prefix = if types.len() > 1 {
@@ -470,6 +510,8 @@ fn is_empty(value: Option<&Value>) -> bool {
         None | Some(Value::Null) => true,
         Some(Value::String(s)) => s.trim().is_empty(),
         Some(Value::Array(a)) => a.is_empty(),
+        // Unset time tracking is `{}`.
+        Some(Value::Object(o)) => o.is_empty(),
         Some(_) => false,
     }
 }
@@ -484,7 +526,7 @@ fn keys_where(values: &[JiraIssueEnvelope], id: &str, empty: bool) -> Vec<String
 }
 
 /// The fields `project` requires of an `issue_type` that some sub-task leaves
-/// empty, if any.
+/// empty, if any. Components and versions are left empty by the move itself.
 fn required_note(
     values: &[JiraIssueEnvelope],
     required: &[CreateMetaField],
@@ -494,12 +536,22 @@ fn required_note(
     let empty: Vec<String> = required
         .iter()
         .filter_map(|f| {
-            let keys = keys_where(values, &f.field_id, true);
+            let cleared = PROJECT_FIELDS.iter().any(|(id, _)| *id == f.field_id);
+            let keys: Vec<String> = if cleared {
+                values.iter().map(|i| i.key.clone()).collect()
+            } else {
+                keys_where(values, &f.field_id, true)
+            };
             (!keys.is_empty()).then(|| {
                 format!(
-                    "\"{}\" ({}; empty on {})",
+                    "\"{}\" ({}; {} on {})",
                     f.name,
                     f.field_id,
+                    if cleared {
+                        "cleared by the move or empty"
+                    } else {
+                        "empty"
+                    },
                     describe_keys(&keys)
                 )
             })
@@ -579,12 +631,25 @@ pub(crate) mod tests {
             .await;
     }
 
+    /// `GET /rest/api/3/project/DEST`, which a move out of another project
+    /// reads the destination's ID from.
+    async fn mount_dest_project(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/DEST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": "id-DEST", "key": "DEST"})),
+            )
+            .mount(server)
+            .await;
+    }
+
     /// The workflows and create screens of `DEST`'s subtask types, given as
     /// `(type ID, name, status IDs, create screen fields)`.
     async fn mount_destination(
         server: &MockServer,
         types: &[(&str, &str, &[&str], serde_json::Value)],
     ) {
+        mount_dest_project(server).await;
         let workflows: Vec<_> = types
             .iter()
             .map(|(id, name, statuses, _)| {
@@ -942,6 +1007,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_conversion_in_another_project_says_both() {
         let server = MockServer::start().await;
+        mount_dest_project(&server).await;
         mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Review")])]).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/project/DEST/statuses"))
@@ -997,6 +1063,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_destination_without_a_subtask_type_is_told() {
         let server = MockServer::start().await;
+        mount_dest_project(&server).await;
         mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Review")])]).await;
         let found = plan(&server, &["P-1"], &types(&[]), "Task", None)
             .await
@@ -1008,7 +1075,7 @@ pub(crate) mod tests {
                 "Project DEST has no subtask type for P-2, so expect Jira to refuse the move.",
             ]
         );
-        assert_eq!(requests(&server).await, 1);
+        assert_eq!(requests(&server).await, 2);
     }
 
     #[tokio::test]
@@ -1061,6 +1128,87 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_former_key_of_the_issues_project_is_the_same_project() {
+        let server = MockServer::start().await;
+        mount_parents(
+            &server,
+            vec![parent("DEST-1", "NEW", &[("DEST-2", "3", "Doing")])],
+        )
+        .await;
+        // The project renamed from DEST to NEW answers to both.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/DEST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": "id-NEW", "key": "NEW"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let types = types(&[("5", "Sub-task")]);
+        let found = plan(&server, &["DEST-1"], &types, "Task", None)
+            .await
+            .unwrap();
+        assert_eq!(found.notes, ["Sub-task DEST-2 stays under its parent."]);
+    }
+
+    #[tokio::test]
+    async fn required_fields_the_move_clears_and_unread_subtasks_are_told() {
+        let server = MockServer::start().await;
+        mount_parents(
+            &server,
+            vec![parent(
+                "P-1",
+                "P",
+                &[("P-2", "3", "Review"), ("P-3", "3", "Review")],
+            )],
+        )
+        .await;
+        let mut tracking = field("timetracking", "Time tracking", true);
+        tracking["schema"] = json!({"type": "timetracking"});
+        mount_destination(
+            &server,
+            &[(
+                "5",
+                "Sub-task",
+                &["3"],
+                json!([field("components", "Components", true), tracking]),
+            )],
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(body_partial_json(json!({"issueIdsOrKeys": ["P-2", "P-3"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues": [
+                {"id": "2", "key": "P-2", "fields": {
+                    "components": [{"id": "1"}], "timetracking": {},
+                }},
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-3"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let types = types(&[("5", "Sub-task")]);
+        let found = plan(&server, &["P-1"], &types, "Task", None).await.unwrap();
+        assert_eq!(
+            found.notes[2..],
+            [
+                "Could not read the fields of P-3, so the required fields left empty and the \
+                 components and versions lost are not told for it.",
+                "Sub-tasks P-2, P-3 keep their statuses.",
+                "DEST requires of a \"Sub-task\" what sub-tasks leave empty: \"Components\" \
+                 (components; cleared by the move or empty on P-2), \"Time tracking\" \
+                 (timetracking; empty on P-2). Expect Jira to refuse the whole move; field \
+                 values given for the move do not reach sub-tasks.",
+                "Expect Jira to clear what belongs to the old project: components (P-2); and \
+                 the values of sub-task fields that DEST does not have.",
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn failed_or_unreadable_answers_are_errors() {
         let server = MockServer::start().await;
         let types = types(&[("5", "Sub-task")]);
@@ -1087,6 +1235,7 @@ pub(crate) mod tests {
 
         // The destination cannot be read.
         let server = MockServer::start().await;
+        mount_dest_project(&server).await;
         mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Review")])]).await;
         let e = plan(&server, &["P-1"], &types, "Task", None)
             .await
