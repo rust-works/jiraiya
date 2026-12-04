@@ -1114,6 +1114,8 @@ impl JiraiyaServer {
 mod tests {
     use super::*;
     use crate::atlassian::jira_move_subtasks::tests::{mount_parents, parent};
+    use crate::mcp::cancel::with_task_call;
+    use crate::test_support::oauth_site::{gateway_path, OAuthSite};
     use crate::test_support::{issue_with_subtasks, mount_delete_read, mount_delete_selection};
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2263,6 +2265,52 @@ mod tests {
         assert!(crate::mcp::cancel::is_cancelled_error(&err), "{err:?}");
         assert_eq!(
             err.data,
+            Some(serde_json::json!(
+                "The request was cancelled before anything was submitted"
+            ))
+        );
+    }
+
+    /// rust-works/jiraiya#710: with an OAuth login, the token may be
+    /// refreshed after the check for a cancel and before the submit. A bulk
+    /// delete cannot be undone, so a cancel that arrives then still submits
+    /// nothing.
+    #[tokio::test]
+    async fn a_bulk_delete_cancelled_during_a_token_refresh_is_not_submitted() {
+        // A token with 5 seconds to live is refreshed before it is sent.
+        let (site, client) = OAuthSite::start(5).await;
+        Mock::given(method("POST"))
+            .and(path(gateway_path("jira", "/rest/api/3/bulk/issues/delete")))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .mount(&site.server)
+            .await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        site.cancel_during_refresh(&cancel).await;
+        let call = TaskCall::with_token(cancel);
+        let wait = Wait {
+            poll: None,
+            call: call.clone(),
+        };
+
+        let result = with_task_call(
+            call,
+            submit_yaml(
+                &client,
+                BulkOperation::Delete,
+                serde_json::json!({"selectedIssueIdsOrKeys": ["P-1"]}),
+                1,
+                Some(0),
+                false,
+                wait,
+            ),
+        )
+        .await;
+
+        assert_eq!(site.writes().await, [""; 0]);
+        assert_eq!(
+            tool_error_or_cancelled(result.unwrap_err()).data,
             Some(serde_json::json!(
                 "The request was cancelled before anything was submitted"
             ))

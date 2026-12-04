@@ -505,8 +505,9 @@ fn jira_write_error(status: u16, body: String) -> anyhow::Error {
 /// up to a limit.
 ///
 /// Requests go out only through the transport methods (`get_json`, `post_json`,
-/// `put_json`, `delete`, `post_multipart` and `get_bytes`), which do all of
-/// this; a test fails if one is sent any other way.
+/// `put_json`, `delete`, `post_multipart` and `get_bytes`, and the checked
+/// forms of `post_json` and `delete`), which do all of this; a test fails if
+/// one is sent any other way.
 pub struct AtlassianClient {
     client: Client,
     instance_url: String,
@@ -14482,20 +14483,29 @@ impl AtlassianClient {
     /// URL to the gateway, attaches its token and follows redirects itself
     /// ([`OAuthTransport::send`]). `label` names the request in a send
     /// failure ("GET", "multipart POST").
-    async fn send_via<B, Fut>(
+    ///
+    /// `check` is asked just before the request is handed on to be sent, which
+    /// with an OAuth login is once its token is had, and so after any wait for
+    /// a refresh (rust-works/jiraiya#710). When it fails, the request is not
+    /// sent and its error is returned.
+    async fn send_via<C, B, Fut>(
         &self,
         method: Method,
         url: &str,
         label: &str,
+        check: C,
         build: B,
     ) -> Result<reqwest::Response>
     where
+        C: Fn() -> Result<()> + Send + Sync,
         B: Fn(RequestBuilder) -> Fut + Send + Sync,
         Fut: Future<Output = Result<RequestBuilder>> + Send,
     {
         let build = &build;
+        let check = &check;
         let method_ref = &method;
         let Some(oauth) = &self.oauth else {
+            check()?;
             return send_with_retry_rebuilt(
                 move || build(self.request(method_ref.clone(), url)),
                 Self::log_capture(),
@@ -14510,6 +14520,7 @@ impl AtlassianClient {
             oauth.send(&method, url, |target, authorization| async move {
                 let target = &target;
                 let authorization = &authorization;
+                check()?;
                 send_with_retry_rebuilt(
                     move || {
                         build(self.request_with(
@@ -14539,7 +14550,24 @@ impl AtlassianClient {
     where
         B: Fn(RequestBuilder) -> RequestBuilder + Send + Sync + 'a,
     {
-        self.send_via(method, url, label, move |request| {
+        self.send_shaped_checked(method, url, label, || Ok(()), shape)
+    }
+
+    /// [`Self::send_shaped`] for a request that `check` may still stop (see
+    /// [`Self::send_via`]).
+    fn send_shaped_checked<'a, C, B>(
+        &'a self,
+        method: Method,
+        url: &'a str,
+        label: &'a str,
+        check: C,
+        shape: B,
+    ) -> impl Future<Output = Result<reqwest::Response>> + Send + 'a
+    where
+        C: Fn() -> Result<()> + Send + Sync + 'a,
+        B: Fn(RequestBuilder) -> RequestBuilder + Send + Sync + 'a,
+    {
+        self.send_via(method, url, label, check, move |request| {
             std::future::ready(Ok(shape(request)))
         })
     }
@@ -14578,7 +14606,22 @@ impl AtlassianClient {
         url: &str,
         body: &T,
     ) -> Result<reqwest::Response> {
-        self.send_shaped(Method::POST, url, "POST", |request| {
+        self.post_json_checked(url, body, || Ok(())).await
+    }
+
+    /// [`Self::post_json`], unless `check` fails just before the request goes
+    /// out (see [`Self::send_via`]).
+    pub(crate) async fn post_json_checked<T, C>(
+        &self,
+        url: &str,
+        body: &T,
+        check: C,
+    ) -> Result<reqwest::Response>
+    where
+        T: serde::Serialize + Sync + ?Sized,
+        C: Fn() -> Result<()> + Send + Sync,
+    {
+        self.send_shaped_checked(Method::POST, url, "POST", check, |request| {
             request
                 .header("Content-Type", "application/json")
                 .json(body)
@@ -14601,7 +14644,16 @@ impl AtlassianClient {
 
     /// Sends an authenticated DELETE request and returns the raw response.
     pub async fn delete(&self, url: &str) -> Result<reqwest::Response> {
-        self.send_shaped(Method::DELETE, url, "DELETE", |request| request)
+        self.delete_checked(url, || Ok(())).await
+    }
+
+    /// [`Self::delete`], unless `check` fails just before the request goes out
+    /// (see [`Self::send_via`]).
+    pub(crate) async fn delete_checked<C>(&self, url: &str, check: C) -> Result<reqwest::Response>
+    where
+        C: Fn() -> Result<()> + Send + Sync,
+    {
+        self.send_shaped_checked(Method::DELETE, url, "DELETE", check, |request| request)
             .await
     }
 
@@ -14648,6 +14700,7 @@ impl AtlassianClient {
             Method::POST,
             url,
             "multipart POST",
+            || Ok(()),
             move |request| async move {
                 let mut request = request.multipart(build_form().await?);
                 for (name, value) in extra_headers {

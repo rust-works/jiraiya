@@ -841,7 +841,8 @@ fn is_current(status: Option<&str>) -> bool {
 }
 
 /// Called before request `index` of `removal` of content `id`, which `what`
-/// names: fails with [`Cancelled`] rather than send it, when a stop is
+/// names, and again as that request is handed on to be sent
+/// ([`AtlassianClient::delete_checked`]): fails with [`Cancelled`] rather than send it, when a stop is
 /// requested ([`interrupt::requested`]) and `removal` ends in deleting the
 /// content permanently.
 ///
@@ -3692,7 +3693,9 @@ impl ConfluenceApi {
     /// request, the move to the trash, so its failure says the item was left
     /// in the trash, and names the `parent` the plan read (see
     /// [`former_parent_note`]). A cancelled call ([`interrupt::requested`])
-    /// sends no purge or discard, and fails with [`Cancelled`].
+    /// sends no purge or discard, and fails with [`Cancelled`], also when the
+    /// cancel arrives while an OAuth token is refreshed for the request
+    /// (rust-works/jiraiya#710).
     pub async fn send_removal(
         &self,
         content_type: ConfluenceContentType,
@@ -3707,8 +3710,12 @@ impl ConfluenceApi {
                 .await;
         }
         for (i, query) in removal.queries().iter().enumerate() {
-            ensure_removal_not_stopped(removal, i, content_type.capitalized(), id, parent)?;
-            let sent = self.send_content_delete(content_type, id, *query).await;
+            let check =
+                || ensure_removal_not_stopped(removal, i, content_type.capitalized(), id, parent);
+            check()?;
+            let sent = self
+                .send_content_delete(content_type, id, *query, check)
+                .await;
             if i == 0 {
                 sent?;
             } else {
@@ -3738,12 +3745,14 @@ impl ConfluenceApi {
         Ok((subject.status, subject.parent))
     }
 
-    /// `DELETE /wiki/api/v2/{pages,blogposts}/{id}`, with `query` when given.
+    /// `DELETE /wiki/api/v2/{pages,blogposts}/{id}`, with `query` when given,
+    /// unless `check` fails just before it goes out.
     async fn send_content_delete(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
         query: Option<&str>,
+        check: impl Fn() -> Result<()> + Send + Sync,
     ) -> Result<()> {
         let mut url = self.content_v2_url(content_type, id)?;
         if let Some(query) = query {
@@ -3751,7 +3760,7 @@ impl ConfluenceApi {
             url.push_str(query);
         }
 
-        let response = self.client.delete(&url).await?;
+        let response = self.client.delete_checked(&url, check).await?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -5180,18 +5189,22 @@ impl ConfluenceApi {
         let target = self
             .comment_delete_target(comment_id, kind, on_replies)
             .await?;
-        if interrupt::requested() {
-            return Err(Cancelled(format!(
-                "{NOTHING_SUBMITTED}: {} was not deleted",
-                capitalised(&target.name)
-            ))
-            .into());
-        }
+        let check = || -> Result<()> {
+            if interrupt::requested() {
+                return Err(Cancelled(format!(
+                    "{NOTHING_SUBMITTED}: {} was not deleted",
+                    capitalised(&target.name)
+                ))
+                .into());
+            }
+            Ok(())
+        };
+        check()?;
         if self.client.is_confluence_server_dc() {
             self.v1_delete_comment(comment_id).await?;
         } else {
             let url = self.comment_delete_url(comment_id, kind)?;
-            let response = self.client.delete(&url).await?;
+            let response = self.client.delete_checked(&url, check).await?;
             AtlassianClient::ensure_success(response).await?;
         }
         Ok(target)
@@ -6201,7 +6214,9 @@ impl ConfluenceApi {
     /// the move says the attachment was left in the trash. A cancelled call
     /// ([`interrupt::requested`]) sends no purge, and fails with
     /// [`Cancelled`]: neither the purge after a move (rust-works/jiraiya#625)
-    /// nor that of one already in the trash (rust-works/jiraiya#661).
+    /// nor that of one already in the trash (rust-works/jiraiya#661), also
+    /// when the cancel arrives while an OAuth token is refreshed for it
+    /// (rust-works/jiraiya#710).
     pub async fn delete_attachment(&self, attachment_id: &str, purge: bool) -> Result<()> {
         let removal = self.plan_attachment_removal(attachment_id, purge).await?;
         self.send_attachment_removal(attachment_id, removal).await
@@ -6237,8 +6252,10 @@ impl ConfluenceApi {
         }
         let urls = self.attachment_removal_urls(attachment_id, removal)?;
         for (i, url) in urls.iter().enumerate() {
-            ensure_removal_not_stopped(removal, i, "Attachment", attachment_id, None)?;
-            let sent = self.send_delete(url).await;
+            let check =
+                || ensure_removal_not_stopped(removal, i, "Attachment", attachment_id, None);
+            check()?;
+            let sent = self.send_delete(url, check).await;
             if i == 0 {
                 sent?;
             } else {
@@ -6250,9 +6267,14 @@ impl ConfluenceApi {
         Ok(())
     }
 
-    /// One `DELETE` of `url`, failing on any answer but success.
-    async fn send_delete(&self, url: &str) -> Result<()> {
-        let response = self.client.delete(url).await?;
+    /// One `DELETE` of `url`, unless `check` fails just before it goes out,
+    /// failing on any answer but success.
+    async fn send_delete(
+        &self,
+        url: &str,
+        check: impl Fn() -> Result<()> + Send + Sync,
+    ) -> Result<()> {
+        let response = self.client.delete_checked(url, check).await?;
         AtlassianClient::ensure_success(response).await.map(drop)
     }
 
@@ -10548,6 +10570,233 @@ mod tests {
                 format!("The request was cancelled before anything was submitted: {expected}")
             );
             assert!(requests_of(&server).await.is_empty(), "{expected}");
+        }
+    }
+
+    /// rust-works/jiraiya#710: with an OAuth login, the token may be
+    /// refreshed after a delete's check for a cancel and before its first
+    /// send. A cancel that arrives then still leaves a permanent delete
+    /// unsent.
+    mod cancelled_during_a_refresh {
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        use super::{ConfluenceApi, ContentRemoval};
+        use crate::atlassian::confluence_api::OnReplies;
+        use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
+        use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
+        use crate::test_support::oauth_site::{gateway_path, OAuthSite};
+
+        /// A token with this long to live is refreshed before it is sent.
+        const EXPIRING: i64 = 5;
+
+        /// A site that accepts every `DELETE`.
+        async fn site() -> (OAuthSite, ConfluenceApi) {
+            let (site, client) = OAuthSite::start(EXPIRING).await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(204))
+                .mount(&site.server)
+                .await;
+            let api = ConfluenceApi::new(client);
+            (site, api)
+        }
+
+        #[tokio::test]
+        async fn a_purge_or_discard_is_not_sent() {
+            use ConfluenceContentType::{BlogPost, Page};
+            for (content_type, removal, expected) in [
+                (
+                    Page,
+                    ContentRemoval::Purge,
+                    "Page 12345 was not purged and is still in the trash",
+                ),
+                (
+                    BlogPost,
+                    ContentRemoval::Purge,
+                    "Blog post 12345 was not purged and is still in the trash",
+                ),
+                (
+                    Page,
+                    ContentRemoval::Discard,
+                    "Page 12345 was not discarded and is still a draft",
+                ),
+                (
+                    BlogPost,
+                    ContentRemoval::Discard,
+                    "Blog post 12345 was not discarded and is still a draft",
+                ),
+            ] {
+                let (site, api) = site().await;
+                let token = CancellationToken::new();
+                site.cancel_during_refresh(&token).await;
+                let sent = api.send_removal(content_type, "12345", removal, None);
+
+                let result = interrupt::scope(token, sent).await;
+
+                assert_eq!(site.writes().await, [""; 0], "{expected}");
+                assert_eq!(
+                    result.unwrap_err().downcast::<Cancelled>().unwrap().0,
+                    format!("{NOTHING_SUBMITTED}: {expected}")
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_move_to_the_trash_before_a_purge_is_not_sent() {
+            let (site, api) = site().await;
+            let token = CancellationToken::new();
+            site.cancel_during_refresh(&token).await;
+            let sent = api.send_removal(
+                ConfluenceContentType::Page,
+                "12345",
+                ContentRemoval::TrashThenPurge,
+                None,
+            );
+
+            let result = interrupt::scope(token, sent).await;
+
+            assert_eq!(site.writes().await, [""; 0]);
+            assert_eq!(
+                result.unwrap_err().downcast::<Cancelled>().unwrap().0,
+                NOTHING_SUBMITTED
+            );
+        }
+
+        #[tokio::test]
+        async fn a_purge_that_follows_the_move_to_the_trash_is_not_sent() {
+            let (site, api) = site().await;
+            let token = CancellationToken::new();
+            site.short_refreshes(1).await;
+            site.cancel_during_refresh(&token).await;
+            let sent = api.send_removal(
+                ConfluenceContentType::Page,
+                "12345",
+                ContentRemoval::TrashThenPurge,
+                None,
+            );
+
+            let result = interrupt::scope(token, sent).await;
+
+            assert_eq!(site.writes().await, ["DELETE "]);
+            assert_eq!(
+                result.unwrap_err().downcast::<Cancelled>().unwrap().0,
+                "The request was cancelled, so jiraiya sent no further request: Page 12345 was \
+                 moved to the trash and not purged"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_attachment_is_not_purged() {
+            for (removal, refreshes, writes, expected) in [
+                (
+                    ContentRemoval::Purge,
+                    0,
+                    &[][..],
+                    "The request was cancelled before anything was submitted: Attachment att7 \
+                     was not purged and is still in the trash",
+                ),
+                (
+                    ContentRemoval::TrashThenPurge,
+                    1,
+                    &["DELETE "][..],
+                    "The request was cancelled, so jiraiya sent no further request: Attachment \
+                     att7 was moved to the trash and not purged",
+                ),
+            ] {
+                let (site, api) = site().await;
+                let token = CancellationToken::new();
+                if refreshes > 0 {
+                    site.short_refreshes(refreshes).await;
+                }
+                site.cancel_during_refresh(&token).await;
+                let sent = api.send_attachment_removal("att7", removal);
+
+                let result = interrupt::scope(token, sent).await;
+
+                assert_eq!(site.writes().await, writes, "{expected}");
+                assert_eq!(
+                    result.unwrap_err().downcast::<Cancelled>().unwrap().0,
+                    expected
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_comment_is_not_deleted() {
+            for (kind, segment) in [
+                (CommentKind::Footer, "footer-comments"),
+                (CommentKind::Inline, "inline-comments"),
+            ] {
+                let (site, api) = site().await;
+                let comment = gateway_path("confluence", &format!("/wiki/api/v2/{segment}/987"));
+                for (route, body) in [
+                    (comment.clone(), serde_json::json!({"id": "987"})),
+                    (
+                        format!("{comment}/children"),
+                        serde_json::json!({"results": []}),
+                    ),
+                ] {
+                    Mock::given(method("GET"))
+                        .and(path(route))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                        .expect(1)
+                        .mount(&site.server)
+                        .await;
+                }
+                let token = CancellationToken::new();
+                // One refresh before each of the two reads; the cancel comes
+                // during the one before the `DELETE`.
+                site.short_refreshes(2).await;
+                site.cancel_during_refresh(&token).await;
+                let sent = api.delete_page_comment("987", kind, OnReplies::Refuse(None));
+
+                let result = interrupt::scope(token, sent).await;
+
+                assert_eq!(site.writes().await, [""; 0]);
+                let detail = result.unwrap_err().downcast::<Cancelled>().unwrap().0;
+                assert!(
+                    detail.starts_with(NOTHING_SUBMITTED) && detail.ends_with("was not deleted"),
+                    "{detail}"
+                );
+            }
+        }
+
+        /// A move to the trash can be undone, so it runs to its end, as a
+        /// change of one request does.
+        #[tokio::test]
+        async fn a_move_to_the_trash_alone_is_still_sent() {
+            let (site, api) = site().await;
+            let token = CancellationToken::new();
+            site.cancel_during_refresh(&token).await;
+            let sent = api.send_removal(
+                ConfluenceContentType::Page,
+                "12345",
+                ContentRemoval::Trash,
+                None,
+            );
+
+            interrupt::scope(token, sent).await.unwrap();
+
+            assert_eq!(site.writes().await, ["DELETE "]);
+        }
+
+        #[tokio::test]
+        async fn a_purge_that_is_not_cancelled_is_sent_after_the_refresh() {
+            let (site, api) = site().await;
+            site.short_refreshes(1).await;
+            let sent = api.send_removal(
+                ConfluenceContentType::Page,
+                "12345",
+                ContentRemoval::Purge,
+                None,
+            );
+
+            interrupt::scope(CancellationToken::new(), sent)
+                .await
+                .unwrap();
+
+            assert_eq!(site.writes().await, ["DELETE purge=true"]);
         }
     }
 

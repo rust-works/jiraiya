@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::interrupt;
+use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::JiraCreatedIssue;
@@ -967,6 +967,11 @@ impl AtlassianClient {
     }
 
     /// Submits a bulk operation, returning its task ID.
+    ///
+    /// A bulk delete cannot be undone, so a cancelled one
+    /// ([`interrupt::requested`]) is not submitted, also when the cancel
+    /// arrives while an OAuth token is refreshed for it, and fails with
+    /// [`Cancelled`] (rust-works/jiraiya#710).
     pub async fn submit_bulk_operation(
         &self,
         operation: BulkOperation,
@@ -974,8 +979,14 @@ impl AtlassianClient {
     ) -> Result<BulkTaskSubmitted> {
         self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
         let url = format!("{}{}", self.instance_url(), operation.path());
+        let check = || -> Result<()> {
+            if operation == BulkOperation::Delete && interrupt::requested() {
+                return Err(Cancelled(NOTHING_SUBMITTED.to_string()).into());
+            }
+            Ok(())
+        };
         let response = self
-            .post_json(&url, body)
+            .post_json_checked(&url, body, check)
             .await
             .with_context(|| format!("Failed to send bulk {} request", operation.noun()))?;
         Self::parse_json(

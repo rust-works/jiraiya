@@ -2175,6 +2175,135 @@ pub(crate) fn current_version_adf(details: &str) -> serde_json::Value {
     })
 }
 
+pub(crate) mod oauth_site {
+    //! A mocked Cloud site signed in to with an OAuth login, for tests of what
+    //! happens while its token is refreshed (rust-works/jiraiya#710). Every
+    //! credential in it is made up.
+
+    use std::sync::Arc;
+
+    use tokio_util::sync::CancellationToken;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::env::MapEnv;
+    use crate::atlassian::auth::AtlassianAuth;
+    use crate::atlassian::client::AtlassianClient;
+    use crate::atlassian::interrupt::test_support::CancelOnRequest;
+    use crate::atlassian::oauth::{now_unix, Endpoints, OAuthCredentials, OAuthRuntime, TokenHome};
+    use crate::utils::secret::Secret;
+
+    const CLOUD: &str = "cloud-1";
+
+    /// One server that is the site, the API gateway and the authorization
+    /// server.
+    pub(crate) struct OAuthSite {
+        pub(crate) server: MockServer,
+        /// Holds the settings file the tokens are saved in.
+        _dir: tempfile::TempDir,
+    }
+
+    /// The path on the gateway of `path` on `product` (`jira`, `confluence`).
+    pub(crate) fn gateway_path(product: &str, path: &str) -> String {
+        format!("/ex/{product}/{CLOUD}{path}")
+    }
+
+    /// A refresh's answer: a token with `lifetime` seconds to live.
+    fn tokens(lifetime: i64) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "a2",
+            "refresh_token": "r2",
+            "expires_in": lifetime,
+        }))
+    }
+
+    impl OAuthSite {
+        /// A site, and a client signed in to it with an access token that has
+        /// `lifetime` seconds to live. One with less than a minute left is
+        /// refreshed before a request is sent.
+        pub(crate) async fn start(lifetime: i64) -> (Self, AtlassianClient) {
+            let server = MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            // Another origin than the gateway, under the same address.
+            let site = format!("http://localhost:{}", server.address().port());
+            let settings = dir.path().join("settings.json");
+            std::fs::write(
+                &settings,
+                serde_json::json!({"env": {
+                    "ATLASSIAN_OAUTH_ACCESS_TOKEN": "a1",
+                    "ATLASSIAN_OAUTH_REFRESH_TOKEN": "r1",
+                    "ATLASSIAN_OAUTH_CLOUD_ID": CLOUD,
+                    "ATLASSIAN_INSTANCE_URL": site,
+                    "JIRAIYA_OAUTH_CLIENT_ID": "client-1",
+                    "JIRAIYA_OAUTH_CLIENT_SECRET": "made-up-client-secret",
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            let auth = AtlassianAuth::OAuth(Box::new(OAuthCredentials {
+                access_token: Some(Secret::new("a1")),
+                refresh_token: Some(Secret::new("r1")),
+                expires_at: Some(now_unix() + lifetime),
+                cloud_id: CLOUD.to_string(),
+                scopes: Vec::new(),
+                home: TokenHome {
+                    settings_path: Some(settings),
+                    profile: None,
+                    read_only: None,
+                },
+                runtime: OAuthRuntime {
+                    endpoints: Endpoints {
+                        auth_base: server.uri(),
+                        api_base: server.uri(),
+                    },
+                    env: Arc::new(MapEnv::new()),
+                },
+            }));
+            let client = AtlassianClient::with_auth(&site, &auth).unwrap();
+            (Self { server, _dir: dir }, client)
+        }
+
+        /// Answers the next `count` refreshes with a token that is itself
+        /// about to expire, so that the request after each refreshes again.
+        pub(crate) async fn short_refreshes(&self, count: u64) {
+            Mock::given(method("POST"))
+                .and(path("/oauth/token"))
+                .respond_with(tokens(30))
+                .up_to_n_times(count)
+                .expect(count)
+                .mount(&self.server)
+                .await;
+        }
+
+        /// Answers one more refresh, cancelling `token` while the client
+        /// waits for it.
+        pub(crate) async fn cancel_during_refresh(&self, token: &CancellationToken) {
+            Mock::given(method("POST"))
+                .and(path("/oauth/token"))
+                .respond_with(CancelOnRequest {
+                    token: token.clone(),
+                    response: tokens(3600),
+                })
+                .expect(1)
+                .mount(&self.server)
+                .await;
+        }
+
+        /// The method and query of each request sent through the gateway
+        /// that changes the site.
+        pub(crate) async fn writes(&self) -> Vec<String> {
+            self.server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path().starts_with("/ex/") && r.method.as_str() != "GET")
+                .map(|r| format!("{} {}", r.method, r.url.query().unwrap_or_default()))
+                .collect()
+        }
+    }
+}
+
 #[cfg(test)]
 mod capture_writer_tests {
     use super::*;
