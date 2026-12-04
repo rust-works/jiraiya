@@ -491,9 +491,10 @@ then the only copy of that part. Part of it is not applied when:
 - its body converts with a warning that the markdown the editor was given does
   not (an image title added, say);
 - its body has a link that Confluence will change, or a link title it will not
-  store (see [Links](#links)), or a [table cell border](#cell-borders) or an
-  [inline file border](#border-mark-on-media) it will not store, and the
-  markdown the editor was given has no such warning. A
+  store (see [Links](#links)), a [table cell border](#cell-borders) or an
+  [inline file border](#border-mark-on-media) it will not store, or
+  [media](#mediainline) it will rewrite, and the markdown the editor was given
+  has no such warning. A
   [relative address of a space, page or blog
   post](#relative-addresses-of-spaces-pages-and-blog-posts) that is stored in
   full and goes where it did is warned of, but applied;
@@ -3023,6 +3024,19 @@ External media:
 ![alt](https://example.com/image.png){layout=center width=600 widthType=pixel}
 ```
 
+Confluence keeps a `mediaSingle` for an image or a video. One holding any other
+file, such as a text file, a PDF or an audio file, it stores as a file card,
+saying the write succeeded, on a page write and in a comment
+(rust-works/jiraiya#724): as a [`mediaGroup`](#nodes-jfm-cannot-hold), without
+its layout, width or caption. If the node has a link, a page stores it instead
+as an inline file with that link, in a paragraph of its own, and a comment drops
+the link. A document does not usually say what kind of file it names, and
+jiraiya does not look it up, so such a node is sent without a warning unless its
+`media` has the `__fileMimeType` that Confluence adds to media it returns (in
+ADF input or an `adf-unsupported` block; JFM does not carry it). Page and blog
+post writes, creates and patches, and comments, warn of one whose type is
+neither `image/…` nor `video/…`.
+
 In both forms `layout`, `widthType` and `mode` belong to the `mediaSingle`. Its
 `width` is `mediaWidth` for a file and `width` for an external image; the size
 of an external image itself is `imageWidth` and `imageHeight`. That `mediaSingle`
@@ -3077,16 +3091,41 @@ and `localId`:
 Text with :media-inline[]{type=file id=UUID collection=NAME} embedded.
 ```
 
-For external inline media:
-
-```markdown
-Text with :media-inline[]{type=external url=https://example.com/file.pdf alt=document} here.
-```
-
 The directive holds no marks. An inline comment on a `mediaInline` is the span
 around it (see [Annotation](#annotation-inline-comments)). One with any other
 mark, such as a `link` or a [`border`](#border-mark-on-media), is written as
 `:adf-unsupported[]`, which keeps it.
+
+#### Inline Files in Comments
+
+A page or blog post keeps a `mediaInline`, and its link, where it is written. A
+comment, footer or inline, added, replied with or edited, keeps one only if it
+is an inline image, of `type` `image` and naming an image file, or if a list,
+task or decision item holds it. Any other, an image file of `type` `file` or of
+no `type` included, Confluence moves out of its text, saying the write
+succeeded (rust-works/jiraiya#724): it splits the paragraph or heading around a
+`mediaGroup` holding the file, which keeps a `border` but not a `link`. A
+comment write warns of each such node of any `type` but `image` and `external`,
+saying how many links are lost, and still sends it. One of `type` `image` that
+names another kind of file is moved without a warning, as the document does not
+say what the file is.
+
+#### External Inline Media
+
+`:media-inline[]{type=external url=…}` is not stored as written. The pinned ADF
+schema has no `external` inline node, and Jira refuses a document holding one.
+Confluence replaces it, on every page, blog post and comment write, with the
+legacy `inline-external-image` macro, saying the write succeeded
+(rust-works/jiraiya#724). The macro keeps the URL and `alt` and shows the URL as
+an image; a `border`, link, `width` or `height` is lost. It reads back as:
+
+```markdown
+Text with :extension[]{type=com.atlassian.confluence.migration key=inline-external-image params='{"alt":"logo","height":"","src":"https://example.com/logo.png","width":""}'} here.
+```
+
+jiraiya still sends the node, and warns of it. To link to a file, write an
+ordinary link, `[document](https://example.com/file.pdf)`; to show an image, put
+it on a line of its own, `![logo](https://example.com/logo.png)`.
 
 ### Border Mark on Media
 
@@ -3112,9 +3151,11 @@ Confluence keeps the mark on a `media` node, in a `mediaSingle` or a
   `mediaInline` of any `type` but `image` and `external`, and still sends it.
   One of `type` `image` that names another kind of file loses the border without
   a warning, as the document does not say what the file is.
-- A comment keeps it. An inline image stays where it is; Confluence moves any
-  other inline file out of its paragraph into a `mediaGroup`, whose `media`
-  carries the border.
+- A comment keeps it on an inline image, and on a file it
+  [moves out of its text](#inline-files-in-comments), whose `media` in the
+  `mediaGroup` carries the border. From a file in a list, task or decision item,
+  which stays where it is, it drops the mark, saying the write succeeded
+  (rust-works/jiraiya#724), and a comment write warns of it.
 
 ## `localId` Preservation
 

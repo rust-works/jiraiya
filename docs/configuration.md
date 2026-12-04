@@ -434,11 +434,12 @@ anything.
 
 Part of an edit may not be applied although the document is valid: text that
 conversion drops (such as an image title, which ADF has no place for), a link
-that Confluence will change or a table cell or inline file border it will not store, and a value that is declined (such as an emptied
-title or summary, or a changed read-only field). The warning says which. If
-nothing else is left to send, this counts as a change that cannot be applied, as
-does one Confluence accepts without making a new version. If the rest is
-written, the command ends there instead of returning to the menu: it keeps the
+that Confluence will change, a table cell or inline file border it will not
+store, [media](specs/jfm.md#mediainline) it will rewrite, and a value that is
+declined (such as an emptied title or summary, or a changed read-only field).
+The warning says which. If nothing else is left to send, this counts as a change
+that cannot be applied, as does one Confluence accepts without making a new
+version. If the rest is written, the command ends there instead of returning to the menu: it keeps the
 file, says what is missing and exits with an error, so that you can run `edit`
 again and copy it over. [Writing a document back](specs/jfm.md#writing-a-jira-document-back)
 has the details.

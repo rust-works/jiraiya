@@ -1,5 +1,5 @@
-//! What Confluence changes in a body's links, table cells and inline files when
-//! it stores them, and what in a body's attributes it refuses.
+//! What Confluence changes in a body's links, table cells and media when it
+//! stores them, and what in a body's attributes it refuses.
 //!
 //! The ADF schema types a link's `href` as any string and gives it a `title`,
 //! and jiraiya sends both as written. Confluence keeps neither as sent:
@@ -18,11 +18,18 @@
 //!
 //! It also drops the `border` and `backgroundColor` marks of a table cell or
 //! header cell, which [`cell_mark_warnings`] reports (rust-works/jiraiya#502),
-//! and from a page or blog post the `border` mark of an inline file, which
+//! and the `border` mark of an inline file in a page or blog post, or in a
+//! list, task or decision item of a comment, which
 //! [`inline_file_border_warning`] reports (rust-works/jiraiya#697).
 //!
+//! And it rewrites some media (rust-works/jiraiya#724): it moves an inline file
+//! elsewhere in a comment out of its text ([`moved_inline_file_warning`]),
+//! replaces an `external` inline node with a macro
+//! ([`external_inline_media_warning`]), and stores a `mediaSingle` of a file
+//! that is not an image or video as a file card ([`file_media_single_warning`]).
+//!
 //! None of this is refused, because a page as Confluence stored it must still
-//! write back, and a body that loses a border is otherwise stored. Instead
+//! write back, and a body that is changed so is otherwise stored. Instead
 //! [`body_warnings`] says what will be lost or changed, for page writes
 //! (through their plan), creates and comments.
 //!
@@ -67,6 +74,7 @@ use anyhow::{bail, Result};
 use regex::Regex;
 
 use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
+use crate::atlassian::adf_attr_schema::media_names_a_file;
 use crate::atlassian::warnings;
 
 /// The warning for a document whose links have titles.
@@ -98,10 +106,11 @@ pub enum LinkWrite {
 
 /// The warnings for what Confluence will drop or change in `doc` when it is
 /// sent with `write`: [`link_warnings`], then [`cell_mark_warnings`], then
-/// [`inline_file_border_warning`].
+/// [`inline_file_border_warning`], [`moved_inline_file_warning`],
+/// [`external_inline_media_warning`] and [`file_media_single_warning`].
 pub fn body_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     let mut warnings = link_warnings(doc, write);
-    warnings.extend(dropped_mark_warnings(doc, write));
+    warnings.extend(cell_and_media_warnings(doc, write));
     warnings
 }
 
@@ -112,15 +121,18 @@ pub fn body_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
 /// (`//example.com/spaces/…`), or a space with a query, does not.
 pub fn body_losses(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     let mut warnings = find_link_warnings(doc, write, false);
-    warnings.extend(dropped_mark_warnings(doc, write));
+    warnings.extend(cell_and_media_warnings(doc, write));
     warnings
 }
 
-/// The warnings for the marks, other than links, that Confluence will drop from
-/// `doc` when it is sent with `write`.
-fn dropped_mark_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
+/// The warnings for what Confluence will drop or change in `doc`'s table cells
+/// and media when it is sent with `write`.
+fn cell_and_media_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     let mut warnings = cell_mark_warnings(doc);
     warnings.extend(inline_file_border_warning(doc, write));
+    warnings.extend(moved_inline_file_warning(doc, write));
+    warnings.extend(external_inline_media_warning(doc));
+    warnings.extend(file_media_single_warning(doc, write));
     warnings
 }
 
@@ -265,54 +277,203 @@ fn cell_text(cell: &AdfNode) -> String {
     }
 }
 
+/// A `mediaInline` of a body that names a file and is not an inline image: one
+/// whose `type` is neither `image` nor `external`.
+struct InlineFile<'a> {
+    node: &'a AdfNode,
+    /// Whether a list, task or decision item holds it, at any depth.
+    in_item: bool,
+}
+
+/// The [`InlineFile`]s of `doc`, at any depth, in document order.
+fn inline_files(doc: &AdfDocument) -> Vec<InlineFile<'_>> {
+    fn collect<'a>(nodes: &'a [AdfNode], in_item: bool, found: &mut Vec<InlineFile<'a>>) {
+        for node in nodes {
+            if node.node_type == "mediaInline"
+                && !matches!(media_attr(node, "type"), Some("image" | "external"))
+            {
+                found.push(InlineFile { node, in_item });
+            }
+            if let Some(content) = &node.content {
+                let in_item = in_item
+                    || matches!(
+                        node.node_type.as_str(),
+                        "listItem" | "taskItem" | "blockTaskItem" | "decisionItem"
+                    );
+                collect(content, in_item, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    collect(&doc.content, false, &mut found);
+    found
+}
+
+/// Whether `node` carries a mark of type `mark`.
+fn has_mark(node: &AdfNode, mark: &str) -> bool {
+    node.marks.iter().flatten().any(|m| m.mark_type == mark)
+}
+
+/// How many of `nodes` there are, each a `noun`, and the attribute `name` of
+/// the first, called `label`: `2 inline files (the first with file ID "f-1")`.
+/// Nothing for no nodes.
+fn counted(nodes: &[&AdfNode], noun: &str, label: &str, name: &str) -> Option<String> {
+    let first = nodes.first()?;
+    let (count, which) = match nodes.len() {
+        1 => (format!("1 {noun}"), ""),
+        n => (format!("{n} {noun}s"), "the first "),
+    };
+    let named = media_attr(first, name)
+        .map(|value| format!(" ({which}with {label} {value:?})"))
+        .unwrap_or_default();
+    Some(format!("{count}{named}"))
+}
+
 /// The warning for the `border` marks Confluence will drop from `doc`'s inline
 /// files when it is sent with `write`, saying how many carry one and giving the
 /// file ID of the first.
 ///
-/// A page or blog post, created or updated, loses the border of every
-/// `mediaInline` but an image's, one of `type` `image`, saying the write
-/// succeeded (rust-works/jiraiya#697). It loses that too when the file it names
-/// is not an image, which the document does not say, so that is not reported. A
-/// comment keeps the border: Confluence moves such a file out of its paragraph
-/// into a `mediaGroup`, with the mark. An `external` one names no file, and a
-/// page write replaces the whole node with a macro, which is not a matter of
-/// its border.
+/// An inline file is a `mediaInline` of any `type` but `image` and `external`.
+/// A page or blog post, created or updated, loses the border of every one,
+/// saying the write succeeded (rust-works/jiraiya#697). A comment loses it from
+/// one in a list, task or decision item, and keeps it on any other, which it
+/// moves ([`moved_inline_file_warning`]; rust-works/jiraiya#724). One of `type`
+/// `image` loses it too when the file it names is not an image, which the
+/// document does not say, so that is not reported. An `external` one names no
+/// file, and Confluence replaces the whole node
+/// ([`external_inline_media_warning`]).
 pub fn inline_file_border_warning(doc: &AdfDocument, write: LinkWrite) -> Option<String> {
-    if write == LinkWrite::Comment {
-        return None;
-    }
-    let mut files = Vec::new();
-    bordered_inline_files(&doc.content, &mut files);
-    let first = files.first()?;
-    let (count, which) = match files.len() {
-        1 => ("1 inline file".to_string(), ""),
-        n => (format!("{n} inline files"), "the first "),
+    let comment = write == LinkWrite::Comment;
+    let files: Vec<&AdfNode> = inline_files(doc)
+        .into_iter()
+        .filter(|file| (!comment || file.in_item) && has_mark(file.node, "border"))
+        .map(|file| file.node)
+        .collect();
+    let files = counted(&files, "inline file", "file ID", "id")?;
+    let place = if comment {
+        "a list, task or decision item of a comment"
+    } else {
+        "a page or blog post"
     };
-    let named = media_attr(first, "id")
-        .map(|id| format!(" ({which}with file ID {id:?})"))
-        .unwrap_or_default();
     Some(format!(
-        "Confluence keeps no border on an inline file in a page or blog post, so the `border` \
-         mark of {count}{named} will not be stored; remove it, or, if the file is an image, give \
-         its `mediaInline` the `type` `image`"
+        "Confluence keeps no border on an inline file in {place}, so the `border` mark of {files} \
+         will not be stored; remove it, or, if the file is an image, give its `mediaInline` the \
+         `type` `image`"
     ))
 }
 
-/// Adds to `found` each `mediaInline` in `nodes`, at any depth, that carries a
-/// `border` mark Confluence drops from a page (see
-/// [`inline_file_border_warning`]), in document order.
-fn bordered_inline_files<'a>(nodes: &'a [AdfNode], found: &mut Vec<&'a AdfNode>) {
-    for node in nodes {
-        if node.node_type == "mediaInline"
-            && !matches!(media_attr(node, "type"), Some("image" | "external"))
-            && node.marks.iter().flatten().any(|m| m.mark_type == "border")
-        {
-            found.push(node);
-        }
-        if let Some(content) = &node.content {
-            bordered_inline_files(content, found);
+/// The warning for the inline files of `doc` Confluence will move when it is
+/// sent with `write`, saying how many it moves, how many of those lose a
+/// `link`, and giving the file ID of the first.
+///
+/// A comment, added, replied with or edited, footer or inline, loses the place
+/// of every `mediaInline` of any `type` but `image` and `external` that no
+/// list, task or decision item holds: Confluence splits its paragraph or
+/// heading around a `mediaGroup` holding the file, and drops its `link`
+/// (rust-works/jiraiya#724). One of `type` `image` that names a file other
+/// than an image is moved too, which the document does not say, so that is not
+/// reported. A page or blog post keeps such a node and its link where they are.
+pub fn moved_inline_file_warning(doc: &AdfDocument, write: LinkWrite) -> Option<String> {
+    if write != LinkWrite::Comment {
+        return None;
+    }
+    let files: Vec<&AdfNode> = inline_files(doc)
+        .into_iter()
+        .filter(|file| !file.in_item)
+        .map(|file| file.node)
+        .collect();
+    let counted = counted(&files, "inline file", "file ID", "id")?;
+    let links = files.iter().filter(|file| has_mark(file, "link")).count();
+    let lost = match (links, files.len()) {
+        (0, _) => String::new(),
+        (_, 1) => ", and its `link` mark will not be stored".to_string(),
+        (1, _) => ", and the `link` mark of 1 of them will not be stored".to_string(),
+        (n, _) => format!(", and the `link` marks of {n} of them will not be stored"),
+    };
+    let instead = if links == 0 {
+        ""
+    } else {
+        "put a link in the text instead, and "
+    };
+    Some(format!(
+        "Confluence moves a file in a comment out of its text, into a `mediaGroup` of its own, \
+         unless it is an inline image or in a list, task or decision item, so {counted} will not \
+         stay where written{lost}; {instead}give the `mediaInline` of an image the `type` `image`"
+    ))
+}
+
+/// The warning for the `external` `mediaInline` nodes of `doc`, saying how many
+/// there are and giving the URL of the first.
+///
+/// Confluence replaces each, on every request, with an `inlineExtension`, the
+/// legacy `inline-external-image` macro of `com.atlassian.confluence.migration`,
+/// which keeps the URL and `alt`, and nothing else, and shows the URL as an
+/// image (rust-works/jiraiya#724). The pinned ADF schema has no such node, and
+/// Jira refuses it, but the shared validator takes it and Confluence stores
+/// that much of it, so it is sent.
+pub fn external_inline_media_warning(doc: &AdfDocument) -> Option<String> {
+    fn collect<'a>(nodes: &'a [AdfNode], found: &mut Vec<&'a AdfNode>) {
+        for node in nodes {
+            if node.node_type == "mediaInline" && media_attr(node, "type") == Some("external") {
+                found.push(node);
+            }
+            if let Some(content) = &node.content {
+                collect(content, found);
+            }
         }
     }
+    let mut found = Vec::new();
+    collect(&doc.content, &mut found);
+    let counted = counted(&found, "external `mediaInline` node", "URL", "url")?;
+    Some(format!(
+        "Confluence replaces an external `mediaInline` with a legacy `inline-external-image` \
+         macro, which shows its URL as an image, so {counted} will not be stored as written: the \
+         URL and `alt` are kept, a border, link, width or height is not; link to a file from the \
+         text instead, or put an image on a line of its own (`![alt](url)`)"
+    ))
+}
+
+/// The warning for the `mediaSingle` nodes of `doc` that hold a file which is
+/// not an image or a video, as far as the document says, when it is sent with
+/// `write`, saying how many there are and giving the file ID of the first.
+///
+/// Confluence keeps a `mediaSingle` for an image or a video. One holding any
+/// other file it stores as a file card, saying the write succeeded: a
+/// `mediaGroup`, without its layout, width or caption, or, on a page whose
+/// node has a link, a `mediaInline` with that link; a comment drops the link
+/// (rust-works/jiraiya#724). Only a `__fileMimeType`, which Confluence adds to
+/// the ADF of media it returns and JFM does not carry, says what a file is, so
+/// one without it is not reported.
+pub fn file_media_single_warning(doc: &AdfDocument, write: LinkWrite) -> Option<String> {
+    fn is_other_file(media: &AdfNode) -> bool {
+        media.node_type == "media"
+            && media_names_a_file(&media.node_type, media_attr(media, "type"))
+            && media_attr(media, "__fileMimeType").is_some_and(|mime| {
+                !mime.is_empty() && !mime.starts_with("image/") && !mime.starts_with("video/")
+            })
+    }
+    fn collect<'a>(nodes: &'a [AdfNode], found: &mut Vec<&'a AdfNode>) {
+        for node in nodes {
+            let content = node.content.as_deref().unwrap_or_default();
+            if node.node_type == "mediaSingle" {
+                found.extend(content.iter().filter(|media| is_other_file(media)));
+            }
+            collect(content, found);
+        }
+    }
+    let mut found = Vec::new();
+    collect(&doc.content, &mut found);
+    let counted = counted(&found, "`mediaSingle` node", "file ID", "id")?;
+    let link = if write == LinkWrite::Comment {
+        " or link"
+    } else {
+        ""
+    };
+    Some(format!(
+        "Confluence keeps a `mediaSingle` only for an image or a video, so {counted} holding \
+         another file will not be stored as written: the file is shown as a card, without a \
+         layout, width, caption{link}; write such a file as a `mediaGroup`"
+    ))
 }
 
 /// The string attribute `name` of the media node `node`.
@@ -1399,9 +1560,10 @@ mod tests {
                 assert_eq!(body_warnings(&doc, write), expected, "{attrs} {write:?}");
                 assert_eq!(body_losses(&doc, write), expected, "{attrs} {write:?}");
             }
+            // A comment keeps the border of one outside an item, and moves it.
             assert_eq!(
-                body_warnings(&doc, LinkWrite::Comment),
-                Vec::<String>::new(),
+                inline_file_border_warning(&doc, LinkWrite::Comment),
+                None,
                 "{attrs}"
             );
         }
@@ -1437,6 +1599,238 @@ mod tests {
                 "marks": [{"type": "border", "attrs": {"color": "#ff0000", "size": 2}}]}]},
         ]));
         assert_eq!(inline_file_border_warning(&doc, LinkWrite::Update), None);
+    }
+
+    /// An inline file with a `link` and one without, each the file ID `id`.
+    fn linked_file(id: &str) -> serde_json::Value {
+        serde_json::json!({"type": "mediaInline", "attrs": {"id": id, "collection": "c"},
+            "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}]})
+    }
+
+    fn paragraph_of(inline: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"type": "paragraph", "content": [inline]})
+    }
+
+    #[test]
+    fn an_inline_file_a_comment_moves_is_reported() {
+        let plain = serde_json::json!({"type": "mediaInline",
+            "attrs": {"id": "f-1", "collection": "c", "type": "file"}});
+        let doc = doc_of(serde_json::json!([paragraph_of(&plain)]));
+        let expected = "Confluence moves a file in a comment out of its text, into a `mediaGroup` \
+             of its own, unless it is an inline image or in a list, task or decision item, so \
+             1 inline file (with file ID \"f-1\") will not stay where written; give the \
+             `mediaInline` of an image the `type` `image`";
+        assert_eq!(body_warnings(&doc, LinkWrite::Comment), [expected]);
+        assert_eq!(body_losses(&doc, LinkWrite::Comment), [expected]);
+        for write in [LinkWrite::Create, LinkWrite::Update] {
+            assert_eq!(
+                body_warnings(&doc, write),
+                Vec::<String>::new(),
+                "{write:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_says_which_links_of_moved_files_are_lost() {
+        let bare = serde_json::json!({"type": "mediaInline",
+            "attrs": {"id": "f-0", "collection": "c"}});
+        for (files, lost) in [
+            (
+                vec![linked_file("f-1")],
+                "1 inline file (with file ID \"f-1\") will not stay where written, and its \
+                 `link` mark will not be stored; put a link in the text instead, and give",
+            ),
+            (
+                vec![bare.clone(), linked_file("f-1")],
+                "2 inline files (the first with file ID \"f-0\") will not stay where written, \
+                 and the `link` mark of 1 of them will not be stored; put a link",
+            ),
+            (
+                vec![linked_file("f-1"), linked_file("f-2"), bare],
+                "3 inline files (the first with file ID \"f-1\") will not stay where written, \
+                 and the `link` marks of 2 of them will not be stored; put a link",
+            ),
+        ] {
+            let doc = doc_of(serde_json::json!([{"type": "paragraph", "content": files}]));
+            let warning = moved_inline_file_warning(&doc, LinkWrite::Comment).unwrap();
+            assert!(warning.contains(lost), "{warning}");
+        }
+    }
+
+    #[test]
+    fn a_comment_moves_a_file_from_any_place_but_an_item() {
+        let file = || paragraph_of(&linked_file("f-1"));
+        for node in [
+            serde_json::json!({"type": "heading", "attrs": {"level": 2},
+                "content": [linked_file("f-1")]}),
+            serde_json::json!({"type": "blockquote", "content": [file()]}),
+            serde_json::json!({"type": "panel", "attrs": {"panelType": "info"},
+                "content": [file()]}),
+            serde_json::json!({"type": "table", "content": [{"type": "tableRow", "content": [
+                {"type": "tableCell", "content": [file()]}]}]}),
+        ] {
+            let doc = doc_of(serde_json::json!([node]));
+            assert!(
+                moved_inline_file_warning(&doc, LinkWrite::Comment).is_some(),
+                "{node}"
+            );
+        }
+        for node in [
+            serde_json::json!({"type": "bulletList", "content": [
+                {"type": "listItem", "content": [file()]}]}),
+            serde_json::json!({"type": "orderedList", "content": [{"type": "listItem",
+                "content": [{"type": "bulletList", "content": [
+                    {"type": "listItem", "content": [file()]}]}]}]}),
+            serde_json::json!({"type": "taskList", "content": [
+                {"type": "taskItem", "content": [linked_file("f-1")]}]}),
+            serde_json::json!({"type": "taskList", "content": [
+                {"type": "blockTaskItem", "content": [file()]}]}),
+            serde_json::json!({"type": "decisionList", "content": [
+                {"type": "decisionItem", "content": [linked_file("f-1")]}]}),
+        ] {
+            let doc = doc_of(serde_json::json!([node]));
+            assert_eq!(
+                body_warnings(&doc, LinkWrite::Comment),
+                Vec::<String>::new(),
+                "{node}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_keeps_an_inline_image_and_external_inline_media_is_not_a_file() {
+        let doc = doc_of(serde_json::json!([paragraph_of(&serde_json::json!(
+            {"type": "mediaInline", "attrs": {"id": "i", "collection": "c", "type": "image"},
+             "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}]}
+        ))]));
+        assert_eq!(
+            body_warnings(&doc, LinkWrite::Comment),
+            Vec::<String>::new()
+        );
+        let external = doc_of(serde_json::json!([paragraph_of(&serde_json::json!(
+            {"type": "mediaInline", "attrs": {"type": "external", "url": "https://example.com/a"}}
+        ))]));
+        assert_eq!(
+            moved_inline_file_warning(&external, LinkWrite::Comment),
+            None
+        );
+    }
+
+    #[test]
+    fn a_comment_loses_the_border_of_an_inline_file_in_an_item_only() {
+        let bordered = |id: &str| {
+            serde_json::json!({"type": "mediaInline", "attrs": {"id": id, "collection": "c"},
+                "marks": [{"type": "border", "attrs": {"color": "#ff0000", "size": 2}}]})
+        };
+        let doc = doc_of(serde_json::json!([
+            paragraph_of(&bordered("moved")),
+            {"type": "bulletList", "content": [
+                {"type": "listItem", "content": [paragraph_of(&bordered("listed"))]}]},
+        ]));
+        let warnings = body_warnings(&doc, LinkWrite::Comment);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(
+            warnings[0],
+            "Confluence keeps no border on an inline file in a list, task or decision item of a \
+             comment, so the `border` mark of 1 inline file (with file ID \"listed\") will not be \
+             stored; remove it, or, if the file is an image, give its `mediaInline` the `type` \
+             `image`"
+        );
+        assert!(
+            warnings[1].contains("1 inline file (with file ID \"moved\") will not stay"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn external_inline_media_is_reported_as_replaced_on_every_request() {
+        let doc = markdown_to_adf(
+            "a :media-inline[]{type=external url=https://example.com/a.png} b\n\n\
+             - :media-inline[]{type=external url=https://example.com/b.png alt=b}\n",
+        )
+        .unwrap();
+        let expected = [
+            "Confluence replaces an external `mediaInline` with a legacy `inline-external-image` \
+             macro, which shows its URL as an image, so 2 external `mediaInline` nodes (the first \
+             with URL \"https://example.com/a.png\") will not be stored as written: the URL and \
+             `alt` are kept, a border, link, width or height is not; link to a file from the \
+             text instead, or put an image on a line of its own (`![alt](url)`)",
+        ];
+        for write in WRITES {
+            assert_eq!(body_warnings(&doc, write), expected, "{write:?}");
+            assert_eq!(body_losses(&doc, write), expected, "{write:?}");
+        }
+    }
+
+    #[test]
+    fn external_media_on_a_line_of_its_own_is_not_reported() {
+        let doc = markdown_to_adf("![a](https://example.com/a.png)\n").unwrap();
+        for write in WRITES {
+            assert_eq!(
+                body_warnings(&doc, write),
+                Vec::<String>::new(),
+                "{write:?}"
+            );
+        }
+    }
+
+    /// A document holding, in an expand, a `mediaSingle` for each of `media`.
+    fn singles(media: &[serde_json::Value]) -> AdfDocument {
+        let singles: Vec<_> = media
+            .iter()
+            .map(|attrs| {
+                serde_json::json!({"type": "mediaSingle", "attrs": {"layout": "center"},
+                    "content": [{"type": "media", "attrs": attrs}]})
+            })
+            .collect();
+        doc_of(serde_json::json!([{"type": "expand", "content": singles}]))
+    }
+
+    #[test]
+    fn a_single_media_holding_another_file_is_reported() {
+        let doc = singles(&[
+            serde_json::json!({"type": "file", "id": "f-1", "collection": "c",
+                "__fileMimeType": "text/plain"}),
+            serde_json::json!({"type": "file", "id": "f-2", "collection": "c",
+                "__fileMimeType": "application/pdf"}),
+        ]);
+        let warning = |link: &str| {
+            format!(
+                "Confluence keeps a `mediaSingle` only for an image or a video, so 2 \
+                 `mediaSingle` nodes (the first with file ID \"f-1\") holding another file will \
+                 not be stored as written: the file is shown as a card, without a layout, width, \
+                 caption{link}; write such a file as a `mediaGroup`"
+            )
+        };
+        for write in [LinkWrite::Create, LinkWrite::Update] {
+            assert_eq!(body_warnings(&doc, write), [warning("")], "{write:?}");
+        }
+        assert_eq!(
+            body_warnings(&doc, LinkWrite::Comment),
+            [warning(" or link")]
+        );
+    }
+
+    #[test]
+    fn a_single_media_of_an_image_a_video_or_an_unsaid_file_is_not_reported() {
+        let file = |mime: &str| {
+            serde_json::json!({"type": "file", "id": "f", "collection": "c",
+                "__fileMimeType": mime})
+        };
+        let doc = singles(&[
+            file("image/png"),
+            file("video/mp4"),
+            file(""),
+            serde_json::json!({"type": "file", "id": "f", "collection": "c"}),
+            serde_json::json!({"type": "external", "url": "https://example.com/a",
+                "__fileMimeType": "text/plain"}),
+        ]);
+        assert_eq!(file_media_single_warning(&doc, LinkWrite::Update), None);
+        // A file card is what a `mediaGroup` asks for.
+        let group = doc_of(serde_json::json!([{"type": "mediaGroup", "content": [
+            {"type": "media", "attrs": file("text/plain")}]}]));
+        assert_eq!(file_media_single_warning(&group, LinkWrite::Update), None);
     }
 
     #[test]

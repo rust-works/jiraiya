@@ -1542,6 +1542,33 @@ mod tests {
     }
 
     #[test]
+    fn parse_input_reports_media_a_comment_rewrites() {
+        // Issue #724: a comment moves an inline file out of its text, and
+        // replaces an external inline node.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("comment.md");
+        fs::write(
+            &file_path,
+            "a :media-inline[]{type=file id=f-1 collection=c} b \
+             :media-inline[]{type=external url=https://example.com/a.png}\n",
+        )
+        .unwrap();
+        let (adf, warnings) = crate::atlassian::warnings::collect_sync(|| {
+            parse_as_add(Some(file_path.to_str().unwrap()), ContentFormat::Jfm)
+        });
+        adf.unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("1 inline file (with file ID \"f-1\") will not stay"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains("`inline-external-image` macro"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
     fn parse_input_refuses_a_control_character_confluence_refuses() {
         // Issue #253, for either format.
         let temp_dir = tempfile::tempdir().unwrap();

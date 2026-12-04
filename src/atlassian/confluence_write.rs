@@ -861,6 +861,22 @@ mod tests {
     }
 
     #[test]
+    fn media_confluence_replaces_is_reported() {
+        // Issue #724: Confluence turns an external inline node into a macro.
+        let written = content(
+            "Body",
+            "a :media-inline[]{type=external url=https://example.com/a.png} b",
+        );
+        let plan = plan(&written, OnMismatch::Refuse(None)).unwrap();
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(
+            plan.warnings[0].contains("`inline-external-image` macro"),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
     fn a_link_title_is_reported_as_discarded() {
         // Issue #88: Confluence drops link titles, and the write said nothing.
         let titled = content(
