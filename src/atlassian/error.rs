@@ -445,6 +445,9 @@ fn format_diagnosis(diagnosis: &AdfSchemaViolation, hint: Option<&str>) -> Strin
         AdfSchemaViolation::Arity { .. } => {
             format!("Diagnosis: the submitted ADF has an arity violation — {diagnosis}.")
         }
+        AdfSchemaViolation::MissingText { .. } => {
+            "Diagnosis: the submitted ADF has a `text` node with no `text`.".to_string()
+        }
         AdfSchemaViolation::MissingAttr {
             node_type,
             attr_name,
@@ -928,6 +931,19 @@ mod tests {
         assert!(msg.contains("`panel`"), "got: {msg}");
         assert!(msg.contains("missing required attribute"), "got: {msg}");
         assert!(msg.contains("`panelType`"), "got: {msg}");
+    }
+
+    #[test]
+    fn api_request_failed_with_diagnosis_display_for_missing_text() {
+        let diagnosis = AdfSchemaViolation::MissingText { path: vec![0, 0] };
+        let err = AtlassianError::ApiRequestFailedWithDiagnosis {
+            body: String::new(),
+            hint: crate::atlassian::adf_hints::hint_for(&diagnosis).map(str::to_string),
+            diagnosis,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("a `text` node with no `text`"), "got: {msg}");
+        assert!(msg.contains("Hint: give the node its `text`"), "got: {msg}");
     }
 
     #[test]

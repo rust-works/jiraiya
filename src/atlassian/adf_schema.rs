@@ -206,6 +206,16 @@ pub enum AdfSchemaViolation {
         path: Vec<usize>,
     },
 
+    /// A `text` node has no `text`.
+    ///
+    /// Jira answers one with a bare HTTP 400 (`INVALID_INPUT`), and
+    /// Confluence drops it without a word. An empty `text` is not reported:
+    /// both products accept it and drop the node.
+    MissingText {
+        /// Index path from the document root to the node.
+        path: Vec<usize>,
+    },
+
     /// A node's `attrs` value is missing a required field.
     ///
     /// Example: `panel` without `panelType`, `heading` without `level`.
@@ -329,6 +339,7 @@ impl AdfSchemaViolation {
         match self {
             Self::DisallowedChild { path, .. }
             | Self::Arity { path, .. }
+            | Self::MissingText { path }
             | Self::MissingAttr { path, .. }
             | Self::InvalidAttr { path, .. }
             | Self::DisallowedMark { path, .. }
@@ -367,6 +378,10 @@ impl std::fmt::Display for AdfSchemaViolation {
                 "ADF schema violation at /{path_str}: '{parent_type}' must contain {phrasing} {atoms_str} (found {actual})",
                 phrasing = expected.phrasing(),
                 atoms_str = format_atoms(atoms),
+            ),
+            Self::MissingText { .. } => write!(
+                f,
+                "ADF schema violation at /{path_str}: 'text' node has no 'text'",
             ),
             Self::MissingAttr {
                 node_type,

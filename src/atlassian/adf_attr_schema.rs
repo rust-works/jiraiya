@@ -654,9 +654,16 @@ pub fn attr_schema(node_type: &str) -> Option<&'static AttrSchema> {
 
 /// Validates what a node has beside its `attrs`.
 ///
-/// An expand takes no top-level `parameters`: the pinned schema allows no such
-/// field, and Confluence and JIRA refuse the whole document.
+/// A `text` node needs its `text` (see
+/// [`AdfSchemaViolation::MissingText`]). An expand takes no top-level
+/// `parameters`: the pinned schema allows no such field, and Confluence and
+/// JIRA refuse the whole document.
 pub fn validate_node_fields(node: &AdfNode, path: &[usize], out: &mut Vec<AdfSchemaViolation>) {
+    if node.node_type == "text" && node.text.is_none() {
+        out.push(AdfSchemaViolation::MissingText {
+            path: path.to_vec(),
+        });
+    }
     let expand = matches!(node.node_type.as_str(), "expand" | "nestedExpand");
     if expand && node.parameters.is_some() {
         out.push(AdfSchemaViolation::InvalidAttr {
