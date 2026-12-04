@@ -961,7 +961,8 @@ impl wiremock::Match for NamesRead {
 
 /// Answers the read a bulk selection makes of the keys it names
 /// (rust-works/jiraiya#711): each stands for an issue of its own, under that
-/// key in upper case. A name of digits is the ID of an issue `ID-<digits>`.
+/// key in upper case. A test that names an issue by its ID mocks the read
+/// itself.
 pub(crate) async fn mount_named_keys(server: &wiremock::MockServer) {
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
@@ -974,15 +975,8 @@ pub(crate) async fn mount_named_keys(server: &wiremock::MockServer) {
                 .flatten()
                 .filter_map(serde_json::Value::as_str)
                 .map(|name| {
-                    let (id, key) = if name.bytes().all(|b| b.is_ascii_digit()) {
-                        (name.to_string(), format!("ID-{name}"))
-                    } else {
-                        (
-                            format!("id-{}", name.to_ascii_uppercase()),
-                            name.to_ascii_uppercase(),
-                        )
-                    };
-                    serde_json::json!({"id": id, "key": key, "fields": {}})
+                    let key = name.to_ascii_uppercase();
+                    serde_json::json!({"id": format!("id-{key}"), "key": key, "fields": {}})
                 })
                 .collect();
             wiremock::ResponseTemplate::new(200)
