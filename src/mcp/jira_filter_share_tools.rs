@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::tool_error;
 use super::server::JiraiyaServer;
-use super::truncate::{build_truncated_result, confirmation_result};
+use super::truncate::{build_record_result, build_truncated_result, confirmation_result};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_filter_share::{FilterSharePermission, FilterShareSpec, ShareScope};
 use crate::cli::atlassian::helpers::create_client;
@@ -329,6 +329,16 @@ pub(crate) async fn filter_share_default_yaml(
     serde_norway::to_string(&scope).context("Failed to serialize share scope as YAML")
 }
 
+/// The answer of `jira_filter_share_add`: the filter's share (or `edit`)
+/// permissions after the add, `yaml`, which grow with the filter and so are
+/// capped, under a YAML comment saying the add was made, which is not.
+fn share_added_result(edit: bool, yaml: String) -> CallToolResult {
+    let kind = if edit { "edit" } else { "share" };
+    let record = format!("# Added. The filter's {kind} permissions are now:\n");
+    let end = record.len();
+    build_record_result(record + &yaml, 0..end)
+}
+
 #[allow(missing_docs)] // #[tool_router] generates a pub `jira_filter_share_tool_router` fn.
 #[tool_router(router = jira_filter_share_tool_router, vis = "pub")]
 impl JiraiyaServer {
@@ -389,7 +399,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(confirmation_result(yaml))
+        Ok(share_added_result(params.edit, yaml))
     }
 
     /// Tool: remove one of a filter's share permissions.
@@ -1019,7 +1029,7 @@ mod tests {
     use crate::mcp::truncate::capping::{cap_responses_at, cut_answer, texts};
 
     #[tokio::test]
-    async fn share_reads_are_capped_but_share_writes_are_kept_whole() {
+    async fn share_answers_are_capped_but_keep_what_a_write_did() {
         let server = MockServer::start().await;
         mount_list(&server).await;
         Mock::given(method("POST"))
@@ -1046,7 +1056,7 @@ mod tests {
                 .await;
         }
         let (_guard, _home) = handler_env(&server);
-        let _cap = cap_responses_at(1);
+        let cap = cap_responses_at(1);
         let tools = JiraiyaServer::new();
 
         let listed = tools
@@ -1063,9 +1073,22 @@ mod tests {
             )))
             .await
             .unwrap();
-        let added = texts(&added);
-        assert_eq!(added.len(), 1, "{added:?}");
-        assert!(added[0].contains("project_key: PROJ"), "{added:?}");
+        assert_eq!(
+            cut_answer(&added),
+            "# Added. The filter's share permissions are now:\n\n\n[output truncated]"
+        );
+        drop(cap);
+        let whole = tools
+            .jira_filter_share_add(Parameters(add_params(
+                serde_json::json!({"filter_id": "10000", "authenticated": true}),
+            )))
+            .await
+            .unwrap();
+        // The comment leaves the answer the YAML document it was.
+        let listed: serde_norway::Value = serde_norway::from_str(&texts(&whole)[0]).unwrap();
+        let key = &listed["permissions"][0]["project_key"];
+        assert_eq!(key.as_str(), Some("PROJ"), "{whole:?}");
+        let _cap = cap_responses_at(1);
 
         let removed = tools
             .jira_filter_share_remove(Parameters(remove_params("7", true)))

@@ -5597,12 +5597,14 @@ pub(super) fn change_result(dry_run: bool, text: String) -> CallToolResult {
 }
 
 /// `warning:` lines for `warnings`, to start a plain-text result. A YAML result
-/// lists them under `warnings` instead (see [`prepend_warnings_key`]).
+/// lists them under `warnings` instead (see [`prepend_warnings_key`]). Each
+/// warning is one line, a line break in it (an error's response body) read as a
+/// space, so that [`change_result`] tells the warnings from what was done.
 fn warning_lines(warnings: &[String]) -> String {
     let mut lines = String::new();
     for warning in warnings {
         lines.push_str("warning: ");
-        lines.push_str(warning);
+        lines.push_str(&warning.replace(['\r', '\n'], " "));
         lines.push('\n');
     }
     lines
@@ -17033,5 +17035,11 @@ mod tests {
         );
         let preview = change_result(true, text);
         assert_eq!(cut_answer(&preview), "w\n\n[output truncated]");
+
+        // A warning that quotes a response body of several lines stays one.
+        let warned = warning_lines(&["not read: {\r\n  oops\n}".to_string()]);
+        assert_eq!(warned, "warning: not read: {    oops }\n");
+        let done = change_result(false, warned + "Restored 1");
+        assert_eq!(cut_answer(&done), "\n\n[output truncated]\nRestored 1");
     }
 }
