@@ -1481,7 +1481,8 @@ will change in a create's or comment's links (a link's title, an `href` it
 stores as `#`, a fragment link a comment replaces with its own address, a
 relative address of a space, page or blog post that it stores in full; see
 [Links](specs/jfm.md#links)) or drop from its table cells (a
-[border](specs/jfm.md#cell-borders)), and a worklog comment
+[border](specs/jfm.md#cell-borders)) or, in a create, from its inline files (a
+[border](specs/jfm.md#border-mark-on-media)), and a worklog comment
 `jira_worklog_list` cannot render, come back as one more text content block
 after the tool's own output, which is left as it is:
 
@@ -1498,7 +1499,7 @@ Some tools also give warnings of their own: a create whose frontmatter an
 argument overrides or that leaves part of a document out, a dry run that could
 not read the site, a `jira_write` that could not read the issue to compare its
 `content`, a page or blog post write or version restore that leaves part of a
-document out, detaches inline comments or whose links or table cells Confluence will change, a blog post create, publish or restore whose title could not be checked, and a
+document out, detaches inline comments or whose links, table cells or [inline file borders](specs/jfm.md#border-mark-on-media) Confluence will change or drop, a blog post create, publish or restore whose title could not be checked, and a
 comment delete that leaves replies behind. A
 result that is a YAML document (the dry-run previews of `confluence_create`,
 `confluence_blog_create`, `confluence_write`, `confluence_blog_write`,

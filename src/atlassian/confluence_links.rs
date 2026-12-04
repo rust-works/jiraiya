@@ -1,5 +1,5 @@
-//! What Confluence changes in a body's links and table cells when it stores
-//! them, and what in a body's attributes it refuses.
+//! What Confluence changes in a body's links, table cells and inline files when
+//! it stores them, and what in a body's attributes it refuses.
 //!
 //! The ADF schema types a link's `href` as any string and gives it a `title`,
 //! and jiraiya sends both as written. Confluence keeps neither as sent:
@@ -17,7 +17,9 @@
 //!   (rust-works/jiraiya#503).
 //!
 //! It also drops the `border` and `backgroundColor` marks of a table cell or
-//! header cell, which [`cell_mark_warnings`] reports (rust-works/jiraiya#502).
+//! header cell, which [`cell_mark_warnings`] reports (rust-works/jiraiya#502),
+//! and from a page or blog post the `border` mark of an inline file, which
+//! [`inline_file_border_warning`] reports (rust-works/jiraiya#697).
 //!
 //! None of this is refused, because a page as Confluence stored it must still
 //! write back, and a body that loses a border is otherwise stored. Instead
@@ -95,10 +97,11 @@ pub enum LinkWrite {
 }
 
 /// The warnings for what Confluence will drop or change in `doc` when it is
-/// sent with `write`: [`link_warnings`], then [`cell_mark_warnings`].
+/// sent with `write`: [`link_warnings`], then [`cell_mark_warnings`], then
+/// [`inline_file_border_warning`].
 pub fn body_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     let mut warnings = link_warnings(doc, write);
-    warnings.extend(cell_mark_warnings(doc));
+    warnings.extend(dropped_mark_warnings(doc, write));
     warnings
 }
 
@@ -109,7 +112,15 @@ pub fn body_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
 /// (`//example.com/spaces/…`), or a space with a query, does not.
 pub fn body_losses(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     let mut warnings = find_link_warnings(doc, write, false);
-    warnings.extend(cell_mark_warnings(doc));
+    warnings.extend(dropped_mark_warnings(doc, write));
+    warnings
+}
+
+/// The warnings for the marks, other than links, that Confluence will drop from
+/// `doc` when it is sent with `write`.
+fn dropped_mark_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
+    let mut warnings = cell_mark_warnings(doc);
+    warnings.extend(inline_file_border_warning(doc, write));
     warnings
 }
 
@@ -252,6 +263,61 @@ fn cell_text(cell: &AdfNode) -> String {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text,
     }
+}
+
+/// The warning for the `border` marks Confluence will drop from `doc`'s inline
+/// files when it is sent with `write`, saying how many carry one and giving the
+/// file ID of the first.
+///
+/// A page or blog post, created or updated, loses the border of every
+/// `mediaInline` but an image's, one of `type` `image`, saying the write
+/// succeeded (rust-works/jiraiya#697). It loses that too when the file it names
+/// is not an image, which the document does not say, so that is not reported. A
+/// comment keeps the border: Confluence moves such a file out of its paragraph
+/// into a `mediaGroup`, with the mark. An `external` one names no file, and a
+/// page write replaces the whole node with a macro, which is not a matter of
+/// its border.
+pub fn inline_file_border_warning(doc: &AdfDocument, write: LinkWrite) -> Option<String> {
+    if write == LinkWrite::Comment {
+        return None;
+    }
+    let mut files = Vec::new();
+    bordered_inline_files(&doc.content, &mut files);
+    let first = files.first()?;
+    let (count, which) = match files.len() {
+        1 => ("1 inline file".to_string(), ""),
+        n => (format!("{n} inline files"), "the first "),
+    };
+    let named = media_attr(first, "id")
+        .map(|id| format!(" ({which}with file ID {id:?})"))
+        .unwrap_or_default();
+    Some(format!(
+        "Confluence keeps no border on an inline file in a page or blog post, so the `border` \
+         mark of {count}{named} will not be stored; remove it, or, if the file is an image, give \
+         its `mediaInline` the `type` `image`"
+    ))
+}
+
+/// Adds to `found` each `mediaInline` in `nodes`, at any depth, that carries a
+/// `border` mark Confluence drops from a page (see
+/// [`inline_file_border_warning`]), in document order.
+fn bordered_inline_files<'a>(nodes: &'a [AdfNode], found: &mut Vec<&'a AdfNode>) {
+    for node in nodes {
+        if node.node_type == "mediaInline"
+            && !matches!(media_attr(node, "type"), Some("image" | "external"))
+            && node.marks.iter().flatten().any(|m| m.mark_type == "border")
+        {
+            found.push(node);
+        }
+        if let Some(content) = &node.content {
+            bordered_inline_files(content, found);
+        }
+    }
+}
+
+/// The string attribute `name` of the media node `node`.
+fn media_attr<'a>(node: &'a AdfNode, name: &str) -> Option<&'a str> {
+    node.attrs.as_ref()?.get(name)?.as_str()
 }
 
 /// Refuses a body whose attributes Confluence refuses: one that
@@ -1297,6 +1363,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cell_mark_warnings(&doc), Vec::<String>::new());
+    }
+
+    /// A document of one paragraph holding a bordered `mediaInline` for each
+    /// of `attrs`.
+    fn bordered_media(attrs: &[serde_json::Value]) -> AdfDocument {
+        let files: Vec<_> = attrs
+            .iter()
+            .map(|attrs| {
+                serde_json::json!({"type": "mediaInline", "attrs": attrs, "marks": [
+                    {"type": "border", "attrs": {"color": "#ff0000", "size": 2}}
+                ]})
+            })
+            .collect();
+        doc_of(serde_json::json!([
+            {"type": "expand", "content": [{"type": "paragraph", "content": files}]},
+        ]))
+    }
+
+    #[test]
+    fn an_inline_file_border_is_reported_as_dropped_from_a_page() {
+        for attrs in [
+            serde_json::json!({"id": "f-1", "collection": "c"}),
+            serde_json::json!({"id": "f-1", "collection": "c", "type": "file"}),
+            serde_json::json!({"id": "f-1", "collection": "c", "type": "link"}),
+        ] {
+            let doc = bordered_media(std::slice::from_ref(&attrs));
+            for write in [LinkWrite::Create, LinkWrite::Update] {
+                let expected = [
+                    "Confluence keeps no border on an inline file in a page or blog post, so the \
+                     `border` mark of 1 inline file (with file ID \"f-1\") will not be stored; \
+                     remove it, or, if the file is an image, give its `mediaInline` the `type` \
+                     `image`",
+                ];
+                assert_eq!(body_warnings(&doc, write), expected, "{attrs} {write:?}");
+                assert_eq!(body_losses(&doc, write), expected, "{attrs} {write:?}");
+            }
+            assert_eq!(
+                body_warnings(&doc, LinkWrite::Comment),
+                Vec::<String>::new(),
+                "{attrs}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_file_borders_are_counted_and_images_left_out() {
+        let doc = bordered_media(&[
+            serde_json::json!({"id": "image", "collection": "c", "type": "image"}),
+            serde_json::json!({"type": "external", "url": "https://example.com/a.pdf"}),
+            serde_json::json!({"id": "f-1", "collection": "c"}),
+            serde_json::json!({"id": "f-2", "collection": "c", "type": "file"}),
+        ]);
+        let warning = inline_file_border_warning(&doc, LinkWrite::Update).unwrap();
+        assert!(
+            warning.contains("of 2 inline files (the first with file ID \"f-1\") will not"),
+            "{warning}"
+        );
+        // One without an ID, which the validator refuses, is still counted.
+        let unnamed = bordered_media(&[serde_json::json!({"collection": "c"})]);
+        let warning = inline_file_border_warning(&unnamed, LinkWrite::Update).unwrap();
+        assert!(warning.contains("of 1 inline file will not"), "{warning}");
+    }
+
+    #[test]
+    fn an_inline_file_without_a_border_and_a_bordered_media_are_not_reported() {
+        let doc = doc_of(serde_json::json!([
+            {"type": "paragraph", "content": [{"type": "mediaInline",
+                "attrs": {"id": "f-1", "collection": "c"},
+                "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}]}]},
+            {"type": "mediaGroup", "content": [{"type": "media",
+                "attrs": {"type": "file", "id": "f-1", "collection": "c"},
+                "marks": [{"type": "border", "attrs": {"color": "#ff0000", "size": 2}}]}]},
+        ]));
+        assert_eq!(inline_file_border_warning(&doc, LinkWrite::Update), None);
     }
 
     #[test]
