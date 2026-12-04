@@ -64,6 +64,11 @@ pub enum DriftStatus {
     /// One or more runs bear the mark but their joined text no longer matches
     /// the original highlight — the anchor has drifted onto different text.
     Drifted,
+    /// The comment has no marker, so no mark in any version can be its own.
+    /// Confluence leaves a reply like this when the first comment of its
+    /// inline thread is deleted. There is no mark to move, so
+    /// [`reanchor_inline_comment`] refuses it.
+    Unanchored,
 }
 
 /// Per-comment drift report produced by [`audit_inline_comments`].
@@ -78,14 +83,16 @@ pub struct CommentDrift {
     /// Confluence's resolution status, e.g. `open` or `resolved`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolution_status: Option<String>,
-    /// The `annotation`-mark `id` this comment is anchored to.
-    pub marker_ref: String,
+    /// The `annotation`-mark `id` this comment is anchored to. `None` for an
+    /// [`DriftStatus::Unanchored`] comment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker_ref: Option<String>,
     /// Drift classification.
     pub status: DriftStatus,
     /// The plaintext the reviewer originally highlighted.
     pub original_selection: String,
     /// The text currently bearing the annotation mark (joined across runs).
-    /// `None` when the mark was lost.
+    /// `None` when the mark was lost, or the comment is unanchored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_anchored_text: Option<String>,
     /// A suggested new anchor for a drifted/lost comment: the original
@@ -131,8 +138,9 @@ pub struct ReanchorOutcome {
 ///
 /// Read-only. Fetches the current ADF, the inline comments and the versions
 /// they were made on, then for each comment compares the currently-annotated
-/// text against the original highlight. Comments with no marker reference are
-/// skipped.
+/// text against the original highlight. A comment with no marker reference is
+/// reported as [`DriftStatus::Unanchored`], with the highlight Confluence
+/// stored on it.
 pub async fn audit_inline_comments(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
@@ -146,17 +154,26 @@ pub async fn audit_inline_comments(
 
     let mut reports = Vec::new();
     for comment in comments {
-        let Some(marker) = comment.inline_marker_ref.as_deref() else {
-            continue;
+        let marker = comment.inline_marker_ref;
+        let (original, runs, status) = match marker.as_deref() {
+            Some(marker) => {
+                let original = originals.remove(&comment.id).unwrap_or_default();
+                let status = classify(&anchored_text(&doc, marker), &original);
+                (original, collect_annotation_runs(&doc, marker), status)
+            }
+            // Without a marker there is no mark to look for, here or in the
+            // history.
+            None => (
+                comment.inline_original_selection.unwrap_or_default(),
+                Vec::new(),
+                DriftStatus::Unanchored,
+            ),
         };
-        let original = originals.remove(&comment.id).unwrap_or_default();
-
-        let runs = collect_annotation_runs(&doc, marker);
         let joined = runs.concat();
-        let status = classify(&anchored_text(&doc, marker), &original);
 
         let (suggested_new_anchor, suggested_match_count) = match status {
-            DriftStatus::Ok | DriftStatus::Torn => (None, None),
+            // An unanchored comment cannot be moved, so none is suggested.
+            DriftStatus::Ok | DriftStatus::Torn | DriftStatus::Unanchored => (None, None),
             DriftStatus::MarkLost | DriftStatus::Drifted => {
                 let count = count_anchor_occurrences(&doc, &original);
                 if !original.is_empty() && count > 0 {
@@ -172,7 +189,7 @@ pub async fn audit_inline_comments(
             author: comment.author,
             created: comment.created,
             resolution_status: comment.resolution_status,
-            marker_ref: marker.to_string(),
+            marker_ref: marker,
             status,
             original_selection: original,
             current_anchored_text: if runs.is_empty() { None } else { Some(joined) },
@@ -223,7 +240,12 @@ pub async fn reanchor_inline_comment(
             .await);
     };
     let marker = comment.inline_marker_ref.clone().with_context(|| {
-        format!("comment {comment_id} has no inline marker reference (is it an inline comment?)")
+        format!(
+            "Inline comment {comment_id} is anchored to no text: Confluence gives it no marker, \
+             as for a reply left behind when the first comment of its thread is deleted. There is \
+             no highlight to move, so nothing was changed. To comment on the text, add a new \
+             inline comment (`comment add-inline`, MCP: `confluence_comment_add_inline`)"
+        )
     })?;
     // Reported for context only, so history that cannot be read does not stop
     // the move.
@@ -801,7 +823,8 @@ fn anchor_changes(current: &AdfDocument, new: &AdfDocument) -> AnchorChanges {
 
 /// The distinct `annotation` mark IDs on the nodes of `doc`, in document
 /// order. A line break's marks are left out: JFM has no syntax for them, so a
-/// document read as JFM and written back never keeps them.
+/// document read as JFM and written back never keeps them. So is an empty ID,
+/// which anchors no comment.
 fn annotation_ids(doc: &AdfDocument) -> Vec<String> {
     fn visit(node: &AdfNode, seen: &mut HashSet<String>, out: &mut Vec<String>) {
         let marks = if node.node_type == "hardBreak" {
@@ -815,7 +838,7 @@ fn annotation_ids(doc: &AdfDocument) -> Vec<String> {
             }
             let id = mark.attrs.as_ref().and_then(|attrs| attrs.get("id"));
             if let Some(id) = id.and_then(serde_json::Value::as_str) {
-                if seen.insert(id.to_string()) {
+                if !id.is_empty() && seen.insert(id.to_string()) {
                     out.push(id.to_string());
                 }
             }
@@ -2140,33 +2163,59 @@ mod tests {
         assert!(err.to_string().contains("not found"));
     }
 
+    /// The two ways Confluence gives an inline comment no marker: an empty one,
+    /// as on a reply left behind when the first comment of its thread is
+    /// deleted, and none.
+    fn unanchored(id: &str, marker: Option<&str>) -> serde_json::Value {
+        let mut comment = serde_json::json!({
+            "id": id,
+            "version": {"authorId": "a", "createdAt": "2026-05-02T12:00:00.000Z"},
+            "resolutionStatus": "open",
+            "properties": {"inlineOriginalSelection": "200ms"}
+        });
+        if let Some(marker) = marker {
+            comment["properties"]["inlineMarkerRef"] = serde_json::json!(marker);
+        }
+        comment
+    }
+
     #[tokio::test]
-    async fn reanchor_comment_without_marker_ref_errors() {
-        let server = wiremock::MockServer::start().await;
-        mount_inline_comments(
-            &server,
-            "12345",
-            serde_json::json!({
-                "results": [
-                    {"id": "ic1", "version": {"authorId": "a", "createdAt": "t"}}
-                ]
-            }),
-        )
-        .await;
-        let api = mock_api(&server);
-        let err = reanchor_inline_comment(
-            &api,
-            ConfluenceContentType::Page,
-            "12345",
-            "ic1",
-            "x",
-            None,
-            OnEditorDraft::Refuse(None),
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("no inline marker reference"));
+    async fn reanchor_refuses_a_comment_anchored_to_no_text() {
+        for marker in [Some(""), None] {
+            for dry_run in [true, false] {
+                let server = wiremock::MockServer::start().await;
+                mount_inline_comments(
+                    &server,
+                    "12345",
+                    serde_json::json!({"results": [unanchored("ic1", marker)]}),
+                )
+                .await;
+                let err = reanchor_inline_comment(
+                    &mock_api(&server),
+                    ConfluenceContentType::Page,
+                    "12345",
+                    "ic1",
+                    "200ms",
+                    None,
+                    OnEditorDraft::Refuse(None),
+                    dry_run,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "Inline comment ic1 is anchored to no text: Confluence gives it no marker, \
+                     as for a reply left behind when the first comment of its thread is deleted. \
+                     There is no highlight to move, so nothing was changed. To comment on the \
+                     text, add a new inline comment (`comment add-inline`, MCP: \
+                     `confluence_comment_add_inline`)"
+                );
+                // Neither the page nor its history is read, and nothing is
+                // written.
+                let requests = server.received_requests().await.unwrap();
+                assert_eq!(requests.len(), 1, "{requests:?}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -2210,31 +2259,59 @@ mod tests {
         assert_eq!(outcome.new_anchor_text, "200ms");
     }
 
+    /// A page that holds a mark with an empty ID, as a re-anchor of an
+    /// unanchored comment once wrote, does not make that mark any comment's.
     #[tokio::test]
-    async fn audit_skips_comments_without_marker_ref() {
+    async fn audit_reports_comments_anchored_to_no_text_as_unanchored() {
         let server = wiremock::MockServer::start().await;
-        let page = doc(vec![vec![annotated("200ms", "aaa")]]);
+        let page = doc(vec![vec![
+            annotated("200ms", ""),
+            annotated("budget", "aaa"),
+        ]]);
         mount_page(&server, "12345", &page).await;
         mount_inline_comments(
             &server,
             "12345",
             serde_json::json!({
                 "results": [
-                    {"id": "ic1", "version": {"authorId": "a", "createdAt": "t"}},
-                    {"id": "ic2", "version": {"authorId": "b", "createdAt": "t"},
-                     "properties": {"inlineMarkerRef": "aaa", "inlineOriginalSelection": "200ms"}}
+                    unanchored("ic1", Some("")),
+                    unanchored("ic2", None),
+                    {"id": "ic3", "version": {"authorId": "b", "createdAt": "t"},
+                     "properties": {"inlineMarkerRef": "aaa", "inlineOriginalSelection": "budget"}},
+                    {"id": "ic4", "version": {"authorId": "b", "createdAt": "t"}}
                 ]
             }),
         )
         .await;
 
-        let api = mock_api(&server);
-        let drifts = audit_inline_comments(&api, ConfluenceContentType::Page, "12345")
-            .await
-            .unwrap();
-        // ic1 has no marker reference and is skipped.
-        assert_eq!(drifts.len(), 1);
-        assert_eq!(drifts[0].comment_id, "ic2");
+        let drifts =
+            audit_inline_comments(&mock_api(&server), ConfluenceContentType::Page, "12345")
+                .await
+                .unwrap();
+        assert_eq!(drifts.len(), 4);
+        for (drift, original) in [
+            (&drifts[0], "200ms"),
+            (&drifts[1], "200ms"),
+            (&drifts[3], ""),
+        ] {
+            assert_eq!(drift.status, DriftStatus::Unanchored, "{drift:?}");
+            assert_eq!(drift.marker_ref, None);
+            assert_eq!(drift.original_selection, original);
+            assert_eq!(drift.current_anchored_text, None);
+            // The highlight is on the page, but the comment cannot be moved.
+            assert_eq!(drift.suggested_new_anchor, None);
+            assert_eq!(drift.suggested_match_count, None);
+        }
+        assert_eq!(drifts[0].resolution_status.as_deref(), Some("open"));
+        assert_eq!(drifts[2].status, DriftStatus::Ok);
+        assert_eq!(drifts[2].marker_ref.as_deref(), Some("aaa"));
+        // The unanchored comments are dated, but have no mark to look for in
+        // the history, so it is not listed.
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            !requests.iter().any(|r| r.url.path().ends_with("/versions")),
+            "{requests:?}"
+        );
     }
 
     #[tokio::test]
@@ -2649,6 +2726,20 @@ mod tests {
              them anyway, pass --detach-comments"
         );
         assert_eq!(api.listings().await, 1);
+    }
+
+    /// A mark with an empty ID anchors no comment, so dropping one needs no
+    /// comments listed, and is not refused when they cannot be.
+    #[tokio::test]
+    async fn dropping_a_mark_with_an_empty_id_lists_no_comments() {
+        let api = CommentsApi::failing().await;
+        let current = doc(vec![vec![annotated("rollout plan", "")]]);
+        let new = doc(vec![vec![AdfNode::text("rollout plan")]]);
+        assert!(check(&api, &current, &new, REFUSE)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(api.listings().await, 0);
     }
 
     #[tokio::test]
