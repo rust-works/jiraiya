@@ -11,6 +11,7 @@ use crate::atlassian::confluence_write::no_new_version_message;
 use crate::atlassian::content_patch::{
     parse_fragment, plan_patch, recheck_patch, send_patch, PatchChecks, PatchPlan, PatchProduct,
 };
+use crate::atlassian::inline_comment::OnDetach;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{print_new_warnings, print_write_warnings, read_input};
 use crate::utils::terminal::{self, safe_print, safe_println};
@@ -148,12 +149,26 @@ pub(crate) async fn run_patch(
         }
         // A comment may have been added, or the draft saved, while the
         // question waited.
-        let warnings = recheck_patch(api, &plan, checks).await?;
+        let warnings = recheck_patch(api, &plan, checks_after_asking(checks)).await?;
         print_new_warnings(&warnings, &plan.warnings);
     }
     let kept = send_patch(api, &plan).await?;
     safe_println!("{}", sent_patch_message(noun, &plan.id, kept));
     Ok(())
+}
+
+/// How to detach, from the refusal of a comment added while the question
+/// waited, which the edit has not taken in.
+const DETACH_AFTER_ASKING: &str = "pass --detach-comments. Running the patch again instead keeps \
+     a comment added while the question waited, if it is outside what the patch replaces";
+
+/// `checks` as they are repeated after a yes: refusing to detach a comment
+/// also says that running the patch again may keep it.
+fn checks_after_asking(mut checks: PatchChecks) -> PatchChecks {
+    if matches!(checks.on_detach, OnDetach::Refuse(Some(_))) {
+        checks.on_detach = OnDetach::Refuse(Some(DETACH_AFTER_ASKING));
+    }
+    checks
 }
 
 /// Says what became of the sent edit of the `noun` `id`: that it was updated,

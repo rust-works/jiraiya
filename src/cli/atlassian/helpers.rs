@@ -34,7 +34,7 @@ use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
     plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
-use crate::atlassian::recheck::recheck_write;
+use crate::atlassian::recheck::{check_write_of, reread_for_write};
 use crate::atlassian::warnings;
 use crate::cli::confirm::ask;
 
@@ -726,6 +726,13 @@ fn page_body_warnings(markdown: &str) -> Vec<String> {
     warned.into_iter().chain(links).collect()
 }
 
+/// `adf`, the body of a page or blog post as it was read, to be sent back.
+fn body_as_read(adf: &serde_json::Value) -> Result<ValidatedAdfDocument> {
+    Ok(ValidatedAdfDocument::try_new(
+        serde_json::from_value(adf.clone()).context("Failed to parse ADF description")?,
+    )?)
+}
+
 /// Writes the page document the editor returned, checked against `original`,
 /// the page the editor was given. Part of the edit is not applied when the
 /// plan declines it, or when what was typed is dropped by the conversion or
@@ -792,10 +799,8 @@ async fn apply_page_edit(
         safe_println!("{}", unchanged_edit_message(content_type, id));
         return Ok(Applied::Whole);
     }
-    let validated = match &original.body_adf {
-        Some(adf) if untouched => ValidatedAdfDocument::try_new(
-            serde_json::from_value(adf.clone()).context("Failed to parse ADF description")?,
-        )?,
+    let mut validated = match &original.body_adf {
+        Some(adf) if untouched => body_as_read(adf)?,
         _ => ValidatedAdfDocument::try_new_with_source(content.adf, content.source.as_deref())?,
     };
     // An edit has no flag to detach comments, unlink media or overwrite the
@@ -821,11 +826,17 @@ async fn apply_page_edit(
     )?;
     // The content is read now, as a comment may have been added, or the draft
     // saved, during the edit.
+    let current = reread_for_write(api, id, plan.base_version).await?;
+    // A body left as it was is sent as it is now, with the mark of any comment
+    // added since, which makes no version.
+    if let Some(adf) = current.body_adf.as_ref().filter(|_| untouched) {
+        validated = body_as_read(adf)?;
+    }
     plan.warnings.extend(
-        recheck_write(
+        check_write_of(
             api,
             id,
-            plan.base_version,
+            &current,
             &validated,
             OnDetach::Refuse(Some(hint)),
             OnEditorDraft::Refuse(Some(draft_hint)),
@@ -3539,18 +3550,25 @@ mod tests {
                 .render()
                 .unwrap();
             assert!(!shown.contains("annotation-id"), "{shown}");
-            // A change of the body, and of the title alone, which sends the
-            // body as it was read.
-            for (from, to) in [("The ", "Then "), ("title: Test Page", "title: Renamed")] {
-                let edited = replaced(&shown, &[(from, to)]);
-                let err = apply_page_edit("12345", &api, SITE, &original, &edited)
-                    .await
-                    .unwrap_err()
-                    .to_string();
-                assert!(err.contains("comment 101 on \"rollout plan\""), "{err}");
-                assert!(err.contains("--detach-comments"), "{err}");
-                assert!(!api.was_update_called());
-            }
+            let edited = replaced(&shown, &[("The ", "Then ")]);
+            let err = apply_page_edit("12345", &api, SITE, &original, &edited)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("comment 101 on \"rollout plan\""), "{err}");
+            assert!(err.contains("--detach-comments"), "{err}");
+            assert!(!api.was_update_called());
+
+            // A change of the title alone sends the body as it is now, which
+            // keeps the comment.
+            let renamed = replaced(&shown, &[("title: Test Page", "title: Renamed")]);
+            apply_page_edit("12345", &api, SITE, &original, &renamed)
+                .await
+                .unwrap();
+            assert_eq!(
+                api.update_body.lock().unwrap().as_ref(),
+                api.content.body_adf.as_ref()
+            );
         }
     }
 

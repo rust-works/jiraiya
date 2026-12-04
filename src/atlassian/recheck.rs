@@ -16,7 +16,7 @@
 use anyhow::Result;
 
 use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::api::{AtlassianApi, ContentMetadata};
+use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{PageStatus, VersionRestore};
 use crate::atlassian::editor_draft::{check_restore_draft, check_write_draft, OnEditorDraft};
@@ -24,12 +24,8 @@ use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_restore_anchors, check_write_anchors, OnDetach};
 
 /// Checks a write of `new_body` to the page or blog post `id` again, planned
-/// some time ago against version `based_on`: [`check_write_anchors`] and
-/// [`check_write_draft`], against the content as it is now.
-///
-/// As the update would answer, one trashed or archived since is not written,
-/// and content published since `based_on` is a version conflict, not a
-/// detached comment or an unpublished change.
+/// some time ago against version `based_on`: [`reread_for_write`], then
+/// [`check_write_of`] the content read.
 ///
 /// Returns the warnings to show with the write.
 pub async fn recheck_write(
@@ -40,6 +36,21 @@ pub async fn recheck_write(
     on_detach: OnDetach,
     on_draft: OnEditorDraft,
 ) -> Result<Vec<String>> {
+    let current = reread_for_write(api, id, based_on).await?;
+    check_write_of(api, id, &current, new_body, on_detach, on_draft).await
+}
+
+/// Reads the page or blog post `id` again for a write planned against version
+/// `based_on`.
+///
+/// As the update would answer, one trashed or archived since is not written,
+/// and content published since `based_on` is a version conflict, not a
+/// detached comment or an unpublished change.
+pub async fn reread_for_write(
+    api: &dyn AtlassianApi,
+    id: &str,
+    based_on: Option<u32>,
+) -> Result<ContentItem> {
     let current = api.get_content(id).await?;
     if let ContentMetadata::Confluence {
         content_type,
@@ -61,8 +72,23 @@ pub async fn recheck_write(
             }
         }
     }
-    let mut warnings = check_write_anchors(api, id, &current, new_body, on_detach).await?;
-    warnings.extend(check_write_draft(api, id, &current, on_draft).await?);
+    Ok(current)
+}
+
+/// [`check_write_anchors`] and [`check_write_draft`] of a write of `new_body`
+/// over `current`, the page or blog post `id` as [`reread_for_write`] read it.
+///
+/// Returns the warnings to show with the write.
+pub async fn check_write_of(
+    api: &dyn AtlassianApi,
+    id: &str,
+    current: &ContentItem,
+    new_body: &AdfDocument,
+    on_detach: OnDetach,
+    on_draft: OnEditorDraft,
+) -> Result<Vec<String>> {
+    let mut warnings = check_write_anchors(api, id, current, new_body, on_detach).await?;
+    warnings.extend(check_write_draft(api, id, current, on_draft).await?);
     Ok(warnings)
 }
 

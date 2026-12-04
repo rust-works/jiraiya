@@ -423,6 +423,14 @@ mod tests {
                 )),
                 "{message}"
             );
+            assert!(
+                message.ends_with(
+                    "To detach it anyway, pass --detach-comments. Running the patch again \
+                     instead keeps a comment added while the question waited, if it is outside \
+                     what the patch replaces"
+                ),
+                "{message}"
+            );
             assert_eq!((listings, updates), (1, 0));
 
             let (result, listings, updates) =

@@ -661,7 +661,8 @@ forms, compare the marks again after a `y`, with the body as it is then, and a
 comment added while the question waited refuses the change too, unless
 `--detach-comments` was given; a warning not shown before the question is shown
 then. `confluence edit` compares them when it applies your document, with the
-body as it is then rather than as the editor was given it. Confluence offers no
+body as it is then rather than as the editor was given it; an edit of the title
+alone sends that body, and so keeps the comment. Confluence offers no
 update conditional on comments, so one added between that read and the update
 is still detached.
 
