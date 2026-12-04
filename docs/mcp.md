@@ -742,9 +742,14 @@ each is a single request:
 - `confluence_comment_delete` deletes nothing when the call is cancelled while
   it reads the comment and its replies.
 
-jiraiya looks for the cancel just before it hands the request on to be sent.
-One that arrives later is too late, even if an expiring OAuth token is
-refreshed first.
+With an OAuth login, a request may first wait while an expiring token is
+refreshed. For these deletes, both requests of a delete with `purge: true` and
+the submit of `jira_bulk_delete`, jiraiya looks for the cancel again after that
+wait, so one that arrives during the refresh still stops them. The other checks
+for a cancel come only before the wait: a later request of another change made
+of several, or the submit of another bulk change, is still sent when the cancel
+arrives during a refresh. A cancel that arrives once a request is on its way is
+too late.
 
 Any other change to the site runs to its end, so that it is not left half made,
 with one limit that applies to every change: once the call is cancelled, no
