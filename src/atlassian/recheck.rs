@@ -12,9 +12,12 @@
 //! version, and a draft stays at version 1 however often it is saved, so no
 //! version conflict shows either.
 //!
+//! A permanent delete is checked the same way, as it cannot be undone: what it
+//! was asked about must still be what it deletes (rust-works/jiraiya#700).
+//!
 //! Confluence offers no update conditional on a draft or on inline comments,
-//! and no restore conditional on a version, so a change made between this read
-//! and the update is still not seen.
+//! and no restore or delete conditional on a version, so a change made between
+//! this read and the request is still not seen.
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -22,9 +25,11 @@ use serde_json::{json, Value};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::{same_document, same_draft_body};
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{
+    ensure_discardable, ConfluenceApi, ContentRemoval, RemovalSubject,
+};
 use crate::atlassian::confluence_types::{
-    ConfluenceContentType, PageStatus, PageUpdate, VersionRestore,
+    ConfluenceContentType, ContentParent, PageStatus, PageUpdate, VersionRestore,
 };
 use crate::atlassian::editor_draft::{check_restore_draft, check_write_draft, OnEditorDraft};
 use crate::atlassian::error::AtlassianError;
@@ -146,15 +151,7 @@ fn check_draft_as_read(
         .into());
     }
     let title = replaced.title && current.title != read.title;
-    let body = replaced.body && {
-        let empty = json!({"version": 1, "type": "doc", "content": []});
-        let or_empty = |body: &'_ Option<Value>| {
-            body.clone()
-                .filter(|body| !body.is_null())
-                .unwrap_or_else(|| empty.clone())
-        };
-        !same_draft_body(&or_empty(&read.body_adf), &or_empty(&current.body_adf), id)
-    };
+    let body = replaced.body && !same_draft_bodies(read, current);
     if let Some(changed) = what_changed(title.then_some(current.title.as_str()), body) {
         return Err(DraftMovedOn(format!(
             "Refusing to write draft {noun} {id}: {changed} changed since the write was planned, \
@@ -165,6 +162,23 @@ fn check_draft_as_read(
         .into());
     }
     Ok(())
+}
+
+/// Whether the draft `read` and `current`, the same draft read again, have
+/// the same body, as `same_draft_body` compares them. No body and an empty one
+/// are the same.
+fn same_draft_bodies(read: &ContentItem, current: &ContentItem) -> bool {
+    let empty = json!({"version": 1, "type": "doc", "content": []});
+    let or_empty = |body: &'_ Option<Value>| {
+        body.clone()
+            .filter(|body| !body.is_null())
+            .unwrap_or_else(|| empty.clone())
+    };
+    same_draft_body(
+        &or_empty(&read.body_adf),
+        &or_empty(&current.body_adf),
+        &read.id,
+    )
 }
 
 /// Which of a title, now `title` if it changed, and a body changed, as the
@@ -278,6 +292,147 @@ pub async fn recheck_trash_restore(
     Ok(now.unchecked.into_iter().collect())
 }
 
+/// A delete of a page or blog post, as it was when a question about it was
+/// asked. [`read_asked_removal`] makes one, and [`recheck_removal`] checks the
+/// content against it after the answer.
+#[derive(Debug, Clone)]
+pub struct AskedRemoval {
+    /// What the delete was asked to do.
+    pub removal: ContentRemoval,
+    /// The title the question names.
+    pub title: String,
+    version: Option<u32>,
+    /// A draft to be discarded, read with its body.
+    draft: Option<ContentItem>,
+}
+
+/// Reads what a question about `removal` of page or blog post `id`, read as
+/// `subject`, asks about.
+///
+/// A draft to be discarded is read again, with its body, and the question
+/// names it as that read found it. Nothing more is read for any other delete.
+pub async fn read_asked_removal(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    removal: ContentRemoval,
+    subject: &RemovalSubject,
+) -> Result<AskedRemoval> {
+    let draft = match removal {
+        ContentRemoval::Discard => Some(api.content(content_type).get_content(id).await?),
+        _ => None,
+    };
+    Ok(AskedRemoval {
+        removal,
+        title: draft.as_ref().map_or(&subject.title, |d| &d.title).clone(),
+        version: subject.version,
+        draft,
+    })
+}
+
+/// Checks `asked`, a delete of page or blog post `id` that a question was
+/// asked about, again after the answer. Returns the page or folder the content
+/// sits under now, which is not read on Server and Data Center.
+///
+/// The delete is planned again from the content's status, and refused when it
+/// would now do something else. A permanent one is also refused when what it
+/// would delete is no longer what was asked about (rust-works/jiraiya#700):
+/// for a purge, the version or title differs; for a discard, the title or
+/// body, as a draft stays at version 1 however often it is saved. A move to
+/// the trash can be undone, so an edit does not stop it.
+pub async fn recheck_removal(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    asked: &AskedRemoval,
+) -> Result<Option<ContentParent>> {
+    let discard = asked.removal == ContentRemoval::Discard;
+    let purge = matches!(
+        asked.removal,
+        ContentRemoval::TrashThenPurge | ContentRemoval::Purge
+    );
+    let now = api.removal_subject(content_type, id).await?;
+    let removal = ContentRemoval::plan(content_type, id, &now.status, purge, discard)?;
+    if removal != asked.removal {
+        anyhow::bail!(
+            "{} {id} changed while you were asked, so nothing was deleted: it would now be {}, \
+             not {}. Run the command again",
+            content_type.capitalized(),
+            removal.outcome(),
+            asked.removal.outcome()
+        );
+    }
+    if let Some(read) = &asked.draft {
+        check_discard_as_asked(api, content_type, read).await?;
+    } else if purge {
+        check_purge_as_asked(content_type, id, asked, &now)?;
+    }
+    Ok(now.parent)
+}
+
+/// Reads again the draft `read`, which a question about discarding it was
+/// asked about, and fails when it is no longer a draft, or its title or body
+/// has changed.
+async fn check_discard_as_asked(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    read: &ContentItem,
+) -> Result<()> {
+    let current = api.content(content_type).get_content(&read.id).await?;
+    if let ContentMetadata::Confluence {
+        status: Some(status),
+        ..
+    } = &current.metadata
+    {
+        ensure_discardable(content_type, &read.id, status)?;
+    }
+    let title = (current.title != read.title).then_some(current.title.as_str());
+    let body = !same_draft_bodies(read, &current);
+    if let Some(changed) = what_changed(title, body) {
+        anyhow::bail!(
+            "Draft {} {} was not discarded: {changed} changed while you were asked, and a \
+             discarded draft is deleted permanently. Nothing was deleted: look at the draft, \
+             then run the command again",
+            content_type.noun(),
+            read.id
+        );
+    }
+    Ok(())
+}
+
+/// Fails when page or blog post `id`, which a question about purging it was
+/// asked about as `asked`, is `now` at another version or under another title.
+fn check_purge_as_asked(
+    content_type: ConfluenceContentType,
+    id: &str,
+    asked: &AskedRemoval,
+    now: &RemovalSubject,
+) -> Result<()> {
+    let number =
+        |version: Option<u32>| version.map_or_else(|| "not given".to_string(), |v| v.to_string());
+    let mut changed = Vec::new();
+    if now.version != asked.version {
+        changed.push(format!(
+            "its version (now {}, not {})",
+            number(now.version),
+            number(asked.version)
+        ));
+    }
+    if now.title != asked.title {
+        changed.push(format!("its title (now {:?})", now.title));
+    }
+    if !changed.is_empty() {
+        anyhow::bail!(
+            "{} {id} was not deleted: {} changed while you were asked, and a purge cannot be \
+             undone. Nothing was deleted: look at the {}, then run the command again",
+            content_type.capitalized(),
+            changed.join(" and "),
+            content_type.noun()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -333,6 +488,55 @@ mod tests {
             "{err}"
         );
         assert_eq!(crate::test_support::draft_reads(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_draft_published_between_the_two_reads_is_not_discarded() {
+        let server = MockServer::start().await;
+        let body = crate::test_support::paragraph_body("Draft.");
+        let read = |status: &str| {
+            crate::test_support::content_answer("12345", "1", (status, 1), "Plan", &body)
+        };
+        // The read for the question, then the status read after it, then the
+        // read of the body, which finds it published.
+        for (status, times) in [("draft", 1), ("current", 1)] {
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .and(wiremock::matchers::query_param(
+                    "body-format",
+                    "atlas_doc_format",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(read(status)))
+                .up_to_n_times(times)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param_is_missing("body-format"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(read("draft")))
+            .mount(&server)
+            .await;
+        crate::test_support::mount_space_title_holders(&server, "1", json!([])).await;
+        let confluence = confluence(&server);
+        let page = ConfluenceContentType::Page;
+        let subject = confluence.removal_subject(page, "12345").await.unwrap();
+        let asked = read_asked_removal(
+            &confluence,
+            page,
+            "12345",
+            ContentRemoval::Discard,
+            &subject,
+        )
+        .await
+        .unwrap();
+
+        let err = recheck_removal(&confluence, page, "12345", &asked)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.starts_with("Page 12345 is published"), "{err}");
     }
 
     #[tokio::test]

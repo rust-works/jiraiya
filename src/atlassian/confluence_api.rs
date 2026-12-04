@@ -918,6 +918,8 @@ pub struct RemovalSubject {
     pub title: String,
     /// The status; `current` when Confluence does not say.
     pub status: String,
+    /// The version number, when Confluence says.
+    pub version: Option<u32>,
     /// The page or folder it sits under, which is not read on Server and Data
     /// Center.
     pub parent: Option<ContentParent>,
@@ -3463,23 +3465,19 @@ impl ConfluenceApi {
         Ok(())
     }
 
-    /// The title, status and parent of page or blog post `id`, read before
-    /// deleting it is confirmed. Its body is not read.
+    /// The title, status, version and parent of page or blog post `id`, read
+    /// before deleting it is confirmed, and again after. Its body is not read.
     ///
-    /// On Server and Data Center `GET /rest/api/content/{id}?status=any`
-    /// gives the title and status, and the parent is not read.
+    /// On Server and Data Center
+    /// `GET /rest/api/content/{id}?status=any&expand=version` gives all but
+    /// the parent, which is not read.
     pub async fn removal_subject(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<RemovalSubject> {
         if self.client.is_confluence_server_dc() {
-            let (title, status) = self.v1_removal_subject(content_type, id).await?;
-            return Ok(RemovalSubject {
-                title,
-                status,
-                parent: None,
-            });
+            return self.v1_removal_subject(content_type, id).await;
         }
         let response = self
             .client
@@ -3508,6 +3506,7 @@ impl ConfluenceApi {
         Ok(RemovalSubject {
             title: item.title.clone(),
             status: item.status.clone().unwrap_or_else(|| "current".to_string()),
+            version: item.version.as_ref().map(|version| version.number),
             parent: item.parent(),
         })
     }
