@@ -1254,7 +1254,9 @@ where that call would fail before writing. These read from the site:
 The other dry runs make no API calls. Without credentials, `confluence_create`,
 `confluence_write` and their blog post counterparts return the preview with a
 warning that only the input was checked. A create's dry run then does not check
-the document's `instance` against the site either.
+the document's `instance` against the site either. With credentials, a key or ID
+given as [another site's URL](#keys-and-ids-as-urls) fails these dry runs as it
+fails the call.
 
 ### `confirm: true`
 

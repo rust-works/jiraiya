@@ -965,6 +965,150 @@ mod tests {
         drop(guard);
     }
 
+    /// A dry run that can go on without the site fails, as the command would,
+    /// when a key or ID is given as another site's URL, and so does one that
+    /// reads nothing. Without credentials there is no site to compare, and it
+    /// previews as before (rust-works/jiraiya#720).
+    #[tokio::test]
+    async fn a_dry_run_refuses_another_sites_url() {
+        let site = wiremock::MockServer::start().await;
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let home = guard.set_credentials(&site.uri());
+        let file = |name: &str, text: &str| {
+            let path = home.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let body = file("body.md", "Body\n");
+        let adf = file("body.json", r#"{"type":"doc","version":1,"content":[]}"#);
+        let jira = file(
+            "issue.md",
+            &format!(
+                "---\ntype: jira\ninstance: {}\nkey: PROJ-1\nsummary: S\n---\n\nBody\n",
+                site.uri()
+            ),
+        );
+        let page = file(
+            "page.md",
+            &format!(
+                "---\ntype: confluence\ninstance: {}\ntitle: T\nspace_key: S\n---\n\nBody\n",
+                site.uri()
+            ),
+        );
+        let other = "https://other.atlassian.net";
+        let issue = format!("{other}/browse/PROJ-1");
+        let project = format!("{other}/browse/PROJ");
+        let space = format!("{other}/wiki/spaces/S");
+        let page_url = format!("{space}/pages/123/T");
+        let post_url = format!("{space}/blog/2026/01/31/123/T");
+        let account = "123456:00000000-0000-0000-0000-000000000001";
+
+        let commands: [&[&str]; 11] = [
+            &[
+                "jira",
+                "create",
+                "--project",
+                &project,
+                "--summary",
+                "S",
+                &body,
+            ],
+            &["jira", "write", &issue, &jira],
+            &["jira", "write", &issue, "--format", "adf", &adf],
+            &[
+                "jira",
+                "write",
+                &issue,
+                "--no-content",
+                "--set-field",
+                "Labels=a",
+            ],
+            &[
+                "jira",
+                "write",
+                &issue,
+                "--no-content",
+                "--assignee",
+                account,
+            ],
+            &[
+                "jira",
+                "write",
+                &issue,
+                "--no-content",
+                "--reporter",
+                account,
+            ],
+            &[
+                "confluence",
+                "create",
+                "--space",
+                &space,
+                "--title",
+                "T",
+                &body,
+            ],
+            &[
+                "confluence",
+                "create",
+                "--space",
+                "S",
+                "--parent",
+                &page_url,
+                "--title",
+                "T",
+                &body,
+            ],
+            &[
+                "confluence",
+                "blog",
+                "create",
+                "--space",
+                &space,
+                "--title",
+                "T",
+                &body,
+            ],
+            &["confluence", "write", &page_url, &page],
+            &[
+                "confluence",
+                "blog",
+                "write",
+                &post_url,
+                "--format",
+                "adf",
+                &adf,
+            ],
+        ];
+        for command in commands {
+            let args: Vec<&str> = std::iter::once("jiraiya")
+                .chain(command.iter().copied())
+                .chain(["--dry-run"])
+                .collect();
+            let msg = format!("{:#}", run(&args).await.unwrap_err());
+            assert!(msg.contains("nothing was sent"), "{command:?}: {msg}");
+        }
+        assert!(site.received_requests().await.unwrap().is_empty());
+
+        for variable in [
+            "ATLASSIAN_INSTANCE_URL",
+            "ATLASSIAN_EMAIL",
+            "ATLASSIAN_API_TOKEN",
+        ] {
+            std::env::remove_var(variable);
+        }
+        for command in commands {
+            let args: Vec<&str> = std::iter::once("jiraiya")
+                .chain(command.iter().copied())
+                .chain(["--dry-run"])
+                .collect();
+            run(&args)
+                .await
+                .unwrap_or_else(|e| panic!("{command:?}: {e:#}"));
+        }
+        drop(guard);
+    }
+
     /// A comma in a pasted URL's query adds no item to a list: every
     /// comma-separated argument that takes URLs refuses it
     /// (rust-works/jiraiya#721).

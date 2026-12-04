@@ -15,7 +15,8 @@
 //! call's `instance`), so each resolved URL is kept for the call by
 //! [`with_pasted_urls`], and [`crate::atlassian::auth::load_credentials`]
 //! refuses the call with [`check_pasted_urls`] before any request when one is
-//! for another site. The comparison is the one rust-works/jiraiya#154 and
+//! for another site. A dry run that can go on without the site does not go on
+//! past that refusal ([`offline_reason`], rust-works/jiraiya#720). The comparison is the one rust-works/jiraiya#154 and
 //! rust-works/jiraiya#399 make: the whole origin, plus a Server/Data Center
 //! context path.
 //!
@@ -488,6 +489,7 @@ impl fmt::Display for Origin<'_> {
 /// # Errors
 ///
 /// When `url` is on another site; nothing has been sent at that point.
+/// [`offline_reason`] knows this refusal from other errors.
 pub fn check_site(url: &Url, instance_url: &str) -> Result<()> {
     let Ok(instance) = Url::parse(instance_url) else {
         bail!("the instance URL `{instance_url}` is not a valid URL");
@@ -507,11 +509,32 @@ pub fn check_site(url: &Url, instance_url: &str) -> Result<()> {
     } else {
         format!("is on {}, not on", Origin(url))
     };
-    bail!(
+    Err(OtherSite(format!(
         "`{url}` {place} {instance_url}, the site this request goes to; nothing was sent. \
          Choose that site with --instance (an MCP tool call's `instance`), or give the key or \
          ID of an item on this site"
-    )
+    ))
+    .into())
+}
+
+/// [`check_site`]'s refusal of a URL on another site.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct OtherSite(String);
+
+/// Why a dry run that can go on without the site is doing so: `err`, the
+/// failure to get a client for it.
+///
+/// # Errors
+///
+/// `err` itself when it is [`check_site`]'s refusal: the command would meet it
+/// too, so its dry run fails with it (rust-works/jiraiya#720).
+pub fn offline_reason(err: anyhow::Error) -> Result<anyhow::Error> {
+    if err.is::<OtherSite>() {
+        Err(err)
+    } else {
+        Ok(err)
+    }
 }
 
 tokio::task_local! {
@@ -544,6 +567,26 @@ pub fn check_pasted_urls(instance_url: &str) -> Result<()> {
         .unwrap_or(Ok(()))
 }
 
+/// Checks the site of the URLs [`with_pasted_urls`] holds for a dry run that
+/// reads nothing from it.
+///
+/// `load` gets a client, which checks them, and is called only when there are
+/// URLs to check. It sends nothing.
+///
+/// # Errors
+///
+/// A URL on another site than the client's. Any other failure of `load` is
+/// left alone, as the dry run needs no client.
+pub fn check_unread_pasted_urls<T>(load: impl FnOnce() -> Result<T>) -> Result<()> {
+    if PASTED_URLS.try_with(Vec::is_empty).unwrap_or(true) {
+        return Ok(());
+    }
+    match load() {
+        Ok(_) => Ok(()),
+        Err(err) => offline_reason(err).map(|_| ()),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -557,6 +600,33 @@ mod tests {
 
     fn error(kind: RefKind, input: &str) -> String {
         format!("{:#}", resolve(kind, input).unwrap_err())
+    }
+
+    #[test]
+    fn a_dry_run_goes_on_past_any_failure_but_another_sites_url() {
+        let refusal = check_site(&url("https://other.atlassian.net/browse/PROJ-1"), SITE)
+            .unwrap_err()
+            .context("loading credentials");
+        assert!(offline_reason(refusal).is_err());
+        let other = offline_reason(anyhow::anyhow!("no credentials")).unwrap();
+        assert_eq!(other.to_string(), "no credentials");
+    }
+
+    #[tokio::test]
+    async fn a_client_is_got_for_a_dry_run_reading_nothing_only_to_check_urls() {
+        let unasked = || -> Result<()> { panic!("no URL to check") };
+        check_unread_pasted_urls(unasked).unwrap();
+        with_pasted_urls(Vec::new(), async { check_unread_pasted_urls(unasked) })
+            .await
+            .unwrap();
+        let urls = vec![url("https://other.atlassian.net/browse/PROJ-1")];
+        with_pasted_urls(urls, async {
+            check_unread_pasted_urls(|| Ok(())).unwrap();
+            check_unread_pasted_urls(|| -> Result<()> { bail!("no credentials") }).unwrap();
+            let refused = check_unread_pasted_urls(|| check_pasted_urls(SITE)).unwrap_err();
+            assert!(refused.to_string().contains("nothing was sent"));
+        })
+        .await;
     }
 
     /// The tiny link code Confluence makes for `id`.

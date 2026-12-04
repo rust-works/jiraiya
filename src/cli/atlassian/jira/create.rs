@@ -16,6 +16,7 @@ use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::jira_create_check::check_create;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
+use crate::atlassian::pasted_url::offline_reason;
 use crate::atlassian::section_view::refuse_view;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
@@ -254,6 +255,7 @@ where
         }
         // The rest of the input can still be checked offline.
         Err(err) => {
+            let err = offline_reason(err)?;
             let mut unchecked = vec!["the issue type", "the parent", "required fields"];
             if lookup {
                 unchecked.extend(["the priority", "assignee", "reporter", "custom fields"]);

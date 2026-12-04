@@ -14,6 +14,7 @@ use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnkno
 use crate::atlassian::confluence_template::parse_variables;
 use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
 use crate::atlassian::create::{resolve_confluence_create, DocumentSite};
+use crate::atlassian::pasted_url::offline_reason;
 use crate::atlassian::section_view::refuse_view;
 use crate::atlassian::warnings;
 use crate::cli::atlassian::format::ContentFormat;
@@ -391,6 +392,7 @@ where
         }
         // The input can still be checked offline.
         Err(err) => {
+            let err = offline_reason(err)?;
             safe_eprintln!("warning: the site was not read ({err:#}); checking the input alone");
             None
         }

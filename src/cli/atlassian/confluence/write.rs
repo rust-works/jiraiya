@@ -16,6 +16,7 @@ use crate::atlassian::confluence_write::{
 };
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
+use crate::atlassian::pasted_url::offline_reason;
 use crate::atlassian::recheck::recheck_write;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
@@ -287,6 +288,7 @@ impl WriteCommand {
             // A dry run stays usable as an offline check of the document; it
             // just cannot say how the page would change.
             Err(err) => {
+                let err = offline_reason(err)?;
                 safe_eprintln!(
                     "warning: the {content_type} was not read ({err:#}); checking the input alone"
                 );
