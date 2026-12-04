@@ -49,6 +49,16 @@ pub struct JiraCloneParams {
     /// Clone each sub-task under the clone.
     #[serde(default)]
     pub with_subtasks: bool,
+    /// The type of the sub-tasks' clones: a sub-task type of the project the
+    /// clone goes to (default: each original's, or the project's only
+    /// sub-task type where it has none of that name). Needs `with_subtasks`.
+    #[serde(default)]
+    pub subtask_type: Option<String>,
+    /// Fields set on each sub-task's clone over the copied values, as
+    /// `custom_fields` are on the clone. The parent, project and type cannot
+    /// be set this way. Needs `with_subtasks`.
+    #[serde(default)]
+    pub subtask_custom_fields: Option<BTreeMap<String, serde_json::Value>>,
     /// Copy each issue link to the clone.
     #[serde(default)]
     pub with_links: bool,
@@ -63,23 +73,30 @@ pub struct JiraCloneParams {
 impl JiraCloneParams {
     /// The clone options the parameters give.
     fn options(&self) -> Result<CloneOptions> {
-        let set_fields = self
-            .custom_fields
-            .iter()
-            .flatten()
-            .map(|(name, value)| Ok((name.clone(), serde_norway::to_value(value)?)))
-            .collect::<Result<_>>()?; // patchcov: coverage ignore-line reason="a JSON value always converts to YAML"
         Ok(CloneOptions {
             summary: self.summary.clone(),
             summary_prefix: self.summary_prefix.clone(),
             project: self.project.clone(),
             issue_type: self.issue_type.clone(),
-            set_fields,
+            set_fields: set_fields(self.custom_fields.as_ref())?,
             with_subtasks: self.with_subtasks,
+            subtask_type: self.subtask_type.clone(),
+            subtask_fields: set_fields(self.subtask_custom_fields.as_ref())?,
             with_links: self.with_links,
             with_attachments: self.with_attachments,
         })
     }
+}
+
+/// The `NAME=VALUE` fields of `custom_fields` or `subtask_custom_fields`.
+fn set_fields(
+    fields: Option<&BTreeMap<String, serde_json::Value>>,
+) -> Result<Vec<(String, serde_norway::Value)>> {
+    fields
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| Ok((name.clone(), serde_norway::to_value(value)?)))
+        .collect() // patchcov: coverage ignore-line reason="a JSON value always converts to YAML"
 }
 
 /// Plans the clone and returns the dry run's preview or, having cloned, the
@@ -118,13 +135,16 @@ impl JiraiyaServer {
                        what it is; `custom_fields` sets fields over the copied values (`null` \
                        clears one, on the sub-tasks' clones too). The clone is linked to the \
                        original with a `Cloners` link. `with_subtasks` clones each sub-task \
-                       under the clone, `with_links` makes each issue link but `Cloners` ones \
+                       under the clone, of the type `subtask_type` names (default: the \
+                       original's, or the project's only sub-task type where it has none of \
+                       that name, which is warned of), with `subtask_custom_fields` set on \
+                       each, `with_links` makes each issue link but `Cloners` ones \
                        again with the clone in the original's place (a link between two issues \
                        being cloned joins their clones), `with_attachments` copies each \
                        attachment. Comments, worklogs, history, watchers, votes and remote links \
                        are never copied. Everything is checked first, types, parents and required fields too (an \
                        empty required field stops the clone; `custom_fields` gives the \
-                       sub-tasks' clones no value): a \
+                       sub-tasks' clones no value, `subtask_custom_fields` does): a \
                        clone that would be a sub-task or an epic cannot take `with_subtasks`, \
                        and a sub-task needs a standard parent in its project (set or remove the \
                        copied one with `custom_fields` `parent`). A failure after the clone \
@@ -181,6 +201,8 @@ mod tests {
             "issue_type": "Bug",
             "custom_fields": {"Story Points": 3, "Fix versions": null},
             "with_subtasks": true,
+            "subtask_type": "Sub-task",
+            "subtask_custom_fields": {"Team": "Red"},
             "with_links": true,
             "with_attachments": true
         }))
@@ -198,13 +220,18 @@ mod tests {
             ]
         );
         assert!(options.with_subtasks && options.with_links && options.with_attachments);
+        assert_eq!(options.subtask_type.as_deref(), Some("Sub-task"));
+        assert_eq!(
+            options.subtask_fields,
+            vec![("Team".to_string(), "Red".into())]
+        );
     }
 
     #[test]
     fn only_the_key_is_required() {
         let params = params(serde_json::json!({"key": "PROJ-1"}));
         let options = params.options().unwrap();
-        assert!(options.set_fields.is_empty());
+        assert!(options.set_fields.is_empty() && options.subtask_fields.is_empty());
         assert!(!params.dry_run && !options.with_subtasks);
     }
 

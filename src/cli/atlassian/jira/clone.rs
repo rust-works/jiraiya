@@ -25,8 +25,14 @@ WHAT IS COPIED:
   place (but for the original's own Cloners links), and --with-attachments
   copies each attachment. They apply to the
   sub-tasks' clones too. --set-field applies to the clone only, but a field it
-  clears is left out of the sub-tasks' clones too. A link between two issues
-  being cloned joins their clones.
+  clears is left out of the sub-tasks' clones too; --subtask-field sets a field
+  on each sub-task's clone. A link between two issues being cloned joins their
+  clones.
+
+  A sub-task's clone keeps its type where the project has a sub-task type of
+  that name; otherwise it takes the project's only sub-task type, with a
+  warning, and with more than one the clone is refused until --subtask-type
+  names one.
 
   Comments, worklogs, history, watchers, votes and remote links are never
   copied.
@@ -36,8 +42,8 @@ WHAT IS COPIED:
   take --with-subtasks; a sub-task cloned as a standard issue must drop the
   parent it keeps (--set-field parent=); a sub-task cloned into another project
   needs a parent there (--set-field parent=<KEY>); and a required field a clone
-  would leave empty stops it (--set-field gives it to the clone, but not to the
-  sub-tasks' clones). A failure after the clone is created (a link, an
+  would leave empty stops it (--set-field gives it to the clone, --subtask-field
+  to the sub-tasks' clones). A failure after the clone is created (a link, an
   attachment, a sub-task) does not stop the rest: it is listed under `failed:`
   and the command exits non-zero.";
 
@@ -79,6 +85,22 @@ pub struct CloneCommand {
     #[arg(long)]
     pub with_subtasks: bool,
 
+    /// The type of the sub-tasks' clones: a sub-task type of the project the
+    /// clone goes to (default: each original's, or the project's only
+    /// sub-task type where it has none of that name).
+    #[arg(long = "subtask-type", value_name = "TYPE", requires = "with_subtasks")]
+    pub subtask_type: Option<String>,
+
+    /// Set a field on each sub-task's clone, over the copied value, as
+    /// --set-field does on the clone. Repeatable. An empty VALUE clears the
+    /// field. The parent, project and type cannot be set this way.
+    #[arg(
+        long = "subtask-field",
+        value_name = "NAME=VALUE",
+        requires = "with_subtasks"
+    )]
+    pub subtask_fields: Vec<String>,
+
     /// Copy each issue link to the clone.
     #[arg(long)]
     pub with_links: bool,
@@ -114,6 +136,10 @@ impl CloneCommand {
             issue_type: self.r#type.clone(),
             set_fields: parse_set_fields(&self.set_fields)?.into_iter().collect(),
             with_subtasks: self.with_subtasks,
+            subtask_type: self.subtask_type.clone(),
+            subtask_fields: parse_set_fields(&self.subtask_fields)?
+                .into_iter()
+                .collect(),
             with_links: self.with_links,
             with_attachments: self.with_attachments,
         })
@@ -210,6 +236,29 @@ mod tests {
             vec![("Story Points".to_string(), "3".into())]
         );
         assert!(options.with_subtasks && options.with_links && options.with_attachments);
+    }
+
+    #[test]
+    fn the_subtask_flags_give_the_options_and_need_the_subtasks() {
+        let cmd = parse(&[
+            "PROJ-1",
+            "--with-subtasks",
+            "--subtask-type",
+            "Sub-task",
+            "--subtask-field",
+            "Team=Red",
+        ])
+        .unwrap();
+        let options = cmd.options().unwrap();
+        assert_eq!(options.subtask_type.as_deref(), Some("Sub-task"));
+        assert_eq!(
+            options.subtask_fields,
+            vec![("Team".to_string(), "Red".into())]
+        );
+        assert!(parse(&["PROJ-1", "--subtask-type", "Sub-task"]).is_err());
+        assert!(parse(&["PROJ-1", "--subtask-field", "Team=Red"]).is_err());
+        let cmd = parse(&["PROJ-1", "--with-subtasks", "--subtask-field", "Team"]).unwrap();
+        assert!(cmd.options().is_err());
     }
 
     #[test]
