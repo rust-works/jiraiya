@@ -2558,9 +2558,10 @@ jiraiya confluence comment reopen 555
   A footer reply that moves keeps its own replies under it. In `comment list`
   and `comment replies`, each moved reply shows the time of the delete as its
   `created` time. The inline ones no longer belong to one thread, even if the
-  thread was resolved, and `comment audit` lists them as `MARK LOST`. An inline
-  reply has no replies of its own. On Server and Data Center, what happens to
-  replies is not known: they may be deleted too, or left outside the thread.
+  thread was resolved; `comment audit` lists them as `UNANCHORED`, and `comment
+  reanchor` refuses them. An inline reply has no replies of its own. On Server
+  and Data Center, what happens to replies is not known: they may be deleted
+  too, or left outside the thread.
 - Cloud would delete a comment named with the wrong `--kind`; jiraiya reads it
   first and refuses.
 - `add-inline` anchors to exact text on the page. If the text appears more than
