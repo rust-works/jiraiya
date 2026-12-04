@@ -666,9 +666,8 @@ pub async fn plan_create_fields(
                 client,
                 assignee,
                 &AssignableScope::Projects(vec![create.project.clone()]),
-                "Give their display name or email in `assignee:`, or remove the line and assign \
-                 the new issue with `jira write --assignee <account ID>` (the `assignee` \
-                 parameter of `jira_write`)",
+                "Give their account ID instead, in `assignee_account_id:` (`jira user search`, \
+                 MCP `jira_user_search`, finds it)",
             )
             .await?;
             plan.fields.insert(
@@ -2642,10 +2641,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_names_how_to_assign_when_no_user_matches() {
-        let error = plan("assignee: Bob\n", &[]).await.unwrap_err().to_string();
-        assert!(error.contains("matches 0 active users"), "{error}");
-        assert!(error.contains("the new issue"), "{error}");
+    async fn plan_points_to_the_account_id_when_an_email_is_not_shown() {
+        // The search finds a user by the address but shows no email for them.
+        let error = plan("assignee: alice@example.com\n", &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "assignee `alice@example.com` matches 0 active users who can be assigned issues \
+             in PROJ, so it cannot be applied; `jira user assignable --project PROJ` \
+             (`jira_user_assignable`) lists them. Give their account ID instead, in \
+             `assignee_account_id:` (`jira user search`, MCP `jira_user_search`, finds it): \
+             a display name or email must match in full, and an email only matches where Jira \
+             shows it to you"
+        );
     }
 
     // ── the parent (issue #182) ───────────────────────────────────────

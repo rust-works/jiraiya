@@ -96,11 +96,9 @@ impl JiraAssignment {
 }
 
 /// What to do when a name or email matches no single user who can be
-/// assigned the issue. Jira hides some email addresses, and one it hides
-/// cannot be matched, so the account ID is what always works.
-const OTHERWISE: &str = "Give their account ID instead (`jira user search`, MCP \
-     `jira_user_search`, finds it): a display name or email must match in full, and an email \
-     only matches where Jira shows it to you";
+/// assigned the issue.
+const OTHERWISE: &str =
+    "Give their account ID instead (`jira user search`, MCP `jira_user_search`, finds it)";
 
 impl AtlassianClient {
     /// Resolves `who` (a display name, email, account ID, `me`, `none` or
@@ -347,7 +345,8 @@ mod tests {
             format!(
                 "assignee `Sam` matches 2 active users who can be assigned PROJ-1, so it cannot \
                  be applied. The matches: Sam <sam@example.com> (account ID sam-1); sam \
-                 (account ID sam-2). {OTHERWISE}"
+                 (account ID sam-2). {OTHERWISE}: a display name or email must match in full, \
+                 and an email only matches where Jira shows it to you"
             )
         );
         let requests = server.received_requests().await.unwrap();
