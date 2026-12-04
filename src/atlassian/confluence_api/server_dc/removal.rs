@@ -13,7 +13,9 @@ use serde::Deserialize;
 
 use super::ensure_type;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_api::{is_not_found, ConfluenceApi, ContentRemoval};
+use crate::atlassian::confluence_api::{
+    ensure_removal_not_stopped, is_not_found, ConfluenceApi, ContentRemoval,
+};
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 
 /// The v1 query that purges trashed content.
@@ -83,7 +85,8 @@ impl ConfluenceApi {
     /// Sends the v1 `DELETE` requests of `removal` for content `id`, which
     /// `what` names in errors, in order. Only a purge follows another
     /// request, the move to the trash, so its failure says the content was
-    /// left in the trash.
+    /// left in the trash. A cancelled call sends no purge after that move
+    /// ([`ensure_removal_not_stopped`]).
     pub(in crate::atlassian::confluence_api) async fn v1_remove(
         &self,
         id: &str,
@@ -92,6 +95,7 @@ impl ConfluenceApi {
     ) -> Result<()> {
         let url = self.content_url(id)?;
         for (i, query) in v1_queries(removal).iter().enumerate() {
+            ensure_removal_not_stopped(removal, i, what, id, None)?;
             let url = match query {
                 Some(query) => format!("{url}?{query}"),
                 None => url.clone(),
@@ -170,6 +174,7 @@ impl ConfluenceApi {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use serde_json::{json, Value};
+    use tokio_util::sync::CancellationToken;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -178,6 +183,8 @@ mod tests {
     use crate::atlassian::confluence_api::ContentRemoval::{Discard, Purge, Trash, TrashThenPurge};
     use crate::atlassian::confluence_api::{OnReplies, RemovalSubject};
     use crate::atlassian::confluence_types::ConfluenceContentType::{BlogPost, Page};
+    use crate::atlassian::interrupt::test_support::{cancelled, CancelOnRequest};
+    use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
 
     /// Answers `GET {CONTEXT}/rest/api/content/{id}` with `body`.
     async fn content(server: &MockServer, id: &str, body: Value) {
@@ -278,6 +285,40 @@ mod tests {
             assert!(error.contains(expected), "{error}");
         }
         assert!(sent(&server).await.iter().all(|r| r.starts_with("GET ")));
+    }
+
+    /// rust-works/jiraiya#625: a cancel that arrives during the move to the
+    /// trash stops the purge, and one that came before stops both.
+    #[tokio::test]
+    async fn a_cancelled_removal_does_not_purge_after_the_move_to_the_trash() {
+        let server = MockServer::start().await;
+        let token = CancellationToken::new();
+        Mock::given(method("DELETE"))
+            .respond_with(CancelOnRequest {
+                token: token.clone(),
+                response: ResponseTemplate::new(204),
+            })
+            .mount(&server)
+            .await;
+        let api = pat(&server);
+        for (token, expected) in [
+            (
+                token,
+                "The request was cancelled, so jiraiya sent no further request: Attachment att7 \
+                 was moved to the trash and not purged",
+            ),
+            (cancelled(), NOTHING_SUBMITTED),
+        ] {
+            let error =
+                interrupt::scope(token, api.v1_remove("att7", "Attachment", TrashThenPurge))
+                    .await
+                    .unwrap_err();
+            assert_eq!(error.downcast::<Cancelled>().unwrap().0, expected);
+        }
+        assert_eq!(
+            sent(&server).await,
+            ["DELETE /confluence/rest/api/content/att7"]
+        );
     }
 
     #[tokio::test]

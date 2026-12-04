@@ -2514,12 +2514,14 @@ pub async fn delete_attachment_result(
         );
     }
     api.delete_attachment(attachment_id, purge).await?;
+    let message = format!(
+        "Deleted attachment {attachment_id}{}.",
+        if purge { " (purged)" } else { "" }
+    );
+    TaskCall::current().record(message.clone());
     let result = MutationResult {
         ok: true,
-        message: format!(
-            "Deleted attachment {attachment_id}{}.",
-            if purge { " (purged)" } else { "" }
-        ),
+        message,
         id: attachment_id,
         labels: &[],
     };
@@ -2917,7 +2919,9 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceDeleteParams>,
     ) -> Result<CallToolResult, McpError> {
-        let text = run_confluence_delete(&params).await.map_err(tool_error)?;
+        let text = run_confluence_delete(&params)
+            .await
+            .map_err(tool_error_or_cancelled)?;
         Ok(change_result(params.dry_run, text))
     }
 
@@ -4460,7 +4464,7 @@ impl JiraiyaServer {
             params.confirm,
         )
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -5458,13 +5462,17 @@ async fn delete_or_discard_with(
         .await?;
     api.send_removal(content_type, id, removal, parent.as_ref())
         .await?;
-    if draft {
-        return Ok(format!("Discarded {} {id}", content_type.draft_noun()));
-    }
-    let note = former_parent_note(removal, parent.as_ref())
-        .map(|note| format!(". {note}"))
-        .unwrap_or_default();
-    Ok(format!("Deleted {content_type} {id}{note}"))
+    let done = if draft {
+        format!("Discarded {} {id}", content_type.draft_noun())
+    } else {
+        let note = former_parent_note(removal, parent.as_ref())
+            .map(|note| format!(". {note}"))
+            .unwrap_or_default();
+        format!("Deleted {content_type} {id}{note}")
+    };
+    // For a call cancelled during the last request (rust-works/jiraiya#625).
+    TaskCall::current().record(done.clone());
+    Ok(done)
 }
 
 /// `/wiki/api/v2/{pages|blogposts}/{id}`, the path an update of a
