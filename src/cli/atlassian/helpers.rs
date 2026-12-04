@@ -836,6 +836,16 @@ async fn apply_page_edit(
     // added since, which makes no version.
     if let Some(adf) = current.body_adf.as_ref().filter(|_| untouched) {
         validated = body_as_read(adf)?;
+        // It may hold media that the body the editor was given did not.
+        check_unknown_media(
+            &validated,
+            BodyWrite::Document,
+            content_type,
+            id,
+            OnUnknownMedia::Refuse(Some(
+                "quit, read it again, and write what you read with `--unlink-media`",
+            )),
+        )?;
     }
     plan.warnings.extend(
         check_write_of(
@@ -3651,6 +3661,34 @@ mod tests {
                 .unwrap();
             assert!(api.was_update_called());
         }
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_of_only_the_title_does_not_unlink_media_saved_during_the_edit() {
+        // The body read when the document is applied is the one sent.
+        const SITE: &str = "https://example.atlassian.net";
+        let api = MockApi::confluence_page(Some(serde_json::json!(
+            {"version": 1, "type": "doc", "content": [
+                {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                    {"type": "media", "attrs": {"type": "file", "id": "UNKNOWN_MEDIA_ID",
+                        "collection": ""}}]}]}
+        )));
+        let mut original = api.content.clone();
+        original.body_adf = Some(crate::test_support::paragraph_body("body"));
+        let shown = content_item_to_document(&original, SITE)
+            .unwrap()
+            .render()
+            .unwrap();
+        let renamed = replaced(&shown, &[("title: Test Page", "title: Renamed")]);
+        let err = apply_page_edit("12345", &api, SITE, &original, &renamed)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.ends_with("quit, read it again, and write what you read with `--unlink-media`"),
+            "{err}"
+        );
+        assert!(!api.was_update_called());
     }
 
     #[tokio::test]

@@ -158,9 +158,10 @@ fn check_draft_as_read(
     };
     if let Some(changed) = what_changed(title.then_some(current.title.as_str()), body) {
         return Err(DraftMovedOn(format!(
-            "Refusing to write draft {noun} {id}: {changed} changed since the write was planned. \
-             A draft stays at version 1 however often it is saved, so the write would replace \
-             what was saved. Nothing was written: look at the draft, then make the change again"
+            "Refusing to write draft {noun} {id}: {changed} changed since the write was planned, \
+             so the write was not planned on the draft as it is now. A draft stays at version 1 \
+             however often it is saved, so no version conflict shows this. Nothing was written: \
+             look at the draft, then make the change again"
         ))
         .into());
     }

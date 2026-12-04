@@ -507,9 +507,13 @@ read again before it can be written a second time. A write that makes none (see
 
 The update is also conditional on the version the write was planned against, so
 a version published between the check and the update (while a confirmation
-prompt or the `edit` editor is open, for instance) is rejected too. A draft
-stays at version 1 however often it is saved, and publishing it leaves it
-there, so its version shows neither. After a `y`, `write`, `patch` and
+prompt or the `edit` editor is open, for instance) is rejected too. `confluence
+comment reanchor` applies the same condition to the page or blog post it read.
+Without a `version` line, and for markdown or ADF input, only this last
+condition applies: the write replaces whatever version is current.
+
+A draft stays at version 1 however often it is saved, and publishing it leaves
+it there, so its version shows neither. After a `y`, `write`, `patch` and
 `publish`, and their `blog` forms, read a draft again, and refuse when it has
 been published or its title or body has changed since the question. `edit` and
 `blog edit` do the same after the editor, for the title or body the edit
@@ -518,10 +522,7 @@ change again. `publish` also looks its title up again, and a `restore` from the
 trash checks after its `y` that the content is still in the trash and its title
 still free. Confluence offers no update conditional on a draft, so a save
 between that read and the update is still replaced. With `--force`, and over
-MCP, nothing is asked and nothing is read again. `confluence comment
-reanchor` applies the same condition to the page or blog post it read. Without
-a `version` line, and for markdown or ADF input, only this last condition
-applies: the write replaces whatever version is current.
+MCP, nothing is asked and nothing is read again.
 
 `confluence restore --version` and `confluence blog restore --version` send no
 version, so Confluence would restore over content published since. After a `y`
