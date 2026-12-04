@@ -994,10 +994,11 @@ jiraiya jira write PROJ-123 --no-content --set-field "Fix versions=1.0,2.0"
 ```
 
 The list replaces the field's values; `[]`, `null` or an empty value empties it.
-A name the screen does not list is refused before anything is sent, as is a name
-two of them share and an empty element. When the screen lists none at all, only
-IDs are taken. An ID the screen does not list is checked against all the
-project's components or versions, as a
+A name the screen does not list is refused before anything is sent, unless an
+edit names an [archived version](#archived-versions) the issue holds there. A
+name two of them share is refused too, as is an empty element. When the screen
+lists none at all, only IDs are taken. An ID the screen does not list is checked
+against all the project's components or versions, as a
 [version picker](#setting-version-pickers)'s is.
 
 A document created in another project names that project's components and

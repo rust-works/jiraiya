@@ -1311,7 +1311,7 @@ pub(crate) async fn mount_project_values(server: &wiremock::MockServer) {
 
 /// Mocks what a bulk edit of Fix versions on `P-1` reads: the key, the fields
 /// the issue can be bulk edited in, and the versions it holds there, one of
-/// them the archived `0.9` (issue #754).
+/// them the archived `0.9` (rust-works/jiraiya#754).
 pub(crate) async fn mount_bulk_archived_holder(server: &wiremock::MockServer) {
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, ResponseTemplate};

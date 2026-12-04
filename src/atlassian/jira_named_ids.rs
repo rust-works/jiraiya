@@ -399,22 +399,33 @@ fn bulk_takes(edits: &serde_json::Value, actions: &[String]) -> Vec<(&'static st
 type Kept = BTreeMap<(&'static str, String), (String, Vec<String>)>;
 
 /// The archived versions the issues `keys` hold that `takes` would take out,
-/// were they not archived.
+/// were they not archived. Keys that name no issue Jira returns are warned of,
+/// as not checked.
 async fn kept_versions(
     client: &AtlassianClient,
     keys: &[String],
     takes: &[(&'static str, Takes)],
 ) -> Result<Kept> {
-    let fields: Vec<String> = takes.iter().map(|(id, _)| (*id).to_string()).collect();
+    // Edits written by hand can name a field twice; it is read once.
+    let fields: BTreeSet<&'static str> = takes.iter().map(|(field, _)| *field).collect();
+    let asked: Vec<String> = fields.iter().map(ToString::to_string).collect();
+    let read = client.read_current_issues(keys, &asked).await?;
+    if !read.missing.is_empty() {
+        warnings::report(format!(
+            "archived versions not checked: {} could not be read",
+            describe_keys(&read.missing)
+        ));
+    }
     let mut kept = Kept::new();
-    for mut issue in client.read_current_issues(keys, &fields).await?.issues {
-        for (field, takes) in takes {
+    for mut issue in read.issues {
+        for &field in &fields {
             let held: Option<Vec<HeldVersion>> = field_of(&mut issue, field)?;
-            for version in held
-                .into_iter()
-                .flatten()
-                .filter(|v| v.archived && takes.takes(&v.id))
-            {
+            for version in held.into_iter().flatten().filter(|v| {
+                v.archived
+                    && takes
+                        .iter()
+                        .any(|(of, takes)| *of == field && takes.takes(&v.id))
+            }) {
                 kept.entry((field, version.id))
                     .or_insert_with(|| (version.name, Vec::new()))
                     .1
@@ -998,7 +1009,7 @@ mod tests {
         }
     }
 
-    // ── bulk edits (issue #754) ───────────────────────────────
+    // ── bulk edits (rust-works/jiraiya#754) ───────────────────
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
@@ -1161,6 +1172,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_field_named_twice_is_checked_for_each_of_its_entries() {
+        let server = MockServer::start().await;
+        mount_bulk_holders(&server, &["fixVersions"]).await;
+
+        let edits = bulk(&[
+            version_edit("fixVersions", "REMOVE", &["11"]),
+            version_edit("fixVersions", "REMOVE", &["10"]),
+        ]);
+        let warned = bulk_warnings(&server, edits, &["fixVersions"]).await;
+
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("on 2 issues (P-1, P-2)"), "{warned:?}");
+    }
+
+    #[tokio::test]
+    async fn an_issue_jira_does_not_return_is_warned_of_as_not_checked() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ok(json!({"issues": [
+                {"id": "1", "key": "P-1", "fields": {"fixVersions": [
+                    {"id": "10", "name": "0.9", "archived": true}
+                ]}},
+                {"id": "3", "key": "P-3", "fields": {}}
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount(
+            &server,
+            "/rest/api/3/issue/P-2",
+            ResponseTemplate::new(404),
+            1,
+        )
+        .await;
+
+        let edits = bulk(&[version_edit("fixVersions", "REMOVE_ALL", &[])]);
+        let warned = bulk_warnings(&server, edits, &["fixVersions"]).await;
+
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        assert_eq!(
+            warned[0],
+            "archived versions not checked: P-2 could not be read"
+        );
+        assert!(warned[1].contains("on 1 issue (P-1)"), "{warned:?}");
+    }
+
+    #[tokio::test]
     async fn issues_a_bulk_edit_cannot_read_are_warned_of() {
         for response in [
             ResponseTemplate::new(403),
@@ -1189,7 +1248,7 @@ mod tests {
         }
     }
 
-    // ── naming a held archived version (issue #754) ───────────
+    // ── naming a held archived version (rust-works/jiraiya#754)
 
     fn scalars(yaml: &str) -> BTreeMap<String, serde_norway::Value> {
         serde_norway::from_str(yaml).unwrap()

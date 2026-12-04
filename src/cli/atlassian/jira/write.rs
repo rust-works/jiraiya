@@ -2669,7 +2669,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_write_names_an_archived_version_the_issue_holds() {
-        // Issue #754: the edit screen lists no archived version, from
+        // rust-works/jiraiya#754: the edit screen lists no archived version, from
         // `--set-field` and from a document.
         use wiremock::matchers::{body_json, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
