@@ -1,7 +1,9 @@
 //! What a bulk move does to the sub-tasks of the issues it selects, which the
 //! move's prompt and dry run say before anything is submitted
-//! (rust-works/jiraiya#659), and what they refuse of the selection and the
-//! parent a move names (rust-works/jiraiya#741).
+//! (rust-works/jiraiya#659).
+//!
+//! They also refuse a selection and a parent that Jira would
+//! (rust-works/jiraiya#741).
 //!
 //! Seen on a Cloud site:
 //!
@@ -2358,6 +2360,30 @@ pub(crate) mod tests {
                   those sub-tasks go to its initial status, whatever `--status-map` (MCP: \
                   `status_map`) says. `--subtask-status-map` (MCP: `subtask_status_map`) can \
                   choose another."
+                    .to_string()
+            ),
+            "{:?}",
+            found.notes
+        );
+    }
+
+    #[tokio::test]
+    async fn a_move_above_tasks_offers_no_status_map() {
+        // An epic cannot keep the sub-tasks, so nothing can be chosen for them.
+        let server = MockServer::start().await;
+        mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Review")])]).await;
+        mount_destination(&server, &[("5", "Sub-task", &["7"], json!([]))]).await;
+        mount_values(
+            &server,
+            vec![json!({"id": "1", "key": "P-2", "fields": {}})],
+        )
+        .await;
+        let types = types(&[("5", "Sub-task")]);
+        let found = plan(&server, &["P-1"], &types, "Epic", None).await.unwrap();
+        assert!(
+            found.notes.contains(
+                &"The \"Sub-task\" workflow of DEST lacks \"Review\" (P-2): that sub-task goes \
+                  to its initial status, whatever `--status-map` (MCP: `status_map`) says."
                     .to_string()
             ),
             "{:?}",
