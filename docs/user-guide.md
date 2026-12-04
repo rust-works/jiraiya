@@ -2457,7 +2457,10 @@ jiraiya confluence comment reopen 555
   by its own replies, and names the comment each reply answers. Listing a
   reply's own replies costs a request per reply, so the walk stops at
   `--limit`, and `--max-depth 1` lists direct replies only. Inline replies all
-  join the thread's first comment, so an inline thread has one level.
+  join the thread's first comment, so an inline thread has one level. A reply
+  deleted while the thread is being read does not fail the command: it is shown
+  with no replies of its own, or left out if it had been edited and who wrote it
+  could no longer be read. `list` leaves out such a comment too.
 - A footer reply to a reply nests under it, while an inline reply to a reply
   joins the thread's first comment. A reply to a resolved inline thread leaves
   it resolved; `reopen` reopens it. When the thread's first comment cannot be

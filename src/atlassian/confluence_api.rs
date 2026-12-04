@@ -4304,7 +4304,8 @@ impl ConfluenceApi {
     /// comment, so an inline thread is one listing.
     ///
     /// A comment of the other kind, or none, is an error rather than a thread
-    /// with no replies.
+    /// with no replies. A reply deleted after it was listed does not fail the
+    /// walk: it stays as it was listed, with no replies of its own.
     ///
     /// Returns the replies and whether there are more than `limit`.
     pub async fn get_comment_reply_tree(
@@ -4340,7 +4341,7 @@ impl ConfluenceApi {
                 let nested = match self.get_comment_replies(&id, kind).await {
                     Ok(nested) => nested,
                     // A reply deleted while the thread is read has no replies.
-                    Err(err) if is_not_found(&err) => Vec::new(),
+                    Err(err) if self.deleted_since_listed(&err, &id, kind).await => Vec::new(),
                     Err(err) => return Err(err),
                 };
                 pending.extend(nested.into_iter().rev().map(|r| (r, depth + 1)));
@@ -4350,6 +4351,8 @@ impl ConfluenceApi {
     }
 
     /// Shared paginated GET for the comments and replies endpoints.
+    ///
+    /// An edited comment deleted before its first version is read is left out.
     async fn fetch_comments_paginated(
         &self,
         url: String,
@@ -4369,8 +4372,12 @@ impl ConfluenceApi {
             let latest = c.version.unwrap_or_default();
             let version = latest.number;
             let (first, last_change) = if version.is_some_and(|number| number > 1) {
-                let first = self.get_first_comment_version(&c.id, kind).await?;
-                (first, Some(latest))
+                match self.get_first_comment_version(&c.id, kind).await {
+                    Ok(first) => (first, Some(latest)),
+                    // Who wrote a deleted comment, and when, cannot be read.
+                    Err(err) if self.deleted_since_listed(&err, &c.id, kind).await => continue,
+                    Err(err) => return Err(err),
+                }
             } else {
                 (latest, None)
             };
@@ -7923,32 +7930,209 @@ mod tests {
         assert!(!more);
     }
 
+    /// Mounts a `GET` of `route`, below `/wiki/api/v2/`, answering `status`
+    /// with `body`, and expected `expect` times.
+    async fn mount_v2_get(
+        server: &wiremock::MockServer,
+        route: &str,
+        status: u16,
+        body: serde_json::Value,
+        expect: u64,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!("/wiki/api/v2/{route}")))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+            .expect(expect)
+            .mount(server)
+            .await;
+    }
+
+    /// Cloud's answer to a listing of the replies of a comment that does not
+    /// exist, and to other mistakes.
+    fn invalid_input() -> serde_json::Value {
+        serde_json::json!({"errors": [{"status": 400, "title": "Invalid input"}]})
+    }
+
+    /// A reply that has been edited, so its first version is read.
+    fn edited(id: &str) -> serde_json::Value {
+        serde_json::json!({"id": id, "version": {"number": 2}})
+    }
+
     #[tokio::test]
     async fn get_comment_reply_tree_skips_a_reply_deleted_while_it_is_read() {
+        for status in [400, 404] {
+            let server = wiremock::MockServer::start().await;
+            mount_footer_children(
+                &server,
+                &[
+                    ("c1", serde_json::json!([{"id": "r1"}, {"id": "r2"}])),
+                    ("r2", serde_json::json!([])),
+                ],
+                1,
+            )
+            .await;
+            let route = "footer-comments/r1/children";
+            mount_v2_get(&server, route, status, invalid_input(), 1).await;
+            let gone = serde_json::json!({});
+            mount_v2_get(&server, "footer-comments/r1", 404, gone, 1).await;
+
+            let (replies, more) = mock_confluence_api(&server)
+                .get_comment_reply_tree("c1", CommentKind::Footer, 0, 0)
+                .await
+                .unwrap();
+            assert!(!more, "{status}");
+            assert_eq!(ids_and_parents(&replies), [("r1", "c1"), ("r2", "c1")]);
+        }
+    }
+
+    /// The rejection of a listing is reported when the reply is still there,
+    /// or when whether it is cannot be told.
+    #[tokio::test]
+    async fn get_comment_reply_tree_keeps_a_rejected_nested_listing_of_a_reply_not_gone() {
+        for (listing, read) in [(400, 200), (400, 400), (400, 403), (400, 500), (404, 200)] {
+            let server = wiremock::MockServer::start().await;
+            mount_footer_children(&server, &[("c1", serde_json::json!([{"id": "r1"}]))], 1).await;
+            let route = "footer-comments/r1/children";
+            mount_v2_get(&server, route, listing, invalid_input(), 1).await;
+            let body = serde_json::json!({"id": "r1"});
+            mount_v2_get(&server, "footer-comments/r1", read, body, 1).await;
+
+            let err = mock_confluence_api(&server)
+                .get_comment_reply_tree("c1", CommentKind::Footer, 0, 0)
+                .await
+                .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(&format!("HTTP {listing}")), "{read}: {err}");
+            assert!(err.contains("Invalid input"), "{read}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_comment_reply_tree_propagates_a_failed_nested_listing() {
         let server = wiremock::MockServer::start().await;
-        mount_footer_children(
-            &server,
-            &[
-                ("c1", serde_json::json!([{"id": "r1"}, {"id": "r2"}])),
-                ("r2", serde_json::json!([])),
-            ],
-            1,
-        )
-        .await;
+        mount_footer_children(&server, &[("c1", serde_json::json!([{"id": "r1"}]))], 1).await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
                 "/wiki/api/v2/footer-comments/r1/children",
             ))
-            .respond_with(wiremock::ResponseTemplate::new(404))
-            .expect(1)
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("upstream"))
             .mount(&server)
             .await;
+        // Only a 400 or a 404 can mean that the reply is gone.
+        mount_v2_get(&server, "footer-comments/r1", 404, serde_json::json!({}), 0).await;
 
-        let (replies, _) = mock_confluence_api(&server)
+        let err = mock_confluence_api(&server)
+            .get_comment_reply_tree("c1", CommentKind::Footer, 0, 0)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("500"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn get_comment_reply_tree_leaves_out_a_reply_deleted_before_its_first_version_is_read() {
+        // c1 ── r1 ── g1 (edited, then deleted)
+        //    │     └─ g2
+        //    ├─ r2 (edited, then deleted)
+        //    └─ r3
+        let server = wiremock::MockServer::start().await;
+        mount_footer_children(
+            &server,
+            &[
+                (
+                    "c1",
+                    serde_json::json!([{"id": "r1"}, edited("r2"), {"id": "r3"}]),
+                ),
+                ("r1", serde_json::json!([edited("g1"), {"id": "g2"}])),
+                ("g2", serde_json::json!([])),
+                ("r3", serde_json::json!([])),
+            ],
+            1,
+        )
+        .await;
+        for id in ["r2", "g1"] {
+            let gone = serde_json::json!({});
+            let version = format!("footer-comments/{id}/versions/1");
+            mount_v2_get(&server, &version, 404, gone.clone(), 1).await;
+            mount_v2_get(&server, &format!("footer-comments/{id}"), 404, gone, 1).await;
+        }
+
+        let (replies, more) = mock_confluence_api(&server)
             .get_comment_reply_tree("c1", CommentKind::Footer, 0, 0)
             .await
             .unwrap();
-        assert_eq!(ids_and_parents(&replies), [("r1", "c1"), ("r2", "c1")]);
+        assert!(!more);
+        assert_eq!(
+            ids_and_parents(&replies),
+            [("r1", "c1"), ("g2", "r1"), ("r3", "c1")]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_comment_reply_tree_lists_none_when_the_only_reply_is_deleted_while_read() {
+        let server = wiremock::MockServer::start().await;
+        mount_footer_children(&server, &[("c1", serde_json::json!([edited("r1")]))], 1).await;
+        let gone = serde_json::json!({});
+        let version = "footer-comments/r1/versions/1";
+        mount_v2_get(&server, version, 404, gone.clone(), 1).await;
+        mount_v2_get(&server, "footer-comments/r1", 404, gone, 1).await;
+        let comment = serde_json::json!({"id": "c1"});
+        mount_v2_get(&server, "footer-comments/c1", 200, comment, 1).await;
+
+        let (replies, more) = mock_confluence_api(&server)
+            .get_comment_reply_tree("c1", CommentKind::Footer, 0, 0)
+            .await
+            .unwrap();
+        assert!(replies.is_empty() && !more);
+    }
+
+    #[tokio::test]
+    async fn get_comment_reply_tree_keeps_a_failed_version_read_of_a_reply_not_gone() {
+        // The failure is of g1's version, and must not be taken to mean that
+        // r1, whose replies were being listed, is gone.
+        for (version, reads) in [(404, 1), (400, 1), (403, 0)] {
+            let server = wiremock::MockServer::start().await;
+            mount_footer_children(
+                &server,
+                &[
+                    ("c1", serde_json::json!([{"id": "r1"}])),
+                    ("r1", serde_json::json!([edited("g1")])),
+                ],
+                1,
+            )
+            .await;
+            let route = "footer-comments/g1/versions/1";
+            mount_v2_get(&server, route, version, invalid_input(), 1).await;
+            let g1 = serde_json::json!({"id": "g1"});
+            mount_v2_get(&server, "footer-comments/g1", 200, g1, reads).await;
+            // r1 is read to check on it only after a 400 or a 404.
+            let r1 = serde_json::json!({"id": "r1"});
+            mount_v2_get(&server, "footer-comments/r1", 200, r1, reads).await;
+
+            let err = mock_confluence_api(&server)
+                .get_comment_reply_tree("c1", CommentKind::Footer, 0, 0)
+                .await
+                .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(&format!("HTTP {version}")), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_page_comments_leaves_out_a_comment_deleted_before_its_first_version_is_read() {
+        let server = wiremock::MockServer::start().await;
+        let listing = serde_json::json!({"results": [edited("c1"), {"id": "c2"}]});
+        mount_v2_get(&server, "pages/12345/footer-comments", 200, listing, 1).await;
+        let gone = serde_json::json!({});
+        let version = "footer-comments/c1/versions/1";
+        mount_v2_get(&server, version, 404, gone.clone(), 1).await;
+        mount_v2_get(&server, "footer-comments/c1", 404, gone, 1).await;
+
+        let comments = mock_confluence_api(&server)
+            .get_page_comments("12345")
+            .await
+            .unwrap();
+        let ids: Vec<&str> = comments.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c2"]);
     }
 
     #[tokio::test]
@@ -7970,25 +8154,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids_and_parents(&replies), [("r1", "c1")]);
-    }
-
-    #[tokio::test]
-    async fn get_comment_reply_tree_propagates_a_failed_nested_listing() {
-        let server = wiremock::MockServer::start().await;
-        mount_footer_children(&server, &[("c1", serde_json::json!([{"id": "r1"}]))], 1).await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path(
-                "/wiki/api/v2/footer-comments/r1/children",
-            ))
-            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("upstream"))
-            .mount(&server)
-            .await;
-
-        let err = mock_confluence_api(&server)
-            .get_comment_reply_tree("c1", CommentKind::Footer, 0, 0)
-            .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("500"), "{err:#}");
     }
 
     #[test]

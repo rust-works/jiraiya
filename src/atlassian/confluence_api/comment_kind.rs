@@ -53,7 +53,7 @@ pub(super) fn holder(value: &Value) -> String {
 }
 
 /// Whether an API error is a rejected request, which the listing of a missing
-/// comment's replies is.
+/// comment's replies is, among other things.
 fn is_bad_request(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<AtlassianError>(),
@@ -181,6 +181,32 @@ impl ConfluenceApi {
             Err(err) => {
                 debug!(error = %err, "Could not read the comment that was not listed");
                 unlisted()
+            }
+        }
+    }
+
+    /// Whether `failed`, a request about the listed comment `comment_id`,
+    /// failed because the comment has since been deleted. Cloud answers 400
+    /// for the replies of a comment that does not exist, as it does for other
+    /// mistakes, and 404 for its versions (rust-works/jiraiya#573). Neither is
+    /// taken at its word: the comment is read, and only a 404 for that says it
+    /// is gone. When it can be read, or the read fails otherwise, `failed`
+    /// stands.
+    pub(super) async fn deleted_since_listed(
+        &self,
+        failed: &anyhow::Error,
+        comment_id: &str,
+        kind: CommentKind,
+    ) -> bool {
+        if !is_not_found(failed) && !is_bad_request(failed) {
+            return false;
+        }
+        match self.read_comment(comment_id, kind).await {
+            Ok(_) => false,
+            Err(err) if is_not_found(&err) => true,
+            Err(err) => {
+                debug!(error = %err, "Could not tell whether the comment was deleted");
+                false
             }
         }
     }
