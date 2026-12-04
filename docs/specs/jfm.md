@@ -1029,8 +1029,8 @@ it, or a clone, needs the field without that version
 does, the issue is read whenever it sets either field; if it cannot be read, the
 list is sent as written, with a warning. What Jira does with an archived version
 on a transition screen or in a multi-version picker has not been seen: it is
-sent as written. A bulk edit refuses an archived version for either field,
-even to remove it.
+sent as written, as are the raw `fields` of MCP `jira_write`. A bulk edit
+refuses an archived version for either field, even to remove it.
 
 ### Writing a JIRA Document Back
 
