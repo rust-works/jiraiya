@@ -7,13 +7,24 @@
 //! description that names it (`version 10001 (1.0)`), for the prompt and the
 //! dry run to show. A target Jira does not return fails with an error that
 //! says so, before anything is deleted.
+//!
+//! A question can wait for its answer, and these deletes cannot be undone, so
+//! after a `y` the target is read again and the delete refused when it is no
+//! longer what was asked about: [`DeleteTarget::recheck`] for most of them
+//! (rust-works/jiraiya#728), [`AtlassianClient::recheck_issue_delete`] for an
+//! issue and its sub-tasks (rust-works/jiraiya#727). Jira offers no
+//! conditional delete, so a change made between that read and the request is
+//! still not seen.
 
-use anyhow::Result;
-use serde_json::Value;
+use std::fmt;
 
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+
+use crate::atlassian::adf_compare::same_document;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::AtlassianError;
-use crate::atlassian::jira_types::{WorklogEstimate, WorklogWriteOptions};
+use crate::atlassian::jira_types::{JiraIssueSubtasks, WorklogEstimate, WorklogWriteOptions};
 use crate::atlassian::request_url::path_segment;
 use crate::utils::terminal;
 
@@ -50,6 +61,105 @@ pub fn capitalised(target: &str) -> String {
     })
 }
 
+/// How many changes a refusal names, and how many added sub-tasks, before it
+/// counts the rest.
+const NAMED_CHANGES: usize = 10;
+
+/// What a failure of the read made after an answer is given to say.
+pub(crate) const UNREAD_AFTER_ANSWER: &str =
+    "Nothing was deleted: the read made again after your answer failed";
+
+/// A target of a delete as read: what names it, and what must still be as it
+/// was when a question about it is answered.
+#[derive(Debug, Clone)]
+pub struct DeleteTarget {
+    /// `version 10001 (1.0)`.
+    pub name: String,
+    /// `version 10001`.
+    subject: String,
+    /// `version`.
+    noun: &'static str,
+    /// What is compared, each under the words a refusal names it by: what a
+    /// person writes into the item, the state it is in, and what `name` shows.
+    /// What Jira computes about it is left out.
+    compared: Vec<(&'static str, Value)>,
+}
+
+impl fmt::Display for DeleteTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl DeleteTarget {
+    /// The `noun` that `subject` names, read with `details` to show and
+    /// `compared` to hold it to.
+    fn new(
+        subject: String,
+        noun: &'static str,
+        details: &[String],
+        compared: Vec<(&'static str, Value)>,
+    ) -> Self {
+        Self {
+            name: named(&subject, details),
+            subject,
+            noun,
+            compared,
+        }
+    }
+
+    /// Checks this target, which a question about deleting it was asked
+    /// about, against `now`, the same read made again after the answer.
+    ///
+    /// # Errors
+    ///
+    /// When the second read failed, as it does for a target deleted meanwhile,
+    /// or something compared differs: bodies as [`same_document`] compares
+    /// them.
+    pub fn recheck(&self, now: Result<Self>) -> Result<()> {
+        let now = now.context(UNREAD_AFTER_ANSWER)?;
+        let mut changed: Vec<&str> = self
+            .compared
+            .iter()
+            .zip(&now.compared)
+            .filter(|((_, asked), (_, found))| !same_document(Some(asked), Some(found)))
+            .map(|((label, _), _)| *label)
+            .collect();
+        changed.dedup();
+        let Some((last, rest)) = changed.split_last() else {
+            return Ok(());
+        };
+        let changed = if rest.is_empty() {
+            (*last).to_string()
+        } else {
+            format!("{} and {last}", rest.join(", "))
+        };
+        let renamed = if now.name == self.name {
+            String::new()
+        } else {
+            format!(". It is now {}", now.name)
+        };
+        anyhow::bail!(
+            "{} was not deleted: {changed} changed while you were asked, and a delete cannot be \
+             undone{renamed}. Nothing was deleted: look at the {}, then run the command again",
+            capitalised(&self.subject),
+            self.noun
+        )
+    }
+}
+
+/// The values at the pointers of `fields` in `value`, each under its words, for
+/// [`DeleteTarget::recheck`]. One that is not there is `null`.
+fn compared(value: &Value, fields: &[(&'static str, &str)]) -> Vec<(&'static str, Value)> {
+    fields
+        .iter()
+        .map(|(label, pointer)| {
+            let found = value.pointer(pointer).cloned().unwrap_or(Value::Null);
+            (*label, found)
+        })
+        .collect()
+}
+
 /// An issue as read before its delete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueDeleteTarget {
@@ -57,6 +167,84 @@ pub struct IssueDeleteTarget {
     pub name: String,
     /// Its sub-tasks, which are deleted with it, when it has any.
     pub subtasks: Option<DeletedSubtasks>,
+    /// What was read, to compare after an answer.
+    read: JiraIssueSubtasks,
+}
+
+impl IssueDeleteTarget {
+    /// The issue asked for as `key`, as `read`.
+    fn new(key: &str, read: JiraIssueSubtasks) -> Self {
+        let name = format!("{key} ({})", terminal::line(&read.summary));
+        let subtasks = (!read.subtasks.is_empty()).then(|| DeletedSubtasks {
+            count: read.subtask_count(),
+            list: terminal::line(&read.subtask_list()),
+        });
+        Self {
+            name,
+            subtasks,
+            read,
+        }
+    }
+}
+
+/// How the issue read as `now` differs from the one `asked` about in what its
+/// delete would remove. A sub-task that is gone is no difference: less is
+/// deleted.
+fn issue_changes(asked: &JiraIssueSubtasks, now: &JiraIssueSubtasks) -> Vec<String> {
+    // Its sub-tasks move with it, under new keys of their own.
+    if now.key != asked.key {
+        return vec![format!("it moved, and is now {}", terminal::line(&now.key))];
+    }
+    let mut changes = Vec::new();
+    if now.summary != asked.summary {
+        changes.push(format!("its summary changed (now {:?})", now.summary));
+    }
+    let before = |key: &str| asked.subtasks.iter().find(|s| s.key == key);
+    let added: Vec<String> = now
+        .subtasks
+        .iter()
+        .filter(|s| before(&s.key).is_none())
+        .map(|s| terminal::line(&format!("{} ({})", s.key, s.summary)))
+        .collect();
+    changes.extend(added_subtasks(&added));
+    changes.extend(now.subtasks.iter().filter_map(|s| {
+        before(&s.key)
+            .filter(|was| was.summary != s.summary)
+            .map(|_| {
+                format!(
+                    "the summary of sub-task {} changed (now {:?})",
+                    terminal::line(&s.key),
+                    s.summary
+                )
+            })
+    }));
+    changes
+}
+
+/// `a sub-task was added: PROJ-9 (Late)`, naming up to [`NAMED_CHANGES`] of
+/// `added`, or `None` when there are none.
+pub(crate) fn added_subtasks(added: &[String]) -> Option<String> {
+    let count = added.len();
+    let lead = match count {
+        0 => return None,
+        1 => "a sub-task was added".to_string(),
+        n => format!("{n} sub-tasks were added"),
+    };
+    let mut named = added[..count.min(NAMED_CHANGES)].join(", ");
+    if count > NAMED_CHANGES {
+        named.push_str(&format!(" and {} more", count - NAMED_CHANGES));
+    }
+    Some(format!("{lead}: {named}"))
+}
+
+/// `changes`, up to [`NAMED_CHANGES`] of them, as one clause.
+pub(crate) fn listed_changes(changes: &[String]) -> String {
+    let count = changes.len();
+    let mut listed = changes[..count.min(NAMED_CHANGES)].join("; ");
+    if count > NAMED_CHANGES {
+        listed.push_str(&format!("; and {} more changes", count - NAMED_CHANGES));
+    }
+    listed
 }
 
 /// The sub-tasks of an issue about to be deleted.
@@ -176,7 +364,7 @@ impl AtlassianClient {
     /// Names project version `version_id`: `version 10001 (1.0)`.
     ///
     /// `GET /rest/api/3/version/{id}`.
-    pub async fn version_delete_target(&self, version_id: &str) -> Result<String> {
+    pub async fn version_delete_target(&self, version_id: &str) -> Result<DeleteTarget> {
         let target = format!("version {version_id}");
         let url = self.jira_api_url(&format!(
             "version/{}",
@@ -187,13 +375,22 @@ impl AtlassianClient {
             .map(str::to_string)
             .into_iter()
             .collect();
-        Ok(named(&target, &details))
+        let held = compared(
+            &version,
+            &[
+                ("its name", "/name"),
+                ("its description", "/description"),
+                ("whether it is released", "/released"),
+                ("whether it is archived", "/archived"),
+            ],
+        );
+        Ok(DeleteTarget::new(target, "version", &details, held))
     }
 
     /// Names component `component_id`: `component 10001 (Backend in PROJ)`.
     ///
     /// `GET /rest/api/3/component/{id}`.
-    pub async fn component_delete_target(&self, component_id: &str) -> Result<String> {
+    pub async fn component_delete_target(&self, component_id: &str) -> Result<DeleteTarget> {
         let target = format!("component {component_id}");
         let url = self.jira_api_url(&format!(
             "component/{}",
@@ -205,14 +402,18 @@ impl AtlassianClient {
             (Some(name), None) => vec![name.to_string()],
             _ => Vec::new(),
         };
-        Ok(named(&target, &details))
+        let held = compared(
+            &component,
+            &[("its name", "/name"), ("its description", "/description")],
+        );
+        Ok(DeleteTarget::new(target, "component", &details, held))
     }
 
     /// Names comment `comment_id` on issue `key`:
     /// `comment 10001 on PROJ-1 (by A User, 2026-11-01)`.
     ///
     /// `GET /rest/api/3/issue/{key}/comment/{id}`.
-    pub async fn comment_delete_target(&self, key: &str, comment_id: &str) -> Result<String> {
+    pub async fn comment_delete_target(&self, key: &str, comment_id: &str) -> Result<DeleteTarget> {
         let target = format!("comment {comment_id} on {key}");
         let url = self.jira_api_url(&format!(
             "issue/{}/comment/{}",
@@ -220,14 +421,16 @@ impl AtlassianClient {
             path_segment("comment ID", comment_id)?
         ));
         let comment = self.read_delete_target(&url, &target).await?;
-        Ok(named(&target, &authored(&comment, "/created", "")))
+        let details = authored(&comment, "/created", "");
+        let held = compared(&comment, &[("its body", "/body")]);
+        Ok(DeleteTarget::new(target, "comment", &details, held))
     }
 
     /// Names worklog `worklog_id` on issue `key`:
     /// `worklog 100 on PROJ-1 (2h, by A User, started 2026-11-01)`.
     ///
     /// `GET /rest/api/3/issue/{key}/worklog/{id}`.
-    pub async fn worklog_delete_target(&self, key: &str, worklog_id: &str) -> Result<String> {
+    pub async fn worklog_delete_target(&self, key: &str, worklog_id: &str) -> Result<DeleteTarget> {
         let target = format!("worklog {worklog_id} on {key}");
         let url = self.jira_api_url(&format!(
             "issue/{}/worklog/{}",
@@ -240,7 +443,16 @@ impl AtlassianClient {
             .into_iter()
             .collect();
         details.extend(authored(&worklog, "/started", "started "));
-        Ok(named(&target, &details))
+        let held = compared(
+            &worklog,
+            &[
+                ("its time spent", "/timeSpent"),
+                ("its time spent", "/timeSpentSeconds"),
+                ("its start time", "/started"),
+                ("its comment", "/comment"),
+            ],
+        );
+        Ok(DeleteTarget::new(target, "worklog", &details, held))
     }
 
     /// Names attachment `attachment_id`: `attachment 10001 (report.pdf)`.
@@ -264,7 +476,11 @@ impl AtlassianClient {
     /// `remote link 10010 on PROJ-1 (Design doc)`.
     ///
     /// `GET /rest/api/3/issue/{key}/remotelink/{id}`.
-    pub async fn remote_link_delete_target(&self, key: &str, link_id: &str) -> Result<String> {
+    pub async fn remote_link_delete_target(
+        &self,
+        key: &str,
+        link_id: &str,
+    ) -> Result<DeleteTarget> {
         let target = format!("remote link {link_id} on {key}");
         let url = self.jira_api_url(&format!(
             "issue/{}/remotelink/{}",
@@ -277,7 +493,16 @@ impl AtlassianClient {
             .map(str::to_string)
             .into_iter()
             .collect();
-        Ok(named(&target, &details))
+        // Its icon and status are an integration's to keep up to date.
+        let held = compared(
+            &link,
+            &[
+                ("its title", "/object/title"),
+                ("its URL", "/object/url"),
+                ("its summary", "/object/summary"),
+            ],
+        );
+        Ok(DeleteTarget::new(target, "remote link", &details, held))
     }
 
     /// Names issue link `link_id`: `link 10001 (PROJ-1 blocks PROJ-2)`.
@@ -312,41 +537,79 @@ impl AtlassianClient {
         delete_subtasks: bool,
         allow: &str,
     ) -> Result<IssueDeleteTarget> {
-        let issue = self.get_issue_subtasks(key).await?;
-        let name = format!("{key} ({})", terminal::line(&issue.summary));
-        let subtasks = (!issue.subtasks.is_empty()).then(|| DeletedSubtasks {
-            count: issue.subtask_count(),
-            list: terminal::line(&issue.subtask_list()),
-        });
-        if let Some(subtasks) = subtasks.as_ref().filter(|_| !delete_subtasks) {
+        let target = IssueDeleteTarget::new(key, self.get_issue_subtasks(key).await?);
+        if let Some(subtasks) = target.subtasks.as_ref().filter(|_| !delete_subtasks) {
             anyhow::bail!(
-                "Not deleting {name}: it has {}: {}. Jira refuses to delete an issue with \
+                "Not deleting {}: it has {}: {}. Jira refuses to delete an issue with \
                  sub-tasks unless they are deleted with it; pass {allow} to do that",
+                target.name,
                 subtasks.count,
                 subtasks.list
             );
         }
-        Ok(IssueDeleteTarget { name, subtasks })
+        Ok(target)
+    }
+
+    /// Reads issue `key` again after a question about deleting it, read as
+    /// `asked`, was answered, and returns it as it is now.
+    ///
+    /// # Errors
+    ///
+    /// When the read fails, or the issue has moved, its summary or that of a
+    /// sub-task has changed, or it has a sub-task that was not there: a
+    /// deleted issue cannot be restored (rust-works/jiraiya#727).
+    ///
+    /// `GET /rest/api/3/issue/{key}?fields=summary,subtasks`.
+    pub async fn recheck_issue_delete(
+        &self,
+        key: &str,
+        asked: &IssueDeleteTarget,
+    ) -> Result<IssueDeleteTarget> {
+        let now = self
+            .get_issue_subtasks(key)
+            .await
+            .map_err(|err| missing_target(err, &format!("issue {key}")))
+            .context(UNREAD_AFTER_ANSWER)?;
+        let changes = issue_changes(&asked.read, &now);
+        if !changes.is_empty() {
+            anyhow::bail!(
+                "{key} was not deleted: while you were asked, {}. A deleted issue cannot be \
+                 restored, so nothing was deleted: look at the issue, then run the command again",
+                listed_changes(&changes)
+            );
+        }
+        Ok(IssueDeleteTarget::new(key, now))
     }
 
     /// Names saved filter `filter_id`: `filter 10000 (My bugs)`.
-    pub async fn filter_delete_target(&self, filter_id: &str) -> Result<String> {
+    pub async fn filter_delete_target(&self, filter_id: &str) -> Result<DeleteTarget> {
         let target = format!("filter {filter_id}");
         let filter = self
             .get_filter(filter_id)
             .await
             .map_err(|err| missing_target(err, &target))?;
-        Ok(named(&target, &[filter.name]))
+        let held = vec![
+            ("its name", json!(filter.name)),
+            ("its description", json!(filter.description)),
+            ("its JQL", json!(filter.jql)),
+        ];
+        Ok(DeleteTarget::new(target, "filter", &[filter.name], held))
     }
 
     /// Names sprint `sprint_id`: `sprint 5 (Sprint 5, closed)`.
-    pub async fn sprint_delete_target(&self, sprint_id: u64) -> Result<String> {
+    pub async fn sprint_delete_target(&self, sprint_id: u64) -> Result<DeleteTarget> {
         let target = format!("sprint {sprint_id}");
         let sprint = self
             .get_sprint(sprint_id)
             .await
             .map_err(|err| missing_target(err, &target))?;
-        Ok(named(&target, &[sprint.name, sprint.state]))
+        let held = vec![
+            ("its name", json!(sprint.name)),
+            ("its state", json!(sprint.state)),
+            ("its goal", json!(sprint.goal)),
+        ];
+        let details = [sprint.name, sprint.state];
+        Ok(DeleteTarget::new(target, "sprint", &details, held))
     }
 
     /// Reads the watchers of issue `key` to name the watcher `user` that a
@@ -396,6 +659,7 @@ impl AtlassianClient {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -538,22 +802,27 @@ mod tests {
         let client = mock_client(&server.uri());
 
         assert_eq!(
-            client.version_delete_target("10001").await.unwrap(),
+            client.version_delete_target("10001").await.unwrap().name,
             "version 10001 (1.0)"
         );
         assert_eq!(
-            client.component_delete_target("10002").await.unwrap(),
+            client.component_delete_target("10002").await.unwrap().name,
             "component 10002 (Backend in PROJ)"
         );
         assert_eq!(
             client
                 .comment_delete_target("PROJ-1", "10003")
                 .await
-                .unwrap(),
+                .unwrap()
+                .name,
             "comment 10003 on PROJ-1 (by A User, 2026-11-01)"
         );
         assert_eq!(
-            client.worklog_delete_target("PROJ-1", "100").await.unwrap(),
+            client
+                .worklog_delete_target("PROJ-1", "100")
+                .await
+                .unwrap()
+                .name,
             "worklog 100 on PROJ-1 (2h, by A User, started 2026-11-02)"
         );
         assert_eq!(
@@ -564,7 +833,8 @@ mod tests {
             client
                 .remote_link_delete_target("PROJ-1", "10010")
                 .await
-                .unwrap(),
+                .unwrap()
+                .name,
             "remote link 10010 on PROJ-1 (Design doc)"
         );
         assert_eq!(
@@ -572,11 +842,11 @@ mod tests {
             "link 10005 (PROJ-1 blocks PROJ-2)"
         );
         assert_eq!(
-            client.filter_delete_target("10000").await.unwrap(),
+            client.filter_delete_target("10000").await.unwrap().name,
             "filter 10000 (My bugs)"
         );
         assert_eq!(
-            client.sprint_delete_target(5).await.unwrap(),
+            client.sprint_delete_target(5).await.unwrap().name,
             "sprint 5 (Sprint 5, closed)"
         );
     }
@@ -612,19 +882,27 @@ mod tests {
         let client = mock_client(&server.uri());
 
         assert_eq!(
-            client.version_delete_target("1").await.unwrap(),
+            client.version_delete_target("1").await.unwrap().name,
             "version 1"
         );
         assert_eq!(
-            client.component_delete_target("1").await.unwrap(),
+            client.component_delete_target("1").await.unwrap().name,
             "component 1"
         );
         assert_eq!(
-            client.comment_delete_target("PROJ-1", "1").await.unwrap(),
+            client
+                .comment_delete_target("PROJ-1", "1")
+                .await
+                .unwrap()
+                .name,
             "comment 1 on PROJ-1"
         );
         assert_eq!(
-            client.worklog_delete_target("PROJ-1", "1").await.unwrap(),
+            client
+                .worklog_delete_target("PROJ-1", "1")
+                .await
+                .unwrap()
+                .name,
             "worklog 1 on PROJ-1"
         );
         assert_eq!(
@@ -635,7 +913,8 @@ mod tests {
             client
                 .remote_link_delete_target("PROJ-1", "1")
                 .await
-                .unwrap(),
+                .unwrap()
+                .name,
             "remote link 1 on PROJ-1"
         );
         assert_eq!(
@@ -646,11 +925,12 @@ mod tests {
             client
                 .remote_link_delete_target("PROJ-1", "2")
                 .await
-                .unwrap(),
+                .unwrap()
+                .name,
             "remote link 2 on PROJ-1 (https://example.com/x)"
         );
         assert_eq!(
-            client.component_delete_target("2").await.unwrap(),
+            client.component_delete_target("2").await.unwrap().name,
             "component 2 (Backend)"
         );
     }
@@ -669,19 +949,28 @@ mod tests {
 
         let cases = [
             (
-                client.version_delete_target("99999").await,
+                client.version_delete_target("99999").await.map(|t| t.name),
                 "Version 99999 does not exist",
             ),
             (
-                client.component_delete_target("99999").await,
+                client
+                    .component_delete_target("99999")
+                    .await
+                    .map(|t| t.name),
                 "Component 99999 does not exist",
             ),
             (
-                client.comment_delete_target("PROJ-1", "99999").await,
+                client
+                    .comment_delete_target("PROJ-1", "99999")
+                    .await
+                    .map(|t| t.name),
                 "Comment 99999 on PROJ-1 does not exist",
             ),
             (
-                client.worklog_delete_target("PROJ-1", "99999").await,
+                client
+                    .worklog_delete_target("PROJ-1", "99999")
+                    .await
+                    .map(|t| t.name),
                 "Worklog 99999 on PROJ-1 does not exist",
             ),
             (
@@ -689,7 +978,10 @@ mod tests {
                 "Attachment 99999 does not exist",
             ),
             (
-                client.remote_link_delete_target("PROJ-1", "99999").await,
+                client
+                    .remote_link_delete_target("PROJ-1", "99999")
+                    .await
+                    .map(|t| t.name),
                 "Remote link 99999 on PROJ-1 does not exist",
             ),
             (
@@ -697,11 +989,11 @@ mod tests {
                 "Link 99999 does not exist",
             ),
             (
-                client.filter_delete_target("99999").await,
+                client.filter_delete_target("99999").await.map(|t| t.name),
                 "Filter 99999 does not exist",
             ),
             (
-                client.sprint_delete_target(99999).await,
+                client.sprint_delete_target(99999).await.map(|t| t.name),
                 "Sprint 99999 does not exist",
             ),
         ];
@@ -921,5 +1213,376 @@ mod tests {
             format!("{err:#}").contains("Jira could not read the votes on PROJ-1"),
             "{err:#}"
         );
+    }
+
+    /// Reads one kind of target twice, `before` and `after` a question, and
+    /// rechecks the second reading against the first.
+    async fn asked_then(kind: &str, before: Value, after: Value) -> Result<()> {
+        let server = MockServer::start().await;
+        let route = match kind {
+            "version" => "/rest/api/3/version/1",
+            "component" => "/rest/api/3/component/1",
+            "comment" => "/rest/api/3/issue/PROJ-1/comment/1",
+            "worklog" => "/rest/api/3/issue/PROJ-1/worklog/1",
+            "remote link" => "/rest/api/3/issue/PROJ-1/remotelink/1",
+            "filter" => "/rest/api/3/filter/1",
+            "sprint" => "/rest/agile/1.0/sprint/1",
+            other => panic!("no {other}"),
+        };
+        crate::test_support::mount_changed_target(&server, route, before, after).await;
+        let client = mock_client(&server.uri());
+        let read = || async {
+            match kind {
+                "version" => client.version_delete_target("1").await,
+                "component" => client.component_delete_target("1").await,
+                "comment" => client.comment_delete_target("PROJ-1", "1").await,
+                "worklog" => client.worklog_delete_target("PROJ-1", "1").await,
+                "remote link" => client.remote_link_delete_target("PROJ-1", "1").await,
+                "filter" => client.filter_delete_target("1").await,
+                _ => client.sprint_delete_target(1).await,
+            }
+        };
+        let asked = read().await?;
+        asked.recheck(read().await)
+    }
+
+    /// `body` with the value at `pointer` replaced by `value`.
+    fn with(body: &Value, pointer: &str, value: Value) -> Value {
+        let mut body = body.clone();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        body.pointer_mut(parent).unwrap()[key] = value;
+        body
+    }
+
+    /// One of each kind of target, as Jira answers its read.
+    fn each_kind() -> Vec<(&'static str, Value)> {
+        let doc = crate::test_support::paragraph_body("Text.");
+        vec![
+            (
+                "version",
+                json!({"id": "1", "name": "1.0", "description": "First", "released": false,
+                       "archived": false, "overdue": false}),
+            ),
+            (
+                "component",
+                json!({"id": "1", "name": "Backend", "project": "PROJ", "description": "Core"}),
+            ),
+            (
+                "comment",
+                json!({"id": "1", "author": {"displayName": "A User"},
+                       "created": "2026-11-01T10:00:00.000+0000", "body": doc,
+                       "updated": "2026-11-01T10:00:00.000+0000"}),
+            ),
+            (
+                "worklog",
+                json!({"id": "1", "timeSpent": "2h", "timeSpentSeconds": 7200,
+                       "started": "2026-11-02T09:00:00.000+0000", "comment": doc}),
+            ),
+            (
+                "remote link",
+                json!({"id": 1, "object": {"url": "https://example.com", "title": "Design",
+                       "summary": "Plan", "status": {"resolved": false}}}),
+            ),
+            (
+                "filter",
+                json!({"id": "1", "name": "My bugs", "description": "Mine",
+                       "jql": "project = PROJ", "favourite": false}),
+            ),
+            (
+                "sprint",
+                json!({"id": 1, "name": "Sprint 1", "state": "future", "goal": "Ship"}),
+            ),
+        ]
+    }
+
+    /// rust-works/jiraiya#728: each thing a person can change of a target
+    /// stops its delete, named in the refusal.
+    #[tokio::test]
+    async fn a_target_changed_while_asked_is_not_deleted() {
+        let kinds = each_kind();
+        let of = |kind: &str| kinds.iter().find(|(k, _)| *k == kind).unwrap().1.clone();
+        let doc = crate::test_support::paragraph_body("Edited.");
+        let cases = [
+            ("version", "/name", json!("2.0"), "its name"),
+            (
+                "version",
+                "/description",
+                json!("Second"),
+                "its description",
+            ),
+            (
+                "version",
+                "/released",
+                json!(true),
+                "whether it is released",
+            ),
+            (
+                "version",
+                "/archived",
+                json!(true),
+                "whether it is archived",
+            ),
+            ("component", "/name", json!("Frontend"), "its name"),
+            ("component", "/description", Value::Null, "its description"),
+            ("comment", "/body", doc.clone(), "its body"),
+            (
+                "worklog",
+                "/timeSpentSeconds",
+                json!(3600),
+                "its time spent",
+            ),
+            (
+                "worklog",
+                "/started",
+                json!("2026-11-03T09:00:00.000+0000"),
+                "its start time",
+            ),
+            ("worklog", "/comment", doc, "its comment"),
+            ("remote link", "/object/title", json!("Spec"), "its title"),
+            (
+                "remote link",
+                "/object/url",
+                json!("https://example.org"),
+                "its URL",
+            ),
+            (
+                "remote link",
+                "/object/summary",
+                json!("Other"),
+                "its summary",
+            ),
+            ("filter", "/name", json!("Theirs"), "its name"),
+            ("filter", "/description", json!("Ours"), "its description"),
+            ("filter", "/jql", json!("project = OTHER"), "its JQL"),
+            ("sprint", "/name", json!("Sprint 2"), "its name"),
+            ("sprint", "/state", json!("active"), "its state"),
+            ("sprint", "/goal", json!("Rest"), "its goal"),
+        ];
+        for (kind, pointer, value, named) in cases {
+            let before = of(kind);
+            let after = with(&before, pointer, value);
+            let err = asked_then(kind, before, after)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    " was not deleted: {named} changed while you were asked"
+                )),
+                "{kind} {pointer}: {err}"
+            );
+            assert!(
+                err.ends_with(&format!(
+                    "Nothing was deleted: look at the {kind}, then run the command again"
+                )),
+                "{err}"
+            );
+        }
+    }
+
+    /// Every change is named, both readings of a time spent once, and a new
+    /// name is shown.
+    #[tokio::test]
+    async fn a_refusal_names_every_change_and_the_new_name() {
+        let before = json!({"id": 1, "name": "Sprint 1", "state": "future", "goal": "Ship"});
+        let after = json!({"id": 1, "name": "Sprint 2", "state": "active", "goal": "Rest"});
+        let err = asked_then("sprint", before, after).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Sprint 1 was not deleted: its name, its state and its goal changed while you were \
+             asked, and a delete cannot be undone. It is now sprint 1 (Sprint 2, active). \
+             Nothing was deleted: look at the sprint, then run the command again"
+        );
+        let before = json!({"id": "1", "timeSpent": "2h", "timeSpentSeconds": 7200});
+        let after = json!({"id": "1", "timeSpent": "3h", "timeSpentSeconds": 10800});
+        let err = asked_then("worklog", before, after).await.unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "Worklog 1 on PROJ-1 was not deleted: its time spent changed while you were \
+                 asked"
+            ),
+            "{err}"
+        );
+    }
+
+    /// What Jira computes or an integration keeps up to date stops nothing,
+    /// and neither does a `localId` filled into a body.
+    #[tokio::test]
+    async fn what_nobody_wrote_into_a_target_does_not_stop_its_delete() {
+        let kinds = each_kind();
+        let of = |kind: &str| kinds.iter().find(|(k, _)| *k == kind).unwrap().1.clone();
+        for (kind, before) in &kinds {
+            asked_then(kind, before.clone(), before.clone())
+                .await
+                .unwrap();
+        }
+        let mut filled = of("comment")["body"].clone();
+        filled["content"][0]["attrs"] = json!({"localId": ""});
+        for (kind, pointer, value) in [
+            ("version", "/overdue", json!(true)),
+            ("comment", "/updated", json!("2026-11-02T10:00:00.000+0000")),
+            ("comment", "/body", filled),
+            ("remote link", "/object/status", json!({"resolved": true})),
+            ("filter", "/favourite", json!(true)),
+        ] {
+            let before = of(kind);
+            let after = with(&before, pointer, value);
+            asked_then(kind, before, after).await.unwrap();
+        }
+    }
+
+    /// A target that cannot be read after the answer is not deleted.
+    #[tokio::test]
+    async fn a_target_that_cannot_be_read_again_is_not_deleted() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "1"})))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let asked = client.version_delete_target("1").await.unwrap();
+        let err = asked
+            .recheck(client.version_delete_target("1").await)
+            .unwrap_err();
+        let err = chain(&err);
+        assert!(
+            err.starts_with(&format!(
+                "{UNREAD_AFTER_ANSWER}: Version 1 does not exist, or you cannot see it"
+            )),
+            "{err}"
+        );
+    }
+
+    /// Issue PROJ-1 as read, under `key`, titled `summary` with the sub-tasks
+    /// `subtasks`.
+    fn issue_read(key: &str, summary: &str, subtasks: &[(&str, &str)]) -> Value {
+        let subtasks: Vec<Value> = subtasks
+            .iter()
+            .map(|(key, summary)| json!({"key": key, "fields": {"summary": summary}}))
+            .collect();
+        json!({"key": key, "fields": {"summary": summary, "subtasks": subtasks}})
+    }
+
+    /// Asks about issue PROJ-1 read as `before` and rechecks it as `after`.
+    async fn issue_asked_then(before: Value, after: Value) -> Result<IssueDeleteTarget> {
+        let server = MockServer::start().await;
+        crate::test_support::mount_changed_target(
+            &server,
+            "/rest/api/3/issue/PROJ-1",
+            before,
+            after,
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        let asked = client
+            .issue_delete_target("PROJ-1", true, "--delete-subtasks")
+            .await
+            .unwrap();
+        client.recheck_issue_delete("PROJ-1", &asked).await
+    }
+
+    /// rust-works/jiraiya#727: an issue that gained a sub-task, moved, or
+    /// whose summary or a sub-task's changed, is not deleted.
+    #[tokio::test]
+    async fn an_issue_changed_while_asked_is_not_deleted() {
+        let before = issue_read("PROJ-1", "Parent", &[("PROJ-2", "First")]);
+        for (after, change) in [
+            (
+                issue_read(
+                    "PROJ-1",
+                    "Parent",
+                    &[("PROJ-2", "First"), ("PROJ-9", "Late")],
+                ),
+                "a sub-task was added: PROJ-9 (Late)",
+            ),
+            (
+                issue_read("PROJ-1", "Parent", &[("PROJ-8", "A"), ("PROJ-9", "B")]),
+                "2 sub-tasks were added: PROJ-8 (A), PROJ-9 (B)",
+            ),
+            (
+                issue_read("PROJ-1", "Other", &[("PROJ-2", "First")]),
+                "its summary changed (now \"Other\")",
+            ),
+            (
+                issue_read("PROJ-1", "Parent", &[("PROJ-2", "Second")]),
+                "the summary of sub-task PROJ-2 changed (now \"Second\")",
+            ),
+            (
+                issue_read("DEST-1", "Parent", &[("DEST-2", "First")]),
+                "it moved, and is now DEST-1",
+            ),
+        ] {
+            let err = issue_asked_then(before.clone(), after)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "PROJ-1 was not deleted: while you were asked, {change}. A deleted issue \
+                     cannot be restored, so nothing was deleted: look at the issue, then run \
+                     the command again"
+                )
+            );
+        }
+    }
+
+    /// A sub-task that is gone leaves less to delete, and the issue is
+    /// returned as it is now.
+    #[tokio::test]
+    async fn an_issue_that_lost_a_sub_task_is_returned_as_it_is_now() {
+        let before = issue_read("PROJ-1", "Parent", &[("PROJ-2", "A"), ("PROJ-3", "B")]);
+        let after = issue_read("PROJ-1", "Parent", &[("PROJ-3", "B")]);
+        let now = issue_asked_then(before, after).await.unwrap();
+        assert_eq!(now.subtasks.unwrap().count, "1 sub-task");
+    }
+
+    #[tokio::test]
+    async fn an_issue_that_cannot_be_read_again_is_not_deleted() {
+        for (status, expected) in [(404, "Issue PROJ-1 does not exist"), (400, "HTTP 400")] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(issue_read(
+                    "PROJ-1",
+                    "P",
+                    &[],
+                )))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let client = mock_client(&server.uri());
+            let asked = client
+                .issue_delete_target("PROJ-1", false, "--delete-subtasks")
+                .await
+                .unwrap();
+            let err = chain(
+                &client
+                    .recheck_issue_delete("PROJ-1", &asked)
+                    .await
+                    .unwrap_err(),
+            );
+            assert!(err.starts_with(UNREAD_AFTER_ANSWER), "{err}");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn long_lists_of_changes_are_counted_past_the_first_ten() {
+        let items: Vec<String> = (1..=12).map(|n| n.to_string()).collect();
+        assert_eq!(
+            added_subtasks(&items).unwrap(),
+            "12 sub-tasks were added: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 2 more"
+        );
+        assert_eq!(
+            listed_changes(&items),
+            "1; 2; 3; 4; 5; 6; 7; 8; 9; 10; and 2 more changes"
+        );
+        assert_eq!(added_subtasks(&[]), None);
     }
 }

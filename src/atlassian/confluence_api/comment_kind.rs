@@ -75,10 +75,26 @@ fn unchecked(err: anyhow::Error, comment_id: &str, kind: CommentKind, done: &str
 impl ConfluenceApi {
     /// Reads comment `comment_id` on `kind`'s v2 endpoint, as JSON.
     pub(super) async fn read_comment(&self, comment_id: &str, kind: CommentKind) -> Result<Value> {
-        let response = self
-            .client
-            .get_json(&self.comment_url(comment_id, kind)?)
-            .await?;
+        self.read_comment_at(&self.comment_url(comment_id, kind)?)
+            .await
+    }
+
+    /// [`Self::read_comment`] with the comment's body, as ADF.
+    pub(super) async fn read_comment_with_body(
+        &self,
+        comment_id: &str,
+        kind: CommentKind,
+    ) -> Result<Value> {
+        let url = format!(
+            "{}?body-format=atlas_doc_format",
+            self.comment_url(comment_id, kind)?
+        );
+        self.read_comment_at(&url).await
+    }
+
+    /// The comment at `url`, as JSON.
+    async fn read_comment_at(&self, url: &str) -> Result<Value> {
+        let response = self.client.get_json(url).await?;
         AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
             "Failed to parse Confluence comment",

@@ -378,13 +378,19 @@ impl DeleteRemoteLinkCommand {
         // Read the link first, so the prompt and the dry run name it and a
         // missing ID fails here (rust-works/jiraiya#490). `--force` alone
         // skips it, as it skips the prompt.
-        let target = if !self.force || self.dry_run {
-            client
-                .remote_link_delete_target(&self.key, &self.link_id)
-                .await?
+        let asked = if !self.force || self.dry_run {
+            Some(
+                client
+                    .remote_link_delete_target(&self.key, &self.link_id)
+                    .await?,
+            )
         } else {
-            format!("remote link {} on {}", self.link_id, self.key)
+            None
         };
+        // Only the question and the dry run show the name.
+        let target = asked
+            .as_ref()
+            .map_or_else(Default::default, |target| target.name.as_str());
         let prompt = format!("Delete {target}? [y/N] ");
         let dry_run_message = format!("Would delete {target}.");
 
@@ -401,6 +407,15 @@ impl DeleteRemoteLinkCommand {
 
         match outcome {
             GuardOutcome::Proceed => {
+                // Nothing is deleted if it was edited while the question waited
+                // (rust-works/jiraiya#728).
+                if let Some(asked) = &asked {
+                    asked.recheck(
+                        client
+                            .remote_link_delete_target(&self.key, &self.link_id)
+                            .await,
+                    )?;
+                }
                 client
                     .delete_remote_issue_link(&self.key, &self.link_id)
                     .await?;
@@ -1706,5 +1721,40 @@ mod tests {
         .execute()
         .await
         .unwrap();
+    }
+
+    /// rust-works/jiraiya#728: nothing is deleted when the remote link changed while
+    /// the question waited.
+    #[tokio::test]
+    async fn a_remote_link_changed_while_asked_is_not_deleted() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_changed_target(
+            &server,
+            "/rest/api/3/issue/PROJ-1/remotelink/10010",
+            serde_json::json!({"id": 10010, "object": {"url": "https://example.com/a"}}),
+            serde_json::json!({"id": 10010, "object": {"url": "https://example.com/b"}}),
+        )
+        .await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let cmd = DeleteRemoteLinkCommand {
+            key: "PROJ-1".to_string(),
+            link_id: "10010".to_string(),
+            force: false,
+            dry_run: false,
+        };
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        let err = cmd
+            .execute_with_io(&client, &mut input, &mut output)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Remote link 10010 on PROJ-1 was not deleted: its URL changed"),
+            "{err}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 }

@@ -821,7 +821,7 @@ mod tests {
             s,
             c,
             c.delete_page_comment("c1", CommentKind::Footer, OnReplies::Orphan),
-            "GET /rest/api/content/c1"
+            "GET /rest/api/content/c1?expand=body.storage"
         );
         v1!(
             s,

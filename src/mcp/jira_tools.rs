@@ -831,7 +831,7 @@ pub(crate) async fn sprint_delete_yaml(
     if dry_run {
         let url = client.sprint_delete_url(sprint_id);
         let target = client.sprint_delete_target(sprint_id).await?;
-        return dry_run_delete_yaml(&target, client.path_of(&url));
+        return dry_run_delete_yaml(&target.name, client.path_of(&url));
     }
     if !confirm {
         return Err(anyhow!(
@@ -1147,7 +1147,7 @@ pub(crate) async fn version_delete_yaml(
         )?;
         let target = client.version_delete_target(version_id).await?;
         return dry_run_outcome_yaml(
-            format!("{} would be deleted.", capitalised(&target)),
+            format!("{} would be deleted.", capitalised(&target.name)),
             request.method,
             client.path_of(&request.url),
             request.body,
@@ -1267,7 +1267,7 @@ pub(crate) async fn component_delete_yaml(
     if dry_run {
         let url = client.component_delete_url(component_id, move_issues_to)?;
         let target = client.component_delete_target(component_id).await?;
-        return dry_run_delete_yaml(&target, client.path_of(&url));
+        return dry_run_delete_yaml(&target.name, client.path_of(&url));
     }
     if !confirm {
         return Err(anyhow!(
@@ -1765,7 +1765,7 @@ pub(crate) async fn link_remote_delete_yaml(
         ));
         let target = client.remote_link_delete_target(key, link_id).await?;
         return dry_run_outcome_yaml(
-            format!("{} would be deleted.", capitalised(&target)),
+            format!("{} would be deleted.", capitalised(&target.name)),
             "DELETE",
             path,
             None,
@@ -2220,7 +2220,7 @@ pub(crate) async fn worklog_delete_yaml(
         let url = client.worklog_delete_url(key, worklog_id, options)?;
         let target = client.worklog_delete_target(key, worklog_id).await?;
         return dry_run_delete_yaml(
-            &with_worklog_effects(&target, options),
+            &with_worklog_effects(&target.name, options),
             client.path_of(&url),
         );
     }

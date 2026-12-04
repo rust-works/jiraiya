@@ -224,7 +224,7 @@ pub(crate) async fn filter_delete_yaml(
     if dry_run {
         let url = client.filter_url(filter_id)?;
         let target = client.filter_delete_target(filter_id).await?;
-        return dry_run_delete_yaml(&target, client.path_of(&url));
+        return dry_run_delete_yaml(&target.name, client.path_of(&url));
     }
     ensure_delete_confirmed(filter_id, confirm)?;
     client.delete_filter(filter_id).await?;

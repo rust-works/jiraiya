@@ -83,7 +83,11 @@ impl DeleteCommand {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
                 GuardOutcome::Proceed => {}
             }
-            issue
+            // Read it again: a sub-task added while the question waited would
+            // be deleted unshown (rust-works/jiraiya#727).
+            client
+                .recheck_issue_delete(&self.key, &issue)
+                .await?
                 .subtasks
                 .map(|subtasks| format!("its {}", subtasks.count))
         } else {
@@ -142,11 +146,17 @@ mod tests {
     }
 
     async fn mount_parent(server: &MockServer, body: serde_json::Value) {
+        mount_parent_reads(server, body, 1).await;
+    }
+
+    /// [`mount_parent`], answered `times`: twice for a delete that a question
+    /// is answered `y` to.
+    async fn mount_parent_reads(server: &MockServer, body: serde_json::Value, times: u64) {
         Mock::given(method("GET"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .and(query_param("fields", "summary,subtasks"))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .expect(1)
+            .expect(times)
             .mount(server)
             .await;
     }
@@ -225,7 +235,7 @@ mod tests {
     #[tokio::test]
     async fn prompt_with_flag_names_the_subtasks_and_sends_delete_subtasks() {
         let server = MockServer::start().await;
-        mount_parent(
+        mount_parent_reads(
             &server,
             serde_json::json!({
                 "key": "PROJ-1",
@@ -234,6 +244,7 @@ mod tests {
                     "subtasks": [{"key": "PROJ-2", "fields": {"summary": "Only"}}],
                 },
             }),
+            2,
         )
         .await;
         Mock::given(method("DELETE"))
@@ -256,7 +267,7 @@ mod tests {
     #[tokio::test]
     async fn flag_on_an_issue_without_subtasks_keeps_the_plain_wording() {
         let server = MockServer::start().await;
-        mount_parent(&server, issue_body()).await;
+        mount_parent_reads(&server, issue_body(), 2).await;
         Mock::given(method("DELETE"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .and(query_param("deleteSubtasks", "true"))
@@ -268,6 +279,73 @@ mod tests {
         let (result, out) = run(cmd(false, false, true), &server, b"y\n").await;
         result.unwrap();
         assert_eq!(out, "Delete PROJ-1 (Fix the bug)? [y/N] Deleted PROJ-1.\n");
+    }
+
+    /// rust-works/jiraiya#727: a sub-task added while the question waited
+    /// would be deleted unshown, with or without the flag's list.
+    #[tokio::test]
+    async fn a_subtask_added_while_asked_is_not_deleted() {
+        for delete_subtasks in [true, false] {
+            let server = MockServer::start().await;
+            crate::test_support::mount_changed_target(
+                &server,
+                "/rest/api/3/issue/PROJ-1",
+                issue_body(),
+                serde_json::json!({
+                    "key": "PROJ-1",
+                    "fields": {
+                        "summary": "Fix the bug",
+                        "subtasks": [{"key": "PROJ-9", "fields": {"summary": "Late"}}],
+                    },
+                }),
+            )
+            .await;
+            forbid_delete(&server).await;
+
+            let (result, out) = run(cmd(false, false, delete_subtasks), &server, b"y\n").await;
+
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.starts_with(
+                    "PROJ-1 was not deleted: while you were asked, a sub-task was added: \
+                     PROJ-9 (Late)."
+                ),
+                "{err}"
+            );
+            assert_eq!(out, "Delete PROJ-1 (Fix the bug)? [y/N] ");
+        }
+    }
+
+    /// The closing line counts the sub-tasks there were to delete.
+    #[tokio::test]
+    async fn a_subtask_gone_while_asked_is_not_counted() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_changed_target(
+            &server,
+            "/rest/api/3/issue/PROJ-1",
+            parent_body(),
+            serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "Parent",
+                    "subtasks": [{"key": "PROJ-3", "fields": {"summary": "Second"}}],
+                },
+            }),
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (result, out) = run(cmd(false, false, true), &server, b"y\n").await;
+
+        result.unwrap();
+        assert!(
+            out.ends_with("Deleted PROJ-1 and its 1 sub-task.\n"),
+            "{out}"
+        );
     }
 
     #[tokio::test]
@@ -417,7 +495,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(issue_body()))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))

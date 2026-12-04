@@ -3,7 +3,9 @@
 //! [`crate::atlassian::delete_target`] does for Jira.
 //!
 //! Each method names its target from what it read, or fails when it is not
-//! there, before anything is changed.
+//! there, before anything is changed. A comment is read again after a question
+//! about deleting it, and [`CommentDeleteTarget::ensure_unchanged`] holds the
+//! delete to the body asked about (rust-works/jiraiya#728).
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -11,6 +13,7 @@ use serde_json::Value;
 
 use super::comment_kind::holder;
 use super::{is_not_found, ConfluenceApi, ContentTypeHint, ResolvedRestriction, WatchTarget};
+use crate::atlassian::adf_compare::same_document;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 use crate::atlassian::delete_target::{capitalised, missing_target, missing_target_of};
@@ -39,6 +42,9 @@ pub struct CommentDeleteTarget {
     /// Its highlight mark, which a delete does not take out of the body
     /// (rust-works/jiraiya#683).
     mark: Option<Mark>,
+    /// Its body as read, when Confluence gives it: ADF on Cloud, the storage
+    /// format on Server and Data Center.
+    body: Option<String>,
 }
 
 /// The highlight mark an inline comment names as its own.
@@ -148,7 +154,45 @@ impl OrphanedReplies {
     }
 }
 
+/// Whether two readings of a comment's body say the same. ADF is compared as
+/// [`same_document`] compares it, which sets aside what Confluence fills in
+/// itself; anything else as text.
+fn same_comment_body(a: Option<&str>, b: Option<&str>) -> bool {
+    let parsed = |body: Option<&str>| body.and_then(|b| serde_json::from_str::<Value>(b).ok());
+    match (parsed(a), parsed(b)) {
+        (Some(a), Some(b)) => same_document(Some(&a), Some(&b)),
+        _ => a == b,
+    }
+}
+
 impl CommentDeleteTarget {
+    /// Checks this reading of a comment, which a question about deleting it
+    /// was asked about, against `now`, the comment as read again after the
+    /// answer. Only the body counts: resolving or reopening an inline comment
+    /// moves its version too.
+    ///
+    /// # Errors
+    ///
+    /// When the body differs, as the delete cannot be undone.
+    pub fn ensure_unchanged(&self, now: &Self) -> Result<()> {
+        if !same_comment_body(self.body.as_deref(), now.body.as_deref()) {
+            anyhow::bail!(
+                "{} was not deleted: its body changed while you were asked, and a deleted comment \
+                 cannot be restored. Nothing was deleted: look at the comment, then run the \
+                 command again",
+                capitalised(&self.name)
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether `other` has the same replies, with the same fate, as this
+    /// reading: whether a question that named these named those.
+    #[must_use]
+    pub fn has_replies_of(&self, other: &Self) -> bool {
+        self.replies == other.replies
+    }
+
     /// What the delete will do to the comment's replies, for the question and
     /// the dry run, or `None` when it has none.
     pub fn replies_notice(&self) -> Option<String> {
@@ -260,10 +304,11 @@ impl ConfluenceApi {
         let mut name = format!("{kind} comment {comment_id}");
         // The comment as Cloud gives it, which says whether it is a reply.
         let mut read = None;
+        let body;
         if self.client.is_confluence_server_dc() {
-            self.v1_check_comment(comment_id, kind).await?;
+            body = self.v1_check_comment(comment_id, kind).await?;
         } else {
-            let comment = match self.read_comment(comment_id, kind).await {
+            let comment = match self.read_comment_with_body(comment_id, kind).await {
                 Err(err) if is_not_found(&err) => {
                     return Err(self
                         .comment_not_of_kind(err, comment_id, kind, "deleted")
@@ -272,6 +317,9 @@ impl ConfluenceApi {
                 read => read?,
             };
             name.push_str(&holder(&comment));
+            body = comment["body"]["atlas_doc_format"]["value"]
+                .as_str()
+                .map(str::to_string);
             read = Some(comment);
         }
         let ids = self
@@ -299,6 +347,7 @@ impl ConfluenceApi {
             name,
             replies,
             mark,
+            body,
         })
     }
 
@@ -1194,5 +1243,23 @@ mod tests {
             "Could not read the restriction on page 456, so nothing was revoked"
         );
         assert!(format!("{err:#}").contains("403"), "{err:#}");
+    }
+
+    /// rust-works/jiraiya#728: a body is compared by what it says, so a
+    /// `localId` filled into ADF is no change, and a storage body is compared
+    /// as text.
+    #[test]
+    fn a_comment_body_is_compared_by_what_it_says() {
+        let adf = crate::test_support::paragraph_body("Text.");
+        let mut filled = adf.clone();
+        filled["content"][0]["attrs"] = serde_json::json!({"localId": ""});
+        let (adf, filled) = (adf.to_string(), filled.to_string());
+        let edited = crate::test_support::paragraph_body("Other.").to_string();
+        assert!(same_comment_body(Some(&adf), Some(&filled)));
+        assert!(!same_comment_body(Some(&adf), Some(&edited)));
+        assert!(!same_comment_body(Some(&adf), None));
+        assert!(same_comment_body(None, None));
+        assert!(same_comment_body(Some("<p>a</p>"), Some("<p>a</p>")));
+        assert!(!same_comment_body(Some("<p>a</p>"), Some("<p>b</p>")));
     }
 }

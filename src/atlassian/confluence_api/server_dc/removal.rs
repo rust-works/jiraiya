@@ -47,6 +47,22 @@ struct V1Removable {
     version: Option<ConfluenceVersion>,
     #[serde(default)]
     extensions: Option<V1CommentExtensions>,
+    #[serde(default)]
+    body: Option<V1CommentBody>,
+}
+
+/// The `body` of a v1 comment, read in the storage format.
+#[derive(Deserialize)]
+struct V1CommentBody {
+    #[serde(default)]
+    storage: Option<V1StorageBody>,
+}
+
+/// A body in the storage format.
+#[derive(Deserialize)]
+struct V1StorageBody {
+    #[serde(default)]
+    value: Option<String>,
 }
 
 /// The `extensions` of a v1 comment.
@@ -145,13 +161,17 @@ impl ConfluenceApi {
     /// Reads comment `id` on Server and Data Center and checks that it is a
     /// comment, of `kind` when Confluence gives its location: the check
     /// [`Self::comment_delete_target`] makes before a delete or its dry run
-    /// (rust-works/jiraiya#490).
+    /// (rust-works/jiraiya#490). Returns its body in the storage format, when
+    /// given.
     pub(in crate::atlassian::confluence_api) async fn v1_check_comment(
         &self,
         id: &str,
         kind: CommentKind,
-    ) -> Result<()> {
-        let Some(found) = self.v1_content::<V1Removable>(id, "").await? else {
+    ) -> Result<Option<String>> {
+        let Some(found) = self
+            .v1_content::<V1Removable>(id, "?expand=body.storage")
+            .await?
+        else {
             anyhow::bail!("No Confluence comment has ID {id}, so nothing was deleted");
         };
         ensure_type(
@@ -174,7 +194,7 @@ impl ConfluenceApi {
                 );
             }
         }
-        Ok(())
+        Ok(found.body.and_then(|b| b.storage).and_then(|s| s.value))
     }
 }
 
@@ -472,6 +492,39 @@ mod tests {
         assert!(sent(&server).await.is_empty());
     }
 
+    /// rust-works/jiraiya#728: on Server and Data Center too, a comment edited
+    /// since the question was asked is not deleted.
+    #[tokio::test]
+    async fn a_comment_edited_since_the_question_is_not_deleted() {
+        let server = MockServer::start().await;
+        let saying = |text: &str| json!({"id": "c1", "type": "comment", "body": {"storage": {"value": text}}});
+        crate::test_support::mount_changed_target(
+            &server,
+            &format!("{CONTEXT}/rest/api/content/c1"),
+            saying("<p>As asked.</p>"),
+            saying("<p>Edited.</p>"),
+        )
+        .await;
+        replies(&server, "c1", json!([])).await;
+        let api = pat(&server);
+        let asked = api
+            .comment_delete_target("c1", CommentKind::Footer, REFUSE)
+            .await
+            .unwrap();
+
+        let err = api
+            .delete_page_comment_as_asked("c1", CommentKind::Footer, REFUSE, Some(&asked))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.starts_with("Footer comment c1 was not deleted: its body changed"),
+            "{err}"
+        );
+        assert!(sent(&server).await.iter().all(|r| r.starts_with("GET ")));
+    }
+
     #[tokio::test]
     async fn a_comment_is_deleted_once_its_type_and_kind_are_checked() {
         let server = MockServer::start().await;
@@ -506,13 +559,13 @@ mod tests {
         assert_eq!(
             sent(&server).await,
             [
-                "GET /confluence/rest/api/content/c1",
+                "GET /confluence/rest/api/content/c1?expand=body.storage",
                 "GET /confluence/rest/api/content/c1/child/comment?limit=250",
                 "DELETE /confluence/rest/api/content/c1",
-                "GET /confluence/rest/api/content/c2",
+                "GET /confluence/rest/api/content/c2?expand=body.storage",
                 "GET /confluence/rest/api/content/c2/child/comment?limit=250",
                 "DELETE /confluence/rest/api/content/c2",
-                "GET /confluence/rest/api/content/c3",
+                "GET /confluence/rest/api/content/c3?expand=body.storage",
                 "GET /confluence/rest/api/content/c3/child/comment?limit=250",
                 "DELETE /confluence/rest/api/content/c3",
             ]

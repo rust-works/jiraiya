@@ -1725,7 +1725,7 @@ async fn run_jira_comment_delete(
     if dry_run {
         let url = client.issue_comment_url(key, comment_id)?;
         let target = client.comment_delete_target(key, comment_id).await?;
-        return dry_run_delete_yaml(&target, client.path_of(&url));
+        return dry_run_delete_yaml(&target.name, client.path_of(&url));
     }
     if !confirm {
         anyhow::bail!(
