@@ -193,6 +193,7 @@ Center. See also
 |-------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
 | `Not confirmed: standard input ended ...`       | Nobody could answer the question, as in a script or when the document came from standard input. Pass `--force`.     |
 | `Version conflict: page ...`                    | The page changed after it was read. Read it again, or overwrite with `--ignore-version`.                            |
+| `Stale document: the title or body of page ...` | A live doc was edited after it was read. Read it again, or overwrite with `--ignore-version`.                       |
 | `Refusing to write page ...`                    | The document describes another page, site or content type. Fix those lines, or use `--allow-mismatch`.              |
 | `The document is for issue ... on ...`          | A Jira document read from another site. Write it there, or change its `instance:` line to apply it here.            |
 | `Refusing to create the page under parent ...`  | A Confluence document read from another site. Create it there, pass the parent, or fix its `instance:` line.        |
@@ -216,7 +217,8 @@ opened in the editor normally passes.
 
 A live doc has nothing to publish or discard by hand: Confluence publishes its
 edits by itself. Wait about half a minute, read it again and redo the change on
-that reading, as those edits leave the version number as it was (see
+that reading, as those edits leave the version number as it was, and a document
+read before them is refused for its `digest` (see
 [live docs](specs/jfm.md#live-docs)). If it is still refused, the draft may only
 be out of date.
 

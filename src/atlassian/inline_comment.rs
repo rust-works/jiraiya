@@ -2647,6 +2647,7 @@ mod tests {
                 status: Some("current".to_string()),
                 version: Some(3),
                 parent_id: None,
+                live_doc: false,
             },
         }
     }

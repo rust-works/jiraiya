@@ -363,6 +363,11 @@ pub(crate) struct ConfluenceUserGetEntry {
 
 // ── Internal API response structs ───────────────────────────────────
 
+/// Whether `subtype`, as the v2 API reports it, is a live doc's.
+fn is_live_subtype(subtype: Option<&str>) -> bool {
+    subtype == Some("live")
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ConfluencePageResponse {
     pub(crate) id: String,
@@ -385,7 +390,7 @@ pub(crate) struct ConfluencePageResponse {
 impl ConfluencePageResponse {
     /// Whether this is a live doc.
     pub(crate) fn is_live_doc(&self) -> bool {
-        self.subtype.as_deref() == Some("live")
+        is_live_subtype(self.subtype.as_deref())
     }
 
     /// The publication date in a blog post's web link, if it has one. A
@@ -2488,9 +2493,17 @@ pub(crate) struct ConfluencePageStatus {
     pub(crate) parent_id: Option<String>,
     #[serde(rename = "parentType", default)]
     pub(crate) parent_type: Option<String>,
+    /// `live` for a live doc; absent for any other page or blog post.
+    #[serde(default)]
+    pub(crate) subtype: Option<String>,
 }
 
 impl ConfluencePageStatus {
+    /// Whether this is a live doc.
+    pub(crate) fn is_live_doc(&self) -> bool {
+        is_live_subtype(self.subtype.as_deref())
+    }
+
     /// The page or folder the content sits under, if it has a parent. A blog
     /// post has none, and neither does a trashed page.
     pub(crate) fn parent(self) -> Option<ContentParent> {

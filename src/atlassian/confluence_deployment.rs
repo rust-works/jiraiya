@@ -184,6 +184,7 @@ mod tests {
                 status: Some("current".to_string()),
                 version: Some(1),
                 parent_id: None,
+                live_doc: false,
             },
         }
     }

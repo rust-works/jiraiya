@@ -100,7 +100,8 @@ impl PatchCommand {
             } else {
                 OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"))
             },
-            // For a section of a Jira description; a page has its version.
+            // A page has its version, and a changed section of a live doc is
+            // not replaced.
             stale_read: None,
             on_changed_section: OnChangedSection::Refuse(None),
         };

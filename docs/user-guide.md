@@ -1830,7 +1830,9 @@ the page first:
 
 - A document whose `version` is no longer current is refused.
   `--ignore-version` overwrites the newer version. `--force` only skips the
-  question.
+  question. A [live doc](specs/jfm.md#live-docs) is edited without a new
+  version, so its document also carries a `digest`, refused in the same way once
+  the title or body differs.
 - A document that describes another page, site or content type is refused.
   `--allow-mismatch` applies only its title and body.
 - A changed space, parent or status, or an unknown frontmatter key, is an error.
@@ -1898,11 +1900,16 @@ What the comparison ignores is listed in
 A live doc has no Publish or Update button: Confluence publishes what is typed
 in it by itself, about half a minute after an edit, and the refusal says to wait.
 Then read it again before you write: those edits were seen to leave the version
-number as it was, so a document read earlier would replace them without a
-version conflict. That goes for the document `edit` keeps too: run `edit` again
-and copy your changes into it. For the same reason, avoid changing a live doc
-that someone is editing. See [live docs](specs/jfm.md#live-docs), including what
-is not known about edits still on their way.
+number as it was, so jiraiya compares the title and body instead. A read of a
+live doc records a `digest` of them (keep the line), and a write of that
+document is refused once the live doc says something else; `--ignore-version`
+overwrites it. A section read, a question left waiting (`write`, `patch`,
+`restore --version`, `delete --purge`) and an open `edit` are held to what was
+read in the same way; after such a refusal of `edit`, run it again and copy your
+changes into it. Edits published between that last read and the change are still
+replaced, so avoid changing a live doc that someone is editing. See
+[live docs](specs/jfm.md#live-docs), including what is not known about edits
+still on their way.
 
 ### Reading a page as it shows
 
@@ -2030,6 +2037,8 @@ jiraiya jira read PROJ-123 --section "## Steps"
   if the heading line was changed, and a page that has changed since the
   section was read is a version conflict (`--version` names another version to
   edit).
+- A live doc is edited without a new version, so its section read records a
+  `digest` too, and a replace of a section that has changed since is refused.
 - A Jira description has no version, so a Jira section read records a `digest`
   of the section's body, and putting it back is refused if the section has
   changed since. Read the section again and redo the edit, or pass
@@ -2253,7 +2262,9 @@ a trashed page without `--purge` or a draft without `--draft`, is refused before
 the question, and its dry run fails with the reason. The status is read again
 after the answer, and if the delete would now do something else, nothing is
 deleted. A permanent delete is held to more, as it cannot be undone: after a `y`
-a purge is refused if the page's version or title has changed, and a discard if
+a purge is refused if the page's version or title has changed (or the body of a
+[live doc](specs/jfm.md#live-docs), which changes without a new version), and a
+discard if
 the draft's title or body has (a draft stays at version 1 however often it is
 saved, so it is read with its body before the question and again after). A move
 to the trash is not refused for an edit. With `--force` nothing is asked, and
@@ -2342,7 +2353,8 @@ Each command reads the page first. `--dry-run` says what it would do, and
 `--force` skips the question. After you agree, a restore from the trash checks
 again that the page is still there and its title free, and `restore --version`
 reads the page again, and restores nothing if it was published since the
-question, if the title that `--restore-title` brings back has been taken, or if
+question (or, for a [live doc](specs/jfm.md#live-docs), edited), if the title
+that `--restore-title` brings back has been taken, or if
 an inline comment or an unpublished change in the editor would now be lost. Run
 it again to be asked about the page as it is (see
 [version conflicts](specs/jfm.md#version-conflicts)).

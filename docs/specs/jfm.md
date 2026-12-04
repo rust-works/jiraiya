@@ -162,8 +162,9 @@ description.
 | `status`       | No       | Page status (`"current"` or `"draft"`)                                              |
 | `version`      | No       | Version the page was read at (for optimistic locking), a number or a numeric string |
 | `parent_id`    | No       | Parent page or folder ID, a string or an integer. A blog post has none              |
+| `digest`       | No       | A [live doc](#live-docs) only: a fingerprint of its title and body as read          |
 
-`read` writes every key, but a Confluence document needs only `type`. A create
+`read` writes every key that applies, but a Confluence document needs only `type`. A create
 takes the space and title from `--space` and `--title` (the `space_key` and
 `title` parameters over MCP) when the document leaves them out, and a write does
 not check a key that is omitted (see below). IDs may be written unquoted
@@ -213,6 +214,7 @@ silently.
 | `parent_id`    | Must be the page's parent. Move a page with `confluence move`                         |
 | `status`       | Must be the page's status (see [Drafts and Trashed Pages](#drafts-and-trashed-pages)) |
 | `version`      | Must be the page's current version (see below)                                        |
+| `digest`       | Must be that of the title and body the live doc has now (see [Live Docs](#live-docs)) |
 | any other      | Rejected                                                                              |
 
 A key that is **omitted** is not checked. `instance` is compared by host and
@@ -434,12 +436,9 @@ none of this):
 - Publishing those edits made no new version: a live doc edited for some minutes
   stayed at version 1, the only entry in its history. So
   [the version check](#version-conflicts) does not see edits made in a live
-  doc's editor. Once Confluence has published them, the draft matches again, and
-  a document read before them is written over them with no refusal. The same
-  holds for edits published while a confirmation prompt or the `edit` editor is
-  open. Read a live doc again just before changing it, and avoid changing one
-  that someone is editing. After the refusal above, `edit` accepts nothing more:
-  run it again, and copy your changes from the document it kept.
+  doc's editor, and jiraiya compares what the live doc holds (below). After the
+  refusal above, `edit` accepts nothing more: run it again, and copy your
+  changes from the document it kept.
 - A write through the API made a new version, as for a page.
 - After `restore --version --restore-title`, the draft kept the newer title and
   still differed minutes later: waiting does not clear such a draft.
@@ -450,9 +449,47 @@ none of this):
   passed; the draft got the rest with the next edit. Eight later edits all
   reached the draft, seven within seconds and one after about 35 seconds.
 
+Since no version tells that a live doc was edited, a change is also held to what
+it held when it was read:
+
+- A read of a live doc gives a `digest` in its frontmatter, taken over the title
+  and the ADF body as read. A write of such a document (`write`,
+  `confluence_write`, dry run included) is refused when
+  the live doc has another title or body now, although at the `version` read.
+  Read it again and reapply the change, or overwrite what it holds with
+  `--ignore-version` (`ignore_version: true`); `--force` does not. A document
+  with a `version` but no `digest`, as an earlier version of jiraiya read it or
+  with the line removed, cannot be checked: it is written with a warning. The
+  `digest` is not meant to be written by hand, and other content has none.
+- A [section read](#section-reads) of a live doc gives a `digest` of the
+  section's body, and a replace of the section with it is refused when the
+  section holds something else now.
+- After a `y`, `write` and `patch` read the live doc again and refuse when its
+  title or body has changed since the question. `edit` does the same after the
+  editor, for the title or body the edit replaces, and accepting again cannot
+  succeed.
+- `restore --version` does the same for the body, and for the title when
+  `--restore-title` brings one back. `delete --purge` refuses when the body has
+  changed since the question, as well as the title.
+
+Bodies are compared as the [editor-draft check](#changes-refused-for-the-editors-draft)
+compares them, so what Confluence and its editor change by themselves, and the
+highlight of an inline comment, are no edit; inline comments keep their own
+check. A difference of any other kind refuses the change, even one nobody typed.
+
+This sees what Confluence has published by the time of the last read before the
+change. It is no conditional update: edits published between that read and the
+request are still replaced, as are edits not yet published (the editor-draft
+check is what refuses those). With `--force`, and over MCP, nothing is asked, so
+only a `digest` ties a change to an earlier reading: a document written as
+markdown without frontmatter or as ADF has none, and neither does a restore.
+Avoid changing a live doc that someone is editing.
+
 Not verified: what a write does to an edit that the editor has not saved, or
 that Confluence has saved and not yet published, and whether the latter is still
-published when the live doc is closed first.
+published when the live doc is closed first. That the comparison refuses a change
+after an edit made in the editor has not been run on a live site, only against
+the recorded behaviour above.
 
 #### Unchanged Writes
 
@@ -541,7 +578,8 @@ again and reapply the change, or overwrite the newer version with
 confirmation prompt and does not override a conflict.
 
 An edit made in the editor of a [live doc](#live-docs) was seen to be published
-without a new version, so no version conflict shows it.
+without a new version, so no version conflict shows it. A live doc is told apart
+by its title and body instead, as described there.
 
 A write that creates a new version leaves the document behind it, so it has to be
 read again before it can be written a second time. A write that makes none (see
@@ -1344,7 +1382,7 @@ Run the installer.
 | `section`      | The heading, as `--section` (`section`) takes it.                                                           |
 | `occurrence`   | Which of the headings `section` matches this is, for `--occurrence` (`occurrence`); only when more than one. |
 | `occurrences`  | How many headings `section` matched; only with `occurrence`.                                                |
-| `digest`       | A fingerprint of the section's body as read; Jira only, whose descriptions have no version.                 |
+| `digest`       | A fingerprint of the section's body as read; for Jira, whose descriptions have no version, and a live doc.  |
 
 A section read is not the document, and writing it as one would delete the rest.
 So everything that takes a whole body (a write, create, comment, description or
@@ -1372,6 +1410,11 @@ edit keeps. With the frontmatter, the edit is also held to the read:
   at `version`. After one edit of a page, read its other sections again, or
   give the version to edit with `--version` (`version`), which takes the place
   of the document's.
+- A [live doc](#live-docs) is edited without a new version, so a replace of its
+  section is also refused unless the body of the section still has the `digest`
+  read; read it again and redo the edit. No flag replaces it anyway. A read with
+  no `digest` cannot be checked: it replaces the section as it is then, with a
+  warning.
 - A Jira description has no version, so a replace is refused unless the body of
   the section still has the `digest` read, that is, holds the same content.
   `--overwrite-changed-section` (`overwrite_changed_section`) replaces it
@@ -1386,7 +1429,8 @@ The `digest` is `sha256:` and 64 hex digits, taken over the ADF of the blocks
 below the heading, compared as for [Unchanged Writes](#unchanged-writes), so
 attributes that carry no content do not change it. No `localId` of a node or
 mark does either, since an editor may assign one to what nobody has changed.
-It is not meant to be written by hand.
+For a live doc, what the [editor-draft check](#changes-refused-for-the-editors-draft)
+sets aside does not either. It is not meant to be written by hand.
 
 Markdown with the marker line but no frontmatter is still refused for an append
 and for a replace of a section with another heading. On Jira, a replace with it

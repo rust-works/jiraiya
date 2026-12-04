@@ -66,6 +66,11 @@ pub enum ContentMetadata {
         version: Option<u32>,
         /// Parent page ID. A blog post has none.
         parent_id: Option<String>,
+        /// Whether it is a live doc, whose editor publishes what is typed
+        /// without a new version number, so that [`Self::Confluence::version`]
+        /// does not say whether the content has changed
+        /// (rust-works/jiraiya#736).
+        live_doc: bool,
     },
 }
 
@@ -169,6 +174,7 @@ mod tests {
             status: Some("current".to_string()),
             version: Some(7),
             parent_id: None,
+            live_doc: false,
         };
         match &meta {
             ContentMetadata::Confluence {

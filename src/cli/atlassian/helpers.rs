@@ -1171,6 +1171,7 @@ mod tests {
                         status: Some("current".to_string()),
                         version: Some(1),
                         parent_id: None,
+                        live_doc: false,
                     },
                 },
                 update_called: std::sync::Mutex::new(false),
@@ -2622,6 +2623,7 @@ mod tests {
             status: Some("current".to_string()),
             version: Some(2),
             parent_id: None,
+            live_doc: false,
         };
         apply_edit(&api, &original, RESPELT).await.unwrap();
         assert!(!api.was_update_called());
@@ -3580,6 +3582,7 @@ mod tests {
             status: Some("current".to_string()),
             version: Some(1),
             parent_id: None,
+            live_doc: false,
         };
         api.inline_comments = vec![ConfluenceComment {
             id: "101".to_string(),
@@ -3694,6 +3697,7 @@ mod tests {
                     status: Some("draft".to_string()),
                     version: Some(1),
                     parent_id: None,
+                    live_doc: false,
                 };
                 api
             };
@@ -3868,6 +3872,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confluence_edit_of_a_live_doc_published_since_it_began_is_refused() {
+        // Issue rust-works/jiraiya#736: the version stays as it was.
+        let mut api = commented(ConfluenceContentType::Page);
+        if let ContentMetadata::Confluence { live_doc, .. } = &mut api.content.metadata {
+            *live_doc = true;
+        }
+        let original = api.content.clone();
+        // Confluence published what was typed in the editor during the edit.
+        api.content.body_adf = Some(crate::test_support::paragraph_body("Typed meanwhile."));
+        for edit in [("The [", "Then ["), ("title: Test Page", "title: Renamed")] {
+            let result = apply_edit(&api, &original, &[edit]).await;
+            if edit.1 == "Then [" {
+                let err = result.unwrap_err();
+                assert!(err.is::<crate::atlassian::recheck::LiveDocMovedOn>());
+                assert!(
+                    err.to_string().starts_with(
+                        "Refusing to write page 12345: its body changed since the write was \
+                         planned, at the same version"
+                    ),
+                    "{err}"
+                );
+                assert!(!api.was_update_called());
+            } else {
+                // An edit of the title alone keeps the body as it is now.
+                result.unwrap();
+                assert!(api.was_update_called());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn confluence_edit_of_content_published_since_it_began_is_a_version_conflict() {
         const SITE: &str = "https://example.atlassian.net";
         let mut api = commented(ConfluenceContentType::Page);
@@ -3879,6 +3914,7 @@ mod tests {
             status: Some("current".to_string()),
             version: Some(2),
             parent_id: None,
+            live_doc: false,
         };
         api.editor_draft = Some(EditorDraft {
             live_doc: false,
@@ -3917,6 +3953,7 @@ mod tests {
             status: Some("current".to_string()),
             version: None,
             parent_id: None,
+            live_doc: false,
         };
         let edited = content_item_to_document(&api.content, SITE)
             .unwrap()
@@ -3959,6 +3996,7 @@ mod tests {
                 status: Some("current".to_string()),
                 version: Some(1),
                 parent_id: None,
+                live_doc: false,
             };
             let original = content_item_to_document(&api.content, SITE)
                 .unwrap()

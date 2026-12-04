@@ -1954,4 +1954,163 @@ mod tests {
         result.unwrap();
         assert_eq!(updates, 1);
     }
+
+    /// Writes [`DOCUMENT`] to published page 12345 at version 3, a live doc
+    /// when `live`, asking first and answering `y`, with the title and body in
+    /// `meanwhile` published at that version while it asks. Returns the result
+    /// and the number of updates sent.
+    async fn write_published_asking(
+        live: bool,
+        meanwhile: Option<(&str, serde_json::Value)>,
+        force: bool,
+    ) -> (Result<()>, usize) {
+        use crate::test_support::{as_live_doc, content_answer};
+
+        let server = mock_page("current", 3).await;
+        let empty = serde_json::json!({"version": 1, "type": "doc", "content": []});
+        let read = |title: &str, body: &serde_json::Value| {
+            let answer = content_answer("12345", "98765", ("current", 3), title, body);
+            if live {
+                as_live_doc(answer)
+            } else {
+                answer
+            }
+        };
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param_is_missing("get-draft"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(read("Old", &empty)))
+            .with_priority(3)
+            .mount(&server)
+            .await;
+        let asked = Arc::new(AtomicBool::new(false));
+        if let Some((title, body)) = meanwhile {
+            // The editor's draft holds what has been published, so only the
+            // content tells of the change.
+            crate::test_support::mount_editor_draft_once(
+                &server, "pages", "12345", title, &body, &asked,
+            )
+            .await;
+            crate::test_support::mount_content_changed_once(
+                &server,
+                "pages",
+                "12345",
+                read(title, &body),
+                &asked,
+            )
+            .await;
+        }
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        fs::write(&file_path, DOCUMENT.replace("INSTANCE", &server.uri())).unwrap();
+        let mut cmd = command(&file_path);
+        cmd.force = force;
+        let result = cmd
+            .dispatch_asking(
+                ConfluenceContentType::Page,
+                || {
+                    let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                    Ok((client, server.uri()))
+                },
+                || {
+                    asked.store(true, Ordering::SeqCst);
+                    Ok(true)
+                },
+            )
+            .await;
+        (result, crate::test_support::put_bodies(&server).await.len())
+    }
+
+    #[tokio::test]
+    async fn a_live_doc_edited_while_the_prompt_waits_is_not_written_over() {
+        // Issue rust-works/jiraiya#736: the version stays as it was.
+        let typed = crate::test_support::paragraph_body("Typed meanwhile.");
+        let empty = serde_json::json!({"version": 1, "type": "doc", "content": []});
+        for (title, body, changed) in [
+            ("Old", typed.clone(), "its body"),
+            ("Newer", empty, "its title (now \"Newer\")"),
+            ("Newer", typed, "its title (now \"Newer\") and its body"),
+        ] {
+            let (result, updates) = write_published_asking(true, Some((title, body)), false).await;
+            let message = result.unwrap_err().to_string();
+            assert_eq!(
+                message,
+                format!(
+                    "Refusing to write page 12345: {changed} changed since the write was \
+                     planned, at the same version. It is a live doc, whose editor publishes what \
+                     is typed without a new version, so no version conflict shows this, and the \
+                     write would replace what you have not been shown. Nothing was written: read \
+                     the page again, then make the change on that reading"
+                )
+            );
+            assert_eq!(updates, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_doc_left_alone_a_page_and_a_forced_write_are_written() {
+        let typed = || crate::test_support::paragraph_body("Typed meanwhile.");
+        for (live, meanwhile, force) in [
+            (true, None, false),
+            // A page has its version to tell of a change.
+            (false, Some(("Old", typed())), false),
+            // Nothing was asked, so nothing is held to an earlier reading.
+            (true, Some(("Old", typed())), true),
+        ] {
+            let (result, updates) = write_published_asking(live, meanwhile, force).await;
+            result.unwrap();
+            assert_eq!(updates, 1, "live {live}, force {force}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_read_from_a_live_doc_is_not_written_over_later_edits() {
+        // Issue rust-works/jiraiya#736: the document is at the live doc's
+        // version, and its digest alone tells that it is out of date.
+        let typed = crate::test_support::paragraph_body("Typed since.");
+        let digest = crate::atlassian::adf_compare::held_digest(
+            Some("Old"),
+            Some(&serde_json::json!({"version": 1, "type": "doc", "content": []})),
+            "12345",
+        );
+        let document = DOCUMENT
+            .replace("title: My Page", &format!("title: Old\ndigest: {digest}"))
+            .replace("space_key: ENG", "space_key: ENG\nversion: 3");
+        for (ignore_version, dry_run) in [(false, false), (false, true), (true, false)] {
+            let server = mock_page("current", 3).await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .and(wiremock::matchers::query_param_is_missing("get-draft"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    crate::test_support::as_live_doc(crate::test_support::content_answer(
+                        "12345",
+                        "98765",
+                        ("current", 3),
+                        "Old",
+                        &typed,
+                    )),
+                ))
+                .with_priority(3)
+                .mount(&server)
+                .await;
+            crate::test_support::mount_editor_draft(&server, "pages", "12345", "Old", &typed).await;
+            let (result, updates) = write_to(server, &document, |cmd| {
+                cmd.ignore_version = ignore_version;
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            if ignore_version {
+                result.unwrap();
+                assert_eq!(updates.len(), 1);
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.starts_with("Stale document: the title or body of page 12345"),
+                    "{message}"
+                );
+                assert!(message.ends_with("pass --ignore-version"), "{message}");
+                assert!(updates.is_empty(), "{updates:?}");
+            }
+        }
+    }
 }
