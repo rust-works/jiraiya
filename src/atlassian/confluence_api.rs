@@ -1026,6 +1026,26 @@ impl ContentRemoval {
         }
     }
 
+    /// Plans deleting attachment `id`, whose status is `status` (current when
+    /// Confluence does not say): with `purge`, deleting it permanently.
+    ///
+    /// A purge applies only to a trashed attachment (Cloud answers one of a
+    /// current attachment with a 404, rust-works/jiraiya#560), so any other
+    /// is trashed first. One already in the trash is refused without `purge`:
+    /// there is nothing left to move there, and Confluence Cloud would answer
+    /// the `DELETE` with success (rust-works/jiraiya#494).
+    pub(crate) fn plan_attachment(id: &str, status: Option<&str>, purge: bool) -> Result<Self> {
+        match (status, purge) {
+            (Some("trashed"), false) => anyhow::bail!(
+                "Attachment {id} is already in the trash; pass --purge (MCP: `purge`) to delete it \
+                 permanently"
+            ),
+            (Some("trashed"), true) => Ok(Self::Purge),
+            (_, false) => Ok(Self::Trash),
+            (_, true) => Ok(Self::TrashThenPurge),
+        }
+    }
+
     /// The query string of each `DELETE` the plan sends, in order.
     pub fn queries(self) -> &'static [Option<&'static str>] {
         match self {
@@ -1045,23 +1065,6 @@ impl ContentRemoval {
             Self::Discard => "discarded (deleted permanently, not moved to the trash)",
         }
     }
-}
-
-/// Refuses to delete attachment `id`, whose status is `status`, when it is
-/// already in the trash and `purge` is not set: there is nothing left to move
-/// there, and Confluence Cloud would answer the `DELETE` with success.
-pub(crate) fn ensure_attachment_deletable(
-    id: &str,
-    status: Option<&str>,
-    purge: bool,
-) -> Result<()> {
-    if status == Some("trashed") && !purge {
-        anyhow::bail!(
-            "Attachment {id} is already in the trash; pass --purge (MCP: `purge`) to delete it \
-             permanently"
-        );
-    }
-    Ok(())
 }
 
 /// Confluence Cloud REST API v2 backend.
@@ -6051,33 +6054,48 @@ impl ConfluenceApi {
         })
     }
 
-    /// Deletes an attachment by ID.
+    /// Deletes an attachment by ID: moves it to the trash, or with `purge`
+    /// deletes it permanently (requires space admin).
     ///
-    /// When `purge` is true, permanently purges (requires space admin);
-    /// otherwise the attachment is moved to trash. Without `purge` it is read
-    /// first, and one already in the trash is refused with no `DELETE` sent.
+    /// It is read first, and deleted as [`ContentRemoval::plan_attachment`]
+    /// decides from its status: one not yet in the trash is moved there and
+    /// then purged, and one already there is refused without `purge`, with no
+    /// `DELETE` sent. A failed purge after the move says the attachment was
+    /// left in the trash. A cancelled call ([`interrupt::requested`]) sends no
+    /// purge after the move, and fails with [`Cancelled`].
     pub async fn delete_attachment(&self, attachment_id: &str, purge: bool) -> Result<()> {
         if self.client.is_confluence_server_dc() {
             return self.v1_delete_attachment(attachment_id, purge).await;
         }
-        let mut url = self.attachment_url(attachment_id)?;
-        if purge {
-            // A purge is sent with nothing read: Confluence documents it for a
-            // trashed attachment, and answers for itself about any other.
-            url.push_str("?purge=true");
-        } else {
-            let entry = self
-                .get_attachment_entry(attachment_id)
-                .await
-                .map_err(|err| missing_target(err, &format!("attachment {attachment_id}")))?;
-            ensure_attachment_deletable(attachment_id, entry.status.as_deref(), purge)?;
+        let url = self.attachment_url(attachment_id)?;
+        let entry = self
+            .get_attachment_entry(attachment_id)
+            .await
+            .map_err(|err| missing_target(err, &format!("attachment {attachment_id}")))?;
+        let removal =
+            ContentRemoval::plan_attachment(attachment_id, entry.status.as_deref(), purge)?;
+        for (i, query) in removal.queries().iter().enumerate() {
+            ensure_removal_not_stopped(removal, i, "Attachment", attachment_id, None)?;
+            let url = match query {
+                Some(query) => format!("{url}?{query}"),
+                None => url.clone(),
+            };
+            let sent = self.send_delete(&url).await;
+            if i == 0 {
+                sent?;
+            } else {
+                sent.with_context(|| {
+                    format!("Attachment {attachment_id} was moved to the trash but not purged")
+                })?;
+            }
         }
-
-        let response = self.client.delete(&url).await?;
-
-        AtlassianClient::ensure_success(response).await?;
-
         Ok(())
+    }
+
+    /// One `DELETE` of `url`, failing on any answer but success.
+    async fn send_delete(&self, url: &str) -> Result<()> {
+        let response = self.client.delete(url).await?;
+        AtlassianClient::ensure_success(response).await.map(drop)
     }
 
     /// Fetches metadata for a single attachment by ID (v2 API).
@@ -17429,25 +17447,109 @@ mod tests {
         );
     }
 
-    /// A purge sends its one `DELETE`, reading nothing first.
+    /// rust-works/jiraiya#560: Cloud answers a purge of a current attachment
+    /// with a 404, so it is trashed first. One in the trash is only purged.
     #[tokio::test]
-    async fn delete_attachment_with_purge() {
-        let server = wiremock::MockServer::start().await;
+    async fn delete_attachment_with_purge_trashes_what_is_not_in_the_trash() {
+        for (status, sent) in [
+            (
+                "current",
+                [
+                    "GET /wiki/api/v2/attachments/att-1",
+                    "DELETE /wiki/api/v2/attachments/att-1",
+                    "DELETE /wiki/api/v2/attachments/att-1?purge=true",
+                ]
+                .as_slice(),
+            ),
+            (
+                "trashed",
+                [
+                    "GET /wiki/api/v2/attachments/att-1",
+                    "DELETE /wiki/api/v2/attachments/att-1?purge=true",
+                ]
+                .as_slice(),
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_attachment_in(&server, status).await;
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .mount(&server)
+                .await;
 
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            let api = ConfluenceApi::new(client);
+            api.delete_attachment("att-1", true).await.unwrap();
+            assert_eq!(requests_of(&server).await, sent, "{status}");
+        }
+    }
+
+    /// A purge refused after the move says the attachment is in the trash.
+    #[tokio::test]
+    async fn a_failed_purge_after_the_trash_says_the_attachment_is_in_the_trash() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_in(&server, "current").await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
-            .and(wiremock::matchers::query_param("purge", "true"))
+            .and(wiremock::matchers::query_param_is_missing("purge"))
             .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::query_param("purge", "true"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("no"))
             .expect(1)
             .mount(&server)
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
-        assert!(api.delete_attachment("att-1", true).await.is_ok());
+        let err = api.delete_attachment("att-1", true).await.unwrap_err();
         assert_eq!(
-            requests_of(&server).await,
-            ["DELETE /wiki/api/v2/attachments/att-1?purge=true"]
+            err.to_string(),
+            "Attachment att-1 was moved to the trash but not purged"
+        );
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+    }
+
+    /// rust-works/jiraiya#625: cancelled during the move to the trash, a
+    /// purge of an attachment is not sent; cancelled before it, nothing is.
+    #[tokio::test]
+    async fn a_cancelled_purge_of_a_current_attachment_stops_before_the_next_request() {
+        use crate::atlassian::interrupt::test_support::{cancelled, CancelOnRequest};
+        use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
+
+        let server = wiremock::MockServer::start().await;
+        let token = tokio_util::sync::CancellationToken::new();
+        mount_attachment_in(&server, "current").await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(CancelOnRequest {
+                token: token.clone(),
+                response: wiremock::ResponseTemplate::new(204),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+
+        for (token, expected) in [
+            (
+                token,
+                "The request was cancelled, so jiraiya sent no further request: Attachment \
+                 att-1 was moved to the trash and not purged",
+            ),
+            (cancelled(), NOTHING_SUBMITTED),
+        ] {
+            let error = interrupt::scope(token, api.delete_attachment("att-1", true))
+                .await
+                .unwrap_err();
+            assert_eq!(error.downcast::<Cancelled>().unwrap().0, expected);
+        }
+        assert_eq!(
+            crate::test_support::writes_sent(&server).await,
+            ["DELETE /wiki/api/v2/attachments/att-1"]
         );
     }
 
@@ -17511,19 +17613,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_trashed_attachment_without_purge_is_refused() {
-        for (status, purge) in [
-            (Some("current"), false),
-            (Some("current"), true),
-            (Some("trashed"), true),
-            (None, false),
+    fn an_attachment_delete_is_planned_from_its_status() {
+        for (status, purge, removal) in [
+            (Some("current"), false, ContentRemoval::Trash),
+            (Some("current"), true, ContentRemoval::TrashThenPurge),
+            (Some("trashed"), true, ContentRemoval::Purge),
+            (None, false, ContentRemoval::Trash),
+            (None, true, ContentRemoval::TrashThenPurge),
         ] {
-            assert!(
-                ensure_attachment_deletable("att-1", status, purge).is_ok(),
+            assert_eq!(
+                ContentRemoval::plan_attachment("att-1", status, purge).unwrap(),
+                removal,
                 "{status:?} {purge}"
             );
         }
-        let err = ensure_attachment_deletable("att-1", Some("trashed"), false).unwrap_err();
+        let err = ContentRemoval::plan_attachment("att-1", Some("trashed"), false).unwrap_err();
         assert!(err.to_string().contains("already in the trash"), "{err}");
     }
 

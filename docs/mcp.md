@@ -713,7 +713,7 @@ which it waits for, so that what it did is known:
 | `confluence_label_add`                                                     | batches of 20 labels                |
 | `confluence_label_remove`                                                  | labels                              |
 | `confluence_delete`, `confluence_blog_delete` with `purge: true`           | the move to the trash and the purge |
-| `confluence_attachment_delete` with `purge: true`, on Server/Data Center   | the move to the trash and the purge |
+| `confluence_attachment_delete` with `purge: true`                          | the move to the trash and the purge |
 
 Nothing is undone: what was made before the cancel stays, so a cancelled clone
 can lack some of its links, the `Cloners` one among them. Check the request log
@@ -1088,7 +1088,8 @@ These behave as the CLI does:
 - `confluence_attachment_delete` moves the attachment to the trash. One that is
   already there is refused (``Attachment att123 is already in the trash; pass
   --purge (MCP: `purge`) to delete it permanently``), with nothing deleted,
-  unless `purge: true`, which removes it permanently.
+  unless `purge: true`, which removes it permanently: one not yet in the trash
+  is moved there, then purged, and is left there if the purge fails.
 
 ### `dry_run: true`
 

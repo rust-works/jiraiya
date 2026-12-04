@@ -1163,7 +1163,7 @@ mod builder_tests {
             api.get_space_root_pages(RAW),
             format!("GET /wiki/api/v2/spaces/{ENC}/pages?depth=root&limit=50")
         );
-        // A delete reads the attachment first; a purge sends only the DELETE.
+        // A delete reads the attachment first, with a purge or without.
         sends!(
             s,
             api.delete_attachment(RAW, false),
@@ -1172,7 +1172,7 @@ mod builder_tests {
         sends!(
             s,
             api.delete_attachment(RAW, true),
-            format!("DELETE /wiki/api/v2/attachments/{ENC}?purge=true")
+            format!("GET /wiki/api/v2/attachments/{ENC}")
         );
         // A purge is only ever requested by the flag, not by the ID.
         s.reset().await;

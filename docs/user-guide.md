@@ -341,12 +341,12 @@ Delete PROJ-123 (Fix login)? [y/N]
   `jira delete` and `confluence delete` also check the sub-tasks or the status,
   and `confluence attachment delete` the status.
   `--force` without `--dry-run` skips these reads, as it skips the question,
-  except the status read that stops a delete of what is already in the trash
-  and the read of a label command's content that says what it is (a blog post,
-  or a folder that is refused):
-  `confluence delete` and `blog delete` always make it, and `confluence
-  attachment delete` makes it without `--purge` (on Server and Data Center,
-  with it too). `confluence comment delete` makes all its checks either way.
+  except the status read of a Confluence delete, which stops a delete of what
+  is already in the trash and says what a purge has to send, and the read of a
+  label command's content that says what it is (a blog post, or a folder that
+  is refused): `confluence delete`, `blog delete` and `attachment delete`
+  always make the status read. `confluence comment delete` makes all its checks
+  either way.
   Dry runs of `jira write`, `confluence write` and `confluence comment
   reanchor` read from the site where there is something to check. So do dry
   runs of `jira move`, `jira bulk transition`, `jira bulk edit` and
@@ -2759,8 +2759,13 @@ jiraiya confluence attachment delete att98765                  # to the trash
   It replaces a file only with `--overwrite`.
 - `delete` moves an attachment to the trash. One that is already there is
   refused, with nothing deleted, by `--dry-run`, the question and `--force`
-  alike. `delete --purge` permanently removes an attachment that is already in
-  the trash. If it is restored while the question waits, nothing is deleted.
+  alike.
+- `delete --purge` deletes an attachment permanently and needs space
+  administrator permission. Confluence purges only what is in the trash, so one
+  that is not there yet is moved there and then purged, as the question and
+  `--dry-run` say; if the purge fails, it is left in the trash, and the error
+  says so. If a trashed attachment is restored while the question waits,
+  nothing is deleted.
 
 A dry run of a trashed attachment:
 
