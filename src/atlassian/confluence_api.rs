@@ -5109,7 +5109,9 @@ impl ConfluenceApi {
     /// from either kind's endpoint (rust-works/jiraiya#574), and a comment
     /// does not go to the trash, so a wrong `kind` is refused here, and a
     /// comment with replies is deleted only as `on_replies` allows. Returns
-    /// what was read.
+    /// what was read. A cancelled call ([`interrupt::requested`]) does not
+    /// delete the comment it read, and fails with [`Cancelled`]
+    /// (rust-works/jiraiya#661).
     pub async fn delete_page_comment(
         &self,
         comment_id: &str,
@@ -5119,6 +5121,13 @@ impl ConfluenceApi {
         let target = self
             .comment_delete_target(comment_id, kind, on_replies)
             .await?;
+        if interrupt::requested() {
+            return Err(Cancelled(format!(
+                "{NOTHING_SUBMITTED}: {} was not deleted",
+                capitalised(&target.name)
+            ))
+            .into());
+        }
         if self.client.is_confluence_server_dc() {
             self.v1_delete_comment(comment_id).await?;
         } else {

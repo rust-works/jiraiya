@@ -9,6 +9,10 @@
 //! again: it waits [`until_requested`] beside its retry delay
 //! (rust-works/jiraiya#624).
 //!
+//! A purge, a draft discard and a comment delete cannot be undone, so each is
+//! refused once a stop is requested, although it is one request
+//! (rust-works/jiraiya#661).
+//!
 //! The signal is the token [`scope`] puts around some work, as the MCP server
 //! does around each tool call. Outside a scope, as in the CLI, which Ctrl-C
 //! ends, a stop is never requested. The scope is task-local, like
