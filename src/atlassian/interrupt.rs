@@ -11,7 +11,9 @@
 //!
 //! A purge, a draft discard and a comment delete cannot be undone, so each is
 //! refused once a stop is requested, although it is one request
-//! (rust-works/jiraiya#661).
+//! (rust-works/jiraiya#661). They, and the submit of a bulk delete, are asked
+//! about once more as the request is handed on to be sent, past any wait for
+//! an OAuth token to be refreshed (rust-works/jiraiya#710).
 //!
 //! The signal is the token [`scope`] puts around some work, as the MCP server
 //! does around each tool call. Outside a scope, as in the CLI, which Ctrl-C

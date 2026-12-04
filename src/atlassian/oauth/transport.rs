@@ -15,7 +15,10 @@
 //!   ([`Session::refresh_after_unauthorized`]), and one that says the token's
 //!   scopes do not match becomes an error naming the scopes the operation needs;
 //! - once a stop is requested ([`interrupt`]), a request that changes the site
-//!   is not sent again after that refresh.
+//!   is not sent again after that refresh. A first send is not refused here:
+//!   a caller whose request must not follow a stop asks at the start of the
+//!   function that sends it, which is called once the token is had
+//!   (rust-works/jiraiya#710).
 //!
 //! What goes over the wire, retries and the request log stay with the client:
 //! this module is handed a function that sends one hop.
@@ -77,7 +80,8 @@ impl OAuthTransport {
     ///
     /// `hop` sends one request, to the URL it is given with the header it is
     /// given (none off the gateway), and returns its response, retries and
-    /// logging included.
+    /// logging included. It is called once the token is had, after any wait
+    /// for a refresh, and an error it returns is returned as it is.
     ///
     /// # Errors
     ///
