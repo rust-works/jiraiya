@@ -2473,6 +2473,8 @@ pub(crate) struct ConfluencePageStatus {
     pub(crate) title: String,
     #[serde(default)]
     pub(crate) status: Option<String>,
+    #[serde(default)]
+    pub(crate) version: Option<ConfluenceVersion>,
     #[serde(rename = "parentId", default)]
     pub(crate) parent_id: Option<String>,
     #[serde(rename = "parentType", default)]

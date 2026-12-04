@@ -797,13 +797,13 @@ mod tests {
             s,
             c,
             c.plan_removal(Page, "12345", true, false),
-            "GET /rest/api/content/12345?status=any"
+            "GET /rest/api/content/12345?status=any&expand=version"
         );
         v1!(
             s,
             c,
             c.delete_page("12345", false),
-            "GET /rest/api/content/12345?status=any"
+            "GET /rest/api/content/12345?status=any&expand=version"
         );
         v1!(
             s,
@@ -815,7 +815,7 @@ mod tests {
             s,
             c,
             c.removal_subject(BlogPost, "12345"),
-            "GET /rest/api/content/12345?status=any"
+            "GET /rest/api/content/12345?status=any&expand=version"
         );
         v1!(
             s,
