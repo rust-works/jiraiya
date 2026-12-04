@@ -532,7 +532,8 @@ page. Only
 the description is sent. Jira cannot make an update conditional, so the
 description is read again just before the update, and the edit is refused if it
 has changed since. A change made between that read and the update is still
-overwritten.
+overwritten. Putting back a section read earlier is also
+[refused if that section has changed](#reading-one-section) since the read.
 
 ```bash
 jiraiya jira patch PROJ-123 steps.md --section Steps --dry-run
@@ -2009,8 +2010,14 @@ jiraiya jira read PROJ-123 --section "## Steps"
   back. It is refused for another page, issue or section, with `--append`, or
   if the heading line was changed, and a page that has changed since the
   section was read is a version conflict (`--version` names another version to
-  edit). A Jira description has no version, so the section is replaced as it is
-  then.
+  edit).
+- A Jira description has no version, so a Jira section read records a `digest`
+  of the section's body, and putting it back is refused if the section has
+  changed since. Read the section again and redo the edit, or pass
+  `jira patch --overwrite-changed-section` to discard the change (add
+  `--dry-run` to see it first). Changes to other parts of the description do
+  not matter. A section file with no `digest`, as an earlier version of jiraiya
+  wrote, still replaces the section, with a warning that it cannot be checked.
 - `--section` outputs JFM only. It goes with `--version` and `--out-file`, and
   not with `--rendered` or `--format adf`. `jira read --section` takes one key,
   and not `--fields` or `--all-fields`.

@@ -942,8 +942,11 @@ The result is a JFM document marked as one section
 (`type: confluence-section` or `jira-section`). Every tool that takes a whole
 body refuses it, so it cannot be written over the rest of the page. A `*_patch`
 tool of the same heading takes it back, edited, as `content`; its `version`
-then defaults to the one read. See
-[section reads](specs/jfm.md#section-reads).
+then defaults to the one read. A Jira description has no version, so a Jira
+section read carries a `digest` of the section's body instead, and `jira_patch`
+refuses to replace a section that has changed since, unless
+`overwrite_changed_section: true`. A read with no `digest` is accepted with a
+warning. See [section reads](specs/jfm.md#section-reads).
 
 ### Section edits (`*_patch` tools)
 

@@ -14,13 +14,16 @@
 //! their keys.
 //!
 //! `same_draft_body` compares the Confluence editor's draft with the published
-//! body, setting aside more.
+//! body, setting aside more. `content_digest` fingerprints a run of blocks by
+//! what it says, to tell later whether it has changed.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
-use crate::atlassian::adf::{is_editor_attr, AdfDocument};
+use crate::atlassian::adf::{is_editor_attr, AdfDocument, AdfNode};
+use crate::atlassian::adf_schema::drift::hex_encode;
 
 /// The `localId` an editor gives a node before it has a real one.
 const NIL_LOCAL_ID: &str = "00000000-0000-0000-0000-000000000000";
@@ -39,6 +42,16 @@ pub fn same_body(written: &AdfDocument, stored: &Value) -> bool {
 /// an editor leaves a cleared field.
 pub fn same_document(a: Option<&Value>, b: Option<&Value>) -> bool {
     normalize_document(a) == normalize_document(b)
+}
+
+/// A digest of `blocks`, as `sha256:` and 64 hex digits: the same for blocks
+/// that [`same_document`] takes to hold the same content.
+pub(crate) fn content_digest(blocks: &[AdfNode]) -> serde_json::Result<String> {
+    let doc = serde_json::json!({"type": "doc", "version": 1, "content": blocks});
+    // Normalizing sorts every object's keys, so equal content is written as
+    // equal text.
+    let text = normalize_document(Some(&serde_json::to_value(doc)?)).to_string();
+    Ok(format!("sha256:{}", hex_encode(&Sha256::digest(text))))
 }
 
 /// `doc` with everything that carries no content taken out.
@@ -384,6 +397,31 @@ mod tests {
 
     fn same(a: &Value, b: &Value) -> bool {
         same_document(Some(a), Some(b))
+    }
+
+    #[test]
+    fn a_digest_is_equal_for_blocks_holding_the_same_content() {
+        let digest = |blocks: Value| {
+            let blocks: Vec<AdfNode> = serde_json::from_value(blocks).unwrap();
+            content_digest(&blocks).unwrap()
+        };
+        let one = digest(json!([para(json!([{"type": "text", "text": "hi"}]))]));
+        let (algorithm, hex) = one.split_once(':').unwrap();
+        assert_eq!(algorithm, "sha256");
+        assert_eq!(hex.len(), 64);
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "{one}");
+        let respelled = json!([{"type": "paragraph", "attrs": {"localId": ""}, "content": [
+            {"type": "text", "text": "h"}, {"type": "text", "text": "i"}]}]);
+        assert_eq!(digest(respelled), one);
+        assert_ne!(
+            digest(json!([para(json!([{"type": "text", "text": "ho"}]))])),
+            one
+        );
+        let identified = json!([{"type": "paragraph", "attrs": {"localId": "a1"}, "content": [
+            {"type": "text", "text": "hi"}]}]);
+        assert_ne!(digest(identified), one);
+        // Empty paragraphs alone are no content.
+        assert_eq!(digest(json!([{"type": "paragraph"}])), digest(json!([])));
     }
 
     #[test]

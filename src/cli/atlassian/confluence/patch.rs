@@ -8,7 +8,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_CLI};
 use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
-use crate::atlassian::content_patch::{hold_to_read, PatchChecks, PatchProduct};
+use crate::atlassian::content_patch::{hold_to_read, OnChangedSection, PatchChecks, PatchProduct};
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::cli::atlassian::helpers::{confirm_apply, create_client};
@@ -100,6 +100,9 @@ impl PatchCommand {
             } else {
                 OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"))
             },
+            // For a section of a Jira description; a page has its version.
+            stale_read: None,
+            on_changed_section: OnChangedSection::Refuse(None),
         };
         let (client, instance_url) = make_client()?;
         let confluence = ConfluenceApi::new(client);

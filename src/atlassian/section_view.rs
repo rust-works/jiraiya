@@ -10,12 +10,18 @@
 //! above the heading, and either has it refused as a body. Only a section edit
 //! takes it, as the new content of the section it was read from (see
 //! [`crate::atlassian::content_patch::parse_fragment`]).
+//!
+//! A page or blog post has a version, which the frontmatter gives, so that an
+//! edit with the read can be refused once the page has moved on. A Jira
+//! description has none, so its section read gives a digest of the section's
+//! body instead (rust-works/jiraiya#698).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::adf_patch::{read_section, ReadAt, SectionSelector};
+use crate::atlassian::adf_compare::content_digest;
+use crate::atlassian::adf_patch::{read_section, ReadAt, Section, SectionSelector};
 use crate::atlassian::api::{ContentItem, ContentMetadata};
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::ConfluenceContentType;
@@ -63,6 +69,9 @@ pub struct SectionSource {
     pub version: Option<u32>,
     /// Which heading was read. `None` when the frontmatter does not say.
     pub at: Option<ReadAt>,
+    /// The digest of the body of a Jira section as read (see
+    /// [`body_digest`]). `None` when the frontmatter does not say.
+    pub digest: Option<String>,
 }
 
 /// Content that is a section read.
@@ -93,6 +102,9 @@ struct ViewFrontmatter<'a> {
     /// With `occurrence`, how many headings `section` matched.
     #[serde(skip_serializing_if = "Option::is_none")]
     occurrences: Option<usize>,
+    /// The section's [`body_digest`], for a Jira issue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<&'a str>,
 }
 
 /// What is read back from the frontmatter of a section read.
@@ -115,6 +127,22 @@ struct SourceFrontmatter {
     occurrence: Option<usize>,
     #[serde(default)]
     occurrences: Option<usize>,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+/// A digest of the body of `section`: the blocks below its heading, which a
+/// replace of it discards. The heading, which a replace keeps, is left out.
+///
+/// What carries no content is set aside (see
+/// [`crate::atlassian::adf_compare`]).
+///
+/// # Errors
+///
+/// Fails when the blocks cannot be serialized.
+pub(crate) fn body_digest(section: &Section) -> Result<String> {
+    content_digest(section.blocks.get(1..).unwrap_or_default())
+        .context("Failed to serialize the section's blocks")
 }
 
 /// The section `selector` names of `item`, a page, blog post or issue as just
@@ -139,6 +167,10 @@ pub fn section_document(
         _ => AdfDocument::new(),
     };
     let section = read_section(&body, selector)?;
+    let digest = match item.metadata {
+        ContentMetadata::Jira { .. } => Some(body_digest(&section)?),
+        ContentMetadata::Confluence { .. } => None,
+    };
     let markdown = adf_to_markdown(&AdfDocument {
         content: section.blocks,
         ..AdfDocument::new()
@@ -169,6 +201,7 @@ pub fn section_document(
         section: &section.heading,
         occurrence: section.occurrence,
         occurrences: section.occurrence.map(|_| section.matching),
+        digest: digest.as_deref(),
     })
     .context("Failed to serialize the section's frontmatter to YAML")?;
     let end = if markdown.ends_with('\n') { "" } else { "\n" };
@@ -260,6 +293,10 @@ fn parse_source(yaml: &str) -> Result<SectionSource> {
             frontmatter.page_id
         },
         version: frontmatter.version,
+        digest: frontmatter
+            .digest
+            .map(|digest| digest.trim().to_string())
+            .filter(|digest| !digest.is_empty()),
         // A line with no `occurrence` matched one heading.
         at: frontmatter.section.and_then(|heading| {
             let occurrence = frontmatter.occurrence;
@@ -368,12 +405,22 @@ mod tests {
         );
         let description =
             section_document(&issue(Some(sectioned_body())), SITE, &install()).unwrap();
+        // The digest is of the body alone, not of the heading.
+        let body: Vec<AdfNode> =
+            serde_json::from_value(serde_json::json!([sectioned_body()["content"][1]])).unwrap();
+        let digest = content_digest(&body).unwrap();
         assert_eq!(
             description,
             format!(
                 "---\ntype: jira-section\ninstance: {SITE}\nkey: PROJ-1\n\
-                 section: '## Install'\n---\n\n{MARKER_LINE}\n\n## Install\n\nRun it.\n"
+                 section: '## Install'\ndigest: {digest}\n---\n\n{MARKER_LINE}\n\n## Install\n\n\
+                 Run it.\n"
             )
+        );
+        let read = take_section_view(&description).unwrap().unwrap().1;
+        assert!(
+            matches!(&read, SectionRead::From(source) if source.digest.as_ref() == Some(&digest)),
+            "{read:?}"
         );
     }
 
@@ -485,6 +532,7 @@ mod tests {
                         occurrence: None,
                         matching: 1,
                     }),
+                    digest: None,
                 }))
             );
             let types: Vec<_> = fragment.content.iter().map(|n| &n.node_type).collect();
@@ -506,10 +554,12 @@ mod tests {
     #[test]
     fn a_jira_section_names_its_key_and_ids_may_be_written_as_numbers() {
         let read = |input: &str| take_section_view(input).unwrap().unwrap().1;
-        // An `occurrence` without `occurrences` cannot be checked.
+        // An `occurrence` without `occurrences` cannot be checked, and a blank
+        // digest is none.
         assert_eq!(
             read(
-                "---\ntype: jira-section\nkey: PROJ-1\ninstance:\nsection: S\noccurrence: 2\n---\n"
+                "---\ntype: jira-section\nkey: PROJ-1\ninstance:\nsection: S\noccurrence: 2\n\
+                 digest: ' '\n---\n"
             ),
             SectionRead::From(SectionSource {
                 content_type: None,
@@ -517,6 +567,7 @@ mod tests {
                 id: "PROJ-1".to_string(),
                 version: None,
                 at: None,
+                digest: None,
             })
         );
         assert_eq!(
@@ -534,6 +585,7 @@ mod tests {
                     occurrence: Some(2),
                     matching: 3,
                 }),
+                digest: None,
             })
         );
     }

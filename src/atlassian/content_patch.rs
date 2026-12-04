@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::adf_compare;
 use crate::atlassian::adf_patch::{
-    apply_patch, jfm_diff, names_heading_read, starts_with_heading, PatchEdit,
+    apply_patch, jfm_diff, names_heading_read, read_section, starts_with_heading, PatchEdit,
 };
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
@@ -27,7 +27,7 @@ use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::recheck::recheck_write;
-use crate::atlassian::section_view::{take_section_view, SectionRead, SectionSource};
+use crate::atlassian::section_view::{body_digest, take_section_view, SectionRead, SectionSource};
 
 /// The product whose content an edit is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,8 +94,12 @@ pub fn parse_fragment(input: &str, adf: bool, product: PatchProduct) -> Result<F
 }
 
 /// Holds `edit` of `current`, on the site at `instance_url`, to `read`, the
-/// section read its new content is: returns `checks` with the version read,
-/// unless a version is already expected.
+/// section read its new content is.
+///
+/// Returns `checks` with the version read, unless a version is already
+/// expected. For a replace of a section of a Jira description they also say
+/// whether the section may have changed since it was read
+/// ([`PatchChecks::stale_read`]), which [`plan_patch`] acts on.
 ///
 /// # Errors
 ///
@@ -171,6 +175,14 @@ pub fn hold_to_read(
              leave its heading line as read (a section edit cannot change a heading)"
         );
     }
+    if matches!(current.metadata, ContentMetadata::Jira { .. }) {
+        checks.stale_read = match source.and_then(|source| source.digest.as_deref()) {
+            None => Some(StaleRead::Unchecked),
+            Some(read) => {
+                (body_digest(&read_section(&body, section)?)? != read).then_some(StaleRead::Changed)
+            }
+        };
+    }
     Ok(checks)
 }
 
@@ -205,6 +217,65 @@ fn check_read_of(source: &SectionSource, current: &ContentItem, instance_url: &s
     )
 }
 
+/// Why replacing a section of a Jira description with a read of it may
+/// discard a change made since the read (rust-works/jiraiya#698).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleRead {
+    /// The section's body is not the one that was read.
+    Changed,
+    /// The read gives no digest of the body, so whether it has changed cannot
+    /// be told.
+    Unchecked,
+}
+
+/// What to do with a replace of a section of a Jira description with a read of
+/// it, when the section has changed since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnChangedSection {
+    /// Fail. The string, if any, tells the user how to replace it regardless.
+    Refuse(Option<&'static str>),
+    /// Replace it, with a warning.
+    Overwrite,
+}
+
+/// The warning of a replace with a read that gives no digest.
+const UNCHECKED_READ: &str = "The section read gives no `digest` (one made by an earlier version \
+     of jiraiya gives none, nor does one without its frontmatter), so whether the section has \
+     changed since it was read cannot be told: what it holds now is replaced. Read the section \
+     again to have that checked";
+
+/// The warning of a replace of a section that has changed since it was read.
+const CHANGED_OVERWRITTEN: &str = "The section has changed since it was read: replacing it \
+     discards what was changed. The diff shows what is replaced";
+
+/// What a replace of a section of the issue `id`, with a read that may be
+/// stale, has to say before it is made: the warning to give with it, if any.
+///
+/// # Errors
+///
+/// Fails when the section has changed and `on_changed` refuses to replace it.
+fn check_stale_read(
+    id: &str,
+    stale: Option<StaleRead>,
+    on_changed: OnChangedSection,
+) -> Result<Option<&'static str>> {
+    match (stale, on_changed) {
+        (None, _) => Ok(None),
+        (Some(StaleRead::Unchecked), _) => Ok(Some(UNCHECKED_READ)),
+        (Some(StaleRead::Changed), OnChangedSection::Overwrite) => Ok(Some(CHANGED_OVERWRITTEN)),
+        (Some(StaleRead::Changed), OnChangedSection::Refuse(how)) => {
+            let how = how.map_or_else(String::new, |how| {
+                format!(", or, to replace what it holds now regardless, {how}")
+            });
+            bail!(
+                "The section of {id} being replaced has changed since it was read, so replacing \
+                 it with this read would discard what was changed. Nothing was changed. Read the \
+                 section again and make the edit on that{how}"
+            )
+        }
+    }
+}
+
 /// What an edit checks before it is made.
 #[derive(Debug, Clone, Copy)]
 pub struct PatchChecks {
@@ -220,6 +291,11 @@ pub struct PatchChecks {
     /// What to do when the draft of a published page or blog post in the
     /// Confluence editor differs from it. Jira issues ignore it.
     pub on_editor_draft: OnEditorDraft,
+    /// Set by [`hold_to_read`] when a section of a Jira description is
+    /// replaced with a read that may predate a change to it. `None` otherwise.
+    pub stale_read: Option<StaleRead>,
+    /// What to do when [`Self::stale_read`] says the section has changed.
+    pub on_changed_section: OnChangedSection,
 }
 
 /// An edit checked against the item as it stands, ready to send.
@@ -262,7 +338,9 @@ pub struct PatchPlan {
 /// Confluence cannot find and `checks.on_unknown_media` refuses unlinking
 /// them (rust-works/jiraiya#483), or is published and has a draft in the
 /// Confluence editor that differs from it and `checks.on_editor_draft`
-/// refuses that (rust-works/jiraiya#485).
+/// refuses that (rust-works/jiraiya#485), or when it replaces a section of a
+/// Jira description that has changed since the read it is replaced with, and
+/// `checks.on_changed_section` refuses that (rust-works/jiraiya#698).
 ///
 /// An edit that leaves the body as it is (rust-works/jiraiya#598) is planned
 /// as [`PatchPlan::unchanged`]. It writes nothing, so the checks of what a
@@ -321,6 +399,11 @@ pub async fn plan_patch(
     }
 
     let mut warnings = patched.warnings;
+    // An edit that sends nothing discards nothing.
+    if !unchanged {
+        let warning = check_stale_read(&id, checks.stale_read, checks.on_changed_section)?;
+        warnings.extend(warning.map(str::to_string));
+    }
     if let ContentMetadata::Confluence { content_type, .. } = current.metadata {
         // The untouched blocks are written back too, so media in the trash
         // anywhere in the body would be unlinked, not only in the edited part.
@@ -530,6 +613,8 @@ mod tests {
     }
 
     const REFUSE: PatchChecks = PatchChecks {
+        stale_read: None,
+        on_changed_section: OnChangedSection::Refuse(None),
         expected_version: None,
         on_detach: OnDetach::Refuse(Some("pass --detach-comments")),
         on_unknown_media: OnUnknownMedia::Refuse(Some("pass --unlink-media")),
@@ -953,6 +1038,187 @@ mod tests {
         assert!(!same_body(None, Some(&json!({}))));
     }
 
+    // ── Section reads of a description (rust-works/jiraiya#698) ─────
+
+    /// A read of the `Steps` section of issue PROJ-1 on `server`, taken when
+    /// its description was [`description`].
+    fn steps_read(server: &MockServer) -> String {
+        let item = ContentItem {
+            id: "PROJ-1".to_string(),
+            title: "S".to_string(),
+            body_adf: Some(description()),
+            metadata: ContentMetadata::Jira {
+                status: None,
+                issue_type: None,
+                assignee: None,
+                assignee_account_id: None,
+                reporter: None,
+                reporter_account_id: None,
+                priority: None,
+                labels: Vec::new(),
+                parent: None,
+            },
+        };
+        crate::atlassian::section_view::section_document(&item, &server.uri(), &section("Steps"))
+            .unwrap()
+    }
+
+    /// `document` without its `digest` line, as an earlier version read it.
+    fn without_digest(document: &str) -> String {
+        document
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("digest: "))
+            .collect()
+    }
+
+    /// Replaces the `Steps` section of PROJ-1 on `server` with `document`.
+    async fn put_back(
+        server: &MockServer,
+        document: &str,
+        on_changed_section: OnChangedSection,
+    ) -> Result<PatchPlan> {
+        let Fragment { content, read } = parse_fragment(document, false, PatchProduct::Jira)?;
+        let edit = PatchEdit::ReplaceSection {
+            section: section("Steps"),
+            content,
+        };
+        let api = JiraApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "token")?);
+        let current = api.get_content("PROJ-1").await?;
+        let checks = PatchChecks {
+            on_changed_section,
+            ..REFUSE
+        };
+        let checks = hold_to_read(read.as_ref(), &current, &server.uri(), &edit, checks)?;
+        let plan = plan_patch(&api, &current, &edit, checks).await?;
+        send_patch(&api, &plan).await?;
+        Ok(plan)
+    }
+
+    /// [`description`] with `blocks` as the body of its `Steps` section.
+    fn with_steps(blocks: &[serde_json::Value]) -> serde_json::Value {
+        let mut description = description();
+        let content = description["content"].as_array_mut().unwrap();
+        content.splice(1..2, blocks.iter().cloned());
+        description
+    }
+
+    fn paragraph(text: &str) -> serde_json::Value {
+        json!({"type": "paragraph", "content": [{"type": "text", "text": text}]})
+    }
+
+    const REFUSE_CHANGED: OnChangedSection = OnChangedSection::Refuse(Some("pass --overwrite"));
+
+    #[tokio::test]
+    async fn a_section_changed_since_it_was_read_is_replaced_only_when_asked() {
+        for steps in [
+            // Reworded, added to, formatted and emptied.
+            vec![paragraph("Newer.")],
+            vec![paragraph("One."), paragraph("Newer.")],
+            vec![json!({"type": "paragraph", "content": [
+                {"type": "text", "text": "One.", "marks": [{"type": "strong"}]}]})],
+            vec![],
+        ] {
+            let changed = with_steps(&steps);
+            let server = mock_issue(&changed, &changed).await;
+            let edited = steps_read(&server).replace("One.", "Two.");
+            let err = put_back(&server, &edited, REFUSE_CHANGED)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err,
+                "The section of PROJ-1 being replaced has changed since it was read, so \
+                 replacing it with this read would discard what was changed. Nothing was \
+                 changed. Read the section again and make the edit on that, or, to replace what \
+                 it holds now regardless, pass --overwrite"
+            );
+            let err = put_back(&server, &edited, OnChangedSection::Refuse(None))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.ends_with("and make the edit on that"), "{err}");
+            assert!(sent(&server).await.is_empty(), "{steps:?}");
+
+            let plan = put_back(&server, &edited, OnChangedSection::Overwrite)
+                .await
+                .unwrap();
+            assert_eq!(plan.warnings, [CHANGED_OVERWRITTEN]);
+            assert_eq!(
+                sent(&server).await,
+                [json!({"fields": {"description": with_steps(&[paragraph("Two.")])}})],
+                "{steps:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_section_read_replaces_a_section_that_holds_what_was_read() {
+        // Another section has changed, and the section has gained what
+        // carries no content.
+        let mut now = description();
+        now["content"][3] = paragraph("Someone else's note.");
+        now["content"][1] = json!({"type": "paragraph", "attrs": {"localId": ""}, "content": [
+            {"type": "text", "text": "On"}, {"type": "text", "text": "e."}]});
+        let server = mock_issue(&now, &now).await;
+        let edited = steps_read(&server).replace("One.", "Two.");
+        let plan = put_back(&server, &edited, REFUSE_CHANGED).await.unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        let mut expected = now.clone();
+        expected["content"][1] = paragraph("Two.");
+        assert_eq!(
+            sent(&server).await,
+            [json!({"fields": {"description": expected}})]
+        );
+    }
+
+    #[tokio::test]
+    async fn putting_back_what_a_changed_section_now_holds_is_not_refused() {
+        let changed = with_steps(&[paragraph("Two.")]);
+        let server = mock_issue(&changed, &changed).await;
+        let edited = steps_read(&server).replace("One.", "Two.");
+        let plan = put_back(&server, &edited, REFUSE_CHANGED).await.unwrap();
+        assert!(plan.unchanged);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_section_read_without_a_digest_replaces_the_section_with_a_warning() {
+        let changed = with_steps(&[paragraph("Newer.")]);
+        let server = mock_issue(&changed, &changed).await;
+        let read = steps_read(&server).replace("One.", "Two.");
+        let (_, marked) = read.split_once("\n---\n").unwrap();
+        for document in [without_digest(&read), marked.to_string()] {
+            let plan = put_back(&server, &document, REFUSE_CHANGED).await.unwrap();
+            assert_eq!(plan.warnings, [UNCHECKED_READ], "{document}");
+        }
+        assert_eq!(sent(&server).await.len(), 2);
+
+        // Nothing is said of an edit that sends nothing.
+        let unedited = without_digest(&steps_read(&server)).replace("One.", "Newer.");
+        let plan = put_back(&server, &unedited, REFUSE_CHANGED).await.unwrap();
+        assert!(plan.unchanged);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn only_a_replace_of_a_jira_section_with_a_read_is_compared() {
+        let Fragment { content, read } = section_read("Install");
+        let edit = replace_with("Install", content.clone());
+        let checks = hold_to_read(read.as_ref(), &current(), SITE, &edit, unchecked()).unwrap();
+        assert_eq!(checks.stale_read, None);
+        // A find and replace takes no content, so there is nothing to compare.
+        let find = PatchEdit::FindReplace {
+            section: None,
+            find: "Run".to_string(),
+            replace: "Walk".to_string(),
+            matches: Matches::Only,
+        };
+        let marked = SectionRead::Marked;
+        let checks = hold_to_read(Some(&marked), &current(), SITE, &find, unchecked()).unwrap();
+        assert_eq!(checks.stale_read, None);
+    }
+
     // ── Edits that change nothing (rust-works/jiraiya#598) ──────────
 
     /// Edits of [`body`] and [`description`] that leave them as they are:
@@ -1157,6 +1423,8 @@ mod tests {
 
     fn unchecked() -> PatchChecks {
         PatchChecks {
+            stale_read: None,
+            on_changed_section: OnChangedSection::Refuse(None),
             expected_version: None,
             on_detach: OnDetach::Allow,
             on_unknown_media: OnUnknownMedia::Refuse(None),
@@ -1195,6 +1463,7 @@ mod tests {
                 occurrence: None,
                 matching: 1,
             }),
+            digest: None,
         };
         assert_eq!(read, Some(SectionRead::From(source.clone())));
         let edit = replace_with("Install", content.clone());
@@ -1334,6 +1603,7 @@ mod tests {
                 id: id.to_string(),
                 version: None,
                 at: None,
+                digest: None,
             };
             let read = SectionRead::From(source);
             let checks = hold_to_read(Some(&read), &current, SITE, &find, unchecked()).unwrap();

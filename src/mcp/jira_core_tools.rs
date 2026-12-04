@@ -1788,8 +1788,9 @@ impl JiraiyaServer {
                        Pass `section` (a heading of the description, with `level`/`occurrence` \
                        to choose among headings of the same text) to read only that section, \
                        which costs far fewer tokens: `jira_patch` with the same `section` takes \
-                       it back, edited, as `content`, and `jira_write` refuses it, since it is \
-                       not the whole description. \
+                       it back, edited, as `content` (keep its frontmatter, whose `digest` has \
+                       it refused if the section has changed since), and `jira_write` refuses \
+                       it, since it is not the whole description. \
                        To read several issues in one call, use `jira_read_many`. \
                        Mirrors `jiraiya jira read`.",
         annotations(
