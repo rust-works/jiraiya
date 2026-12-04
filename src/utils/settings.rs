@@ -551,20 +551,31 @@ fn is_key_at(text: &str, at: usize, len: usize) -> bool {
 enum Misplaced {
     /// A top-level key that is `mcp` but for its case, `-`, `_` or spaces.
     Section(String),
-    /// A key outside the `mcp` section, and the selection key it means.
+    /// Any other key, and the selection key it means.
     Key(String, &'static str),
 }
 
-/// The selection key that `name`, a key outside the `mcp` section, most likely
-/// means: one [`selection_key_meant_by`] catches, also when written as the
-/// variable (`JIRAIYA_MCP_READ_ONLY`) or with its section (`mcp.read_only`).
-fn misplaced_key_meant_by(name: &str) -> Option<&'static str> {
+/// The selection key that `name` means when it is written with its section
+/// (`mcp.read_only`, `MCP_READ_ONLY`) or as the variable
+/// (`JIRAIYA_MCP_READ_ONLY`).
+fn qualified_key_meant_by(name: &str) -> Option<&'static str> {
     let folded = fold_selection_name(name);
-    let bare = ["jiraiyamcp", "mcp.", "mcp"]
+    ["jiraiyamcp", "mcp.", "mcp"]
         .into_iter()
-        .find_map(|prefix| folded.strip_prefix(prefix))
-        .unwrap_or(&folded);
-    selection_key_meant_by(bare)
+        .find_map(|qualifier| folded.strip_prefix(qualifier))
+        .and_then(selection_key_meant_by)
+}
+
+/// The selection key that `name`, a key the server does not read, means: one of
+/// the `mcp` section's own names as written, or a
+/// [qualified](qualified_key_meant_by) one. With `loose`, also any spelling
+/// [`selection_key_meant_by`] catches.
+fn misplaced_key_meant_by(name: &str, loose: bool) -> Option<&'static str> {
+    MCP_TOOL_SELECTION_KEYS
+        .into_iter()
+        .find(|key| *key == name)
+        .or_else(|| qualified_key_meant_by(name))
+        .or_else(|| selection_key_meant_by(name).filter(|_| loose))
 }
 
 /// The path of `key` under `parent`, with control characters escaped.
@@ -578,22 +589,42 @@ fn key_path(parent: &str, key: &str) -> String {
 }
 
 /// The first tool selection that `file`, a settings file as plain JSON, holds
-/// outside its `mcp` section. Profile names are the user's to choose, so they
-/// are not searched; everything else is, at any depth.
+/// where the server does not read it. Profile names are the user's to choose,
+/// so they are not searched; everything else is, at any depth. A loose spelling
+/// counts at the top level, in a profile and anywhere under a name that
+/// contains `mcp`: deeper in another section, `tools` is likely to be about
+/// something else.
 fn find_misplaced_selection(file: &serde_json::Value) -> Option<Misplaced> {
     file.as_object()?.iter().find_map(|(key, value)| {
         let path = key_path("", key);
         match key.as_str() {
-            "mcp" => None,
+            "mcp" => misplaced_in_mcp_section(&path, value),
             "env" => misplaced_in_env_map(&path, value),
             "profiles" => value
                 .as_object()?
                 .iter()
                 .find_map(|(name, profile)| misplaced_in_profile(&key_path(&path, name), profile)),
             _ if fold_selection_name(key) == "mcp" => Some(Misplaced::Section(path)),
-            _ => misplaced_at(path, key, value),
+            _ => misplaced_at(path, key, value, true, false),
         }
     })
+}
+
+/// [`find_misplaced_selection`] for the `mcp` section, at `path`: a qualified
+/// name there, or a selection nested under another key. The section's own keys
+/// and their misspellings are left to the selection's resolver.
+fn misplaced_in_mcp_section(path: &str, section: &serde_json::Value) -> Option<Misplaced> {
+    section
+        .as_object()?
+        .iter()
+        .filter(|(key, _)| selection_key_meant_by(key).is_none())
+        .find_map(|(key, value)| {
+            let path = key_path(path, key);
+            match qualified_key_meant_by(key) {
+                Some(meant) => Some(Misplaced::Key(path, meant)),
+                None => misplaced_under(&path, value, true),
+            }
+        })
 }
 
 /// [`find_misplaced_selection`] for the profile at `path`.
@@ -603,43 +634,52 @@ fn misplaced_in_profile(path: &str, profile: &serde_json::Value) -> Option<Mispl
         if key == "env" {
             misplaced_in_env_map(&path, value)
         } else {
-            misplaced_at(path, key, value)
+            misplaced_at(path, key, value, true, false)
         }
     })
 }
 
 /// [`find_misplaced_selection`] for the `env` map at `path`. Its keys are
-/// variables, so only the `mcp` section's own key names, as written, are a
-/// selection there; [`Settings::refuse_mcp_variables_in_env_maps`] refuses the
-/// `JIRAIYA_MCP_*` variables. A blank value counts as unset, as there.
+/// variables, so a loose spelling there may well be another program's;
+/// [`Settings::refuse_mcp_variables_in_env_maps`] has already refused the
+/// `JIRAIYA_MCP_*` ones. A blank value counts as unset, as there.
 fn misplaced_in_env_map(path: &str, env: &serde_json::Value) -> Option<Misplaced> {
     env.as_object()?
         .iter()
         .filter(|(_, value)| !value.as_str().is_some_and(|v| v.trim().is_empty()))
         .find_map(|(key, _)| {
-            let meant = MCP_TOOL_SELECTION_KEYS.iter().find(|name| *name == key)?;
+            let meant = misplaced_key_meant_by(key, false)?;
             Some(Misplaced::Key(key_path(path, key), meant))
         })
 }
 
 /// [`find_misplaced_selection`] for `key`, at `path`, and what is under it.
-fn misplaced_at(path: String, key: &str, value: &serde_json::Value) -> Option<Misplaced> {
-    match misplaced_key_meant_by(key) {
-        Some(meant) => Some(Misplaced::Key(path, meant)),
-        None => misplaced_under(&path, value),
+/// `loose` is how `key` itself is matched; `under_mcp`, whether a name above it
+/// contains `mcp`.
+fn misplaced_at(
+    path: String,
+    key: &str,
+    value: &serde_json::Value,
+    loose: bool,
+    under_mcp: bool,
+) -> Option<Misplaced> {
+    if let Some(meant) = misplaced_key_meant_by(key, loose) {
+        return Some(Misplaced::Key(path, meant));
     }
+    let under_mcp = under_mcp || fold_selection_name(key).contains("mcp");
+    misplaced_under(&path, value, under_mcp)
 }
 
 /// [`find_misplaced_selection`] for the keys inside `value`, at `path`.
-fn misplaced_under(path: &str, value: &serde_json::Value) -> Option<Misplaced> {
+fn misplaced_under(path: &str, value: &serde_json::Value, under_mcp: bool) -> Option<Misplaced> {
     match value {
-        serde_json::Value::Object(map) => map
-            .iter()
-            .find_map(|(key, value)| misplaced_at(key_path(path, key), key, value)),
+        serde_json::Value::Object(map) => map.iter().find_map(|(key, value)| {
+            misplaced_at(key_path(path, key), key, value, under_mcp, under_mcp)
+        }),
         serde_json::Value::Array(items) => items
             .iter()
             .enumerate()
-            .find_map(|(at, item)| misplaced_under(&format!("{path}[{at}]"), item)),
+            .find_map(|(at, item)| misplaced_under(&format!("{path}[{at}]"), item, under_mcp)),
         _ => None,
     }
 }
@@ -655,8 +695,7 @@ fn refuse_misplaced_selection(content: &str) -> Result<()> {
         Err(e) if may_select_tools(content) => {
             return Err(anyhow::Error::msg(describe_parse_error(&e)).context(
                 "settings.json may configure the MCP tool selection, as it names a selection \
-                 key, but cannot be searched for one outside the mcp section, so the server does \
-                 not start",
+                 key, but cannot be searched for a misplaced one, so the server does not start",
             ))
         }
         Err(_) => return Ok(()),
@@ -669,9 +708,8 @@ fn refuse_misplaced_selection(content: &str) -> Result<()> {
              settings into mcp"
         )),
         Some(Misplaced::Key(path, meant)) => Err(anyhow!(
-            "settings.json has {path} outside the mcp section, where the server does not read it, \
-             so the server does not start; set mcp.{meant} in the top-level mcp section instead, \
-             or remove the key"
+            "settings.json has {path} where the server does not read it, so the server does not \
+             start; set {meant} directly in the top-level mcp section instead, or remove the key"
         )),
     }
 }
@@ -792,8 +830,8 @@ impl Settings {
     /// cannot be read; or it is not UTF-8 text. Also when it does not parse and
     /// may select tools, and when an `env` map sets a `JIRAIYA_MCP_*`
     /// variable, which the server does not read from the file. Also when the
-    /// file loads but holds a tool selection outside its `mcp` section, or a
-    /// miscased `mcp` (rust-works/jiraiya#601).
+    /// file loads but holds a tool selection anywhere else than directly in its
+    /// `mcp` section, or a miscased `mcp` (rust-works/jiraiya#601).
     pub fn load_mcp_checked() -> Result<(McpSettings, Option<String>)> {
         Self::load_mcp_checked_at(Self::get_settings_path())
     }
@@ -3050,9 +3088,8 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let outside = |at: &str, meant: &str| {
             format!(
-                "settings.json has {at} outside the mcp section, where the server does not read \
-                 it, so the server does not start; set mcp.{meant} in the top-level mcp section \
-                 instead, or remove the key"
+                "settings.json has {at} where the server does not read it, so the server does not \
+                 start; set {meant} directly in the top-level mcp section instead, or remove the key"
             )
         };
         let miscased = |at: &str| {
@@ -3127,6 +3164,45 @@ mod tests {
                 r#"{"servers":[1,[{"read_only":true}]]}"#,
                 outside("servers[1][0].read_only", "read_only"),
             ),
+            // Loose spellings under a name that contains `mcp`.
+            (
+                r#"{"mcpp":{"a":[{"readOnly":true}]}}"#,
+                outside("mcpp.a[0].readOnly", "read_only"),
+            ),
+            (
+                r#"{"mcpServers":{"jiraiya":{"disabledTools":[]}}}"#,
+                outside("mcpServers.jiraiya.disabledTools", "disabled_tools"),
+            ),
+            (
+                r#"{"profiles":{"p":{"tools":[]}}}"#,
+                outside("profiles.p.tools", "enabled_tools"),
+            ),
+            // Inside the section: qualified, or nested under another key.
+            (
+                r#"{"mcp":{"JIRAIYA_MCP_READ_ONLY":"sekrit"}}"#,
+                outside("mcp.JIRAIYA_MCP_READ_ONLY", "read_only"),
+            ),
+            (
+                r#"{"mcp":{"mcp.toolsets":[]}}"#,
+                outside("mcp.mcp.toolsets", "toolsets"),
+            ),
+            (
+                r#"{"mcp":{"mcp":{"read_only":true}}}"#,
+                outside("mcp.mcp.read_only", "read_only"),
+            ),
+            (
+                r#"{"mcp":{"profiles":{"p":{"readOnly":true}}}}"#,
+                outside("mcp.profiles.p.readOnly", "read_only"),
+            ),
+            // Qualified names in an `env` map.
+            (
+                r#"{"env":{"mcp.read_only":"sekrit"}}"#,
+                outside("env.mcp.read_only", "read_only"),
+            ),
+            (
+                r#"{"profiles":{"p":{"env":{"MCP_TOOLSETS":"log"}}}}"#,
+                outside("profiles.p.env.MCP_TOOLSETS", "toolsets"),
+            ),
             // The section's own key names in an `env` map.
             (
                 r#"{"env":{"read_only":"sekrit"}}"#,
@@ -3167,6 +3243,13 @@ mod tests {
             r#"{"$schema":"read_only","note":["toolsets",{"mytools":1}],"mcpp":{"log_level":"x"}}"#,
             r#"{"profiles":{"p":{"mcp":{"log_level":"debug"},"comment":"read_only"}}}"#,
             r#"{"mcpServers":{"jiraiya":{"command":"jiraiya-mcp","env":{"RUST_LOG":"debug"}}}}"#,
+            // A loose spelling deeper in a section that is about something else.
+            r#"{"editor":{"ui":{"tools":["vim"]},"readonly":true,"allowedTools":[]}}"#,
+            // What the section is read for, and keys in it that select nothing.
+            r#"{"mcp":{"read_only":true,"toolsets":["log"],"enabled_tools":[],"disabled_tools":[]}}"#,
+            r#"{"mcp":{"max_response_bytes":1,"future":{"log_level":"x"},"mcp_log_level":"x"}}"#,
+            // Left to the selection's resolver, which names the key meant.
+            r#"{"mcp":{"readOnly":true}}"#,
             // Variables of other programs, and a blank value.
             r#"{"env":{"TOOLS":"x","READ_ONLY":"1","read_only":" "},"profiles":{"p":{"env":{"TOOLSETS":"x"}}}}"#,
             // What loads as an empty `env` map or profile is not searched as one.
