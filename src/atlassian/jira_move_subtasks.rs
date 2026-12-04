@@ -210,10 +210,11 @@ fn parents_of(subtasks: &[&Subtask]) -> &'static str {
     }
 }
 
-/// Reads the sub-tasks of the issues `selected` (keys or IDs), maps those that
-/// leave their project as `choices` say, and, when `tell`, works out what a
-/// move to `to` does to them. Nothing more is read when there are none, or
-/// when they stay in their project.
+/// Plans the move of the sub-tasks of the issues `selected` (keys or IDs).
+///
+/// Those that leave their project are mapped as `choices` say and, when
+/// `tell`, what a move to `to` does to them is worked out. Nothing more is
+/// read when there are none, or when they stay in their project.
 ///
 /// # Errors
 ///
