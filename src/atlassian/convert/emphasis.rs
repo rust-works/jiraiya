@@ -1,9 +1,10 @@
-//! Bold and italic text: which runs of `*` and `_` open and close emphasis.
+//! Bold, italic and struck text: which runs of `*`, `_` and `~~` open and
+//! close it.
 //!
 //! Inline text is read in two passes, as CommonMark reads it. The first
 //! (`parse_inline_impl`) reads code spans, links, spans, directives, escapes
-//! and the like, and notes each run of `*` or `_` it meets without deciding
-//! what it is. The second, [`resolve_emphasis`], is CommonMark's "process
+//! and the like, and notes each run of `*`, `_` or `~~` it meets without
+//! deciding what it is. The second, [`resolve_emphasis`], is CommonMark's "process
 //! emphasis" over those runs: a run may open or close by what is on either
 //! side of it (left- and right-flanking), a closer pairs with the nearest
 //! opener of its kind, two delimiters make bold and one italic, and the
@@ -11,17 +12,23 @@
 //! `**a *b***` is bold `a ` and bold italic `b`, where reading up to the next
 //! `**` gave bold `a *b` and a stray `*` (rust-works/jiraiya#492).
 //!
+//! Strikethrough runs go on the same stack, as in GFM, so `a ~~ b ~~ c` is
+//! text where reading up to the next `~~` struck ` b ` (rust-works/jiraiya#565).
+//! Only two tildes make one ([`push_tilde_runs`]).
+//!
 //! JFM departs from CommonMark in what counts as the character beside a run,
 //! so that the writer can put any text under any marks and read it back:
 //!
 //! - An escaped character, or syntax that the first pass read (a link, a
-//!   span, a code span, a directive, …), or a run of the other delimiter
+//!   span, a code span, a directive, …), or a run of another delimiter
 //!   character, is [`Flank::Syntax`]: it neither stops a run from opening
 //!   or closing nor makes it intraword. `**a\ **` is bold `a `, and in
 //!   `x*__y__*z` the underscores make bold.
 //! - When bold and italic open and close at the same two runs, as in
 //!   `***a***`, the text is bold then italic (`[strong, em]`), the order the
 //!   writer writes `***` for.
+//! - A run of four tildes with other than space on both sides ends one
+//!   strikethrough and starts another, so that two can touch (`~~a~~~~b~~`).
 //!
 //! Delimiters that pair with nothing are text, as in CommonMark.  Where they
 //! look meant as formatting, as in `**Note: **`, a conversion warning says so, of the
@@ -36,10 +43,10 @@ use regex::Regex;
 use super::{takes_mark, AdfMark, AdfNode};
 use crate::atlassian::warnings;
 
-/// A run of `*` or `_` in a text, found by the first pass.
+/// A run of `*`, `_` or `~` in a text, found by the first pass.
 #[derive(Debug)]
 pub(super) struct DelimiterRun {
-    /// `b'*'` or `b'_'`.
+    /// `b'*'`, `b'_'` or `b'~'`.
     pub(super) ch: u8,
     /// The byte offset of the run's first character.
     pub(super) start: usize,
@@ -47,6 +54,67 @@ pub(super) struct DelimiterRun {
     pub(super) end: usize,
     /// The number of nodes read before the run: it sits just before that node.
     pub(super) node_index: usize,
+    /// Whether the run may open, and may close, whatever is beside it.
+    pub(super) roles: (bool, bool),
+}
+
+impl DelimiterRun {
+    /// Whether the run can open and can close emphasis in `text`.
+    fn can_open_close(&self, text: &str, bounds: &SyntaxBounds) -> (bool, bool) {
+        let (before, after) = flanks(text, self.start, self.end, self.ch, bounds);
+        let (can_open, can_close) = can_open_close(self.ch, before, after);
+        (can_open && self.roles.0, can_close && self.roles.1)
+    }
+}
+
+/// Notes the delimiter runs of the `len` tildes at byte `start` of `text`,
+/// ahead of node `node_index`.
+///
+/// Two tildes are a run.  Four are the run that closes one strikethrough and
+/// the run that opens the next, unless there is a space or nothing on either
+/// side of them, where they are text.  Any other number is text, as three or
+/// more are in GFM; so is one, which GFM would strike with.
+pub(super) fn push_tilde_runs(
+    text: &str,
+    start: usize,
+    len: usize,
+    node_index: usize,
+    delims: &mut Vec<DelimiterRun>,
+    bounds: &mut SyntaxBounds,
+) {
+    let parts: &[(usize, usize, (bool, bool))] = match len {
+        2 => &[(0, 2, (true, true))],
+        4 => {
+            // What is beside the four.  An escape before them is not a space.
+            let (before, after) = flanks(text, start, start + 4, b'~', bounds);
+            if tildes_can_part(before, after) {
+                &[(0, 2, (false, true)), (2, 2, (true, false))]
+            } else {
+                // One run which neither opens nor closes, noted so that a
+                // warning can be given for it.
+                &[(0, 4, (false, false))]
+            }
+        }
+        _ => &[],
+    };
+    for &(from, len, roles) in parts {
+        let (start, end) = (start + from, start + from + len);
+        // A `*` or `_` run beside it counts it as syntax.
+        bounds.mark(start, end);
+        delims.push(DelimiterRun {
+            ch: b'~',
+            start,
+            end,
+            node_index,
+            roles,
+        });
+    }
+}
+
+/// Whether four tildes with `before` and `after` beside them are a
+/// strikethrough closing and another opening.
+pub(super) fn tildes_can_part(before: Flank, after: Flank) -> bool {
+    before != Flank::Space && after != Flank::Space
 }
 
 /// Where syntax other than emphasis starts and ends in a text, by byte offset.
@@ -81,7 +149,7 @@ pub(super) enum Flank {
     Punctuation,
     /// Anything else: a letter or a digit.
     Other,
-    /// An escaped character, other syntax, or a run of the other delimiter.
+    /// An escaped character, other syntax, or a run of another delimiter.
     Syntax,
 }
 
@@ -109,7 +177,7 @@ pub(super) fn can_open_close(ch: u8, before: Flank, after: Flank) -> (bool, bool
     // counts as punctuation where punctuation lets it flank on the other.
     let left = after != Flank::Space && (after != Flank::Punctuation || before != Flank::Other);
     let right = before != Flank::Space && (before != Flank::Punctuation || after != Flank::Other);
-    if ch == b'*' {
+    if ch != b'_' {
         (left, right)
     } else {
         let punct_like = |f: Flank| matches!(f, Flank::Punctuation | Flank::Syntax);
@@ -122,17 +190,18 @@ pub(super) fn can_open_close(ch: u8, before: Flank, after: Flank) -> (bool, bool
 
 /// What is beside the run from `start` to `end` of `text`.
 fn flanks(text: &str, start: usize, end: usize, ch: u8, bounds: &SyntaxBounds) -> (Flank, Flank) {
-    let other = if ch == b'*' { '_' } else { '*' };
+    // Tildes which make a run are noted in `bounds`, as syntax.
+    let other = |c: char| c != char::from(ch) && matches!(c, '*' | '_');
     let before = match text[..start].chars().next_back() {
         None => Flank::Space,
         Some(_) if bounds.ends[start] => Flank::Syntax,
-        Some(c) if c == other => Flank::Syntax,
+        Some(c) if other(c) => Flank::Syntax,
         Some(c) => char_flank(c),
     };
     let after = match text[end..].chars().next() {
         None => Flank::Space,
         Some(_) if bounds.starts[end] => Flank::Syntax,
-        Some(c) if c == other => Flank::Syntax,
+        Some(c) if other(c) => Flank::Syntax,
         Some(c) => char_flank(c),
     };
     (before, after)
@@ -167,7 +236,7 @@ impl Stack {
 /// A delimiter run as "process emphasis" sees it.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Run {
-    /// `b'*'` or `b'_'`.
+    /// `b'*'`, `b'_'` or `b'~'`.
     pub(super) ch: u8,
     /// The number of delimiters in the run.
     pub(super) len: usize,
@@ -175,13 +244,42 @@ pub(super) struct Run {
     pub(super) can_close: bool,
 }
 
-/// Two runs that make emphasis: what lies between them is bold (two
-/// delimiters from each) or italic (one).
+/// What a pair of runs makes of the text between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Emphasis {
+    /// Bold, from two `*` or `_` of each run.
+    Strong,
+    /// Italic, from one of each.
+    Em,
+    /// Strikethrough, from two `~` of each.
+    Strike,
+}
+
+impl Emphasis {
+    fn mark(self) -> AdfMark {
+        match self {
+            Self::Strong => AdfMark::strong(),
+            Self::Em => AdfMark::em(),
+            Self::Strike => AdfMark::strike(),
+        }
+    }
+}
+
+/// Two runs that make emphasis of what lies between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Pair {
     pub(super) opener: usize,
     pub(super) closer: usize,
-    pub(super) strong: bool,
+    pub(super) kind: Emphasis,
+}
+
+/// The index of delimiter character `ch` among the three.
+fn delimiter_index(ch: u8) -> usize {
+    match ch {
+        b'*' => 0,
+        b'_' => 1,
+        _ => 2,
+    }
 }
 
 /// CommonMark's "process emphasis": pairs the runs, in the order the pairs
@@ -194,7 +292,7 @@ pub(super) fn pair_runs(runs: &[Run]) -> (Vec<Pair>, Vec<usize>) {
     // The lowest opener worth looking at, for a closer of each delimiter
     // character, whether it can open, and its length modulo 3: openers below
     // have already failed such a closer.
-    let mut bottom = [[[0usize; 3]; 2]; 2];
+    let mut bottom = [[[0usize; 3]; 2]; 3];
 
     let mut current = (count > 0).then_some(0);
     while let Some(closer) = current {
@@ -204,7 +302,7 @@ pub(super) fn pair_runs(runs: &[Run]) -> (Vec<Pair>, Vec<usize>) {
             continue;
         }
         let key = (
-            usize::from(run.ch == b'_'),
+            delimiter_index(run.ch),
             usize::from(run.can_open),
             run.len % 3,
         );
@@ -238,14 +336,19 @@ pub(super) fn pair_runs(runs: &[Run]) -> (Vec<Pair>, Vec<usize>) {
             continue;
         };
 
-        let strong = remaining[opener] >= 2 && remaining[closer] >= 2;
-        let used = if strong { 2 } else { 1 };
+        let two = remaining[opener] >= 2 && remaining[closer] >= 2;
+        let used = if two { 2 } else { 1 };
+        let kind = match (run.ch, two) {
+            (b'~', _) => Emphasis::Strike,
+            (_, true) => Emphasis::Strong,
+            (_, false) => Emphasis::Em,
+        };
         remaining[opener] -= used;
         remaining[closer] -= used;
         pairs.push(Pair {
             opener,
             closer,
-            strong,
+            kind,
         });
         // The runs between the pair can no longer pair with anything.
         let mut between = stack.next[opener];
@@ -274,8 +377,9 @@ struct Judged<'a> {
     left: usize,
     /// Whether it is between the two runs of a pair.
     inside: bool,
-    /// Whether any of its delimiters make bold.
-    bold: bool,
+    /// Whether any of its delimiters make bold or strikethrough, which take
+    /// two from each run.
+    doubled: bool,
 }
 
 /// Delimiters left as text where they look meant as formatting.
@@ -284,8 +388,8 @@ struct Meant<'a> {
     first: &'a Judged<'a>,
     /// The run it looks meant to pair with, if one in particular.
     last: Option<&'a Judged<'a>>,
-    /// Whether it looks to be left over where bold or italic meets other bold
-    /// or italic, rather than kept from pairing by what is just inside it.
+    /// Whether it looks to be left over where formatting meets other
+    /// formatting, rather than kept from pairing by what is just inside it.
     meeting: bool,
 }
 
@@ -312,17 +416,19 @@ impl<'a> Meant<'a> {
 }
 
 /// The first delimiters left as text where they look meant as formatting, as in
-/// `**Note: **text` and `**Note:**text`, and in what earlier versions wrote for
-/// bold beside other text, such as `**a****b**` or `**a **_**b**_`.
+/// `**Note: **text`, `**Note:**text` and `~~Note: ~~text`, and in what earlier
+/// versions wrote for bold beside other text, such as `**a****b**` or
+/// `**a **_**b**_`.
 ///
 /// A run is ordinary text, and never counted, when it touches a `/`, as in the
 /// path `**/*.md`, stands between a letter or digit and a digit, as in `2**10`,
 /// or is an `__` inside a word.  Of the rest, these count:
 ///
-/// - two or more delimiters left inside bold or italic;
+/// - two or more delimiters left inside bold, italic or strikethrough;
 /// - two runs of two or more of the same character, one with two or more left,
 ///   where the first has more than space after it or the second more than space
-///   before it.  The other has some left too, or makes only italic
+///   before it.  The other has some left too, or, for `*` and `_`, makes only
+///   italic
 ///   (`**b **a* c*`).  So one stray run (`**kwargs`), and runs between spaces
 ///   (`a ** b ** c`), do not count;
 /// - two or more left where two single ones of the same character, not both
@@ -336,18 +442,18 @@ impl<'a> Meant<'a> {
 /// An `__` touching a `*`, but no run of two or more, is part of a pattern too,
 /// as in `*__*.py`.
 fn meant_as_formatting<'a>(text: &str, runs: &'a [Judged<'a>]) -> Option<Meant<'a>> {
-    // The latest run of `*`, and of `_`, still waiting for another.
-    let mut waiting: [Option<&Judged>; 2] = [None, None];
+    // The latest run of `*`, of `_` and of `~` still waiting for another.
+    let mut waiting: [Option<&Judged>; 3] = [None; 3];
     // The first `_` left beside a `**`.
     let mut beside_asterisks: Option<&Judged> = None;
     // For each character: the first run with two or more left, the number of
     // single ones left and whether any of those has text beside it, the first
     // run left at the start or end of a word, and whether a run of three or more
     // made emphasis.
-    let mut double: [Option<&Judged>; 2] = [None, None];
-    let mut singles = [(0, false); 2];
-    let mut word_edge: [Option<&Judged>; 2] = [None, None];
-    let mut merged = [false; 2];
+    let mut double: [Option<&Judged>; 3] = [None; 3];
+    let mut singles = [(0, false); 3];
+    let mut word_edge: [Option<&Judged>; 3] = [None; 3];
+    let mut merged = [false; 3];
     let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
     let in_word = |c: Option<char>| c.is_some_and(|c| char_flank(c) == Flank::Other);
     for (d, judged) in runs.iter().enumerate() {
@@ -386,7 +492,7 @@ fn meant_as_formatting<'a>(text: &str, runs: &'a [Judged<'a>]) -> Option<Meant<'
                 continue;
             }
         }
-        let kind = usize::from(ch == b'_');
+        let kind = delimiter_index(ch);
         if end - start < 2 {
             if judged.left > 0 {
                 singles[kind].0 += 1;
@@ -404,9 +510,9 @@ fn meant_as_formatting<'a>(text: &str, runs: &'a [Judged<'a>]) -> Option<Meant<'
                 word_edge[kind].get_or_insert(judged);
             }
         }
-        // A run with none left which made bold paired as it was meant to; one
-        // used for italic alone may be half of a bold pair.
-        if judged.left == 0 && judged.bold {
+        // A run with none left which made bold or strikethrough paired as it
+        // was meant to; one used for italic alone may be half of a bold pair.
+        if judged.left == 0 && judged.doubled {
             continue;
         }
         let paired = waiting[kind].filter(|first| {
@@ -418,7 +524,7 @@ fn meant_as_formatting<'a>(text: &str, runs: &'a [Judged<'a>]) -> Option<Meant<'
         }
         waiting[kind] = Some(judged);
     }
-    (0..2).find_map(|kind| {
+    (0..3).find_map(|kind| {
         let (count, beside_text) = singles[kind];
         let among_singles = double[kind].filter(|_| count >= 2 && beside_text);
         let among_merged = word_edge[kind].filter(|_| merged[kind]);
@@ -477,7 +583,10 @@ fn literal_run_warning(text: &str, meant: &Meant) -> String {
     }
     // A line break would split the warning.
     let quoted = quoted.replace(char::is_control, " ");
-    let advice = if meeting {
+    let advice = if meeting && first.run.ch == b'~' {
+        "as can happen where strikethrough meets other formatting, so put each stretch of it \
+         under one pair, as in `~~a b~~`"
+    } else if meeting {
         "as can happen where bold or italic meets other formatting, so put each stretch of it \
          under one pair, as in `**a b**`"
     } else {
@@ -524,40 +633,41 @@ impl Unmarked {
     }
 }
 
-/// The outermost bold and the outermost italic pair covering each of `len`
-/// positions, where `span` gives the positions a pair covers.  As pairs are
-/// made inner first, the later of two covering pairs is the outer.
-fn outermost(
-    pairs: &[Pair],
-    len: usize,
-    span: impl Fn(&Pair) -> Range<usize>,
-) -> [Vec<Option<usize>>; 2] {
-    let mut covered = [vec![None; len], vec![None; len]];
-    let mut unmarked = [Unmarked::new(len), Unmarked::new(len)];
+/// The outermost pair of each kind covering a piece of text, by index among
+/// the pairs.
+type Cover = [Option<usize>; 3];
+
+/// The outermost pair of each kind covering each of `len` positions, where
+/// `span` gives the positions a pair covers.  As pairs are made inner first,
+/// the later of two covering pairs is the outer.
+fn outermost(pairs: &[Pair], len: usize, span: impl Fn(&Pair) -> Range<usize>) -> Vec<Cover> {
+    let mut covered: [Vec<Option<usize>>; 3] = std::array::from_fn(|_| vec![None; len]);
+    let mut unmarked: [Unmarked; 3] = std::array::from_fn(|_| Unmarked::new(len));
     for (k, pair) in pairs.iter().enumerate().rev() {
-        let kind = usize::from(!pair.strong);
+        let kind = pair.kind as usize;
         unmarked[kind].mark(span(pair), k, &mut covered[kind]);
     }
-    covered
+    (0..len)
+        .map(|at| std::array::from_fn(|kind| covered[kind][at]))
+        .collect()
 }
 
-/// The marks the outermost bold and italic pairs give, outermost first.
-fn emphasis_marks(pairs: &[Pair], strong: Option<usize>, em: Option<usize>) -> Vec<AdfMark> {
-    match (strong, em) {
-        (Some(s), Some(e)) => {
-            // `***a***` is bold then italic.
-            let same_runs =
-                pairs[s].opener == pairs[e].opener && pairs[s].closer == pairs[e].closer;
-            if same_runs || s > e {
-                vec![AdfMark::strong(), AdfMark::em()]
-            } else {
-                vec![AdfMark::em(), AdfMark::strong()]
+/// The marks the outermost pair of each kind gives, outermost first.
+fn emphasis_marks(pairs: &[Pair], cover: Cover) -> Vec<AdfMark> {
+    let mut covering: Vec<usize> = cover.into_iter().flatten().collect();
+    covering.sort_unstable_by(|a, b| b.cmp(a));
+    let mut marks: Vec<AdfMark> = covering.iter().map(|&k| pairs[k].kind.mark()).collect();
+    // `***a***` is bold then italic.
+    if let [Some(strong), Some(em), _] = cover {
+        let runs = |k: usize| (pairs[k].opener, pairs[k].closer);
+        if runs(strong) == runs(em) && em > strong {
+            let at = |k: usize| covering.iter().position(|&other| other == k);
+            if let (Some(strong), Some(em)) = (at(strong), at(em)) {
+                marks.swap(strong, em);
             }
         }
-        (Some(_), None) => vec![AdfMark::strong()],
-        (None, Some(_)) => vec![AdfMark::em()],
-        (None, None) => Vec::new(),
     }
+    marks
 }
 
 /// Puts the emphasis marks outside those a node already has.  A mark the node
@@ -571,30 +681,33 @@ fn add_marks(marks: &mut Option<Vec<AdfMark>>, emphasis: Vec<AdfMark>) {
     marks.splice(0..0, emphasis);
 }
 
-/// How many `*` and how many `_` delimiters are open before a bare URL: a
+/// How many `*`, `_` and `~` delimiters are open before a bare URL: a
 /// running count, kept so that however many URLs a text has, each run before
 /// them is looked at once.
 #[derive(Default)]
 pub(super) struct OpenEmphasis {
     /// How many runs have been counted.
     seen: usize,
-    /// The delimiters open, `*` first.
-    open: [usize; 2],
+    /// The delimiters open, by [`delimiter_index`].
+    open: [usize; 3],
+    /// The latest run counted which opened some of each.
+    opened_at: [usize; 3],
 }
 
 impl OpenEmphasis {
     /// Counts the runs not yet seen, each of which comes before the bare URL
     /// being read.
     fn count(&mut self, text: &str, delims: &[DelimiterRun], bounds: &SyntaxBounds) {
-        for run in &delims[self.seen..] {
-            let (before, after) = flanks(text, run.start, run.end, run.ch, bounds);
-            let (can_open, can_close) = can_open_close(run.ch, before, after);
-            let open = &mut self.open[usize::from(run.ch == b'_')];
+        for (k, run) in delims.iter().enumerate().skip(self.seen) {
+            let (can_open, can_close) = run.can_open_close(text, bounds);
+            let kind = delimiter_index(run.ch);
+            let open = &mut self.open[kind];
             let len = run.end - run.start;
             if can_close && *open > 0 {
                 *open = open.saturating_sub(len);
             } else if can_open {
                 *open += len;
+                self.opened_at[kind] = k;
             }
         }
         self.seen = delims.len();
@@ -602,7 +715,7 @@ impl OpenEmphasis {
 
     /// Where the bare URL `url`, found at byte `start` of `text`, ends: ahead
     /// of a run in it that closes emphasis still open before it, either the
-    /// run at its end or a `**` within it.  Without this,
+    /// run at its end, or a `**` or `~~` within it.  Without this,
     /// `**https://example.com**` would link to a URL ending in `**`.  A URL
     /// with no emphasis open before it is kept whole, as one may well end in
     /// `_` or hold `__`.
@@ -615,32 +728,60 @@ impl OpenEmphasis {
         bounds: &SyntaxBounds,
     ) -> &'a str {
         self.count(text, delims, bounds);
+        let Some((first, mut url)) = self.cut_at_closer(text, start, url, 0) else {
+            return url;
+        };
+        // What is left may end in the closer of emphasis opened inside that,
+        // as in `~~*https://example.com*~~`.
+        while let Some(last @ ('*' | '_' | '~')) = url.chars().next_back() {
+            let from = url.trim_end_matches(last).len();
+            match self.cut_at_closer(text, start, url, from) {
+                Some((kind, shorter)) if self.opened_at[kind] > self.opened_at[first] => {
+                    url = shorter;
+                }
+                _ => break,
+            }
+        }
+        url
+    }
+
+    /// `url` up to the first run in it, at or after byte `from`, that closes
+    /// emphasis still open, with that run's [`delimiter_index`].
+    fn cut_at_closer<'a>(
+        &self,
+        text: &str,
+        start: usize,
+        url: &'a str,
+        from: usize,
+    ) -> Option<(usize, &'a str)> {
         let bytes = url.as_bytes();
-        let mut at = 0;
+        let mut at = from;
         while at < bytes.len() {
             let ch = bytes[at];
-            if ch != b'*' && ch != b'_' {
+            if !matches!(ch, b'*' | b'_' | b'~') {
                 at += 1;
                 continue;
             }
             let end = at + bytes[at..].iter().take_while(|&&b| b == ch).count();
-            let needed = if end == bytes.len() {
-                Some(1)
-            } else {
-                (ch == b'*' && end - at >= 2).then_some(2)
+            let needed = match ch {
+                b'~' => matches!(end - at, 2 | 4).then_some(2),
+                _ if end == bytes.len() => Some(1),
+                b'*' if end - at >= 2 => Some(2),
+                _ => None,
             };
-            let open = self.open[usize::from(ch == b'_')];
-            if needed.is_some_and(|needed| open >= needed) {
+            let kind = delimiter_index(ch);
+            if needed.is_some_and(|needed| self.open[kind] >= needed) {
                 let flank = |c: Option<char>| c.map_or(Flank::Space, char_flank);
                 let before = flank(url[..at].chars().next_back());
                 let after = flank(text[start + end..].chars().next());
                 if can_open_close(ch, before, after).1 {
-                    return url[..at].trim_end_matches(['.', ',', ';', '!', '?']);
+                    let cut = url[..at].trim_end_matches(['.', ',', ';', '!', '?']);
+                    return Some((kind, cut));
                 }
             }
             at = end;
         }
-        url
+        None
     }
 }
 
@@ -665,8 +806,7 @@ pub(super) fn resolve_emphasis(
     let runs: Vec<Run> = delims
         .iter()
         .map(|run| {
-            let (before, after) = flanks(text, run.start, run.end, run.ch, bounds);
-            let (can_open, can_close) = can_open_close(run.ch, before, after);
+            let (can_open, can_close) = run.can_open_close(text, bounds);
             Run {
                 ch: run.ch,
                 len: run.end - run.start,
@@ -678,23 +818,23 @@ pub(super) fn resolve_emphasis(
     let (pairs, remaining) = pair_runs(&runs);
     // The nodes between two runs, and the runs between them, whose leftover
     // delimiters are text inside the emphasis.
-    let [node_strong, node_em] = outermost(&pairs, nodes.len(), |p| {
+    let node_cover = outermost(&pairs, nodes.len(), |p| {
         delims[p.opener].node_index..delims[p.closer].node_index
     });
-    let [run_strong, run_em] = outermost(&pairs, delims.len(), |p| p.opener + 1..p.closer);
+    let run_cover = outermost(&pairs, delims.len(), |p| p.opener + 1..p.closer);
     let mut judged: Vec<Judged> = delims
         .iter()
         .enumerate()
         .map(|(d, run)| Judged {
             run,
             left: remaining[d],
-            inside: run_strong[d].is_some() || run_em[d].is_some(),
-            bold: false,
+            inside: run_cover[d].iter().any(Option::is_some),
+            doubled: false,
         })
         .collect();
-    for pair in pairs.iter().filter(|pair| pair.strong) {
-        judged[pair.opener].bold = true;
-        judged[pair.closer].bold = true;
+    for pair in pairs.iter().filter(|pair| pair.kind != Emphasis::Em) {
+        judged[pair.opener].doubled = true;
+        judged[pair.closer].doubled = true;
     }
     if let Some(meant) = meant_as_formatting(text, &judged) {
         warnings::report(literal_run_warning(text, &meant));
@@ -706,22 +846,21 @@ pub(super) fn resolve_emphasis(
     let node_count = nodes.len();
     let mut out = Joined::with_capacity(node_count + delims.len());
     let mut runs = delims.iter().enumerate().peekable();
-    let mut nodes = nodes.into_iter();
+    let mut nodes = nodes.into_iter().zip(node_cover);
     for k in 0..=node_count {
         while let Some((d, run)) = runs.next_if(|(_, run)| run.node_index <= k) {
             if remaining[d] > 0 {
                 let mut node = AdfNode::text(&char::from(run.ch).to_string().repeat(remaining[d]));
-                let cover = (run_strong[d], run_em[d]);
-                add_marks(&mut node.marks, emphasis_marks(&pairs, cover.0, cover.1));
+                let cover = run_cover[d];
+                add_marks(&mut node.marks, emphasis_marks(&pairs, cover));
                 out.push(node, Some(cover));
             }
         }
-        let Some(mut node) = nodes.next() else {
+        let Some((mut node, cover)) = nodes.next() else {
             continue;
         };
         let mut plain = node.node_type == "text" && node.marks.is_none();
-        let cover = (node_strong[k], node_em[k]);
-        let mut emphasis = emphasis_marks(&pairs, cover.0, cover.1);
+        let mut emphasis = emphasis_marks(&pairs, cover);
         if !emphasis.is_empty() && bare_urls.binary_search(&k).is_ok() {
             let url = node.attrs.as_ref().and_then(|a| a["url"].as_str());
             node = AdfNode::text(url.unwrap_or_default());
@@ -733,9 +872,6 @@ pub(super) fn resolve_emphasis(
     }
     out.nodes
 }
-
-/// The outermost bold and italic pairs covering a piece of text.
-type Cover = (Option<usize>, Option<usize>);
 
 /// Nodes being written out, with neighbouring plain text joined.
 struct Joined {
@@ -840,6 +976,98 @@ mod tests {
             (r"\*a* *b*", r#""*a* "[] "b"[em]"#),
             ("_*a*_", r#""a"[em]"#),
             ("**__a__**", r#""a"[strong]"#),
+        ]);
+    }
+
+    /// The cases of rust-works/jiraiya#565, which reading up to the next `~~`
+    /// struck, read as GFM reads them.
+    #[test]
+    fn strikethrough_follows_the_flanking_rules() {
+        check(&[
+            ("a ~~ b ~~ c", r#""a ~~ b ~~ c"[]"#),
+            ("costs ~~5 and ~~6", r#""costs ~~5 and ~~6"[]"#),
+            ("**a ~~b** c~~", r#""a ~~b"[strong] " c~~"[]"#),
+            ("~~a **b~~ c**", r#""a **b"[strike] " c**"[]"#),
+            ("~~ a~~", r#""~~ a~~"[]"#),
+            ("~~a ~~", r#""~~a ~~"[]"#),
+            ("a~~(b)~~c", r#""a~~(b)~~c"[]"#),
+            ("a ~~(b)~~ c", r#""a "[] "(b)"[strike] " c"[]"#),
+            ("a~~b~~c", r#""a"[] "b"[strike] "c"[]"#),
+            // An escape is not a space, and an escaped tilde makes no run.
+            (r"~~a\ ~~", r#""a "[strike]"#),
+            (r"~~a\~~ b~~", r#""a~~ b"[strike]"#),
+        ]);
+    }
+
+    #[test]
+    fn strikethrough_nests_with_other_syntax() {
+        check(&[
+            ("~~**a**~~", r#""a"[strike,strong]"#),
+            ("**~~a~~**", r#""a"[strong,strike]"#),
+            ("*~~a~~*", r#""a"[em,strike]"#),
+            ("***~~a~~***", r#""a"[strong,em,strike]"#),
+            ("~~***a***~~", r#""a"[strike,strong,em]"#),
+            ("~~a *b* c~~", r#""a "[strike] "b"[strike,em] " c"[strike]"#),
+            // A pair does not cross another.
+            ("*a ~~b* c~~", r#""a ~~b"[em] " c~~"[]"#),
+            // Struck once, however often.
+            ("~~a ~~b~~ c~~", r#""a b c"[strike]"#),
+            ("[~~a~~](u)", r#""a"[link,strike]"#),
+            ("~~[a](u)~~", r#""a"[strike,link]"#),
+            ("~~[~~a~~](u)~~", r#""a"[strike,link]"#),
+            ("`~~a~~`", r#""~~a~~"[code]"#),
+            ("~~a `~~` b~~", r#""a "[strike] "~~"[code] " b"[strike]"#),
+            // A hard break takes no mark.
+            ("~~a\\\nb~~", r#""a"[strike] "hardBreak"[] "b"[strike]"#),
+        ]);
+    }
+
+    /// Only two tildes strike; four between other than spaces are two runs.
+    #[test]
+    fn strikethrough_takes_two_tildes() {
+        check(&[
+            ("~a~", r#""~a~"[]"#),
+            ("x ~~~a~~~", r#""x ~~~a~~~"[]"#),
+            ("x ~~~~~a~~~~~", r#""x ~~~~~a~~~~~"[]"#),
+            ("~~a~~~~b~~", r#""a"[strike] "b"[strike]"#),
+            ("~~a.~~~~(b~~", r#""a."[strike] "(b"[strike]"#),
+            (r"~~a\ ~~~~b~~", r#""a "[strike] "b"[strike]"#),
+            (r"~~a~~~~\ b~~", r#""a"[strike] " b"[strike]"#),
+            ("~~a ~~~~b~~", r#""a ~~~~b"[strike]"#),
+            ("~~a~~~~ b~~", r#""a~~~~ b"[strike]"#),
+            ("x ~~~~ y", r#""x ~~~~ y"[]"#),
+            ("y ~~~~x", r#""y ~~~~x"[]"#),
+        ]);
+    }
+
+    /// A bare URL ends before a run that closes emphasis open before it, and
+    /// is text where emphasis covers it.
+    #[test]
+    fn a_bare_url_ends_before_a_closing_strikethrough() {
+        check(&[
+            ("~~https://x.com~~", r#""https://x.com"[strike]"#),
+            ("~~https://x.com~~.", r#""https://x.com"[strike] "."[]"#),
+            ("~~*https://x.com*~~", r#""https://x.com"[strike,em]"#),
+            (
+                "**~~_https://x.com_~~**",
+                r#""https://x.com"[strong,strike,em]"#,
+            ),
+            (
+                "~~_see https://x.com_~~",
+                r#""see https://x.com"[strike,em]"#,
+            ),
+            // Emphasis opened outside the one cut off is not closed inside it.
+            (
+                "_a **https://x.com/y_**",
+                r#""_a "[] "https://x.com/y_"[strong]"#,
+            ),
+            (
+                "~~https://x.com~~~~b~~",
+                r#""https://x.com"[strike] "b"[strike]"#,
+            ),
+            // With nothing open, or where the run cannot close, it is whole.
+            ("https://x.com/~~", r#""inlineCard"[]"#),
+            ("~~a https://x.com/~~b", r#""~~a "[] "inlineCard"[]"#),
         ]);
     }
 
@@ -1170,7 +1398,8 @@ mod tests {
             ("***Note: ***text", "***"),
             // Bold beside bold, a link, strikethrough or italic.
             ("**see ****[docs](https://example.com)**", "**"),
-            ("**a **~~**b**~~", "**"),
+            // Here the `**` inside the strikethrough can close the one before.
+            ("**a **~~**b**~~", "~~"),
             ("**a ***b*", "**"),
             ("**b **a* c*", "**"),
             ("**a****b**", "****"),
@@ -1227,6 +1456,11 @@ mod tests {
             ":status[**x **]{color=blue}",
             "https://example.com/**a **b",
             "a *b c",
+            "a ~~ b ~~ c",
+            "about ~~5",
+            "x ~~~~ y",
+            "~~/a and ~~/b",
+            "~~struck~~ and ~~~three~~~",
             "foo **_**",
             "*see _this* one_",
             "**** **** 1234",
@@ -1293,6 +1527,31 @@ mod tests {
         }
     }
 
+    /// Tildes left as text are warned of as asterisks are
+    /// (rust-works/jiraiya#565).
+    #[test]
+    fn tildes_left_as_text_are_warned_of() {
+        for (md, named) in [
+            ("costs ~~5 and ~~6", "~~"),
+            // What earlier versions wrote for struck text ending in a space.
+            ("~~Note: ~~text", "~~"),
+            ("~~a ~~~~ b~~", "~~~~"),
+        ] {
+            let warnings = warned(md);
+            assert_eq!(warnings.len(), 1, "{md}: {warnings:?}");
+            assert!(
+                warnings[0].starts_with(&format!("Left `{named}` as text in ")),
+                "{md}: {warnings:?}"
+            );
+        }
+        let meeting = warned("~~a ~~~~ b~~");
+        assert!(
+            meeting[0].contains("where strikethrough meets other formatting")
+                && meeting[0].contains(r"write `\~\~\~\~`"),
+            "{meeting:?}"
+        );
+    }
+
     /// Escaping the run as the warning says keeps the text and ends the
     /// warning.
     #[test]
@@ -1335,12 +1594,12 @@ mod tests {
                 Pair {
                     opener: 1,
                     closer: 2,
-                    strong: false
+                    kind: Emphasis::Em
                 },
                 Pair {
                     opener: 0,
                     closer: 2,
-                    strong: true
+                    kind: Emphasis::Strong
                 }
             ]
         );
@@ -1353,7 +1612,7 @@ mod tests {
             [Pair {
                 opener: 0,
                 closer: 2,
-                strong: false
+                kind: Emphasis::Em
             }]
         );
         assert_eq!(remaining, [0, 2, 0]);

@@ -1,15 +1,20 @@
-//! Writing bold and italic so that they read back.
+//! Writing bold, italic and strikethrough so that they read back.
 //!
 //! The writer notes each emphasis delimiter it writes
 //! ([`super::escape::InlineBuf::emphasis`]).  Once a block's inline content is
 //! complete and otherwise escaped, the delimiters are settled here against the
 //! parser's own pairing rules ([`super::emphasis`]), by escaping the text
 //! beside them and choosing between `*` and `_` (rust-works/jiraiya#492).
+//! Strikethrough is always `~~` (rust-works/jiraiya#565).  Where no choice
+//! reads as written, the nodes beside the misread delimiters are given back,
+//! to be written another way (rust-works/jiraiya#566).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use super::emphasis::{can_open_close, char_flank, pair_runs, Flank, Run};
+use super::emphasis::{
+    can_open_close, char_flank, pair_runs, tildes_can_part, Emphasis, Flank, Run,
+};
 use super::escape::{is_escaped, ShortcodeRuns};
 use super::{shortcode_reads_as_emoji, try_dispatch_inline_directive, MAX_NESTING_DEPTH};
 use crate::atlassian::warnings;
@@ -25,16 +30,19 @@ pub(super) struct Delimiter {
     opens: bool,
     /// The index of the scope it is in among [`Rendered::scopes`].
     scope: usize,
+    /// The place in the content of the node beside it, inside its pair.
+    node: usize,
 }
 
 impl Delimiter {
     /// The delimiter at `range`, in the `scope`th of the buffer's scopes, if
     /// it is in one.
-    pub(super) fn new(range: Range<usize>, opens: bool, scope: Option<usize>) -> Self {
+    pub(super) fn new(range: Range<usize>, opens: bool, scope: Option<usize>, node: usize) -> Self {
         Self {
             range,
             opens,
             scope: scope.map_or(ROOT_SCOPE, |scope| scope + 1),
+            node,
         }
     }
 
@@ -90,13 +98,21 @@ impl Rendered {
     }
 
     /// The text, with its delimiters made to read as written (see
-    /// [`settle_emphasis`]).
-    pub(super) fn settle(self) -> String {
+    /// [`settle_emphasis`]), and the places of the nodes beside any which
+    /// still would not.
+    pub(super) fn settle(self) -> (String, Vec<usize>) {
         if self.delimiters.is_empty() {
-            self.text
-        } else {
-            settle_emphasis(self).text
+            return (self.text, Vec::new());
         }
+        let (settled, misread) = settle_emphasis(self);
+        let mut nodes: Vec<usize> = misread
+            .into_iter()
+            .flat_map(<[usize; 2]>::from)
+            .map(|k| settled.delimiters[k].node)
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        (settled.text, nodes)
     }
 
     /// Escapes the character at byte `at`, and any underscore beside it that
@@ -168,7 +184,8 @@ impl Rendered {
 
     /// The runs of delimiters as the parser sees them, each given by the
     /// indices of its delimiters: those that touch, with the same character,
-    /// are one run.
+    /// are one run, except `~~`, of which the parser makes two runs of four
+    /// tildes.
     fn runs(&self) -> Vec<Vec<usize>> {
         let mut runs: Vec<Vec<usize>> = Vec::new();
         let bytes = self.text.as_bytes();
@@ -176,7 +193,9 @@ impl Rendered {
             let at = delimiter.range.start;
             match runs.last_mut() {
                 Some(run)
-                    if self.delimiters[k - 1].range.end == at && bytes[at - 1] == bytes[at] =>
+                    if self.delimiters[k - 1].range.end == at
+                        && bytes[at - 1] == bytes[at]
+                        && bytes[at] != b'~' =>
                 {
                     run.push(k);
                 }
@@ -189,6 +208,34 @@ impl Rendered {
     /// The bytes a run covers.
     fn run_range(&self, run: &[usize]) -> Range<usize> {
         self.delimiters[run[0]].range.start..self.delimiters[run[run.len() - 1]].range.end
+    }
+
+    /// Whether `run`, in scope `scope`, can open and can close emphasis as the
+    /// parser reads it.
+    fn roles(&self, run: &Range<usize>, scope: usize) -> (bool, bool) {
+        let bytes = self.text.as_bytes();
+        let ch = bytes[run.start];
+        let (before, after) = self.flanks(run, scope);
+        let (can_open, can_close) = can_open_close(ch, before, after);
+        if ch != b'~' {
+            return (can_open, can_close);
+        }
+        // One `~~` touching another: four tildes, which part into a run that
+        // only closes and a run that only opens.
+        let touches = |at: usize| {
+            self.delimiters
+                .binary_search_by_key(&at, |d| d.range.start)
+                .is_ok_and(|k| self.text.as_bytes()[self.delimiters[k].range.start] == b'~')
+        };
+        if touches(run.end) {
+            let after = self.flanks(&(run.start..run.end + 2), scope).1;
+            (false, tildes_can_part(before, after))
+        } else if run.start >= 2 && touches(run.start - 2) {
+            let before = self.flanks(&(run.start - 2..run.end), scope).0;
+            (tildes_can_part(before, after), false)
+        } else {
+            (can_open, can_close)
+        }
     }
 
     /// What the parser takes for the characters either side of `run`, in
@@ -212,7 +259,8 @@ impl Rendered {
 impl Rendered {
     /// Escapes the characters beside delimiter runs that would otherwise stop
     /// them opening or closing as written: the document text just inside
-    /// first, which is always enough for `*`, then for `_` the text outside.
+    /// first, which is always enough for `*` and `~`, then for `_` the text
+    /// outside.
     /// Only space and punctuation can be escaped: the parser keeps a backslash
     /// before a letter or digit as text.
     fn escape_edges(&mut self) {
@@ -329,15 +377,14 @@ impl Rendered {
             }
             scopes[self.delimiters[run[0]].scope].push(r);
         }
-        let mut parsed: HashMap<(usize, usize, bool), usize> = HashMap::new();
+        let mut parsed: HashMap<(usize, usize, Emphasis), usize> = HashMap::new();
         for (scope, members) in scopes.iter().enumerate() {
             let seen: Vec<Run> = members
                 .iter()
                 .map(|&r| {
                     let range = self.run_range(&runs[r]);
                     let ch = self.text.as_bytes()[range.start];
-                    let (before, after) = self.flanks(&range, scope);
-                    let (can_open, can_close) = can_open_close(ch, before, after);
+                    let (can_open, can_close) = self.roles(&range, scope);
                     Run {
                         ch,
                         len: range.len(),
@@ -347,16 +394,23 @@ impl Rendered {
                 })
                 .collect();
             for pair in pair_runs(&seen).0 {
-                let key = (members[pair.opener], members[pair.closer], pair.strong);
+                let key = (members[pair.opener], members[pair.closer], pair.kind);
                 *parsed.entry(key).or_default() += 1;
             }
         }
         // Italic and bold of the same two runs read as bold then italic.
         let mut bold: HashMap<(usize, usize), usize> = HashMap::new();
         let written = written_pairs(&self.delimiters);
-        let strong = |o: usize| self.delimiters[o].range.len() == 2;
+        let kind = |o: usize| {
+            let range = &self.delimiters[o].range;
+            match (self.text.as_bytes()[range.start], range.len()) {
+                (b'~', _) => Emphasis::Strike,
+                (_, 2) => Emphasis::Strong,
+                _ => Emphasis::Em,
+            }
+        };
         for &(o, c) in &written {
-            if strong(o) {
+            if kind(o) == Emphasis::Strong {
                 bold.insert((run_of[o], run_of[c]), o);
             }
         }
@@ -364,10 +418,11 @@ impl Rendered {
             .into_iter()
             .filter(|&(o, c)| {
                 let runs = (run_of[o], run_of[c]);
-                if !strong(o) && bold.get(&runs).is_some_and(|&outer| outer > o) {
+                let kind = kind(o);
+                if kind == Emphasis::Em && bold.get(&runs).is_some_and(|&outer| outer > o) {
                     return true;
                 }
-                match parsed.get_mut(&(runs.0, runs.1, strong(o))) {
+                match parsed.get_mut(&(runs.0, runs.1, kind)) {
                     Some(count) if *count > 0 => {
                         *count -= 1;
                         false
@@ -378,14 +433,15 @@ impl Rendered {
             .collect()
     }
 
-    /// Writes the delimiters of pair `(o, c)` with the other character.
+    /// Writes the delimiters of pair `(o, c)` with the other character, if it
+    /// has one: `~~` does not.
     fn flip(&mut self, (o, c): (usize, usize)) {
         for k in <[usize; 2]>::from((o, c)) {
             let range = self.delimiters[k].range.clone();
-            let other = if self.text[range.clone()].starts_with('*') {
-                "_"
-            } else {
-                "*"
+            let other = match self.text.as_bytes()[range.start] {
+                b'*' => "_",
+                b'_' => "*",
+                _ => continue,
             };
             let flipped = other.repeat(range.len());
             self.text.replace_range(range, &flipped);
@@ -441,7 +497,8 @@ const MAX_DELIMITER_TRIALS: usize = 1024;
 const DELIMITER_BYTES: usize = 4 << 20;
 const MIN_DELIMITER_TRIALS: usize = 8;
 
-/// Makes the emphasis delimiters of rendered text read back as written.
+/// Makes the emphasis delimiters of rendered text read back as written, and
+/// gives the pairs which could not be made to.
 ///
 /// The parser pairs `*` and `_` runs by CommonMark's rules (see
 /// [`super::emphasis`]), under which `** a**` is not bold and in
@@ -451,16 +508,16 @@ const MIN_DELIMITER_TRIALS: usize = 8;
 /// near them are written with the other character (`**a**_b**c**d_`).  Where
 /// that is not enough, as an `_` cannot open or close beside a letter,
 /// [`SEPARATOR`] is written between them.
-fn settle_emphasis(written: Rendered) -> Rendered {
-    let (settled, read) = choose_delimiters(written.clone());
-    if read {
-        return settled;
+fn settle_emphasis(written: Rendered) -> (Rendered, Vec<(usize, usize)>) {
+    let (settled, misread) = choose_delimiters(written.clone());
+    if misread.is_empty() {
+        return (settled, misread);
     }
     let separated = Rendered {
         separate: true,
         ..written
     };
-    choose_delimiters(separated).0
+    choose_delimiters(separated)
 }
 
 /// A choice of delimiter characters, and how it reads.
@@ -492,14 +549,14 @@ impl Choice {
 }
 
 /// Chooses the characters of the delimiters and the escapes beside them, and
-/// says whether the result reads as written.
+/// gives the pairs of the result which do not read as written.
 ///
 /// This is a search which always goes on from the best choice not yet gone on
 /// from, changing the delimiters near its first pair that reads wrongly.
-fn choose_delimiters(written: Rendered) -> (Rendered, bool) {
+fn choose_delimiters(written: Rendered) -> (Rendered, Vec<(usize, usize)>) {
     let first = Choice::new(written);
     if first.misread.is_empty() {
-        return (first.settled, true);
+        return (first.settled, first.misread);
     }
     let delimiters = &first.chosen.delimiters;
     let mut pair_of = vec![(0, 0); delimiters.len()];
@@ -538,7 +595,7 @@ fn choose_delimiters(written: Rendered) -> (Rendered, bool) {
             .filter(|choice| choice.misread.is_empty())
             .min_by_key(|choice| choice.rank())
         {
-            return (read.settled.clone(), true);
+            return (read.settled.clone(), Vec::new());
         }
         if best.as_ref().is_none_or(|best| from.rank() < best.rank()) {
             best = Some(from);
@@ -546,10 +603,7 @@ fn choose_delimiters(written: Rendered) -> (Rendered, bool) {
     }
     let best = open.into_iter().chain(best).min_by_key(Choice::rank);
     // `open` or `best` holds at least the first choice.
-    (
-        best.map_or_else(Rendered::default, |best| best.settled),
-        false,
-    )
+    best.map_or_else(Default::default, |best| (best.settled, best.misread))
 }
 
 /// What the parser takes for the character before byte `at` of rendered text.
@@ -646,6 +700,119 @@ mod tests {
             // Strikethrough between the two keeps their runs apart.
             (&[("a", "s"), ("b", "xe")], "**a**~~*b*~~"),
         ]);
+    }
+
+    #[test]
+    fn strikethrough_is_written_to_read_back() {
+        check(&[
+            (&[("a ", "x")], r"~~a\ ~~"),
+            (&[(" a", "x")], r"~~\ a~~"),
+            (&[("a.", "x"), ("b", "")], r"~~a\.~~b"),
+            (&[("a", ""), ("(b", "x")], r"a~~\(b~~"),
+            (&[("(a)", "x")], "~~(a)~~"),
+            // Two struck texts with the same marks get a pair each.
+            (&[("a", "x"), ("b", "x")], "~~a~~~~b~~"),
+            (&[("a ", "x"), ("b", "x")], r"~~a\ ~~~~b~~"),
+            (&[("a", "x"), (" b", "x")], r"~~a~~~~\ b~~"),
+            // Neighbouring text sharing strikethrough goes under one pair.
+            (&[("a ", "x"), ("b", "xe")], "~~a *b*~~"),
+            (&[("a", "xs"), (" b", "x")], "~~**a** b~~"),
+            (&[("a ", "sx"), ("b", "s")], r"**~~a\ ~~b**"),
+            (&[("a", "ex"), ("b", "e")], "*~~a~~b*"),
+            // Tildes of the text beside a pair stay text.
+            (&[("a~", ""), ("b", "x")], r"a\~~~b~~"),
+            (&[("b", "x"), ("~a", "")], r"~~b~~\~a"),
+            (&[("a~b", "x")], "~~a~b~~"),
+            (&[("a~~b", "x")], r"~~a\~\~b~~"),
+            (&[("a", "lx")], "[~~a~~](https://example.com)"),
+            (&[("a", "xl")], "~~[a](https://example.com)~~"),
+            // A repeated mark is written once.
+            (&[("a", "x")], "~~a~~"),
+        ]);
+        let doc = paragraph(&[("a", "xxex")]);
+        assert_eq!(adf_to_markdown(&doc).unwrap(), "~~*a*~~\n");
+    }
+
+    /// The 18 texts of rust-works/jiraiya#566, the smallest then found which
+    /// were written so as to read back otherwise.
+    #[test]
+    fn the_texts_of_the_report_read_back() {
+        let doc = paragraph(&[
+            ("b", "se"),
+            ("é", "e"),
+            ("b", "e"),
+            (" ", ""),
+            ("n", "se"),
+            ("n", "se"),
+            ("(", "se"),
+            ("(", "e"),
+            (" ", "s"),
+            ("(", "s"),
+            ("n", "se"),
+            (".", "se"),
+            ("1", "se"),
+            ("1", ""),
+            ("b", "es"),
+            ("y", "es"),
+            ("1", "se"),
+            (")", "es"),
+        ]);
+        let written = adf_to_markdown(&doc).unwrap();
+        assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
+    }
+
+    /// Texts for which no choice of delimiters is found that reads back
+    /// (rust-works/jiraiya#566).
+    const UNSETTLED: &[(&str, &str)] = &[
+        (" ", "es"),
+        ("b", "es"),
+        ("1", "es"),
+        ("(", "es"),
+        (" ", "se"),
+        ("1", "se"),
+        ("(", "se"),
+        (".", "es"),
+        ("(", "es"),
+        (".", "es"),
+        ("b", "se"),
+    ];
+
+    /// Text whose delimiters cannot be made to read back is preserved as JSON,
+    /// and only beside those which fail.
+    #[test]
+    fn emphasis_which_cannot_be_written_is_preserved() {
+        let doc = paragraph(UNSETTLED);
+        let written = adf_to_markdown(&doc).unwrap();
+        assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
+        let preserved = written.matches(":adf-unsupported[]").count();
+        assert!((1..UNSETTLED.len() / 2).contains(&preserved), "{written}");
+    }
+
+    /// The same wherever inline content is written.
+    #[test]
+    fn emphasis_which_cannot_be_written_is_preserved_everywhere() {
+        let content = || paragraph(UNSETTLED).content[0].content.clone().unwrap();
+        let cell = |content| AdfNode::table_cell(vec![AdfNode::paragraph(content)]);
+        let header = AdfNode::table_header(vec![AdfNode::paragraph(vec![AdfNode::text("h")])]);
+        let mut leading_space = vec![AdfNode::text(" ")];
+        leading_space.extend(content());
+        for block in [
+            AdfNode::heading(2, content()),
+            AdfNode::bullet_list(vec![AdfNode::list_item(vec![
+                AdfNode::paragraph(content()),
+            ])]),
+            AdfNode::table(vec![
+                AdfNode::table_row(vec![header]),
+                AdfNode::table_row(vec![cell(content())]),
+            ]),
+            AdfNode::paragraph(leading_space),
+        ] {
+            let mut doc = AdfDocument::new();
+            doc.content = vec![block];
+            let written = adf_to_markdown(&doc).unwrap();
+            assert!(written.contains(":adf-unsupported["), "{written}");
+            assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
+        }
     }
 
     /// A backslash before a letter or digit is text (rust-works/jiraiya#543),

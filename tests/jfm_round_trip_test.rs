@@ -809,9 +809,9 @@ fn emphasised_text_survives_everywhere() {
     report.assert_clean();
 }
 
-/// Bold and italic starting and ending with no space between, in either
-/// order, where the delimiters of one text run into those of the next
-/// (rust-works/jiraiya#492).
+/// Bold, italic and strikethrough starting and ending with no space between, in
+/// any order, where the delimiters of one text run into those of the next
+/// (rust-works/jiraiya#492, rust-works/jiraiya#565).
 #[test]
 fn emphasis_changing_inside_words_survives() {
     const ROUNDS: usize = if cfg!(debug_assertions) {
@@ -844,6 +844,7 @@ fn emphasis_changing_inside_words_survives() {
         " :mention",
         "http://x.y/z",
         "\n",
+        "~",
         "~~",
         "[",
     ];
@@ -855,13 +856,16 @@ fn emphasis_changing_inside_words_survives() {
             .map(|_| {
                 let length = 1 + rng.below(3);
                 let text: String = (0..length).map(|_| *rng.pick(TEXTS)).collect();
-                let marks = match rng.below(5) {
+                let mut marks = match rng.below(5) {
                     0 => vec![],
                     1 => vec![AdfMark::strong()],
                     2 => vec![AdfMark::em()],
                     3 => vec![AdfMark::strong(), AdfMark::em()],
                     _ => vec![AdfMark::em(), AdfMark::strong()],
                 };
+                if rng.below(4) == 0 {
+                    marks.insert(rng.below(marks.len() + 1), AdfMark::strike());
+                }
                 AdfNode::text_with_marks(&text, marks)
             })
             .collect();

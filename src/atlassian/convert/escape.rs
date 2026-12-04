@@ -49,6 +49,8 @@ pub(super) struct InlineBuf {
     literals: Vec<Range<usize>>,
     /// The emphasis delimiters written.
     emphasis: Vec<Delimiter>,
+    /// The place in the content of the node being written.
+    node: usize,
     /// The byte ranges of `text` that the parser reads on their own, such as
     /// the text of a link, apart from the whole.
     scopes: Vec<Range<usize>>,
@@ -78,23 +80,31 @@ impl InlineBuf {
         self.text.push_str(syntax);
     }
 
-    /// Appends an emphasis delimiter, such as `*` or `__`, that opens emphasis
+    /// Notes that what follows is written for the node at place `node` in the
+    /// content.
+    pub(super) fn writing(&mut self, node: usize) {
+        self.node = node;
+    }
+
+    /// Appends an emphasis delimiter, such as `*` or `~~`, that opens emphasis
     /// when `opens` and closes it otherwise.
     pub(super) fn emphasis(&mut self, delimiter: &str, opens: bool) {
         let start = self.text.len();
         self.text.push_str(delimiter);
         let scope = self.open_scopes.last().copied();
+        let range = start..self.text.len();
         self.emphasis
-            .push(Delimiter::new(start..self.text.len(), opens, scope));
+            .push(Delimiter::new(range, opens, scope, self.node));
     }
 
-    /// The character of the delimiter that closed emphasis at the very end of
-    /// what has been written, if one did.
+    /// The character of the delimiter that closed bold or italic at the very
+    /// end of what has been written, if one did.
     pub(super) fn just_closed(&self) -> Option<u8> {
         self.emphasis
             .last()
             .and_then(|d| d.closes_at(self.text.len()))
             .map(|start| self.text.as_bytes()[start])
+            .filter(|&ch| ch != b'~')
     }
 
     /// Whether what has been written ends in a letter or digit of the text.
@@ -128,8 +138,10 @@ impl InlineBuf {
     }
 
     /// Returns the rendered content, with any text escaped that its
-    /// surroundings would turn into markup.
-    pub(super) fn finish(self) -> String {
+    /// surroundings would turn into markup, and the places of the nodes beside
+    /// emphasis delimiters which would still be misread: none, unless no
+    /// choice of delimiters could be found.
+    pub(super) fn finish(self) -> (String, Vec<usize>) {
         let in_brackets = self.in_brackets;
         let mut literal = vec![false; self.text.len()];
         for range in self.literals {
