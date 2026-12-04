@@ -729,8 +729,16 @@ before retrying, or the retry may create issues a second time. A `jira_clone`
 cancelled while it still reads the original creates nothing. A delete cancelled
 after the move to the trash does not purge: the page, blog post or attachment
 stays in the trash, from which it can be restored, and a call cancelled before
-that move deletes nothing. A purge of an item that was already in the trash is
-one request, so it runs to its end like any other change of one request.
+that move deletes nothing.
+
+A call cancelled before it sends the request that deletes something permanently
+does not send it, although it is a single request:
+
+- `confluence_delete`, `confluence_blog_delete` and
+  `confluence_attachment_delete` with `purge: true` purge nothing. A page, blog
+  post or attachment that was already in the trash stays there.
+- `confluence_delete` and `confluence_blog_delete` with `draft: true` discard
+  nothing, and the draft stays.
 
 Any other change to the site runs to its end, so that it is not left half made,
 with one limit that applies to every change: once the call is cancelled, no

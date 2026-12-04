@@ -1632,6 +1632,38 @@ mod server_tests {
         }
     }
 
+    /// rust-works/jiraiya#661: content already in the trash, and a draft, are
+    /// deleted permanently with one request, which a call cancelled while it
+    /// reads the item does not send.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_permanent_delete_cancelled_while_reading_sends_nothing() {
+        let guard = EnvGuard::take();
+        for (flag, status, outcome) in [
+            (
+                "purge",
+                "trashed",
+                "was not purged and is still in the trash",
+            ),
+            ("draft", "draft", "was not discarded and is still a draft"),
+        ] {
+            for (tool, endpoint, what) in CONTENT_DELETES {
+                let site = MockServer::start().await;
+                let _home = guard.set_credentials(&site.uri());
+                let content = json!({"id": "12345", "title": "t", "status": status});
+                let read = ResponseTemplate::new(200).set_body_json(content);
+                mount_held_after(&site, "GET", endpoint, 0, read).await;
+
+                let arguments = json!({"id": "12345", flag: true, "confirm": true});
+                let error = cancel_while_writing(&site, tool, arguments, endpoint, 1).await;
+
+                let expected =
+                    format!("cancelled before anything was submitted: {what} 12345 {outcome}");
+                assert!(error.contains(&expected), "{tool}: {error}");
+                assert!(delete_queries(&site).await.is_empty(), "{tool}");
+            }
+        }
+    }
+
     /// Either request of the two, rate limited and cancelled, is not sent
     /// again, and the record says where that left the page.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
