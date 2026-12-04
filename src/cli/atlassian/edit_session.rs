@@ -547,7 +547,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_live_doc_refusal_ends_accepting_and_keeps_the_file() {
-        let mut input = "e\na\na\ne\na\nq\n".as_bytes();
+        let mut input: &[u8] = b"e\na\na\ne\na\nq\n";
         let file = Mutex::new(PathBuf::new());
         let applied = Mutex::new(0);
         let err = edit_and_apply(
