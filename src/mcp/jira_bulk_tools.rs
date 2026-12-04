@@ -41,7 +41,7 @@ use crate::atlassian::jira_bulk::{
 use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edits, FieldEditOp};
 use crate::atlassian::jira_bulk_move::{resolve_move_mappings, status_pair};
 use crate::atlassian::jira_marks::check_documents;
-use crate::atlassian::jira_move_subtasks::{plan_move_subtasks, MoveDestination};
+use crate::atlassian::jira_move_subtasks::{plan_move_subtasks, MoveDestination, SubtaskChoices};
 use crate::cli::atlassian::helpers::create_client;
 
 /// How a write waits for its task, and the tool call it belongs to.
@@ -204,11 +204,24 @@ pub struct MoveParams {
     /// written. A field the destination does not require is refused, since
     /// Jira ignores it. Issues that have a value keep it. With any field Jira
     /// stops inferring required values, so give one for each required field
-    /// some issue leaves empty. Subtasks that move with the issues keep their
-    /// own values: Jira refuses the move if one leaves a required field
-    /// empty.
+    /// some issue leaves empty. They do not reach subtasks that move with the
+    /// issues: see `subtask_fields`.
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
+    /// The type the subtasks that move to the destination project with the
+    /// issues take there, by name (any case) or ID: one of its subtask types.
+    /// Without it, and without `subtask_fields`, Jira picks one. Not with an
+    /// `issue_type` that is a subtask type or above a task, such as an epic.
+    #[serde(default)]
+    pub subtask_type: Option<String>,
+    /// Values for fields the subtasks' type in the destination requires, for
+    /// the subtasks that move there with the issues, keyed and written as
+    /// `fields`. Subtasks that have a value keep it. With any, Jira stops
+    /// inferring required values for them, so give one for each required field
+    /// some subtask leaves empty. Where the destination has more than one
+    /// subtask type, name theirs in `subtask_type`.
+    #[serde(default)]
+    pub subtask_fields: BTreeMap<String, String>,
     /// Whether Jira emails a bulk change notification. Defaults to `true`.
     #[serde(default)]
     pub send_notification: Option<bool>,
@@ -394,6 +407,21 @@ pub struct BulkStatusParams {
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
+/// The `NAME=VALUE` pairs of a move's `fields` or `subtask_fields`.
+fn move_fields(fields: &BTreeMap<String, String>) -> Vec<(String, serde_norway::Value)> {
+    fields
+        .iter()
+        .map(|(name, text)| {
+            let value = if text.is_empty() {
+                serde_norway::Value::Null
+            } else {
+                serde_norway::Value::String(text.clone())
+            };
+            (name.trim().to_string(), value)
+        })
+        .collect()
+}
+
 pub(crate) async fn move_yaml(
     client: &AtlassianClient,
     params: &MoveParams,
@@ -405,24 +433,18 @@ pub(crate) async fn move_yaml(
         .iter()
         .map(|(from, to)| status_pair(from, to))
         .collect::<Result<Vec<_>>>()?;
-    let fields: Vec<(String, serde_norway::Value)> = params
-        .fields
-        .iter()
-        .map(|(name, text)| {
-            let value = if text.is_empty() {
-                serde_norway::Value::Null
-            } else {
-                serde_norway::Value::String(text.clone())
-            };
-            (name.trim().to_string(), value)
-        })
-        .collect();
+    let fields = move_fields(&params.fields);
+    let subtask_fields = move_fields(&params.subtask_fields);
+    let choices = SubtaskChoices {
+        issue_type: params.subtask_type.as_deref(),
+        fields: &subtask_fields,
+    };
     let reads = async {
         let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
         let types = client.get_project_all_issue_types(&params.project).await?;
         let issue_type = resolve_issue_type(&params.project, &params.issue_type, &types)?;
         check_move_parent(issue_type, params.parent.as_deref())?;
-        let mappings = resolve_move_mappings(
+        let mut mappings = resolve_move_mappings(
             client,
             &keys,
             &params.project,
@@ -431,6 +453,21 @@ pub(crate) async fn move_yaml(
             &fields,
         )
         .await?;
+        // Only the dry run tells of the sub-tasks, so a move looks them up
+        // only for it, or to map them as chosen.
+        let subtasks = if params.dry_run || !choices.is_empty() {
+            let destination = MoveDestination {
+                project: &params.project,
+                issue_type,
+                types: &types,
+                parent: params.parent.as_deref(),
+            };
+            let tell = params.dry_run;
+            Some(plan_move_subtasks(client, &keys, destination, choices, tell).await?)
+        } else {
+            None
+        };
+        mappings.subtasks = subtasks.as_ref().and_then(|s| s.mapping.clone());
         let body = move_request_body(
             &keys,
             &params.project,
@@ -439,15 +476,7 @@ pub(crate) async fn move_yaml(
             &mappings,
             params.send_notification.unwrap_or(true),
         )?;
-        // Only the dry run tells of the sub-tasks.
-        let preview = if params.dry_run {
-            let destination = MoveDestination {
-                project: &params.project,
-                issue_type,
-                types: &types,
-                parent: params.parent.as_deref(),
-            };
-            let subtasks = plan_move_subtasks(client, &keys, destination).await?;
+        let preview = if let Some(subtasks) = subtasks.filter(|_| params.dry_run) {
             let under = params
                 .parent
                 .as_deref()
@@ -804,7 +833,10 @@ impl JiraiyaServer {
                        status the destination lacks must be mapped; subtasks are not mapped), \
                        and `fields` gives values for fields the destination requires \
                        ({\"Fix versions\": \"1.0\"}, field and value names or IDs; issues \
-                       that have a value keep it). Requires \
+                       that have a value keep it). For subtasks that move to another \
+                       project with the issues, `subtask_type` names their type there \
+                       and `subtask_fields` gives values for the fields it requires. \
+                       Requires \
                        `confirm: true`; `dry_run: true` returns the request instead, with an \
                        `outcome`, `issue_count`, `subtask_count` and `subtask_notes` saying \
                        what happens to the issues' subtasks (which required fields they leave \
@@ -1117,7 +1149,7 @@ mod tests {
     use crate::mcp::cancel::with_task_call;
     use crate::test_support::oauth_site::{gateway_path, OAuthSite};
     use crate::test_support::{issue_with_subtasks, mount_delete_read, mount_delete_selection};
-    use wiremock::matchers::{body_json, method, path};
+    use wiremock::matchers::{body_json, body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn mock_client(base_url: &str) -> AtlassianClient {
@@ -1173,6 +1205,8 @@ mod tests {
             parent: None,
             status_map: BTreeMap::new(),
             fields: BTreeMap::new(),
+            subtask_type: None,
+            subtask_fields: BTreeMap::new(),
             send_notification: Some(false),
             wait: false,
             dry_run,
@@ -1231,6 +1265,76 @@ mod tests {
             ),
             "{yaml}"
         );
+    }
+
+    #[tokio::test]
+    async fn move_maps_the_subtasks_as_chosen() {
+        // rust-works/jiraiya#658.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/DEST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "20", "key": "DEST",
+                "issueTypes": [
+                    {"id": "10113", "name": "Subtask", "subtask": true},
+                    {"id": "10115", "name": "Story", "subtask": false},
+                ],
+            })))
+            .mount(&server)
+            .await;
+        mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Review")])]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/DEST/statuses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "DEST",
+            "Subtask",
+            serde_json::json!({"labels": {
+                "name": "Labels", "required": true,
+                "schema": {"type": "array", "items": "string", "system": "labels"}
+            }}),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"id": "2", "key": "P-2", "fields": {}}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/move"))
+            .and(body_partial_json(
+                serde_json::json!({"targetToSourcesMapping": {
+                    "DEST,10113": {
+                        "issueIdsOrKeys": ["P-2"],
+                        "targetMandatoryFields": [{"fields": {
+                            "labels": {"retain": true, "type": "raw", "value": ["a"]}
+                        }}],
+                    },
+                }}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut params = move_params(true, false);
+        params.subtask_fields = BTreeMap::from([("Labels".to_string(), "a".to_string())]);
+        let yaml = move_yaml(&client, &params, Wait::default()).await.unwrap();
+        assert!(yaml.contains("task_id: '77'"), "{yaml}");
+
+        params.dry_run = true;
+        params.subtask_type = Some("Subtask".to_string());
+        let yaml = move_yaml(&client, &params, Wait::default()).await.unwrap();
+        assert!(yaml.contains("DEST,10113:"), "{yaml}");
+        assert!(yaml.contains("inferSubtaskTypeDefault: false"), "{yaml}");
+        assert!(!yaml.contains("leave empty"), "{yaml}");
     }
 
     #[tokio::test]

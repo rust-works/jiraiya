@@ -441,6 +441,21 @@ pub struct MoveMappings {
     pub statuses: BTreeMap<String, Vec<String>>,
     /// Field ID to its `{retain, type, value}` (`targetMandatoryFields`).
     pub fields: BTreeMap<String, serde_json::Value>,
+    /// Where the sub-tasks that leave their project with the issues go, when
+    /// the caller chooses.
+    pub subtasks: Option<SubtaskMapping>,
+}
+
+/// The sub-tasks of the issues being moved, mapped by name rather than left to
+/// Jira (rust-works/jiraiya#658).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtaskMapping {
+    /// The ID of the destination subtask type.
+    pub issue_type_id: String,
+    /// The keys of the sub-tasks.
+    pub keys: Vec<String>,
+    /// Field ID to its `{retain, type, value}`, as [`MoveMappings::fields`].
+    pub fields: BTreeMap<String, serde_json::Value>,
 }
 
 /// The body of `POST /rest/api/3/bulk/issues/move`: every issue in `keys` to
@@ -451,7 +466,11 @@ pub struct MoveMappings {
 /// subtasks follow their parent with the target's default subtask type. Status
 /// mappings turn `inferStatusDefaults` off and are sent as `targetStatus`;
 /// field mappings turn `inferFieldDefaults` off and are sent as
-/// `targetMandatoryFields`.
+/// `targetMandatoryFields`. A [`SubtaskMapping`] turns
+/// `inferSubtaskTypeDefault` off, since Jira takes no mapping of a subtask it
+/// moves by itself, and is sent as an entry of its own,
+/// `<project>,<subtaskTypeId>`, which names no parent so that each subtask
+/// keeps its own.
 ///
 /// # Errors
 ///
@@ -479,25 +498,44 @@ pub fn move_request_body(
         target.push(',');
         target.push_str(parent);
     }
-    let mut sources = serde_json::json!({
-        "inferClassificationDefaults": true,
-        "inferFieldDefaults": mappings.fields.is_empty(),
-        "inferStatusDefaults": mappings.statuses.is_empty(),
-        "inferSubtaskTypeDefault": true,
-        "issueIdsOrKeys": keys,
-    });
+    let infer_subtasks = mappings.subtasks.is_none();
+    let mut sources = move_sources(keys, &mappings.fields, infer_subtasks);
+    sources["inferStatusDefaults"] = mappings.statuses.is_empty().into();
     if !mappings.statuses.is_empty() {
         sources["targetStatus"] = serde_json::json!([{"statuses": mappings.statuses}]);
     }
-    if !mappings.fields.is_empty() {
-        sources["targetMandatoryFields"] = serde_json::json!([{"fields": mappings.fields}]);
-    }
     let mut mapping = serde_json::Map::new();
     mapping.insert(target, sources);
+    if let Some(subtasks) = &mappings.subtasks {
+        mapping.insert(
+            format!("{project},{}", subtasks.issue_type_id),
+            move_sources(&subtasks.keys, &subtasks.fields, infer_subtasks),
+        );
+    }
     Ok(serde_json::json!({
         "sendBulkNotification": notify,
         "targetToSourcesMapping": mapping,
     }))
+}
+
+/// One entry of a move's `targetToSourcesMapping`: the issues `keys`, given the
+/// values `fields`, with every status left to Jira.
+fn move_sources(
+    keys: &[String],
+    fields: &BTreeMap<String, serde_json::Value>,
+    infer_subtasks: bool,
+) -> serde_json::Value {
+    let mut sources = serde_json::json!({
+        "inferClassificationDefaults": true,
+        "inferFieldDefaults": fields.is_empty(),
+        "inferStatusDefaults": true,
+        "inferSubtaskTypeDefault": infer_subtasks,
+        "issueIdsOrKeys": keys,
+    });
+    if !fields.is_empty() {
+        sources["targetMandatoryFields"] = serde_json::json!([{"fields": fields}]);
+    }
+    sources
 }
 
 // ── transition ─────────────────────────────────────────────────────────────
@@ -2050,7 +2088,7 @@ mod tests {
     fn move_body_turns_off_inference_only_for_what_is_mapped() {
         let statuses = MoveMappings {
             statuses: BTreeMap::from([("3".to_string(), vec!["1".to_string(), "2".to_string()])]),
-            fields: BTreeMap::new(),
+            ..MoveMappings::default()
         };
         let body =
             move_request_body(&keys(&["P-1"]), "DEST", "10115", None, &statuses, true).unwrap();
@@ -2067,11 +2105,11 @@ mod tests {
         );
 
         let fields = MoveMappings {
-            statuses: BTreeMap::new(),
             fields: BTreeMap::from([(
                 "labels".to_string(),
                 serde_json::json!({"retain": true, "type": "raw", "value": ["a"]}),
             )]),
+            ..MoveMappings::default()
         };
         let body =
             move_request_body(&keys(&["P-1"]), "DEST", "10115", None, &fields, true).unwrap();
@@ -2085,6 +2123,44 @@ mod tests {
                 "issueIdsOrKeys": ["P-1"],
                 "targetMandatoryFields": [{"fields": {
                     "labels": {"retain": true, "type": "raw", "value": ["a"]}}}],
+            })
+        );
+    }
+
+    #[test]
+    fn move_body_maps_the_subtasks_in_an_entry_of_their_own() {
+        // rust-works/jiraiya#658: the shape Jira took live.
+        let value = serde_json::json!({"retain": true, "type": "raw", "value": ["a"]});
+        let mappings = MoveMappings {
+            statuses: BTreeMap::from([("3".to_string(), vec!["1".to_string()])]),
+            subtasks: Some(SubtaskMapping {
+                issue_type_id: "10113".to_string(),
+                keys: keys(&["P-2", "P-3"]),
+                fields: BTreeMap::from([("labels".to_string(), value.clone())]),
+            }),
+            ..MoveMappings::default()
+        };
+        let body =
+            move_request_body(&keys(&["P-1"]), "DEST", "10115", None, &mappings, true).unwrap();
+        assert_eq!(
+            body["targetToSourcesMapping"],
+            serde_json::json!({
+                "DEST,10115": {
+                    "inferClassificationDefaults": true,
+                    "inferFieldDefaults": true,
+                    "inferStatusDefaults": false,
+                    "inferSubtaskTypeDefault": false,
+                    "issueIdsOrKeys": ["P-1"],
+                    "targetStatus": [{"statuses": {"3": ["1"]}}],
+                },
+                "DEST,10113": {
+                    "inferClassificationDefaults": true,
+                    "inferFieldDefaults": false,
+                    "inferStatusDefaults": true,
+                    "inferSubtaskTypeDefault": false,
+                    "issueIdsOrKeys": ["P-2", "P-3"],
+                    "targetMandatoryFields": [{"fields": {"labels": value}}],
+                },
             })
         );
     }
