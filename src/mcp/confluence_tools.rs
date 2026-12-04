@@ -2234,10 +2234,10 @@ async fn label_removal_preview(
     let (content_type, on) = api
         .label_removal_target(content_type, id, LABELS_MCP)
         .await?;
-    let paths = names
-        .iter()
-        .map(|name| Ok(request_path(&api.label_removal_url(id, name)?)))
-        .collect::<Result<Vec<_>>>()?;
+    let mut paths = Vec::with_capacity(names.len());
+    for name in &names {
+        paths.push(request_path(&api.label_removal_url(id, name)?));
+    }
     let (present, absent) = partition_labels(names, &on);
     if present.is_empty() {
         anyhow::bail!(
@@ -12297,6 +12297,44 @@ mod tests {
             .unwrap();
         assert!(yaml.contains("would be deleted. It has "), "{yaml}");
         assert!(yaml.contains("c10"), "{yaml}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_comment_delete_dry_run_on_server_dc_names_the_content_path() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/content/12",
+            serde_json::json!({
+                "id": "12", "type": "comment", "extensions": {"location": "footer"}
+            }),
+        )
+        .await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/content/12/child/comment",
+            serde_json::json!({"results": []}),
+        )
+        .await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let api = ConfluenceApi::new(client);
+
+        let yaml = delete_comment_result(&api, "12", CommentKind::Footer, false, false, true)
+            .await
+            .unwrap();
+
+        assert!(
+            yaml.contains("outcome: Footer comment 12 would be deleted."),
+            "{yaml}"
+        );
+        assert!(yaml.contains("path: /rest/api/content/12\n"), "{yaml}");
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
