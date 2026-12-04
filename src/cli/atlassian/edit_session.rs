@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 
+use crate::atlassian::editor_draft::LiveDocDraftDiffers;
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::recheck::DraftMovedOn;
 use crate::utils::fs::ensure_dir_0700;
@@ -75,6 +76,10 @@ struct EditSession {
     original: String,
     /// Whether the change last accepted could not be applied.
     rejected: bool,
+    /// Whether nothing more may be accepted, as a live doc's draft differed
+    /// from it: applying a change later could replace what that draft held
+    /// without any check refusing it.
+    closed_to_accept: bool,
 }
 
 impl EditSession {
@@ -97,6 +102,7 @@ impl EditSession {
             file,
             original,
             rejected: false,
+            closed_to_accept: false,
         })
     }
 
@@ -117,6 +123,7 @@ impl EditSession {
             }
 
             match answer.trim().to_lowercase().as_str() {
+                "a" | "accept" if self.closed_to_accept => self.say_accepting_is_closed(),
                 "a" | "accept" => match self.read() {
                     Ok(content) if content == self.original => {
                         println!("No changes detected.");
@@ -154,6 +161,11 @@ impl EditSession {
     fn reject(&mut self, error: &anyhow::Error) {
         self.rejected = true;
         safe_eprintln!("Error: {error:#}");
+        if error.is::<LiveDocDraftDiffers>() {
+            self.closed_to_accept = true;
+            self.say_accepting_is_closed();
+            return;
+        }
         let file = self.file.display();
         if matches!(
             error.downcast_ref::<AtlassianError>(),
@@ -171,6 +183,16 @@ impl EditSession {
                  again, or quit."
             );
         }
+    }
+
+    /// Reports that this session accepts nothing more, and where the edits are.
+    fn say_accepting_is_closed(&self) {
+        safe_println!(
+            "\nThis session accepts nothing more: once Confluence publishes what the live doc's \
+             draft holds, accepting would replace it without a version conflict. Quit, run \
+             `edit` again, and copy your changes from {}",
+            self.file.display()
+        );
     }
 
     /// The failure that ends a session whose accepted change was written
@@ -521,6 +543,37 @@ mod tests {
         let mode = fs::metadata(&session.dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
         session.discard();
+    }
+
+    #[tokio::test]
+    async fn a_live_doc_refusal_ends_accepting_and_keeps_the_file() {
+        let mut input = "e\na\na\ne\na\nq\n".as_bytes();
+        let file = Mutex::new(PathBuf::new());
+        let applied = Mutex::new(0);
+        let err = edit_and_apply(
+            "12345",
+            ORIGINAL.to_string(),
+            &mut |line| io::BufRead::read_line(&mut input, line),
+            &mut |path| {
+                path.clone_into(&mut file.lock().unwrap());
+                fs::write(path, "changed\n")?;
+                Ok(())
+            },
+            |_| {
+                *applied.lock().unwrap() += 1;
+                async { Err(LiveDocDraftDiffers("Refusing to write".to_string()).into()) }
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        // Neither accepting again nor after another edit applies anything.
+        assert_eq!(*applied.lock().unwrap(), 1);
+        assert!(err.starts_with("The changes were not applied"), "{err}");
+        let file = file.into_inner().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "changed\n");
+        fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 
     #[test]

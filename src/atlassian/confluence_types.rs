@@ -368,6 +368,9 @@ pub(crate) struct ConfluencePageResponse {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) status: String,
+    /// `live` for a live doc; absent for any other page or blog post.
+    #[serde(default)]
+    pub(crate) subtype: Option<String>,
     #[serde(rename = "spaceId")]
     pub(crate) space_id: String,
     pub(crate) version: Option<ConfluenceVersion>,

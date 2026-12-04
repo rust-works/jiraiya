@@ -2591,6 +2591,7 @@ mod tests {
     async fn confluence_edit_that_writes_nothing_is_not_refused_for_the_editor_draft() {
         let mut api = respellable();
         api.editor_draft = Some(EditorDraft {
+            live_doc: false,
             title: "Unpublished title".to_string(),
             body: None,
         });
@@ -3769,6 +3770,7 @@ mod tests {
         ] {
             let mut api = commented(content_type);
             api.editor_draft = Some(EditorDraft {
+                live_doc: false,
                 title: "Unpublished title".to_string(),
                 body: api.content.body_adf.as_ref().map(ToString::to_string),
             });
@@ -3793,6 +3795,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confluence_edit_of_a_live_doc_with_pending_edits_closes_the_session() {
+        const SITE: &str = "https://example.atlassian.net";
+        let mut api = commented(ConfluenceContentType::Page);
+        api.editor_draft = Some(EditorDraft {
+            title: "Pending title".to_string(),
+            body: api.content.body_adf.as_ref().map(ToString::to_string),
+            live_doc: true,
+        });
+        let original = content_item_to_document(&api.content, SITE)
+            .unwrap()
+            .render()
+            .unwrap();
+        let edited = original.replace("The [", "Then [");
+        let err = apply_page_edit("12345", &api, SITE, &api.content, &edited)
+            .await
+            .unwrap_err();
+        // So the session accepts nothing more.
+        assert!(err.is::<crate::atlassian::editor_draft::LiveDocDraftDiffers>());
+        assert!(!api.was_update_called());
+    }
+
+    #[tokio::test]
     async fn confluence_edit_of_content_published_since_it_began_is_a_version_conflict() {
         const SITE: &str = "https://example.atlassian.net";
         let mut api = commented(ConfluenceContentType::Page);
@@ -3806,6 +3830,7 @@ mod tests {
             parent_id: None,
         };
         api.editor_draft = Some(EditorDraft {
+            live_doc: false,
             title: "Published since".to_string(),
             body: None,
         });

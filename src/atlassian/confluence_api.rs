@@ -3870,6 +3870,7 @@ impl ConfluenceApi {
         // Published content in the answer is not a draft of its own.
         Ok(
             (page.status == PageStatus::Draft.as_str()).then(|| EditorDraft {
+                live_doc: page.subtype.as_deref() == Some("live"),
                 title: page.title,
                 body: page
                     .body
