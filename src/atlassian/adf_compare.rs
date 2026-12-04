@@ -49,7 +49,10 @@ pub fn same_document(a: Option<&Value>, b: Option<&Value>) -> bool {
 /// differ besides only in the `localId`s of their nodes and marks, which an
 /// editor may assign to what nobody has changed.
 pub(crate) fn content_digest(blocks: &[AdfNode]) -> serde_json::Result<String> {
-    let mut content = serde_json::to_value(blocks)?;
+    let mut content = blocks
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<serde_json::Result<Vec<Value>>>()?;
     remove_local_ids(&mut content);
     let doc = serde_json::json!({"type": "doc", "version": 1, "content": content});
     // Normalizing sorts every object's keys, so equal content is written as
@@ -58,24 +61,19 @@ pub(crate) fn content_digest(blocks: &[AdfNode]) -> serde_json::Result<String> {
     Ok(format!("sha256:{}", hex_encode(&Sha256::digest(text))))
 }
 
-/// Takes the `localId` out of the attributes of every node and mark of
-/// `value`, a node or a list of nodes. Data held in another attribute is left
-/// as it is.
-fn remove_local_ids(value: &mut Value) {
-    match value {
-        Value::Array(items) => items.iter_mut().for_each(remove_local_ids),
-        Value::Object(map) => {
-            for (key, value) in map.iter_mut() {
-                match (key.as_str(), value) {
-                    ("attrs", Value::Object(attrs)) => {
-                        attrs.remove("localId");
-                    }
-                    ("content" | "marks", value) => remove_local_ids(value),
-                    _ => {}
-                }
+/// Takes the `localId` out of the attributes of `nodes`, which are nodes or
+/// marks, and of all they hold. Data held in another attribute is left as it
+/// is.
+fn remove_local_ids(nodes: &mut [Value]) {
+    for node in nodes.iter_mut().filter_map(Value::as_object_mut) {
+        if let Some(attrs) = node.get_mut("attrs").and_then(Value::as_object_mut) {
+            attrs.remove("localId");
+        }
+        for key in ["content", "marks"] {
+            if let Some(held) = node.get_mut(key).and_then(Value::as_array_mut) {
+                remove_local_ids(held);
             }
         }
-        _ => {}
     }
 }
 
