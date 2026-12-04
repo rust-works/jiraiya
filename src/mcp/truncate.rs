@@ -136,6 +136,17 @@ pub(crate) fn opening_record_result(dry_run: bool, lines: usize, text: String) -
     build_record_result(text, 0..record)
 }
 
+/// The most bytes [`shorten_reason`] keeps of one reason for a failure.
+const MAX_REASON_BYTES: usize = 2000;
+
+/// Shortens `reason`, why something failed, for the record of a write: the
+/// cap does not bound a record, and a reason that quotes a response body, such
+/// as a gateway's error page, or joins every error of a task, can be of any
+/// size.
+pub(crate) fn shorten_reason(reason: &mut String) {
+    *reason = truncate_response(std::mem::take(reason), MAX_REASON_BYTES).0;
+}
+
 /// Wraps a document that the caller may edit and write back — the output of
 /// `jira_read`, `jira_read_many`, `confluence_read`, `confluence_blog_read`,
 /// `confluence_template_read` and `atlassian_convert` — in a `CallToolResult`
@@ -654,6 +665,19 @@ mod tests {
         assert_eq!(
             texts(&opening_record_result(false, 2, "Updated PROJ-1.".into())),
             ["Updated PROJ-1."]
+        );
+    }
+
+    #[test]
+    fn a_long_reason_is_shortened_and_a_short_one_kept() {
+        let mut reason = "HTTP 404".to_string();
+        shorten_reason(&mut reason);
+        assert_eq!(reason, "HTTP 404");
+        let mut reason = "x".repeat(MAX_REASON_BYTES * 3);
+        shorten_reason(&mut reason);
+        assert_eq!(
+            reason,
+            format!("{}{TRUNCATION_MARKER}", "x".repeat(MAX_REASON_BYTES))
         );
     }
 

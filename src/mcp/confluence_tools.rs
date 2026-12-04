@@ -6,8 +6,8 @@
 //! single implementation.
 
 use super::truncate::{
-    build_record_result, build_truncated_result, warned_write_result, whole_document_result,
-    write_result,
+    build_record_result, build_truncated_result, shorten_reason, warned_write_result,
+    whole_document_result, write_result,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -2435,7 +2435,7 @@ async fn run_confluence_copy(
     let task_id = api
         .copy_page_hierarchy(&params.page_id, parent, options, &titles)
         .await?;
-    let (task, failure) = match wait {
+    let (task, mut failure) = match wait {
         Some((interval, timeout)) => {
             call.announce(format!(
                 "Confluence copy task {task_id} started; waiting for it. Cancelling stops the \
@@ -2467,6 +2467,9 @@ async fn run_confluence_copy(
         }
         None => (None, None),
     };
+    // The task's own lists are whole; `failure` joins them, and the response cap
+    // does not cut it.
+    failure.iter_mut().for_each(shorten_reason);
     to_yaml(&HierarchyCopyResult {
         task_id,
         failure,

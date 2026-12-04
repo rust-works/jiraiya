@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 use super::cancel::{tool_error_or_cancelled, TaskCall};
 use super::server::JiraiyaServer;
-use super::truncate::warned_write_result;
+use super::truncate::{shorten_reason, warned_write_result};
 use super::warnings_yaml::prepend_warnings_key;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_clone::{plan_clone, run_clone, CloneOptions, CloneReport};
@@ -123,8 +123,10 @@ async fn jira_clone_yaml(client: &AtlassianClient, params: &JiraCloneParams) -> 
 
 /// `report` as YAML, its warnings listed first as every MCP result lists them,
 /// so that the response cap can cut them and keep what was made and what failed
-/// (see [`warned_write_result`]).
+/// (see [`warned_write_result`]), each failure no longer than
+/// [`shorten_reason`] leaves it.
 fn report_yaml(mut report: CloneReport) -> Result<String> {
+    report.failed.iter_mut().for_each(shorten_reason);
     let warnings = std::mem::take(&mut report.warnings);
     report
         .to_yaml()

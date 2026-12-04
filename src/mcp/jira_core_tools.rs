@@ -7,8 +7,8 @@
 //! surfaced via [`super::error::tool_error`] rather than panicking.
 
 use super::truncate::{
-    build_truncated_result, confirmation_result, opening_record_result, warned_write_result,
-    whole_document_result, write_result,
+    build_truncated_result, confirmation_result, opening_record_result, shorten_reason,
+    warned_write_result, whole_document_result, write_result,
 };
 use anyhow::{Context, Result};
 use rmcp::{
@@ -1080,8 +1080,15 @@ async fn run_jira_bulk_create(
     fail_fast: bool,
 ) -> Result<String> {
     check_bulk_descriptions(issues)?;
-    let report = run_bulk_create(client, issues, links, fail_fast).await;
+    let mut report = run_bulk_create(client, issues, links, fail_fast).await;
     TaskCall::current().record(report.progress(issues.len(), links.len()));
+    // The response cap leaves the report whole, so each reason is bounded.
+    let issue_errors = report.issues.iter_mut().map(|issue| &mut issue.error);
+    let link_errors = report.links.iter_mut().map(|link| &mut link.error);
+    issue_errors
+        .chain(link_errors)
+        .flatten()
+        .for_each(shorten_reason);
     yaml_result(&report)
 }
 
@@ -1491,19 +1498,20 @@ async fn run_jira_write(
 /// `jira_write` result.
 #[derive(Debug, Default, Serialize)]
 struct JiraWritePreview {
+    /// Requested changes that were not applied. Before `changes`, so that the
+    /// response cap cuts those first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     /// One line per changed field, the description included when it is
     /// sent.
     changes: Vec<String>,
-    /// Requested changes that were not applied.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    warnings: Vec<String>,
 }
 
 impl From<&FieldPlan> for JiraWritePreview {
     fn from(plan: &FieldPlan) -> Self {
         Self {
-            changes: plan.changes.values().map(ToString::to_string).collect(),
             warnings: plan.warnings.clone(),
+            changes: plan.changes.values().map(ToString::to_string).collect(),
         }
     }
 }
@@ -11225,5 +11233,24 @@ mod tests {
             .await
             .unwrap();
         assert!(!cut_answer(&result).contains("author"), "a listing is cut");
+    }
+
+    /// Issue rust-works/jiraiya#636: the report of a bulk create is whole under
+    /// the cap, so a reason that quotes a long response body is shortened.
+    #[tokio::test]
+    async fn run_jira_bulk_create_shortens_a_long_reason() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("x".repeat(50_000)))
+            .mount(&server)
+            .await;
+        let issues = [issue_spec(None, "Story A")];
+        let links = [link_spec("PROJ-1", "PROJ-2")];
+        let yaml = run_jira_bulk_create(&mock_client(&server.uri()), &issues, &links, false)
+            .await
+            .unwrap();
+        assert!(yaml.len() < 5_000, "{}", yaml.len());
+        assert_eq!(yaml.matches("[output truncated]").count(), 2, "{yaml}");
+        assert!(yaml.contains("links_failed: 1"), "{yaml}");
     }
 }
