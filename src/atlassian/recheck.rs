@@ -203,8 +203,8 @@ fn check_live_doc_as_read(
         let noun = content_type.noun();
         return Err(LiveDocMovedOn(format!(
             "Refusing to write {noun} {id}: {changed} changed since the write was planned, at the \
-             same version. {LIVE_DOC_PUBLISHES}, and the write would replace what you have not \
-             been shown. Nothing was written: read the {noun} again, then make the change on that \
+             same version. {LIVE_DOC_PUBLISHES}, and the write was not planned on the {noun} as \
+             it is now. Nothing was written: read the {noun} again, then make the change on that \
              reading"
         ))
         .into());

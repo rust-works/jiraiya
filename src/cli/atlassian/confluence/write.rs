@@ -45,8 +45,9 @@ pub struct WriteCommand {
     #[arg(long)]
     pub allow_mismatch: bool,
 
-    /// Overwrites the page even when it has changed since the version the
-    /// document was read at.
+    /// Overwrites the page even when it has changed since the document was read:
+    /// it is at another version or, for a live doc, no longer has the content of
+    /// the document's `digest`.
     #[arg(long)]
     pub ignore_version: bool,
 
@@ -2039,7 +2040,7 @@ mod tests {
                     "Refusing to write page 12345: {changed} changed since the write was \
                      planned, at the same version. It is a live doc, whose editor publishes what \
                      is typed without a new version, so no version conflict shows this, and the \
-                     write would replace what you have not been shown. Nothing was written: read \
+                     write was not planned on the page as it is now. Nothing was written: read \
                      the page again, then make the change on that reading"
                 )
             );

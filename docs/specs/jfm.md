@@ -463,7 +463,9 @@ it held when it was read:
   `digest` is not meant to be written by hand, and other content has none.
 - A [section read](#section-reads) of a live doc gives a `digest` of the
   section's body, and a replace of the section with it is refused when the
-  section holds something else now.
+  section holds something else now. A read of an
+  [older version](#older-versions), of the whole doc or of a section, gives no
+  `digest`.
 - After a `y`, `write` and `patch` read the live doc again and refuse when its
   title or body has changed since the question. `edit` does the same after the
   editor, for the title or body the edit replaces, and accepting again cannot

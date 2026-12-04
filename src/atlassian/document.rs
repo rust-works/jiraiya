@@ -1350,7 +1350,7 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             status,
             version,
             parent_id,
-            live_doc,
+            ..
         } => JfmFrontmatter::Confluence(ConfluenceFrontmatter {
             content_type: *content_type,
             instance: instance_url.to_string(),
@@ -1360,7 +1360,8 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             status: status.clone(),
             version: *version,
             parent_id: parent_id.clone(),
-            digest: live_doc
+            digest: item
+                .is_held_by_digest()
                 .then(|| held_digest(Some(&item.title), item.body_adf.as_ref(), &item.id)),
         }),
     };

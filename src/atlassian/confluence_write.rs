@@ -1846,5 +1846,29 @@ mod tests {
             *live_doc = false;
         }
         assert!(!render(&item).contains("digest"), "{}", render(&item));
+
+        // A read of an older version is not one of what the live doc holds.
+        if let ContentMetadata::Confluence {
+            live_doc, status, ..
+        } = &mut item.metadata
+        {
+            *live_doc = true;
+            *status = Some("historical".to_string());
+        }
+        assert!(!render(&item).contains("digest"), "{}", render(&item));
+        let section = crate::atlassian::section_view::section_document(
+            &ContentItem {
+                body_adf: Some(crate::test_support::sectioned_body()),
+                ..item
+            },
+            site,
+            &crate::atlassian::adf_patch::SectionSelector {
+                heading: "Install".to_string(),
+                level: None,
+                occurrence: None,
+            },
+        )
+        .unwrap();
+        assert!(!section.contains("digest"), "{section}");
     }
 }

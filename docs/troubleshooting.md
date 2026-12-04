@@ -194,6 +194,7 @@ Center. See also
 | `Not confirmed: standard input ended ...`       | Nobody could answer the question, as in a script or when the document came from standard input. Pass `--force`.     |
 | `Version conflict: page ...`                    | The page changed after it was read. Read it again, or overwrite with `--ignore-version`.                            |
 | `Stale document: the title or body of page ...` | A live doc was edited after it was read. Read it again, or overwrite with `--ignore-version`.                       |
+| `... It is a live doc, whose editor ...`        | It was edited since it was read, so nothing was sent. Read it again and redo the change.                            |
 | `Refusing to write page ...`                    | The document describes another page, site or content type. Fix those lines, or use `--allow-mismatch`.              |
 | `The document is for issue ... on ...`          | A Jira document read from another site. Write it there, or change its `instance:` line to apply it here.            |
 | `Refusing to create the page under parent ...`  | A Confluence document read from another site. Create it there, pass the parent, or fix its `instance:` line.        |
