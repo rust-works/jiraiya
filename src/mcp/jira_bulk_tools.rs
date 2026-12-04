@@ -40,6 +40,7 @@ use crate::atlassian::jira_bulk::{
 };
 use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edits, FieldEditOp};
 use crate::atlassian::jira_bulk_move::{resolve_move_mappings, status_pair};
+use crate::atlassian::jira_move_subtasks::{plan_move_subtasks, MoveDestination};
 use crate::cli::atlassian::helpers::create_client;
 
 /// How a write waits for its task, and the tool call it belongs to.
@@ -214,7 +215,8 @@ pub struct MoveParams {
     /// `false`, which returns the task ID for `jira_bulk_status`.
     #[serde(default)]
     pub wait: bool,
-    /// Return the request that would be sent instead of sending it.
+    /// Return the request that would be sent instead of sending it, with what
+    /// happens to the sub-tasks of the selected issues.
     #[serde(default)]
     pub dry_run: bool,
     /// Must be `true` to perform the move (not needed for `dry_run`).
@@ -436,9 +438,45 @@ pub(crate) async fn move_yaml(
             &mappings,
             params.send_notification.unwrap_or(true),
         )?;
-        Ok((keys.len(), body))
+        // Only the dry run tells of the sub-tasks.
+        let preview = if params.dry_run {
+            let destination = MoveDestination {
+                project: &params.project,
+                issue_type,
+                types: &types,
+                parent: params.parent.as_deref(),
+            };
+            let subtasks = plan_move_subtasks(client, &keys, destination).await?;
+            let under = params
+                .parent
+                .as_deref()
+                .map(|p| format!(" under {p}"))
+                .unwrap_or_default();
+            let outcome = format!(
+                "{} would be moved to {} as {}{under}.",
+                subtasks.describe_moved(&issue_count(keys.len()), &keys),
+                params.project,
+                issue_type.name
+            );
+            Some((outcome, subtasks))
+        } else {
+            None
+        };
+        Ok((keys.len(), body, preview))
     };
-    let (count, body) = wait.call.read_before_submitting(reads).await?;
+    let (count, body, preview) = wait.call.read_before_submitting(reads).await?;
+    if let Some((outcome, subtasks)) = preview {
+        return selection_dry_run_yaml(&BulkSelectionDryRun {
+            dry_run: true,
+            outcome,
+            issue_count: count,
+            subtask_count: Some(subtasks.keys.len()),
+            subtask_notes: subtasks.notes,
+            method: "POST",
+            path: BulkOperation::Move.path(),
+            body,
+        });
+    }
     submit_yaml(
         client,
         BulkOperation::Move,
@@ -548,22 +586,27 @@ pub(crate) async fn bulk_edit_yaml(
     .await
 }
 
-/// The dry run of a bulk delete, watch or unwatch: the request, with how many
-/// issues the selection matched, so the caller sees what the call would
+/// The dry run of a bulk move, delete, watch or unwatch: the request, with how
+/// many issues the selection matched, so the caller sees what the call would
 /// change before making it.
 #[derive(Debug, Serialize)]
 struct BulkSelectionDryRun {
     /// Always `true`.
     dry_run: bool,
     /// What the call would do, naming up to ten of the issues (and of the
-    /// sub-tasks a delete removes with them).
+    /// sub-tasks a move or delete takes with them).
     outcome: String,
     /// How many issues the call would change: for a delete, the selected
-    /// issues and their sub-tasks.
+    /// issues and their sub-tasks; for a move, the selected issues, as the
+    /// confirmed call counts them.
     issue_count: usize,
-    /// How many of those are sub-tasks of the selected issues (delete only).
+    /// For a delete, how many of those are sub-tasks of the selected issues;
+    /// for a move, how many sub-tasks the selected issues have besides them.
     #[serde(skip_serializing_if = "Option::is_none")]
     subtask_count: Option<usize>,
+    /// What a move does to those sub-tasks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    subtask_notes: Vec<String>,
     /// `POST`.
     method: &'static str,
     /// The API path.
@@ -573,23 +616,8 @@ struct BulkSelectionDryRun {
 }
 
 /// Renders a [`BulkSelectionDryRun`].
-fn selection_dry_run_yaml(
-    operation: BulkOperation,
-    outcome: String,
-    issue_count: usize,
-    subtask_count: Option<usize>,
-    body: serde_json::Value,
-) -> Result<String> {
-    let preview = BulkSelectionDryRun {
-        dry_run: true,
-        outcome,
-        issue_count,
-        subtask_count,
-        method: "POST",
-        path: operation.path(),
-        body,
-    };
-    serde_norway::to_string(&preview).context("Failed to serialize dry-run preview as YAML")
+fn selection_dry_run_yaml(preview: &BulkSelectionDryRun) -> Result<String> {
+    serde_norway::to_string(preview).context("Failed to serialize dry-run preview as YAML")
 }
 
 pub(crate) async fn bulk_delete_yaml(
@@ -623,16 +651,19 @@ pub(crate) async fn bulk_delete_yaml(
     }
     let body = delete_request_body(&keys, params.send_notification.unwrap_or(true));
     if params.dry_run {
-        return selection_dry_run_yaml(
-            BulkOperation::Delete,
-            format!(
+        return selection_dry_run_yaml(&BulkSelectionDryRun {
+            dry_run: true,
+            outcome: format!(
                 "{} would be deleted permanently.",
                 describe_delete(&issue_count(keys.len()), &keys, &subtasks)
             ),
-            total,
-            Some(subtasks.len()),
+            issue_count: total,
+            subtask_count: Some(subtasks.len()),
+            subtask_notes: Vec::new(),
+            method: "POST",
+            path: BulkOperation::Delete.path(),
             body,
-        );
+        });
     }
     submit_yaml(
         client,
@@ -688,17 +719,20 @@ pub(crate) async fn bulk_watch_yaml(
         } else {
             "would be watched"
         };
-        return selection_dry_run_yaml(
-            operation,
-            format!(
+        return selection_dry_run_yaml(&BulkSelectionDryRun {
+            dry_run: true,
+            outcome: format!(
                 "{} {outcome}: {}.",
                 issue_count(keys.len()),
                 describe_keys(&keys)
             ),
-            keys.len(),
-            None,
+            issue_count: keys.len(),
+            subtask_count: None,
+            subtask_notes: Vec::new(),
+            method: "POST",
+            path: operation.path(),
             body,
-        );
+        });
     }
     submit_yaml(client, operation, body, keys.len(), None, false, wait).await
 }
@@ -763,14 +797,20 @@ impl JiraiyaServer {
                        rejects. Select issues with `keys` or `jql` (1 to 1,000). `issue_type` \
                        is a name or ID the destination project offers; `parent` is required \
                        for a subtask type. Field values are kept; statuses the target workflow \
-                       lacks go to its initial status; subtasks follow their parent. To choose \
+                       lacks go to its initial status; subtasks follow their parent, and an \
+                       issue converted to a subtask type takes its subtasks under `parent` \
+                       too. To choose \
                        instead, `status_map` maps a status the issues are in to a destination \
                        status ({\"In Review\": \"In Progress\"}, names or IDs; then every \
                        status the destination lacks must be mapped; subtasks are not mapped), \
                        and `fields` gives values for fields the destination requires \
                        ({\"Fix versions\": \"1.0\"}, field and value names or IDs; issues \
                        that have a value keep it). Requires \
-                       `confirm: true`; `dry_run: true` returns the request instead. Returns \
+                       `confirm: true`; `dry_run: true` returns the request instead, with an \
+                       `outcome`, `issue_count`, `subtask_count` and `subtask_notes` saying \
+                       what happens to the issues' subtasks (which required fields they leave \
+                       empty, what they lose), so run it first for an issue with subtasks. \
+                       Returns \
                        YAML {operation, issue_count, task_id}, plus `progress` and any \
                        `failure` when `wait: true` (it waits up to 60 s). `send_notification` \
                        defaults to true. \
@@ -1074,6 +1114,7 @@ impl JiraiyaServer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::jira_move_subtasks::tests::{mount_parents, parent};
     use crate::test_support::mount_bulk_delete_keys;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1153,13 +1194,17 @@ mod tests {
     async fn move_dry_run_returns_the_request() {
         let server = MockServer::start().await;
         mount_project(&server).await;
+        mount_parents(&server, vec![parent("P-1", "P", &[])]).await;
         let client = mock_client(&server.uri());
         let yaml = move_yaml(&client, &move_params(false, true), Wait::default())
             .await
             .unwrap();
-        assert!(yaml.contains("dry_run: true"), "{yaml}");
         assert!(
-            yaml.contains("path: /rest/api/3/bulk/issues/move"),
+            yaml.starts_with(
+                "dry_run: true\noutcome: 1 issue (P-1) would be moved to DEST as Story.\n\
+                 issue_count: 1\nsubtask_count: 0\nmethod: POST\n\
+                 path: /rest/api/3/bulk/issues/move\n"
+            ),
             "{yaml}"
         );
         assert!(yaml.contains("DEST,10115:"), "{yaml}");
@@ -1167,10 +1212,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn move_dry_run_tells_what_happens_to_the_subtasks() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Review")])]).await;
+        let client = mock_client(&server.uri());
+        let mut params = move_params(false, true);
+        params.parent = Some("DEST-9".to_string());
+        let yaml = move_yaml(&client, &params, Wait::default()).await.unwrap();
+        assert!(
+            yaml.starts_with(
+                "dry_run: true\noutcome: 1 issue (P-1) and its 1 sub-task (P-2) would be moved to \
+                 DEST as Story under DEST-9.\nissue_count: 1\nsubtask_count: 1\n\
+                 subtask_notes:\n- Sub-task P-2 moves to DEST with its parent.\n\
+                 - Project DEST has no subtask type for P-2, so expect Jira to refuse the move.\n\
+                 method: POST\n"
+            ),
+            "{yaml}"
+        );
+    }
+
+    #[tokio::test]
     async fn move_dry_run_resolves_status_and_field_mappings() {
         let server = MockServer::start().await;
         mount_project(&server).await;
         crate::cli::atlassian::jira::move_issue::tests::mount_mapping_reads(&server).await;
+        mount_parents(
+            &server,
+            vec![parent("P-1", "P", &[]), parent("P-2", "P", &[])],
+        )
+        .await;
         let client = mock_client(&server.uri());
         let mut params = move_params(false, true);
         params.keys = keys(&["P-1", "P-2"]);
@@ -2394,6 +2465,7 @@ mod tests {
             .await;
         mount_bulk_delete_keys(&mock, &["P-1", "P-2"], &["P-1", "P-2"]).await;
         mount_subtasks(&mock, &["P-1", "P-2"], &[]).await;
+        mount_parents(&mock, vec![parent("P-1", "P", &[])]).await;
         let _env = AtlassianEnvGuard::new(&mock.uri(), "u@t.com", "tok");
         let server = JiraiyaServer::new();
         let fields = || BulkFieldsParams {

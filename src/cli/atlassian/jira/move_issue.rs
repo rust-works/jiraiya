@@ -9,10 +9,10 @@ use super::bulk::{submit_with_io, BulkWriteArgs, IssueSelectionArgs, Submission,
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::jira_bulk::{
-    check_move_parent, describe_keys, issue_count, move_request_body, resolve_issue_type,
-    BulkOperation,
+    check_move_parent, issue_count, move_request_body, resolve_issue_type, BulkOperation,
 };
 use crate::atlassian::jira_bulk_move::{parse_status_map_args, resolve_move_mappings};
+use crate::atlassian::jira_move_subtasks::{plan_move_subtasks, MoveDestination, MoveSubtasks};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 
@@ -117,6 +117,19 @@ impl MoveCommand {
             &mappings,
             !self.write.no_notify,
         )?;
+        // Only the prompt and the dry run tell of the sub-tasks, so a forced
+        // move does not look them up.
+        let subtasks = if self.write.force && !self.write.dry_run {
+            MoveSubtasks::default()
+        } else {
+            let destination = MoveDestination {
+                project: &self.project,
+                issue_type,
+                types: &types,
+                parent: self.parent.as_deref(),
+            };
+            plan_move_subtasks(client, &keys, destination).await?
+        };
         let under = self
             .parent
             .as_deref()
@@ -125,12 +138,12 @@ impl MoveCommand {
         let submission = Submission {
             operation: BulkOperation::Move,
             summary: format!(
-                "move {} ({}) to {} as {}{under}",
-                issue_count(keys.len()),
-                describe_keys(&keys),
+                "move {} to {} as {}{under}",
+                subtasks.describe_moved(&issue_count(keys.len()), &keys),
                 self.project,
                 issue_type.name
             ),
+            notes: subtasks.notes,
             body,
         };
         submit_with_io(client, &submission, &self.write, wait, reader, writer).await
@@ -141,9 +154,11 @@ impl MoveCommand {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod tests {
     use super::*;
+    use crate::atlassian::jira_move_subtasks::tests::{mount_parents, parent};
     use crate::cli::atlassian::jira::bulk::tests::{
         forced, mock_client, mount_task, run_out, selection, FAST,
     };
+    use crate::test_support::writes_sent;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -217,16 +232,15 @@ pub(crate) mod tests {
             .mount(server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
             .and(body_json(serde_json::json!({
-                "jql": "key in (\"P-1\", \"P-2\")",
-                "maxResults": 100,
+                "issueIdsOrKeys": ["P-1", "P-2"],
                 "fields": ["status"],
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issues": [
-                    {"key": "P-1", "fields": {"status": {"id": "1", "name": "Review"}}},
-                    {"key": "P-2", "fields": {"status": {"id": "4", "name": "Done"}}},
+                    {"id": "1", "key": "P-1", "fields": {"status": {"id": "1", "name": "Review"}}},
+                    {"id": "2", "key": "P-2", "fields": {"status": {"id": "4", "name": "Done"}}},
                 ],
             })))
             .mount(server)
@@ -347,6 +361,11 @@ pub(crate) mod tests {
     async fn move_prompt_names_the_destination_and_parent() {
         let server = MockServer::start().await;
         mount_project(&server).await;
+        mount_parents(
+            &server,
+            vec![parent("P-1", "P", &[]), parent("P-2", "P", &[])],
+        )
+        .await;
         let client = mock_client(&server.uri());
         let mut cmd = move_cmd(BulkWriteArgs::default());
         cmd.issue_type = "10113".to_string();
@@ -368,6 +387,11 @@ pub(crate) mod tests {
     async fn move_dry_run_shows_the_mapping_key() {
         let server = MockServer::start().await;
         mount_project(&server).await;
+        mount_parents(
+            &server,
+            vec![parent("P-1", "P", &[]), parent("P-2", "P", &[])],
+        )
+        .await;
         let client = mock_client(&server.uri());
         let mut cmd = move_cmd(BulkWriteArgs {
             dry_run: true,
@@ -383,6 +407,107 @@ pub(crate) mod tests {
         );
         assert!(out.contains("\"DEST,10115,DEST-5\""), "{out}");
         assert!(out.contains("\"sendBulkNotification\": false"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn move_prompt_and_dry_run_name_the_subtasks_and_what_happens_to_them() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        // The site's names are shown on a line each, without control
+        // characters.
+        mount_parents(
+            &server,
+            vec![
+                parent(
+                    "P-1",
+                    "P",
+                    &[("P-3", "1", "Review"), ("P-4", "1", "Review")],
+                ),
+                parent("P-2", "P", &[]),
+            ],
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        let mut cmd = move_cmd(BulkWriteArgs::default());
+        cmd.issue_type = "Subtask".to_string();
+        cmd.parent = Some("P-9\u{1b}[2J\nforged".to_string());
+        let mut input = std::io::Cursor::new(b"n\n".to_vec());
+        let mut output = Vec::new();
+        cmd.run_with_io(&client, FAST, &mut input, &mut output)
+            .await
+            .unwrap_err();
+        cmd.parent = Some("P-9".to_string());
+        // The project is the issues' own, so they are only converted.
+        cmd.project = "P".to_string();
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/P"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issueTypes": [{"id": "10113", "name": "Subtask", "subtask": true}],
+            })))
+            .mount(&server)
+            .await;
+        let note = "Sub-tasks P-3, P-4 move under P-9 as well, since a sub-task cannot have \
+                    sub-tasks of its own.\n";
+        let summary = "2 issues (P-1, P-2) and their 2 sub-tasks (P-3, P-4) to P as Subtask \
+                       under P-9";
+        let mut input = std::io::Cursor::new(b"n\n".to_vec());
+        let mut output = Vec::new();
+        cmd.run_with_io(&client, FAST, &mut input, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!("{note}Move {summary}? [y/N] Cancelled.\n")
+        );
+
+        cmd.write.dry_run = true;
+        cmd.write.force = true;
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        result.unwrap();
+        assert!(
+            out.starts_with(&format!("Would move {summary}.\n{note}\nPOST /rest")),
+            "{out}"
+        );
+        assert!(
+            writes_sent(&server)
+                .await
+                .iter()
+                .all(|r| r == "POST /rest/api/3/issue/bulkfetch"),
+            "nothing is moved"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forced_move_does_not_read_the_subtasks() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_task(&server, "move", "COMPLETE").await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = move_cmd(forced());
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Submitted bulk move task 77. Check it with `jiraiya jira bulk status 77`.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_subtask_read_stops_before_the_prompt() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        let client = mock_client(&server.uri());
+        let cmd = move_cmd(BulkWriteArgs::default());
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("sub-tasks"), "{err}");
+        assert!(out.is_empty(), "{out}");
     }
 
     #[tokio::test]

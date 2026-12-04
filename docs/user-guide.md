@@ -351,7 +351,9 @@ Delete PROJ-123 (Fix login)? [y/N]
   reanchor` read from the site where there is something to check. So do dry
   runs of `jira move`, `jira bulk transition`, `jira bulk edit` and
   `jira bulk delete`, which run `--jql` and read the issue types, transitions,
-  fields, statuses, components or versions they resolve names against, and
+  fields, statuses, components or versions they resolve names against (`jira
+  move` also reads [what happens to
+  sub-tasks](#moving-issues-and-bulk-changes)), and
   a dry run of `confluence restriction revoke` for a group, which looks the
   group up. The other commands in the table preview without calling the API.
 
@@ -1085,6 +1087,31 @@ jiraiya jira bulk create batch.yaml
   values are kept, statuses the destination workflow lacks go to its initial
   status, and subtasks follow their parent. `--parent` is required for a
   subtask type.
+- Converting an issue that has subtasks to a subtask type moves them too: a
+  subtask cannot have subtasks, so they end up under `--parent` beside it.
+  Converting one to an epic is not refused, and can leave its subtasks with no
+  parent.
+- A subtask that moves to another project with its parent gets a new key and a
+  subtask type of that project. It goes to the initial status when the
+  workflow there lacks its status, and Jira clears its components, fix
+  versions, affected versions and the values of fields that project does not
+  have (labels, due date and priority were kept in a live move).
+- The prompt and `--dry-run` name the subtasks of the selected issues and say
+  which of the above applies, including the required fields they leave empty,
+  for which Jira refuses the whole move:
+
+  ```
+  Would move 1 issue (PROJ-1) and its 2 sub-tasks (PROJ-2, PROJ-3) to NEW as Task.
+  Sub-tasks PROJ-2, PROJ-3 move to NEW with their parent.
+  In NEW, PROJ-2, PROJ-3 get new keys and the type "Sub-task".
+  The "Sub-task" workflow of NEW lacks "In Review" (PROJ-3): that sub-task goes to its initial status, whatever the status mappings say.
+  NEW requires of a "Sub-task" what sub-tasks leave empty: "Team" (customfield_10001; empty on PROJ-2, PROJ-3). Expect Jira to refuse the whole move; field values given for the move do not reach sub-tasks.
+  Expect Jira to clear what belongs to the old project: components (PROJ-2); and the values of sub-task fields that NEW does not have.
+  ```
+
+  These are warnings read from the destination's workflows and create screens,
+  so the move is still yours to confirm. `--force` without `--dry-run` does not
+  read the subtasks.
 - `jira move --status-map FROM=TO` chooses where the issues in status FROM go:
   FROM is a status the issues are in and TO one of the destination workflow's,
   each a name (any case) or ID. With any mapping Jira no longer sends the

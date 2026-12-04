@@ -354,6 +354,14 @@ pub struct ProjectIssueType {
     /// Whether it is a subtask type.
     #[serde(default)]
     pub subtask: bool,
+    /// Where it sits in the hierarchy: `-1` for a subtask type, `0` for a
+    /// task or story, `1` and up for an epic and above.
+    #[serde(
+        default,
+        rename(deserialize = "hierarchyLevel"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hierarchy_level: Option<i32>,
 }
 
 /// `GET /rest/api/3/project/{key}`, the part that lists issue types.
@@ -908,7 +916,7 @@ pub fn subtask_count(n: usize) -> String {
 
 /// Whether `err` is Jira's 404 for an issue that does not exist or that the
 /// caller cannot see.
-fn is_missing(err: &anyhow::Error) -> bool {
+pub(crate) fn is_missing(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<crate::atlassian::error::AtlassianError>(),
         Some(crate::atlassian::error::AtlassianError::ApiRequestFailed { status: 404, .. })
@@ -2006,11 +2014,13 @@ mod tests {
                 id: "10114".to_string(),
                 name: "Task".to_string(),
                 subtask: false,
+                hierarchy_level: None,
             },
             ProjectIssueType {
                 id: "10115".to_string(),
                 name: "Story".to_string(),
                 subtask: false,
+                hierarchy_level: None,
             },
         ]
     }
@@ -2035,6 +2045,7 @@ mod tests {
             id: "1".to_string(),
             name: "STORY".to_string(),
             subtask: false,
+            hierarchy_level: None,
         });
         let err = resolve_issue_type("P", "Story", &dup)
             .unwrap_err()
@@ -2549,6 +2560,7 @@ mod tests {
             id: "1".to_string(),
             name: "Subtask".to_string(),
             subtask: true,
+            hierarchy_level: None,
         };
         let err = check_move_parent(&sub, None).unwrap_err().to_string();
         assert!(err.contains("subtask type"), "{err}");

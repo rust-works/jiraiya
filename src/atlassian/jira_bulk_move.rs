@@ -12,7 +12,8 @@
 //! the request. Jira keeps an issue in a status the destination has and
 //! ignores a mapping of it, so such a mapping is refused too. Subtasks that
 //! move with their parent take neither: Jira sends one in a status the
-//! destination lacks to its initial status, whatever the mapping.
+//! destination lacks to its initial status, whatever the mapping. What else a
+//! move does to them is in [`crate::atlassian::jira_move_subtasks`].
 //!
 //! A field mapping (`--field NAME=VALUE`, `fields`) gives a value for a field
 //! the destination requires. It is resolved against the destination's create
@@ -21,7 +22,7 @@
 //! `retain: true`: issues that have a value keep it. Jira ignores a value for
 //! a field the destination does not require, so one is refused.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -32,10 +33,6 @@ use crate::atlassian::jira_bulk::{describe_keys, BulkFieldOption, MoveMappings, 
 use crate::atlassian::jira_bulk_edit::pick_option;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{CreateMetaField, JiraStatus, TEXTAREA_CUSTOM_TYPE};
-use crate::atlassian::query_literal::jql_literal;
-
-/// How many keys one status lookup names.
-const STATUS_LOOKUP_CHUNK: usize = 100;
 
 /// The status an issue is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,41 +45,19 @@ pub struct IssueStatus {
     pub status_name: String,
 }
 
-/// `POST /rest/api/3/search/jql` with `fields: [status]`, as sent.
+/// An issue's `status` field, as sent.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StatusSearchRaw {
+pub(crate) struct StatusRaw {
+    pub(crate) id: String,
     #[serde(default)]
-    issues: Vec<StatusIssueRaw>,
-    #[serde(default)]
-    next_page_token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct StatusIssueRaw {
-    #[serde(default)]
-    id: String,
-    key: String,
-    #[serde(default)]
-    fields: StatusFieldsRaw,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct StatusFieldsRaw {
-    #[serde(default)]
-    status: Option<StatusRaw>,
-}
-
-#[derive(Debug, Deserialize)]
-struct StatusRaw {
-    id: String,
-    #[serde(default)]
-    name: String,
+    pub(crate) name: String,
 }
 
 impl AtlassianClient {
-    /// Reads the status each of `keys` (keys or IDs) is in, with one JQL
-    /// search per 100 keys, following its pages.
+    /// Reads the status each of `keys` (keys or IDs) is in, from the issues
+    /// themselves (`AtlassianClient::read_current_issues`): a JQL search
+    /// misses an issue just created, and could give the status one was in
+    /// before a transition (rust-works/jiraiya#656).
     ///
     /// # Errors
     ///
@@ -90,59 +65,27 @@ impl AtlassianClient {
     /// at all, since a status left out would escape the mapping checks.
     pub async fn issue_statuses(&self, keys: &[String]) -> Result<Vec<IssueStatus>> {
         self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
-        let url = format!("{}/rest/api/3/search/jql", self.instance_url());
-        let mut statuses = Vec::with_capacity(keys.len());
-        let mut found: HashSet<String> = HashSet::new();
+        let read = self
+            .read_current_issues(keys, &["status".to_string()])
+            .await
+            .context("Failed to read the issues' statuses")?;
+        let mut statuses = Vec::with_capacity(read.issues.len());
         let mut unread: Vec<String> = Vec::new();
-        for chunk in keys.chunks(STATUS_LOOKUP_CHUNK) {
-            let listed = chunk
-                .iter()
-                .map(|k| jql_literal(k))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut token: Option<String> = None;
-            for _ in 0..STATUS_LOOKUP_CHUNK {
-                let mut body = serde_json::json!({
-                    "jql": format!("key in ({listed})"),
-                    "maxResults": STATUS_LOOKUP_CHUNK,
-                    "fields": ["status"],
-                });
-                if let Some(token) = &token {
-                    body["nextPageToken"] = serde_json::Value::String(token.clone());
-                }
-                let response = self
-                    .post_json(&url, &body)
-                    .await
-                    .context("Failed to read the issues' statuses")?;
-                let page: StatusSearchRaw = Self::parse_json(
-                    Self::ensure_success(response).await?,
-                    "Failed to parse JIRA search response",
-                )
-                .await?;
-                let count = page.issues.len();
-                for issue in page.issues {
-                    found.insert(issue.key.to_ascii_uppercase());
-                    found.insert(issue.id);
-                    match issue.fields.status {
-                        Some(status) => statuses.push(IssueStatus {
-                            key: issue.key,
-                            status_id: status.id,
-                            status_name: status.name,
-                        }),
-                        None => unread.push(issue.key),
-                    }
-                }
-                token = page.next_page_token.filter(|_| count > 0);
-                if token.is_none() {
-                    break;
-                }
+        for mut issue in read.issues {
+            match issue
+                .fields
+                .remove("status")
+                .and_then(|v| serde_json::from_value::<StatusRaw>(v).ok())
+            {
+                Some(status) => statuses.push(IssueStatus {
+                    key: issue.key,
+                    status_id: status.id,
+                    status_name: status.name,
+                }),
+                None => unread.push(issue.key),
             }
         }
-        unread.extend(
-            keys.iter()
-                .filter(|k| !found.contains(&k.to_ascii_uppercase()))
-                .cloned(),
-        );
+        unread.extend(read.missing);
         if !unread.is_empty() {
             bail!(
                 "Cannot read the status of {}: they do not exist or you cannot see them",
@@ -512,7 +455,7 @@ fn find_screen_field<'a>(name: &str, screen: &'a [CreateMetaField]) -> Result<&'
 mod tests {
     use super::*;
     use crate::atlassian::jira_types::CreateMetaAllowedValue;
-    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn mock_client(base_url: &str) -> AtlassianClient {
@@ -901,88 +844,127 @@ mod tests {
         );
     }
 
+    /// An issue `issue/bulkfetch` or an issue read answers, in status
+    /// `Review`.
+    fn in_review(id: u32, key: &str) -> serde_json::Value {
+        serde_json::json!({"id": id.to_string(), "key": key,
+            "fields": {"status": {"id": "1", "name": "Review"}}})
+    }
+
+    /// A search of the index, which lags behind writes, must never be sent
+    /// (rust-works/jiraiya#656).
+    async fn refuse_searches(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
-    async fn issue_statuses_read_100_keys_a_request_and_follow_pages() {
+    async fn issue_statuses_read_the_issues_100_keys_a_request() {
         let server = MockServer::start().await;
-        let page = |keys: std::ops::RangeInclusive<u32>, token: Option<&str>| {
-            let issues: Vec<_> = keys
-                .map(|n| {
-                    serde_json::json!({"id": format!("{}", 10_000 + n), "key": format!("P-{n}"),
-                    "fields": {"status": {"id": "1", "name": "Review"}}})
-                })
-                .collect();
-            serde_json::json!({"issues": issues, "nextPageToken": token})
-        };
+        refuse_searches(&server).await;
         Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .and(body_partial_json(
-                serde_json::json!({"nextPageToken": "t2"}),
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page(51..=100, None)))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(body_json(serde_json::json!({
+                "issueIdsOrKeys": ["10101"], "fields": ["status"],
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"issues": [in_review(10_101, "P-101")]})),
+            )
             .expect(1)
             .mount(&server)
             .await;
+        let first: Vec<_> = (1..=100)
+            .map(|n| in_review(10_000 + n, &format!("P-{n}")))
+            .collect();
         Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .and(body_partial_json(
-                serde_json::json!({"jql": "key in (\"10101\")"}),
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page(101..=101, None)))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page(1..=50, Some("t2"))))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": first})),
+            )
             .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        // The 101st issue is named by ID.
+        // Keys in another case, and the 101st issue named by ID.
         let mut keys: Vec<String> = (1..=100).map(|n| format!("p-{n}")).collect();
         keys.push("10101".to_string());
         let statuses = client.issue_statuses(&keys).await.unwrap();
         assert_eq!(statuses.len(), 101);
         assert_eq!(statuses[100].key, "P-101");
-        let requests = server.received_requests().await.unwrap();
-        let first: serde_json::Value = requests[0].body_json().unwrap();
-        assert!(first["jql"]
-            .as_str()
-            .unwrap()
-            .ends_with("\"p-99\", \"p-100\")"));
-        assert_eq!(first["fields"], serde_json::json!(["status"]));
+    }
+
+    #[tokio::test]
+    async fn issue_statuses_read_a_key_the_bulk_read_leaves_out_on_its_own() {
+        let server = MockServer::start().await;
+        refuse_searches(&server).await;
+        // OLD-1 moved to P-1, and comes back under that key; so does the
+        // issue also asked for by its new key.
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"issues": [in_review(1, "P-1"), in_review(2, "P-2")]}),
+            ))
+            .mount(&server)
+            .await;
+        for (asked, id, key) in [("OLD-1", 1, "P-1"), ("OLD-3", 3, "P-3")] {
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/3/issue/{asked}")))
+                .and(query_param("fields", "status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(in_review(id, key)))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = mock_client(&server.uri());
+        let keys = ["OLD-1", "P-2", "OLD-3"].map(String::from);
+        let statuses = client.issue_statuses(&keys).await.unwrap();
+        let read: Vec<&str> = statuses.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(read, ["P-1", "P-2", "P-3"]);
     }
 
     #[tokio::test]
     async fn issue_statuses_refuse_issues_they_cannot_read() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "issues": [
-                    {"id": "1", "key": "P-1", "fields": {"status": {"id": "1", "name": "Review"}}},
-                    {"id": "2", "key": "P-2", "fields": {}},
-                ],
+                "issues": [in_review(1, "P-1"), {"id": "2", "key": "P-2", "fields": {}}],
             })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-3"))
+            .respond_with(ResponseTemplate::new(404))
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
         let keys = ["P-1", "P-2", "P-3"].map(String::from);
         let e = client.issue_statuses(&keys).await.unwrap_err();
-        assert!(
-            e.to_string()
-                .contains("Cannot read the status of P-2, P-3: they do not exist"),
-            "{e}"
+        assert_eq!(
+            e.to_string(),
+            "Cannot read the status of P-2, P-3: they do not exist or you cannot see them"
         );
     }
 
     #[tokio::test]
-    async fn issue_statuses_report_a_failed_search() {
+    async fn issue_statuses_report_a_failed_read() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": []})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-9"))
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                "errorMessages": ["An issue with key 'P-9' does not exist for field 'key'."],
+                "errorMessages": ["Something else"],
             })))
             .mount(&server)
             .await;
@@ -991,7 +973,9 @@ mod tests {
             .issue_statuses(&["P-9".to_string()])
             .await
             .unwrap_err();
-        assert!(format!("{e:#}").contains("does not exist"), "{e:#}");
+        let e = format!("{e:#}");
+        assert!(e.contains("Failed to read issue P-9"), "{e}");
+        assert!(e.contains("Something else"), "{e}");
     }
 
     fn story() -> ProjectIssueType {
@@ -999,6 +983,7 @@ mod tests {
             id: "10115".to_string(),
             name: "Story".to_string(),
             subtask: false,
+            hierarchy_level: None,
         }
     }
 
