@@ -102,10 +102,11 @@ pub fn body_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     warnings
 }
 
-/// The [`body_warnings`] for what will not be in the content as `doc` asks:
-/// all but those of a relative address Confluence stores as a full one that
-/// goes where it did. One that names another host (`//example.com/spaces/…`),
-/// or a space with a query, does not.
+/// The [`body_warnings`] for what will not be in the content as `doc` asks.
+///
+/// These are all but those of a relative address Confluence stores as a full
+/// one that goes where it did. One that names another host
+/// (`//example.com/spaces/…`), or a space with a query, does not.
 pub fn body_losses(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     let mut warnings = find_link_warnings(doc, write, false);
     warnings.extend(cell_mark_warnings(doc));
@@ -180,9 +181,10 @@ const DROPPED_CELL_MARKS: [DroppedCellMark; 2] = [
     },
 ];
 
-/// The warnings for the marks Confluence will drop from `doc`'s table cells,
-/// `border` and `backgroundColor`: one for each type of mark, saying how many
-/// cells carry it and quoting the first of them that has text.
+/// The warnings for the marks Confluence will drop from `doc`'s table cells.
+///
+/// There is one for each type of mark, `border` and `backgroundColor`, saying
+/// how many cells carry it and quoting the first of them that has text.
 pub fn cell_mark_warnings(doc: &AdfDocument) -> Vec<String> {
     DROPPED_CELL_MARKS
         .iter()
