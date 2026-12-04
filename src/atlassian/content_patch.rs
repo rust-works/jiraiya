@@ -1219,16 +1219,12 @@ mod tests {
             at: None,
             ..source.clone()
         };
-        let err = refused(
-            &unplaced,
-            &current(),
-            &replace_with("Usage", content.clone()),
-        );
+        let err = refused(&unplaced, &current(), &replace_with("Usage", content));
         assert!(err.contains("does not start with the heading"), "{err}");
         // The headings of that name are no longer those read.
         let regrown = SectionSource {
             at: source.at.clone().map(|at| ReadAt { matching: 2, ..at }),
-            ..source.clone()
+            ..source
         };
         let err = refused(&regrown, &current(), &edit);
         assert!(

@@ -1942,7 +1942,7 @@ mod tests {
         assert_eq!(names(&doc, &nth_section("Install", 2)), Some(true));
         assert_eq!(names(&doc, &nth_section("## Install", 2)), Some(true));
         assert_eq!(names(&doc, &nth_section("Install", 1)), Some(false));
-        let mut grown = doc.clone();
+        let mut grown = doc;
         grown
             .content
             .insert(0, AdfNode::heading(2, vec![AdfNode::text("Install")]));

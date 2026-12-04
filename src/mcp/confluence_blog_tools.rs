@@ -975,7 +975,7 @@ mod tests {
                 format: None,
                 version: None,
                 rendered: None,
-                section: Default::default(),
+                section: SectionReadParams::default(),
             }))
             .await
             .unwrap();
@@ -1000,7 +1000,7 @@ mod tests {
             format: None,
             version: None,
             rendered: None,
-            section: Default::default(),
+            section: SectionReadParams::default(),
         };
 
         let result = JiraiyaServer::new()
@@ -1037,7 +1037,7 @@ mod tests {
                     format: None,
                     version: None,
                     rendered: None,
-                    section: Default::default(),
+                    section: SectionReadParams::default(),
                 },
                 output_file: out_path.to_str().unwrap().to_string(),
                 overwrite: None,
@@ -1059,7 +1059,7 @@ mod tests {
                     format: Some("xml".to_string()),
                     version: None,
                     rendered: None,
-                    section: Default::default(),
+                    section: SectionReadParams::default(),
                 },
                 output_file: tmp.path().join("post.md").to_str().unwrap().to_string(),
                 overwrite: None,
@@ -1078,7 +1078,7 @@ mod tests {
                 format: Some("adf".to_string()),
                 version: Some(1),
                 rendered: None,
-                section: Default::default(),
+                section: SectionReadParams::default(),
             }))
             .await
             .unwrap();
@@ -2156,7 +2156,7 @@ mod tests {
             format: None,
             version: None,
             rendered: None,
-            section: Default::default(),
+            section: SectionReadParams::default(),
         };
 
         let listed = tools

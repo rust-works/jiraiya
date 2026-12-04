@@ -8281,7 +8281,7 @@ mod tests {
             format: Some("xml".to_string()),
             version: None,
             rendered: None,
-            section: Default::default(),
+            section: SectionReadParams::default(),
         };
         let result = server.confluence_read(Parameters(params)).await;
         let err = result.unwrap_err();
@@ -8306,7 +8306,7 @@ mod tests {
                 format: Some("jfm".to_string()),
                 version: None,
                 rendered: None,
-                section: Default::default(),
+                section: SectionReadParams::default(),
             }))
             .await
             .unwrap();
@@ -8328,7 +8328,7 @@ mod tests {
             format: None,
             version: None,
             rendered: None,
-            section: Default::default(),
+            section: SectionReadParams::default(),
         };
 
         let result = make_server()
@@ -8361,7 +8361,7 @@ mod tests {
                     format: Some("xml".to_string()),
                     version: None,
                     rendered: None,
-                    section: Default::default(),
+                    section: SectionReadParams::default(),
                 },
                 output_file: tmp.path().join("page.md").to_str().unwrap().to_string(),
                 overwrite: None,
@@ -8392,7 +8392,7 @@ mod tests {
                     format: None,
                     version: None,
                     rendered: None,
-                    section: Default::default(),
+                    section: SectionReadParams::default(),
                 },
                 output_file: out_path.to_str().unwrap().to_string(),
                 overwrite: None,
