@@ -2423,7 +2423,7 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
     let label_add = client
         .call_tool(
             CallToolRequestParams::new("confluence_label_add").with_arguments(
-                serde_json::json!({"id": "12345", "labels": ["arch"]})
+                serde_json::json!({"id": "12345", "labels": ["arch", "design"]})
                     .as_object()
                     .unwrap()
                     .clone(),
@@ -2431,7 +2431,10 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
         )
         .await?;
     assert!(!label_add.is_error.unwrap_or(false));
-    assert!(confluence_tool_text(&label_add).contains("Added 1 label"));
+    // The page has `arch`, so only the other is counted as added.
+    let added = confluence_tool_text(&label_add);
+    assert!(added.contains("Added 1 label"), "{added}");
+    assert!(added.contains("already_present"), "{added}");
 
     let label_remove = client
         .call_tool(
