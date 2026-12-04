@@ -744,6 +744,70 @@ mod tests {
         }
     }
 
+    /// Collects every `description` in a schema, nested properties and
+    /// definitions included, with the path to it.
+    fn collect_descriptions(
+        path: &str,
+        schema: &serde_json::Value,
+        out: &mut Vec<(String, String)>,
+    ) {
+        match schema {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    match (key.as_str(), value) {
+                        ("description", serde_json::Value::String(text)) => {
+                            out.push((path.to_string(), text.clone()));
+                        }
+                        _ => collect_descriptions(&format!("{path}/{key}"), value, out),
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (index, value) in items.iter().enumerate() {
+                    collect_descriptions(&format!("{path}/{index}"), value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// rust-works/jiraiya#556: a parameter's description is its doc comment, so
+    /// one that began mid-sentence ("return the would-be request ...") reached
+    /// the agent without its opening words. Every tool description and every
+    /// description in a tool's input schema starts with a capital letter, a
+    /// digit or a backtick (a quoted name or value).
+    #[test]
+    fn every_description_starts_a_sentence() {
+        let server = JiraiyaServer::new();
+        let tools = server.tool_router.list_all();
+        let mut descriptions = Vec::new();
+        for tool in &tools {
+            let name = tool.name.as_ref();
+            if let Some(text) = tool.description.as_deref() {
+                descriptions.push((name.to_string(), text.to_string()));
+            }
+            let schema = serde_json::Value::Object((*tool.input_schema).clone());
+            collect_descriptions(name, &schema, &mut descriptions);
+        }
+        // Guard against the walk silently finding nothing.
+        assert!(descriptions.len() > 500, "found {}", descriptions.len());
+
+        let bad: Vec<_> = descriptions
+            .iter()
+            .filter(|(_, text)| {
+                !text
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '`')
+            })
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "descriptions that do not start with a capital letter (a doc comment that \
+             begins mid-sentence): {bad:#?}"
+        );
+    }
+
     /// The tools that never leave the machine, so the only ones whose
     /// `openWorldHint` is `false`.
     const OFFLINE_TOOLS: [&str; 3] = ["atlassian_convert", "atlassian_auth_status", "log_search"];

@@ -59,7 +59,7 @@ pub fn add_target_parameters(schema: &mut JsonObject) {
         PROFILE_PARAM.to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "settings.json profile to use for this call (see atlassian_auth_status); default: the server's",
+            "description": "The settings.json profile to use for this call (see atlassian_auth_status); default: the server's",
         }),
     );
     properties.insert(
