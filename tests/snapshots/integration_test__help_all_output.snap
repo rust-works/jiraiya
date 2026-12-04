@@ -294,7 +294,7 @@ Options:
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
       --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`. Also takes a URL in the space
       --title <TITLE>    Blog post title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
-      --unlink-media     Creates from a body holding media the new blog post would not show: media of a stored file, such as a page's attachment, which Confluence keeps by file name alone (a file of that name uploaded to the blog post then shows), and media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as `UNKNOWN_ATTACHMENT`. Without it such a create is refused
+      --unlink-media     Creates from a body holding media the new blog post would not show: media of a stored file, such as a page's attachment, which Confluence keeps by file name alone (a file of that name uploaded to the blog post then shows, once it is published), and media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as `UNKNOWN_ATTACHMENT`. Without it such a create is refused
       --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, and for a published blog post looks the title up among the blog posts of the day
   -h, --help             Print help (see more with '--help')
 
@@ -825,7 +825,7 @@ Options:
       --space <SPACE>     Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`. Also takes a URL in the space
       --title <TITLE>     Page title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
       --parent <PARENT>   ID of the page or folder to create the page under (e.g., 12345678). Also takes its URL
-      --unlink-media      Creates from a body, or a template, holding media the new page or blog post would not show: media of a stored file, such as another page's attachment, which Confluence keeps by file name alone (a file of that name uploaded to the new content then shows), and media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as `UNKNOWN_ATTACHMENT`. Without it such a create is refused
+      --unlink-media      Creates from a body, or a template, holding media the new page would not show: media of a stored file, such as another page's attachment, which Confluence keeps by file name alone (a file of that name uploaded to the new page then shows, once it is published), and media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as `UNKNOWN_ATTACHMENT`. Without it such a create is refused
       --dry-run           Shows what would be sent without creating. Makes the create's checks: reads the space, looks up the title in it, and reads the parent (and reads the template, with `--template`)
   -h, --help              Print help (see more with '--help')
 

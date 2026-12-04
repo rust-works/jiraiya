@@ -32,7 +32,7 @@ use serde_json::Value;
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::adf_attr_schema::media_names_a_file;
-use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
+use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType, PageStatus};
 
 /// The `id` Confluence gives a media node whose attachment it cannot find.
 pub const UNKNOWN_MEDIA_ID: &str = "UNKNOWN_MEDIA_ID";
@@ -61,26 +61,42 @@ pub enum BodyWrite {
     /// The move of an inline comment, which writes the body back with the
     /// comment's mark moved.
     Reanchor,
-    /// The create of a page or blog post from a body the caller gives.
+    /// The create of a published page or blog post from a body the caller
+    /// gives.
     Create,
+    /// The create of a draft page or blog post, which takes no uploads until
+    /// it is published (rust-works/jiraiya#531).
+    CreateDraft,
     /// The create of a page from a template's body.
     TemplateCreate,
 }
 
 impl BodyWrite {
+    /// The create, from a body the caller gives, of content with `status`.
+    #[must_use]
+    pub fn create(status: PageStatus) -> Self {
+        match status {
+            PageStatus::Current => Self::Create,
+            PageStatus::Draft => Self::CreateDraft,
+        }
+    }
+
     /// The verb of the refusal.
     fn verb(self) -> &'static str {
         match self {
             Self::Publish => "publish",
             Self::Document | Self::Reanchor => "write",
-            Self::Create | Self::TemplateCreate => "create",
+            Self::Create | Self::CreateDraft | Self::TemplateCreate => "create",
         }
     }
 
     /// Whether the content is new: it has a title but no ID, and no reference
     /// or attachment of its own yet.
     fn creates(self) -> bool {
-        matches!(self, Self::Create | Self::TemplateCreate)
+        matches!(
+            self,
+            Self::Create | Self::CreateDraft | Self::TemplateCreate
+        )
     }
 
     /// What to do instead, given the words for the attachment(s) and the
@@ -94,16 +110,24 @@ impl BodyWrite {
             }
             Self::Publish => format!("Restore {attachment} first, or remove {it} from the draft"),
             Self::Reanchor => format!("Restore {attachment} first, or remove {it} from the {noun}"),
-            Self::Create => format!(
-                "Remove {it} from the body: a file for the {noun} to show can be uploaded to it \
-                 once it is created, and added with a write"
-            ),
+            Self::Create | Self::CreateDraft => {
+                let ready = if self == Self::CreateDraft {
+                    "published"
+                } else {
+                    "created"
+                };
+                format!(
+                    "Remove {it} from the body: a file for the {noun} to show can be uploaded to \
+                     it once it is {ready}, and added with a write"
+                )
+            }
             Self::TemplateCreate => format!("Remove {it} from the template"),
         }
     }
 
     /// What to do instead of creating from a body or template that names
-    /// stored files: both ways leave media that show.
+    /// stored files: each way leaves media that show. A draft takes no
+    /// uploads, so has only the first.
     fn stored_file_remedy(self, words: Words, noun: &str) -> String {
         let Words {
             it,
@@ -115,11 +139,15 @@ impl BodyWrite {
             Self::TemplateCreate => "template",
             _ => "body",
         };
-        format!(
-            "Either remove {it} from the {source} and add {it} with a write once the {noun} is \
-             created, which keeps a link to {in_place}, or create the {noun} anyway and then \
-             upload {namesake} to it"
-        )
+        let link = format!(
+            "remove {it} from the {source} and add {it} with a write once the {noun} is \
+             created, which keeps a link to {in_place}"
+        );
+        if self == Self::CreateDraft {
+            format!("A draft takes no uploads, so {link}")
+        } else {
+            format!("Either {link}, or create the {noun} anyway and then upload {namesake} to it")
+        }
     }
 }
 
@@ -200,7 +228,7 @@ struct Words {
     attachment: &'static str,
     belongs: &'static str,
     broken: &'static str,
-    /// Where the stored file(s) named are: "the file where it is".
+    /// Where the stored file(s) named are: "the attachment where it is".
     in_place: &'static str,
     /// What to upload to show the stored file(s) named.
     namesake: &'static str,
@@ -218,7 +246,7 @@ impl Words {
                 attachment: "the attachment",
                 belongs: "belongs",
                 broken: "a broken reference",
-                in_place: "the file where it is",
+                in_place: "the attachment where it is",
                 namesake: "a file of the same name",
                 unseen: "it does not show",
             }
@@ -230,7 +258,7 @@ impl Words {
                 attachment: "the attachments",
                 belongs: "belong",
                 broken: "broken references",
-                in_place: "the files where they are",
+                in_place: "the attachments where they are",
                 namesake: "files of the same names",
                 unseen: "they do not show",
             }
@@ -441,6 +469,9 @@ struct Finding {
     refusal: String,
     /// What is said of them when they are sent regardless.
     warning: String,
+    /// What the override does, where "unlink them" would not say it: a create
+    /// whose stored files can be shown by an upload afterwards.
+    anyway: Option<String>,
 }
 
 /// What to say of `media`, which Confluence cannot find, in the words
@@ -511,6 +542,7 @@ fn unknown_finding(
         count: media.len(),
         refusal,
         warning,
+        anyway: None,
     })
 }
 
@@ -527,7 +559,10 @@ fn stored_finding(
     let listed = list(&media.iter().map(StoredFile::describe).collect::<Vec<_>>());
     let words = Words::of(media.len());
     let Words {
-        namesake, unseen, ..
+        it,
+        namesake,
+        unseen,
+        ..
     } = words;
     let noun = content_type.noun();
     // A JFM read gives no file name, so say where one is found.
@@ -540,6 +575,14 @@ fn stored_finding(
         ""
     };
     let remedy = write.stored_file_remedy(words, noun);
+    let shown = if write == BodyWrite::CreateDraft {
+        format!("{unseen}: a draft takes no uploads, so write the body into it to link {it}")
+    } else {
+        format!(
+            "{unseen} until {namesake} {is} uploaded to it",
+            is = words.is
+        )
+    };
     Some(Finding {
         count: media.len(),
         refusal: format!(
@@ -550,9 +593,9 @@ fn stored_finding(
         ),
         warning: format!(
             "Confluence keeps {listed} on the new {noun} by file name alone, as an attachment \
-             it does not have, so {unseen} until {namesake} {is} uploaded to it{names}",
-            is = words.is
+             it does not have, so {shown}{names}"
         ),
+        anyway: Some(format!("To create the {noun} anyway")),
     })
 }
 
@@ -569,8 +612,12 @@ fn resolve(
     match on_unknown {
         OnUnknownMedia::Refuse(hint) => {
             let it = Words::of(findings.iter().map(|f| f.count).sum()).it;
+            let anyway = findings
+                .iter()
+                .find_map(|f| f.anyway.clone())
+                .unwrap_or_else(|| format!("To unlink {it} anyway"));
             let hint = hint
-                .map(|hint| format!(". To unlink {it} anyway, {hint}"))
+                .map(|hint| format!(". {anyway}, {hint}"))
                 .unwrap_or_default();
             let refusals: Vec<&str> = findings.iter().map(|f| f.refusal.as_str()).collect();
             bail!("Refusing to {action}: {}{hint}", refusals.join(". Also, "))
@@ -1086,9 +1133,9 @@ mod tests {
              Confluence keeps such media on a create by file name alone, as an attachment of \
              the new page, so a read gives `id=UNKNOWN_MEDIA_ID`. Either remove them from the \
              body and add them with a write once the page is created, which keeps a link to \
-             the files where they are, or create the page anyway and then upload files of the \
-             same names to it (listing the attachments of the content named gives the name \
-             for a file ID). To unlink them anyway, pass --unlink-media"
+             the attachments where they are, or create the page anyway and then upload files \
+             of the same names to it (listing the attachments of the content named gives the \
+             name for a file ID). To create the page anyway, pass --unlink-media"
         );
     }
 
@@ -1115,8 +1162,8 @@ mod tests {
             assert!(
                 message.ends_with(
                     "Either remove it from the body and add it with a write once the page is \
-                     created, which keeps a link to the file where it is, or create the page \
-                     anyway and then upload a file of the same name to it"
+                     created, which keeps a link to the attachment where it is, or create the \
+                     page anyway and then upload a file of the same name to it"
                 ),
                 "{message}"
             );
@@ -1262,7 +1309,7 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.ends_with("To unlink them anyway, pass --unlink-media"),
+            message.ends_with("To create the page anyway, pass --unlink-media"),
             "{message}"
         );
         let warnings = create(&body, BodyWrite::Create, OnUnknownMedia::Unlink).unwrap();
@@ -1274,6 +1321,53 @@ mod tests {
         assert!(
             warnings[1].starts_with("Confluence keeps an inline file"),
             "{warnings:?}"
+        );
+    }
+
+    /// A draft takes no uploads (rust-works/jiraiya#531), so neither refusal
+    /// nor warning sends the user to one.
+    #[test]
+    fn a_draft_create_offers_no_upload() {
+        assert_eq!(BodyWrite::create(PageStatus::Current), BodyWrite::Create);
+        let draft = BodyWrite::create(PageStatus::Draft);
+        assert_eq!(draft, BodyWrite::CreateDraft);
+        let message = create(
+            &borrowed(),
+            draft,
+            OnUnknownMedia::Refuse(Some("pass --unlink-media")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.contains(
+                "A draft takes no uploads, so remove them from the body and add them with a \
+                 write once the page is created, which keeps a link to the attachments where \
+                 they are (listing"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("upload files"), "{message}");
+        assert!(
+            message.ends_with("To create the page anyway, pass --unlink-media"),
+            "{message}"
+        );
+        let warnings = create(&borrowed(), draft, OnUnknownMedia::Unlink).unwrap();
+        assert!(
+            warnings[0].contains(
+                "so they do not show: a draft takes no uploads, so write the body into it"
+            ),
+            "{warnings:?}"
+        );
+        let unknown = create(
+            &body(json!([trashed_image()])),
+            draft,
+            OnUnknownMedia::Refuse(None),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unknown.ends_with("uploaded to it once it is published, and added with a write"),
+            "{unknown}"
         );
     }
 

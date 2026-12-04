@@ -1010,7 +1010,8 @@ They refuse in the same way media that shows a stored file, as a read of another
 page holds it (`collection=contentId-…`), since new content has no attachments.
 Create without the media and add them with `confluence_write` to link to the
 attachments where they are, or create with `unlink_media: true` and then
-`confluence_attachment_upload` a file of the same name to the new page (see
+`confluence_attachment_upload` a file of the same name to the new page, which a
+draft does not take (see
 [Media on a New Page or Blog Post](specs/jfm.md#media-on-a-new-page-or-blog-post)).
 
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,

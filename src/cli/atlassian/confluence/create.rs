@@ -73,12 +73,13 @@ pub struct CreateCommand {
     #[arg(long, value_parser = pasted_url::page_id)]
     pub parent: Option<String>,
 
-    /// Creates from a body, or a template, holding media the new page or blog
-    /// post would not show: media of a stored file, such as another page's
-    /// attachment, which Confluence keeps by file name alone (a file of that
-    /// name uploaded to the new content then shows), and media whose
-    /// attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it
-    /// stores as `UNKNOWN_ATTACHMENT`. Without it such a create is refused.
+    /// Creates from a body, or a template, holding media the new page would
+    /// not show: media of a stored file, such as another page's attachment,
+    /// which Confluence keeps by file name alone (a file of that name
+    /// uploaded to the new page then shows, once it is published), and media
+    /// whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which
+    /// it stores as `UNKNOWN_ATTACHMENT`. Without it such a create is
+    /// refused.
     #[arg(long)]
     pub unlink_media: bool,
 
@@ -209,7 +210,7 @@ impl CreateCommand {
         check_page_title(&params.title)?;
         report_unknown_media(
             &params.adf,
-            BodyWrite::Create,
+            BodyWrite::create(params.status),
             content_type,
             &params.title,
             self.on_unknown_media(),
@@ -1937,14 +1938,28 @@ mod tests {
                         )),
                         "{err}"
                     );
+                    let noun = content_type.noun();
                     assert!(
-                        err.ends_with("To unlink them anyway, pass --unlink-media"),
+                        err.ends_with(&format!("To create the {noun} anyway, pass --unlink-media")),
                         "{err}"
                     );
                     assert!(server.received_requests().await.unwrap().is_empty());
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_draft_document_with_another_pages_media_is_offered_no_upload() {
+        let document =
+            format!("---\ntype: confluence\nstatus: draft\n---\n\n{BORROWED_MEDIA_MARKDOWN}");
+        let (_dir, cmd) = media_create(&document, ContentFormat::Jfm);
+        let err = cmd
+            .dispatch(|| anyhow::bail!("not reached"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("A draft takes no uploads"), "{err}");
     }
 
     #[tokio::test]
