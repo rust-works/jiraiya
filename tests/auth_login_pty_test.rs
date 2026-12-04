@@ -111,27 +111,28 @@ fn thread_sample(pid: Pid) -> String {
 }
 
 /// The call graph of a `sample` report, cut down for a failure message: for
-/// each thread, the line that names it and its last [`FRAMES`] lines, which end
-/// in what it was doing. Threads whose lines are the same, such as idle
-/// workers, share one listing. A report without a call graph gives nothing.
+/// each thread, the line that names it and the innermost [`FRAMES`] frames of
+/// the call path it was most often in. Threads whose frames are the same, such
+/// as idle workers, share one listing. A report without a call graph gives
+/// nothing.
 #[cfg(target_os = "macos")]
 fn innermost_frames(report: &str) -> String {
     const FRAMES: usize = 10;
     // A Rust symbol can run to a thousand characters.
-    const WIDTH: usize = 200;
+    const SYMBOL: usize = 160;
     // A thread's line starts with its sample count, a frame's with the tree
-    // drawn to its left.
+    // drawn to its left. The column a count starts in is its depth in the tree.
     let names_thread = |line: &str| {
         line.get(4..)
             .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
     };
-    let cut = |indent: &'static str, line: &str| -> String {
+    let column = |line: &str| line.find(|c: char| c.is_ascii_digit());
+    let cut = |indent: &str, line: &str| -> String {
         let line = line.trim_start_matches([' ', '+', '!', ':', '|']);
-        indent
-            .chars()
-            .chain(line.chars().take(WIDTH))
-            .chain(['\n'])
-            .collect()
+        // What follows the symbol says where the frame is, so it is kept whole.
+        let (symbol, place) = line.split_at(line.find("  (in ").unwrap_or(line.len()));
+        let symbol: String = symbol.chars().take(SYMBOL).collect();
+        format!("{indent}{symbol}{place}\n")
     };
     let graph = report
         .split_once("Call graph:\n")
@@ -141,7 +142,13 @@ fn innermost_frames(report: &str) -> String {
     let mut stacks: Vec<(String, String)> = Vec::new();
     for thread in lines.chunk_by(|_, next| !names_thread(next)) {
         let (name, frames) = (cut("", thread[0]), &thread[1..]);
-        let innermost: String = frames[frames.len().saturating_sub(FRAMES)..]
+        // Where the tree branches, `sample` lists the most sampled branch
+        // first: its path ends where the depth first stops growing.
+        let branch = frames
+            .windows(2)
+            .position(|pair| column(pair[1]) <= column(pair[0]));
+        let path = &frames[..branch.map_or(frames.len(), |end| end + 1)];
+        let innermost: String = path[path.len().saturating_sub(FRAMES)..]
             .iter()
             .map(|line| cut("  ", line))
             .collect();
