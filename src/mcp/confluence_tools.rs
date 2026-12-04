@@ -1956,8 +1956,10 @@ pub async fn edit_comment_result(
 
 /// Deletes a comment and returns the outcome as YAML. Refuses without an
 /// explicit `confirm`, and refuses a comment with replies without
-/// `orphan_replies`, which reports them under `warnings`. The message names a
-/// highlight mark the delete leaves in the body (rust-works/jiraiya#683).
+/// `orphan_replies`, which reports them under `warnings`.
+///
+/// The message names a highlight mark the delete leaves in the body
+/// (rust-works/jiraiya#683).
 pub async fn delete_comment_result(
     api: &ConfluenceApi,
     comment_id: &str,

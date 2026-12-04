@@ -170,8 +170,9 @@ impl CommentDeleteTarget {
     }
 
     /// What the delete leaves in the body, to say once the comment is deleted,
-    /// or `None` when the read named no highlight mark of its own. Cloud takes
-    /// no mark out of the body, and makes no new version of it
+    /// or `None` when the read named no highlight mark of its own.
+    ///
+    /// Cloud takes no mark out of the body, and makes no new version of it
     /// (rust-works/jiraiya#683). The body is not read, and may have lost the
     /// mark before the delete, so the note does not say it is there.
     pub fn mark_note(&self) -> Option<String> {
