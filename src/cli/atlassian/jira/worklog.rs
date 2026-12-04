@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{
     JiraVisibilityChange, JiraWorklog, JiraWorklogList, WorklogEstimate, WorklogEstimateMode,
     WorklogWrite, WorklogWriteOptions,
@@ -232,7 +233,11 @@ impl AddCommand {
 /// empty comment converts to an empty document: no comment on an add, and on
 /// an edit it clears the comment.
 fn comment_adf(comment: Option<&str>) -> Result<Option<ValidatedAdfDocument>> {
-    comment.map(body_to_validated_adf).transpose()
+    let adf = comment.map(body_to_validated_adf).transpose()?;
+    if let Some(adf) = &adf {
+        check_marks(adf)?;
+    }
+    Ok(adf)
 }
 
 /// Posts a worklog entry to an issue.
@@ -660,6 +665,13 @@ mod tests {
         JiraReportedVisibility, JiraVisibility, JiraVisibilityTarget, JiraVisibilityType,
         JiraWorklog,
     };
+
+    #[test]
+    fn a_worklog_comment_with_a_mark_jira_refuses_is_refused() {
+        let err = comment_adf(Some("***\n{breakout=wide}\n")).unwrap_err();
+        assert!(err.to_string().contains("`breakout` on a `rule`"), "{err}");
+        assert!(comment_adf(None).unwrap().is_none());
+    }
 
     fn sample_worklog(
         id: &str,

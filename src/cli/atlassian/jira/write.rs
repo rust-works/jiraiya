@@ -15,6 +15,7 @@ use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_hierarchy::{
     check_changed_parent, check_explicit_parent, check_parent_input,
 };
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
 use crate::atlassian::jira_write::{plan_document_fields, DescriptionEffect, JiraDocument};
 use crate::cli::atlassian::format::ContentFormat;
@@ -161,6 +162,7 @@ impl WriteCommand {
             None
         } else {
             let (adf, _title, _source) = prepare_write(self.file.as_deref(), &self.format)?;
+            check_marks(&adf)?;
             Some(adf)
         };
 
@@ -307,6 +309,7 @@ impl WriteCommand {
         F: FnOnce() -> Result<AtlassianClient>,
     {
         let adf = markdown_to_adf(&document.body)?;
+        check_marks(&adf)?;
 
         let client = if self.dry_run {
             match make_client() {
@@ -936,6 +939,36 @@ mod tests {
     }
 
     // ── execute_with_client (real-write paths) ────────────────────────
+
+    #[test]
+    fn a_description_with_a_mark_jira_refuses_is_refused_before_anything_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let adf = dir.path().join("rule.json");
+        fs::write(
+            &adf,
+            r#"{"version":1,"type":"doc","content":[
+                {"type":"rule","marks":[{"type":"breakout","attrs":{"mode":"wide"}}]}]}"#,
+        )
+        .unwrap();
+        let jfm = dir.path().join("rule.md");
+        fs::write(
+            &jfm,
+            "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: S\n---\n\n***\n{breakout=wide}\n",
+        )
+        .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (file, format) in [(&adf, ContentFormat::Adf), (&jfm, ContentFormat::Jfm)] {
+            for dry_run in [false, true] {
+                let mut c = cmd("PROJ-1");
+                c.file = Some(file.to_str().unwrap().to_string());
+                c.format = format.clone();
+                c.dry_run = dry_run;
+                // A client that was asked for would fail with another error.
+                let err = rt.block_on(c.dispatch(no_credentials)).unwrap_err();
+                assert!(err.to_string().contains("`breakout` on a `rule`"), "{err}");
+            }
+        }
+    }
 
     fn mock_client(base_url: &str) -> AtlassianClient {
         AtlassianClient::new(base_url, "user@test.com", "token").unwrap()

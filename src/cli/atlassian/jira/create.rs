@@ -15,6 +15,7 @@ use crate::atlassian::create::{
 use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::jira_create_check::check_create;
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::section_view::refuse_view;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
@@ -190,6 +191,7 @@ impl CreateCommand {
         let adf: AdfDocument =
             serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
         let adf = ValidatedAdfDocument::try_new(adf)?;
+        check_marks(&adf)?;
 
         let project = self
             .project
@@ -557,6 +559,29 @@ mod tests {
         assert_eq!(params.project, "PROJ");
         assert_eq!(params.issue_type, "Bug");
         assert_eq!(params.summary.as_deref(), Some("Fix it"));
+    }
+
+    #[test]
+    fn resolve_from_adf_refuses_a_mark_jira_refuses() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("body.json");
+        let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"rule","marks":[{"type":"breakout","attrs":{"mode":"wide"}}]}]}"#;
+        fs::write(&file_path, adf_json).unwrap();
+
+        let cmd = CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Adf,
+            project: Some("PROJ".to_string()),
+            r#type: None,
+            summary: Some("S".to_string()),
+            set_fields: vec![],
+            dry_run: true,
+        };
+
+        let Err(err) = cmd.resolve_params() else {
+            panic!("the body was taken");
+        };
+        assert!(err.to_string().contains("`breakout` on a `rule`"), "{err}");
     }
 
     #[test]

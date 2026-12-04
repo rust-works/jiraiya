@@ -13,6 +13,7 @@ use crate::atlassian::convert::adf_to_plain_text;
 use crate::atlassian::custom_fields::{names_user_field, parse_set_field};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{
     JiraAuthoredComment, JiraComment, JiraTransition, JiraVisibility,
 };
@@ -289,6 +290,7 @@ impl TransitionComment {
             .transpose()?;
         if let Some(adf) = &adf {
             check_comment_body(adf, caller.either("`--comment`", "`comment`"))?;
+            check_marks(adf)?;
         }
         match (adf, visibility) {
             (Some(adf), visibility) => Ok(Some(Self {
@@ -589,6 +591,16 @@ mod tests {
     }
 
     // ── resolve_transition ─────────────────────────────────────────
+
+    #[test]
+    fn a_transition_comment_with_a_mark_jira_refuses_is_refused() {
+        // Before the transition, which a comment posted after it would follow.
+        let Err(err) = TransitionComment::new(Some("***\n{breakout=wide}\n"), None, Caller::Cli)
+        else {
+            panic!("the comment was taken");
+        };
+        assert!(err.to_string().contains("`breakout` on a `rule`"), "{err}");
+    }
 
     #[test]
     fn resolve_by_exact_id() {

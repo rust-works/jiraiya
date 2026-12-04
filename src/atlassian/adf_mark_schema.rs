@@ -156,7 +156,8 @@ const INLINE_MARKS_ENTRIES: &[(&str, &[&str])] = &[
 /// on a top-level panel (issue rust-works/jiraiya#484) and on a divider at the
 /// top level, in a panel or in a bodied macro (issue rust-works/jiraiya#678),
 /// so a page holding one must write back. Jira refuses either with a 400, as
-/// it does a code block's `breakout` in a quote.
+/// it does a code block's `breakout` in a quote;
+/// [`crate::atlassian::jira_marks`] refuses those before a Jira write.
 const BLOCK_MARKS_ENTRIES: &[(&str, &[&str])] = &[
     ("blockquote", NO_BLOCK_MARKS),
     ("bulletList", NO_BLOCK_MARKS),

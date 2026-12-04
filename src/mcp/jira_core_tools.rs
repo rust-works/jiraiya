@@ -40,6 +40,7 @@ use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
 use crate::atlassian::jira_hierarchy::{
     check_changed_parent, check_explicit_parent, check_explicit_type, removes_parent,
 };
+use crate::atlassian::jira_marks::{check_field_marks, check_marks};
 use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
     JiraVisibilityType,
@@ -984,6 +985,9 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         Some(md) if !md.is_empty() => Some(body_to_validated_adf(md)?),
         _ => None,
     };
+    if let Some(adf) = &adf {
+        check_marks(adf)?;
+    }
 
     let custom_scalars = match params.custom_fields.as_ref() {
         Some(fields) => json_fields_to_yaml_scalars(fields),
@@ -1288,6 +1292,7 @@ async fn run_jira_write(
                 // empty one, and a rendered read is refused.
                 ReadFormat::Adf => ValidatedAdfDocument::try_new(AdfDocument::from_json_str(c)?)?,
             };
+            check_marks(&validated)?;
             Some(validated)
         }
         None => None,
@@ -1335,6 +1340,8 @@ async fn run_jira_write(
         reporter,
         "the same key inside `fields`",
     )?;
+    // An ADF document given as an object in `fields` was passed through.
+    check_field_marks(&merged)?;
 
     if adf.is_none() && merged.is_empty() {
         anyhow::bail!(
@@ -1619,6 +1626,7 @@ async fn run_jira_comment(
                 body.ok_or_else(|| anyhow::anyhow!("`body` is required when action is \"add\""))?;
             let adf = body_to_validated_adf(text)?;
             check_comment_body(&adf, "`body`")?;
+            check_marks(&adf)?;
             let visibility = visibility.map(|v| v.to_visibility("comment")).transpose()?;
             let created = client.add_comment(key, &adf, visibility.as_ref()).await?;
             let message = comment_added_message(key, &created, visibility.as_ref(), Caller::Mcp)?;
@@ -1643,6 +1651,7 @@ async fn run_jira_comment_edit(
     let visibility = visibility_change("comment", visibility, clear_visibility)?;
     let adf = body_to_validated_adf(body)?;
     check_comment_body(&adf, "`body`")?;
+    check_marks(&adf)?;
     let updated = client
         .update_comment(key, comment_id, &adf, visibility.as_ref())
         .await?;
@@ -4771,6 +4780,58 @@ mod tests {
     }
 
     // ── run_jira_write ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn jira_tools_refuse_a_mark_jira_refuses_before_any_request() {
+        // Issue rust-works/jiraiya#529. Nothing is mounted: a request would
+        // fail with another error.
+        const WIDE: &str = "***\n{breakout=wide}\n";
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let write = |content, fields, dry_run| {
+            let client = &client;
+            async move {
+                run_jira_write(
+                    client,
+                    &mock_cache(),
+                    "PROJ-1",
+                    content,
+                    ReadFormat::Jfm,
+                    None,
+                    None,
+                    fields,
+                    dry_run,
+                )
+                .await
+                .unwrap_err()
+            }
+        };
+        let raw = std::collections::BTreeMap::from([(
+            "description".to_string(),
+            serde_json::json!({"version": 1, "type": "doc", "content": [
+                {"type": "rule", "marks": [{"type": "breakout", "attrs": {"mode": "wide"}}]}
+            ]}),
+        )]);
+        let create = jira_create_params(Some("PROJ"), Some("S"), Some(WIDE), None);
+        let errors = [
+            write(Some(WIDE), None, false).await,
+            write(Some(WIDE), None, true).await,
+            write(None, Some(&raw), true).await,
+            write(None, Some(&raw), false).await,
+            run_jira_create(&client, &create).await.unwrap_err(),
+            run_jira_comment(&client, "PROJ-1", "add", Some(WIDE), 0, None)
+                .await
+                .unwrap_err(),
+            run_jira_comment_edit(&client, "PROJ-1", "1", WIDE, None, false)
+                .await
+                .unwrap_err(),
+        ];
+        for err in errors {
+            let message = format!("{err:#}");
+            assert!(message.contains("`breakout` on a `rule`"), "{message}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn run_jira_write_jfm_from_markdown_succeeds() {
