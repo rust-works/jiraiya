@@ -1717,9 +1717,8 @@ mod tests {
         )
         .unwrap();
         let without_digest = read
-            .lines()
+            .split_inclusive('\n')
             .filter(|line| !line.starts_with("digest: "))
-            .map(|line| format!("{line}\n"))
             .collect::<String>();
         assert_ne!(without_digest.len(), read.len(), "{read}");
         let stale = |document: &str, now: &ContentItem| {

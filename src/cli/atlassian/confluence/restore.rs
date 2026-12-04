@@ -1248,25 +1248,22 @@ mod tests {
                 },
             )
             .await;
-            match changed {
-                Some(changed) => {
-                    assert_eq!(
-                        result.unwrap_err().to_string(),
-                        format!(
-                            "Refusing to restore version 2 of page 12345: {changed} changed since \
-                             the restore was planned, at the same version. It is a live doc, \
-                             whose editor publishes what is typed without a new version, so no \
-                             version conflict shows this, and the restore would replace what you \
-                             have not been shown. Nothing was restored: look at the page, then \
-                             run the restore again"
-                        )
-                    );
-                    assert_eq!(restores, 0);
-                }
-                None => {
-                    result.unwrap();
-                    assert_eq!(restores, 1, "{title} {text} {with_title} live {live}");
-                }
+            if let Some(changed) = changed {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!(
+                        "Refusing to restore version 2 of page 12345: {changed} changed since \
+                         the restore was planned, at the same version. It is a live doc, whose \
+                         editor publishes what is typed without a new version, so no version \
+                         conflict shows this, and the restore would replace what you have not \
+                         been shown. Nothing was restored: look at the page, then run the \
+                         restore again"
+                    )
+                );
+                assert_eq!(restores, 0);
+            } else {
+                result.unwrap();
+                assert_eq!(restores, 1, "{title} {text} {with_title} live {live}");
             }
         }
     }
