@@ -95,10 +95,15 @@ fn parent_reference(value: &Value) -> Option<&str> {
 fn check_parent_value(value: &Value) -> Result<()> {
     if let Some(text) = value.as_str() {
         check_parent_text(text)?;
-        bail!(
-            "the `parent` field takes an object, not text: give {{\"key\": \"{text}\"}} \
-             (`jira edit --set-field` and `jira_edit` take the key alone)"
-        );
+        let wanted = if text.trim().is_empty() {
+            "null to remove the parent".to_string()
+        } else {
+            format!(
+                "{{\"key\": \"{text}\"}} (`jira write --set-field` and `jira_edit` take the \
+                 key alone)"
+            )
+        };
+        bail!("the `parent` field takes an object, not text: give {wanted}");
     }
     if let Some(key) = value.get("key").and_then(Value::as_str) {
         return check_parent_text(key);

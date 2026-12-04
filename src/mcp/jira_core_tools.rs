@@ -1034,7 +1034,7 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
             project,
             issue_type,
             fields: resolved,
-            summary: summary.is_some(),
+            summary: summary.is_some_and(|summary| !summary.trim().is_empty()),
             description: adf.as_ref().is_some_and(|adf| !adf.content.is_empty()),
             labels: false,
             screen: plan.screen.as_ref(),
@@ -9425,7 +9425,8 @@ mod tests {
             "Sub-task",
             serde_json::json!({
                 "parent": {"name": "Parent", "schema": {"type": "issuelink", "system": "parent"}},
-                "customfield_1": {"name": "Team", "required": true, "schema": {"type": "string"}}
+                "customfield_1": {"name": "Team", "required": true, "schema": {"type": "string"}},
+                "summary": {"name": "Summary", "required": true, "schema": {"type": "string"}}
             }),
         )
         .await;
@@ -9475,6 +9476,14 @@ mod tests {
             .await
             .unwrap();
         assert!(preview.contains("name: Sub-task"), "{preview}");
+        let mut blank = params(both.clone(), true);
+        blank.summary = Some("  ".to_string());
+        let err = run_jira_create(&client, &blank).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("leaves empty: \"Summary\" (summary)"),
+            "{err}"
+        );
         let created = run_jira_create(&client, &params(both, false))
             .await
             .unwrap();

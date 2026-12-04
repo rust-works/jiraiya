@@ -59,6 +59,14 @@ fn is_blank(value: &Value) -> bool {
         Value::Null => true,
         Value::String(text) => text.trim().is_empty(),
         Value::Array(items) => items.is_empty(),
+        // An ADF document, as a text area takes, with nothing in it.
+        Value::Object(object) => {
+            object.get("type").and_then(Value::as_str) == Some("doc")
+                && object
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+        }
         _ => false,
     }
 }
@@ -95,7 +103,7 @@ pub async fn check_create(client: &AtlassianClient, issue: &NewIssue<'_>) -> Res
 ///
 /// They are those of the create screen of `issue_type`, the type of `issue`. A
 /// field Jira gives a value of its own when none is sent, as it does the
-/// priority, is not one.
+/// priority, is not one, unless the create sends it empty.
 ///
 /// # Errors
 ///
@@ -125,7 +133,10 @@ pub async fn required_left_empty(
     let empty: Vec<String> = screen
         .fields
         .iter()
-        .filter(|(id, field)| field.required && !field.has_default && !issue.fills(id))
+        .filter(|(id, field)| {
+            let defaulted = field.has_default && !issue.fields.contains_key(*id);
+            field.required && !defaulted && !issue.fills(id)
+        })
         .map(|(id, field)| format!("\"{}\" ({id})", field.name))
         .collect();
     Ok((!empty.is_empty()).then(|| {
@@ -203,8 +214,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_field_jira_has_a_value_for_is_named_when_sent_empty() {
+        let fields = json!({
+            "components": [{"id": "1"}], "customfield_1": "Red", "priority": null
+        });
+        let err = checked(fields, true).await.unwrap_err().to_string();
+        assert!(
+            err.contains("leaves empty: \"Priority\" (priority)."),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn blank_values_leave_a_required_field_empty() {
-        for blank in [json!(null), json!("  "), json!([])] {
+        let document = json!({"type": "doc", "version": 1, "content": []});
+        for blank in [json!(null), json!("  "), json!([]), document] {
             let fields = json!({"components": [{"id": "1"}], "customfield_1": blank});
             let err = checked(fields, true).await.unwrap_err().to_string();
             assert!(

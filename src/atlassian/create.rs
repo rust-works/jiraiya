@@ -210,7 +210,9 @@ impl ResolvedJiraCreate {
             project: &self.project,
             issue_type: &self.issue_type,
             fields,
-            summary: self.summary_for(fields).is_some(),
+            summary: self
+                .summary_for(fields)
+                .is_some_and(|summary| !summary.trim().is_empty()),
             description: self.has_body(),
             labels: !self.labels_for(fields).is_empty(),
             screen,
@@ -3214,6 +3216,16 @@ mod tests {
                 format!("{error:#}").contains("Invalid frontmatter `labels`"),
                 "{error:#}"
             );
+        }
+    }
+
+    #[test]
+    fn a_blank_summary_is_none_to_the_create_check() {
+        let document = "---\ntype: jira\nproject: PROJ\nsummary: S\n---\n";
+        let fields = std::collections::BTreeMap::new();
+        for (summary, sent) in [(None, true), (Some("  "), false)] {
+            let create = resolve_jira_create(document, None, summary, None, Vec::new()).unwrap();
+            assert_eq!(create.new_issue(&fields, None).summary, sent, "{summary:?}");
         }
     }
 }

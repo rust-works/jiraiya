@@ -305,9 +305,10 @@ async fn check_required(
                  NAME=VALUE` (MCP: `custom_fields`)"
             ),
             Some(subtask) => anyhow::bail!(
-                "Failed to clone {subtask}: {refusal}. `--set-field` does not reach the sub-tasks' \
-                 clones: set the fields on {subtask} first, where it has them, or clone without \
-                 `--with-subtasks` (MCP: `with_subtasks`)"
+                "Failed to clone {subtask}: {refusal}. `--set-field` gives the sub-tasks' clones \
+                 no value, and a field it clears is left out of them too: set the fields on \
+                 {subtask} first, where it has them, or clone without `--with-subtasks` (MCP: \
+                 `with_subtasks`)"
             ),
         }
     }
@@ -2385,9 +2386,10 @@ mod tests {
             (
                 false,
                 "Failed to clone PROJ-2: Project OTHER requires of a new Sub-task what this \
-                 create leaves empty: \"Team\" (customfield_200). `--set-field` does not reach \
-                 the sub-tasks' clones: set the fields on PROJ-2 first, where it has them, or \
-                 clone without `--with-subtasks` (MCP: `with_subtasks`)",
+                 create leaves empty: \"Team\" (customfield_200). `--set-field` gives the \
+                 sub-tasks' clones no value, and a field it clears is left out of them too: set \
+                 the fields on PROJ-2 first, where it has them, or clone without \
+                 `--with-subtasks` (MCP: `with_subtasks`)",
             ),
         ] {
             let server = MockServer::start().await;
