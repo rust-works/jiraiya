@@ -11,8 +11,8 @@ use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
-    check_target, plan_page_write, unchanged_message, written_message, OnMismatch, OnStaleVersion,
-    PageContent, PageWritePlan,
+    check_target, describes_other_target, name_refused_target, plan_page_write, unchanged_message,
+    written_message, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
 };
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
@@ -27,7 +27,8 @@ use crate::utils::terminal::{self, safe_eprintln, safe_println};
 ///
 /// With a JFM document, the body and title are written. The document is also
 /// compared with the page: one that describes another page, site or content
-/// type is refused, as is a changed `space_key`, `parent_id` or `status`, or a
+/// type is refused (when the ID is not a page's, such as a blog post's, the
+/// error names the command for it instead), as is a changed `space_key`, `parent_id` or `status`, or a
 /// `version` the page has moved on from. A draft stays a draft, and trashed or
 /// archived pages are not written.
 ///
@@ -115,7 +116,8 @@ impl WriteCommand {
     }
 
     /// Runs the command, building a client with `make_client` only once the
-    /// input has passed every check that needs no request.
+    /// input has passed every check that needs no request, or to say what the
+    /// ID is of a document refused as describing something else.
     async fn dispatch<F>(self, content_type: ConfluenceContentType, make_client: F) -> Result<()>
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
@@ -149,7 +151,25 @@ impl WriteCommand {
                 OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"))
             },
         };
-        check_target(&content, &self.id, content_type, None, on_mismatch)?;
+        if let Err(refusal) = check_target(&content, &self.id, content_type, None, on_mismatch) {
+            // A document for another kind of content may be written to an ID
+            // that is not the command's: say so rather than how to write it.
+            if describes_other_target(&content, &self.id, content_type) {
+                if let Ok((client, _)) = make_client() {
+                    let api = ConfluenceApi::new(client);
+                    return Err(name_refused_target(
+                        refusal,
+                        &content,
+                        &api,
+                        content_type,
+                        &self.id,
+                        WRITE_CLI,
+                    )
+                    .await);
+                }
+            }
+            return Err(refusal);
+        }
         let on_unknown_media = if self.unlink_media {
             OnUnknownMedia::Unlink
         } else {
@@ -722,6 +742,89 @@ mod tests {
         assert!(message.contains("`page_id` is 999"), "{message}");
         assert!(message.contains("--allow-mismatch"), "{message}");
         assert!(sent.is_empty());
+    }
+
+    /// A blog post's document written to a blog post's ID with `confluence
+    /// write` is refused, and the refusal says to use `confluence blog write`,
+    /// which `--allow-mismatch` cannot do for it: not how to write it
+    /// anyway. A dry run says so too.
+    #[tokio::test]
+    async fn a_blog_posts_document_given_a_blog_posts_id_names_the_blog_command() {
+        let post = DOCUMENT.replace(
+            "page_id: '12345'",
+            "content_type: blogpost\npage_id: '12345'",
+        );
+        for dry_run in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_read_as_the_other_type(
+                &server,
+                "12345",
+                ConfluenceContentType::Page,
+            )
+            .await;
+            let (result, sent) = write_to(server, &post, |cmd| cmd.dry_run = dry_run).await;
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(
+                message.starts_with(
+                    "12345 is a blog post, not a page: use `confluence blog write` for a blog post"
+                ),
+                "{message}"
+            );
+            assert!(!message.contains("--allow-mismatch"), "{message}");
+            assert!(sent.is_empty());
+        }
+    }
+
+    /// What else would refuse the document is said too, so that following the
+    /// advice does not meet it unannounced.
+    #[tokio::test]
+    async fn the_other_refusals_of_a_blog_posts_document_are_named_with_the_advice() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_read_as_the_other_type(
+            &server,
+            "12345",
+            ConfluenceContentType::Page,
+        )
+        .await;
+        let post = DOCUMENT.replace("page_id: '12345'", "content_type: blogpost\npage_id: '999'");
+        let (result, sent) = write_to(server, &post, |_| {}).await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "12345 is a blog post, not a page: use `confluence blog write` for a blog post. The \
+             document would be refused there too: its `page_id` is 999, not 12345"
+        );
+        assert!(sent.is_empty());
+    }
+
+    /// The same document for a page that is a page keeps its way out, and
+    /// costs the extra requests that say what the ID is, only when refused.
+    #[tokio::test]
+    async fn a_refused_document_for_a_page_still_points_to_allow_mismatch() {
+        let server = mock_page("current", 3).await;
+        crate::test_support::mount_content_type(&server, "12345", Some("page")).await;
+        let post = DOCUMENT.replace(
+            "page_id: '12345'",
+            "content_type: blogpost\npage_id: '12345'",
+        );
+        let (result, sent) = write_to(server, &post, |_| {}).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("--allow-mismatch"), "{message}");
+        assert!(sent.is_empty());
+    }
+
+    /// With no client to ask, the refusal is what there is to say.
+    #[tokio::test]
+    async fn a_refusal_without_a_client_is_kept() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        fs::write(&file_path, DOCUMENT.replace("'12345'", "'999'")).unwrap();
+        let err = command(&file_path)
+            .dispatch(ConfluenceContentType::Page, || {
+                anyhow::bail!("no credentials")
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--allow-mismatch"), "{err}");
     }
 
     #[tokio::test]

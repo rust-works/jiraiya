@@ -1051,10 +1051,10 @@ Adds labels to a Confluence page or blog post (mirrors the `confluence_label_add
 Usage: add [OPTIONS] --labels <LABELS> <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`. Also takes the page's or blog post's URL
+  <ID>  Confluence page or blog post ID (e.g., 12345678). Also takes the page's or blog post's URL
 
 Options:
-      --blog             The ID is a blog post's
+      --blog             The ID is a blog post's: a page's is then refused
       --labels <LABELS>  Comma-separated list of labels to add
   -h, --help             Print help
 
@@ -1068,10 +1068,10 @@ Lists labels on a Confluence page or blog post (mirrors the `confluence_label_li
 Usage: list [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`. Also takes the page's or blog post's URL
+  <ID>  Confluence page or blog post ID (e.g., 12345678). Also takes the page's or blog post's URL
 
 Options:
-      --blog             The ID is a blog post's
+      --blog             The ID is a blog post's: a page's is then refused
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
@@ -1085,10 +1085,10 @@ Removes labels from a Confluence page or blog post (mirrors the `confluence_labe
 Usage: remove [OPTIONS] --labels <LABELS> <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`. Also takes the page's or blog post's URL
+  <ID>  Confluence page or blog post ID (e.g., 12345678). Also takes the page's or blog post's URL
 
 Options:
-      --blog             The ID is a blog post's
+      --blog             The ID is a blog post's: a page's is then refused
       --labels <LABELS>  Comma-separated list of labels to remove
       --force            Skips the confirmation prompt
       --dry-run          Prints what would be removed without removing it. Reads the labels to say which of them are there

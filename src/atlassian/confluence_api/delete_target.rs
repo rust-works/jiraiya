@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::comment_kind::holder;
-use super::{is_not_found, ConfluenceApi, ResolvedRestriction};
+use super::{is_not_found, ConfluenceApi, ContentTypeHint, ResolvedRestriction};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 use crate::atlassian::delete_target::{capitalised, missing_target, missing_target_of};
@@ -230,24 +230,19 @@ impl ConfluenceApi {
         })
     }
 
-    /// The names of the labels on page or blog post `id`, failing when it
-    /// does not exist.
+    /// The labels on content `id`, which `confluence label remove` was given
+    /// as `content_type` content, with what it is, read before the removal is
+    /// confirmed. See [`ConfluenceApi::find_labels`].
     pub async fn label_removal_target(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
-    ) -> Result<Vec<String>> {
-        // The removal takes any content ID, so a blog post ID given without
-        // `--blog` is read as a blog post rather than refused.
-        let labels = match self.get_labels_of(content_type, id).await {
-            Err(err) if content_type == ConfluenceContentType::Page && is_not_found(&err) => self
-                .get_labels_of(ConfluenceContentType::BlogPost, id)
-                .await
-                .map_err(|other| if is_not_found(&other) { err } else { other }),
-            labels => labels,
-        }
-        .map_err(|err| missing_target_of(err, &format!("{content_type} {id}"), "removed"))?;
-        Ok(labels.into_iter().map(|label| label.name).collect())
+        hint: ContentTypeHint,
+    ) -> Result<(ConfluenceContentType, Vec<String>)> {
+        let (found, labels) = self
+            .find_labels(content_type, id, hint, Some("removed"))
+            .await?;
+        Ok((found, labels.into_iter().map(|label| label.name).collect()))
     }
 
     /// Whether `restriction` is in place on page `page_id`, failing when the
@@ -293,6 +288,7 @@ impl ConfluenceApi {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::confluence_api::LABELS_CLI;
     use serde_json::Value;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -812,13 +808,13 @@ mod tests {
         .await;
         let api = api(&server.uri());
         assert_eq!(
-            api.label_removal_target(ConfluenceContentType::Page, "456")
+            api.label_removal_target(ConfluenceContentType::Page, "456", LABELS_CLI)
                 .await
                 .unwrap(),
-            vec!["a".to_string()]
+            (ConfluenceContentType::Page, vec!["a".to_string()])
         );
         let err = api
-            .label_removal_target(ConfluenceContentType::BlogPost, "9")
+            .label_removal_target(ConfluenceContentType::BlogPost, "9", LABELS_CLI)
             .await
             .unwrap_err();
         assert_eq!(
@@ -827,7 +823,7 @@ mod tests {
         );
         // Neither a page nor a blog post: named as the page asked for.
         let err = api
-            .label_removal_target(ConfluenceContentType::Page, "9")
+            .label_removal_target(ConfluenceContentType::Page, "9", LABELS_CLI)
             .await
             .unwrap_err();
         assert_eq!(

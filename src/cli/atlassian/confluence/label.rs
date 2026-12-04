@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use std::io::{self, BufRead, Write};
 
-use crate::atlassian::confluence_api::{label_names, ConfluenceApi, BLOG_FLAG_CLI};
+use crate::atlassian::confluence_api::{label_names, ConfluenceApi, LABELS_CLI};
 use crate::atlassian::confluence_types::{ConfluenceContentType, ConfluenceLabel};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
@@ -15,6 +15,10 @@ use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome}
 use crate::utils::terminal::{safe_println, safe_writeln};
 
 /// Manages labels on Confluence pages and blog posts.
+///
+/// Each subcommand takes either's ID, and says which it is. `--blog` says the
+/// ID is a blog post's, and a page's is then refused, as is a folder or other
+/// content with or without it.
 #[derive(Parser)]
 pub struct LabelCommand {
     /// The label subcommand to execute.
@@ -47,12 +51,12 @@ impl LabelCommand {
 /// Lists labels on a Confluence page or blog post.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// Confluence page ID (e.g., 12345678), or blog post ID with `--blog`.
-    /// Also takes the page's or blog post's URL.
+    /// Confluence page or blog post ID (e.g., 12345678). Also takes the page's
+    /// or blog post's URL.
     #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
-    /// The ID is a blog post's.
+    /// The ID is a blog post's: a page's is then refused.
     #[arg(long)]
     pub blog: bool,
 
@@ -83,14 +87,7 @@ async fn run_list(
     id: &str,
     output: &OutputFormat,
 ) -> Result<()> {
-    let labels = api
-        .hint_content_type(
-            api.get_labels_of(content_type, id).await,
-            content_type,
-            id,
-            BLOG_FLAG_CLI,
-        )
-        .await?;
+    let (_, labels) = api.find_labels(content_type, id, LABELS_CLI, None).await?;
     display_labels(&labels, output)
 }
 
@@ -102,12 +99,12 @@ fn display_labels(labels: &Vec<ConfluenceLabel>, output: &OutputFormat) -> Resul
 /// Adds labels to a Confluence page or blog post.
 #[derive(Parser)]
 pub struct AddCommand {
-    /// Confluence page ID (e.g., 12345678), or blog post ID with `--blog`.
-    /// Also takes the page's or blog post's URL.
+    /// Confluence page or blog post ID (e.g., 12345678). Also takes the page's
+    /// or blog post's URL.
     #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
-    /// The ID is a blog post's.
+    /// The ID is a blog post's: a page's is then refused.
     #[arg(long)]
     pub blog: bool,
 
@@ -131,17 +128,17 @@ impl AddCommand {
     }
 }
 
-/// Adds labels to a page or blog post and prints confirmation.
-///
-/// The request is the same for either (see [`ConfluenceApi::add_labels`]);
-/// the content type only names it.
+/// Adds labels to a page or blog post and prints a confirmation naming what
+/// the ID is (see [`ConfluenceApi::find_labels`]).
 async fn run_add(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
     id: &str,
     labels: &[String],
 ) -> Result<()> {
-    let added = api.add_labels(id, labels).await?;
+    let (content_type, added) = api
+        .add_labels_to(content_type, id, labels, LABELS_CLI)
+        .await?;
     safe_println!("{}", add_confirmation(&added, content_type, id));
     Ok(())
 }
@@ -158,12 +155,12 @@ fn add_confirmation(added: &[String], content_type: ConfluenceContentType, id: &
 /// Removes labels from a Confluence page or blog post.
 #[derive(Parser)]
 pub struct RemoveCommand {
-    /// Confluence page ID (e.g., 12345678), or blog post ID with `--blog`.
-    /// Also takes the page's or blog post's URL.
+    /// Confluence page or blog post ID (e.g., 12345678). Also takes the page's
+    /// or blog post's URL.
     #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
-    /// The ID is a blog post's.
+    /// The ID is a blog post's: a page's is then refused.
     #[arg(long)]
     pub blog: bool,
 
@@ -199,14 +196,17 @@ impl RemoveCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         path_segment("content ID", &self.id)?;
-        let content_type = ConfluenceContentType::from_blog_flag(self.blog);
+        let asked = ConfluenceContentType::from_blog_flag(self.blog);
         let mut names = label_names(&self.labels)?;
+        // Read the labels first, which says what the ID is, so that the output
+        // names it and other content is refused, `--force` or not.
+        let (content_type, on) = api
+            .label_removal_target(asked, &self.id, LABELS_CLI)
+            .await?;
         if !self.force || self.dry_run {
-            // Read the labels first, so a missing page fails here, and the
-            // prompt and the dry run name only the labels that are there
-            // (rust-works/jiraiya#490). `--force` alone skips it, as it skips
-            // the prompt.
-            let on = api.label_removal_target(content_type, &self.id).await?;
+            // The prompt and the dry run name only the labels that are there
+            // (rust-works/jiraiya#490). `--force` alone sends every name, as
+            // it skips the prompt.
             let (present, absent): (Vec<String>, Vec<String>) =
                 names.into_iter().partition(|name| {
                     // Confluence stores a label lower-cased, beyond ASCII too.
@@ -481,6 +481,7 @@ mod tests {
     #[tokio::test]
     async fn run_add_success() {
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &[]).await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
@@ -577,6 +578,7 @@ mod tests {
     #[tokio::test]
     async fn remove_execute_force_calls_api() {
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft"]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/label",
@@ -607,6 +609,7 @@ mod tests {
     #[tokio::test]
     async fn remove_execute_force_calls_api_for_each_label() {
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft", "old"]).await;
         for label in &["draft", "old"] {
             wiremock::Mock::given(wiremock::matchers::method("DELETE"))
                 .and(wiremock::matchers::path(
@@ -761,7 +764,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "Would remove 1 label(s) from page 12345: news.\n"
+            "Would remove 1 label(s) from blog post 12345: news.\n"
         );
     }
 
@@ -851,8 +854,8 @@ mod tests {
                     "results": [{"id": "1", "name": "news", "prefix": "global"}]
                 })),
             )
-            // Listed, then read again before the removal is asked about.
-            .expect(2)
+            // Listed, then read again before each change: to say what the ID is.
+            .expect(3)
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -1002,6 +1005,7 @@ mod tests {
     #[tokio::test]
     async fn remove_execute_force_propagates_api_error() {
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft"]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/label",
@@ -1033,6 +1037,7 @@ mod tests {
     async fn remove_execute_force_propagates_writeln_error() {
         use crate::test_support::failing_io::FailingWriter;
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft"]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/label",
@@ -1087,6 +1092,7 @@ mod tests {
     async fn remove_execute_drives_create_client_and_calls_api() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft"]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/label",
@@ -1122,7 +1128,8 @@ mod tests {
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"results": []})),
             )
-            .expect(1)
+            // Listed, then read again to say what the ID is.
+            .expect(2)
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -1151,26 +1158,166 @@ mod tests {
         .unwrap();
     }
 
+    /// A page's ID given with `--blog` is refused, saying to drop it; every
+    /// label command says so, and none changes anything.
     #[tokio::test]
-    async fn list_of_the_other_content_types_id_says_how_to_read_it() {
+    async fn a_pages_id_given_with_blog_says_to_drop_it() {
         use crate::test_support::{
             assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
         };
-        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+        let asked = ConfluenceContentType::BlogPost;
+        for command in ["list", "add", "remove"] {
             let server = wiremock::MockServer::start().await;
             mount_read_as_the_other_type(&server, "777", asked).await;
-            let err = run_list(&label_api(&server), asked, "777", &OutputFormat::Table)
-                .await
-                .unwrap_err();
+            let api = label_api(&server);
+            let labels = vec!["news".to_string()];
+            let err = match command {
+                "list" => run_list(&api, asked, "777", &OutputFormat::Table).await,
+                "add" => run_add(&api, asked, "777", &labels).await,
+                _ => {
+                    RemoveCommand {
+                        id: "777".to_string(),
+                        blog: true,
+                        labels,
+                        force: true,
+                        dry_run: false,
+                    }
+                    .execute_with_io(&api, &mut std::io::Cursor::new(Vec::new()), &mut Vec::new())
+                    .await
+                }
+            }
+            .unwrap_err();
             assert_eq!(
                 err.to_string(),
-                other_type_hint(
-                    "777",
-                    asked,
-                    crate::atlassian::confluence_api::BLOG_FLAG_CLI
-                )
+                other_type_hint("777", asked, LABELS_CLI),
+                "{command}"
             );
             assert_other_type_probed(&server, "777", asked).await;
+            assert!(crate::test_support::writes_sent(&server).await.is_empty());
         }
+    }
+
+    /// A blog post's ID given without `--blog` is listed, added to and
+    /// removed from as a blog post's, and the output says so.
+    #[tokio::test]
+    async fn a_blog_posts_id_given_without_blog_is_named_as_a_blog_posts() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/blogposts/777/labels",
+            serde_json::json!({"results": [{"id": "1", "name": "news", "prefix": "global"}]}),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/777/label"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results": [{"name": "fresh", "prefix": "global"}]}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/777/label"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            // Once forced and once asked.
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = label_api(&server);
+        let page = ConfluenceContentType::Page;
+        run_list(&api, page, "777", &OutputFormat::Table)
+            .await
+            .unwrap();
+        let (found, added) = api
+            .add_labels_to(page, "777", &["fresh".to_string()], LABELS_CLI)
+            .await
+            .unwrap();
+        assert_eq!(found, ConfluenceContentType::BlogPost);
+        assert_eq!(
+            add_confirmation(&added, found, "777"),
+            "Added 1 label(s) to blog post 777: fresh."
+        );
+        for force in [true, false] {
+            let mut output = Vec::<u8>::new();
+            RemoveCommand {
+                id: "777".to_string(),
+                blog: false,
+                labels: vec!["news".to_string()],
+                force,
+                dry_run: false,
+            }
+            .execute_with_io(
+                &api,
+                &mut std::io::Cursor::new(b"y\n".to_vec()),
+                &mut output,
+            )
+            .await
+            .unwrap();
+            let out = String::from_utf8(output).unwrap();
+            assert!(
+                out.ends_with("Removed 1 label(s) from blog post 777: news.\n"),
+                "{out}"
+            );
+        }
+    }
+
+    /// A page's labels read answered with a 400, as Confluence does the
+    /// comment listings of the other type's ID, still finds the blog post.
+    #[tokio::test]
+    async fn a_400_for_a_pages_labels_still_finds_the_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/777/labels"))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_string("Invalid input"))
+            .mount(&server)
+            .await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/blogposts/777/labels",
+            serde_json::json!({"results": [{"id": "1", "name": "news", "prefix": "global"}]}),
+        )
+        .await;
+        let (found, labels) = label_api(&server)
+            .find_labels(ConfluenceContentType::Page, "777", LABELS_CLI, None)
+            .await
+            .unwrap();
+        assert_eq!((found, labels.len()), (ConfluenceContentType::BlogPost, 1));
+    }
+
+    /// A folder or other content is refused by every label command, naming it
+    /// and what to use instead, with nothing changed.
+    #[tokio::test]
+    async fn a_folders_id_is_refused_by_every_label_command() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_read_as_other_content(&server, "777", "folder").await;
+        let api = label_api(&server);
+        let expected = "777 is a folder, not a page or blog post: jiraiya labels only pages and \
+                        blog posts (`confluence folder get` shows a folder)";
+        for blog in [false, true] {
+            let asked = ConfluenceContentType::from_blog_flag(blog);
+            let noun = asked.noun();
+            let expected = if blog {
+                expected.replace("page or blog post", noun)
+            } else {
+                expected.to_string()
+            };
+            let labels = vec!["news".to_string()];
+            let list = run_list(&api, asked, "777", &OutputFormat::Table).await;
+            let add = run_add(&api, asked, "777", &labels).await;
+            let remove = RemoveCommand {
+                id: "777".to_string(),
+                blog,
+                labels,
+                force: true,
+                dry_run: false,
+            }
+            .execute_with_io(&api, &mut std::io::Cursor::new(Vec::new()), &mut Vec::new())
+            .await;
+            for (command, result) in [("list", list), ("add", add), ("remove", remove)] {
+                let err = result.unwrap_err();
+                assert_eq!(err.to_string(), expected, "{command} blog={blog}");
+            }
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 }
