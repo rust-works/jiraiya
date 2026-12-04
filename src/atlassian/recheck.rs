@@ -83,24 +83,23 @@ pub async fn reread_for_write(
     replaced: Replaced,
 ) -> Result<ContentItem> {
     let current = api.get_content(&read.id).await?;
-    let ContentMetadata::Confluence {
-        content_type,
-        status,
-        version,
-        ..
-    } = &current.metadata
+    let (
+        ContentMetadata::Confluence {
+            content_type,
+            status,
+            version,
+            ..
+        },
+        ContentMetadata::Confluence {
+            status: read_status,
+            version: based_on,
+            ..
+        },
+    ) = (&current.metadata, &read.metadata)
     else {
         return Ok(current);
     };
     let status = PageStatus::of_content(*content_type, &read.id, status.as_deref())?;
-    let ContentMetadata::Confluence {
-        status: read_status,
-        version: based_on,
-        ..
-    } = &read.metadata
-    else {
-        return Ok(current);
-    };
     if let (Some(based_on), Some(version)) = (*based_on, *version) {
         if version != based_on {
             return Err(AtlassianError::VersionConflict {
