@@ -5203,9 +5203,26 @@ impl ConfluenceApi {
         kind: CommentKind,
         on_replies: OnReplies,
     ) -> Result<CommentDeleteTarget> {
+        self.delete_page_comment_as_asked(comment_id, kind, on_replies, None)
+            .await
+    }
+
+    /// [`Self::delete_page_comment`] after a question about the comment, read
+    /// then as `asked`: nothing is deleted when its body differs now
+    /// (rust-works/jiraiya#728).
+    pub async fn delete_page_comment_as_asked(
+        &self,
+        comment_id: &str,
+        kind: CommentKind,
+        on_replies: OnReplies,
+        asked: Option<&CommentDeleteTarget>,
+    ) -> Result<CommentDeleteTarget> {
         let target = self
             .comment_delete_target(comment_id, kind, on_replies)
             .await?;
+        if let Some(asked) = asked {
+            asked.ensure_unchanged(&target)?;
+        }
         let check = || -> Result<()> {
             if interrupt::requested() {
                 return Err(Cancelled(format!(

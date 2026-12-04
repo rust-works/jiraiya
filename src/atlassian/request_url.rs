@@ -1239,7 +1239,7 @@ mod builder_tests {
             sends!(
                 s,
                 api.delete_page_comment(RAW, kind, OnReplies::Orphan),
-                format!("GET {comment}")
+                format!("GET {comment}?body-format=atlas_doc_format")
             );
         }
         sends!(

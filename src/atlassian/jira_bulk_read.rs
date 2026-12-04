@@ -404,6 +404,8 @@ pub(crate) struct SubtaskRaw {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct SubtaskFieldsRaw {
     #[serde(default)]
+    pub(crate) summary: Option<String>,
+    #[serde(default)]
     pub(crate) status: Option<StatusRaw>,
 }
 

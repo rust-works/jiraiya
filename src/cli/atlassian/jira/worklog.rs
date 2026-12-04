@@ -494,9 +494,9 @@ impl DeleteCommand {
             let target = client
                 .worklog_delete_target(&self.key, &self.worklog_id)
                 .await?;
-            let target = with_worklog_effects(&target, &options);
-            let prompt = format!("Delete {target}? [y/N] ");
-            let dry_run_message = format!("Would delete {target}.");
+            let shown = with_worklog_effects(&target.name, &options);
+            let prompt = format!("Delete {shown}? [y/N] ");
+            let dry_run_message = format!("Would delete {shown}.");
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -513,6 +513,13 @@ impl DeleteCommand {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
                 GuardOutcome::Proceed => {}
             }
+            // Nothing is deleted if it was edited while the question waited
+            // (rust-works/jiraiya#728).
+            target.recheck(
+                client
+                    .worklog_delete_target(&self.key, &self.worklog_id)
+                    .await,
+            )?;
         }
 
         client
@@ -2408,5 +2415,44 @@ mod tests {
             );
             assert!(err.contains(expected), "{err}");
         }
+    }
+
+    /// rust-works/jiraiya#728: nothing is deleted when the worklog changed while
+    /// the question waited.
+    #[tokio::test]
+    async fn a_worklog_changed_while_asked_is_not_deleted() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_changed_target(
+            &server,
+            "/rest/api/3/issue/PROJ-1/worklog/100",
+            serde_json::json!({"id": "100", "timeSpent": "2h"}),
+            serde_json::json!({"id": "100", "timeSpent": "8h"}),
+        )
+        .await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let cmd = DeleteCommand {
+            key: "PROJ-1".to_string(),
+            worklog_id: "100".to_string(),
+            adjust_estimate: None,
+            new_estimate: None,
+            increase_by: None,
+            no_notify: false,
+            force: false,
+            dry_run: false,
+        };
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        let err = cmd
+            .execute_with_io(&client, &mut input, &mut output)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Worklog 100 on PROJ-1 was not deleted: its time spent changed"),
+            "{err}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 }

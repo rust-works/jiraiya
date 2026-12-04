@@ -391,6 +391,31 @@ Delete PROJ-123 (Fix login)? [y/N]
   sub-tasks](#moving-issues-and-bulk-changes)), and
   a dry run of `confluence restriction revoke` for a group, which looks the
   group up. The other commands in the table preview without calling the API.
+- After a `y` to one of these deletes, which cannot be undone, the target is
+  read again, and nothing is deleted if it changed while the question waited:
+  run the command again to be asked about it as it is.
+
+  | Command                     | Refused after the `y` when this changed                                                       |
+  |-----------------------------|-----------------------------------------------------------------------------------------------|
+  | `jira delete`               | the key or summary, a sub-task's summary, or a sub-task was added                             |
+  | `jira bulk delete`          | the key or summary of an issue or sub-task, or a sub-task was added                           |
+  | `jira comment delete`       | the body                                                                                      |
+  | `jira worklog delete`       | the time spent, start time or comment                                                         |
+  | `jira version delete`       | the name or description, or whether it is released or archived                                |
+  | `jira component delete`     | the name or description                                                                       |
+  | `jira sprint delete`        | the name, state or goal                                                                       |
+  | `jira filter delete`        | the name, description or JQL                                                                  |
+  | `jira link remote delete`   | the title, URL or summary                                                                     |
+  | `confluence comment delete` | the body (resolving or reopening alone does not stop it; replies are as [below](#comments-1)) |
+
+  What Jira computes, and what others add around an item (the issues of a
+  version, component or sprint, a filter's shares), is not compared. A sub-task
+  that is gone does not stop an issue delete. A Jira attachment cannot be
+  changed, and an issue link cannot be edited. Page, blog post and attachment
+  purges and draft discards have rules of their own, given with those commands.
+  With `--force` nothing is asked, and there is nothing to compare. Atlassian
+  offers no conditional delete here, so a change made between that last read and
+  the delete is still not seen; a bulk delete runs as a task, later still.
 
 `jira edit` and `confluence edit` ask through their
 [editor menu](configuration.md#editor) instead. Other commands that change data,
@@ -1106,7 +1131,9 @@ Jira refuses to delete an issue that has sub-tasks unless they are deleted with
 it, which `--delete-subtasks` asks for. The question and the dry run name the
 sub-tasks that would go with the issue. Without the flag, an issue with
 sub-tasks stops the command (and its dry run) with an error that names them,
-before anything is deleted. `--force` on its own does not read the issue first,
+before anything is deleted. After a `y` the issue is read again, and nothing is
+deleted if it has [changed](#commands-that-ask-first), such as by a sub-task
+added meanwhile. `--force` on its own does not read the issue first,
 so there Jira's refusal is reported with a hint to pass `--delete-subtasks`, and
 `--force --delete-subtasks` reports `Deleted PROJ-123 and any sub-tasks.`
 
@@ -1255,8 +1282,11 @@ jiraiya jira bulk create batch.yaml
   created; one you cannot browse may not be listed there, and one the
   selection names itself is counted once. A selected issue that cannot be read
   (a key that names no issue you can see, or one the query still returns just
-  after it was deleted) stops the command, naming it. The issues it asks about
-  are the ones it deletes: the query is not run again after the question.
+  after it was deleted) stops the command, naming it. The query is not run
+  again after the question, but the selected issues and their sub-tasks are
+  read again after a `y`, and nothing is submitted if a sub-task was added, or
+  the key or summary of one of them changed, meanwhile (so an issue that no
+  longer matches the query is still deleted).
   `--force` skips the question (and the look-up of sub-tasks), and `--dry-run`
   shows the same counts and the request without deleting anything. `--wait`
   and `jira bulk status` report Jira's count, which leaves the sub-tasks out.
@@ -2779,11 +2809,12 @@ jiraiya confluence comment reopen 555
   it resolved; `reopen` reopens it. When the thread's first comment cannot be
   read, the reply is still posted and the output says the thread's status is
   unknown.
-- `delete` is permanent: comments do not go to the trash. It refuses a comment
-  that has replies, naming them, unless `--orphan-replies` is given; `--force`
-  and `--dry-run` do not lift this. With `--orphan-replies` the question and
-  `--dry-run` say what becomes of them, and a `--force` delete warns of it. A
-  reply posted while the command runs can be missed.
+- `delete` is permanent: comments do not go to the trash. After a `y` it
+  deletes nothing if the body changed while the question waited. It refuses a
+  comment that has replies, naming them, unless `--orphan-replies` is given;
+  `--force` and `--dry-run` do not lift this. With `--orphan-replies` the
+  question and `--dry-run` say what becomes of them, and a `--force` delete
+  warns of it. A reply posted while the command runs can be missed.
 - Cloud does not delete the replies of a deleted comment with it:
 
   | Deleted                                | Its direct replies become                          |

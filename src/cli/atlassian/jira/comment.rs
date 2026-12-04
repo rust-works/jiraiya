@@ -222,6 +222,13 @@ impl DeleteCommand {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
                 GuardOutcome::Proceed => {}
             }
+            // Nothing is deleted if it was edited while the question waited
+            // (rust-works/jiraiya#728).
+            target.recheck(
+                client
+                    .comment_delete_target(&self.key, &self.comment_id)
+                    .await,
+            )?;
         }
 
         client.delete_comment(&self.key, &self.comment_id).await?;
@@ -1868,5 +1875,40 @@ mod tests {
             }
         }
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// rust-works/jiraiya#728: nothing is deleted when the comment changed while
+    /// the question waited.
+    #[tokio::test]
+    async fn a_comment_changed_while_asked_is_not_deleted() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_changed_target(
+            &server,
+            "/rest/api/3/issue/PROJ-1/comment/100",
+            serde_json::json!({"id": "100", "body": crate::test_support::paragraph_body("As asked.")}),
+            serde_json::json!({"id": "100", "body": crate::test_support::paragraph_body("Edited.")}),
+        )
+        .await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let cmd = DeleteCommand {
+            key: "PROJ-1".to_string(),
+            comment_id: "100".to_string(),
+            force: false,
+            dry_run: false,
+        };
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        let err = cmd
+            .execute_with_io(&client, &mut input, &mut output)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Comment 100 on PROJ-1 was not deleted: its body changed"),
+            "{err}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 }

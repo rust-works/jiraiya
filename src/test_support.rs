@@ -886,6 +886,26 @@ pub(crate) async fn mount_delete_target(
         .await;
 }
 
+/// Answers `GET route` with `before` once, the read a delete's question is
+/// asked from, and with `after` once, the read made after the answer: a target
+/// that changed while the question waited (rust-works/jiraiya#728).
+pub(crate) async fn mount_changed_target(
+    server: &wiremock::MockServer,
+    route: &str,
+    before: serde_json::Value,
+    after: serde_json::Value,
+) {
+    for body in [before, after] {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(route))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+}
+
 /// Issue `key`, with ID `id`, as the bulk delete reads it, with the sub-tasks
 /// given as `(ID, key)`.
 pub(crate) fn issue_with_subtasks(
@@ -908,18 +928,29 @@ pub(crate) async fn mount_delete_read(
     selected: &[&str],
     issues: Vec<serde_json::Value>,
 ) {
+    mount_delete_reads(server, selected, issues, 1).await;
+}
+
+/// [`mount_delete_read`], answered `times`: twice for a delete that a question
+/// is answered `y` to (rust-works/jiraiya#727).
+pub(crate) async fn mount_delete_reads(
+    server: &wiremock::MockServer,
+    selected: &[&str],
+    issues: Vec<serde_json::Value>,
+    times: u64,
+) {
     mount_named_keys(server).await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
         .and(wiremock::matchers::body_json(serde_json::json!({
             "issueIdsOrKeys": selected,
-            "fields": ["subtasks"],
+            "fields": ["summary", "subtasks"],
         })))
         .respond_with(
             wiremock::ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({"issues": issues})),
         )
-        .expect(1)
+        .expect(times)
         .mount(server)
         .await;
 }
@@ -931,6 +962,16 @@ pub(crate) async fn mount_delete_selection(
     server: &wiremock::MockServer,
     selected: &[&str],
     subtasks: &[&str],
+) {
+    mount_delete_selections(server, selected, subtasks, 1).await;
+}
+
+/// [`mount_delete_selection`], answered `times`, as [`mount_delete_reads`].
+pub(crate) async fn mount_delete_selections(
+    server: &wiremock::MockServer,
+    selected: &[&str],
+    subtasks: &[&str],
+    times: u64,
 ) {
     let id = |key: &str| {
         selected
@@ -952,11 +993,11 @@ pub(crate) async fn mount_delete_selection(
             issue_with_subtasks(&id(key), key, own)
         })
         .collect();
-    mount_delete_read(server, selected, issues).await;
+    mount_delete_reads(server, selected, issues, times).await;
 }
 
 /// Matches the read a bulk selection makes of the keys it names.
-struct NamesRead;
+pub(crate) struct NamesRead;
 
 impl wiremock::Match for NamesRead {
     fn matches(&self, request: &wiremock::Request) -> bool {

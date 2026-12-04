@@ -2195,9 +2195,7 @@ mod tests {
         server.reset().await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/bulkfetch"))
-            .and(body_partial_json(
-                serde_json::json!({"fields": ["summary"]}),
-            ))
+            .and(crate::test_support::NamesRead)
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issues": [{"id": "1", "key": "P-1", "fields": {}}],
             })))

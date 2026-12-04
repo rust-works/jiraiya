@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::delete_target::UNREAD_AFTER_ANSWER;
 use crate::atlassian::jira_bulk::{
     check_bulk_descriptions, delete_request_body, derive_edit_actions, describe_delete,
     describe_keys, edit_request_body, ensure_every_issue_grouped, issue_count,
@@ -207,6 +208,24 @@ pub(crate) async fn submit_with_io(
     reader: &mut (dyn BufRead + Send),
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
+    if !confirm_submission(submission, flags, reader, writer)? {
+        return Ok(());
+    }
+    send_submission(client, submission, flags, wait, writer).await
+}
+
+/// Asks about `submission`, or previews it for `--dry-run`, and returns
+/// whether to send it ([`send_submission`]). `--force` answers by itself.
+///
+/// # Errors
+///
+/// When the prompt input ends, or nothing can be written.
+fn confirm_submission(
+    submission: &Submission,
+    flags: &BulkWriteArgs,
+    reader: &mut (dyn BufRead + Send),
+    writer: &mut (dyn Write + Send),
+) -> Result<bool> {
     // The summary can name things as the site has them.
     let summary = terminal::line(&submission.summary);
     let prompt = format!("{}? [y/N] ", capitalise(&summary));
@@ -237,10 +256,22 @@ pub(crate) async fn submit_with_io(
         reader,
         writer,
     )?;
-    if outcome != GuardOutcome::Proceed {
-        return Ok(());
-    }
+    Ok(outcome == GuardOutcome::Proceed)
+}
 
+/// Submits `submission` and reports the task, waiting for it with `--wait`.
+///
+/// # Errors
+///
+/// When a request fails, or with `--wait` the task does not complete on every
+/// issue.
+async fn send_submission(
+    client: &AtlassianClient,
+    submission: &Submission,
+    flags: &BulkWriteArgs,
+    wait: WaitPolicy,
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
     let task = client
         .submit_bulk_operation(submission.operation, &submission.body)
         .await?;
@@ -738,16 +769,18 @@ impl DeleteCommand {
         };
         // Only the prompt and the dry run show the summary, so a forced delete
         // does not look the sub-tasks up.
-        let summary = if self.write.force && !self.write.dry_run {
-            format!("permanently delete {selected} ({})", describe_keys(&keys))
+        let (summary, read) = if self.write.force && !self.write.dry_run {
+            let summary = format!("permanently delete {selected} ({})", describe_keys(&keys));
+            (summary, None)
         } else {
             // This also refuses a selected issue that cannot be read.
             let by_query = self.selection.jql.is_some();
-            let subtasks = client.bulk_delete_subtasks(&keys, by_query).await?;
-            format!(
+            let read = client.bulk_delete_read(&keys, by_query).await?;
+            let summary = format!(
                 "permanently delete {}",
-                describe_delete(&selected, &keys, &subtasks)
-            )
+                describe_delete(&selected, &keys, &read.subtask_keys())
+            );
+            (summary, Some(read))
         };
         let submission = Submission {
             operation: BulkOperation::Delete,
@@ -755,7 +788,20 @@ impl DeleteCommand {
             notes: Vec::new(),
             body: delete_request_body(&keys, !self.write.no_notify),
         };
-        submit_with_io(client, &submission, &self.write, wait, reader, writer).await
+        if !confirm_submission(&submission, &self.write, reader, writer)? {
+            return Ok(());
+        }
+        // Read them again: a sub-task added while the question waited would be
+        // deleted unshown (rust-works/jiraiya#727). The keys sent are the ones
+        // shown, so a query is not run again.
+        if let Some(asked) = read {
+            let now = client
+                .bulk_delete_read(&keys, false)
+                .await
+                .context(UNREAD_AFTER_ANSWER)?;
+            asked.ensure_unchanged(&now)?;
+        }
+        send_submission(client, &submission, &self.write, wait, writer).await
     }
 }
 
@@ -1037,7 +1083,9 @@ pub(crate) mod tests {
     use crate::atlassian::jira_bulk::BulkTransitionOption;
     use crate::cli::atlassian::format::Columnar;
     use crate::test_support::failing_io::{assert_every_write_failure_propagates, FailingWriter};
-    use crate::test_support::{issue_with_subtasks, mount_delete_read, mount_delete_selection};
+    use crate::test_support::{
+        issue_with_subtasks, mount_delete_read, mount_delete_selection, mount_delete_selections,
+    };
     use std::io::Cursor;
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2461,7 +2509,7 @@ pub(crate) mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        mount_delete_selection(&server, &["P-1", "Q-1"], &[]).await;
+        mount_delete_selections(&server, &["P-1", "Q-1"], &[], 2).await;
         let client = mock_client(&server.uri());
         let cmd = delete_cmd(BulkWriteArgs::default());
         let (result, out) = run_with_input(&cmd, &client, b"y\n").await;
@@ -2473,6 +2521,172 @@ pub(crate) mod tests {
             ),
             "{out}"
         );
+    }
+
+    /// Answers the bulk delete's read of P-1 and Q-1 with `before` once, for
+    /// the question, and with `after` once, for the read after the answer.
+    async fn mount_changed_selection(
+        server: &MockServer,
+        before: Vec<serde_json::Value>,
+        after: Vec<serde_json::Value>,
+    ) {
+        crate::test_support::mount_named_keys(server).await;
+        for issues in [before, after] {
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue/bulkfetch"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": issues})),
+                )
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// Issue `key`, with ID `id`, titled `summary`, with the sub-tasks given
+    /// as `(ID, key, summary)`.
+    fn titled(
+        id: &str,
+        key: &str,
+        summary: &str,
+        subtasks: &[(&str, &str, &str)],
+    ) -> serde_json::Value {
+        let subtasks: Vec<serde_json::Value> = subtasks
+            .iter()
+            .map(|(id, key, summary)| {
+                serde_json::json!({"id": id, "key": key, "fields": {"summary": summary}})
+            })
+            .collect();
+        serde_json::json!({
+            "id": id, "key": key, "fields": {"summary": summary, "subtasks": subtasks}
+        })
+    }
+
+    /// rust-works/jiraiya#727: the keys are not submitted once a sub-task has
+    /// been added, or one of the issues has changed, while the question waited.
+    #[tokio::test]
+    async fn delete_is_not_submitted_when_the_issues_changed_while_asked() {
+        let asked = || {
+            vec![
+                titled("1", "P-1", "One", &[("3", "P-2", "Sub")]),
+                titled("2", "Q-1", "Two", &[]),
+            ]
+        };
+        let one = |p1: serde_json::Value| vec![p1, titled("2", "Q-1", "Two", &[])];
+        for (after, change) in [
+            (
+                one(titled(
+                    "1",
+                    "P-1",
+                    "One",
+                    &[("3", "P-2", "Sub"), ("4", "P-9", "Late")],
+                )),
+                "a sub-task was added: P-9 (Late)",
+            ),
+            (
+                one(titled("1", "P-1", "Uno", &[("3", "P-2", "Sub")])),
+                "the summary of P-1 changed (now \"Uno\")",
+            ),
+            (
+                one(titled("1", "P-1", "One", &[("3", "P-2", "Edited")])),
+                "the summary of P-2 changed (now \"Edited\")",
+            ),
+            (
+                one(titled("1", "R-7", "One", &[("3", "R-8", "Sub")])),
+                "P-1 moved, and is now R-7; P-2 moved, and is now R-8",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_changed_selection(&server, asked(), after).await;
+            refuse_writes(&server).await;
+            let client = mock_client(&server.uri());
+            let cmd = delete_cmd(BulkWriteArgs::default());
+
+            let (result, out) = run_with_input(&cmd, &client, b"y\n").await;
+
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!(
+                    "Nothing was deleted: while you were asked, {change}. Deleted issues cannot \
+                     be restored: look at the issues, then run the command again"
+                )
+            );
+            assert!(out.ends_with("[y/N] "), "{out}");
+        }
+    }
+
+    /// A sub-task gone meanwhile leaves less to delete.
+    #[tokio::test]
+    async fn delete_is_submitted_when_a_subtask_is_gone_after_the_question() {
+        let server = MockServer::start().await;
+        mount_changed_selection(
+            &server,
+            vec![
+                titled("1", "P-1", "One", &[("3", "P-2", "Sub")]),
+                titled("2", "Q-1", "Two", &[]),
+            ],
+            vec![
+                titled("1", "P-1", "One", &[]),
+                titled("2", "Q-1", "Two", &[]),
+            ],
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = delete_cmd(BulkWriteArgs::default());
+
+        let (result, out) = run_with_input(&cmd, &client, b"y\n").await;
+
+        result.unwrap();
+        assert!(out.contains("Submitted bulk delete task 77."), "{out}");
+    }
+
+    /// Nothing is submitted when the read after the answer fails, or a
+    /// selected issue is gone by then.
+    #[tokio::test]
+    async fn delete_is_not_submitted_when_the_issues_cannot_be_read_again() {
+        for (after, expected) in [
+            (ResponseTemplate::new(400), "400"),
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [titled("1", "P-1", "One", &[])]
+                })),
+                "Q-1 does not exist",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            crate::test_support::mount_named_keys(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue/bulkfetch"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [titled("1", "P-1", "One", &[]), titled("2", "Q-1", "Two", &[])]
+                })))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue/bulkfetch"))
+                .respond_with(after)
+                .mount(&server)
+                .await;
+            refuse_writes(&server).await;
+            let client = mock_client(&server.uri());
+            let cmd = delete_cmd(BulkWriteArgs::default());
+
+            let (result, _) = run_with_input(&cmd, &client, b"y\n").await;
+
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.starts_with(UNREAD_AFTER_ANSWER), "{err}");
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     #[tokio::test]

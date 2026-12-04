@@ -34,12 +34,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::delete_target::{added_subtasks, listed_changes};
 use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
+use crate::atlassian::jira_bulk_read::field_of;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::JiraCreatedIssue;
 use crate::atlassian::request_url::{path_segment, query_list, query_value};
 use crate::atlassian::warnings;
+use crate::utils::terminal;
 
 /// The most issues one bulk operation takes.
 pub const MAX_BULK_ISSUES: usize = 1000;
@@ -1028,6 +1031,108 @@ pub fn describe_delete(selected: &str, keys: &[String], subtasks: &[String]) -> 
     )
 }
 
+// ── what a bulk delete removes ─────────────────────────────────────────────
+
+/// An issue a bulk delete would remove, as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkDeleteIssue {
+    /// Its ID.
+    pub id: String,
+    /// Its key, as it is now.
+    pub key: String,
+    /// Its summary.
+    pub summary: String,
+}
+
+impl BulkDeleteIssue {
+    /// Whether `other` is a reading of the same issue: by ID, which a move
+    /// leaves alone, or by key where an ID was not given.
+    fn is(&self, other: &Self) -> bool {
+        if self.id.is_empty() || other.id.is_empty() {
+            self.key == other.key
+        } else {
+            self.id == other.id
+        }
+    }
+}
+
+/// The issues a bulk delete would remove, from
+/// [`AtlassianClient::bulk_delete_read`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkDeleteRead {
+    /// The selected issues, each once.
+    pub selected: Vec<BulkDeleteIssue>,
+    /// Their sub-tasks that were not selected themselves.
+    pub subtasks: Vec<BulkDeleteIssue>,
+}
+
+impl BulkDeleteRead {
+    /// The keys of [`Self::subtasks`].
+    #[must_use]
+    pub fn subtask_keys(&self) -> Vec<String> {
+        self.subtasks.iter().map(|s| s.key.clone()).collect()
+    }
+
+    /// Checks these issues, which a question about deleting them was asked
+    /// about, against `now`, read again after the answer. An issue that is
+    /// only in this reading, such as a sub-task since made an issue of its
+    /// own, is no difference: less is deleted.
+    ///
+    /// # Errors
+    ///
+    /// When an issue of `now` was not asked about, such as a sub-task added
+    /// meanwhile, or has moved to another key or changed its summary: deleted
+    /// issues cannot be restored (rust-works/jiraiya#727).
+    pub fn ensure_unchanged(&self, now: &Self) -> Result<()> {
+        let before = |issue: &BulkDeleteIssue| {
+            self.selected
+                .iter()
+                .chain(&self.subtasks)
+                .find(|was| was.is(issue))
+        };
+        let named =
+            |issue: &BulkDeleteIssue| terminal::line(&format!("{} ({})", issue.key, issue.summary));
+        let added: Vec<String> = now
+            .subtasks
+            .iter()
+            .filter(|issue| before(issue).is_none())
+            .map(named)
+            .collect();
+        let mut changes: Vec<String> = added_subtasks(&added).into_iter().collect();
+        for issue in &now.selected {
+            if before(issue).is_none() {
+                changes.push(format!("{} was not among the issues", named(issue)));
+            }
+        }
+        for issue in now.selected.iter().chain(&now.subtasks) {
+            let Some(was) = before(issue) else {
+                continue;
+            };
+            let key = terminal::line(&issue.key);
+            if was.key != issue.key {
+                changes.push(format!(
+                    "{} moved, and is now {key}",
+                    terminal::line(&was.key)
+                ));
+            }
+            if was.summary != issue.summary {
+                changes.push(format!(
+                    "the summary of {key} changed (now {:?})",
+                    issue.summary
+                ));
+            }
+        }
+        if !changes.is_empty() {
+            bail!(
+                "Nothing was deleted: while you were asked, {}. Deleted issues cannot be \
+                 restored: look at the issues, then run the command again",
+                listed_changes(&changes)
+            );
+        }
+        Ok(())
+    }
+}
+
 // ── client methods ─────────────────────────────────────────────────────────
 
 impl AtlassianClient {
@@ -1083,14 +1188,33 @@ impl AtlassianClient {
     }
 
     /// Lists the keys of the sub-tasks of `selected` (keys or IDs) that a bulk
-    /// delete of them would also delete, for its prompt and dry run. `by_query`
+    /// delete of them would also delete, for its dry run:
+    /// [`Self::bulk_delete_read`], keys only.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::bulk_delete_read`].
+    pub async fn bulk_delete_subtasks(
+        &self,
+        selected: &[String],
+        by_query: bool,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .bulk_delete_read(selected, by_query)
+            .await?
+            .subtask_keys())
+    }
+
+    /// Reads the issues `selected` (keys or IDs) and the sub-tasks that a bulk
+    /// delete of them would also delete, for its prompt and dry run, and again
+    /// after the answer ([`BulkDeleteRead::ensure_unchanged`]). `by_query`
     /// says that a JQL query selected them.
     ///
-    /// They come from the `subtasks` field of each selected issue, read as it
-    /// is now (`AtlassianClient::read_current_subtasks`): a JQL search reads an
-    /// index that lags behind writes, and misses a sub-task just created
-    /// (rust-works/jiraiya#692). Sub-tasks that are themselves in `selected`
-    /// are left out, so they are not counted twice.
+    /// The sub-tasks come from the `subtasks` field of each selected issue,
+    /// read as it is now (`AtlassianClient::read_current_subtasks`): a JQL
+    /// search reads an index that lags behind writes, and misses a sub-task
+    /// just created (rust-works/jiraiya#692). Sub-tasks that are themselves in
+    /// `selected` are left out, so they are not counted twice.
     ///
     /// # Errors
     ///
@@ -1098,14 +1222,14 @@ impl AtlassianClient {
     /// see, naming them (rust-works/jiraiya#490): it would be named as if it
     /// were to go, and its sub-tasks cannot be told. A query's search can
     /// still list an issue just deleted, which the refusal then says.
-    pub async fn bulk_delete_subtasks(
+    pub async fn bulk_delete_read(
         &self,
         selected: &[String],
         by_query: bool,
-    ) -> Result<Vec<String>> {
+    ) -> Result<BulkDeleteRead> {
         self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
         let read = self
-            .read_current_subtasks(selected, &[])
+            .read_current_subtasks(selected, &["summary".to_string()])
             .await
             .context("Failed to look up the issues' sub-tasks")?;
         if !read.missing.is_empty() {
@@ -1123,12 +1247,23 @@ impl AtlassianClient {
                 if one { "it" } else { "them" }
             );
         }
-        Ok(read
-            .issues
-            .into_iter()
-            .flat_map(|(_, subtasks)| subtasks)
-            .map(|s| s.key)
-            .collect())
+        let mut found = BulkDeleteRead::default();
+        for (mut issue, subtasks) in read.issues {
+            let summary: Option<String> = field_of(&mut issue, "summary")?;
+            found.selected.push(BulkDeleteIssue {
+                id: issue.id,
+                key: issue.key,
+                summary: summary.unwrap_or_default(),
+            });
+            found
+                .subtasks
+                .extend(subtasks.into_iter().map(|subtask| BulkDeleteIssue {
+                    id: subtask.id,
+                    key: subtask.key,
+                    summary: subtask.fields.summary.unwrap_or_default(),
+                }));
+        }
+        Ok(found)
     }
 
     /// Fetches a bulk task's progress, `GET /rest/api/3/bulk/queue/{taskId}`.
@@ -2908,7 +3043,7 @@ mod tests {
         mount_delete_read(&server, &selected, vec![moved.clone()]).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/issue/OLD-1"))
-            .and(query_param("fields", "subtasks"))
+            .and(query_param("fields", "summary,subtasks"))
             .respond_with(ResponseTemplate::new(200).set_body_json(moved))
             .expect(1)
             .mount(&server)
@@ -3016,6 +3151,34 @@ mod tests {
         assert!(
             format!("{err:#}").contains("Failed to parse the subtasks of issue P-1"),
             "{err:#}"
+        );
+    }
+
+    /// rust-works/jiraiya#727: issues are matched by ID, or by key where Jira
+    /// gave none, and one that was not asked about is a difference.
+    #[test]
+    fn a_bulk_delete_holds_to_the_issues_it_asked_about() {
+        let issue = |id: &str, key: &str| BulkDeleteIssue {
+            id: id.to_string(),
+            key: key.to_string(),
+            summary: "S".to_string(),
+        };
+        let read = |selected: Vec<BulkDeleteIssue>, subtasks: Vec<BulkDeleteIssue>| {
+            BulkDeleteRead { selected, subtasks }
+        };
+        let asked = read(vec![issue("1", "P-1")], vec![issue("", "P-2")]);
+        asked.ensure_unchanged(&asked.clone()).unwrap();
+        // A sub-task that was selected is still the same issue.
+        asked
+            .ensure_unchanged(&read(vec![issue("1", "P-1"), issue("", "P-2")], vec![]))
+            .unwrap();
+        let err = asked
+            .ensure_unchanged(&read(vec![issue("9", "P-1")], vec![issue("", "P-3")]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("a sub-task was added: P-3 (S); P-1 (S) was not among the issues."),
+            "{err}"
         );
     }
 

@@ -336,6 +336,9 @@ impl DeleteCommand {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
                 GuardOutcome::Proceed => {}
             }
+            // Nothing is deleted if it changed while the question waited
+            // (rust-works/jiraiya#728).
+            target.recheck(client.sprint_delete_target(self.sprint_id).await)?;
         }
 
         client.delete_sprint(self.sprint_id).await?;
@@ -1446,5 +1449,39 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("Goal:  x\n       State: closed\n"), "{text}");
+    }
+
+    /// rust-works/jiraiya#728: nothing is deleted when the sprint changed while
+    /// the question waited.
+    #[tokio::test]
+    async fn a_sprint_changed_while_asked_is_not_deleted() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_changed_target(
+            &server,
+            "/rest/agile/1.0/sprint/5",
+            serde_json::json!({"id": 5, "name": "Sprint 5", "state": "future"}),
+            serde_json::json!({"id": 5, "name": "Sprint 5", "state": "active"}),
+        )
+        .await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let cmd = DeleteCommand {
+            sprint_id: 5,
+            force: false,
+            dry_run: false,
+        };
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        let err = cmd
+            .execute_with_io(&client, &mut input, &mut output)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Sprint 5 was not deleted: its state changed"),
+            "{err}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 }

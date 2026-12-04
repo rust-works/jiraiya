@@ -756,8 +756,10 @@ impl DeleteCommand {
             GuardOutcome::Proceed => {}
         }
 
+        // The delete reads the comment again, and refuses one edited while the
+        // question waited (rust-works/jiraiya#728).
         let deleted = api
-            .delete_page_comment(&self.comment_id, kind, on_replies)
+            .delete_page_comment_as_asked(&self.comment_id, kind, on_replies, asked.as_ref())
             .await?;
         safe_writeln!(writer, "Deleted comment {}.", self.comment_id)?;
         if let Some(note) = deleted.mark_note() {
@@ -765,7 +767,10 @@ impl DeleteCommand {
         }
         // Replies the question did not name: under `--force`, or posted while
         // it waited.
-        if asked.as_ref() != Some(&deleted) {
+        if !asked
+            .as_ref()
+            .is_some_and(|asked| asked.has_replies_of(&deleted))
+        {
             let warnings: Vec<String> = deleted.replies_warning().into_iter().collect();
             print_write_warnings(&warnings);
         }
@@ -2024,6 +2029,77 @@ mod tests {
                     ),
                     "{out}"
                 );
+            }
+        }
+    }
+
+    /// Comment 555 on page 12345 at `version`, saying `text`, as the v2 API
+    /// gives it with its body.
+    fn comment_555(version: u32, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": "555", "pageId": "12345", "version": {"number": version},
+            "body": {"atlas_doc_format": {
+                "value": crate::test_support::paragraph_body(text).to_string()
+            }}
+        })
+    }
+
+    /// rust-works/jiraiya#728: a comment edited while the question waited is
+    /// not deleted unseen. A new version alone, as resolving makes, is not an
+    /// edit, and replies the question named are not warned of again.
+    #[tokio::test]
+    async fn a_comment_edited_while_asked_is_not_deleted() {
+        for (kind, arg) in [
+            ("footer", CommentKindArg::Footer),
+            ("inline", CommentKindArg::Inline),
+        ] {
+            for (after, edited) in [
+                (comment_555(2, "Edited."), true),
+                (comment_555(2, "As asked."), false),
+            ] {
+                let server = wiremock::MockServer::start().await;
+                let route = format!("/wiki/api/v2/{kind}-comments/555");
+                crate::test_support::mount_changed_target(
+                    &server,
+                    &route,
+                    comment_555(1, "As asked."),
+                    after,
+                )
+                .await;
+                crate::test_support::mount_delete_target(
+                    &server,
+                    &format!("{route}/children"),
+                    serde_json::json!({"results": [{"id": "556"}]}),
+                )
+                .await;
+                wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                    .respond_with(wiremock::ResponseTemplate::new(204))
+                    .expect(u64::from(!edited))
+                    .mount(&server)
+                    .await;
+
+                let (result, out) = delete_555(&server, arg, true, false, false, "y\n").await;
+
+                if edited {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!(
+                            "{} comment 555 on page 12345 was not deleted: its body changed \
+                             while you were asked, and a deleted comment cannot be restored. \
+                             Nothing was deleted: look at the comment, then run the command again",
+                            crate::atlassian::delete_target::capitalised(kind)
+                        )
+                    );
+                    assert!(out.ends_with("[y/N] "), "{out}");
+                } else {
+                    result.unwrap();
+                    assert!(out.contains("Deleted comment 555."), "{out}");
+                }
+                let reads = server.received_requests().await.unwrap();
+                assert!(reads
+                    .iter()
+                    .filter(|r| r.url.path() == route && r.method.as_str() == "GET")
+                    .all(|r| r.url.query() == Some("body-format=atlas_doc_format")));
             }
         }
     }
