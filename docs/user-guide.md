@@ -2544,13 +2544,25 @@ jiraiya confluence comment reopen 555
   unknown.
 - `delete` is permanent: comments do not go to the trash. It refuses a comment
   that has replies, naming them, unless `--orphan-replies` is given; `--force`
-  and `--dry-run` do not lift this. Cloud does not delete the replies of a
-  top-level footer comment with it: they become top-level comments, with a new
-  creation time. What happens to the replies of an inline comment or of a footer
-  reply, and to any replies on Server and Data Center, is less certain: they may
-  be deleted too, or left outside the thread. With `--orphan-replies` the
-  question and `--dry-run` say which applies, and a `--force` delete warns of
-  it. A reply posted while the command runs can be missed.
+  and `--dry-run` do not lift this. With `--orphan-replies` the question and
+  `--dry-run` say what becomes of them, and a `--force` delete warns of it. A
+  reply posted while the command runs can be missed.
+- Cloud does not delete the replies of a deleted comment with it:
+
+  | Deleted                                | Its direct replies become                          |
+  |----------------------------------------|----------------------------------------------------|
+  | a top-level footer comment             | top-level footer comments                          |
+  | a footer reply                         | replies to the comment it replied to               |
+  | an inline comment that starts a thread | separate open inline comments, anchored to no text |
+
+  A footer reply that moves keeps its own replies under it. In `comment list`
+  and `comment replies`, each moved reply shows the time of the delete as its
+  `created` time. The inline ones no longer belong to one thread, even if the
+  thread was resolved, and `comment audit` lists them as `MARK LOST`. An inline
+  reply has no replies of its own. On Server and Data Center, what happens to
+  replies is not known: they may be deleted too, or left outside the thread.
+- Cloud would delete a comment named with the wrong `--kind`; jiraiya reads it
+  first and refuses.
 - `add-inline` anchors to exact text on the page. If the text appears more than
   once, choose with `--match-index` (counting from 1). Text in code blocks does
   not count.

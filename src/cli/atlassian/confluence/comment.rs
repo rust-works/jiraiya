@@ -670,9 +670,10 @@ pub struct DeleteCommand {
     pub kind: CommentKindArg,
 
     /// Deletes a comment that has replies, which is otherwise refused (dry run
-    /// included, and with `--force`). Cloud makes the replies of a top-level
-    /// footer comment top-level comments with a new creation time; other replies
-    /// may be deleted with the comment or left outside its thread.
+    /// included, and with `--force`). Cloud keeps the replies: those of a footer
+    /// comment move up a level, to the comment it replied to or to the top, and
+    /// those of an inline comment become separate inline comments anchored to no
+    /// text. On Server and Data Center they may be deleted too.
     #[arg(long)]
     pub orphan_replies: bool,
 
@@ -1883,7 +1884,8 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         mount_thread(&server, "footer", &["556", "557"]).await;
         let notice = "It has 2 direct replies (556, 557). Confluence does not delete the replies \
-                      with it, but makes them top-level comments with a new creation time.";
+                      with it, but makes them top-level comments, keeping their own replies, with \
+                      the time of the delete as their creation time.";
 
         let (result, out) =
             delete_555(&server, CommentKindArg::Footer, true, false, true, "").await;

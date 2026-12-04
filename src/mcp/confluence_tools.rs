@@ -836,9 +836,10 @@ pub struct ConfluenceCommentDeleteParams {
     /// `"footer"` or `"inline"` — the v2 API uses separate endpoints.
     pub kind: String,
     /// Delete a comment that has replies, which is otherwise refused. Cloud
-    /// makes the replies of a top-level footer comment top-level comments with
-    /// a new creation time; other replies may be deleted with the comment or
-    /// left outside its thread. Defaults to `false`.
+    /// keeps the replies: those of a footer comment move up a level, to the
+    /// comment it replied to or to the top, and those of an inline comment
+    /// become separate inline comments anchored to no text. On Server and Data
+    /// Center they may be deleted too. Defaults to `false`.
     #[serde(default)]
     pub orphan_replies: bool,
     /// Must be `true` to confirm this destructive operation; without it the
@@ -3651,10 +3652,11 @@ impl JiraiyaServer {
         description = "Delete a Confluence comment (by `comment_id` from \
                        `confluence_comment_list`). `kind` must be \"footer\" or \"inline\"; a \
                        comment of the other kind is refused. A comment with replies is refused \
-                       too, naming them, unless `orphan_replies: true`: Cloud makes the replies \
-                       of a top-level footer comment top-level comments with a new creation \
-                       time, and other replies may be deleted with the comment or left outside \
-                       its thread. Irreversible: pass `confirm: true` to \
+                       too, naming them, unless `orphan_replies: true`: Cloud keeps the \
+                       replies, moving those of a footer comment up a level (to the comment it \
+                       replied to, or to the top) and making those of an inline comment \
+                       separate inline comments anchored to no text; on Server and Data Center \
+                       they may be deleted too. Irreversible: pass `confirm: true` to \
                        authorise — without it the tool refuses and makes no API call. Returns \
                        YAML, with a `warnings` key naming any replies left behind. Mirrors \
                        `jiraiya confluence comment delete`.",
