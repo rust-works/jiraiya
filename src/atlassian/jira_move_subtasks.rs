@@ -21,13 +21,11 @@
 //!   the whole move, and field mappings do not reach sub-tasks.
 //!
 //! The sub-tasks come from the `subtasks` field of each selected issue, read
-//! with `AtlassianClient::read_current_issues`: a JQL search misses a
+//! with `AtlassianClient::read_current_subtasks`: a JQL search misses a
 //! sub-task just created.
 //!
 //! All of it is told, not enforced: a create screen does not prove what Jira
 //! will require of a move, and a wrong refusal would block a valid one.
-
-use std::collections::HashSet;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -36,6 +34,7 @@ use serde_json::Value;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{describe_keys, subtask_count, ProjectIssueType};
 use crate::atlassian::jira_bulk_move::StatusRaw;
+use crate::atlassian::jira_bulk_read::field_of;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{CreateMetaField, JiraIssueEnvelope, JiraIssueTypeStatuses};
 use crate::atlassian::request_url::path_segment;
@@ -103,22 +102,6 @@ struct ProjectRaw {
     id: String,
     #[serde(default)]
     key: String,
-}
-
-/// An entry of a `subtasks` field.
-#[derive(Debug, Deserialize)]
-struct SubtaskRaw {
-    #[serde(default)]
-    id: String,
-    key: String,
-    #[serde(default)]
-    fields: SubtaskFieldsRaw,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct SubtaskFieldsRaw {
-    #[serde(default)]
-    status: Option<StatusRaw>,
 }
 
 /// A sub-task of a selected issue.
@@ -254,9 +237,10 @@ async fn read_subtasks(
     selected: &[String],
     project: &str,
 ) -> Result<Vec<Subtask>> {
-    let fields = ["project".to_string(), "subtasks".to_string()];
+    // A sub-task that is selected itself moves as the selection says, so the
+    // read leaves it out.
     let read = client
-        .read_current_issues(selected, &fields)
+        .read_current_subtasks(selected, &["project".to_string()])
         .await
         .context("Failed to read the issues' sub-tasks")?;
     if !read.missing.is_empty() {
@@ -268,26 +252,13 @@ async fn read_subtasks(
             if one { "it" } else { "them" }
         );
     }
-    // A sub-task that is selected itself moves as the selection says.
-    let named: HashSet<String> = selected
-        .iter()
-        .cloned()
-        .chain(
-            read.issues
-                .iter()
-                .flat_map(|i| [i.key.clone(), i.id.clone()]),
-        )
-        .map(|k| k.to_ascii_uppercase())
-        .collect();
     let mut subtasks = Vec::new();
     let mut destination: Option<String> = None;
-    for mut issue in read.issues {
-        let own: ProjectRaw = field_of(&mut issue, "project")?;
-        let mut entries: Vec<SubtaskRaw> = field_of(&mut issue, "subtasks")?;
-        entries.retain(|s| !named.contains(&s.key.to_ascii_uppercase()) && !named.contains(&s.id));
+    for (mut issue, entries) in read.issues {
         if entries.is_empty() {
             continue;
         }
+        let own: ProjectRaw = field_of(&mut issue, "project")?;
         let mut changes_project = !(own.key.eq_ignore_ascii_case(project) || own.id == project);
         if changes_project {
             // A renamed project still answers to its former key, which none
@@ -323,18 +294,6 @@ async fn project_id(client: &AtlassianClient, project: &str) -> Result<String> {
     )
     .await?;
     Ok(read.id)
-}
-
-/// Takes the field `name` out of `issue`; one left out reads as empty.
-fn field_of<T: Default + serde::de::DeserializeOwned>(
-    issue: &mut JiraIssueEnvelope,
-    name: &str,
-) -> Result<T> {
-    match issue.fields.remove(name) {
-        None | Some(Value::Null) => Ok(T::default()),
-        Some(value) => serde_json::from_value(value)
-            .with_context(|| format!("Failed to parse the {name} of issue {}", issue.key)),
-    }
 }
 
 /// What becomes of the sub-tasks that leave their project for `to`'s.
@@ -1304,9 +1263,8 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(
-            e.to_string()
-                .contains("Failed to parse the subtasks of issue P-1"),
-            "{e}"
+            format!("{e:#}").contains("Failed to parse the subtasks of issue P-1"),
+            "{e:#}"
         );
 
         // The destination cannot be read.

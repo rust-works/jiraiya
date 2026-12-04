@@ -628,11 +628,7 @@ pub(crate) async fn bulk_delete_yaml(
     check_delete_params(params)?;
     let reads = async {
         let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
-        // A key Jira does not know would otherwise be counted as deleted
-        // (rust-works/jiraiya#490); a query only returns issues that exist.
-        if !params.keys.is_empty() {
-            client.check_bulk_delete_keys(&keys).await?;
-        }
+        // This also refuses a key that names no issue.
         let subtasks = client.bulk_delete_subtasks(&keys).await?;
         Ok((keys, subtasks))
     };
@@ -1115,7 +1111,7 @@ impl JiraiyaServer {
 mod tests {
     use super::*;
     use crate::atlassian::jira_move_subtasks::tests::{mount_parents, parent};
-    use crate::test_support::mount_bulk_delete_keys;
+    use crate::test_support::{issue_with_subtasks, mount_delete_read, mount_delete_selection};
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1779,34 +1775,6 @@ mod tests {
             .await;
     }
 
-    /// Answers the sub-task search for `parents` with `subtasks`, once.
-    async fn mount_subtasks(server: &MockServer, parents: &[&str], subtasks: &[&str]) {
-        let listed = parents
-            .iter()
-            .map(|k| format!("\"{k}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let issues: Vec<serde_json::Value> = subtasks
-            .iter()
-            .map(|k| serde_json::json!({"id": "1", "key": k}))
-            .collect();
-        Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .and(body_json(serde_json::json!({
-                "jql": format!(
-                    "parent in ({listed}) AND issuetype in subTaskIssueTypes() ORDER BY key"
-                ),
-                "maxResults": 100,
-                "fields": ["key"],
-            })))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": issues})),
-            )
-            .expect(1)
-            .mount(server)
-            .await;
-    }
-
     #[tokio::test]
     async fn delete_refuses_without_confirm_before_any_request() {
         let client = mock_client("http://127.0.0.1:1");
@@ -1838,7 +1806,7 @@ mod tests {
             .mount(&server)
             .await;
         // P-3 is a sub-task the query selected itself, so it is counted once.
-        mount_subtasks(&server, &["P-1", "P-2", "P-3"], &["P-3", "P-9"]).await;
+        mount_delete_selection(&server, &["P-1", "P-2", "P-3"], &["P-3", "P-9"]).await;
         refuse_deletes(&server).await;
         let client = mock_client(&server.uri());
         let mut params = delete_params(false, true);
@@ -1868,7 +1836,12 @@ mod tests {
     async fn delete_refuses_keys_that_name_no_issue() {
         for (confirm, dry_run) in [(false, true), (true, false)] {
             let server = MockServer::start().await;
-            mount_bulk_delete_keys(&server, &["P-1", "P-2"], &["P-2"]).await;
+            mount_delete_read(
+                &server,
+                &["P-1", "P-2"],
+                vec![issue_with_subtasks("10002", "P-2", &[])],
+            )
+            .await;
             refuse_deletes(&server).await;
             let client = mock_client(&server.uri());
             let err = bulk_delete_yaml(&client, &delete_params(confirm, dry_run), Wait::default())
@@ -1879,71 +1852,6 @@ mod tests {
                 "P-1 does not exist, or you cannot see it, so nothing was deleted"
             );
         }
-    }
-
-    /// Only the keys of a short answer are compared, and every missing one
-    /// is named.
-    #[tokio::test]
-    async fn the_key_check_names_every_missing_key() {
-        let server = MockServer::start().await;
-        mount_bulk_delete_keys(&server, &["P-1", "p-2", "P-3"], &["P-2"]).await;
-        let client = mock_client(&server.uri());
-        let err = client
-            .check_bulk_delete_keys(&keys(&["P-1", "p-2", "P-3"]))
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "P-1, P-3 do not exist, or you cannot see them, so nothing was deleted"
-        );
-        // An issue that moved comes back under another key, and is not
-        // called missing when as many issues came back as were asked for.
-        let server = MockServer::start().await;
-        mount_bulk_delete_keys(&server, &["OLD-1"], &["NEW-1"]).await;
-        let client = mock_client(&server.uri());
-        client
-            .check_bulk_delete_keys(&keys(&["OLD-1"]))
-            .await
-            .unwrap();
-    }
-
-    /// A key left unmatched by a short search is read on its own, so an
-    /// issue that moved project is not called missing alongside one that is,
-    /// and a read that fails otherwise is reported.
-    #[tokio::test]
-    async fn the_key_check_reads_each_unmatched_key() {
-        let server = MockServer::start().await;
-        mount_bulk_delete_keys(&server, &["OLD-1", "P-404"], &["NEW-1"]).await;
-        Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/OLD-1"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "10000"})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let client = mock_client(&server.uri());
-        let err = client
-            .check_bulk_delete_keys(&keys(&["OLD-1", "P-404"]))
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "P-404 does not exist, or you cannot see it, so nothing was deleted"
-        );
-
-        let server = MockServer::start().await;
-        mount_bulk_delete_keys(&server, &["P-1"], &[]).await;
-        Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/P-1"))
-            .respond_with(ResponseTemplate::new(400))
-            .mount(&server)
-            .await;
-        let err = mock_client(&server.uri())
-            .check_bulk_delete_keys(&keys(&["P-1"]))
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "Failed to look up issue P-1 to delete");
     }
 
     #[tokio::test]
@@ -2005,6 +1913,8 @@ mod tests {
     async fn a_delete_refuses_when_the_selection_no_longer_matches_the_count() {
         let server = MockServer::start().await;
         mount_search(&server, 5).await;
+        mount_delete_selection(&server, &["P-1", "P-2", "P-3", "P-4", "P-5"], &[]).await;
+        mount_delete_selection(&server, &["P-1", "P-2"], &[]).await;
         refuse_deletes(&server).await;
         let client = mock_client(&server.uri());
         let mut params = delete_params(true, false);
@@ -2032,6 +1942,7 @@ mod tests {
     async fn a_delete_by_jql_with_the_expected_count_submits_the_keys_it_matched() {
         let server = MockServer::start().await;
         mount_search(&server, 3).await;
+        mount_delete_selection(&server, &["P-1", "P-2", "P-3"], &[]).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/bulk/issues/delete"))
             .and(body_json(serde_json::json!({
@@ -2079,8 +1990,7 @@ mod tests {
         // Two keys, but a sub-task goes with them: a count of the keys alone
         // deletes nothing.
         params.expected_issue_count = Some(2);
-        mount_bulk_delete_keys(&server, &["P-1", "P-2"], &["P-1", "P-2"]).await;
-        mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
+        mount_delete_selection(&server, &["P-1", "P-2"], &["P-3"]).await;
         let err = bulk_delete_yaml(&client, &params, Wait::default())
             .await
             .unwrap_err()
@@ -2098,8 +2008,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        mount_bulk_delete_keys(&server, &["P-1", "P-2"], &["P-1", "P-2"]).await;
-        mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
+        mount_delete_selection(&server, &["P-1", "P-2"], &["P-3"]).await;
         params.expected_issue_count = Some(3);
         let yaml = bulk_delete_yaml(&client, &params, Wait::default())
             .await
@@ -2111,11 +2020,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_sends_nothing_when_the_subtask_search_fails() {
+    async fn delete_sends_nothing_when_the_subtask_read_fails() {
         let server = MockServer::start().await;
-        mount_bulk_delete_keys(&server, &["P-1", "P-2"], &["P-1", "P-2"]).await;
         Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
             .respond_with(ResponseTemplate::new(400))
             .expect(1)
             .mount(&server)
@@ -2146,8 +2054,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        mount_bulk_delete_keys(&server, &["P-1", "P-2"], &["P-1", "P-2"]).await;
-        mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
+        mount_delete_selection(&server, &["P-1", "P-2"], &["P-3"]).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/queue/77"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -2463,8 +2370,7 @@ mod tests {
             )
             .mount(&mock)
             .await;
-        mount_bulk_delete_keys(&mock, &["P-1", "P-2"], &["P-1", "P-2"]).await;
-        mount_subtasks(&mock, &["P-1", "P-2"], &[]).await;
+        mount_delete_selection(&mock, &["P-1", "P-2"], &[]).await;
         mount_parents(&mock, vec![parent("P-1", "P", &[])]).await;
         let _env = AtlassianEnvGuard::new(&mock.uri(), "u@t.com", "tok");
         let server = JiraiyaServer::new();

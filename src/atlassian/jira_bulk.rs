@@ -37,7 +37,6 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::interrupt;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::JiraCreatedIssue;
-use crate::atlassian::query_literal::jql_literal;
 use crate::atlassian::request_url::{path_segment, query_list, query_value};
 
 /// The most issues one bulk operation takes.
@@ -900,10 +899,6 @@ pub fn watch_request_body(keys: &[String]) -> serde_json::Value {
     serde_json::json!({ "selectedIssueIdsOrKeys": keys })
 }
 
-/// How many selected issues [`AtlassianClient::bulk_delete_subtasks`] names in
-/// one JQL search.
-const SUBTASK_LOOKUP_CHUNK: usize = 100;
-
 /// `1 sub-task` or `N sub-tasks`.
 #[must_use]
 pub fn subtask_count(n: usize) -> String {
@@ -943,22 +938,6 @@ pub fn describe_delete(selected: &str, keys: &[String], subtasks: &[String]) -> 
         subtask_count(subtasks.len()),
         describe_keys(subtasks)
     )
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SubtaskSearchRaw {
-    #[serde(default)]
-    issues: Vec<SubtaskIssueRaw>,
-    #[serde(default)]
-    next_page_token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SubtaskIssueRaw {
-    #[serde(default)]
-    id: String,
-    key: String,
 }
 
 // ── client methods ─────────────────────────────────────────────────────────
@@ -1004,151 +983,41 @@ impl AtlassianClient {
         .await
     }
 
-    /// Refuses a bulk delete of `selected` (keys or IDs) when any of them
-    /// names no issue the caller can see, naming them (rust-works/jiraiya#490).
-    ///
-    /// Jira's search leaves a key that names no issue out of `key in (…)`
-    /// rather than failing, so the keys are looked up, one search per 100,
-    /// and what came back is compared with what was asked for. Only a search
-    /// that returns fewer issues than it was asked for is compared, and each
-    /// key it left unmatched is then read on its own: an issue that moved
-    /// project comes back from the search under its new key, and its old key
-    /// still reads.
-    ///
-    /// # Errors
-    ///
-    /// When a search fails, or any of `selected` names no issue.
-    pub async fn check_bulk_delete_keys(&self, selected: &[String]) -> Result<()> {
-        self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
-        let url = format!("{}/rest/api/3/search/jql", self.instance_url());
-        let mut missing = Vec::new();
-        for chunk in selected.chunks(SUBTASK_LOOKUP_CHUNK) {
-            let listed = chunk
-                .iter()
-                .map(|k| jql_literal(k))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let body = serde_json::json!({
-                "jql": format!("key in ({listed})"),
-                "maxResults": SUBTASK_LOOKUP_CHUNK,
-                "fields": ["key"],
-            });
-            let response = self
-                .post_json(&url, &body)
-                .await
-                .context("Failed to look up the issues to delete")?;
-            let page: SubtaskSearchRaw = Self::parse_json(
-                Self::ensure_success(response)
-                    .await
-                    .context("Failed to look up the issues to delete")?,
-                "Failed to parse JIRA search response",
-            )
-            .await?;
-            if page.issues.len() >= chunk.len() {
-                continue;
-            }
-            let found: HashSet<String> = page
-                .issues
-                .iter()
-                .flat_map(|i| [i.key.to_ascii_uppercase(), i.id.clone()])
-                .collect();
-            for key in chunk
-                .iter()
-                .filter(|k| !found.contains(&k.to_ascii_uppercase()))
-            {
-                match self.get_issue_id(key).await {
-                    Ok(_) => {}
-                    Err(err) if is_missing(&err) => missing.push(key.clone()),
-                    Err(err) => {
-                        return Err(err.context(format!("Failed to look up issue {key} to delete")))
-                    }
-                }
-            }
-        }
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let one = missing.len() == 1;
-        bail!(
-            "{} {} not exist, or you cannot see {}, so nothing was deleted",
-            describe_keys(&missing),
-            if one { "does" } else { "do" },
-            if one { "it" } else { "them" }
-        )
-    }
-
     /// Lists the keys of the sub-tasks of `selected` (keys or IDs) that a bulk
-    /// delete of them would also delete, with one JQL search per 100 issues,
-    /// following its pages.
+    /// delete of them would also delete, for its prompt and dry run.
     ///
-    /// The search is `parent in (…) AND issuetype in subTaskIssueTypes()
-    /// ORDER BY key`:
-    /// `parent` also covers an epic's child issues, which a delete leaves in
-    /// place. Sub-tasks that are themselves in `selected` (by key in any case,
-    /// or by ID) are left out, so they are not counted twice. Jira ignores a
-    /// selected key that names no issue, and a sub-task the caller cannot
-    /// browse is not found.
+    /// They come from the `subtasks` field of each selected issue, read as it
+    /// is now (`AtlassianClient::read_current_subtasks`): a JQL search reads an
+    /// index that lags behind writes, and misses a sub-task just created
+    /// (rust-works/jiraiya#692). Sub-tasks that are themselves in `selected`
+    /// are left out, so they are not counted twice.
     ///
     /// # Errors
     ///
-    /// When a search request fails, or the results run past the page guard,
-    /// since a count cut short would understate a permanent delete.
+    /// When a read fails, or any of `selected` names no issue the caller can
+    /// see, naming them (rust-works/jiraiya#490): it would be named as if it
+    /// were to go, and its sub-tasks cannot be told.
     pub async fn bulk_delete_subtasks(&self, selected: &[String]) -> Result<Vec<String>> {
         self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
-        let url = format!("{}/rest/api/3/search/jql", self.instance_url());
-        let named: HashSet<String> = selected.iter().map(|k| k.to_ascii_uppercase()).collect();
-        let mut subtasks = Vec::new();
-        for chunk in selected.chunks(SUBTASK_LOOKUP_CHUNK) {
-            let listed = chunk
-                .iter()
-                .map(|k| jql_literal(k))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let jql =
-                format!("parent in ({listed}) AND issuetype in subTaskIssueTypes() ORDER BY key");
-            let mut token: Option<String> = None;
-            for _ in 0..MAX_PAGES {
-                let mut body = serde_json::json!({
-                    "jql": jql,
-                    "maxResults": SUBTASK_LOOKUP_CHUNK,
-                    "fields": ["key"],
-                });
-                if let Some(token) = &token {
-                    body["nextPageToken"] = serde_json::Value::String(token.clone());
-                }
-                let response = self
-                    .post_json(&url, &body)
-                    .await
-                    .context("Failed to look up the issues' sub-tasks")?;
-                let page: SubtaskSearchRaw = Self::parse_json(
-                    Self::ensure_success(response)
-                        .await
-                        .context("Failed to look up the issues' sub-tasks")?,
-                    "Failed to parse JIRA search response",
-                )
-                .await?;
-                let count = page.issues.len();
-                subtasks.extend(
-                    page.issues
-                        .into_iter()
-                        .filter(|i| {
-                            !named.contains(&i.key.to_ascii_uppercase()) && !named.contains(&i.id)
-                        })
-                        .map(|i| i.key),
-                );
-                token = page.next_page_token.filter(|_| count > 0);
-                if token.is_none() {
-                    break;
-                }
-            }
-            if token.is_some() {
-                bail!(
-                    "The issues have more sub-tasks than jiraiya reads ({MAX_PAGES} pages); \
-                     delete fewer issues at once"
-                );
-            }
+        let read = self
+            .read_current_subtasks(selected, &[])
+            .await
+            .context("Failed to look up the issues' sub-tasks")?;
+        if !read.missing.is_empty() {
+            let one = read.missing.len() == 1;
+            bail!(
+                "{} {} not exist, or you cannot see {}, so nothing was deleted",
+                describe_keys(&read.missing),
+                if one { "does" } else { "do" },
+                if one { "it" } else { "them" }
+            );
         }
-        Ok(subtasks)
+        Ok(read
+            .issues
+            .into_iter()
+            .flat_map(|(_, subtasks)| subtasks)
+            .map(|s| s.key)
+            .collect())
     }
 
     /// Fetches a bulk task's progress, `GET /rest/api/3/bulk/queue/{taskId}`.
@@ -1645,6 +1514,7 @@ pub async fn run_bulk_create(
 mod tests {
     use super::*;
     use crate::atlassian::interrupt::test_support::{cancelled, CancelOnRequest};
+    use crate::test_support::{issue_with_subtasks, mount_delete_read};
     use tokio_util::sync::CancellationToken;
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2627,64 +2497,40 @@ mod tests {
         );
     }
 
+    /// Fails the test if any search is sent.
+    async fn refuse_searches(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+
+    /// rust-works/jiraiya#692: the sub-tasks are read from the selected issues
+    /// themselves, 100 a request, since a search misses one just created.
     #[tokio::test]
-    async fn bulk_delete_subtasks_searches_each_chunk_and_follows_pages() {
+    async fn bulk_delete_subtasks_reads_each_chunk_of_selected_issues() {
         let server = MockServer::start().await;
         let selected: Vec<String> = (1..=101).map(|n| format!("P-{n}")).collect();
-        let first_chunk = selected[..100]
+        let refs: Vec<&str> = selected.iter().map(String::as_str).collect();
+        let first: Vec<serde_json::Value> = refs[..100]
             .iter()
-            .map(|k| format!("\"{k}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let first_jql =
-            format!("parent in ({first_chunk}) AND issuetype in subTaskIssueTypes() ORDER BY key");
-        Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .and(body_json(serde_json::json!({
-                "jql": first_jql,
-                "maxResults": 100,
-                "fields": ["key"],
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "issues": [
-                    {"id": "201", "key": "P-200"},
-                    // In the selection by key, in another case: not counted.
-                    {"id": "202", "key": "p-2"},
-                ],
-                "nextPageToken": "t2",
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .and(body_json(serde_json::json!({
-                "jql": first_jql,
-                "maxResults": 100,
-                "fields": ["key"],
-                "nextPageToken": "t2",
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "issues": [{"id": "203", "key": "P-201"}],
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .and(body_json(serde_json::json!({
-                "jql": "parent in (\"P-101\") AND issuetype in subTaskIssueTypes() ORDER BY key",
-                "maxResults": 100,
-                "fields": ["key"],
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                // A cursor with an empty page ends the search.
-                "issues": [],
-                "nextPageToken": "t9",
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
+            .map(|key| match *key {
+                // P-2 is in the selection too, and its sub-tasks field here
+                // names it in another case: not counted.
+                "P-1" => issue_with_subtasks(key, key, &[("201", "P-200"), ("x", "p-2")]),
+                key => issue_with_subtasks(key, key, &[]),
+            })
+            .collect();
+        mount_delete_read(&server, &refs[..100], first).await;
+        mount_delete_read(
+            &server,
+            &refs[100..],
+            vec![issue_with_subtasks("101", "P-101", &[("202", "P-201")])],
+        )
+        .await;
+        refuse_searches(&server).await;
         let found = mock_client(&server.uri())
             .bulk_delete_subtasks(&selected)
             .await
@@ -2692,56 +2538,75 @@ mod tests {
         assert_eq!(found, keys(&["P-200", "P-201"]));
     }
 
+    /// A sub-task that is selected itself is not counted again, whether the
+    /// selection names it by ID or by a key it had before it moved.
     #[tokio::test]
-    async fn bulk_delete_subtasks_leaves_out_a_subtask_selected_by_id() {
+    async fn bulk_delete_subtasks_leaves_out_a_subtask_selected_by_id_or_former_key() {
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "issues": [
-                    {"id": "10001", "key": "P-2"},
-                    {"id": "10002", "key": "P-3"},
-                ],
-            })))
+        let selected = ["P-1", "10002", "OLD-3"];
+        mount_delete_read(
+            &server,
+            &selected,
+            vec![
+                issue_with_subtasks(
+                    "10001",
+                    "P-1",
+                    &[("10002", "P-2"), ("10003", "NEW-3"), ("10004", "P-4")],
+                ),
+                issue_with_subtasks("10002", "P-2", &[]),
+                issue_with_subtasks("10003", "NEW-3", &[]),
+            ],
+        )
+        .await;
+        // No issue came back as OLD-3, so it is read on its own.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/OLD-3"))
+            .and(query_param("fields", "subtasks"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_with_subtasks(
+                    "10003",
+                    "NEW-3",
+                    &[],
+                )),
+            )
             .expect(1)
             .mount(&server)
             .await;
         let found = mock_client(&server.uri())
-            .bulk_delete_subtasks(&keys(&["P-1", "10001"]))
+            .bulk_delete_subtasks(&keys(&selected))
             .await
             .unwrap();
-        assert_eq!(found, keys(&["P-3"]));
+        assert_eq!(found, keys(&["P-4"]));
     }
 
+    /// rust-works/jiraiya#490: every selected key that names no issue is
+    /// refused, named.
     #[tokio::test]
-    async fn bulk_delete_subtasks_refuses_a_count_the_page_guard_cut_short() {
+    async fn bulk_delete_subtasks_refuses_every_issue_it_cannot_read() {
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "issues": [{"id": "1", "key": "P-2"}],
-                "nextPageToken": "again",
-            })))
-            .expect(u64::try_from(MAX_PAGES).unwrap())
-            .mount(&server)
-            .await;
+        let selected = ["P-1", "P-404", "Q-404"];
+        mount_delete_read(
+            &server,
+            &selected,
+            vec![issue_with_subtasks("10001", "P-1", &[("10002", "P-2")])],
+        )
+        .await;
         let err = mock_client(&server.uri())
-            .bulk_delete_subtasks(&keys(&["P-1"]))
+            .bulk_delete_subtasks(&keys(&selected))
             .await
             .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("more sub-tasks than jiraiya reads"),
-            "{err}"
+        assert_eq!(
+            err.to_string(),
+            "P-404, Q-404 do not exist, or you cannot see them, so nothing was deleted"
         );
     }
 
     #[tokio::test]
-    async fn bulk_delete_subtasks_propagates_a_failed_search() {
+    async fn bulk_delete_subtasks_propagates_a_failed_read() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
-            .respond_with(ResponseTemplate::new(400).set_body_string("bad query"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
             .mount(&server)
             .await;
         let err = mock_client(&server.uri())
@@ -2754,6 +2619,44 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("400"), "{err}");
+
+        // So is a failed read of a key asked for on its own: only a 404
+        // says the issue is not there.
+        let server = MockServer::start().await;
+        mount_delete_read(&server, &["P-1"], vec![]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-1"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let err = mock_client(&server.uri())
+            .bulk_delete_subtasks(&keys(&["P-1"]))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to read issue P-1"),
+            "{err:#}"
+        );
+    }
+
+    /// A `subtasks` field that cannot be read is an error, not a count of none.
+    #[tokio::test]
+    async fn bulk_delete_subtasks_refuses_a_subtasks_field_it_cannot_parse() {
+        let server = MockServer::start().await;
+        mount_delete_read(
+            &server,
+            &["P-1"],
+            vec![serde_json::json!({"id": "1", "key": "P-1", "fields": {"subtasks": "many"}})],
+        )
+        .await;
+        let err = mock_client(&server.uri())
+            .bulk_delete_subtasks(&keys(&["P-1"]))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to parse the subtasks of issue P-1"),
+            "{err:#}"
+        );
     }
 
     // ── cancelled bulk create (rust-works/jiraiya#582) ─────────────────────
