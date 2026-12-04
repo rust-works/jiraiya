@@ -4294,6 +4294,7 @@ impl ConfluenceApi {
         let live_doc = page.is_live_doc();
         let now = VersionRestore {
             title: page.title,
+            live_doc,
             unchecked,
             current_body: adf_text(page.body),
             ..restore.clone()
@@ -4354,9 +4355,11 @@ impl ConfluenceApi {
             (None, None)
         };
 
+        let live_doc = page.is_live_doc();
         Ok(VersionRestore {
             content_type,
             page_id: id.to_string(),
+            live_doc,
             title: page.title,
             restored_title,
             current_version,

@@ -168,6 +168,10 @@ pub enum ConfluenceSubcommands {
     /// restored one, so a `--version` restore of a page whose draft differs
     /// from it, and may hold unpublished changes, is refused the same way
     /// unless `--overwrite-editor-draft` is given.
+    ///
+    /// A `--version` restore of a live doc warns: it replaces what is being
+    /// typed in the doc at once, and the draft check does not see typed text
+    /// until the editor has saved it.
     Restore(restore::RestoreCommand),
     /// Moves or reparents a Confluence page or folder (mirrors the `confluence_move` MCP tool).
     ///

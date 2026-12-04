@@ -222,7 +222,8 @@ edits by itself. Wait about half a minute, read it again and redo the change on
 that reading, as those edits leave the version number as it was, and a document
 read before them is refused for its `digest` (see
 [live docs](specs/jfm.md#live-docs)). If it is still refused, the draft may only
-be out of date.
+be out of date. Overriding the refusal sooner can lose the edits for good (see
+[changes while a live doc is edited](specs/jfm.md#changes-while-a-live-doc-is-edited)).
 
 When the draft holds nothing worth keeping, as after
 `confluence restore --version --restore-title`, which leaves the old title in
@@ -242,6 +243,10 @@ something other than the page:
 - after a write that published a change already pending in the editor, that
   change twice;
 - after a write or restore while edits were pending, the page without them.
+
+In a [live doc](specs/jfm.md#live-docs), which publishes by itself, text that a
+`restore --version` or an overridden change removed before it was published is in
+no version, so `confluence history` cannot bring it back.
 
 Publishing from the editor then publishes what it shows. Compare it with the
 page (`confluence read`) and fix it before publishing. jiraiya cannot publish

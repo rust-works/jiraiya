@@ -2945,6 +2945,7 @@ mod tests {
             version: 2,
             unchecked: None,
             current_body: current,
+            live_doc: false,
             request: ConfluenceVersionRestoreRequest {
                 operation_key: "restore",
                 params: ConfluenceVersionRestoreParams {
