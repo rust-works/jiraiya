@@ -11126,5 +11126,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(texts(&link), ["status: ok\n"]);
+
+        // The read of the sprint that comes before its update.
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/sprint/99"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": 99, "name": "S", "state": "active"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/sprint/99"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let update = tools
+            .jira_sprint_update(given(serde_json::json!({"sprint_id": 99, "name": "T"})))
+            .await
+            .unwrap();
+        assert_eq!(texts(&update), ["status: ok\n"]);
     }
 }
