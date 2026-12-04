@@ -600,6 +600,12 @@ async fn plan_issue(
     };
 
     keep_copyable_fields(&mut issue, &editable);
+    // The copied description is the document's body, which a field may not
+    // set as well. The sub-tasks' documents cannot be edited, and one field is
+    // for all of them, those with a description and those without.
+    if !is_top && sets_field(&options.subtask_fields, "description") {
+        issue.description_adf = None;
+    }
     if !project.eq_ignore_ascii_case(&own_project) {
         give_by_name_alone(&mut issue);
     }
@@ -651,6 +657,13 @@ async fn plan_issue(
         links,
         attachments,
     })
+}
+
+/// Whether one of `set_fields` names the field `name`, in any case.
+fn sets_field(set_fields: &[(String, serde_norway::Value)], name: &str) -> bool {
+    set_fields
+        .iter()
+        .any(|(given, _)| given.eq_ignore_ascii_case(name))
 }
 
 /// The names of the fields `set_fields` clears: those given null, or text
@@ -3180,6 +3193,60 @@ mod tests {
         assert_eq!(creates[0]["fields"]["customfield_100"], Value::Null);
         assert_eq!(creates[1]["fields"]["customfield_100"], json!(8));
         assert_eq!(creates[1]["fields"]["parent"], json!({"key": "PROJ-10"}));
+    }
+
+    #[tokio::test]
+    async fn a_subtask_field_gives_the_description_in_place_of_the_copied_one() {
+        let server = MockServer::start().await;
+        mount_issue(
+            &server,
+            "PROJ-1",
+            json!({
+                "summary": "Top", "issuetype": {"name": "Task"}, "description": adf("Mine"),
+                "subtasks": [{"key": "PROJ-2"}, {"key": "PROJ-3"}]
+            }),
+            json!({}),
+        )
+        .await;
+        for (key, description) in [("PROJ-2", adf("Theirs")), ("PROJ-3", Value::Null)] {
+            mount_issue(
+                &server,
+                key,
+                json!({
+                    "summary": key, "issuetype": {"name": "Sub-task"},
+                    "description": description
+                }),
+                json!({}),
+            )
+            .await;
+        }
+        mount_screens(
+            &server,
+            "PROJ",
+            &[
+                ("Task", "10001", task_screen()),
+                ("Sub-task", "10002", subtask_screen()),
+            ],
+        )
+        .await;
+        let options = CloneOptions {
+            with_subtasks: true,
+            subtask_fields: vec![("Description".to_string(), "Given".into())],
+            ..CloneOptions::default()
+        };
+
+        let plan = plan_clone(&client(&server), "PROJ-1", &options)
+            .await
+            .unwrap();
+
+        let preview: Value = serde_norway::from_str(&plan.dry_run_yaml().unwrap()).unwrap();
+        let text = |n: usize| {
+            preview["clones"][n]["create"]["body"]["fields"]["description"]["content"][0]["content"]
+                [0]["text"]
+                .clone()
+        };
+        assert_eq!([text(0), text(1), text(2)], ["Mine", "Given", "Given"]);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     }
 
     #[tokio::test]

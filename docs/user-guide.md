@@ -926,8 +926,9 @@ the like) are not copied and not reported.
   says so; where there are several, the clone is refused until
   `--subtask-type` names one, which then applies to every sub-task's clone.
   `--subtask-field NAME=VALUE` sets a field on each sub-task's clone, over the
-  copied value, as `--set-field` does on the clone; it cannot set the parent,
-  project or type. `--with-links` and `--with-attachments` apply to the
+  copied value, as `--set-field` does on the clone, except that a description
+  given this way replaces the copied ones; it cannot set the parent, project or
+  type. `--with-links` and `--with-attachments` apply to the
   sub-tasks too; `--summary`, `--type` and `--set-field` do not, but a field
   `--set-field` clears is left out of them too (unless `--subtask-field` gives
   it).

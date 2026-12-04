@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::custom_fields::parse_set_fields;
+use crate::atlassian::custom_fields::{parse_field_args, parse_set_fields};
 use crate::atlassian::jira_clone::{plan_clone, run_clone, CloneOptions};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
@@ -91,9 +91,10 @@ pub struct CloneCommand {
     #[arg(long = "subtask-type", value_name = "TYPE", requires = "with_subtasks")]
     pub subtask_type: Option<String>,
 
-    /// Set a field on each sub-task's clone, over the copied value, as
-    /// --set-field does on the clone. Repeatable. An empty VALUE clears the
-    /// field. The parent, project and type cannot be set this way.
+    /// Set a field on each sub-task's clone, over the copied value (the
+    /// description too), as --set-field does on the clone. Repeatable. An
+    /// empty VALUE clears the field. The parent, project and type cannot be
+    /// set this way.
     #[arg(
         long = "subtask-field",
         value_name = "NAME=VALUE",
@@ -137,7 +138,7 @@ impl CloneCommand {
             set_fields: parse_set_fields(&self.set_fields)?.into_iter().collect(),
             with_subtasks: self.with_subtasks,
             subtask_type: self.subtask_type.clone(),
-            subtask_fields: parse_set_fields(&self.subtask_fields)?
+            subtask_fields: parse_field_args("--subtask-field", &self.subtask_fields)?
                 .into_iter()
                 .collect(),
             with_links: self.with_links,
@@ -257,8 +258,11 @@ mod tests {
         );
         assert!(parse(&["PROJ-1", "--subtask-type", "Sub-task"]).is_err());
         assert!(parse(&["PROJ-1", "--subtask-field", "Team=Red"]).is_err());
-        let cmd = parse(&["PROJ-1", "--with-subtasks", "--subtask-field", "Team"]).unwrap();
-        assert!(cmd.options().is_err());
+        let cmd = parse(&["PROJ-1", "--with-subtasks", "--subtask-field", "=x"]).unwrap();
+        assert_eq!(
+            cmd.options().unwrap_err().to_string(),
+            "--subtask-field requires a non-empty name before '='"
+        );
     }
 
     #[test]
@@ -270,6 +274,23 @@ mod tests {
     fn a_set_field_without_a_name_is_refused() {
         let cmd = parse(&["PROJ-1", "--set-field", "no equals sign"]).unwrap();
         assert!(cmd.options().is_err());
+    }
+
+    #[test]
+    fn a_subtask_field_name_given_twice_is_refused() {
+        let args = [
+            "PROJ-1",
+            "--with-subtasks",
+            "--subtask-field",
+            "Team=A",
+            "--subtask-field",
+            "Team=B",
+        ];
+        let err = parse(&args).unwrap().options().unwrap_err().to_string();
+        assert!(
+            err.contains("--subtask-field gives `Team` more than once"),
+            "{err}"
+        );
     }
 
     #[test]
