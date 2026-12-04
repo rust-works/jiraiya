@@ -85,7 +85,7 @@ impl ConfluenceApi {
     /// Sends the v1 `DELETE` requests of `removal` for content `id`, which
     /// `what` names in errors, in order. Only a purge follows another
     /// request, the move to the trash, so its failure says the content was
-    /// left in the trash. A cancelled call sends no purge after that move
+    /// left in the trash. A cancelled call sends no purge
     /// ([`ensure_removal_not_stopped`]).
     pub(in crate::atlassian::confluence_api) async fn v1_remove(
         &self,
@@ -319,6 +319,53 @@ mod tests {
             sent(&server).await,
             ["DELETE /confluence/rest/api/content/att7"]
         );
+    }
+
+    /// rust-works/jiraiya#661: content already in the trash is purged with
+    /// one request, which a call cancelled while it reads the content does not
+    /// send.
+    #[tokio::test]
+    async fn a_removal_cancelled_while_reading_does_not_purge_trashed_content() {
+        for (id, type_name, what) in [
+            ("12345", "page", "Page"),
+            ("777", "blogpost", "Blog post"),
+            ("att7", "attachment", "Attachment"),
+        ] {
+            let server = MockServer::start().await;
+            let token = CancellationToken::new();
+            Mock::given(method("GET"))
+                .and(path(format!("{CONTEXT}/rest/api/content/{id}")))
+                .respond_with(CancelOnRequest {
+                    token: token.clone(),
+                    response: ResponseTemplate::new(200).set_body_json(
+                        json!({"id": id, "type": type_name, "status": "trashed", "title": "t"}),
+                    ),
+                })
+                .mount(&server)
+                .await;
+            deletes(&server, 204).await;
+            let api = pat(&server);
+
+            let removal = async {
+                match what {
+                    "Page" => api.delete_page(id, true).await,
+                    "Blog post" => api.delete_blog_post(id, true).await,
+                    _ => api.delete_attachment(id, true).await,
+                }
+            };
+            let error = interrupt::scope(token, removal).await.unwrap_err();
+
+            assert_eq!(
+                error.downcast::<Cancelled>().unwrap().0,
+                format!(
+                    "{NOTHING_SUBMITTED}: {what} {id} was not purged and is still in the trash"
+                )
+            );
+            assert_eq!(
+                sent(&server).await,
+                [format!("GET {CONTEXT}/rest/api/content/{id}?status=any")]
+            );
+        }
     }
 
     #[tokio::test]

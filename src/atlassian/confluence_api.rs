@@ -815,12 +815,17 @@ fn is_current(status: Option<&str>) -> bool {
 }
 
 /// Called before request `index` of `removal` of content `id`, which `what`
-/// names: fails with [`Cancelled`] rather than send it, when `removal` is a
-/// move to the trash and then a purge and a stop is requested
-/// ([`interrupt::requested`]). After the move, the content is left in the
-/// trash, from which it can still be restored (rust-works/jiraiya#625); the
-/// error says so, with the `parent` it had (see [`former_parent_note`]). A
-/// removal of one request is sent, as other changes of one request are.
+/// names: fails with [`Cancelled`] rather than send it, when a stop is
+/// requested ([`interrupt::requested`]) and `removal` ends in deleting the
+/// content permanently.
+///
+/// A move to the trash and then a purge sends neither request once the stop is
+/// requested. After the move, the content is left in the trash, from which it
+/// can still be restored (rust-works/jiraiya#625); the error says so, with the
+/// `parent` it had (see [`former_parent_note`]). A purge of trashed content and
+/// the discard of a draft are one request each, but are not sent either, since
+/// nothing brings the content back (rust-works/jiraiya#661). A move to the
+/// trash alone is sent, as other changes of one request are.
 fn ensure_removal_not_stopped(
     removal: ContentRemoval,
     index: usize,
@@ -828,20 +833,28 @@ fn ensure_removal_not_stopped(
     id: &str,
     parent: Option<&ContentParent>,
 ) -> Result<()> {
-    if removal != ContentRemoval::TrashThenPurge || !interrupt::requested() {
+    if removal == ContentRemoval::Trash || !interrupt::requested() {
         return Ok(());
     }
-    if index == 0 {
-        return Err(Cancelled(NOTHING_SUBMITTED.to_string()).into());
-    }
-    let note = former_parent_note(ContentRemoval::Trash, parent)
-        .map(|note| format!(". {note}"))
-        .unwrap_or_default();
-    Err(Cancelled(format!(
-        "The request was cancelled, so jiraiya sent no further request: {what} {id} was moved \
-         to the trash and not purged{note}"
-    ))
-    .into())
+    let detail = match removal {
+        ContentRemoval::Purge => {
+            format!("{NOTHING_SUBMITTED}: {what} {id} was not purged and is still in the trash")
+        }
+        ContentRemoval::Discard => {
+            format!("{NOTHING_SUBMITTED}: {what} {id} was not discarded and is still a draft")
+        }
+        ContentRemoval::TrashThenPurge if index > 0 => {
+            let note = former_parent_note(ContentRemoval::Trash, parent)
+                .map(|note| format!(". {note}"))
+                .unwrap_or_default();
+            format!(
+                "The request was cancelled, so jiraiya sent no further request: {what} {id} was \
+                 moved to the trash and not purged{note}"
+            )
+        }
+        ContentRemoval::Trash | ContentRemoval::TrashThenPurge => NOTHING_SUBMITTED.to_string(),
+    };
+    Err(Cancelled(detail).into())
 }
 
 /// An empty ADF document, as a request body.
@@ -3641,8 +3654,8 @@ impl ConfluenceApi {
     /// request, the move to the trash, so its failure says the item was left
     /// in the trash, and names the `parent` the plan read (see
     /// [`former_parent_note`]). A cancelled call ([`interrupt::requested`])
-    /// sends no purge after the move to the trash, and fails with
-    /// [`Cancelled`].
+    /// sends no purge or discard, and fails with [`Cancelled`] (see
+    /// [`ensure_removal_not_stopped`]).
     pub async fn send_removal(
         &self,
         content_type: ConfluenceContentType,
@@ -6097,9 +6110,11 @@ impl ConfluenceApi {
     ///
     /// It is read first, and deleted as its status allows: with `purge`, one
     /// not yet in the trash is moved there and then purged. One already there
-    /// is refused without `purge`, with no `DELETE` sent. A failed purge after the move says the attachment was
-    /// left in the trash. A cancelled call ([`interrupt::requested`]) sends no
-    /// purge after the move, and fails with [`Cancelled`].
+    /// is refused without `purge`, with no `DELETE` sent. A failed purge after
+    /// the move says the attachment was left in the trash. A cancelled call
+    /// ([`interrupt::requested`]) sends no purge, and fails with
+    /// [`Cancelled`]: neither the purge after a move (rust-works/jiraiya#625)
+    /// nor that of one already in the trash (rust-works/jiraiya#661).
     pub async fn delete_attachment(&self, attachment_id: &str, purge: bool) -> Result<()> {
         let removal = self.plan_attachment_removal(attachment_id, purge).await?;
         self.send_attachment_removal(attachment_id, removal).await
@@ -10272,21 +10287,63 @@ mod tests {
         assert_eq!(deletes(&server).await, [""]);
     }
 
-    /// A removal of one request is sent, as other changes of one request are
+    /// A move to the trash alone is sent, as other changes of one request are
     /// (rust-works/jiraiya#625).
     #[tokio::test]
-    async fn a_cancelled_removal_of_one_request_is_still_sent() {
+    async fn a_cancelled_move_to_the_trash_is_still_sent() {
         use crate::atlassian::interrupt::{self, test_support::cancelled};
 
-        for (removal, query) in [
-            (ContentRemoval::Trash, ""),
-            (ContentRemoval::Purge, "purge=true"),
-            (ContentRemoval::Discard, "draft=true"),
+        let (server, api) = delete_site("12345", "current").await;
+        let sent = api.send_removal(
+            ConfluenceContentType::Page,
+            "12345",
+            ContentRemoval::Trash,
+            None,
+        );
+        interrupt::scope(cancelled(), sent).await.unwrap();
+        assert_eq!(deletes(&server).await, [""]);
+    }
+
+    /// rust-works/jiraiya#661: a purge or discard is one request, but nothing
+    /// brings the content back, so a cancelled one is not sent.
+    #[tokio::test]
+    async fn a_cancelled_purge_or_discard_is_not_sent() {
+        use crate::atlassian::interrupt::{self, test_support::cancelled, Cancelled};
+
+        for (content_type, removal, expected) in [
+            (
+                ConfluenceContentType::Page,
+                ContentRemoval::Purge,
+                "Page 12345 was not purged and is still in the trash",
+            ),
+            (
+                ConfluenceContentType::BlogPost,
+                ContentRemoval::Purge,
+                "Blog post 12345 was not purged and is still in the trash",
+            ),
+            (
+                ConfluenceContentType::Page,
+                ContentRemoval::Discard,
+                "Page 12345 was not discarded and is still a draft",
+            ),
+            (
+                ConfluenceContentType::BlogPost,
+                ContentRemoval::Discard,
+                "Blog post 12345 was not discarded and is still a draft",
+            ),
         ] {
-            let (server, api) = delete_site("12345", "current").await;
-            let sent = api.send_removal(ConfluenceContentType::Page, "12345", removal, None);
-            interrupt::scope(cancelled(), sent).await.unwrap();
-            assert_eq!(deletes(&server).await, [query]);
+            let server = wiremock::MockServer::start().await;
+            let api =
+                ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+            let sent = api.send_removal(content_type, "12345", removal, None);
+
+            let error = interrupt::scope(cancelled(), sent).await.unwrap_err();
+
+            assert_eq!(
+                error.downcast::<Cancelled>().unwrap().0,
+                format!("The request was cancelled before anything was submitted: {expected}")
+            );
+            assert!(requests_of(&server).await.is_empty(), "{expected}");
         }
     }
 
@@ -17692,6 +17749,32 @@ mod tests {
         assert_eq!(
             crate::test_support::writes_sent(&server).await,
             ["DELETE /wiki/api/v2/attachments/att-1"]
+        );
+    }
+
+    /// rust-works/jiraiya#661: the purge of an attachment already in the
+    /// trash is one request, but a cancelled one is not sent.
+    #[tokio::test]
+    async fn a_cancelled_purge_of_a_trashed_attachment_is_not_sent() {
+        use crate::atlassian::interrupt::{self, test_support::cancelled, Cancelled};
+
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_in(&server, "trashed").await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+
+        let error = interrupt::scope(cancelled(), api.delete_attachment("att-1", true))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.downcast::<Cancelled>().unwrap().0,
+            "The request was cancelled before anything was submitted: Attachment att-1 was not \
+             purged and is still in the trash"
+        );
+        assert_eq!(
+            requests_of(&server).await,
+            ["GET /wiki/api/v2/attachments/att-1"]
         );
     }
 
