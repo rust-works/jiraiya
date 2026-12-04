@@ -48,7 +48,8 @@ the data holds (see below), with these differences in the values:
   comment, a create field's allowed values, a date), `csv` and `plain` carry all
   of it, with timestamps as the site sends them. Attachment sizes are in bytes.
 - A missing value is an empty field, where the table shows `-`. A mark such as
-  `DEFAULT`, `SUBTASK` or `FAV` is `yes` or `no`.
+  `DEFAULT`, `SUBTASK` or `FAV` is `yes` or `no` (`DEFAULT` is empty where the
+  site does not mark one).
 - Lines that are not rows (the next page's cursor, "showing N of M", vote and
   watcher counts) go to stderr, so stdout holds only data.
 - A note the table adds to a value, such as `[folder]`, `(disabled)` or
@@ -60,7 +61,9 @@ when the table leaves them out: `DEFAULT` (priorities and resolutions on Server
 and Data Center), `PARENT` (field options) and `VISIBLE TO` (worklogs).
 Confluence search has `EXCERPT` too, which the table shows under each result.
 What a command is asked for does change the columns: `--fields` adds one for each
-field.
+field. Such a column is headed by the field's name where a result has the field,
+and otherwise by what you typed, so give `--fields` names, not IDs, to read it by
+its header.
 
 **`csv`** follows [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180): a header
 row, lines ending in CRLF, and double quotes (with quotes inside doubled) around

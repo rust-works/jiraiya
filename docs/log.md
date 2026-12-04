@@ -97,14 +97,14 @@ jiraiya log prune [OPTIONS]    # trim the log; see Bounding growth
 
 | Flag                                 | Effect                                                                                                                  |
 |--------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
-| `-o, --output <oneline\|json\|full>` | `oneline` (default), `json` (NDJSON, byte-identical to the file, so it composes with `jq`), or `full` (a pretty block). |
+| `-o, --output <oneline\|json\|full>` | `oneline` (default), `json` (NDJSON, so it composes with `jq`), or `full` (a pretty block).                            |
 | `-n, --limit <N>`                    | Show at most the N most recent matching records.                                                                        |
 | `-f, --follow`                       | Tail the log, printing new matching records as they arrive.                                                             |
 
 Printed on a terminal, `json` and `full` write DEL, C1 and bidirectional
 characters as `\u` escapes, which is the same JSON, so the terminal does not act
-on text a record holds. `json` is byte-identical to the file only into a pipe or
-a file.
+on text a record holds. Into a pipe or a file, `json` is byte-identical to the
+log file.
 
 The same search is available to MCP clients as the `log_search` tool, without
 `--follow`.

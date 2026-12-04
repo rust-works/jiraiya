@@ -116,8 +116,8 @@ pub(crate) fn json(json: &str) -> String {
 /// standard output, where every command writes it, is one.
 ///
 /// A unit test reads what a command writes from a buffer, whatever its own
-/// standard output is, so there it never is. `structured_terminal_test` runs
-/// the binary against a terminal.
+/// standard output is, so there it never is. `document_terminal_test` runs the
+/// binary against a terminal.
 pub(crate) fn shows_data() -> bool {
     !cfg!(test) && std::io::stdout().is_terminal()
 }

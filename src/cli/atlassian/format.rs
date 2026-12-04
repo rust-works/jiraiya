@@ -15,7 +15,8 @@
 //! The columns of `csv` and `plain` do not depend on the data that comes back,
 //! so that a position or a header can be relied on (rust-works/jiraiya#562). A
 //! column the data may leave empty is added all the same, and left out of
-//! `table` alone ([`Column::when_filled`]).
+//! `table` alone ([`Column::when_filled`]). Some headers do follow the site or
+//! the results, such as that of a `--fields` column.
 //!
 //! Most of what they show comes from other users of the site, so none of the
 //! three passes a control character to a terminal
