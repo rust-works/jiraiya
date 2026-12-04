@@ -2031,7 +2031,9 @@ another page holds them (`id=UUID collection=contentId-…`): a new page has no
 attachments, so none of them would show. To link to the attachments where they
 are, create the page without the media and add them with `write`. To give the new
 page copies, create it with `--unlink-media` and upload to it a file of the same
-name as each (the names must differ from each other):
+name as each (the names must differ from each other; where a downloaded file is
+named otherwise, as [on Windows](#attachment-file-names-on-windows) it may be,
+give the attachment's name with `--filename`):
 
 ```bash
 jiraiya confluence attachment list 12345678 -o yaml     # the source page: each file_id's name
