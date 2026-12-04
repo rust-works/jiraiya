@@ -1231,11 +1231,17 @@ for an attachment already in the trash unless `purge` is set. The latter sends
 one request for every name given, and its `outcome` says which of them are on
 the content.
 
-When there is nothing to remove, the dry runs of `jira_label_remove`,
-`confluence_label_remove` (none of the labels is there),
-`confluence_watcher_remove` (no such watch) and `confluence_restriction_revoke`
-(no such restriction) return `changed: false` with an `outcome` that says so
-instead of a request.
+On Server and Data Center, the paths in the dry runs of Confluence deletes and
+removals include any context path the instance URL has.
+
+When there is nothing to remove, the dry runs of `jira_label_remove` (the issue
+has none of the labels) and `confluence_watcher_remove` (no such watch) return
+`changed: false` with an `outcome` that says so instead of a request.
+Confluence answers the removal of a label or a restriction that is not there
+with an error, so the dry run of `confluence_restriction_revoke` fails for a
+restriction that is not in place, and that of `confluence_label_remove` fails
+when the content has none of the labels. When it has only some, the `outcome`
+says that the call would remove those and report a failure for the rest.
 
 The dry runs of `jira_link_remove` and `jira_link_remote_delete` read the link
 and add an `outcome` that names it
