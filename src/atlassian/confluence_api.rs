@@ -16230,6 +16230,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_later_label_batch_says_how_many_were_sent() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let labels: Vec<String> = (1..=25).map(|n| format!("l{n}")).collect();
+
+        let err = ConfluenceApi::new(client)
+            .add_labels("12345", &labels)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Failed to add labels after the first 20 were sent"
+        );
+    }
+
+    #[test]
+    fn each_sent_removal_says_what_became_of_the_content() {
+        for (removal, report) in [
+            (ContentRemoval::Trash, "Moved page 1 to the trash from here"),
+            (
+                ContentRemoval::TrashThenPurge,
+                "Moved page 1 to the trash from here, then purged it (deleted permanently)",
+            ),
+            (
+                ContentRemoval::Purge,
+                "Purged page 1 from the trash from here (deleted permanently)",
+            ),
+            (ContentRemoval::Discard, "Discarded page 1 from here"),
+        ] {
+            assert_eq!(removal.done("page 1", " from here"), report);
+        }
+    }
+
+    #[tokio::test]
     async fn an_add_already_cancelled_sends_nothing() {
         use crate::atlassian::interrupt::{self, test_support::cancelled, Cancelled};
 
