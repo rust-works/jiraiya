@@ -3623,6 +3623,43 @@ async fn mcp_binary_refuses_a_selection_variable_it_would_not_read() -> Result<(
     Ok(())
 }
 
+/// rust-works/jiraiya#601: a tool selection outside the `mcp` section of a
+/// `settings.json` that loads stops the server, which names the key.
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_binary_refuses_a_misplaced_selection() -> Result<()> {
+    for (settings, named) in [
+        (
+            r#"{"read_only":true,"env":{"K":"sekrit"}}"#,
+            "settings.json has read_only outside the mcp section",
+        ),
+        (
+            r#"{"MCP":{"read_only":true},"env":{"K":"sekrit"}}"#,
+            "settings.json has a MCP key, which the server does not read",
+        ),
+        (
+            r#"{"profiles":{"p":{"mcp":{"read_only":true},"env":{"K":"sekrit"}}}}"#,
+            "settings.json has profiles.p.mcp.read_only outside the mcp section",
+        ),
+        (
+            r#"{"mcpp":{"read_only":true},"env":{"K":"sekrit"}}"#,
+            "settings.json has mcpp.read_only outside the mcp section",
+        ),
+    ] {
+        assert_mcp_binary_refuses_to_start(
+            settings,
+            |dir| {
+                std::fs::write(dir.join("settings.json"), settings)?;
+                Ok(None)
+            },
+            &[],
+            &[named],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// rust-works/jiraiya#588: with no `settings.json`, the server starts with the
 /// defaults and says nothing about it.
 #[cfg(unix)]
