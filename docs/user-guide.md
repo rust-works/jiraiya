@@ -1945,7 +1945,7 @@ the page first:
 
 - A document whose `version` is no longer current is refused.
   `--ignore-version` overwrites the newer version. `--force` only skips the
-  question. A [live doc](specs/jfm.md#live-docs) is edited without a new
+  question. A [live doc](specs/jfm.md#live-docs) can be edited without a new
   version, so its document also carries a `digest`, refused in the same way once
   the title or body differs.
 - A document that describes another page, site or content type is refused.
@@ -2014,7 +2014,7 @@ What the comparison ignores is listed in
 
 A live doc has no Publish or Update button: Confluence publishes what is typed
 in it by itself, about half a minute after an edit, and the refusal says to wait.
-Then read it again before you write: those edits were seen to leave the version
+Then read it again before you write: those edits can leave the version
 number as it was, so jiraiya compares the title and body instead. A read of a
 live doc records a `digest` of them (keep the line), and a write of that
 document is refused once the live doc says something else; `--ignore-version`
@@ -2022,9 +2022,15 @@ overwrites it. A section read, a question left waiting (`write`, `patch`,
 `restore --version`, `delete --purge`) and an open `edit` are held to what was
 read in the same way; after such a refusal of `edit`, run it again and copy your
 changes into it. Edits published between that last read and the change are still
-replaced, so avoid changing a live doc that someone is editing. See
-[live docs](specs/jfm.md#live-docs), including what is not known about edits
-still on their way.
+replaced, so avoid changing a live doc that someone is editing.
+
+The draft check sees typed text only once the editor has saved it in the draft,
+which can take seconds, or as long as someone keeps typing. A write sent before
+then was merged into the typing, but `restore --version` removed it at once,
+leaving it in no version, so every such restore of a live doc warns. Text
+discarded with `--overwrite-editor-draft` before it was published is in no
+version either: a second write seconds after a first lost it. See
+[changes while a live doc is edited](specs/jfm.md#changes-while-a-live-doc-is-edited).
 
 ### Reading a page as it shows
 
@@ -2152,7 +2158,7 @@ jiraiya jira read PROJ-123 --section "## Steps"
   if the heading line was changed, and a page that has changed since the
   section was read is a version conflict (`--version` names another version to
   edit).
-- A live doc is edited without a new version, so its section read records a
+- A live doc can be edited without a new version, so its section read records a
   `digest` too, and a replace of a section that has changed since is refused.
 - A Jira description has no version, so a Jira section read records a `digest`
   of the section's body, and putting it back is refused if the section has
@@ -2378,7 +2384,7 @@ the question, and its dry run fails with the reason. The status is read again
 after the answer, and if the delete would now do something else, nothing is
 deleted. A permanent delete is held to more, as it cannot be undone: after a `y`
 a purge is refused if the page's version or title has changed (or the body of a
-[live doc](specs/jfm.md#live-docs), which changes without a new version), and a
+[live doc](specs/jfm.md#live-docs), which can change without a new version), and a
 discard if
 the draft's title or body has (a draft stays at version 1 however often it is
 saved, so it is read with its body before the question and again after). A move
@@ -2456,6 +2462,11 @@ publishing from the editor would put it back, and the next write is refused
 until the draft is published or discarded there, or `--overwrite-editor-draft`
 is given. A [live doc](specs/jfm.md#live-docs) has no control for either, and
 its draft was seen to keep that title minutes later, so use the flag there.
+
+Restoring a version of a live doc warns, dry run included, as it replaces what
+is being typed in the doc at once, before any check can see it (see
+[changes while a live doc is edited](specs/jfm.md#changes-while-a-live-doc-is-edited)).
+Make sure nobody is typing in it.
 
 A version whose body lacks the `annotation-id` span of an open inline comment
 that the page has now would detach the comment, as a write that drops the span

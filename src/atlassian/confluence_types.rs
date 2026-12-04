@@ -1824,6 +1824,9 @@ pub struct VersionRestore {
     /// The page's current body (ADF JSON), which the restore replaces; `None`
     /// when Confluence returned none.
     pub(crate) current_body: Option<String>,
+    /// Whether the page is a live doc, whose editor holds typed text that no
+    /// check sees before it is saved (rust-works/jiraiya#680).
+    pub(crate) live_doc: bool,
     /// The request body.
     pub(crate) request: ConfluenceVersionRestoreRequest,
 }

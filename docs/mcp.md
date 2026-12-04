@@ -570,7 +570,12 @@ included, a published page or blog post whose draft differs from it. Ask the
 user to publish or discard the changes in the editor, or, once they agree to
 lose them, set `overwrite_editor_draft: true`; the result then warns. A live doc
 has nothing to publish or discard: wait about half a minute and read it again
-before retrying, as its edits are published without a new version. A read of one
+before retrying, as its edits can be published without a new version. The draft
+does not yet hold what is being typed there: a write sent then was merged into
+the typing, but a `version` restore removed it for good, so such a restore warns
+and the user should confirm that nobody is typing (see
+[changes while a live doc is edited](specs/jfm.md#changes-while-a-live-doc-is-edited)).
+A read of one
 therefore gives a `digest` in its frontmatter (keep it), and
 `confluence_write` and a section replace with
 `confluence_patch` refuse a read whose content the live doc no longer has

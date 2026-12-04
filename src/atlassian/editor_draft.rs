@@ -19,6 +19,12 @@
 //! by itself, and was seen to do so without a new version number. Its refusal
 //! says to wait and to read it again (rust-works/jiraiya#679; see
 //! [`LiveDocDraftDiffers`]).
+//!
+//! The draft of a live doc follows its editor only after a while, and not at
+//! all while someone types without a pause. A write sent then was seen to be
+//! merged into the typing, but a version restore removed it from the editor,
+//! and no version held it. So every restore of a live doc warns
+//! (rust-works/jiraiya#680).
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -112,8 +118,8 @@ impl DraftChange {
             // The document written may be older than the edits it waits for.
             Self::Write => {
                 "Wait, read it again and make the change on that reading: publishing those \
-                 edits leaves the version number as it was, so a document read earlier is out \
-                 of date although its version matches"
+                 edits can leave the version number as it was, so a document read earlier can \
+                 be out of date although its version matches"
             }
             // A restore replaces the body whatever was read before, so what
             // gets published meanwhile is worth a look first.
@@ -123,8 +129,9 @@ impl DraftChange {
         };
         format!(
             "it is a live doc, which has no Publish or Update button, as Confluence publishes \
-             its edits by itself, about half a minute after they are made. {retry}. A draft \
-             that still differs after that may only be out of date, as after a title restore"
+             its edits by itself, about half a minute after they are made, and edits discarded \
+             before that are in no version of it. {retry}. A draft that still differs after \
+             that may only be out of date, as after a title restore"
         )
     }
 
@@ -192,7 +199,9 @@ pub async fn check_write_draft(
 /// A restore without the version's title leaves the draft's title as it is, so
 /// only a draft whose body differs is refused then.
 ///
-/// Returns the warnings to show with the restore.
+/// Returns the warnings to show with the restore. A restore of a live doc
+/// always has one, as what is being typed in its editor is not in the draft yet
+/// and would be lost (rust-works/jiraiya#680).
 pub async fn check_restore_draft(
     api: &ConfluenceApi,
     restore: &VersionRestore,
@@ -212,7 +221,22 @@ pub async fn check_restore_draft(
         body: body.as_ref(),
     };
     let draft = api.editor_draft_of(content_type, id).await;
-    report_draft(&published, draft, DraftChange::of(restore), on_draft)
+    let mut warnings = report_draft(&published, draft, DraftChange::of(restore), on_draft)?;
+    if restore.live_doc {
+        warnings.insert(0, live_doc_restore_warning(published.noun, id));
+    }
+    Ok(warnings)
+}
+
+/// What every restore of an earlier version of the live doc `id` warns of, as
+/// no check can tell whether someone is typing in it.
+fn live_doc_restore_warning(noun: &str, id: &str) -> String {
+    format!(
+        "{noun} {id} is a live doc, and a restore replaces its body in an open editor at once. \
+         The draft check does not see typed text before the editor has saved it in the draft, \
+         which can take seconds, or as long as someone keeps typing, and text replaced before \
+         Confluence has published it is in no version. Make sure nobody is typing in it"
+    )
 }
 
 /// Refuses `change` to `published`, or warns of it, as `on_draft` says, when
@@ -253,11 +277,19 @@ fn report_draft(
         published.noun
     );
     match on_draft {
-        OnEditorDraft::Overwrite => Ok(vec![format!(
-            "the draft of {target} in the Confluence editor {differs}; {} can discard \
-             unpublished changes it holds",
-            change.subject()
-        )]),
+        OnEditorDraft::Overwrite => {
+            let for_good = if live_doc {
+                ". It is a live doc: edits discarded before Confluence publishes them are in no \
+                 version of it"
+            } else {
+                ""
+            };
+            Ok(vec![format!(
+                "the draft of {target} in the Confluence editor {differs}; {} can discard \
+                 unpublished changes it holds{for_good}",
+                change.subject()
+            )])
+        }
         OnEditorDraft::Refuse(hint) => {
             let remedy = if live_doc {
                 change.live_doc_remedy()
@@ -449,11 +481,11 @@ mod tests {
              published page in its body, so it may hold unpublished changes, which the write can \
              discard. Nothing was written: it is a live doc, which has no Publish or Update \
              button, as Confluence publishes its edits by itself, about half a minute after they \
-             are made. Wait, read it again and make the change on that reading: publishing those \
-             edits leaves the version number as it was, so a document read earlier is out of date \
-             although its version matches. A draft that still differs after that may only be out \
-             of date, as after a title restore. To write it anyway, pass \
-             --overwrite-editor-draft"
+             are made, and edits discarded before that are in no version of it. Wait, read it \
+             again and make the change on that reading: publishing those edits can leave the \
+             version number as it was, so a document read earlier can be out of date although \
+             its version matches. A draft that still differs after that may only be out of date, \
+             as after a title restore. To write it anyway, pass --overwrite-editor-draft"
         );
 
         let published = paragraph_body("Published.").to_string();
@@ -466,9 +498,10 @@ mod tests {
             err.ends_with(
                 "Nothing was restored: it is a live doc, which has no Publish or Update button, \
                  as Confluence publishes its edits by itself, about half a minute after they are \
-                 made. Wait, read what was published, then restore if you still want to. A draft \
-                 that still differs after that may only be out of date, as after a title restore. \
-                 To restore it anyway, pass --overwrite-editor-draft"
+                 made, and edits discarded before that are in no version of it. Wait, read what \
+                 was published, then restore if you still want to. A draft that still differs \
+                 after that may only be out of date, as after a title restore. To restore it \
+                 anyway, pass --overwrite-editor-draft"
             ),
             "{err}"
         );
@@ -491,9 +524,63 @@ mod tests {
         let warnings = check_write_draft(&api, "12345", &current, OnEditorDraft::Overwrite)
             .await
             .unwrap();
-        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings,
+            [
+                "the draft of page 12345 in the Confluence editor differs from the published \
+                 page in its body; the write can discard unpublished changes it holds. It is a \
+                 live doc: edits discarded before Confluence publishes them are in no version \
+                 of it"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_restore_of_a_live_doc_warns() {
+        // Issue rust-works/jiraiya#680: what is being typed is not in the draft
+        // yet, so a draft that says the same does not show that nobody is.
+        const TYPING: &str =
+            "page 12345 is a live doc, and a restore replaces its body in an open editor at \
+             once. The draft check does not see typed text before the editor has saved it in \
+             the draft, which can take seconds, or as long as someone keeps typing, and text \
+             replaced before Confluence has published it is in no version. Make sure nobody is \
+             typing in it";
+        let published = paragraph_body("Published.").to_string();
+        let mut restore = restore(&published);
+        restore.live_doc = true;
+
+        let server = MockServer::start().await;
+        mount_live_doc_draft(&server, "Plan", "Published.").await;
+        let warnings = check_restore_draft(&confluence(&server), &restore, REFUSE)
+            .await
+            .unwrap();
+        assert_eq!(warnings, [TYPING]);
+
+        // A live doc without a draft is warned of too.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("get-draft", "true"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let warnings = check_restore_draft(&confluence(&server), &restore, REFUSE)
+            .await
+            .unwrap();
+        assert_eq!(warnings, [TYPING]);
+
+        // Over a differing draft, as well as the warning of that.
+        let server = MockServer::start().await;
+        mount_live_doc_draft(&server, "Plan", "Pending.").await;
+        let warnings =
+            check_restore_draft(&confluence(&server), &restore, OnEditorDraft::Overwrite)
+                .await
+                .unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings[0], TYPING);
         assert!(
-            warnings[0].contains("the write can discard"),
+            warnings[1].contains("the restore can discard")
+                && warnings[1].ends_with("are in no version of it"),
             "{warnings:?}"
         );
     }
@@ -676,6 +763,7 @@ mod tests {
             version: 2,
             unchecked: None,
             current_body: Some(current_body.to_string()),
+            live_doc: false,
             request: ConfluenceVersionRestoreRequest {
                 operation_key: "restore",
                 params: ConfluenceVersionRestoreParams {

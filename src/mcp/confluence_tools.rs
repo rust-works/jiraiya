@@ -3320,7 +3320,10 @@ impl JiraiyaServer {
                        YAML's `warnings`). Restoring a `version` replaces the body of the page's \
                        draft in the Confluence editor, so it is also refused, dry run included, \
                        when that draft differs from the page and may hold unpublished changes, \
-                       unless `overwrite_editor_draft: true` (ask the user first). Find \
+                       unless `overwrite_editor_draft: true` (ask the user first). The draft \
+                       does not yet hold what is being typed in a live doc, which a restore \
+                       replaces at once and for good, so ask the user that nobody is typing \
+                       there; the result warns of a live doc. Find \
                        version numbers with `confluence_history`. Prefer this to reading an old \
                        version and writing it back. Set `dry_run: true` to read the page and \
                        return the request that would be sent (method, path, body) without \
@@ -16419,6 +16422,58 @@ mod tests {
             assert_eq!(parsed["restored_title"].as_str(), Some(title), "{preview}");
             assert_eq!(parsed["method"].as_str(), Some("POST"), "{preview}");
             assert!(received_with(&server, "POST").await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_version_restore_of_a_live_doc_warns_of_typing() {
+        // Issue rust-works/jiraiya#680: whether it is one comes from the plan's
+        // read of the page.
+        for (live, dry_run) in [(true, true), (true, false), (false, true), (false, false)] {
+            let server = lifecycle_server("current").await;
+            let answer = crate::test_support::content_answer(
+                "12345",
+                "1",
+                ("current", 4),
+                "Plan",
+                &crate::test_support::paragraph_body("Text."),
+            );
+            let answer = if live {
+                crate::test_support::as_live_doc(answer)
+            } else {
+                answer
+            };
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .and(wiremock::matchers::query_param_is_missing("get-draft"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(answer))
+                .with_priority(2)
+                .mount(&server)
+                .await;
+            crate::test_support::mount_editor_draft(
+                &server,
+                "pages",
+                "12345",
+                "Plan",
+                &crate::test_support::paragraph_body("Text."),
+            )
+            .await;
+            let result = restore_text(
+                &phase2d_mock_api(&server),
+                ConfluenceContentType::Page,
+                &restore_params(Some(2), dry_run),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result.contains("page 12345 is a live doc, and a restore replaces its body"),
+                live,
+                "{result}"
+            );
+            assert_eq!(
+                received_with(&server, "POST").await.len(),
+                usize::from(!dry_run)
+            );
         }
     }
 

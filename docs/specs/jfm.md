@@ -433,21 +433,56 @@ none of this):
   Until then the two differ, and a change is
   [refused](#changes-refused-for-the-editors-draft), saying to wait, as there is
   nothing to publish or discard by hand.
-- Publishing those edits made no new version: a live doc edited for some minutes
-  stayed at version 1, the only entry in its history. So
-  [the version check](#version-conflicts) does not see edits made in a live
-  doc's editor, and jiraiya compares what the live doc holds (below). After the
-  refusal above, `edit` accepts nothing more: run it again, and copy your
-  changes from the document it kept.
+- Publishing those edits often made no new version: a live doc edited for some
+  minutes stayed at version 1, the only entry in its history. The first
+  publication after a version made through the API (a copy is made so) did make
+  one, with the message `Autosaved`, which later publications changed in place.
+  So [the version check](#version-conflicts) cannot be relied on to see edits
+  made in a live doc's editor, and jiraiya compares what the live doc holds
+  (below). After the refusal above, `edit` accepts nothing more: run it again,
+  and copy your changes from the document it kept.
 - A write through the API made a new version, as for a page.
 - After `restore --version --restore-title`, the draft kept the newer title and
   still differed minutes later: waiting does not clear such a draft.
   `--overwrite-editor-draft` writes over it.
-- The check cannot see what the editor has not saved. Once, for three to four
-  minutes, the editor showed a table cell's text and "Saved" while the draft and
-  the published body both held only its first letter, and a write dry run
-  passed; the draft got the rest with the next edit. Eight later edits all
-  reached the draft, seven within seconds and one after about 35 seconds.
+- The check sees typed text only once the editor has saved it in the draft,
+  which follows late, whatever the editor's "Saved" says. After a pause the
+  draft usually had it within ten seconds, once not yet after 13; during half a
+  minute of typing without a pause (scripted into the editor, a few characters
+  every half second) it was not saved at all. Once, for three to four minutes, the editor showed a table cell's text and "Saved" while the
+  draft and the published body both held only its first letter, and a write dry
+  run passed; the draft got the rest with the next edit. Ten later bursts typed
+  into table cells all reached it.
+
+##### Changes While a Live Doc Is Edited
+
+What happened to text typed in the editor and not yet published when a change
+was sent through jiraiya, on the same site, each seen once to a few times:
+
+| Change sent                                                             | The unpublished text                                         |
+|-------------------------------------------------------------------------|--------------------------------------------------------------|
+| A write before the draft had the text, which the check passes           | Kept: the editor merged it, in a rewritten paragraph too     |
+| A write with `--overwrite-editor-draft`, the text in the draft          | Kept: merged                                                 |
+| A second such write, seconds after the first                            | **Lost**: gone from the editor, and in no version            |
+| `restore --version` before the draft had the text, which passes         | **Lost** at once: gone from the editor, and in no version    |
+| `restore --version --overwrite-editor-draft`, the text in the draft     | **Lost** at once: gone from the editor, and in no version    |
+| `delete` (to the trash), then `restore` from the trash                  | Kept: it was published while the doc was in the trash        |
+
+Without the override, the check refused a change once the draft had the text,
+and so refused a second write after a first one had merged it. No check can
+refuse a restore sent while someone types, as the draft then still matches the
+published body. So every `restore --version` of a live doc warns, dry run
+included, as does `confluence_restore`: make sure nobody is typing in it.
+
+Closing the doc soon after typing:
+
+- About ten seconds after, the tab closed without asking, and the text was still
+  published about half a minute after it was typed.
+- Two to three seconds after, the editor asked to confirm leaving. What leaving
+  then does was not tried.
+- Within about a second, the tab closed without asking and the text was lost:
+  half an hour later neither the published body nor the draft held it, and the
+  reopened editor did not show it.
 
 Since no version tells that a live doc was edited, a change is also held to what
 it held when it was read:
@@ -481,17 +516,21 @@ check. A difference of any other kind refuses the change, even one nobody typed.
 
 This sees what Confluence has published by the time of the last read before the
 change. It is no conditional update: edits published between that read and the
-request are still replaced, as are edits not yet published (the editor-draft
-check is what refuses those). With `--force`, and over MCP, nothing is asked, so
-only a `digest` ties a change to an earlier reading: a document written as
-markdown without frontmatter or as ADF has none, and neither does a restore.
+request are still replaced. Edits not yet published are for the editor-draft
+check, which does not see them at once (see
+[changes while a live doc is edited](#changes-while-a-live-doc-is-edited)). With
+`--force`, and over MCP, nothing is asked, so only a `digest` ties a change to
+an earlier reading: a document written as markdown without frontmatter or as ADF
+has none, and neither does a restore.
 Avoid changing a live doc that someone is editing.
 
-Not verified: what a write does to an edit that the editor has not saved, or
-that Confluence has saved and not yet published, and whether the latter is still
-published when the live doc is closed first. That the comparison refuses a change
-after an edit made in the editor has not been run on a live site, only against
-the recorded behaviour above.
+After text typed in the editor was published at the same version, a write of the
+document read before it was refused for its `digest`, dry run and `--force`
+included; sent with `--ignore-version`, it replaced the text, which restoring
+the version before that write brought back. `write`, `patch`,
+`restore --version` and `edit` refused the same way when the text was published
+while their question or editor was open. That `delete --purge` does has not been
+tried with an edit made in the editor.
 
 #### Unchanged Writes
 
@@ -579,8 +618,8 @@ again and reapply the change, or overwrite the newer version with
 `--ignore-version` (`ignore_version: true` over MCP). `--force` only skips the
 confirmation prompt and does not override a conflict.
 
-An edit made in the editor of a [live doc](#live-docs) was seen to be published
-without a new version, so no version conflict shows it. A live doc is told apart
+An edit made in the editor of a [live doc](#live-docs) can be published without
+a new version, so no version conflict shows it. A live doc is told apart
 by its title and body instead, as described there.
 
 A write that creates a new version leaves the document behind it, so it has to be
@@ -1488,7 +1527,7 @@ edit keeps. With the frontmatter, the edit is also held to the read:
   at `version`. After one edit of a page, read its other sections again, or
   give the version to edit with `--version` (`version`), which takes the place
   of the document's.
-- A [live doc](#live-docs) is edited without a new version, so a replace of its
+- A [live doc](#live-docs) can be edited without a new version, so a replace of its
   section is also refused unless the body of the section still has the `digest`
   read; read it again and redo the edit. No flag replaces it anyway. A read with
   no `digest` cannot be checked: it replaces the section as it is then, with a
