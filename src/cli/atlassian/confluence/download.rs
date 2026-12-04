@@ -1919,6 +1919,7 @@ mod tests {
             status: Some("current".to_string()),
             version: Some(1),
             parent_id: Some("999".to_string()),
+            live_doc: false,
         };
         assert_eq!(metadata_parent_id(&meta).as_deref(), Some("999"));
     }
@@ -1931,6 +1932,7 @@ mod tests {
             status: None,
             version: None,
             parent_id: None,
+            live_doc: false,
         };
         assert!(metadata_parent_id(&meta).is_none());
     }

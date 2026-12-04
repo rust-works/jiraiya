@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use anyhow::{bail, Result};
 
 use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::adf_compare::same_body;
+use crate::atlassian::adf_compare::{held_digest, same_body};
 use crate::atlassian::api::{ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::{ConfluenceApi, ContentTypeHint};
 use crate::atlassian::confluence_links::{body_warnings, check_attributes, LinkWrite};
@@ -29,7 +29,7 @@ use crate::atlassian::document::{
 };
 
 /// Frontmatter keys a `type: confluence` document may carry.
-pub(crate) const FRONTMATTER_KEYS: [&str; 9] = [
+pub(crate) const FRONTMATTER_KEYS: [&str; 10] = [
     "type",
     "content_type",
     "instance",
@@ -39,6 +39,7 @@ pub(crate) const FRONTMATTER_KEYS: [&str; 9] = [
     "status",
     "version",
     "parent_id",
+    "digest",
 ];
 
 /// Refuses the keys of a `type: confluence` document's frontmatter that are
@@ -404,7 +405,8 @@ pub async fn name_refused_target(
 /// Fails when the page is neither current nor a draft, or when the document
 /// describes something else (see [`check_target`]), asks for a change to
 /// `space_key`, `parent_id` or `status`, none of which a write can make, or
-/// carries a `version` other than the page's (unless `on_stale` allows it).
+/// carries a `version` other than the page's, or a `digest` that is no longer
+/// the live doc's (unless `on_stale` allows either).
 pub fn plan_page_write(
     content: &PageContent,
     page_id: &str,
@@ -448,9 +450,11 @@ pub fn plan_page_write(
         ));
     } else if let JfmFrontmatter::Confluence(frontmatter) = frontmatter {
         check_metadata(frontmatter, &content.present, page_id, current)?;
-        if let Some(warning) = check_version(frontmatter, target, page_id, base_version, on_stale)?
-        {
-            plan.warnings.push(warning);
+        match check_version(frontmatter, target, page_id, base_version, on_stale)? {
+            Some(warning) => plan.warnings.push(warning),
+            None => plan
+                .warnings
+                .extend(check_digest(frontmatter, current, on_stale)?),
         }
         // Without a `page_id` the document is not tied to a page, so another
         // site is only worth mentioning.
@@ -696,6 +700,67 @@ fn check_version(
     }
 }
 
+/// Compares the `digest` that a read of a live doc gives with `current`, the
+/// content as it is. A live doc's editor publishes what is typed without a new
+/// version, so [`check_version`] does not tell that such a document is stale
+/// (rust-works/jiraiya#736).
+///
+/// Returns a warning when a stale document is to overwrite the content anyway,
+/// or when a document read at a version of a live doc gives no digest to
+/// compare.
+fn check_digest(
+    frontmatter: &ConfluenceFrontmatter,
+    current: &ContentItem,
+    on_stale: OnStaleVersion,
+) -> Result<Option<String>> {
+    let ContentMetadata::Confluence {
+        content_type,
+        live_doc,
+        ..
+    } = &current.metadata
+    else {
+        return Ok(None);
+    };
+    let noun = content_type.noun();
+    let id = &current.id;
+    let read = frontmatter.digest.as_deref().map(str::trim);
+    let Some(read) = read.filter(|digest| !digest.is_empty()) else {
+        // A document with no `version` does not say it was read from the
+        // content.
+        return Ok((*live_doc && frontmatter.version.is_some()).then(|| {
+            format!(
+                "{noun} {id} is a live doc, whose editor publishes edits without a new version, \
+                 and the document gives no `digest`, so whether the {noun} was edited since the \
+                 document was read cannot be told: what it holds now is replaced. Read the \
+                 {noun} again to have that checked"
+            )
+        }));
+    };
+    if read == held_digest(Some(&current.title), current.body_adf.as_ref(), id) {
+        return Ok(None);
+    }
+    match on_stale {
+        OnStaleVersion::Overwrite => Ok(Some(format!(
+            "overwriting {noun} {id}, whose title or body has changed since the document was \
+             read, at the same version"
+        ))),
+        OnStaleVersion::Refuse(hint) => {
+            let hint = hint.map(|hint| {
+                format!(
+                    ". To overwrite what the {noun} holds now with this document anyway, {hint}"
+                )
+            });
+            bail!(
+                "Stale document: the title or body of {noun} {id} is no longer what the \
+                 document was read from (its `digest`), although the version is the same, as \
+                 when a live doc is edited in its editor. Nothing was written: read the {noun} \
+                 again and reapply your change{}",
+                hint.unwrap_or_default()
+            )
+        }
+    }
+}
+
 /// Whether two instance URLs name the same site. The scheme, the host's case,
 /// a default port, a trailing slash and a trailing `/wiki` are ignored.
 pub(crate) fn same_site(a: &str, b: &str) -> bool {
@@ -734,6 +799,7 @@ mod tests {
                 status: Some("current".to_string()),
                 version: Some(3),
                 parent_id: Some("100".to_string()),
+                live_doc: false,
             },
         }
     }
@@ -1411,6 +1477,7 @@ mod tests {
             status: Some("current".to_string()),
             version: Some(3),
             parent_id: None,
+            live_doc: false,
         };
         item
     }
@@ -1529,6 +1596,7 @@ mod tests {
             status: Some("trashed".to_string()),
             version: Some(3),
             parent_id: None,
+            live_doc: false,
         };
         let err = plan_against(BLOG_DOCUMENT, &trashed, OnMismatch::Refuse(None))
             .unwrap_err()
@@ -1641,5 +1709,142 @@ mod tests {
             "No changes detected: the edit changes neither the title nor the body of page 7, \
              so no new version was written."
         );
+    }
+
+    /// A document read from page 12345 as `current`, planned over it as
+    /// `then`.
+    fn planned_over(
+        current: &ContentItem,
+        then: &ContentItem,
+        on_stale: OnStaleVersion,
+        edit: impl Fn(String) -> String,
+    ) -> Result<PageWritePlan> {
+        let site = "https://example.atlassian.net";
+        let document = crate::atlassian::document::content_item_to_document(current, site)
+            .unwrap()
+            .render()
+            .unwrap();
+        let content = PageContent::from_document(&edit(document)).unwrap();
+        plan_page_write(
+            &content,
+            "12345",
+            then,
+            site,
+            OnMismatch::Refuse(None),
+            on_stale,
+        )
+    }
+
+    fn live_doc(title: &str, body: serde_json::Value) -> ContentItem {
+        ContentItem {
+            id: "12345".to_string(),
+            title: title.to_string(),
+            body_adf: Some(body),
+            metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::Page,
+                space_key: "ENG".to_string(),
+                status: Some("current".to_string()),
+                version: Some(1),
+                parent_id: None,
+                live_doc: true,
+            },
+        }
+    }
+
+    #[test]
+    fn a_document_read_from_a_live_doc_is_held_to_its_digest() {
+        // Issue rust-works/jiraiya#736.
+        let text = |text: &str| crate::test_support::paragraph_body(text);
+        let read = live_doc("Plan", text("Read."));
+        let refuse = OnStaleVersion::Refuse(Some("pass --y"));
+        for then in [
+            live_doc("Plan", text("Typed since.")),
+            live_doc("Renamed", text("Read.")),
+        ] {
+            let message = planned_over(&read, &then, refuse, |d| d)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.starts_with("Stale document: the title or body of page 12345"),
+                "{message}"
+            );
+            assert!(
+                message.ends_with("with this document anyway, pass --y"),
+                "{message}"
+            );
+            let plan = planned_over(&read, &then, OnStaleVersion::Overwrite, |d| d).unwrap();
+            assert_eq!(
+                plan.warnings,
+                [
+                    "overwriting page 12345, whose title or body has changed since the document \
+                  was read, at the same version"
+                ]
+            );
+        }
+
+        // What the editor changes by itself, and a comment added since, are no
+        // edit.
+        let noise = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "attrs": {"localId": "abc"}, "content": [
+                {"type": "text", "text": "Re"},
+                {"type": "text", "text": "ad.", "marks": [{"type": "annotation",
+                    "attrs": {"id": "m", "annotationType": "inlineComment"}}]}]}]});
+        for then in [read.clone(), live_doc("Plan", noise)] {
+            let plan = planned_over(&read, &then, refuse, |d| d).unwrap();
+            assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        }
+
+        // What the user changes in the document is not compared.
+        let plan = planned_over(&read, &read, refuse, |d| d.replace("Read.", "Mine.")).unwrap();
+        assert!(!plan.unchanged);
+    }
+
+    #[test]
+    fn a_read_of_a_live_doc_without_a_digest_is_written_with_a_warning() {
+        let read = live_doc("Plan", crate::test_support::paragraph_body("Read."));
+        let without = |line: &'static str| {
+            move |document: String| {
+                document
+                    .lines()
+                    .filter(|l| !l.starts_with(line))
+                    .map(|l| format!("{l}\n"))
+                    .collect::<String>()
+            }
+        };
+        let refuse = OnStaleVersion::Refuse(None);
+        let plan = planned_over(&read, &read, refuse, without("digest: ")).unwrap();
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(
+            plan.warnings[0].starts_with("page 12345 is a live doc"),
+            "{:?}",
+            plan.warnings
+        );
+        // A document with no `version` either does not claim to be a read.
+        let plan = planned_over(&read, &read, refuse, |d| {
+            without("version: ")(without("digest: ")(d))
+        })
+        .unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn only_a_read_of_a_live_doc_gives_a_digest() {
+        let site = "https://example.atlassian.net";
+        let mut item = live_doc("Plan", crate::test_support::paragraph_body("Read."));
+        let render = |item: &ContentItem| {
+            crate::atlassian::document::content_item_to_document(item, site)
+                .unwrap()
+                .render()
+                .unwrap()
+        };
+        assert!(
+            render(&item).contains("\nversion: 1\ndigest: sha256:"),
+            "{}",
+            render(&item)
+        );
+        if let ContentMetadata::Confluence { live_doc, .. } = &mut item.metadata {
+            *live_doc = false;
+        }
+        assert!(!render(&item).contains("digest"), "{}", render(&item));
     }
 }

@@ -1188,6 +1188,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_live_doc_edited_while_the_prompt_waits_is_not_restored_over() {
+        // Issue rust-works/jiraiya#736: the version stays as it was.
+        for (live, title, text, with_title, changed) in [
+            (true, "Plan", "Typed meanwhile.", false, Some("its body")),
+            (
+                true,
+                "Renamed",
+                "Text.",
+                true,
+                Some("its title (now \"Renamed\")"),
+            ),
+            // A restore without the version's title leaves the title alone.
+            (true, "Renamed", "Text.", false, None),
+            (true, "Plan", "Text.", false, None),
+            // A page has its version to tell of a change.
+            (false, "Plan", "Typed meanwhile.", false, None),
+        ] {
+            let (result, _, restores) = restore_meanwhile(
+                ConfluenceContentType::Page,
+                async |server, asked| {
+                    let read = |title: &str, text: &str| {
+                        let answer = crate::test_support::content_answer(
+                            "12345",
+                            "1",
+                            ("current", 4),
+                            title,
+                            &crate::test_support::paragraph_body(text),
+                        );
+                        if live {
+                            crate::test_support::as_live_doc(answer)
+                        } else {
+                            answer
+                        }
+                    };
+                    Mock::given(method("GET"))
+                        .and(path("/wiki/api/v2/pages/12345"))
+                        .and(query_param_is_missing("get-draft"))
+                        .and(query_param_is_missing("version"))
+                        .respond_with(
+                            ResponseTemplate::new(200).set_body_json(read("Plan", "Text.")),
+                        )
+                        .with_priority(3)
+                        .mount(server)
+                        .await;
+                    crate::test_support::mount_content_changed_once(
+                        server,
+                        "pages",
+                        "12345",
+                        read(title, text),
+                        asked,
+                    )
+                    .await;
+                },
+                |cmd| {
+                    cmd.restore_title = with_title;
+                    cmd.detach_comments = true;
+                    cmd.overwrite_editor_draft = true;
+                },
+            )
+            .await;
+            match changed {
+                Some(changed) => {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!(
+                            "Refusing to restore version 2 of page 12345: {changed} changed since \
+                             the restore was planned, at the same version. It is a live doc, \
+                             whose editor publishes what is typed without a new version, so no \
+                             version conflict shows this, and the restore would replace what you \
+                             have not been shown. Nothing was restored: look at the page, then \
+                             run the restore again"
+                        )
+                    );
+                    assert_eq!(restores, 0);
+                }
+                None => {
+                    result.unwrap();
+                    assert_eq!(restores, 1, "{title} {text} {with_title} live {live}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn content_published_while_the_prompt_waits_is_not_restored_over() {
         // Issue rust-works/jiraiya#652: the restore carries no version, and replaced it.
         for content_type in BOTH {

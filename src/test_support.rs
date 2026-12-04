@@ -674,6 +674,13 @@ pub(crate) fn content_answer(
     })
 }
 
+/// `answer`, a v2 read of content such as [`content_answer`], as a live doc's
+/// (rust-works/jiraiya#736).
+pub(crate) fn as_live_doc(mut answer: serde_json::Value) -> serde_json::Value {
+    answer["subtype"] = serde_json::json!("live");
+    answer
+}
+
 /// Serves content `id` of `collection` as `content` once `changed` is set, in
 /// place of what is already mocked: changed while a command runs
 /// (rust-works/jiraiya#663).

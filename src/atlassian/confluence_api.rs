@@ -967,6 +967,9 @@ pub struct RemovalSubject {
     /// The page or folder it sits under, which is not read on Server and Data
     /// Center.
     pub parent: Option<ContentParent>,
+    /// Whether it is a live doc, whose body changes without a new version.
+    /// Server and Data Center have none.
+    pub live_doc: bool,
 }
 
 /// What [`ConfluenceApi::held_content`] reads of a page or blog post.
@@ -1568,6 +1571,7 @@ impl ConfluenceApi {
 
         // Resolve space key from space ID.
         let space_key = self.resolve_space_key(&page.space_id).await?;
+        let live_doc = page.is_live_doc();
 
         Ok(ContentItem {
             id: page.id,
@@ -1579,6 +1583,7 @@ impl ConfluenceApi {
                 status: Some(page.status),
                 version: page.version.map(|v| v.number),
                 parent_id: page.parent_id,
+                live_doc,
             },
         })
     }
@@ -3560,6 +3565,7 @@ impl ConfluenceApi {
             title: item.title.clone(),
             status: item.status.clone().unwrap_or_else(|| "current".to_string()),
             version: item.version.as_ref().map(|version| version.number),
+            live_doc: item.is_live_doc(),
             parent: item.parent(),
         })
     }
@@ -4190,10 +4196,13 @@ impl ConfluenceApi {
     /// and when the title it brings back has been taken since the plan.
     /// [`VersionRestore::unchecked`] says why that title was not checked this
     /// time, if it was not.
+    ///
+    /// The second value says whether the content is a live doc, which may
+    /// have changed without leaving that version.
     pub(crate) async fn reread_version_restore(
         &self,
         restore: &VersionRestore,
-    ) -> Result<VersionRestore> {
+    ) -> Result<(VersionRestore, bool)> {
         let content_type = restore.content_type;
         let page = self
             .fetch_content(
@@ -4222,12 +4231,14 @@ impl ConfluenceApi {
             }
             None => None,
         };
-        Ok(VersionRestore {
+        let live_doc = page.is_live_doc();
+        let now = VersionRestore {
             title: page.title,
             unchecked,
             current_body: adf_text(page.body),
             ..restore.clone()
-        })
+        };
+        Ok((now, live_doc))
     }
 
     /// Plans restoring `version` of page or blog post `id` on the server,
@@ -6544,6 +6555,7 @@ impl ConfluenceApi {
         };
 
         let space_key = self.resolve_space_key(&page.space_id).await?;
+        let live_doc = page.is_live_doc();
 
         Ok(ContentItem {
             id: page.id,
@@ -6555,6 +6567,7 @@ impl ConfluenceApi {
                 status: Some(page.status),
                 version: page.version.map(|v| v.number),
                 parent_id: page.parent_id,
+                live_doc,
             },
         })
     }
@@ -9276,7 +9289,9 @@ mod tests {
                 status,
                 version,
                 parent_id,
+                live_doc,
             } => {
+                assert!(!live_doc);
                 assert_eq!(*content_type, ConfluenceContentType::Page);
                 assert_eq!(space_key, "ENG");
                 assert_eq!(status.as_deref(), Some("current"));
@@ -12811,6 +12826,7 @@ mod tests {
                 status: Some(status.to_string()),
                 version: Some(2),
                 parent_id: None,
+                live_doc: false,
             },
         }
     }
@@ -12951,6 +12967,7 @@ mod tests {
                 status: Some(status.to_string()),
                 version: Some(3),
                 parent_id: None,
+                live_doc: false,
             },
         }
     }

@@ -1034,6 +1034,7 @@ mod tests {
                 status: None,
                 version: Some(1),
                 parent_id: None,
+                live_doc: false,
             },
         };
         assert_eq!(
@@ -1055,6 +1056,7 @@ mod tests {
                 status: None,
                 version: None,
                 parent_id: None,
+                live_doc: false,
             },
         };
         assert!(page_url("https://x.atlassian.net", &item).is_none());
@@ -1095,6 +1097,7 @@ mod tests {
                 status: None,
                 version: Some(1),
                 parent_id: None,
+                live_doc: false,
             },
         };
         assert_eq!(
@@ -1484,6 +1487,7 @@ mod tests {
                 status: None,
                 version: None,
                 parent_id: None,
+                live_doc: false,
             },
         };
         let doc = adf_from_item_body(&item, "test").unwrap();
@@ -1504,6 +1508,7 @@ mod tests {
                 status: None,
                 version: None,
                 parent_id: None,
+                live_doc: false,
             },
         };
         let err = adf_from_item_body(&item, "from").unwrap_err();

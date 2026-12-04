@@ -9,16 +9,17 @@
 //! rust-works/jiraiya#663, rust-works/jiraiya#664). The content is read
 //! again, once, and each check compares what is to be sent with what is there
 //! now. An inline comment adds its mark to the stored body without making a
-//! version, and a draft stays at version 1 however often it is saved, so no
-//! version conflict shows either.
+//! version, a draft stays at version 1 however often it is saved, and a live
+//! doc's editor publishes what is typed without a new version
+//! (rust-works/jiraiya#736), so no version conflict shows any of these.
 //!
 //! A permanent delete is checked the same way, as it cannot be undone: what it
 //! was asked about must still be what it deletes (rust-works/jiraiya#700). So
 //! is a purge of an attachment (rust-works/jiraiya#714).
 //!
-//! Confluence offers no update conditional on a draft or on inline comments,
-//! and no restore or delete conditional on a version, so a change made between
-//! this read and the request is still not seen.
+//! Confluence offers no update conditional on a draft, on a live doc's content
+//! or on inline comments, and no restore or delete conditional on a version, so
+//! a change made between this read and the request is still not seen.
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -37,8 +38,8 @@ use crate::atlassian::editor_draft::{check_restore_draft, check_write_draft, OnE
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_restore_anchors, check_write_anchors, OnDetach};
 
-/// What of the content a change replaces, and so what of a draft must be as it
-/// was when the change was planned.
+/// What of the content a change replaces, and so what of a draft or a live doc
+/// must be as it was when the change was planned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Replaced {
     /// Its title.
@@ -84,6 +85,10 @@ pub async fn recheck_write(
 /// are compared as `same_draft_body` compares them: what an editor changes by
 /// itself, and the highlight of an inline comment, which
 /// [`check_write_anchors`] answers for, are set aside.
+///
+/// A live doc is edited without a new version too, so one that says something
+/// else in what is `replaced` is refused as a draft is
+/// (rust-works/jiraiya#736).
 pub async fn reread_for_write(
     api: &dyn AtlassianApi,
     read: &ContentItem,
@@ -95,11 +100,13 @@ pub async fn reread_for_write(
             content_type,
             status,
             version,
+            live_doc,
             ..
         },
         ContentMetadata::Confluence {
             status: read_status,
             version: based_on,
+            live_doc: read_live_doc,
             ..
         },
     ) = (&current.metadata, &read.metadata)
@@ -120,6 +127,8 @@ pub async fn reread_for_write(
     }
     if read_status.as_deref().and_then(PageStatus::parse) == Some(PageStatus::Draft) {
         check_draft_as_read(*content_type, read, &current, status, replaced)?;
+    } else if *live_doc || *read_live_doc {
+        check_live_doc_as_read(*content_type, read, &current, replaced)?;
     }
     Ok(current)
 }
@@ -161,6 +170,42 @@ fn check_draft_as_read(
              so the write was not planned on the draft as it is now. A draft stays at version 1 \
              however often it is saved, so no version conflict shows this. Nothing was written: \
              look at the draft, then make the change again"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// The refusal of a change to a live doc that no longer says what it did when
+/// the change was planned. Sending the same change again against that reading
+/// cannot succeed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct LiveDocMovedOn(pub(crate) String);
+
+/// What a refusal says of why a live doc changed at the same version.
+const LIVE_DOC_PUBLISHES: &str = "It is a live doc, whose editor publishes what is typed \
+     without a new version, so no version conflict shows this";
+
+/// Fails with [`LiveDocMovedOn`] when the live doc `read` is now `current`, at
+/// the same version, and differs in what is `replaced` of it.
+fn check_live_doc_as_read(
+    content_type: ConfluenceContentType,
+    read: &ContentItem,
+    current: &ContentItem,
+    replaced: Replaced,
+) -> Result<()> {
+    let id = &read.id;
+    let title = replaced.title && current.title != read.title;
+    let body =
+        replaced.body && !same_draft_bodies(read.body_adf.as_ref(), current.body_adf.as_ref(), id);
+    if let Some(changed) = what_changed(title.then_some(current.title.as_str()), body) {
+        let noun = content_type.noun();
+        return Err(LiveDocMovedOn(format!(
+            "Refusing to write {noun} {id}: {changed} changed since the write was planned, at the \
+             same version. {LIVE_DOC_PUBLISHES}, and the write would replace what you have not \
+             been shown. Nothing was written: read the {noun} again, then make the change on that \
+             reading"
         ))
         .into());
     }
@@ -224,8 +269,9 @@ pub async fn check_write_of(
 ///
 /// The restore fails when the content is no longer published, has been
 /// published again since the plan (a restore carries no version, so
-/// Confluence would replace that publication), or when the title it brings
-/// back has been taken. Then [`check_restore_anchors`] and
+/// Confluence would replace that publication), when it is a live doc that says
+/// something else at the same version (rust-works/jiraiya#736), or when the
+/// title it brings back has been taken. Then [`check_restore_anchors`] and
 /// [`check_restore_draft`] compare it with the content as it is now.
 ///
 /// Returns the warnings to show with the restore.
@@ -235,11 +281,40 @@ pub async fn recheck_restore(
     on_detach: OnDetach,
     on_draft: OnEditorDraft,
 ) -> Result<Vec<String>> {
-    let restore = api.reread_version_restore(restore).await?;
+    let (now, live_doc) = api.reread_version_restore(restore).await?;
+    if live_doc {
+        check_live_doc_restore(restore, &now)?;
+    }
+    let restore = now;
     let mut warnings: Vec<String> = restore.unchecked.iter().cloned().collect();
     warnings.extend(check_restore_anchors(api, &restore, on_detach).await?);
     warnings.extend(check_restore_draft(api, &restore, on_draft).await?);
     Ok(warnings)
+}
+
+/// Fails when the live doc that `planned` restores a version of is `now`, at
+/// the same version, with another body, which the restore replaces, or, for a
+/// restore of the title too, under another title.
+fn check_live_doc_restore(planned: &VersionRestore, now: &VersionRestore) -> Result<()> {
+    let id = planned.page_id.as_str();
+    let title = (planned.restored_title.is_some() && now.title != planned.title)
+        .then_some(now.title.as_str());
+    let body = !same_held_bodies(
+        planned.current_body.as_deref(),
+        now.current_body.as_deref(),
+        id,
+    );
+    if let Some(changed) = what_changed(title, body) {
+        let noun = planned.content_type.noun();
+        anyhow::bail!(
+            "Refusing to restore version {} of {noun} {id}: {changed} changed since the restore \
+             was planned, at the same version. {LIVE_DOC_PUBLISHES}, and the restore would \
+             replace what you have not been shown. Nothing was restored: look at the {noun}, \
+             then run the restore again",
+            planned.version
+        );
+    }
+    Ok(())
 }
 
 /// Checks `update`, a planned publish of a draft page or blog post, again,
@@ -312,15 +387,18 @@ pub struct AskedRemoval {
     pub title: String,
     version: Option<u32>,
     id: String,
-    /// A draft to be discarded, read with its body.
-    draft: Option<HeldContent>,
+    /// A draft to be discarded, or a live doc to be purged, read with its
+    /// body.
+    held: Option<HeldContent>,
 }
 
 /// Reads what a question about `removal` of page or blog post `id`, read as
 /// `subject`, asks about.
 ///
-/// A draft to be discarded is read again, with its body, and the question
-/// names it as that read found it. Nothing more is read for any other delete.
+/// A draft to be discarded, or a live doc to be purged, whose body changes
+/// without a new version (rust-works/jiraiya#736), is read again, with its
+/// body, and the question names it as that read found it. Nothing more is read
+/// for any other delete.
 pub async fn read_asked_removal(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
@@ -328,16 +406,18 @@ pub async fn read_asked_removal(
     removal: ContentRemoval,
     subject: &RemovalSubject,
 ) -> Result<AskedRemoval> {
-    let draft = match removal {
-        ContentRemoval::Discard => Some(api.held_content(content_type, id).await?),
-        _ => None,
+    let body_matters = removal == ContentRemoval::Discard || (purges(removal) && subject.live_doc);
+    let held = if body_matters {
+        Some(api.held_content(content_type, id).await?)
+    } else {
+        None
     };
     Ok(AskedRemoval {
         removal,
-        title: draft.as_ref().map_or(&subject.title, |d| &d.title).clone(),
+        title: held.as_ref().map_or(&subject.title, |d| &d.title).clone(),
         version: subject.version,
         id: id.to_string(),
-        draft,
+        held,
     })
 }
 
@@ -350,9 +430,10 @@ pub async fn read_asked_removal(
 /// The delete is planned again from the content's status, and refused when it
 /// would now do something else. A permanent one is also refused when what it
 /// would delete is no longer what was asked about (rust-works/jiraiya#700):
-/// for a purge, the version or title differs; for a discard, the title or
-/// body, as a draft stays at version 1 however often it is saved. A move to
-/// the trash can be undone, so an edit does not stop it.
+/// for a purge, the version or title differs, or the body of a live doc
+/// (rust-works/jiraiya#736); for a discard, the title or body, as a draft
+/// stays at version 1 however often it is saved. A move to the trash can be
+/// undone, so an edit does not stop it.
 pub async fn recheck_removal(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
@@ -360,10 +441,7 @@ pub async fn recheck_removal(
 ) -> Result<Option<ContentParent>> {
     let id = asked.id.as_str();
     let discard = asked.removal == ContentRemoval::Discard;
-    let purge = matches!(
-        asked.removal,
-        ContentRemoval::TrashThenPurge | ContentRemoval::Purge
-    );
+    let purge = purges(asked.removal);
     let now = api.removal_subject(content_type, id).await?;
     let removal = ContentRemoval::plan(content_type, id, &now.status, purge, discard)?;
     if removal != asked.removal {
@@ -375,12 +453,20 @@ pub async fn recheck_removal(
             asked.removal.outcome()
         );
     }
-    if let Some(read) = &asked.draft {
+    if purge {
+        check_purge_as_asked(api, content_type, asked, &now).await?;
+    } else if let Some(read) = &asked.held {
         check_discard_as_asked(api, content_type, id, read).await?;
-    } else if purge {
-        check_purge_as_asked(content_type, asked, &now)?;
     }
     Ok(now.parent)
+}
+
+/// Whether `removal` purges the content.
+fn purges(removal: ContentRemoval) -> bool {
+    matches!(
+        removal,
+        ContentRemoval::TrashThenPurge | ContentRemoval::Purge
+    )
 }
 
 /// Reads again draft `id`, which a question about discarding it was asked
@@ -408,8 +494,10 @@ async fn check_discard_as_asked(
 }
 
 /// Fails when the page or blog post that a question about purging it was asked
-/// about as `asked` is `now` at another version or under another title.
-fn check_purge_as_asked(
+/// about as `asked` is `now` at another version or under another title, or,
+/// for a live doc, which is read again for it, holds another body.
+async fn check_purge_as_asked(
+    api: &ConfluenceApi,
     content_type: ConfluenceContentType,
     asked: &AskedRemoval,
     now: &RemovalSubject,
@@ -417,6 +505,12 @@ fn check_purge_as_asked(
     let mut changed = Vec::from_iter(version_change(asked.version, now.version));
     if now.title != asked.title {
         changed.push(format!("its title (now {:?})", now.title));
+    }
+    if let Some(read) = &asked.held {
+        let current = api.held_content(content_type, &asked.id).await?;
+        if !same_held_bodies(read.body.as_deref(), current.body.as_deref(), &asked.id) {
+            changed.push("its body".to_string());
+        }
     }
     ensure_purge_unchanged(
         content_type.capitalized(),
@@ -622,6 +716,7 @@ mod tests {
                 status: Some(status.to_string()),
                 version: Some(version),
                 parent_id: None,
+                live_doc: false,
             },
         }
     }

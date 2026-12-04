@@ -14,13 +14,14 @@
 //! A page or blog post has a version, which the frontmatter gives, so that an
 //! edit with the read can be refused once the page has moved on. A Jira
 //! description has none, so its section read gives a digest of the section's
-//! body instead (rust-works/jiraiya#698).
+//! body instead (rust-works/jiraiya#698). So does the read of a section of a
+//! live doc, which is edited without a new version (rust-works/jiraiya#736).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::adf_compare::content_digest;
+use crate::atlassian::adf_compare::{content_digest, held_digest};
 use crate::atlassian::adf_patch::{read_section, ReadAt, Section, SectionSelector};
 use crate::atlassian::api::{ContentItem, ContentMetadata};
 use crate::atlassian::confluence_rendered::refuse_rendered;
@@ -69,8 +70,8 @@ pub struct SectionSource {
     pub version: Option<u32>,
     /// Which heading was read. `None` when the frontmatter does not say.
     pub at: Option<ReadAt>,
-    /// The digest of the body of a Jira section as read: of the blocks below
-    /// its heading. `None` when the frontmatter does not say.
+    /// The digest of the body of a Jira section, or a live doc's, as read: of
+    /// the blocks below its heading. `None` when the frontmatter does not say.
     pub digest: Option<String>,
 }
 
@@ -102,7 +103,7 @@ struct ViewFrontmatter<'a> {
     /// With `occurrence`, how many headings `section` matched.
     #[serde(skip_serializing_if = "Option::is_none")]
     occurrences: Option<usize>,
-    /// The section's [`body_digest`], for a Jira issue.
+    /// The section's [`section_digest`], for a Jira issue or a live doc.
     #[serde(skip_serializing_if = "Option::is_none")]
     digest: Option<&'a str>,
 }
@@ -140,9 +141,29 @@ struct SourceFrontmatter {
 /// # Errors
 ///
 /// Fails when the blocks cannot be serialized.
-pub(crate) fn body_digest(section: &Section) -> Result<String> {
+fn body_digest(section: &Section) -> Result<String> {
     content_digest(section.blocks.get(1..).unwrap_or_default())
         .context("Failed to serialize the section's blocks")
+}
+
+/// The digest of the body of `section` of `item` that a section read gives and
+/// is later held to: [`body_digest`] for a Jira issue. A page or blog post is
+/// compared as a live doc is ([`held_digest`]), so that what its editor
+/// changes by itself, and the highlight of an inline comment, are set aside.
+///
+/// # Errors
+///
+/// Fails when the blocks cannot be serialized.
+pub(crate) fn section_digest(item: &ContentItem, section: &Section) -> Result<String> {
+    if matches!(item.metadata, ContentMetadata::Jira { .. }) {
+        return body_digest(section);
+    }
+    let body = serde_json::to_value(AdfDocument {
+        content: section.blocks.get(1..).unwrap_or_default().to_vec(),
+        ..AdfDocument::new()
+    })
+    .context("Failed to serialize the section's blocks")?;
+    Ok(held_digest(None, Some(&body), &item.id))
 }
 
 /// The section `selector` names of `item`, a page, blog post or issue as just
@@ -168,8 +189,12 @@ pub fn section_document(
     };
     let section = read_section(&body, selector)?;
     let digest = match item.metadata {
-        ContentMetadata::Jira { .. } => Some(body_digest(&section)?),
-        ContentMetadata::Confluence { .. } => None,
+        ContentMetadata::Confluence {
+            live_doc: false, ..
+        } => None,
+        ContentMetadata::Jira { .. } | ContentMetadata::Confluence { .. } => {
+            Some(section_digest(item, &section)?)
+        }
     };
     let markdown = adf_to_markdown(&AdfDocument {
         content: section.blocks,
@@ -340,6 +365,7 @@ mod tests {
                 status: Some("current".to_string()),
                 version: Some(3),
                 parent_id: None,
+                live_doc: false,
             },
         }
     }

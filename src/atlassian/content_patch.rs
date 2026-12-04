@@ -27,7 +27,9 @@ use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::recheck::recheck_write;
-use crate::atlassian::section_view::{body_digest, take_section_view, SectionRead, SectionSource};
+use crate::atlassian::section_view::{
+    section_digest, take_section_view, SectionRead, SectionSource,
+};
 
 /// The product whose content an edit is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,9 +99,10 @@ pub fn parse_fragment(input: &str, adf: bool, product: PatchProduct) -> Result<F
 /// section read its new content is.
 ///
 /// Returns `checks` with the version read, unless a version is already
-/// expected. For a replace of a section of a Jira description they also say
-/// whether the section may have changed since it was read
-/// ([`PatchChecks::stale_read`]), which [`plan_patch`] acts on.
+/// expected. For a replace of a section of a Jira description or of a live
+/// doc, neither of which a version tells of, they also say whether the section
+/// may have changed since it was read ([`PatchChecks::stale_read`]), which
+/// [`plan_patch`] acts on.
 ///
 /// # Errors
 ///
@@ -175,14 +178,16 @@ pub fn hold_to_read(
              leave its heading line as read (a section edit cannot change a heading)"
         );
     }
-    if matches!(current.metadata, ContentMetadata::Jira { .. }) {
-        checks.stale_read = match source.and_then(|source| source.digest.as_deref()) {
-            None => Some(StaleRead::Unchecked),
-            Some(read) => {
-                (body_digest(&read_section(&body, section)?)? != read).then_some(StaleRead::Changed)
-            }
-        };
-    }
+    // A read of a live doc gives a digest, whatever the content is now.
+    let unversioned = matches!(
+        current.metadata,
+        ContentMetadata::Jira { .. } | ContentMetadata::Confluence { live_doc: true, .. }
+    );
+    checks.stale_read = match source.and_then(|source| source.digest.as_deref()) {
+        Some(read) => (section_digest(current, &read_section(&body, section)?)? != read)
+            .then_some(StaleRead::Changed),
+        None => unversioned.then_some(StaleRead::Unchecked),
+    };
     Ok(checks)
 }
 
@@ -217,8 +222,9 @@ fn check_read_of(source: &SectionSource, current: &ContentItem, instance_url: &s
     )
 }
 
-/// Why replacing a section of a Jira description with a read of it may
-/// discard a change made since the read (rust-works/jiraiya#698).
+/// Why replacing a section of a Jira description, or of a live doc, with a
+/// read of it may discard a change made since the read
+/// (rust-works/jiraiya#698, rust-works/jiraiya#736).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaleRead {
     /// The section's body is not the one that was read.
@@ -228,8 +234,8 @@ pub enum StaleRead {
     Unchecked,
 }
 
-/// What to do with a replace of a section of a Jira description with a read of
-/// it, when the section has changed since.
+/// What to do with a replace of a section of a Jira description or of a live
+/// doc with a read of it, when the section has changed since.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnChangedSection {
     /// Fail. The string, if any, tells the user how to replace it regardless.
@@ -248,8 +254,8 @@ const UNCHECKED_READ: &str = "The section read gives no `digest` (one made by an
 const CHANGED_OVERWRITTEN: &str = "The section has changed since it was read: replacing it \
      discards what was changed. The diff shows what is replaced";
 
-/// What a replace of a section of the issue `id`, with a read that may be
-/// stale, has to say before it is made: the warning to give with it, if any.
+/// What a replace of a section of the issue or live doc `id`, with a read that
+/// may be stale, has to say before it is made: the warning to give with it, if any.
 ///
 /// # Errors
 ///
@@ -291,8 +297,9 @@ pub struct PatchChecks {
     /// What to do when the draft of a published page or blog post in the
     /// Confluence editor differs from it. Jira issues ignore it.
     pub on_editor_draft: OnEditorDraft,
-    /// Set by [`hold_to_read`] when a section of a Jira description is
-    /// replaced with a read that may predate a change to it. `None` otherwise.
+    /// Set by [`hold_to_read`] when a section of a Jira description or of a
+    /// live doc is replaced with a read that may predate a change to it. `None`
+    /// otherwise.
     pub stale_read: Option<StaleRead>,
     /// What to do when [`Self::stale_read`] says the section has changed.
     pub on_changed_section: OnChangedSection,
@@ -339,8 +346,9 @@ pub struct PatchPlan {
 /// them (rust-works/jiraiya#483), or is published and has a draft in the
 /// Confluence editor that differs from it and `checks.on_editor_draft`
 /// refuses that (rust-works/jiraiya#485), or when it replaces a section of a
-/// Jira description that has changed since the read it is replaced with, and
-/// `checks.on_changed_section` refuses that (rust-works/jiraiya#698).
+/// Jira description or a live doc that has changed since the read it is
+/// replaced with, and `checks.on_changed_section` refuses that
+/// (rust-works/jiraiya#698, rust-works/jiraiya#736).
 ///
 /// An edit that leaves the body as it is (rust-works/jiraiya#598) is planned
 /// as [`PatchPlan::unchanged`]. It writes nothing, so the checks of what a
@@ -1430,6 +1438,7 @@ mod tests {
                 status: Some("current".to_string()),
                 version: Some(3),
                 parent_id: None,
+                live_doc: false,
             },
         }
     }
@@ -1584,6 +1593,7 @@ mod tests {
                 status: Some("current".to_string()),
                 version: Some(4),
                 parent_id: None,
+                live_doc: false,
             },
             ..current()
         };
@@ -1669,5 +1679,79 @@ mod tests {
             .to_string();
             assert!(err.contains(wanted), "{err}");
         }
+    }
+
+    #[test]
+    fn a_section_read_of_a_live_doc_is_held_to_its_digest() {
+        // Issue rust-works/jiraiya#736: the version stays as it was.
+        const SITE: &str = "https://example.atlassian.net";
+        let page = |live_doc: bool, body: serde_json::Value| ContentItem {
+            id: "12345".to_string(),
+            title: "Plan".to_string(),
+            body_adf: Some(body),
+            metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::Page,
+                space_key: "ENG".to_string(),
+                status: Some("current".to_string()),
+                version: Some(1),
+                parent_id: None,
+                live_doc,
+            },
+        };
+        let selector = SectionSelector {
+            heading: "Install".to_string(),
+            level: None,
+            occurrence: None,
+        };
+        let body = crate::test_support::sectioned_body();
+        let mut typed = body.clone();
+        typed["content"][1]["content"][0]["text"] = serde_json::json!("Typed since.");
+        let mut marked = body.clone();
+        marked["content"][1]["content"][0]["marks"] = serde_json::json!([
+            {"type": "annotation", "attrs": {"id": "m", "annotationType": "inlineComment"}}
+        ]);
+        let read = crate::atlassian::section_view::section_document(
+            &page(true, body.clone()),
+            SITE,
+            &selector,
+        )
+        .unwrap();
+        let without_digest = read
+            .lines()
+            .filter(|line| !line.starts_with("digest: "))
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        assert_ne!(without_digest.len(), read.len(), "{read}");
+        let stale = |document: &str, now: &ContentItem| {
+            let fragment = parse_fragment(document, false, PatchProduct::Confluence).unwrap();
+            let edit = PatchEdit::ReplaceSection {
+                section: selector.clone(),
+                content: fragment.content,
+            };
+            let checks = PatchChecks {
+                expected_version: None,
+                on_detach: OnDetach::Allow,
+                on_unknown_media: OnUnknownMedia::Refuse(None),
+                on_editor_draft: OnEditorDraft::Refuse(None),
+                stale_read: None,
+                on_changed_section: OnChangedSection::Refuse(None),
+            };
+            hold_to_read(fragment.read.as_ref(), now, SITE, &edit, checks)
+                .unwrap()
+                .stale_read
+        };
+        assert_eq!(stale(&read, &page(true, body.clone())), None);
+        // A comment added since is no edit.
+        assert_eq!(stale(&read, &page(true, marked)), None);
+        assert_eq!(
+            stale(&read, &page(true, typed.clone())),
+            Some(StaleRead::Changed)
+        );
+        assert_eq!(
+            stale(&without_digest, &page(true, body)),
+            Some(StaleRead::Unchecked)
+        );
+        // A page has its version, and its read gives no digest.
+        assert_eq!(stale(&without_digest, &page(false, typed)), None);
     }
 }

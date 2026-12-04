@@ -87,6 +87,7 @@ impl ConfluenceApi {
             status: found.status.unwrap_or_else(|| "current".to_string()),
             version: found.version.map(|version| version.number),
             parent: None,
+            live_doc: false,
         })
     }
 
@@ -429,6 +430,7 @@ mod tests {
                 status: "current".to_string(),
                 version: Some(3),
                 parent: None,
+                live_doc: false,
             }
         );
         let error = api.removal_subject(Page, "777").await.unwrap_err();

@@ -15,7 +15,8 @@
 //!
 //! `same_draft_body` compares the Confluence editor's draft with the published
 //! body, setting aside more. `content_digest` fingerprints a run of blocks by
-//! what it says, to tell later whether it has changed.
+//! what it says, to tell later whether it has changed; `held_digest` does so
+//! for what a live doc holds, setting aside what `same_draft_body` does.
 
 use std::collections::BTreeMap;
 
@@ -57,8 +58,25 @@ pub(crate) fn content_digest(blocks: &[AdfNode]) -> serde_json::Result<String> {
     let doc = serde_json::json!({"type": "doc", "version": 1, "content": content});
     // Normalizing sorts every object's keys, so equal content is written as
     // equal text.
-    let text = normalize_document(Some(&doc)).to_string();
-    Ok(format!("sha256:{}", hex_encode(&Sha256::digest(text))))
+    Ok(digest_of(&normalize_document(Some(&doc)).to_string()))
+}
+
+/// A digest of `body`, ADF of the live doc `content_id`, and of its `title`
+/// where one is given, as `sha256:` and 64 hex digits: the same for content
+/// that [`same_draft_body`] takes to say the same under the same title.
+///
+/// A live doc is edited without a new version, so a read of one is told apart
+/// from what it holds later by this (rust-works/jiraiya#736). An absent body,
+/// and a `null` one, count as an empty one.
+pub(crate) fn held_digest(title: Option<&str>, body: Option<&Value>, content_id: &str) -> String {
+    let body = draft_form(body.unwrap_or(&Value::Null), content_id);
+    // A JSON array keeps a title apart from the body that follows it.
+    digest_of(&serde_json::json!([title, body]).to_string())
+}
+
+/// `sha256:` and the SHA-256 of `text` in hex.
+fn digest_of(text: &str) -> String {
+    format!("sha256:{}", hex_encode(&Sha256::digest(text)))
 }
 
 /// Takes the `localId` out of the attributes of `nodes`, which are nodes or

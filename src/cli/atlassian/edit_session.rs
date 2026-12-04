@@ -14,7 +14,7 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::atlassian::editor_draft::LiveDocDraftDiffers;
 use crate::atlassian::error::AtlassianError;
-use crate::atlassian::recheck::DraftMovedOn;
+use crate::atlassian::recheck::{DraftMovedOn, LiveDocMovedOn};
 use crate::utils::fs::ensure_dir_0700;
 use crate::utils::terminal::{safe_eprintln, safe_println};
 
@@ -77,8 +77,8 @@ struct EditSession {
     /// Whether the change last accepted could not be applied.
     rejected: bool,
     /// Whether nothing more may be accepted, as a live doc's draft differed
-    /// from it: applying a change later could replace what that draft held
-    /// without any check refusing it.
+    /// from it: Confluence publishes what such a draft holds, and the session
+    /// is tied to the doc as it was before.
     closed_to_accept: bool,
 }
 
@@ -171,6 +171,7 @@ impl EditSession {
             error.downcast_ref::<AtlassianError>(),
             Some(AtlassianError::VersionConflict { .. })
         ) || error.is::<DraftMovedOn>()
+            || error.is::<LiveDocMovedOn>()
         {
             // The session is tied to the content it started from.
             safe_println!(
@@ -188,8 +189,8 @@ impl EditSession {
     /// Reports that this session accepts nothing more, and where the edits are.
     fn say_accepting_is_closed(&self) {
         safe_println!(
-            "\nThis session accepts nothing more: once Confluence publishes what the live doc's \
-             draft holds, accepting would replace it without a version conflict. Quit, run \
+            "\nThis session accepts nothing more: it is tied to the live doc as it was read, and \
+             Confluence publishes what the doc's draft holds without a new version. Quit, run \
              `edit` again, and copy your changes from {}",
             self.file.display()
         );
@@ -589,6 +590,16 @@ mod tests {
         session.reject(&conflict.into());
 
         assert!(session.rejected);
+        session.discard();
+    }
+
+    #[tokio::test]
+    async fn a_live_doc_that_moved_on_cannot_be_accepted_again() {
+        let mut session = EditSession::create("12345", ORIGINAL.to_string()).unwrap();
+        session.reject(&crate::atlassian::recheck::LiveDocMovedOn("Refusing".to_string()).into());
+        assert!(session.rejected);
+        // Accepting is not closed: the refusal alone says it cannot succeed.
+        assert!(!session.closed_to_accept);
         session.discard();
     }
 }

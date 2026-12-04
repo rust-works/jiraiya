@@ -351,7 +351,8 @@ pub(super) async fn patch_confluence(
             OnUnknownMedia::Refuse(Some("set `unlink_media: true`"))
         },
         on_editor_draft: on_editor_draft(params.overwrite_editor_draft),
-        // For a section of a Jira description; a page has its version.
+        // A page has its version, and a changed section of a live doc is not
+        // replaced.
         stale_read: None,
         on_changed_section: OnChangedSection::Refuse(None),
     };
@@ -417,7 +418,9 @@ impl JiraiyaServer {
                        crosses formatting. New content reusing a `localId` or `annotation-id` \
                        held elsewhere on the page is refused. The edit is written only if the \
                        page has not changed since it was read (and `version`, if given, is \
-                       refused on mismatch: read again and reapply). Dropping the highlight \
+                       refused on mismatch: read again and reapply). A live doc is edited \
+                       without a new version, so a section read of one gives a `digest`: keep \
+                       it, and a replace is refused once the section differs. Dropping the highlight \
                        of an open inline comment is refused unless `detach_comments: true`, and \
                        a page holding media whose attachment Confluence cannot find (as when \
                        it is in the trash) is refused unless `unlink_media: true`, and a \

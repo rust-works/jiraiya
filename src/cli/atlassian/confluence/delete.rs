@@ -237,7 +237,9 @@ fn removal_messages(
 mod tests {
     use super::*;
     use crate::atlassian::client::AtlassianClient;
-    use crate::test_support::{content_answer, mount_content_changed_once, paragraph_body, Answer};
+    use crate::test_support::{
+        as_live_doc, content_answer, mount_content_changed_once, paragraph_body, Answer,
+    };
     use std::io::Cursor;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -1818,5 +1820,51 @@ mod tests {
             out.contains("Deleted blog post 777 from https://example.atlassian.net."),
             "{out}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_live_doc_edited_while_a_purge_is_asked_about_is_not_purged() {
+        // Issue rust-works/jiraiya#736: neither version nor title changes.
+        for status in ["current", "trashed"] {
+            let live = |text: &str| as_live_doc(held((status, 1), "Notes", text));
+            for (then, expected) in [("Typed meanwhile.", false), ("Text.", true)] {
+                let (result, sent, body_reads) = delete_changed_while_asked(
+                    ConfluenceContentType::Page,
+                    (true, false),
+                    live("Text."),
+                    live(then),
+                )
+                .await;
+                assert_eq!(body_reads, 2, "{status}");
+                if expected {
+                    result.unwrap();
+                    assert!(sent.contains(&Some("purge=true".to_string())), "{sent:?}");
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "Page 777 was not deleted: its body changed while you were asked, and a \
+                         purge cannot be undone. Nothing was deleted: look at the page, then run \
+                         the command again"
+                    );
+                    assert!(sent.is_empty(), "{sent:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_doc_edited_while_asked_about_is_still_moved_to_the_trash() {
+        // The trash can be restored from, so its body is not read.
+        let live = |text: &str| as_live_doc(held(("current", 1), "Notes", text));
+        let (result, sent, body_reads) = delete_changed_while_asked(
+            ConfluenceContentType::Page,
+            (false, false),
+            live("Text."),
+            live("Typed meanwhile."),
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(sent, [None]);
+        assert_eq!(body_reads, 0);
     }
 }

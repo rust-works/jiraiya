@@ -278,8 +278,8 @@ pub struct ConfluenceWriteParams {
     #[serde(default)]
     pub allow_mismatch: bool,
     /// Overwrites the page even when it has changed since the `version` in the
-    /// document's frontmatter. Without it such a stale document fails with a
-    /// version conflict. Defaults to `false`.
+    /// document's frontmatter, or, for a live doc, since its `digest`. Without
+    /// it such a stale document is refused. Defaults to `false`.
     #[serde(default)]
     pub ignore_version: bool,
     /// Writes a body that drops the `annotation-id` span of an open inline
@@ -3126,6 +3126,9 @@ impl JiraiyaServer {
                        The frontmatter `version` is an optimistic lock: if the page has changed \
                        since, the write fails with a version conflict — read the page again and \
                        reapply the change (`ignore_version: true` overwrites the newer version). \
+                       A live doc is edited without a new version, so a read of one also gives a \
+                       `digest`: keep it, and the write is refused in the same way once the live \
+                       doc has another title or body. \
                        A draft is updated as a draft; a trashed or archived page is not written. \
                        Content with the page's own title and body is not written: the result \
                        says no changes were detected (`allow_unchanged: true` sends it anyway). \
@@ -6407,6 +6410,7 @@ mod tests {
                 status: Some("current".to_string()),
                 version: Some(1),
                 parent_id: None,
+                live_doc: false,
             },
         };
 
@@ -6436,6 +6440,7 @@ mod tests {
                 status: None,
                 version: None,
                 parent_id: None,
+                live_doc: false,
             },
         };
         let adf = render_content_item(&item, ContentFormat::Adf, "https://org").unwrap();

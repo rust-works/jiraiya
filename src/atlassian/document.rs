@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::adf_compare::held_digest;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::convert::{adf_to_markdown, ends_in_lone_backslash};
@@ -286,6 +287,13 @@ pub struct ConfluenceFrontmatter {
         deserialize_with = "deserialize_optional_id"
     )]
     pub parent_id: Option<String>,
+
+    /// For a live doc, a digest of the title and body as read. A live doc is
+    /// edited without a new version, so this, not [`Self::version`], says
+    /// whether it has changed since (rust-works/jiraiya#736). Omitted for any
+    /// other content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 /// Deserializes a string that a blank value (a YAML null) leaves empty.
@@ -1342,6 +1350,7 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             status,
             version,
             parent_id,
+            live_doc,
         } => JfmFrontmatter::Confluence(ConfluenceFrontmatter {
             content_type: *content_type,
             instance: instance_url.to_string(),
@@ -1351,6 +1360,8 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             status: status.clone(),
             version: *version,
             parent_id: parent_id.clone(),
+            digest: live_doc
+                .then(|| held_digest(Some(&item.title), item.body_adf.as_ref(), &item.id)),
         }),
     };
 
@@ -2097,6 +2108,7 @@ mod tests {
             status: None,
             version: None,
             parent_id: None,
+            digest: None,
         });
         assert!(fm.jira_custom_fields().is_none());
     }
@@ -2799,6 +2811,7 @@ mod tests {
                 status: Some("current".to_string()),
                 version: Some(7),
                 parent_id: None,
+                digest: None,
             }),
             body: "Page body here.\n".to_string(),
         };
@@ -2823,6 +2836,7 @@ mod tests {
                 status: None,
                 version: Some(3),
                 parent_id: Some("88888".to_string()),
+                digest: None,
             }),
             body: "Content.\n".to_string(),
         };
@@ -2888,6 +2902,7 @@ mod tests {
                 status: Some("current".to_string()),
                 version: Some(5),
                 parent_id: None,
+                live_doc: false,
             },
         };
         let doc = content_item_to_document(&item, "https://org.atlassian.net").unwrap();
@@ -2907,6 +2922,7 @@ mod tests {
                 status: Some("current".to_string()),
                 version: Some(2),
                 parent_id: None,
+                live_doc: false,
             },
         }
     }
@@ -2940,6 +2956,7 @@ mod tests {
             status: Some("current".to_string()),
             version: Some(2),
             parent_id: None,
+            live_doc: false,
         };
         let rendered = content_item_to_document(&item, "https://org.atlassian.net")
             .unwrap()
@@ -3351,6 +3368,7 @@ mod tests {
                 status: None,
                 version: Some(3),
                 parent_id: Some("678".to_string()),
+                digest: None,
             }),
             body: String::new(),
         };

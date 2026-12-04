@@ -55,8 +55,9 @@ pub enum OnEditorDraft {
 /// The refusal of a change to a live doc whose editor draft differs from it.
 ///
 /// Confluence publishes the edits in such a draft by itself, without a new
-/// version number, so the same change, sent again against the reading it was
-/// planned on, can pass every check and replace them.
+/// version number, so the reading the change was planned on goes out of date
+/// although its version still matches (rust-works/jiraiya#736; see
+/// [`crate::atlassian::recheck::LiveDocMovedOn`]).
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct LiveDocDraftDiffers(pub(crate) String);
@@ -111,8 +112,8 @@ impl DraftChange {
             // The document written may be older than the edits it waits for.
             Self::Write => {
                 "Wait, read it again and make the change on that reading: publishing those \
-                 edits leaves the version number as it was, so a document read earlier would \
-                 replace them without a version conflict"
+                 edits leaves the version number as it was, so a document read earlier is out \
+                 of date although its version matches"
             }
             // A restore replaces the body whatever was read before, so what
             // gets published meanwhile is worth a look first.
@@ -346,6 +347,7 @@ mod tests {
                 status: Some(status.to_string()),
                 version: Some(4),
                 parent_id: None,
+                live_doc: false,
             },
         }
     }
@@ -448,9 +450,9 @@ mod tests {
              discard. Nothing was written: it is a live doc, which has no Publish or Update \
              button, as Confluence publishes its edits by itself, about half a minute after they \
              are made. Wait, read it again and make the change on that reading: publishing those \
-             edits leaves the version number as it was, so a document read earlier would replace \
-             them without a version conflict. A draft that still differs after that may only be \
-             out of date, as after a title restore. To write it anyway, pass \
+             edits leaves the version number as it was, so a document read earlier is out of date \
+             although its version matches. A draft that still differs after that may only be out \
+             of date, as after a title restore. To write it anyway, pass \
              --overwrite-editor-draft"
         );
 

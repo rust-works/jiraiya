@@ -570,8 +570,11 @@ included, a published page or blog post whose draft differs from it. Ask the
 user to publish or discard the changes in the editor, or, once they agree to
 lose them, set `overwrite_editor_draft: true`; the result then warns. A live doc
 has nothing to publish or discard: wait about half a minute and read it again
-before retrying, as its edits are published without a new version, so older
-content would replace them with no version conflict (see
+before retrying, as its edits are published without a new version. A read of one
+therefore gives a `digest` in its frontmatter (keep it), and
+`confluence_write` and a section replace with
+`confluence_patch` refuse a read whose content the live doc no longer has
+(`ignore_version: true` overrides a write; see
 [live docs](specs/jfm.md#live-docs)). After an
 overridden change, the editor can show a stale title, doubled text or lost
 edits: check it there before publishing from it (see
