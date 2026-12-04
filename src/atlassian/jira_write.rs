@@ -11,7 +11,9 @@
 //! [`JiraDocument::body`] themselves, so it can be validated before any request
 //! is made, and [`DescriptionEffect::of`] says whether it differs from the
 //! issue's, and so whether it is sent. A description written without a
-//! document is compared the same way ([`DescriptionEffect::read`]).
+//! document is compared the same way, whether it is a body
+//! ([`DescriptionEffect::read`]) or an explicit field
+//! ([`compare_description_field`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -332,14 +334,16 @@ impl DescriptionEffect {
     /// so an empty body leaves it `null`.
     pub fn of(current: &JiraIssue, wanted: &AdfDocument) -> Result<Self> {
         let wanted = serde_json::to_value(wanted).context("Failed to serialize ADF document")?;
-        let current = current.description_adf.as_ref();
-        Ok(if same_document(current, Some(&wanted)) {
+        Ok(Self::of_value(current, &wanted))
+    }
+
+    /// [`Self::of`] of `wanted` as it is sent: an ADF document, or `null`.
+    fn of_value(current: &JiraIssue, wanted: &serde_json::Value) -> Self {
+        if same_document(current.description_adf.as_ref(), Some(wanted)) {
             Self::Unchanged
-        } else if same_document(None, Some(&wanted)) {
-            Self::Clear
         } else {
-            Self::Overwrite
-        })
+            Self::unread_value(wanted)
+        }
     }
 
     /// Reads the issue `key` and compares `wanted` with its description, as
@@ -347,17 +351,9 @@ impl DescriptionEffect {
     /// warning, when the issue cannot be read: the body is then sent, since
     /// leaving it out by mistake would lose a change.
     pub async fn read(client: &AtlassianClient, key: &str, wanted: &AdfDocument) -> Option<Self> {
-        let compared = match client.get_issue(key).await {
-            Ok(current) => Self::of(&current, wanted),
-            Err(err) => Err(err),
-        };
-        compared
-            .map_err(|err| {
-                warnings::report(format!(
-                    "{key} was not read, so the description was not compared with its current \
-                     one: {err:#}"
-                ));
-            })
+        let current = read_for_description(client, key).await?;
+        Self::of(&current, wanted)
+            .map_err(|err| report_not_compared(key, &err))
             .ok()
     }
 
@@ -365,9 +361,12 @@ impl DescriptionEffect {
     /// compare it with, so it is sent: `Clear` for an empty body, otherwise
     /// `Overwrite`.
     pub fn unread(wanted: &AdfDocument) -> Self {
-        let empty =
-            serde_json::to_value(wanted).is_ok_and(|wanted| same_document(None, Some(&wanted)));
-        if empty {
+        serde_json::to_value(wanted).map_or(Self::Overwrite, |wanted| Self::unread_value(&wanted))
+    }
+
+    /// [`Self::unread`] of `wanted` as it is sent: an ADF document, or `null`.
+    fn unread_value(wanted: &serde_json::Value) -> Self {
+        if same_document(None, Some(wanted)) {
             Self::Clear
         } else {
             Self::Overwrite
@@ -409,6 +408,58 @@ impl DescriptionEffect {
             to: to.to_string(),
         })
     }
+}
+
+/// The issue `key`, read to compare a description with its own, or `None`,
+/// with a warning, when it cannot be read.
+async fn read_for_description(client: &AtlassianClient, key: &str) -> Option<JiraIssue> {
+    client
+        .get_issue(key)
+        .await
+        .map_err(|err| report_not_compared(key, &err))
+        .ok()
+}
+
+fn report_not_compared(key: &str, err: &anyhow::Error) {
+    warnings::report(format!(
+        "{key} was not read, so the description was not compared with its current one: {err:#}"
+    ));
+}
+
+/// Takes out of `fields` a description that says what that of `key` does.
+///
+/// `fields` holds the explicit values of a write that carries no description
+/// body (issue rust-works/jiraiya#650). The comparison is that of
+/// [`DescriptionEffect::read`], for a body. When the issue cannot be read the
+/// value stays, with a warning.
+///
+/// `None` when `fields` has no description that can be compared: none at all,
+/// or a value that is neither an ADF document nor `null`, which is left for
+/// Jira to judge. Fails on a site whose issues cannot be edited, before any
+/// request, as the write would.
+pub async fn compare_description_field(
+    client: &AtlassianClient,
+    key: &str,
+    fields: &mut BTreeMap<String, serde_json::Value>,
+) -> Result<Option<DescriptionEffect>> {
+    let Some(wanted) = fields.get(DESCRIPTION).filter(|v| is_rich_text_value(v)) else {
+        return Ok(None);
+    };
+    client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
+    let effect = match read_for_description(client, key).await {
+        Some(current) => DescriptionEffect::of_value(&current, wanted),
+        None => DescriptionEffect::unread_value(wanted),
+    };
+    if !effect.sends() {
+        fields.remove(DESCRIPTION);
+    }
+    Ok(Some(effect))
+}
+
+/// Whether `value` is what a rich-text field is sent or read as: an ADF
+/// document, or `null` for none.
+fn is_rich_text_value(value: &serde_json::Value) -> bool {
+    value.is_null() || is_adf_document(value)
 }
 
 /// Compares `document` with `current`, the issue as it stands, and returns the

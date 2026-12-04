@@ -46,7 +46,7 @@ use crate::atlassian::jira_types::{
     JiraVisibilityType,
 };
 use crate::atlassian::jira_write::{
-    plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
+    compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::section_document;
@@ -1149,8 +1149,13 @@ struct JiraEditReport {
     status: &'static str,
     /// The issue that was updated.
     key: String,
-    /// Canonical ids of the fields sent in the update, in wire order.
+    /// Canonical ids of the fields sent in the update, in wire order. Empty
+    /// when nothing was sent.
     updated_fields: Vec<String>,
+    /// Fields left out because the issue already holds what was asked: only
+    /// the description is compared.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unchanged_fields: Vec<String>,
 }
 
 /// Sets arbitrary fields on an existing issue: resolves display names or
@@ -1160,6 +1165,10 @@ struct JiraEditReport {
 /// Unlike `run_jira_write`'s `fields` escape hatch, an editmeta failure here
 /// is fatal — name resolution is this tool's whole contract, so there is no
 /// pass-through fallback.
+///
+/// A description that says what the issue's does is not sent
+/// ([`compare_description_field`]); when it was the only field, nothing is
+/// sent, on a dry run too, and the report says so.
 async fn run_jira_edit(
     client: &AtlassianClient,
     cache: &CatalogueCache,
@@ -1172,8 +1181,26 @@ async fn run_jira_edit(
     }
     client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
     let scalars = json_fields_to_yaml_scalars(fields);
-    let resolved = resolve_on_edit_screen(client, cache, key, &scalars).await?;
+    let mut resolved = resolve_on_edit_screen(client, cache, key, &scalars).await?;
     check_parent_override(client, cache, key, &resolved).await?;
+    let unchanged_fields: Vec<String> = compare_description_field(client, key, &mut resolved)
+        .await?
+        .filter(|effect| !effect.sends())
+        .map(|_| "description".to_string())
+        .into_iter()
+        .collect();
+    // Something was supplied, so nothing left means it is all unchanged.
+    let report = |updated_fields| {
+        yaml_result(&JiraEditReport {
+            status: "ok",
+            key: key.to_string(),
+            updated_fields,
+            unchanged_fields,
+        })
+    };
+    if resolved.is_empty() {
+        return report(Vec::new());
+    }
 
     if dry_run {
         check_new_parent(client, key, &resolved).await?;
@@ -1192,11 +1219,7 @@ async fn run_jira_edit(
     client
         .update_issue_with_custom_fields(key, None, None, &resolved)
         .await?;
-    yaml_result(&JiraEditReport {
-        status: "ok",
-        key: key.to_string(),
-        updated_fields: resolved.keys().cloned().collect(),
-    })
+    report(resolved.keys().cloned().collect())
 }
 
 /// Checks a new parent among the `fields` a call would send to edit `key`, as a
@@ -1264,8 +1287,9 @@ async fn resolve_on_edit_screen(
 /// A `description` in `extra_fields` alongside `content` is rejected.
 ///
 /// Content is sent as the description only when it differs from the issue's,
-/// whether or not it is a document. Without a document, an issue that cannot be
-/// read gets it uncompared, with a warning.
+/// whether or not it is a document, and so is a `description` in
+/// `extra_fields`. Without a document, an issue that cannot be read gets it
+/// uncompared, with a warning.
 #[allow(clippy::too_many_arguments)]
 async fn run_jira_write(
     client: &AtlassianClient,
@@ -1374,9 +1398,9 @@ async fn run_jira_write(
     } else {
         None
     };
-    // Issues #486 and rust-works/jiraiya#544: an unchanged body is not sent,
-    // so the issue's history records no description change, and a `null` one
-    // stays `null`.
+    // Issues #486, rust-works/jiraiya#544 and #650: an unchanged description
+    // is not sent, so the issue's history records no description change, and a
+    // `null` one stays `null`.
     let effect = match (&plan, &adf) {
         (Some(plan), _) => Some(plan.description),
         (None, Some(body)) => {
@@ -1384,7 +1408,9 @@ async fn run_jira_write(
             client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
             DescriptionEffect::read(client, key, body).await
         }
-        (None, None) => None,
+        // Without a body, `fields` may set the description; it is taken out
+        // of them when unchanged.
+        (None, None) => compare_description_field(client, key, &mut merged).await?,
     };
     if effect.is_some_and(|effect| !effect.sends()) {
         adf = None;
@@ -2028,8 +2054,9 @@ impl JiraiyaServer {
                        path form when the body is already on disk. JFM is GitHub-style markdown — \
                        see resource `jiraiya://specs/jfm` for syntax. Whatever its form, `content` is \
                        compared with the issue's description and sent only when it differs in \
-                       content; when that leaves nothing to send, nothing is. Content that is \
-                       no document is sent anyway, with a warning, if the issue cannot be read. JFM content that opens with \
+                       content, as is a `description` in `fields`; when that leaves nothing to \
+                       send, nothing is. A description that is not a document is sent anyway, \
+                       with a warning, if the issue cannot be read. JFM content that opens with \
                        a `---` line is a document with YAML frontmatter (e.g. edited `jira_read` \
                        output), and the writable fields that differ from the issue are applied too: `summary`, `labels`, `priority`, \
                        `issue_type`, `parent` (an issue key), `assignee` (a display name matching exactly one active user), \
@@ -2112,14 +2139,16 @@ impl JiraiyaServer {
                        values for rich-text fields are JFM markdown auto-converted to ADF; \
                        pass a raw ADF object (`{\"type\": \"doc\", ...}`) to bypass \
                        conversion. `null` or `\"\"` clears a field (a list field is sent as \
-                       `[]`). Complements `jira_write` (description \
+                       `[]`). A description that says what the issue's does is not sent, and \
+                       is listed under `unchanged_fields`. Complements `jira_write` (description \
                        body, assignee/reporter, raw-id fields); to change workflow status use \
                        `jira_transition`; for the issue type, `jira_write` a document or \
                        `jira_move`; for hierarchy `jira_link_parent` remains the \
                        canonical surface. Set `dry_run: true` to preview the request (method, \
                        path, body) without updating; it fails for a new parent that does not \
                        exist or cannot hold the issue. Returns `{status: ok, key, \
-                       updated_fields}` as YAML. Mirrors the CLI's `jiraiya jira \
+                       updated_fields}` as YAML, with an empty `updated_fields` when there is \
+                       nothing to send, on a dry run too. Mirrors the CLI's `jiraiya jira \
                        write --set-field`.",
         annotations(
             title = "Edit Jira issue fields",
@@ -10607,6 +10636,233 @@ mod tests {
                 [serde_json::json!({"description": adf_paragraph("Body")})]
             );
         }
+    }
+
+    // ── an unchanged description given as a field (rust-works/jiraiya#650) ──
+
+    /// Mounts an edit screen of PROJ-1 with the description and labels.
+    async fn mount_description_screen(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"fields": {
+                    "description": {"name": "Description",
+                        "schema": {"type": "string", "system": "description"}},
+                    "labels": {"name": "Labels",
+                        "schema": {"type": "array", "items": "string", "system": "labels"}}
+                }})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// `jira_write` of `fields` alone to PROJ-1 on `server`.
+    async fn write_fields(
+        server: &MockServer,
+        fields: &[(&str, serde_json::Value)],
+        dry_run: bool,
+    ) -> String {
+        run_jira_write(
+            &mock_client(&server.uri()),
+            &mock_cache(),
+            "PROJ-1",
+            None,
+            ReadFormat::Jfm,
+            None,
+            None,
+            Some(&edit_fields(fields)),
+            dry_run,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// `jira_edit` of `fields` on PROJ-1 on `server`, with its report as YAML.
+    async fn edit_report(
+        server: &MockServer,
+        fields: &[(&str, serde_json::Value)],
+        dry_run: bool,
+    ) -> serde_norway::Value {
+        let report = run_jira_edit(
+            &mock_client(&server.uri()),
+            &mock_cache(),
+            "PROJ-1",
+            &edit_fields(fields),
+            dry_run,
+        )
+        .await
+        .unwrap();
+        serde_norway::from_str(&report).unwrap()
+    }
+
+    /// Descriptions that say what the stored one does.
+    fn identical_descriptions() -> Vec<(serde_json::Value, serde_json::Value)> {
+        let empty = serde_json::json!({"version": 1, "type": "doc", "content": []});
+        vec![
+            (stored_body(), adf_paragraph("Body")),
+            (stored_body(), serde_json::json!("Body")),
+            (serde_json::Value::Null, serde_json::Value::Null),
+            (serde_json::Value::Null, serde_json::json!("")),
+            (serde_json::Value::Null, empty),
+        ]
+    }
+
+    /// Descriptions that do not.
+    fn different_descriptions() -> Vec<(serde_json::Value, serde_json::Value)> {
+        vec![
+            (serde_json::Value::Null, adf_paragraph("Body")),
+            (stored_body(), serde_json::json!("Other")),
+            (stored_body(), serde_json::Value::Null),
+        ]
+    }
+
+    /// The GETs of the issue itself, and the fields of each PUT.
+    async fn issue_reads_and_puts(server: &MockServer) -> (usize, Vec<serde_json::Value>) {
+        let reads = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::GET)
+            .filter(|r| r.url.path() == "/rest/api/3/issue/PROJ-1")
+            .count();
+        (reads, traffic(server).await.1)
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_of_an_identical_description_field_sends_nothing() {
+        for (stored, given) in identical_descriptions() {
+            let server = mount_description(stored).await;
+            mount_description_screen(&server).await;
+            let fields = [("description", given.clone())];
+            for (dry_run, would) in [(false, "was"), (true, "would be")] {
+                assert_eq!(
+                    write_fields(&server, &fields, dry_run).await,
+                    format!("No writable changes for PROJ-1; nothing {would} sent.\nchanges: []\n"),
+                    "{given}"
+                );
+            }
+            assert_eq!(issue_reads_and_puts(&server).await, (2, vec![]), "{given}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_sends_a_different_description_field() {
+        for (stored, given) in different_descriptions() {
+            let server = mount_description(stored).await;
+            mount_description_screen(&server).await;
+            let report = write_fields(&server, &[("description", given.clone())], false).await;
+            assert_eq!(report, "Updated PROJ-1.\n");
+            let (reads, puts) = issue_reads_and_puts(&server).await;
+            assert_eq!(reads, 1, "{given}");
+            assert!(puts[0].get("description").is_some(), "{puts:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_leaves_an_identical_description_field_out_beside_another() {
+        let server = mount_description(stored_body()).await;
+        let fields = [
+            ("description", adf_paragraph("Body")),
+            ("labels", serde_json::json!(["a"])),
+        ];
+        let preview = write_fields(&server, &fields, true).await;
+        let yaml: serde_norway::Value = serde_norway::from_str(&preview).unwrap();
+        assert!(
+            yaml["body"]["fields"].get("description").is_none(),
+            "{preview}"
+        );
+        assert_eq!(
+            write_fields(&server, &fields, false).await,
+            "Updated PROJ-1.\n"
+        );
+        assert_eq!(
+            traffic(&server).await.1,
+            [serde_json::json!({"labels": ["a"]})]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_does_not_compare_a_description_field_that_is_not_adf() {
+        // Jira judges it.
+        let server = mount_description(stored_body()).await;
+        write_fields(&server, &[("description", serde_json::json!(5))], false).await;
+        assert_eq!(
+            issue_reads_and_puts(&server).await,
+            (0, vec![serde_json::json!({"description": 5})])
+        );
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_of_an_identical_description_sends_nothing() {
+        for (stored, given) in identical_descriptions() {
+            let server = mount_description(stored).await;
+            mount_description_screen(&server).await;
+            for dry_run in [false, true] {
+                let report = edit_report(&server, &[("Description", given.clone())], dry_run).await;
+                let expected: serde_norway::Value = serde_norway::from_str(
+                    "status: ok\nkey: PROJ-1\nupdated_fields: []\nunchanged_fields:\n- description\n",
+                )
+                .unwrap();
+                assert_eq!(report, expected, "{given}");
+            }
+            assert_eq!(issue_reads_and_puts(&server).await, (2, vec![]), "{given}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_sends_a_different_description() {
+        for (stored, given) in different_descriptions() {
+            let server = mount_description(stored).await;
+            mount_description_screen(&server).await;
+            let report = edit_report(&server, &[("Description", given.clone())], false).await;
+            assert_eq!(report["updated_fields"][0].as_str(), Some("description"));
+            assert!(report.get("unchanged_fields").is_none(), "{report:?}");
+            let (reads, puts) = issue_reads_and_puts(&server).await;
+            assert_eq!(reads, 1, "{given}");
+            assert!(puts[0].get("description").is_some(), "{puts:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_leaves_an_identical_description_out_beside_a_field() {
+        let server = mount_description(stored_body()).await;
+        mount_description_screen(&server).await;
+        let fields = [
+            ("Description", serde_json::json!("Body")),
+            ("Labels", serde_json::json!(["a"])),
+        ];
+        let preview = edit_report(&server, &fields, true).await;
+        assert!(
+            preview["body"]["fields"].get("description").is_none(),
+            "{preview:?}"
+        );
+        let report = edit_report(&server, &fields, false).await;
+        assert_eq!(report["updated_fields"][0].as_str(), Some("labels"));
+        assert_eq!(report["unchanged_fields"][0].as_str(), Some("description"));
+        assert_eq!(
+            traffic(&server).await.1,
+            [serde_json::json!({"labels": ["a"]})]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_sends_a_description_when_the_issue_cannot_be_read() {
+        let server = MockServer::start().await;
+        mount_description_screen(&server).await;
+        mount_put(&server).await;
+        let fields = [("Description", serde_json::json!("Body"))];
+        let (report, warned) =
+            crate::atlassian::warnings::collect(edit_report(&server, &fields, false)).await;
+        assert_eq!(report["updated_fields"][0].as_str(), Some("description"));
+        assert!(
+            warned[0].starts_with("PROJ-1 was not read, so the description was not compared"),
+            "{warned:?}"
+        );
+        assert_eq!(
+            traffic(&server).await.1,
+            [serde_json::json!({"description": adf_paragraph("Body")})]
+        );
     }
 
     #[tokio::test]
