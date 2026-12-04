@@ -272,20 +272,21 @@ pub struct CreateMetaAllowedValue {
 /// Jira Cloud names a user by account ID. Server and Data Center have no
 /// account ID: they name a user by `name` (the user name) and `key`. Each
 /// field the deployment does not have is empty (`account_id`) or `None`, and
-/// left out of the output.
+/// left out of the output. It is read under Jira's names and written under
+/// these field names, as other users in the output are.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JiraUser {
     /// User display name.
-    #[serde(rename = "displayName")]
+    #[serde(rename(deserialize = "displayName"))]
     pub display_name: String,
 
     /// User email address.
-    #[serde(rename = "emailAddress")]
+    #[serde(rename(deserialize = "emailAddress"))]
     pub email_address: Option<String>,
 
     /// Account ID (Jira Cloud); empty on Server and Data Center.
     #[serde(
-        rename = "accountId",
+        rename(deserialize = "accountId"),
         default,
         skip_serializing_if = "String::is_empty"
     )]

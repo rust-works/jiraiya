@@ -7222,7 +7222,7 @@ mod tests {
             .unwrap();
         assert!(yaml.contains("votes: 2"), "{yaml}");
         assert!(yaml.contains("has_voted: true"), "{yaml}");
-        assert!(yaml.contains("accountId: abc"), "{yaml}");
+        assert!(yaml.contains("account_id: abc"), "{yaml}");
     }
 
     #[tokio::test]
