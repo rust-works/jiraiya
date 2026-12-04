@@ -2410,6 +2410,17 @@ mod tests {
         let plan = plan_sections(other, &tag, &[]).await.unwrap();
         assert!(plan.fields.is_empty(), "{:?}", plan.fields);
         assert_eq!(plan.warnings, [other_site_ids("`customfield_30`")]);
+        // An empty one asks for nothing.
+        let empty = format!(
+            "---\ntype: jira\ninstance: '{other}'\nproject: PROJ\nsummary: S\n---\n\n---\n\
+             <!-- field: customfield_30 (customfield_30) -->\n"
+        );
+        let server = namesake_site().await;
+        let create = resolve_jira_create(&empty, None, None, None, Vec::new()).unwrap();
+        assert_eq!(create.custom_sections.len(), 1);
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
         // An explicit value of that ID is meant for this site.
         let plan = plan_sections(other, &tag, &[("customfield_30", "Mine")])
             .await
