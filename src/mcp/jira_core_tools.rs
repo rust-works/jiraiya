@@ -692,8 +692,8 @@ struct ReadManyItem {
     error: Option<String>,
 }
 
-/// Reads several issues with one bulk request per 100 keys and returns a YAML
-/// list in the order asked: `{key, content}` for each issue read, `content`
+/// Reads several issues with [`AtlassianClient::bulk_fetch_issues`] and returns
+/// a YAML list in the order asked: `{key, content}` for each issue read, `content`
 /// being what `jira_read` returns for it, and `{key, error}` for each key
 /// that could not be read.
 async fn run_jira_read_many(

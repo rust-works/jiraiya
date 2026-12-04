@@ -339,7 +339,8 @@ impl AtlassianClient {
     /// its own key) or why it could not be read; see `match_requested` for
     /// keys that differ from the issue's. When several such keys leave it
     /// unclear which issue is whose, each is asked for in a request of its
-    /// own (see `to_ask_alone`).
+    /// own (see `to_ask_alone`). If one of those requests fails, what was
+    /// read is still returned, and the keys left unpaired say why.
     ///
     /// # Errors
     ///
@@ -374,7 +375,7 @@ impl AtlassianClient {
                 .collect();
             entries.extend(
                 self.match_chunk(chunk, fetched, response.issue_errors)
-                    .await?,
+                    .await,
             );
         }
         Ok(entries)
@@ -384,9 +385,10 @@ impl AtlassianClient {
     /// oldest first and cut to its oldest `limit` changes (`0` for all), as
     /// [`Self::get_changelog`] reads one.
     ///
-    /// Maps the keys to issue IDs with `issue/bulkfetch`, then reads every
-    /// page of `changelog/bulkfetch` for up to [`BULK_FETCH_CHANGELOGS_MAX`]
-    /// issues at a time. Returns one entry per key, as
+    /// Maps the keys to issue IDs with `issue/bulkfetch` (with further
+    /// requests as in [`Self::bulk_fetch_issues`]), then reads every page of
+    /// `changelog/bulkfetch` for up to [`BULK_FETCH_CHANGELOGS_MAX`] issues
+    /// at a time. Returns one entry per key, as
     /// [`Self::bulk_fetch_issues`] does. Change times are RFC 3339 in UTC.
     ///
     /// # Errors
@@ -414,7 +416,7 @@ impl AtlassianClient {
                 .collect();
             issue_ids.extend(
                 self.match_chunk(chunk, fetched, response.issue_errors)
-                    .await?,
+                    .await,
             );
         }
 
@@ -465,30 +467,57 @@ impl AtlassianClient {
 
     /// [`match_requested`] for the response to one request for `chunk`, after
     /// asking for each identifier [`to_ask_alone`] names.
+    ///
+    /// The first of those requests to fail ends them, so that what the
+    /// response already holds is not lost with it. Each identifier not asked
+    /// about that then fails for want of an issue says why.
     async fn match_chunk<T: Clone + Send>(
         &self,
         chunk: &[String],
         fetched: Vec<Fetched<T>>,
         errors: Vec<BulkIssueError>,
-    ) -> Result<Vec<BulkEntry<T>>> {
+    ) -> Vec<BulkEntry<T>> {
         let summary = ["summary".to_string()];
+        let ask = to_ask_alone(chunk, &fetched, &errors);
         let mut answers = HashMap::new();
-        for identifier in to_ask_alone(chunk, &fetched, &errors) {
-            let response = self
-                .post_issue_bulkfetch(std::slice::from_ref(identifier), &summary, false)
-                .await
-                .with_context(|| format!("Failed to find the issue that {identifier} names"))?;
-            let id = response
-                .issues
-                .into_iter()
-                .map(|issue| issue.id)
-                .chain(response.issue_errors.into_iter().map(|error| error.id))
-                .next();
-            if let Some(id) = id {
-                answers.insert(identifier.as_str(), id);
+        let mut stopped = None;
+        for (at, identifier) in ask.iter().enumerate() {
+            let alone = std::slice::from_ref(*identifier);
+            match self.post_issue_bulkfetch(alone, &summary, false).await {
+                Ok(response) => {
+                    let id = response
+                        .issues
+                        .into_iter()
+                        .map(|issue| issue.id)
+                        .chain(response.issue_errors.into_iter().map(|error| error.id))
+                        .next();
+                    if let Some(id) = id {
+                        answers.insert(identifier.as_str(), id);
+                    }
+                }
+                Err(error) => {
+                    stopped = Some((&ask[at..], format!("{error:#}")));
+                    break;
+                }
             }
         }
-        Ok(match_requested(chunk, fetched, errors, &answers))
+        let mut entries = match_requested(chunk, fetched, errors, &answers);
+        if let Some((unasked, why)) = stopped {
+            // The first entries are those of `chunk`, in its order.
+            for (entry, wanted) in entries.iter_mut().zip(chunk) {
+                match &mut entry.outcome {
+                    BulkOutcome::Failed(reason)
+                        if unasked.contains(&wanted) && reason.starts_with(NOT_RETURNED) =>
+                    {
+                        reason.push_str(&format!(
+                            ". Asking for it alone, to find which issue it names, failed: {why}"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        entries
     }
 
     /// `POST /rest/api/3/issue/bulkfetch` for `ids` with `fields`, and
@@ -1101,32 +1130,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bulk_fetch_issues_fails_when_a_key_cannot_be_asked_alone() {
+    async fn bulk_fetch_issues_keeps_what_it_read_when_a_key_cannot_be_asked_alone() {
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/rest/api/3/issue/bulkfetch"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "issues": [issue("10007", "NEW-1"), issue("10008", "NEW-2")]
-            })))
-            .up_to_n_times(1)
-            .with_priority(1)
-            .mount(&server)
-            .await;
+        // The batch, then OLD-1 alone. Asking for OLD-2 alone is refused, and
+        // OLD-3 is not asked for.
+        for (body, times) in [
+            (
+                json!({"issues": [
+                    issue("10001", "PROJ-1"),
+                    issue("10007", "NEW-1"),
+                    issue("10008", "NEW-2"),
+                    issue("10009", "NEW-3")
+                ]}),
+                1,
+            ),
+            (json!({"issues": [issue("10007", "NEW-1")]}), 1),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue/bulkfetch"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .up_to_n_times(times)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/bulkfetch"))
             .respond_with(ResponseTemplate::new(403).set_body_string("no"))
+            .expect(1)
             .mount(&server)
             .await;
-        let err = mock_client(&server.uri())
-            .bulk_fetch_issues(&keys(&["OLD-1", "OLD-2"]), FieldSelection::Standard)
+        let entries = mock_client(&server.uri())
+            .bulk_fetch_issues(
+                &keys(&["OLD-1", "OLD-2", "PROJ-1", "OLD-3"]),
+                FieldSelection::Standard,
+            )
             .await
-            .unwrap_err();
-        let message = format!("{err:#}");
-        assert!(
-            message.starts_with("Failed to find the issue that OLD-1 names: ")
-                && message.contains("403"),
-            "{message}"
+            .unwrap();
+
+        let names: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(
+            names,
+            ["NEW-1", "OLD-2", "PROJ-1", "OLD-3", "NEW-2", "NEW-3"]
         );
+        assert_eq!(summary(&entries[0]), "Summary of NEW-1");
+        assert_eq!(summary(&entries[2]), "Summary of PROJ-1");
+        assert_eq!(summary(&entries[4]), "Summary of NEW-2");
+        for unpaired in [&entries[1], &entries[3]] {
+            let reason = failure(unpaired);
+            assert!(
+                reason.starts_with(NOT_RETURNED)
+                    && reason.contains("(NEW-2, NEW-3)")
+                    && reason
+                        .contains("Asking for it alone, to find which issue it names, failed: ")
+                    && reason.contains("403"),
+                "{reason}"
+            );
+        }
     }
 
     #[tokio::test]
