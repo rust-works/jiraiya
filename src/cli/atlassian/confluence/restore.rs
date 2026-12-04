@@ -771,7 +771,7 @@ mod tests {
         let mut cmd = command(Some(2));
         cmd.force = false;
         adjust(&mut cmd);
-        let mut reader = crate::test_support::Answer::new("y\n", &asked);
+        let mut reader = crate::test_support::Answer::reader("y\n", &asked);
         let mut output = Vec::<u8>::new();
         let result = cmd
             .execute_with_io(ConfluenceContentType::Page, &api, &mut reader, &mut output)
@@ -870,7 +870,7 @@ mod tests {
         mount_page_once(&server, "trashed", "{}", &asked).await;
         let mut cmd = command(Some(2));
         cmd.force = false;
-        let mut reader = crate::test_support::Answer::new("y\n", &asked);
+        let mut reader = crate::test_support::Answer::reader("y\n", &asked);
         let error = cmd
             .execute_with_io(
                 ConfluenceContentType::Page,

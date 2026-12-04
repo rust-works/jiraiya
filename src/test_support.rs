@@ -649,18 +649,22 @@ pub(crate) async fn draft_reads(server: &wiremock::MockServer) -> usize {
 }
 
 /// Standard input holding an answer to a prompt, setting `asked` once it is
-/// read: what happens in between happens while the prompt waits.
+/// read: what happens in between happens while the prompt waits. Read it
+/// through a [`std::io::BufReader`], as standard input is.
 pub(crate) struct Answer {
     input: std::io::Cursor<Vec<u8>>,
     asked: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Answer {
-    pub(crate) fn new(line: &str, asked: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
-        Self {
+    pub(crate) fn reader(
+        line: &str,
+        asked: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::io::BufReader<Self> {
+        std::io::BufReader::new(Self {
             input: std::io::Cursor::new(line.as_bytes().to_vec()),
             asked: std::sync::Arc::clone(asked),
-        }
+        })
     }
 }
 
@@ -668,17 +672,6 @@ impl std::io::Read for Answer {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
         std::io::Read::read(&mut self.input, buf)
-    }
-}
-
-impl std::io::BufRead for Answer {
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
-        std::io::BufRead::fill_buf(&mut self.input)
-    }
-
-    fn consume(&mut self, amount: usize) {
-        std::io::BufRead::consume(&mut self.input, amount);
     }
 }
 
