@@ -15270,33 +15270,37 @@ mod tests {
     async fn a_version_restore_dry_run_is_yaml_whatever_the_title_holds() {
         // Characters a YAML parser rejects or reads back as another character
         // when JSON-quoted: U+007F, U+0085, U+0096 and U+FFFF.
-        let title = "Plan \"A\": \u{7f}\u{85}\u{96}\u{2028}\u{feff}\u{ffff}\u{1}\n# b";
-        let server = lifecycle_server("current").await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
-            .and(wiremock::matchers::query_param("version", "2"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "id": "12345", "title": title, "status": "current", "spaceId": "1",
-                    "version": {"number": 2}
-                })),
+        let odd = "Plan \"A\": \u{7f}\u{85}\u{96}\u{2028}\u{feff}\u{ffff}\u{1}\n# b";
+        // A title long enough for the emitter to fold.
+        let long = "word ".repeat(80);
+        for title in [odd, long.as_str()] {
+            let server = lifecycle_server("current").await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .and(wiremock::matchers::query_param("version", "2"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": "12345", "title": title, "status": "current", "spaceId": "1",
+                        "version": {"number": 2}
+                    }),
+                ))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let mut params = restore_params(Some(2), true);
+            params.restore_title = true;
+            let preview = restore_text(
+                &phase2d_mock_api(&server),
+                ConfluenceContentType::Page,
+                &params,
             )
-            .with_priority(1)
-            .mount(&server)
-            .await;
-        let mut params = restore_params(Some(2), true);
-        params.restore_title = true;
-        let preview = restore_text(
-            &phase2d_mock_api(&server),
-            ConfluenceContentType::Page,
-            &params,
-        )
-        .await
-        .unwrap();
-        let (parsed, _) = parse_with_warnings(&preview);
-        assert_eq!(parsed["restored_title"].as_str(), Some(title), "{preview}");
-        assert_eq!(parsed["method"].as_str(), Some("POST"), "{preview}");
-        assert!(received_with(&server, "POST").await.is_empty());
+            .await
+            .unwrap();
+            let (parsed, _) = parse_with_warnings(&preview);
+            assert_eq!(parsed["restored_title"].as_str(), Some(title), "{preview}");
+            assert_eq!(parsed["method"].as_str(), Some("POST"), "{preview}");
+            assert!(received_with(&server, "POST").await.is_empty());
+        }
     }
 
     #[tokio::test]
