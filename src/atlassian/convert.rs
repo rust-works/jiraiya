@@ -29309,6 +29309,11 @@ C
         // The escape it gives keeps the backslash, and ends the warning.
         let escaped = inline_outline("C:\\\\\n\n");
         assert_eq!(escaped, (r"|C:\".to_string(), 0));
+        // An empty line that ends a caption is no old hardBreak without a `\`.
+        for last in ["a", r"C:\\"] {
+            let md = format!("![a](https://example.com/a.png)\n:::caption\n{last}\n\n:::\n");
+            assert_eq!(inline_outline(&md).1, 0, "{md:?}");
+        }
     }
 
     /// A hardBreak that ends a block is written with a line after it which holds
