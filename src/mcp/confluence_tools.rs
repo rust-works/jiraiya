@@ -55,6 +55,7 @@ use crate::atlassian::inline_comment::{
     audit_inline_comments, check_restore_anchors, check_write_anchors, reanchor_inline_comment,
     OnDetach,
 };
+use crate::atlassian::pasted_url::offline_reason;
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::{refuse_view, section_document};
 use crate::atlassian::warnings;
@@ -5316,6 +5317,7 @@ async fn confluence_create_dry_run(
             Some(check.space_id)
         }
         Err(err) => {
+            let err = offline_reason(err)?;
             warnings.push(format!(
                 "the site was not read ({err:#}); only the input was checked"
             ));
@@ -5475,6 +5477,7 @@ pub(super) async fn write_content(
         // A dry run stays usable as an offline check of the input; it just
         // cannot say how the page would change.
         Err(err) if dry_run => {
+            let err = offline_reason(err)?;
             let preview = confluence_write_dry_run_preview(
                 content_type,
                 id,

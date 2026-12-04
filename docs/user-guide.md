@@ -226,7 +226,9 @@ rather than followed, and no request goes to the URL's host. The URL must be
 on the site the command uses (`--instance`, the profile or the configured
 instance), compared by scheme, host and port, and for Server/Data Center by
 the context path too. A URL for another site is refused before any request is
-sent, so a key from one site is never used on another:
+sent, so a key from one site is never used on another. A dry run refuses it
+too, even one that could otherwise go on without reading the site; only without
+usable credentials, with no site to compare, is the URL taken as its key:
 
 ```text
 Error: `https://other.atlassian.net/browse/PROJ-1` is on https://other.atlassian.net, not on https://example.atlassian.net, the site this request goes to; nothing was sent. ...

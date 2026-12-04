@@ -637,6 +637,53 @@ mod server_tests {
         assert!(a.is_empty() && b.is_empty(), "{a:?} {b:?}");
     }
 
+    /// A dry run that can go on without the site fails, as the call would,
+    /// when a key or ID is given as another site's URL
+    /// (rust-works/jiraiya#720).
+    #[tokio::test]
+    async fn a_dry_run_refuses_another_sites_url() {
+        let sites = Sites::start().await;
+        let other = "https://other.atlassian.net/wiki/spaces/S";
+        let page = format!("{other}/pages/123/T");
+        let post = format!("{other}/blog/2026/01/31/123/T");
+        let document = "---\ntype: confluence\ninstance: https://other.atlassian.net\n\
+                        title: T\nspace_key: S\n---\n\nBody\n";
+
+        for (tool, arguments) in [
+            (
+                "confluence_create",
+                serde_json::json!({"space_key": other, "title": "T", "content": "Body"}),
+            ),
+            (
+                "confluence_create",
+                serde_json::json!({
+                    "space_key": "S", "parent_id": page, "title": "T", "content": "Body"
+                }),
+            ),
+            (
+                "confluence_blog_create",
+                serde_json::json!({"space_key": other, "title": "T", "content": "Body"}),
+            ),
+            (
+                "confluence_write",
+                serde_json::json!({"id": page, "content": document}),
+            ),
+            (
+                "confluence_blog_write",
+                serde_json::json!({"id": post, "content": "Body", "format": "jfm"}),
+            ),
+        ] {
+            let mut arguments = arguments;
+            arguments["dry_run"] = serde_json::json!(true);
+            let result = sites.call(tool, arguments).await;
+            let texts = texts(&result);
+            assert_eq!(result.is_error, Some(true), "{tool}: {texts:?}");
+            assert!(texts[0].contains("nothing was sent"), "{tool}: {texts:?}");
+        }
+        let [default, a, b] = sites.auth_headers().await;
+        assert!(default.is_empty() && a.is_empty() && b.is_empty());
+    }
+
     #[tokio::test]
     async fn an_instance_goes_with_the_credentials_of_its_own_site() {
         let sites = Sites::start().await;

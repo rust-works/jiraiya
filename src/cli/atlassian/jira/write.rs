@@ -18,6 +18,7 @@ use crate::atlassian::jira_hierarchy::{
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
 use crate::atlassian::jira_write::{plan_document_fields, DescriptionEffect, JiraDocument};
+use crate::atlassian::pasted_url::{check_unread_pasted_urls, offline_reason};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     create_client, prepare_write, print_jira_document_dry_run, print_jira_fields_dry_run,
@@ -186,7 +187,7 @@ impl WriteCommand {
     /// Shows a write that carries no document. A body is compared with the
     /// issue's description, and `--set-field` values are resolved against its
     /// edit screen, as the write would do both; without either nothing is
-    /// read.
+    /// read, and only the site of a pasted URL is checked.
     async fn dry_run_without_document<F>(
         &self,
         body_adf: Option<&AdfDocument>,
@@ -242,6 +243,7 @@ impl WriteCommand {
                 Ok(DescriptionEffect::read(&client, &self.key, &body).await)
             }
             Err(err) => {
+                let err = offline_reason(err)?;
                 safe_eprintln!(
                     "warning: {} was not read, so the description was not compared with its \
                      current one: {err:#}",
@@ -264,6 +266,9 @@ impl WriteCommand {
         F: FnOnce() -> Result<AtlassianClient>,
     {
         let mut fields = if scalars.is_empty() {
+            // Nothing is read, but a URL given for the issue must still be on
+            // the site the write would go to.
+            check_unread_pasted_urls(make_client)?;
             std::collections::BTreeMap::new()
         } else {
             match make_client() {
@@ -274,6 +279,7 @@ impl WriteCommand {
                 }
                 // The rest of the input can still be checked offline.
                 Err(err) => {
+                    let err = offline_reason(err)?;
                     check_parent_input(None, scalars)?;
                     safe_eprintln!(
                         "warning: the issue was not read ({err:#}); --set-field values were not \
@@ -312,6 +318,7 @@ impl WriteCommand {
                 // A dry run stays usable as an offline check of the document;
                 // it just cannot say which values differ from the issue.
                 Err(err) => {
+                    let err = offline_reason(err)?;
                     // Names cannot be resolved offline; catch the plain one.
                     if scalars
                         .keys()
