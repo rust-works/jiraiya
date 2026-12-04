@@ -2814,6 +2814,8 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
             {
                 let found = try_parse_bare_url(text, i).and_then(|(_, url)| {
                     let url = open_emphasis.bare_url_before_closer(text, i, url, &delims, &bounds);
+                    // What is left of one cut short may end in a `\` too.
+                    let url = without_final_escape(&text[i..], url);
                     (url.len() > "https://".len()).then_some((i + url.len(), url))
                 });
                 if let Some((end, url)) = found {
@@ -3827,10 +3829,27 @@ fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')
 }
 
+/// The punctuation that a bare URL leaves off its end.
+const BARE_URL_TRAILING_PUNCTUATION: [char; 5] = ['.', ',', ';', '!', '?'];
+
+/// `url`, a bare URL starting `rest`, without a lone `\` that belongs to what
+/// follows it: one at its end, or ahead of punctuation there, which then goes
+/// too.  The `\` escapes what is after it, or makes a hardBreak at the end of a
+/// line.  At the end of `rest` it has nothing to escape, and stays.
+fn without_final_escape<'a>(rest: &str, mut url: &'a str) -> &'a str {
+    loop {
+        let bare = url.trim_end_matches(BARE_URL_TRAILING_PUNCTUATION);
+        if bare.len() == rest.len() || !ends_in_lone_backslash(bare) {
+            return url;
+        }
+        url = bare[..bare.len() - 1].trim_end_matches(BARE_URL_TRAILING_PUNCTUATION);
+    }
+}
+
 /// Tries to parse a bare URL (`http://` or `https://`) starting at position `i`.
 /// Scans forward until whitespace, `)`, `]`, `>`, or end of string, and leaves
-/// off punctuation at the end.  A lone `\` before what is left over belongs to
-/// that: it escapes it, or makes a hardBreak at the end of a line.
+/// off punctuation at the end, and a `\` that escapes what follows (see
+/// [`without_final_escape`]).
 fn try_parse_bare_url(text: &str, i: usize) -> Option<(usize, &str)> {
     let rest = &text[i..];
     if !rest.starts_with("http://") && !rest.starts_with("https://") {
@@ -3840,16 +3859,9 @@ fn try_parse_bare_url(text: &str, i: usize) -> Option<(usize, &str)> {
     let end = rest
         .find(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == '>')
         .unwrap_or(rest.len());
-    let mut url = &rest[..end];
-    loop {
-        // Strip trailing punctuation that's likely not part of the URL
-        url = url.trim_end_matches(['.', ',', ';', '!', '?']);
-        // At the end of the text a `\` has nothing to escape.
-        if url.len() == rest.len() || !ends_in_lone_backslash(url) {
-            break;
-        }
-        url = &url[..url.len() - 1];
-    }
+    // Strip trailing punctuation that's likely not part of the URL
+    let url = rest[..end].trim_end_matches(BARE_URL_TRAILING_PUNCTUATION);
+    let url = without_final_escape(rest, url);
     if url.len() <= "https://".len() {
         return None; // too short to be a real URL
     }
@@ -30007,6 +30019,72 @@ C
             AdfNode::text("now"),
         ];
         assert_eq!(doc.content, vec![AdfNode::paragraph(expected)]);
+    }
+
+    /// Emphasis that closes in or after a bare URL cuts it short, and what is
+    /// left may end in a `\` in turn.
+    #[test]
+    fn a_bare_url_cut_short_by_emphasis_keeps_no_escaping_backslash() {
+        let url = "https://example.com";
+        let strong = |text: &str| AdfNode::text_with_marks(text, vec![AdfMark::strong()]);
+        for (md, expected) in [
+            (
+                r"**https://example.com\.**",
+                vec![strong("https://example.com.")],
+            ),
+            (
+                r"**https://example.com\ **",
+                vec![strong("https://example.com ")],
+            ),
+            (
+                r"**https://example.com.**",
+                vec![strong("https://example.com.")],
+            ),
+            // `\*` is text, so no emphasis closes there.
+            (
+                r"*https://example.com\* now",
+                vec![
+                    AdfNode::text("*"),
+                    AdfNode::inline_card(url),
+                    AdfNode::text("* now"),
+                ],
+            ),
+            // Two backslashes are part of the URL.
+            (
+                r"**https://example.com\\**",
+                vec![strong(r"https://example.com\\")],
+            ),
+        ] {
+            let doc = markdown_to_adf(md).unwrap();
+            assert_eq!(doc.content, vec![AdfNode::paragraph(expected)], "{md:?}");
+            let written = adf_to_markdown(&doc).unwrap();
+            assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written:?}");
+        }
+    }
+
+    /// An escaped space is not one of the two that make a hardBreak, after a
+    /// bare URL as after a word.
+    #[test]
+    fn a_bare_url_and_an_escaped_space_end_a_line_as_a_word_does() {
+        for (spaces, rest) in [
+            ("  ", vec![AdfNode::text("  \nmore")]),
+            (
+                "   ",
+                vec![
+                    AdfNode::text(" "),
+                    AdfNode::hard_break(),
+                    AdfNode::text("more"),
+                ],
+            ),
+        ] {
+            let md = format!("https://example.com\\{spaces}\n  more\n");
+            let doc = markdown_to_adf(&md).unwrap();
+            let mut expected = vec![AdfNode::inline_card("https://example.com")];
+            expected.extend(rest);
+            assert_eq!(doc.content, vec![AdfNode::paragraph(expected)], "{md:?}");
+            let written = adf_to_markdown(&doc).unwrap();
+            assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written:?}");
+        }
     }
 
     /// A card keeps its URL whatever backslashes end it or follow it.
