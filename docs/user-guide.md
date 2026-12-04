@@ -2741,21 +2741,25 @@ A page renamed or moved since an earlier download into the same directory, with
 or without `--resume`, is written to its new directory. Once the new copy and
 `manifest.json` are written, the old files are moved under
 `.backups/<time>/<old path>`, so nothing is deleted. Moved are `index.md` or
-`index.json`, `meta.json`, and the files in `attachments/` that the new
-directory now has too; directories left empty are removed. Anything else stays
-where it is and is listed: other files of yours, attachments that were not
-downloaded again, and pages below that this run did not fetch. The whole old
-copy is left, with the reason, when
+`index.json`, `meta.json`, and the files in `attachments/` that this run saved
+again in the new directory; directories left empty are removed. Anything else stays
+where it is and is listed: other files of yours, a copy in the other format
+(with `meta.json` beside it), attachments that were not downloaded again, and
+pages below that this run did not fetch. The whole old copy is left, with the
+reason, when
 
 - `--on-conflict` is `skip`;
-- the page was not renamed or moved on the site, as when one download of a tree
-  and another of a part of it share a directory;
+- nothing shows that the page was renamed or moved on the site, as when one
+  download of a tree and another of a part of it share a directory. A
+  `manifest.json` written by an earlier version does not record where its
+  download started, so with one a move of something above a page may not show;
 - the `meta.json` beside it does not name the page, the content file is
   read-only, or there is a symbolic link on the way to it.
 
 These lines, and the `[old-moved]` and `[old-left]` entries in `download.log`,
 appear only in the run that wrote the new copy: `manifest.json` then records
-the new path.
+the new path. A run that ends in an error says how many pages' old files it
+moved.
 
 ### Attachments
 

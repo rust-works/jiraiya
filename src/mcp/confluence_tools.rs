@@ -5997,6 +5997,7 @@ mod tests {
             title: title.to_string(),
             path: path.to_string(),
             parent_id: None,
+            root: None,
         };
         let pages = BTreeMap::from([
             (
