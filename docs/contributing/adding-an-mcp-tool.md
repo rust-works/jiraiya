@@ -135,10 +135,18 @@ In the CLI command's doc comment, add the reverse reference,
 - Every result is built by [`truncate`](../../src/mcp/truncate.rs), and the
   handler returns `Result<CallToolResult, McpError>`; a test fails otherwise.
   `build_truncated_result` caps a result at `mcp.max_response_bytes` and says
-  that it did. For a write whose result says what it did (a new ID, a task ID),
-  `build_record_result` or `confirmation_result` keeps that record whole, and
-  its place in the [exceptions](../mcp.md#response-size-cap) is documented.
-  `whole_document_result` is only for a document the caller may write back.
+  that it did. It is for reads. `whole_document_result` is only for a document
+  the caller may write back.
+- A tool not annotated `readOnlyHint: true` must keep the record of what it
+  wrote (a new ID, a task ID, `status: ok`) whole under the cap; a test fails
+  otherwise. Use `write_result` for a short answer, `warned_write_result` when
+  a `warnings` list opens it, `opening_record_result` when it goes on to echo
+  content, or `build_record_result` for any other record, and add the tool to
+  the [response size cap table](../mcp.md#response-size-cap) unless its whole
+  answer is kept. A wrapper around these in another module is listed in the
+  test's `RECORD_WRAPPERS`. Bound what the record quotes with
+  `shorten_reason`. Only a tool that writes local files and nothing to the site
+  belongs in its `LOCAL_FILE_TOOLS`.
 
 ### 7. A new router
 

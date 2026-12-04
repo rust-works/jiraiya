@@ -1685,7 +1685,8 @@ than the cap by that much:
 | `jira_filter_share_add`                                                                                           | a first line, a YAML comment saying the share was added; the permission list after it can be cut          |
 | every other tool that writes to the site, such as `jira_bulk_create`, `jira_transition` or `jira_delete`          | the whole answer                                                                                          |
 
-A dry run writes nothing, so its preview is capped like any other result, and so
+Each reason in `jira_bulk_create`'s `error`s, a clone's `failed` and a copy's
+`failure` is shortened to 2,000 bytes. A dry run writes nothing, so its preview is capped like any other result, and so
 are the listings of `jira_comment` and `jira_transition`. The tools that only
 write local files (`jira_read_to_file`, `confluence_read_to_file`,
 `confluence_blog_read_to_file`, `jira_attachment_download`,
