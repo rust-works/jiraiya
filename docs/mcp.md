@@ -1242,7 +1242,7 @@ where that call would fail before writing. These read from the site:
 | `confluence_comment_reanchor` | the page (or, with `blog: true`, the blog post) and its inline comments, and its editor draft                                                                        |
 | `confluence_folder_create`    | the space; the folders that may hold the title; the parent                                                                                                           |
 | `confluence_folder_delete`    | the folder's status                                                                                                                                                  |
-| `confluence_folder_restore`   | the folder; the folders of its space that may hold its title                                                                                                         |
+| `confluence_folder_restore`   | the folder; the folders of its space that may hold its title, found by search and under the home page                                                                |
 
 The other dry runs make no API calls. Without credentials, `confluence_create`,
 `confluence_write` and their blog post counterparts return the preview with a

@@ -2546,8 +2546,12 @@ it was:
 A folder that is not in the trash is refused. So is one whose title another
 current folder of the space has taken since: Confluence would restore it
 regardless and leave two folders with one title, which its create refuses. The
-check uses the same search as `create`, so it cannot see a folder created or
-restored in the last half-minute or so.
+title is checked again after a `y` to the question. The check uses the same
+search as `create`, which misses a folder created or restored in the last
+half-minute or so, so `restore` also lists the folders directly under the
+space's home page, which shows them at once: that is where a folder created
+without `--parent` goes, and every restored one. A folder that new and deeper in
+the space can still be missed.
 
 ### Version history and comparison
 

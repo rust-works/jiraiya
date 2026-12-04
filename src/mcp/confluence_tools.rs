@@ -4720,7 +4720,9 @@ impl JiraiyaServer {
                        is refused, and so is one whose title another current folder of the \
                        space has taken since: Confluence would restore it regardless, leaving \
                        two folders with one title. That check searches with CQL, which misses \
-                       a folder created or restored in the last half-minute or so. Returns \
+                       a folder created or restored in the last half-minute or so, and \
+                       lists the folders directly under the home page, where such a folder \
+                       is seen at once; one deeper in the space can be missed. Returns \
                        the restored folder as YAML (`id`, \
                        `title`, `status`, `parent_id`, `parent_type`, `url`). Set `dry_run: \
                        true` to make the checks and return the request that would be sent \
