@@ -62,6 +62,7 @@ pub mod jira_hierarchy;
 pub mod jira_label;
 pub mod jira_marks;
 pub mod jira_move_subtasks;
+pub(crate) mod jira_named_ids;
 pub mod jira_notify;
 pub mod jira_types;
 pub mod jira_write;

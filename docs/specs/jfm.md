@@ -912,11 +912,15 @@ custom_fields:
 ```
 
 A name the screen does not list is refused before anything is sent, with the
-versions it does list. Two versions of the same name need the ID. An all-digit
-ID the screen does not list (as text, a number or an `id`) is sent as written,
-for Jira to judge, since the screen can leave out archived versions. `null` or
-an empty value clears the field. A multi-version picker takes a list of versions, as the Fix versions
-field does ([below](#setting-components-and-versions)).
+versions it does list. Two versions of the same name need the ID. The screen can
+leave out archived versions, so an all-digit ID it does not list (as text, a
+number or an `id`) is looked for among all the project's versions, and sent as
+written for Jira to judge when it is one of them. One that is not, such as
+another project's, is refused before the write, in a dry run too, since Jira
+refuses it. If the project's versions cannot be read, the ID is sent as written.
+`null` or an empty value clears the field. A multi-version picker takes a list of
+versions, as the Fix versions field does
+([below](#setting-components-and-versions)).
 
 ### Setting Components and Versions
 
@@ -940,12 +944,15 @@ jiraiya jira write PROJ-123 --no-content --set-field "Fix versions=1.0,2.0"
 The list replaces the field's values; `[]`, `null` or an empty value empties it.
 A name the screen does not list is refused before anything is sent, as is a name
 two of them share and an empty element. When the screen lists none at all, only
-IDs are taken.
+IDs are taken. An ID the screen does not list is checked against all the
+project's components or versions, as a
+[version picker](#setting-version-pickers)'s is.
 
 A document created in another project names that project's components and
 versions of the same names; remove the ones it lacks. An element with an `id`
 beside a name the screen does not list (an archived version, or an older read)
-goes by that ID, which Jira refuses if it is another project's.
+goes by that ID, which is refused before the create if it is none of the
+project's.
 `jira clone --project` gives names alone, so it refuses such a clone before
 creating anything.
 

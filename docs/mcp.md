@@ -1469,8 +1469,10 @@ needs Jira's global bulk change permission.
   empty value (or `[]`) clears a labels, components, versions, multi-select,
   number, date or user field (not the reporter); `add_fields` and
   `remove_fields` work on labels, components and versions. Priorities, issue
-  types, select options, components and versions are named or given by ID;
-  rich-text fields take JFM. The names are resolved against
+  types, select options, components and versions are named or given by ID. An
+  archived version given for Fix versions or Affects versions is refused, since
+  Jira refuses the whole edit, even one that only removes it.
+  Rich-text fields take JFM. The names are resolved against
   `jira_bulk_fields`, which lists the fields, their IDs and the `options` they
   offer; it lists none for components and versions, so their names are looked
   up among the issues' project's components and versions. Instead of the maps, `edits` takes the API's `editedFieldsInput`

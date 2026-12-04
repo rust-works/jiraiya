@@ -535,7 +535,7 @@ fn scalar_to_api_value(
 
 /// What a field offers by name and takes by ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Named {
+pub(crate) enum Named {
     /// A project's component.
     Component,
     /// A project's version.
@@ -543,8 +543,18 @@ enum Named {
 }
 
 impl Named {
+    /// What `field` takes: a version picker one version, a list of components
+    /// or versions one for each element.
+    pub(crate) fn of(field: &EditMetaField) -> Option<Self> {
+        match (field.schema.kind.as_str(), field.schema.items.as_deref()) {
+            ("version", _) | ("array", Some("version")) => Some(Self::Version),
+            ("array", Some("component")) => Some(Self::Component),
+            _ => None,
+        }
+    }
+
     /// The word for one in an error.
-    fn noun(self) -> &'static str {
+    pub(crate) fn noun(self) -> &'static str {
         match self {
             Self::Component => "component",
             Self::Version => "version",
@@ -617,8 +627,9 @@ fn named_list_value(
 /// does, as for one renamed since the read. A mapping with a `name` alone is
 /// looked up by name only. A name the screen does not list is refused, naming
 /// those it does, as is a name two of them share. Text, a number or an `id`
-/// that is all digits and not listed is sent as an ID, for Jira to judge: the
-/// meta can leave out archived versions.
+/// that is all digits and not listed is sent as an ID: the meta can leave out
+/// archived versions. [`check_unlisted_ids`](super::jira_named_ids) refuses one
+/// that is none of the project's.
 fn named_value(
     value: &serde_norway::Value,
     field: &EditMetaField,

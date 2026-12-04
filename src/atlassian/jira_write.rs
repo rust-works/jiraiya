@@ -39,6 +39,7 @@ use crate::atlassian::document::{
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_hierarchy::{check_parent_text, TypeChange};
 use crate::atlassian::jira_label::check_labels;
+use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
 use crate::atlassian::jira_types::{
     AssignableScope, EditMeta, EditMetaField, FieldSelection, JiraIssue, JiraUserSearchResult,
 };
@@ -502,6 +503,10 @@ pub async fn plan_document_fields(
             client, key, document, current, explicit, editmeta, &mut plan,
         )
         .await?;
+        if let Some(screen) = editmeta.as_ref() {
+            let target = WriteTarget::Issue(&current.key);
+            check_unlisted_ids(client, target, screen, &plan.fields).await?;
+        }
     }
     check_named_fields(client, key, current, explicit, editmeta, &mut plan).await?;
 

@@ -29,6 +29,7 @@ use crate::atlassian::jira_create_check::NewIssue;
 use crate::atlassian::jira_hierarchy::check_parent_input;
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_marks::check_marks;
+use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
 use crate::atlassian::jira_types::{
     AssignableScope, CreateScreen, EditMeta, JiraCreatedIssue, JiraField,
 };
@@ -573,6 +574,7 @@ pub async fn resolve_create_custom_fields(
     let screen = read_create_screen(client, project, issue_type).await?;
     let fields = resolve_custom_fields(custom_scalars, custom_sections, &screen.meta)
         .map_err(on_create_screen)?;
+    check_unlisted_ids(client, WriteTarget::Project(project), &screen.meta, &fields).await?;
     Ok(CreateFields {
         fields,
         warnings: Vec::new(),
@@ -756,8 +758,12 @@ pub async fn plan_create_fields(
     if let Some(screen) = &screen {
         plan_document_custom_fields(client, create, &screen.meta, &explicit, &mut plan).await?;
     }
-    plan.screen = screen;
     plan.fields.extend(explicit);
+    if let Some(screen) = &screen {
+        let target = WriteTarget::Project(&create.project);
+        check_unlisted_ids(client, target, &screen.meta, &plan.fields).await?;
+    }
+    plan.screen = screen;
     Ok(plan)
 }
 
@@ -3432,5 +3438,52 @@ mod tests {
             let create = resolve_jira_create(document, None, summary, None, Vec::new()).unwrap();
             assert_eq!(create.new_issue(&fields, None).summary, sent, "{summary:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_create_refuses_a_component_or_version_the_project_lacks() {
+        // Issue #576: Jira refuses another project's ID, which only the POST
+        // found out.
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            crate::test_support::named_lists_screen(),
+        )
+        .await;
+        crate::test_support::mount_project_values(&server).await;
+        let client = client(&server);
+        let refused = "project PROJ has no version with the ID 99";
+
+        // As a document read in another project gives an archived version.
+        let create =
+            resolve("custom_fields:\n  Fix versions:\n  - name: '0.1'\n    id: '99'\n").unwrap();
+        let err = plan_create_fields(&client, &create).await.unwrap_err();
+        assert!(err.to_string().contains(refused), "{err:#}");
+
+        let mut create = resolve("").unwrap();
+        create.set_fields = BTreeMap::from([("Components".to_string(), "99".into())]);
+        let err = plan_create_fields(&client, &create).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("project PROJ has no component with the ID 99"),
+            "{err:#}"
+        );
+
+        let scalars = BTreeMap::from([("Affects versions".to_string(), "99".into())]);
+        let err = resolve_create_custom_fields(&client, "PROJ", "Task", &scalars, &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(refused), "{err:#}");
+
+        // The project's archived version, which its screen leaves out, is sent.
+        let create =
+            resolve("custom_fields:\n  Fix versions:\n  - name: '0.9'\n    id: '10'\n").unwrap();
+        let plan = plan_create_fields(&client, &create).await.unwrap();
+        assert_eq!(
+            plan.fields["fixVersions"],
+            serde_json::json!([{"id": "10"}])
+        );
     }
 }

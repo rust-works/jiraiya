@@ -16,6 +16,7 @@ use crate::atlassian::jira_hierarchy::{
     check_changed_parent, check_explicit_parent, check_parent_input,
 };
 use crate::atlassian::jira_marks::check_marks;
+use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
 use crate::atlassian::jira_write::{
     compare_description_field, plan_document_fields, DescriptionEffect, JiraDocument,
@@ -83,7 +84,7 @@ pub struct WriteCommand {
     /// field), never a display name. A version picker takes a version's
     /// name or ID, and a components or versions list one for each value
     /// (sent as `{"id": ...}`); a name its edit screen does not list is
-    /// refused, and an unlisted numeric ID is sent for JIRA to judge.
+    /// refused, as is an unlisted numeric ID the project does not have.
     /// An empty VALUE clears the field.
     /// Overrides values
     /// from the frontmatter `custom_fields:` map for the same name. Setting
@@ -403,7 +404,9 @@ impl WriteCommand {
             std::collections::BTreeMap::new()
         } else {
             let meta = editmeta.insert(client.get_editmeta(&self.key).await?);
-            resolve_custom_fields(scalars, &[], meta).map_err(on_edit_screen)?
+            let fields = resolve_custom_fields(scalars, &[], meta).map_err(on_edit_screen)?;
+            check_unlisted_ids(client, WriteTarget::Issue(&self.key), meta, &fields).await?;
+            fields
         };
 
         check_explicit_parent(&self.key, &resolved, editmeta.as_ref())?;
@@ -2608,5 +2611,55 @@ mod tests {
             );
         }
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_write_refuses_a_version_the_project_lacks_before_sending() {
+        // Issue #576: from `--set-field` and from a document, in a dry run too.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        crate::test_support::mount_project_values(&server).await;
+        crate::test_support::mount_issue_with_named_lists(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": crate::test_support::named_lists_screen()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(
+            &file_path,
+            "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: Original\ncustom_fields:\n  \
+             Fix versions:\n  - '99'\n---\n",
+        )
+        .unwrap();
+
+        for dry_run in [true, false] {
+            let mut set = cmd("PROJ-1");
+            set.no_content = true;
+            set.set_fields = vec!["Fix versions=99".to_string()];
+            let mut document = cmd("PROJ-1");
+            document.file = Some(file_path.to_str().unwrap().to_string());
+            for mut command in [set, document] {
+                command.dry_run = dry_run;
+                let err = command
+                    .execute_with_client(mock_client(&server.uri()))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("project PROJ has no version with the ID 99"),
+                    "{err:#}"
+                );
+            }
+        }
     }
 }

@@ -643,7 +643,8 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   See [setting version pickers](specs/jfm.md#setting-version-pickers).
 - **Components and versions.** Components, Fix versions, Affects versions and
   multi-version pickers take a list of names or IDs, each looked up the same way
-  (`'Fix versions=1.0,2.0'`). See
+  (`'Fix versions=1.0,2.0'`). An ID the screen does not list, as an archived
+  version's may not be, must be one of the project's. See
   [setting components and versions](specs/jfm.md#setting-components-and-versions).
 - **Users.** A user-valued custom field takes an account ID:
   `Reviewer=123456:00000000-0000-0000-0000-00000000000a`. A multi-user field
@@ -1243,6 +1244,9 @@ jiraiya jira bulk create batch.yaml
   - `--add-field NAME=VALUE` and `--remove-field NAME=VALUE` add values to, or
     remove them from, a labels, components or versions field. Each field can
     be named once per command.
+  - An archived version given for Fix versions or Affects versions is refused,
+    in a dry run too: Jira refuses the whole edit, even one that only removes
+    that version. `jira version unarchive` restores it.
   - A field whose type takes no value this way (a cascading select, a sprint,
     rank, ...) is refused, as is one Jira says cannot be bulk edited on these
     issues, with its reason.

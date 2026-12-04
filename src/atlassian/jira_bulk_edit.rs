@@ -15,7 +15,7 @@
 //! by ID (priorities, issue types, select options, components, versions) are
 //! matched against the options the field lists, by name or ID.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
 
@@ -156,7 +156,7 @@ impl ProjectValues {
 ///
 /// # Errors
 ///
-/// When a request fails.
+/// When a request fails, or as [`refuse_archived`].
 async fn add_project_options(
     client: &AtlassianClient,
     keys: &[String],
@@ -198,20 +198,26 @@ async fn add_project_options(
     } else {
         Vec::new()
     };
-    let versions: Vec<BulkFieldOption> = if needs(ProjectValues::Versions) {
+    let listed = if needs(ProjectValues::Versions) {
         client
             .get_project_versions(&project, None, None)
             .await?
             .versions
-            .into_iter()
-            .map(|v| BulkFieldOption {
-                id: v.id,
-                name: v.name,
-            })
-            .collect()
     } else {
         Vec::new()
     };
+    let archived: BTreeSet<String> = listed
+        .iter()
+        .filter(|v| v.archived)
+        .map(|v| v.id.clone())
+        .collect();
+    let versions: Vec<BulkFieldOption> = listed
+        .into_iter()
+        .map(|v| BulkFieldOption {
+            id: v.id,
+            name: v.name,
+        })
+        .collect();
     for (id, list) in &wanted {
         let options = match list {
             ProjectValues::Components => &components,
@@ -219,6 +225,46 @@ async fn add_project_options(
         };
         for field in fields.iter_mut().filter(|f| &f.id == id) {
             field.options.clone_from(options);
+        }
+    }
+    refuse_archived(edits, fields, &archived)
+}
+
+/// Refuses an `archived` version given for Fix versions or Affects versions:
+/// Jira refuses the whole edit (`Cannot assign issue to versions ... as they
+/// have been archived`), whether the version is to be set, added or removed
+/// (seen live).
+///
+/// # Errors
+///
+/// When an edit of either field names such a version.
+fn refuse_archived(
+    edits: &[FieldEdit],
+    fields: &[BulkEditableField],
+    archived: &BTreeSet<String>,
+) -> Result<()> {
+    for edit in edits {
+        let Ok(field) = find_field(&edit.name, fields) else {
+            continue;
+        };
+        if !matches!(field.field_type.as_str(), "fixVersions" | "versions") {
+            continue;
+        }
+        // A value that names no version is reported by `build_field_edits`.
+        let values = list_elements(&edit.value, &field.name).unwrap_or_default();
+        let found = values
+            .iter()
+            .filter_map(|value| resolve_option(field, value).ok())
+            .find(|id| archived.contains(id));
+        if let Some(id) = found {
+            bail!(
+                "Cannot {} field \"{}\" ({}) in a bulk edit: the version with the ID {id} is \
+                 archived, and Jira refuses an archived version in a bulk edit, even to remove \
+                 it. `jira version unarchive {id}` (MCP: `jira_version_unarchive`) restores it",
+                edit.op.verb(),
+                field.name,
+                field.id
+            );
         }
     }
     Ok(())
@@ -229,7 +275,7 @@ async fn add_project_options(
 /// # Errors
 ///
 /// When the request fails or the issue names no project.
-async fn issue_project(client: &AtlassianClient, key: &str) -> Result<String> {
+pub(crate) async fn issue_project(client: &AtlassianClient, key: &str) -> Result<String> {
     #[derive(serde::Deserialize)]
     struct IssueRaw {
         fields: FieldsRaw,
@@ -1669,5 +1715,59 @@ mod tests {
             Shape::of(&format!("{CUSTOM}multiversion")),
             Some(Shape::Multi(Multi::Versions))
         );
+    }
+
+    #[tokio::test]
+    async fn an_archived_version_is_refused_for_fix_and_affects_versions() {
+        // Issue #576: Jira refuses it in every operation. A version picker
+        // was not seen to be refused, so it is left to Jira.
+        let server = MockServer::start().await;
+        mount_bulk_fields(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "1", "key": "P-1", "fields": {"project": {"key": "P"}}}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/P/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "19", "name": "0.9", "released": true, "archived": true},
+                {"id": "20", "name": "1.0", "released": true, "archived": false},
+            ])))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+
+        for (value, operation, verb) in [
+            ("0.9", FieldEditOp::Set, "set"),
+            ("1.0, 19", FieldEditOp::Add, "add to"),
+            ("19", FieldEditOp::Remove, "remove from"),
+        ] {
+            let edits = [op("Fix versions", value, operation)];
+            let err = resolve_field_edits(&client, &issues(), &edits)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(&format!(
+                    "Cannot {verb} field \"Fix versions\" (fixVersions) in a bulk edit: the \
+                     version with the ID 19 is archived"
+                )),
+                "{err}"
+            );
+            assert!(err.contains("jira version unarchive 19"), "{err}");
+        }
+
+        for edit in [
+            set("Fix versions", "1.0"),
+            set("Fix versions", ""),
+            set("Target", "0.9"),
+        ] {
+            resolve_field_edits(&client, &issues(), &[edit])
+                .await
+                .unwrap();
+        }
     }
 }
