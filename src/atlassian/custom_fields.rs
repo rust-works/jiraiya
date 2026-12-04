@@ -9,8 +9,7 @@
 //! Output: `{ field_id -> api_json }` ready to be merged into a PUT/POST.
 //!
 //! A name or a custom field ID can mean more than one field. The write, create
-//! and read paths share the rules that tell them apart ([`is_namesake`],
-//! [`local_section`], [`ids_to_key_by`]).
+//! and read paths share the rules here that tell them apart.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
