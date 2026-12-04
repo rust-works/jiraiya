@@ -441,15 +441,21 @@ fn match_field_id(fields: &[JiraField], entry: &str) -> Result<String> {
 /// On HTTP 400, parses `body` as JIRA's standard
 /// `{ "errorMessages": [...], "errors": {...} }` envelope and looks for
 /// per-field errors whose message indicates the field requires an ADF
-/// document (substring `"atlassian document"`, case-insensitive). When at
-/// least one such field is found, returns
+/// document (substring `"atlassian document"`, case-insensitive), among the
+/// fields whose value in `sent`, the request's `fields`, was not already one:
+/// Jira words its refusal of a document it does not accept the same way
+/// (rust-works/jiraiya#508). When at least one such field is found, returns
 /// [`AtlassianError::JiraAdfFieldRequired`] naming the offending field
 /// IDs. A `reporter` error saying the field cannot be set, which is how Jira
 /// refuses a reporter change without the Modify Reporter permission, returns
 /// [`AtlassianError::JiraReporterRefused`] when it is the only field error, so
 /// that no other field's error is hidden. All other status codes (and 400
 /// responses with neither) fall back to [`AtlassianError::ApiRequestFailed`].
-fn jira_write_error(status: u16, body: String) -> anyhow::Error {
+fn jira_write_error(
+    status: u16,
+    body: String,
+    sent: &serde_json::Map<String, serde_json::Value>,
+) -> anyhow::Error {
     if status == 400 {
         if let Ok(parsed) = serde_json::from_str::<JiraErrorEnvelope>(&body) {
             if let Some(message) = parsed
@@ -469,6 +475,7 @@ fn jira_write_error(status: u16, body: String) -> anyhow::Error {
                 .errors
                 .iter()
                 .filter(|(_, msg)| msg.to_ascii_lowercase().contains(needle))
+                .filter(|(field, _)| !sent.get(*field).is_some_and(is_adf_document_value))
                 .collect();
             if !matching.is_empty() {
                 let fields: Vec<String> = matching.iter().map(|(k, _)| (*k).clone()).collect();
@@ -483,6 +490,11 @@ fn jira_write_error(status: u16, body: String) -> anyhow::Error {
         }
     }
     AtlassianError::ApiRequestFailed { status, body }.into()
+}
+
+/// Whether a field value is an ADF document, as far as its `type` says.
+fn is_adf_document_value(value: &serde_json::Value) -> bool {
+    value.get("type").and_then(serde_json::Value::as_str) == Some("doc")
 }
 
 /// Shared HTTP client with Basic and Bearer authentication.
@@ -2911,6 +2923,28 @@ mod tests {
         }
     }
 
+    /// Jira refuses a document it does not accept in the words it uses for a
+    /// value that is no document at all.
+    #[test]
+    fn a_refused_document_is_not_said_to_need_adf() {
+        let body = r#"{"errorMessages":[],"errors":{
+            "description":"Operation value must be an Atlassian Document (see the Atlassian Document Format)"}}"#;
+        let sent = |value: serde_json::Value| {
+            serde_json::Map::from_iter([("description".to_string(), value)])
+        };
+        let needs_adf = |sent: &serde_json::Map<String, serde_json::Value>| {
+            matches!(
+                jira_write_error(400, body.to_string(), sent).downcast_ref::<AtlassianError>(),
+                Some(AtlassianError::JiraAdfFieldRequired { .. })
+            )
+        };
+        assert!(!needs_adf(&sent(serde_json::json!({
+            "version": 1, "type": "doc", "content": []
+        }))));
+        assert!(needs_adf(&sent(serde_json::json!("plain"))));
+        assert!(needs_adf(&serde_json::Map::new()));
+    }
+
     #[test]
     fn other_reporter_errors_are_not_called_a_permission_refusal() {
         // Another reporter error, and a refusal beside another field's error,
@@ -2920,7 +2954,7 @@ mod tests {
             r#"{"errorMessages":[],"errors":{"reporter":"Field 'reporter' cannot be set.",
                 "duedate":"Error parsing date string"}}"#,
         ] {
-            let err = jira_write_error(400, body.to_string());
+            let err = jira_write_error(400, body.to_string(), &serde_json::Map::new());
             assert!(
                 matches!(
                     err.downcast_ref::<AtlassianError>(),
@@ -14967,7 +15001,7 @@ impl AtlassianClient {
         }
         check_field_marks(custom_fields)?;
 
-        let body = serde_json::json!({ "fields": fields });
+        let body = serde_json::json!({ "fields": &fields });
 
         let response = self
             .put_json(&url, &body)
@@ -14978,7 +15012,7 @@ impl AtlassianClient {
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
-            return Err(jira_write_error(status, body));
+            return Err(jira_write_error(status, body, &fields));
         }
 
         Ok(())
@@ -15092,7 +15126,7 @@ impl AtlassianClient {
             fields.insert(id.clone(), value.clone());
         }
 
-        let body = serde_json::json!({ "fields": fields });
+        let body = serde_json::json!({ "fields": &fields });
 
         let response = self
             .post_json(&url, &body)
@@ -15106,7 +15140,7 @@ impl AtlassianClient {
             // Parity with update: surface JIRA's `{ "errors": {...} }` envelope
             // as the actionable `JiraAdfFieldRequired` when a field reports it
             // needs ADF, instead of an opaque `ApiRequestFailed` (issue #1047).
-            return Err(jira_write_error(status, body));
+            return Err(jira_write_error(status, body, &fields));
         }
 
         let create_response: JiraCreateResponse = response

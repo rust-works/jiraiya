@@ -46,7 +46,38 @@ impl AdfDocument {
         if value.is_null() {
             return Ok(Self::default());
         }
-        serde_json::from_value(value).context("Failed to parse ADF JSON input")
+        let fields = field_map_advice(&value);
+        serde_json::from_value(value)
+            .map_err(|err| match fields {
+                Some(advice) => anyhow::anyhow!(advice),
+                None => err.into(),
+            })
+            .context("Failed to parse ADF JSON input")
+    }
+}
+
+/// What to say of `value` when it is an object of an issue's fields, as a
+/// read of selected fields outputs (`jira read --format adf --fields`), in
+/// place of the parser's "missing field `version`" (rust-works/jiraiya#508).
+fn field_map_advice(value: &serde_json::Value) -> Option<&'static str> {
+    let object = value.as_object()?;
+    if object.contains_key("version") || object.contains_key("type") {
+        return None;
+    }
+    if object.contains_key("description") {
+        Some(
+            "this is an object of an issue's fields, as `jira read --format adf` outputs with \
+             `--fields` or `--all-fields` (MCP: `jira_read` with `fields`), not an ADF document. \
+             Only the value of its `description` key is accepted: give that value alone",
+        )
+    } else if object.keys().any(|key| key.starts_with("customfield_")) {
+        Some(
+            "this is an object of an issue's fields, as `jira read --format adf` outputs with \
+             `--fields` or `--all-fields` (MCP: `jira_read` with `fields`), not an ADF document. \
+             Only the value of a `description` key is accepted, alone, and this object has none",
+        )
+    } else {
+        None
     }
 }
 
@@ -1591,5 +1622,47 @@ mod tests {
     #[test]
     fn from_json_str_wrong_shape_errors() {
         assert!(AdfDocument::from_json_str(r#"{"foo":"bar"}"#).is_err());
+    }
+
+    /// rust-works/jiraiya#508: the output of a read of selected fields is
+    /// explained rather than reported as missing a `version`.
+    #[test]
+    fn from_json_str_explains_an_object_of_fields() {
+        let doc = r#"{"version":1,"type":"doc","content":[]}"#;
+        for (input, advice) in [
+            (
+                format!(r#"{{"description":{doc},"customfield_10001":1}}"#),
+                "Only the value of its `description` key is accepted: give that value alone",
+            ),
+            (
+                r#"{"description":null}"#.to_string(),
+                "Only the value of its `description` key is accepted",
+            ),
+            (
+                r#"{"customfield_10001":{"value":"a"}}"#.to_string(),
+                "and this object has none",
+            ),
+        ] {
+            let error = format!("{:#}", AdfDocument::from_json_str(&input).unwrap_err());
+            assert!(
+                error.starts_with("Failed to parse ADF JSON input"),
+                "{error}"
+            );
+            assert!(error.contains(advice), "{error}");
+            assert!(!error.contains("missing field"), "{error}");
+        }
+        // Anything else keeps the parser's own words.
+        for input in [
+            r#"{"foo":"bar"}"#,
+            r#"{"type":"doc","description":1}"#,
+            r#"{"version":1,"content":[]}"#,
+            r#"[{"description":null}]"#,
+        ] {
+            let error = format!("{:#}", AdfDocument::from_json_str(input).unwrap_err());
+            assert!(
+                !error.contains("object of an issue's fields"),
+                "{input}: {error}"
+            );
+        }
     }
 }

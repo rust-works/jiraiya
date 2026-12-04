@@ -1885,6 +1885,15 @@ fn build_border_marks(attrs: &crate::atlassian::attrs::Attrs) -> Vec<AdfMark> {
     marks
 }
 
+/// Whether `text` has the form `YYYY-MM-DD`, whether or not it names a day.
+fn is_written_as_date(text: &str) -> bool {
+    text.len() == 10
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+}
+
 /// Converts an ISO 8601 date string (e.g., "2026-04-15") to epoch milliseconds string.
 /// If the input is already numeric (epoch ms), returns it unchanged. `None`
 /// for anything else, which no product reads as a date
@@ -3668,10 +3677,17 @@ fn try_dispatch_inline_directive(
             } else if let Some(timestamp) = iso_date_to_epoch_ms(&plain()) {
                 timestamp
             } else {
+                // One already written that way names a day that is not in the
+                // calendar (rust-works/jiraiya#508).
+                let fault = if is_written_as_date(&plain()) {
+                    "is not a valid date: the calendar has no such day. Give one it has"
+                } else {
+                    "is not a date: write it as `YYYY-MM-DD`"
+                };
                 report_inline_error(
                     format!(
-                        "`:date[{content}]` is not a date: write it as `YYYY-MM-DD`, or give its \
-                         milliseconds since 1970 as `{{timestamp=…}}`"
+                        "`:date[{content}]` {fault}, or give its milliseconds since 1970 as \
+                         `{{timestamp=…}}`"
                     ),
                     format!(":date[{content}]"),
                 );
@@ -29439,10 +29455,29 @@ C
         }
     }
 
+    /// rust-works/jiraiya#508: a day the calendar does not have is not
+    /// answered with the form it already has.
+    #[test]
+    fn a_date_the_calendar_does_not_have_is_called_invalid() {
+        for date in ["2026-02-29", "2026-13-45", "2026-04-31", "2026-00-10"] {
+            let message = markdown_to_adf(&format!("on :date[{date}] x"))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                message,
+                format!(
+                    "line 1: `:date[{date}]` is not a valid date: the calendar has no such day. \
+                     Give one it has, or give its milliseconds since 1970 as `{{timestamp=…}}`"
+                )
+            );
+        }
+        markdown_to_adf(":date[2028-02-29]").unwrap();
+    }
+
     #[test]
     fn a_date_that_is_not_a_date_is_a_conversion_error() {
         for (md, shown) in [
-            ("on :date[2026-13-45] x", "line 1: `:date[2026-13-45]`"),
+            ("on :date[15/04/2026] x", "line 1: `:date[15/04/2026]`"),
             (
                 "a\n\n| x |\n|---|\n| :date[next week] |",
                 "line 5: `:date[next week]`",
