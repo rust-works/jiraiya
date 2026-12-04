@@ -25,8 +25,9 @@ use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use crate::atlassian::custom_fields::{
     accepts_document_value, flow_collection, list_items, mapping_text, name_or_id_text,
-    number_from_text, on_edit_screen, resolve_custom_fields, user_list_elements,
-    user_without_account_id_warning, FieldClaims, FieldSource, UserWithoutAccountId,
+    number_from_text, on_edit_screen, resolve_custom_fields, resolve_section_field,
+    user_list_elements, user_without_account_id_warning, FieldClaims, FieldSource,
+    UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, user_account,
@@ -1171,6 +1172,13 @@ async fn plan_custom_fields(
             plan.decline(read_only_warning(&section.name));
             continue;
         }
+        // The field is found first: a section that an explicit value replaces
+        // is not converted, so its Markdown cannot fail the write.
+        let (id, _) = resolve_section_field(editmeta, section).map_err(on_edit_screen)?;
+        if explicit.contains_key(&id) {
+            plan.overridden(&section.name);
+            continue;
+        }
         let one = std::slice::from_ref(section);
         let (resolved, warned) =
             warnings::observe(|| resolve_custom_fields(&BTreeMap::new(), one, editmeta));
@@ -1181,10 +1189,6 @@ async fn plan_custom_fields(
                  body, before any field section",
                 section.name
             );
-        }
-        if explicit.contains_key(&id) {
-            plan.overridden(&section.name);
-            continue;
         }
         plan.not_applied.extend(newly_warned(warned, &existing));
         plan.set(
@@ -4566,6 +4570,50 @@ mod tests {
                 err.to_string(),
                 format!("{first} and {second} both set field {field}; give it only once")
             );
+        }
+    }
+
+    /// A write replacing a body section that could not be sent: invalid
+    /// nesting, or a tag for a field that does not take rich text (issue #600).
+    #[tokio::test]
+    async fn a_replaced_body_section_is_not_converted() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let invalid = ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
+        for (name, id, body, error) in [
+            (
+                "Notes",
+                "customfield_3",
+                invalid,
+                "failed ADF nesting validation",
+            ),
+            (
+                "Points",
+                "customfield_1",
+                "Theirs",
+                "is not a rich-text field",
+            ),
+        ] {
+            let doc = document(
+                "summary: Old summary\n",
+                &format!("Body\n\n---\n<!-- field: {name} ({id}) -->\n\n{body}\n"),
+            );
+            let err = plan(&server, &doc).await.unwrap_err();
+            assert!(format!("{err:#}").contains(error), "{err:#}");
+
+            let explicit = BTreeMap::from([(id.to_string(), adf("Mine"))]);
+            let plan = plan_document_fields(
+                &client(&server.uri()),
+                "PROJ-1",
+                &on_site(&doc, &server),
+                &issue(),
+                &explicit,
+                &mut None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(plan.fields, explicit, "{name}");
+            assert_eq!(plan.warnings, [overridden_warning(name)], "{name}");
         }
     }
 

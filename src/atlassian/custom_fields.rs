@@ -240,7 +240,7 @@ pub fn on_create_screen(err: anyhow::Error) -> anyhow::Error {
 
 /// Resolves a body section's tag (which carries both name and id) against
 /// editmeta, trusting the id when both are present.
-fn resolve_section_field<'a>(
+pub(crate) fn resolve_section_field<'a>(
     editmeta: &'a EditMeta,
     section: &CustomFieldSection,
 ) -> Result<(String, &'a EditMetaField)> {
