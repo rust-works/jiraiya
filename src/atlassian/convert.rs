@@ -2461,7 +2461,7 @@ fn is_table_separator(line: &str) -> bool {
     trimmed.contains('|')
         && trimmed
             .chars()
-            .all(|c| c == '|' || c == '-' || c == ':' || c == ' ')
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
 }
 
 /// Parses a GFM table row into cell contents.
@@ -2492,14 +2492,27 @@ fn parse_table_row(line: &str) -> Vec<String> {
 
     cells
         .iter()
-        .map(|s| {
-            // Strip exactly one leading and one trailing space (pipe table padding).
-            // Preserve any additional whitespace as significant content.
-            let stripped = s.strip_prefix(' ').unwrap_or(s.as_str());
-            let stripped = stripped.strip_suffix(' ').unwrap_or(stripped);
-            stripped.to_string()
-        })
+        .map(|cell| trim_cell_padding(cell).to_string())
         .collect()
+}
+
+/// Trims the padding of a pipe-table cell: as in GFM, the spaces and tabs
+/// around it, which aligning a table adds.  Text that starts or ends with one
+/// escapes it.
+///
+/// The space ahead of the closing `|` is padding even after a backslash, so
+/// that `C:\ ` keeps its backslash as text.  With more white space than that,
+/// the backslash escapes the first of it: `a\  ` ends with a space.
+fn trim_cell_padding(cell: &str) -> &str {
+    let cell = cell.trim_start_matches([' ', '\t']);
+    let unpadded = cell.strip_suffix(' ').unwrap_or(cell);
+    let trimmed = unpadded.trim_end_matches([' ', '\t']);
+    if trimmed.len() < unpadded.len() && ends_in_lone_backslash(trimmed) {
+        // One byte more: the space or tab escaped.
+        &unpadded[..=trimmed.len()]
+    } else {
+        trimmed
+    }
 }
 
 /// Parses column alignments from a GFM table separator row.
@@ -2539,7 +2552,10 @@ fn extract_cell_attrs(cell_text: &str) -> (String, Option<serde_json::Value>) {
         return (cell_text.to_string(), None);
     }
     if let Some((end_pos, attrs)) = parse_attrs(trimmed, 0) {
-        let remaining = trimmed[end_pos..].trim_start().to_string();
+        // Any other white space, such as a no-break space, is text.
+        let remaining = trimmed[end_pos..]
+            .trim_start_matches([' ', '\t'])
+            .to_string();
         let written = format!("| {} {} |", &trimmed[..end_pos], excerpt(&remaining));
         report_ignored_attrs(&attrs, &written, &PIPE_CELL_READS);
         let adf_attrs = build_cell_attrs(&attrs);
@@ -5791,8 +5807,7 @@ fn render_inline_content_from_first_paragraph(
     if let Some(ref content) = cell.content {
         if let Some(first) = content.first() {
             if first.node_type == "paragraph" {
-                let mut buf = String::new();
-                render_inline_content(first, &mut buf, opts);
+                let buf = render_cell_inline(first.content.iter().flatten(), opts);
                 output.push_str(&guard_lines(&buf, Place::TableCell));
             }
         }
@@ -5846,6 +5861,30 @@ fn render_inline<'a>(
     bracketed: bool,
     opts: &RenderOptions,
 ) -> String {
+    let new_buf = if bracketed {
+        InlineBuf::bracketed
+    } else {
+        InlineBuf::default
+    };
+    render_inline_into(nodes, new_buf, opts)
+}
+
+/// [`render_inline`] for the content of a pipe table cell, whose white space at
+/// the end would be read as padding.
+fn render_cell_inline<'a>(
+    nodes: impl IntoIterator<Item = &'a AdfNode>,
+    opts: &RenderOptions,
+) -> String {
+    render_inline_into(nodes, InlineBuf::table_cell, opts)
+}
+
+/// [`render_inline`] into buffers made by `new_buf`, which says where the
+/// content is written.
+fn render_inline_into<'a>(
+    nodes: impl IntoIterator<Item = &'a AdfNode>,
+    new_buf: fn() -> InlineBuf,
+    opts: &RenderOptions,
+) -> String {
     let mut inlines: Vec<Inline> = nodes
         .into_iter()
         .map(without_repeated_emphasis)
@@ -5858,11 +5897,8 @@ fn render_inline<'a>(
         .collect();
     let mut round = 0;
     loop {
-        let mut buf = if bracketed {
-            InlineBuf::bracketed()
-        } else {
-            InlineBuf::default()
-        };
+        let mut buf = new_buf();
+        let bracketed = buf.is_bracketed();
         render_emphasis_level(&inlines, 0, None, &mut buf, opts);
         let (mut written, misread) = buf.finish();
         if misread.is_empty() {
@@ -20204,6 +20240,238 @@ x
         assert_eq!(inlines[0].node_type, "mention");
         assert_eq!(inlines[1].node_type, "text");
         assert_eq!(inlines[1].text.as_deref(), Some(" "));
+    }
+
+    // ── Pipe table cell padding (rust-works/jiraiya#718) ───────────
+
+    /// The text of each cell of the first table of `md`, row by row.  A cell
+    /// with no content gives an empty string.
+    fn pipe_cell_texts(md: &str) -> Vec<Vec<String>> {
+        let doc = markdown_to_adf(md).unwrap();
+        assert_eq!(doc.content[0].node_type, "table", "not a table: {md:?}");
+        let rows = doc.content[0].content.as_ref().unwrap();
+        rows.iter()
+            .map(|row| {
+                let cells = row.content.as_ref().unwrap();
+                cells
+                    .iter()
+                    .map(|cell| {
+                        let paragraph = &cell.content.as_ref().unwrap()[0];
+                        let inlines = paragraph.content.iter().flatten();
+                        inlines.filter_map(|n| n.text.as_deref()).collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_aligned_pipe_table_keeps_no_padding() {
+        let md = "| a    |   Wide   |    n |\n\
+                  |------|:--------:|-----:|\n\
+                  |  b c |\t  d\t   |      |\n\
+                  |e|f  |  g|\n";
+        assert_eq!(
+            pipe_cell_texts(md),
+            [["a", "Wide", "n"], ["b c", "d", ""], ["e", "f", "g"]]
+        );
+        let written = adf_to_markdown(&markdown_to_adf(md).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            "| a | Wide | n |\n| --- | :---: | ---: |\n| b c | d |  |\n| e | f | g |\n"
+        );
+    }
+
+    #[test]
+    fn a_padded_pipe_table_without_closing_pipes_keeps_no_padding() {
+        let md = "  |   a   |   b   \n  |-------|-------\n  |   c   |   d\t\n";
+        assert_eq!(pipe_cell_texts(md), [["a", "b"], ["c", "d"]]);
+    }
+
+    #[test]
+    fn a_separator_row_padded_with_tabs_gives_each_column_its_alignment() {
+        let md = "|\ta\t|\tb\t|\tc\t|\n|\t:--\t|\t:-:\t|\t--:\t|\n|\td\t|\te\t|\tf\t|\n";
+        assert_eq!(pipe_cell_texts(md), [["a", "b", "c"], ["d", "e", "f"]]);
+        let doc = markdown_to_adf(md).unwrap();
+        let rows = doc.content[0].content.as_ref().unwrap();
+        for row in rows {
+            let cells = row.content.as_ref().unwrap();
+            let alignments: Vec<_> = cells.iter().map(get_cell_paragraph_alignment).collect();
+            assert_eq!(alignments, [None, Some("center"), Some("end")]);
+        }
+    }
+
+    #[test]
+    fn a_pipe_cell_keeps_its_escaped_white_space() {
+        for (cell, text) in [
+            (r" a\  ", "a "),
+            (r" a\       ", "a "),
+            (r"a\  ", "a "),
+            (r" a \       ", "a  "),
+            (r"   \ a   ", " a"),
+            (r"   \    a", "    a"),
+            (r"   \    ", " "),
+            (r"   \ \    ", "  "),
+            (" a\\\t ", "a\t"),
+            (" a\\\t\t  ", "a\t"),
+            ("\t\\\ta\t", "\ta"),
+            (r" a\\\      ", r"a\ "),
+            // One space before the `|` is padding, so the `\` is text, as is
+            // one that other backslashes leave nothing to escape.
+            (r" C:\ ", r"C:\"),
+            (r" C:\\     ", r"C:\"),
+            (r" \ ", r"\"),
+            // Only spaces and tabs are padding.
+            (" \u{a0}a\u{a0} ", "\u{a0}a\u{a0}"),
+            ("   \u{3000}   ", "\u{3000}"),
+            (" {bg=#ff0000}    red    ", "red"),
+            ("    {bg=#ff0000}\\    red\\     ", "    red "),
+            (" {bg=#ff0000} \u{a0}red ", "\u{a0}red"),
+        ] {
+            let md = format!("|{cell}| h |\n|---|---|\n|{cell}| d |\n");
+            let texts = pipe_cell_texts(&md);
+            assert_eq!(texts[0][0], text, "header cell {cell:?}");
+            assert_eq!(texts[1][0], text, "body cell {cell:?}");
+        }
+    }
+
+    #[test]
+    fn white_space_at_a_pipe_cell_edge_is_written_escaped() {
+        for (text, written) in [
+            ("a ", r"a\ "),
+            (" a", r"\ a"),
+            ("a  ", r"a \ "),
+            ("a\t", "a\\\t"),
+            (" ", r"\ "),
+            ("  ", r"\ \ "),
+            (r"a\ ", r"a\\\ "),
+            ("a| ", r"a\|\ "),
+            (r"C:\", r"C:\\"),
+        ] {
+            let doc = AdfDocument {
+                version: 1,
+                doc_type: "doc".to_string(),
+                content: vec![AdfNode::table(vec![AdfNode::table_row(vec![
+                    AdfNode::table_header(vec![AdfNode::paragraph(vec![AdfNode::text(text)])]),
+                ])])],
+            };
+            let md = adf_to_markdown(&doc).unwrap();
+            assert_eq!(md, format!("| {written} |\n| --- |\n"), "{text:?}");
+            assert_eq!(markdown_to_adf(&md).unwrap(), doc, "{text:?}");
+        }
+    }
+
+    /// A pipe table gives back cells whose content starts or ends with white
+    /// space, however it is formatted and whatever is beside it.
+    #[test]
+    fn pipe_cells_with_white_space_at_their_edges_round_trip() {
+        let texts = [
+            " ",
+            "  ",
+            "   ",
+            "\t",
+            " \t",
+            "\t ",
+            " a",
+            "a ",
+            " a ",
+            "  a  ",
+            "\ta\t",
+            r"a\ ",
+            r" \",
+            "a| ",
+            " |",
+            "a_ ",
+            " _a",
+            "* ",
+            " **",
+            "{x} ",
+            " {bg=red} ",
+            "https://example.com ",
+            " https://example.com",
+            ":fire: ",
+            "\u{a0}a ",
+            " a\u{a0}",
+            "a\n ",
+            "a` ",
+            "[ ",
+            " ] ",
+            "! ",
+            "~ ",
+            "< ",
+        ];
+        let marks: [Vec<AdfMark>; 8] = [
+            vec![],
+            vec![AdfMark::strong()],
+            vec![AdfMark::em()],
+            vec![AdfMark::strike()],
+            vec![AdfMark::underline()],
+            vec![AdfMark::code()],
+            vec![AdfMark::link("https://example.com/a")],
+            vec![AdfMark::strong(), AdfMark::em()],
+        ];
+        let marked = |text: &str, marks: &[AdfMark]| {
+            if marks.is_empty() {
+                AdfNode::text(text)
+            } else {
+                AdfNode::text_with_marks(text, marks.to_vec())
+            }
+        };
+        let mut contents: Vec<Vec<AdfNode>> = Vec::new();
+        for text in texts {
+            for marks in &marks {
+                contents.push(vec![marked(text, marks)]);
+            }
+        }
+        // White space beside other content, which an escape there must not
+        // change.
+        let mention = AdfNode::mention("abc", "@Rob");
+        for space in [" ", "  ", "\t"] {
+            contents.push(vec![mention.clone(), AdfNode::text(space)]);
+            contents.push(vec![AdfNode::text(space), mention.clone()]);
+            for marks in &marks[1..] {
+                for word in ["b", "b.", ".b", "b ", " b"] {
+                    contents.push(vec![marked(word, marks), AdfNode::text(space)]);
+                    contents.push(vec![AdfNode::text(space), marked(word, marks)]);
+                    contents.push(vec![
+                        AdfNode::text("a"),
+                        marked(word, marks),
+                        AdfNode::text(space),
+                    ]);
+                }
+            }
+        }
+        for content in contents {
+            for align in [None, Some("end")] {
+                let mut paragraph = AdfNode::paragraph(content.clone());
+                apply_column_alignment(&mut paragraph, align);
+                let doc = AdfDocument {
+                    version: 1,
+                    doc_type: "doc".to_string(),
+                    content: vec![AdfNode::table(vec![
+                        AdfNode::table_row(vec![
+                            AdfNode::table_header(vec![paragraph.clone()]),
+                            AdfNode::table_header_with_attrs(
+                                vec![paragraph.clone()],
+                                serde_json::json!({"background": "#ff0000"}),
+                            ),
+                        ]),
+                        AdfNode::table_row(vec![
+                            AdfNode::table_cell(vec![paragraph.clone()]),
+                            AdfNode::table_cell_with_attrs(vec![paragraph], serde_json::json!({})),
+                        ]),
+                    ])],
+                };
+                let md = adf_to_markdown(&doc).unwrap();
+                assert!(md.starts_with('|'), "not a pipe table: {md:?}");
+                let read = markdown_to_adf(&md).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&read).unwrap(),
+                    serde_json::to_value(&doc).unwrap(),
+                    "{content:?} written as {md:?}"
+                );
+            }
+        }
     }
 
     // ── Column alignment tests ─────────────────────────────────────
