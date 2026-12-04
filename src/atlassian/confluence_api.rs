@@ -6918,10 +6918,9 @@ impl ConfluenceApi {
     /// would restore it regardless, leaving two folders with one title, a
     /// state its create refuses to reach.
     ///
-    /// The title is looked for with [`Self::folder_title_holder`], and then
-    /// directly under the space's home page, with
-    /// [`Self::folder_title_holder_under`], which sees a folder too new for
-    /// the search (rust-works/jiraiya#699).
+    /// The title is looked for by search, and then directly under the space's
+    /// home page, where a folder too new for the search is seen
+    /// (rust-works/jiraiya#699).
     pub async fn plan_folder_restore(&self, folder_id: &str) -> Result<FolderRestore> {
         self.require_cloud("Restoring a Confluence folder", Gap::CloudOnly)?;
         let response = self.read_folder_response(folder_id).await?;
