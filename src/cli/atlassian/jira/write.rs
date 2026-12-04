@@ -11,6 +11,7 @@ use crate::atlassian::custom_fields::{
     apply_user_field_overrides, check_user_overrides, merge_set_field_overrides, on_edit_screen,
     parse_set_field, resolve_custom_fields,
 };
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
 use crate::atlassian::jira_write::{plan_document_fields, DescriptionEffect, JiraDocument};
 use crate::cli::atlassian::format::ContentFormat;
@@ -197,7 +198,7 @@ impl WriteCommand {
             // `--set-field` is refused with a raw body, so the client is only
             // needed for the comparison.
             Some(adf) => (
-                self.dry_run_comparison(adf, make_client).await,
+                self.dry_run_comparison(adf, make_client).await?,
                 Some(std::collections::BTreeMap::new()),
             ),
             None => (None, self.dry_run_fields(scalars, make_client).await?),
@@ -220,25 +221,31 @@ impl WriteCommand {
 
     /// What the write would do with the raw body `adf`, or `None` when the
     /// issue could not be read. An invalid body is not compared: the dry run
-    /// rejects it, and stays an offline check of it.
+    /// rejects it, and stays an offline check of it. Fails on a site the write
+    /// would be refused on.
     async fn dry_run_comparison<F>(
         &self,
         adf: &AdfDocument,
         make_client: F,
-    ) -> Option<DescriptionEffect>
+    ) -> Result<Option<DescriptionEffect>>
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
-        let body = ValidatedAdfDocument::try_new(adf.clone()).ok()?;
+        let Ok(body) = ValidatedAdfDocument::try_new(adf.clone()) else {
+            return Ok(None);
+        };
         match make_client() {
-            Ok(client) => DescriptionEffect::read(&client, &self.key, &body).await,
+            Ok(client) => {
+                client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
+                Ok(DescriptionEffect::read(&client, &self.key, &body).await)
+            }
             Err(err) => {
                 safe_eprintln!(
                     "warning: {} was not read, so the description was not compared with its \
                      current one: {err:#}",
                     self.key
                 );
-                None
+                Ok(None)
             }
         }
     }
@@ -2209,29 +2216,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_raw_write_is_refused_on_server_before_any_request() {
-        use crate::atlassian::jira_deployment::{ServerDcGap, ServerDcUnsupported};
+    async fn a_raw_write_and_its_dry_run_are_refused_on_server_before_any_request() {
+        use crate::atlassian::jira_deployment::ServerDcUnsupported;
         let dir = tempfile::tempdir().unwrap();
         let server = wiremock::MockServer::start().await;
-        let client = AtlassianClient::with_auth(
-            &server.uri(),
-            &crate::atlassian::auth::AtlassianAuth::Bearer {
-                token: "pat".into(),
-            },
-        )
-        .unwrap();
-        let err = raw_write(&dir, BODY)
-            .execute_with_client(client)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<ServerDcUnsupported>(),
-            Some(&ServerDcUnsupported {
-                what: "Editing a Jira issue",
-                gap: ServerDcGap::RichText
-            }),
-            "{err:#}"
-        );
+        for dry_run in [false, true] {
+            let client = AtlassianClient::with_auth(
+                &server.uri(),
+                &crate::atlassian::auth::AtlassianAuth::Bearer {
+                    token: "pat".into(),
+                },
+            )
+            .unwrap();
+            let mut c = raw_write(&dir, BODY);
+            c.dry_run = dry_run;
+            let err = c.execute_with_client(client).await.unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<ServerDcUnsupported>(),
+                Some(&ServerDcUnsupported {
+                    what: "Editing a Jira issue",
+                    gap: ServerDcGap::RichText
+                }),
+                "{err:#}"
+            );
+        }
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

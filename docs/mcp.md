@@ -1413,7 +1413,8 @@ content, whatever its form: a JFM document, plain markdown or raw ADF. When
 that leaves nothing to send, it replies `No writable changes for KEY; nothing
 was sent.` with `changes: []` (`nothing would be sent` on a dry run). Raw ADF
 and plain markdown are sent without being compared when the issue cannot be
-read, with a [warning](#warnings).
+read, with a [warning](#warnings). Raw ADF may be `null`, as `jira_read` gives
+it for an issue with no description.
 
 ### Response size cap
 
