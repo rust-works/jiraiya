@@ -10,6 +10,7 @@ use crate::atlassian::confluence_api::{
     former_parent_note, ChildrenMove, ConfluenceApi, ContentRemoval, DELETE_CLI,
 };
 use crate::atlassian::confluence_types::ConfluenceContentType;
+use crate::atlassian::recheck::{read_asked_removal, recheck_removal};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -69,7 +70,7 @@ impl DeleteCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
-        // The plan the question was asked about, when one was asked.
+        // What the question was asked about, when one was asked.
         let mut asked = None;
         api.ensure_removal_supported(self.draft)?;
         if !self.force || self.dry_run {
@@ -83,7 +84,6 @@ impl DeleteCommand {
                     DELETE_CLI,
                 )
                 .await?;
-            let title = terminal::line(&subject.title);
             let status = &subject.status;
             let removal =
                 ContentRemoval::plan(content_type, &self.id, status, self.purge, self.draft)
@@ -92,12 +92,20 @@ impl DeleteCommand {
                             let verb = if self.draft { "Discarding" } else { "Deleting" };
                             e.context(format!(
                                 "{verb} {content_type} {} ({}) would be refused",
-                                self.id, title
+                                self.id,
+                                terminal::line(&subject.title)
                             ))
                         } else {
                             e
                         }
                     })?;
+            // A dry run asks nothing, so nothing is read for it to be held to.
+            let about = if self.dry_run {
+                None
+            } else {
+                Some(read_asked_removal(api, content_type, &self.id, removal, &subject).await?)
+            };
+            let title = terminal::line(about.as_ref().map_or(&subject.title, |a| &a.title));
             let children = api.children_move(content_type, removal, subject.parent.as_ref());
             let (prompt, dry_run_message) = removal_messages(
                 content_type,
@@ -121,33 +129,27 @@ impl DeleteCommand {
 
             match outcome {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
-                GuardOutcome::Proceed => asked = Some(removal),
+                GuardOutcome::Proceed => asked = about,
             }
         }
 
-        // Read the status again, so a change while the question waited is
-        // caught rather than acted on as if it had not happened.
-        let planned = api
-            .plan_removal(content_type, &self.id, self.purge, self.draft)
-            .await;
-        // Under `--force` it is the first read; after the question, the ID
-        // is known to be the type's.
-        let (removal, parent) = if asked.is_none() {
-            api.hint_content_type(planned, content_type, &self.id, DELETE_CLI)
-                .await
-        } else {
-            planned
-        }?;
-        if let Some(asked) = asked.filter(|asked| *asked != removal) {
-            anyhow::bail!(
-                "{} {} changed while you were asked, so nothing was deleted: it would now be \
-                 {}, not {}. Run the command again",
-                content_type.capitalized(),
-                self.id,
-                removal.outcome(),
-                asked.outcome()
-            );
-        }
+        // The content is read again, so a change while the question waited is
+        // caught rather than acted on as if it had not happened. After the
+        // question the ID is known to be the type's; under `--force` this is
+        // the first read.
+        let (removal, parent) = match &asked {
+            Some(asked) => (
+                asked.removal,
+                recheck_removal(api, content_type, &self.id, asked).await?,
+            ),
+            None => {
+                let planned = api
+                    .plan_removal(content_type, &self.id, self.purge, self.draft)
+                    .await;
+                api.hint_content_type(planned, content_type, &self.id, DELETE_CLI)
+                    .await?
+            }
+        };
         api.send_removal(content_type, &self.id, removal, parent.as_ref())
             .await?;
         if self.draft {
@@ -238,7 +240,10 @@ fn removal_messages(
 mod tests {
     use super::*;
     use crate::atlassian::client::AtlassianClient;
+    use crate::test_support::{content_answer, mount_content_changed_once, paragraph_body, Answer};
     use std::io::Cursor;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -844,6 +849,200 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("simulated write failure"));
+    }
+
+    /// Deletes content 777 of `content_type`, with `purge` or `draft`,
+    /// answering `y`: it is read as `asked_about` until the question waits,
+    /// and as `then` from there on. Returns the result, the `DELETE` queries
+    /// sent and the number of reads that asked for a body.
+    async fn delete_changed_while_asked(
+        content_type: ConfluenceContentType,
+        (purge, draft): (bool, bool),
+        asked_about: serde_json::Value,
+        then: serde_json::Value,
+    ) -> (Result<()>, Vec<Option<String>>, usize) {
+        let server = MockServer::start().await;
+        let collection = content_type.collection();
+        Mock::given(method("GET"))
+            .and(path(format!("/wiki/api/v2/{collection}/777")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(asked_about))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let asked = Arc::new(AtomicBool::new(false));
+        mount_content_changed_once(&server, collection, "777", then, &asked).await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let cmd = DeleteCommand {
+            id: "777".to_string(),
+            force: false,
+            dry_run: false,
+            purge,
+            draft,
+        };
+        let mut reader = Answer::reader("y\n", &asked);
+        let result = cmd
+            .execute_with_io(
+                content_type,
+                &api,
+                "https://example.atlassian.net",
+                &mut reader,
+                &mut Vec::new(),
+            )
+            .await;
+        let body_reads = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.query().is_some_and(|q| q.contains("body-format")))
+            .count();
+        (result, deletes(&server).await, body_reads)
+    }
+
+    /// Content 777 in `status` at `version`, titled `title` and holding a
+    /// paragraph of `text`.
+    fn held(status_and_version: (&str, u32), title: &str, text: &str) -> serde_json::Value {
+        content_answer("777", "1", status_and_version, title, &paragraph_body(text))
+    }
+
+    const BOTH_TYPES: [ConfluenceContentType; 2] =
+        [ConfluenceContentType::Page, ConfluenceContentType::BlogPost];
+
+    #[tokio::test]
+    async fn a_draft_saved_while_the_question_waits_is_not_discarded() {
+        for content_type in BOTH_TYPES {
+            for (then, changed) in [
+                (held(("draft", 1), "Notes", "Newer."), "its body"),
+                (
+                    held(("draft", 1), "Plan", "Draft."),
+                    "its title (now \"Plan\")",
+                ),
+                (
+                    held(("draft", 1), "Plan", "Newer."),
+                    "its title (now \"Plan\") and its body",
+                ),
+            ] {
+                let (result, sent, _) = delete_changed_while_asked(
+                    content_type,
+                    (false, true),
+                    held(("draft", 1), "Notes", "Draft."),
+                    then,
+                )
+                .await;
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!(
+                        "Draft {} 777 was not discarded: {changed} changed while you were asked, \
+                         and a discarded draft is deleted permanently. Nothing was deleted: look \
+                         at the draft, then run the command again",
+                        content_type.noun()
+                    )
+                );
+                assert!(sent.is_empty(), "{sent:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_draft_is_discarded_after_being_read_twice_with_its_body() {
+        for content_type in BOTH_TYPES {
+            let draft = held(("draft", 1), "Notes", "Draft.");
+            let (result, sent, body_reads) =
+                delete_changed_while_asked(content_type, (false, true), draft.clone(), draft).await;
+            result.unwrap();
+            assert_eq!(sent, [Some("draft=true".to_string())]);
+            assert_eq!(body_reads, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_draft_published_while_the_question_waits_is_not_discarded() {
+        let (result, sent, _) = delete_changed_while_asked(
+            ConfluenceContentType::Page,
+            (false, true),
+            held(("draft", 1), "Notes", "Draft."),
+            held(("current", 1), "Notes", "Draft."),
+        )
+        .await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.starts_with("Page 777 is published"), "{err}");
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn content_changed_while_a_purge_is_asked_about_is_not_purged() {
+        for content_type in BOTH_TYPES {
+            for status in ["current", "trashed"] {
+                let mut unversioned = held((status, 1), "Notes", "Text.");
+                unversioned.as_object_mut().unwrap().remove("version");
+                for (then, changed) in [
+                    (
+                        held((status, 2), "Notes", "Newer."),
+                        "its version (now 2, not 1)",
+                    ),
+                    (
+                        held((status, 1), "Plan", "Text."),
+                        "its title (now \"Plan\")",
+                    ),
+                    (
+                        held((status, 3), "Plan", "Newer."),
+                        "its version (now 3, not 1) and its title (now \"Plan\")",
+                    ),
+                    (unversioned, "its version (now not given, not 1)"),
+                ] {
+                    let (result, sent, body_reads) = delete_changed_while_asked(
+                        content_type,
+                        (true, false),
+                        held((status, 1), "Notes", "Text."),
+                        then,
+                    )
+                    .await;
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!(
+                            "{} 777 was not deleted: {changed} changed while you were asked, and \
+                             a purge cannot be undone. Nothing was deleted: look at the {}, then \
+                             run the command again",
+                            content_type.capitalized(),
+                            content_type.noun()
+                        )
+                    );
+                    assert!(sent.is_empty(), "{sent:?}");
+                    assert_eq!(body_reads, 0);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_purge_and_an_edited_move_to_the_trash_go_ahead() {
+        let current = || held(("current", 1), "Notes", "Text.");
+        for (purge, then, expected) in [
+            (true, current(), vec![None, Some("purge=true".to_string())]),
+            // The trash can be restored from.
+            (false, held(("current", 2), "Plan", "Newer."), vec![None]),
+        ] {
+            let (result, sent, _) = delete_changed_while_asked(
+                ConfluenceContentType::Page,
+                (purge, false),
+                current(),
+                then,
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(sent, expected);
+        }
     }
 
     /// A server holding page 12345 in `status`.

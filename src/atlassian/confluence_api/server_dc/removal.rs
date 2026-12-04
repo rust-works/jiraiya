@@ -14,9 +14,9 @@ use serde::Deserialize;
 use super::ensure_type;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{
-    ensure_removal_not_stopped, is_not_found, ConfluenceApi, ContentRemoval,
+    ensure_removal_not_stopped, is_not_found, ConfluenceApi, ContentRemoval, RemovalSubject,
 };
-use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
+use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType, ConfluenceVersion};
 
 /// The v1 query that purges trashed content.
 const PURGE: &str = "status=trashed";
@@ -44,6 +44,8 @@ struct V1Removable {
     #[serde(default)]
     title: String,
     #[serde(default)]
+    version: Option<ConfluenceVersion>,
+    #[serde(default)]
     extensions: Option<V1CommentExtensions>,
 }
 
@@ -55,15 +57,17 @@ struct V1CommentExtensions {
 }
 
 impl ConfluenceApi {
-    /// The title and status of page or blog post `id` on Server and Data
-    /// Center: `GET /rest/api/content/{id}?status=any`, which finds current
-    /// and trashed content. Fails when `id` is content of another type.
+    /// The title, status and version of page or blog post `id` on Server and
+    /// Data Center: `GET /rest/api/content/{id}?status=any&expand=version`,
+    /// which finds current and trashed content. Fails when `id` is content of
+    /// another type.
     pub(in crate::atlassian::confluence_api) async fn v1_removal_subject(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
-    ) -> Result<(String, String)> {
-        let Some(found) = self.v1_content::<V1Removable>(id, "?status=any").await? else {
+    ) -> Result<RemovalSubject> {
+        let query = "?status=any&expand=version";
+        let Some(found) = self.v1_content::<V1Removable>(id, query).await? else {
             anyhow::bail!(
                 "{} {id} not found or insufficient permissions. Confluence returns 404 when the \
                  API user cannot see the {content_type}, and on Server/Data Center for a draft \
@@ -78,8 +82,12 @@ impl ConfluenceApi {
             &format!("a {content_type}"),
             "nothing was deleted",
         )?;
-        let status = found.status.unwrap_or_else(|| "current".to_string());
-        Ok((found.title, status))
+        Ok(RemovalSubject {
+            title: found.title,
+            status: found.status.unwrap_or_else(|| "current".to_string()),
+            version: found.version.map(|version| version.number),
+            parent: None,
+        })
     }
 
     /// Sends the v1 `DELETE` requests of `removal` for content `id`, which
@@ -181,7 +189,7 @@ mod tests {
     use super::super::tests::{pat, sent, CONTEXT};
     use super::*;
     use crate::atlassian::confluence_api::ContentRemoval::{Discard, Purge, Trash, TrashThenPurge};
-    use crate::atlassian::confluence_api::{OnReplies, RemovalSubject};
+    use crate::atlassian::confluence_api::OnReplies;
     use crate::atlassian::confluence_types::ConfluenceContentType::{BlogPost, Page};
     use crate::atlassian::interrupt::test_support::{cancelled, CancelOnRequest};
     use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
@@ -245,8 +253,9 @@ mod tests {
                     .delete_content(content_type, "12345", purge)
                     .await
                     .unwrap();
-                let mut expected =
-                    vec!["GET /confluence/rest/api/content/12345?status=any".to_string()];
+                let mut expected = vec![
+                    "GET /confluence/rest/api/content/12345?status=any&expand=version".to_string(),
+                ];
                 expected.extend(
                     deletes_sent
                         .iter()
@@ -405,7 +414,7 @@ mod tests {
         content(
             &server,
             "12345",
-            json!({"id": "12345", "type": "page", "title": "A title"}),
+            json!({"id": "12345", "type": "page", "title": "A title", "version": {"number": 3}}),
         )
         .await;
         content(&server, "777", json!({"id": "777", "title": "Untyped"})).await;
@@ -415,6 +424,7 @@ mod tests {
             RemovalSubject {
                 title: "A title".to_string(),
                 status: "current".to_string(),
+                version: Some(3),
                 parent: None,
             }
         );
@@ -426,8 +436,8 @@ mod tests {
         assert_eq!(
             sent(&server).await,
             [
-                "GET /confluence/rest/api/content/12345?status=any",
-                "GET /confluence/rest/api/content/777?status=any"
+                "GET /confluence/rest/api/content/12345?status=any&expand=version",
+                "GET /confluence/rest/api/content/777?status=any&expand=version"
             ]
         );
     }

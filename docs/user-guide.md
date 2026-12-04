@@ -2179,7 +2179,13 @@ purge it from the trash, or discard it. A delete that would be refused, such as
 a trashed page without `--purge` or a draft without `--draft`, is refused before
 the question, and its dry run fails with the reason. The status is read again
 after the answer, and if the delete would now do something else, nothing is
-deleted.
+deleted. A permanent delete is held to more, as it cannot be undone: after a `y`
+a purge is refused if the page's version or title has changed, and a discard if
+the draft's title or body has (a draft stays at version 1 however often it is
+saved, so it is read with its body before the question and again after). A move
+to the trash is not refused for an edit. With `--force` nothing is asked, and
+there is nothing to compare. Confluence has no conditional delete, so a change
+saved between that last read and the delete is still not seen.
 
 A dry run of a trashed page:
 
