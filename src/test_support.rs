@@ -374,6 +374,32 @@ pub(crate) async fn mount_folder_restore(server: &wiremock::MockServer, id: &str
         .await;
 }
 
+/// Gives the space of [`mount_folder_space`] home page `200`, whose direct
+/// children are `children`.
+pub(crate) async fn mount_home_page(server: &wiremock::MockServer, children: serde_json::Value) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/spaces/{FOLDER_SPACE_ID}"
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"id": FOLDER_SPACE_ID, "key": "ENG", "homepageId": "200"}),
+        ))
+        .with_priority(1)
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(HOME_PAGE_CHILDREN))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"results": children})),
+        )
+        .mount(server)
+        .await;
+}
+
+/// The path listing the direct children of [`mount_home_page`]'s home page.
+pub(crate) const HOME_PAGE_CHILDREN: &str = "/wiki/api/v2/pages/200/direct-children";
+
 /// The bodies of the `PUT`s `server` received, in order.
 pub(crate) async fn put_bodies(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
     server

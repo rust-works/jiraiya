@@ -379,6 +379,9 @@ impl TitleScope {
     }
 }
 
+/// The content type of a [`ChildPage`] that is a folder.
+const FOLDER_CONTENT_TYPE: &str = "folder";
+
 /// The content types of the page tree, each with the v2 collection serving it.
 const TREE_COLLECTIONS: [(&str, &str); 6] = [
     ("page", "pages"),
@@ -5267,6 +5270,11 @@ impl ConfluenceApi {
     /// A failed lookup is an error: the ID is not the key, and a page read with
     /// it as one could not be written back.
     async fn resolve_space_key(&self, space_id: &str) -> Result<String> {
+        Ok(self.read_space_by_id(space_id).await?.key)
+    }
+
+    /// Reads space `space_id`: its key and its home page.
+    async fn read_space_by_id(&self, space_id: &str) -> Result<ConfluenceSpaceResponse> {
         let url = format!(
             "{}/wiki/api/v2/spaces/{}",
             self.client.instance_url(),
@@ -5286,7 +5294,7 @@ impl ConfluenceApi {
             .await
             .context("Failed to parse Confluence space response")?;
 
-        Ok(space.key)
+        Ok(space)
     }
 
     /// Fetches all labels on a Confluence page, handling pagination.
@@ -6865,6 +6873,11 @@ impl ConfluenceApi {
     /// title another current folder of its space has taken since: Confluence
     /// would restore it regardless, leaving two folders with one title, a
     /// state its create refuses to reach.
+    ///
+    /// The title is looked for with [`Self::folder_title_holder`], and then
+    /// directly under the space's home page, with
+    /// [`Self::folder_title_holder_under`], which sees a folder too new for
+    /// the search (rust-works/jiraiya#699).
     pub async fn plan_folder_restore(&self, folder_id: &str) -> Result<FolderRestore> {
         self.require_cloud("Restoring a Confluence folder", Gap::CloudOnly)?;
         let response = self.read_folder_response(folder_id).await?;
@@ -6878,11 +6891,17 @@ impl ConfluenceApi {
                 folder.status
             );
         }
-        let space_key = self.resolve_space_key(&folder.space_id).await?;
-        if let Some(holder) = self
+        let space = self.read_space_by_id(&folder.space_id).await?;
+        let space_key = space.key;
+        let mut holder = self
             .folder_title_holder(&space_key, &folder.title, Some(folder_id))
-            .await?
-        {
+            .await?;
+        if let (None, Some(home)) = (&holder, &space.homepage_id) {
+            holder = self
+                .folder_title_holder_under(home, &folder.title, folder_id)
+                .await?;
+        }
+        if let Some(holder) = holder {
             anyhow::bail!(
                 "Folder {folder_id} was not restored from the trash: its title {:?} {}. \
                  Confluence would restore it regardless, leaving two folders with that title. \
@@ -6935,14 +6954,14 @@ impl ConfluenceApi {
     ///
     /// The search index lags a folder created or restored in the last
     /// half-minute or so (15 to 25 seconds when tried), and the search misses
-    /// it. A create then still meets Confluence's own refusal; a restore does
-    /// not, and would make the duplicate.
+    /// it. A create then still meets Confluence's own refusal. A restore does
+    /// not, so it also looks with [`Self::folder_title_holder_under`].
     async fn folder_title_holder(
         &self,
         space_key: &str,
         title: &str,
         except: Option<&str>,
-    ) -> Result<Option<ConfluenceContainerEntry>> {
+    ) -> Result<Option<FolderTitleHolder>> {
         let title = title.trim();
         if title.is_empty() {
             return Ok(None);
@@ -6959,26 +6978,84 @@ impl ConfluenceApi {
         );
         let found: Vec<ConfluenceContainerEntry> =
             self.drain_listing(url, "folders with the title").await?;
-        let wanted = title.to_lowercase();
-        let holds = |status: Option<&str>, held: &str| {
-            is_current(status) && held.trim().to_lowercase() == wanted
-        };
         for entry in found {
-            if Some(entry.id.as_str()) == except || !holds(entry.status.as_deref(), &entry.title) {
+            if Some(entry.id.as_str()) == except
+                || !holds_folder_title(entry.status.as_deref(), &entry.title, title)
+            {
                 continue;
             }
-            if let Ok(folder) = self.find_folder_response(&entry.id).await? {
-                if holds(folder.status.as_deref(), &folder.title) {
-                    return Ok(Some(entry));
-                }
+            if self.folder_still_holds(&entry.id, title).await? {
+                return Ok(Some(FolderTitleHolder {
+                    id: entry.id,
+                    title: entry.title,
+                }));
             }
         }
         Ok(None)
     }
+
+    /// The current folder directly under page `page_id`, other than `except`,
+    /// that holds `title`, compared as [`Self::folder_title_holder`] compares.
+    ///
+    /// The listing does not come from the search index, so it shows a folder
+    /// just created or restored. Under a space's home page are the folders
+    /// created without a parent and those restored from the trash; one deeper
+    /// in the space is not seen here. A page that is not found, or may not be
+    /// viewed, holds nothing.
+    async fn folder_title_holder_under(
+        &self,
+        page_id: &str,
+        title: &str,
+        except: &str,
+    ) -> Result<Option<FolderTitleHolder>> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(None);
+        }
+        let children = match self.list_direct_children("pages", page_id).await {
+            Err(error) if is_not_found(&error) => return Ok(None),
+            children => children?,
+        };
+        for child in children {
+            if child.content_type != FOLDER_CONTENT_TYPE
+                || child.id == except
+                || !holds_folder_title(Some(&child.status), &child.title, title)
+            {
+                continue;
+            }
+            if self.folder_still_holds(&child.id, title).await? {
+                return Ok(Some(FolderTitleHolder {
+                    id: child.id,
+                    title: child.title,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether folder `folder_id`, read now, is current and holds `title`.
+    async fn folder_still_holds(&self, folder_id: &str, title: &str) -> Result<bool> {
+        Ok(self
+            .find_folder_response(folder_id)
+            .await?
+            .is_ok_and(|folder| holds_folder_title(folder.status.as_deref(), &folder.title, title)))
+    }
+}
+
+/// A current folder found to hold a title.
+struct FolderTitleHolder {
+    id: String,
+    title: String,
+}
+
+/// Whether a folder of `status` titled `held` holds `title`: a current folder
+/// does, comparing the titles without case and surrounding space.
+fn holds_folder_title(status: Option<&str>, held: &str, title: &str) -> bool {
+    is_current(status) && held.trim().to_lowercase() == title.trim().to_lowercase()
 }
 
 /// The end of a refusal over folder title `holder` of space `space_key`.
-fn folder_held_by(space_key: &str, holder: &ConfluenceContainerEntry) -> String {
+fn folder_held_by(space_key: &str, holder: &FolderTitleHolder) -> String {
     format!(
         "is taken in space {space_key}: folder {} is titled {:?}, and Confluence allows one \
          folder per title in a space, ignoring case",
@@ -21979,6 +22056,97 @@ mod tests {
                  it to the trash, first"
             );
             assert!(crate::test_support::put_bodies(&server).await.is_empty());
+        }
+
+        /// Mocks the read of folder `id`, `status` and titled `title`.
+        async fn mount_folder_read(server: &MockServer, id: &str, title: &str, status: &str) {
+            let mut folder = folder_json(id, status);
+            folder["title"] = serde_json::json!(title);
+            Mock::given(method("GET"))
+                .and(path(format!("/wiki/api/v2/folders/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(folder))
+                .mount(server)
+                .await;
+        }
+
+        #[tokio::test]
+        async fn a_folder_too_new_for_the_search_is_found_under_the_home_page() {
+            // The search lists nothing (rust-works/jiraiya#699).
+            let server = MockServer::start().await;
+            crate::test_support::mount_folder_restore(&server, "555", 1).await;
+            crate::test_support::mount_home_page(
+                &server,
+                serde_json::json!([title_holder("777", " PLANS ", "current")]),
+            )
+            .await;
+            mount_folder_read(&server, "777", " PLANS ", "current").await;
+
+            let err = folder_api(&server).restore_folder("555").await.unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                "Folder 555 was not restored from the trash: its title \"Plans\" is taken in \
+                 space ENG: folder 777 is titled \" PLANS \", and Confluence allows one folder \
+                 per title in a space, ignoring case. Confluence would restore it regardless, \
+                 leaving two folders with that title. Rename that folder in Confluence, or move \
+                 it to the trash, first"
+            );
+            assert!(crate::test_support::put_bodies(&server).await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn only_another_current_folder_of_that_title_under_the_home_page_holds_it() {
+            let server = MockServer::start().await;
+            crate::test_support::mount_folder_restore(&server, "555", 1).await;
+            crate::test_support::mount_home_page(
+                &server,
+                serde_json::json!([
+                    {"id": "10", "type": "page", "title": "Plans", "status": "current"},
+                    title_holder("11", "Plans", "draft"),
+                    title_holder("12", "Plans 2", "current"),
+                    // The folder being restored.
+                    title_holder("555", "Plans", "current"),
+                    // Trashed since it was listed.
+                    title_holder("777", "Plans", "current"),
+                ]),
+            )
+            .await;
+            mount_folder_read(&server, "777", "Plans", "trashed").await;
+
+            folder_api(&server).restore_folder("555").await.unwrap();
+
+            assert_eq!(crate::test_support::put_bodies(&server).await.len(), 1);
+            let read = requested_paths(&server).await;
+            for id in ["10", "11", "12"] {
+                assert!(
+                    !read.contains(&format!("/wiki/api/v2/folders/{id}")),
+                    "{read:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_home_page_that_is_not_found_holds_no_title_but_a_failed_listing_stops() {
+            for status in [404, 500] {
+                let server = MockServer::start().await;
+                crate::test_support::mount_folder_restore(&server, "555", 1).await;
+                crate::test_support::mount_home_page(&server, serde_json::json!([])).await;
+                Mock::given(method("GET"))
+                    .and(path(crate::test_support::HOME_PAGE_CHILDREN))
+                    .respond_with(ResponseTemplate::new(status))
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+
+                let result = folder_api(&server).restore_folder("555").await;
+
+                assert_eq!(result.is_ok(), status == 404, "{status}: {result:?}");
+                assert_eq!(
+                    crate::test_support::put_bodies(&server).await.len(),
+                    usize::from(status == 404),
+                    "{status}"
+                );
+            }
         }
 
         #[tokio::test]
