@@ -632,6 +632,74 @@ pub(crate) async fn mount_page_published_once(
         .await;
 }
 
+/// Serves content `id` of `collection` as it is once `added` is set, in place
+/// of what is already mocked: given inline comment 101 while a command runs.
+/// It keeps its `title`, space and `version`, and `body` gains a paragraph
+/// "rollout plan" bearing the comment's mark, which the editor's draft holds
+/// without it. The comment is listed, open (rust-works/jiraiya#651).
+pub(crate) async fn mount_comment_added_once(
+    server: &wiremock::MockServer,
+    collection: &str,
+    id: &str,
+    (title, space_id, version): (&str, &str, u32),
+    body: &serde_json::Value,
+    added: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut draft = body.clone();
+    let mut published = body.clone();
+    let text = serde_json::json!({"type": "text", "text": "rollout plan"});
+    let mut marked = text.clone();
+    marked["marks"] = serde_json::json!([
+        {"type": "annotation", "attrs": {"id": "m", "annotationType": "inlineComment"}}
+    ]);
+    for (doc, text) in [(&mut draft, text), (&mut published, marked)] {
+        doc["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "paragraph", "content": [text]}));
+    }
+    mount_editor_draft_once(server, collection, id, title, &draft, added).await;
+    let content = serde_json::json!({
+        "id": id, "title": title, "status": "current", "spaceId": space_id,
+        "version": {"number": version},
+        "body": {"atlas_doc_format": {"value": published.to_string()}}
+    });
+    let comments = serde_json::json!({"results": [{
+        "id": "101", "resolutionStatus": "open",
+        "version": {"authorId": "someone", "createdAt": "2026-01-01T00:00:00Z"},
+        "properties": {"inlineMarkerRef": "m", "inlineOriginalSelection": "rollout plan"}
+    }]});
+    for (route, answer) in [
+        (format!("/wiki/api/v2/{collection}/{id}"), content),
+        (
+            format!("/wiki/api/v2/{collection}/{id}/inline-comments"),
+            comments,
+        ),
+    ] {
+        let added = std::sync::Arc::clone(added);
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(move |_: &wiremock::Request| added.load(std::sync::atomic::Ordering::SeqCst))
+            .and(wiremock::matchers::path(route))
+            .and(wiremock::matchers::query_param_is_missing("get-draft"))
+            .and(wiremock::matchers::query_param_is_missing("version"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(answer))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+}
+
+/// The number of inline-comment listings `server` was asked for.
+pub(crate) async fn comment_listing_count(server: &wiremock::MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path().ends_with("/inline-comments"))
+        .count()
+}
+
 /// The number of times `server` was asked for an editor draft.
 pub(crate) async fn draft_reads(server: &wiremock::MockServer) -> usize {
     server

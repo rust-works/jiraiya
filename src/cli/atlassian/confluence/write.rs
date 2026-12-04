@@ -14,8 +14,9 @@ use crate::atlassian::confluence_write::{
     check_target, describes_other_target, name_refused_target, plan_page_write, unchanged_message,
     written_message, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
 };
-use crate::atlassian::editor_draft::{check_write_draft, recheck_write_draft, OnEditorDraft};
+use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
+use crate::atlassian::recheck::recheck_write;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     confirm_apply, create_client, print_dry_run, print_new_warnings, print_write_warnings,
@@ -227,7 +228,7 @@ impl WriteCommand {
             &self.id,
             &validated,
             &plan,
-            checks.on_editor_draft,
+            checks,
             confirm,
             &api,
         )
@@ -333,13 +334,14 @@ struct WriteChecks {
 }
 
 /// Sends a planned write of the `content_type` `id`, asking `confirm` first
-/// when there is one. The editor's draft is checked again after a yes.
+/// when there is one. What the write could lose is checked again after a yes
+/// (see [`recheck_write`]).
 async fn run_write(
     content_type: ConfluenceContentType,
     id: &str,
     adf: &ValidatedAdfDocument,
     plan: &PageWritePlan,
-    on_editor_draft: OnEditorDraft,
+    checks: WriteChecks,
     confirm: Option<impl FnOnce() -> Result<bool>>,
     api: &dyn AtlassianApi,
 ) -> Result<()> {
@@ -351,8 +353,17 @@ async fn run_write(
         if !confirm()? {
             return Ok(());
         }
-        // The draft may have been saved while the question waited.
-        let warnings = recheck_write_draft(api, id, plan.base_version, on_editor_draft).await?;
+        // A comment may have been added, or the draft saved, while the
+        // question waited.
+        let warnings = recheck_write(
+            api,
+            id,
+            plan.base_version,
+            adf,
+            checks.on_detach,
+            checks.on_editor_draft,
+        )
+        .await?;
         print_new_warnings(&warnings, &plan.warnings);
     }
 
@@ -1757,5 +1768,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Writes [`DOCUMENT`] to page 12345, or [`BLOG_DOCUMENT`] to blog post
+    /// 777, asking first, with an inline comment added while it asks. Returns
+    /// the result and the numbers of comment listings and updates.
+    async fn write_commented_while_asking(
+        content_type: ConfluenceContentType,
+        adjust: impl FnOnce(&mut WriteCommand),
+    ) -> (Result<()>, usize, usize) {
+        let (server, id, document, version) = match content_type {
+            ConfluenceContentType::Page => (mock_page("current", 3).await, "12345", DOCUMENT, 3),
+            ConfluenceContentType::BlogPost => (
+                mock_blog_post_among(serde_json::json!([])).await,
+                "777",
+                BLOG_DOCUMENT,
+                2,
+            ),
+        };
+        let asked = Arc::new(AtomicBool::new(false));
+        crate::test_support::mount_comment_added_once(
+            &server,
+            content_type.collection(),
+            id,
+            ("Old", "98765", version),
+            &serde_json::json!({"version": 1, "type": "doc", "content": []}),
+            &asked,
+        )
+        .await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("content.md");
+        fs::write(&file_path, document.replace("INSTANCE", &server.uri())).unwrap();
+        let mut cmd = command(&file_path);
+        cmd.id = id.to_string();
+        cmd.force = false;
+        adjust(&mut cmd);
+
+        let result = cmd
+            .dispatch_asking(
+                content_type,
+                || {
+                    let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                    Ok((client, server.uri()))
+                },
+                || {
+                    asked.store(true, Ordering::SeqCst);
+                    Ok(true)
+                },
+            )
+            .await;
+        (
+            result,
+            crate::test_support::comment_listing_count(&server).await,
+            crate::test_support::put_bodies(&server).await.len(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_comment_added_while_the_prompt_waits_is_not_detached() {
+        // Issue rust-works/jiraiya#651: the comments were only checked before the question.
+        for (content_type, target) in [
+            (ConfluenceContentType::Page, "page 12345"),
+            (ConfluenceContentType::BlogPost, "blog post 777"),
+        ] {
+            let (result, listings, updates) =
+                write_commented_while_asking(content_type, |_| {}).await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "Refusing to write {target}: the new body drops the highlight of 1 open \
+                     inline comment (comment 101 on \"rollout plan\")"
+                )),
+                "{message}"
+            );
+            assert!(
+                message.ends_with("To detach it anyway, pass --detach-comments"),
+                "{message}"
+            );
+            assert_eq!((listings, updates), (1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn detach_comments_detaches_a_comment_added_while_the_prompt_waits() {
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let (result, listings, updates) =
+                write_commented_while_asking(content_type, |cmd| cmd.detach_comments = true).await;
+            result.unwrap();
+            assert_eq!((listings, updates), (1, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forced_write_does_not_look_for_a_comment_added_meanwhile() {
+        let (result, listings, updates) =
+            write_commented_while_asking(ConfluenceContentType::Page, |cmd| cmd.force = true).await;
+        result.unwrap();
+        assert_eq!((listings, updates), (0, 1));
     }
 }

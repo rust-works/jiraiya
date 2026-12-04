@@ -9,8 +9,7 @@ use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::confluence_write::no_new_version_message;
 use crate::atlassian::content_patch::{
-    parse_fragment, plan_patch, recheck_patch_draft, send_patch, PatchChecks, PatchPlan,
-    PatchProduct,
+    parse_fragment, plan_patch, recheck_patch, send_patch, PatchChecks, PatchPlan, PatchProduct,
 };
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{print_new_warnings, print_write_warnings, read_input};
@@ -122,8 +121,8 @@ impl PatchArgs {
 }
 
 /// Plans `edit` of `current`, shows it, and unless it is a dry run sends it,
-/// asking `confirm` first unless `force`. The editor's draft is checked again
-/// after a yes.
+/// asking `confirm` first unless `force`. What the write could lose of a page
+/// or blog post is checked again after a yes (see [`recheck_patch`]).
 pub(crate) async fn run_patch(
     api: &dyn AtlassianApi,
     current: &ContentItem,
@@ -147,8 +146,9 @@ pub(crate) async fn run_patch(
         if !confirm()? {
             return Ok(());
         }
-        // The draft may have been saved while the question waited.
-        let warnings = recheck_patch_draft(api, &plan, checks.on_editor_draft).await?;
+        // A comment may have been added, or the draft saved, while the
+        // question waited.
+        let warnings = recheck_patch(api, &plan, checks).await?;
         print_new_warnings(&warnings, &plan.warnings);
     }
     let kept = send_patch(api, &plan).await?;

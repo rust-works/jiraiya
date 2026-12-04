@@ -64,6 +64,7 @@ pub mod jql_check;
 pub mod oauth;
 pub mod pasted_url;
 pub(crate) mod query_literal;
+pub mod recheck;
 pub(crate) mod rendered_html;
 pub(crate) mod request_url;
 pub mod transition_fields;

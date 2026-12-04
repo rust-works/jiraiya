@@ -385,11 +385,12 @@ a write skipped as [unchanged](#unchanged-writes).
 `write`, `patch` and `restore --version`, and their `blog` forms, read the draft
 before asking to confirm, so that no question is asked about a change that is
 already refused, and again after a `y`, so that an edit saved while the question
-waited refuses the change too. The content is read again with it: a write or
-patch of content published meanwhile is a [version conflict](#version-conflicts),
-and a restore, which is not conditional on a version, compares the draft with
-what was published. `--force` asks nothing, so the draft is read once.
-`comment reanchor` and `edit` check the draft after their last question.
+waited refuses the change too. The content is read again with it, so that
+content published meanwhile refuses the change (see
+[version conflicts](#version-conflicts)), and the
+[inline comments](#inline-comments) are checked again. `--force` asks nothing,
+so the draft is read once. `comment reanchor` and `edit` check the draft after
+their last question.
 Confluence offers no update conditional on the draft, so an edit saved between
 the last read and the update is still not seen.
 
@@ -502,6 +503,15 @@ the `edit` editor is open, for instance) is rejected too. `confluence comment
 reanchor` applies the same condition to the page or blog post it read. Without
 a `version` line, and for markdown or ADF input, only this last condition
 applies: the write replaces whatever version is current.
+
+`confluence restore --version` and `confluence blog restore --version` send no
+version, so Confluence would restore over content published since. After a `y`
+jiraiya reads the page or blog post again, and refuses the restore when it is
+no longer at the version the question named, or when the title that
+`--restore-title` brings back has been taken meanwhile. No flag restores
+anyway: run the restore again, and the question names the new version. With
+`--force`, and over MCP, nothing is asked, and the restore applies to whatever
+version is current when Confluence receives it.
 
 Markdown without frontmatter (MCP only) and ADF input carry no metadata: only
 the body is written. A dry run reads the page, and the space's titles when the
@@ -644,6 +654,16 @@ the comment attached. jiraiya compares the current body's marks with those of
 the version to restore, and refuses, warns and lists as for a write;
 `--detach-comments` (`detach_comments: true`) restores anyway. The version's
 body is read only when the current body has an `annotation` mark.
+
+As an inline comment makes no new version, no version conflict shows one added
+after the check. So `write`, `patch` and `restore --version`, and their `blog`
+forms, compare the marks again after a `y`, with the body as it is then, and a
+comment added while the question waited refuses the change too, unless
+`--detach-comments` was given; a warning not shown before the question is shown
+then. `confluence edit` compares them when it applies your document, with the
+body as it is then rather than as the editor was given it. Confluence offers no
+update conditional on comments, so one added between that read and the update
+is still detached.
 
 ### Reading Custom Fields
 

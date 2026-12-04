@@ -11,8 +11,9 @@
 //!
 //! A command that asks before making the change checks once more after the
 //! answer, as the draft may have been saved while the question waited
-//! (rust-works/jiraiya#555). Confluence offers no update conditional on the
-//! draft, so a save between that check and the update is still not seen.
+//! (rust-works/jiraiya#555; see [`crate::atlassian::recheck`]). Confluence
+//! offers no update conditional on the draft, so a save between that check and
+//! the update is still not seen.
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -21,7 +22,6 @@ use crate::atlassian::adf_compare::same_draft_body;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, VersionRestore};
-use crate::atlassian::error::AtlassianError;
 
 /// The draft of a published page or blog post in the Confluence editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,43 +144,6 @@ pub async fn check_write_draft(
     report_draft(&published, draft, DraftChange::Write, on_draft)
 }
 
-/// Repeats [`check_write_draft`] for a write planned some time ago, against
-/// version `based_on`: after an edit, or a confirmation prompt.
-///
-/// The page or blog post is read again, so that the draft is compared with the
-/// content as it is now. As the update would answer, one trashed or archived
-/// since is not written, and content published since `based_on` is a version
-/// conflict, not an unpublished change.
-pub async fn recheck_write_draft(
-    api: &dyn AtlassianApi,
-    id: &str,
-    based_on: Option<u32>,
-    on_draft: OnEditorDraft,
-) -> Result<Vec<String>> {
-    let current = api.get_content(id).await?;
-    if let ContentMetadata::Confluence {
-        content_type,
-        status,
-        version,
-        ..
-    } = &current.metadata
-    {
-        PageStatus::of_content(*content_type, id, status.as_deref())?;
-        if let (Some(based_on), Some(version)) = (based_on, *version) {
-            if version != based_on {
-                return Err(AtlassianError::VersionConflict {
-                    content_type: *content_type,
-                    page_id: id.to_string(),
-                    based_on,
-                    current: Some(version),
-                }
-                .into());
-            }
-        }
-    }
-    check_write_draft(api, id, &current, on_draft).await
-}
-
 /// Checks a planned restore of an earlier version of a page or blog post
 /// against its draft in the Confluence editor, as [`check_write_draft`]
 /// checks a write.
@@ -209,22 +172,6 @@ pub async fn check_restore_draft(
     };
     let draft = api.editor_draft_of(content_type, id).await;
     report_draft(&published, draft, DraftChange::of(restore), on_draft)
-}
-
-/// Repeats [`check_restore_draft`] for a restore planned some time ago: after
-/// a confirmation prompt.
-///
-/// The page or blog post is read again, so that the draft is compared with the
-/// content as it is now, and the restore fails when it is no longer published.
-/// A restore is not conditional on a version, so content published since it
-/// was planned does not refuse it.
-pub async fn recheck_restore_draft(
-    api: &ConfluenceApi,
-    restore: &VersionRestore,
-    on_draft: OnEditorDraft,
-) -> Result<Vec<String>> {
-    let restore = api.reread_version_restore(restore).await?;
-    check_restore_draft(api, &restore, on_draft).await
 }
 
 /// Refuses `change` to `published`, or warns of it, as `on_draft` says, when
@@ -424,38 +371,6 @@ mod tests {
                  page in its body; the write can discard unpublished changes it holds"
             ]
         );
-    }
-
-    #[tokio::test]
-    async fn a_page_trashed_since_the_write_was_planned_is_named_as_such() {
-        // Not refused for its draft, with a flag that would not help.
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/wiki/api/v2/pages/12345"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id": "12345", "title": "Plan", "status": "trashed", "spaceId": "1",
-                "version": {"number": 4}
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/wiki/api/v2/spaces/1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"key": "ENG"})))
-            .mount(&server)
-            .await;
-        let confluence = confluence(&server);
-        let api = confluence.content(ConfluenceContentType::Page);
-        let err = recheck_write_draft(&api, "12345", Some(4), REFUSE)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err.downcast_ref::<AtlassianError>(),
-                Some(AtlassianError::PageNotWritable { .. })
-            ),
-            "{err}"
-        );
-        assert_eq!(crate::test_support::draft_reads(&server).await, 0);
     }
 
     #[tokio::test]
@@ -762,14 +677,6 @@ mod tests {
             .unwrap();
         assert!(warnings.is_empty());
         assert!(server.received_requests().await.unwrap().is_empty());
-
-        // Nor does a second check, which reads the issue and nothing else.
-        crate::test_support::mount_sectioned_issue(&server).await;
-        let warnings = recheck_write_draft(&api, "PROJ-1", None, REFUSE)
-            .await
-            .unwrap();
-        assert!(warnings.is_empty());
-        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
