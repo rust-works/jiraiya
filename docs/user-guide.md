@@ -2181,7 +2181,8 @@ for a page's ID. `create` and `blog create` refuse each other's documents in
 the same way. A blog post has no parent page: `blog create` refuses a document
 with a `parent_id`. A space holds one blog post per title a day, so `blog
 create` and a `blog write` that renames a post look the title up among the blog
-posts of the post's date, dry runs included (see
+posts of the post's date, dry runs included, and warn when that date cannot be
+told, so the title was not looked up (see
 [page titles](specs/jfm.md#page-titles)). `blog list` cannot list drafts. A draft blog post that has
 never been published is discarded with `blog delete --draft`, as a draft page
 is with `delete --draft`: it is deleted permanently, and `blog delete` without

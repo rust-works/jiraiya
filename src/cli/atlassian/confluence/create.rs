@@ -1306,6 +1306,29 @@ mod tests {
         assert_eq!(sent, ["POST /wiki/api/v2/blogposts"]);
     }
 
+    /// Issue rust-works/jiraiya#612: a real create says that the title was not
+    /// checked, as the dry run does on stderr.
+    #[tokio::test]
+    async fn a_blog_post_create_reports_a_title_it_could_not_check() {
+        for (holders, unchecked) in [(None, 1), (Some(serde_json::json!([])), 0)] {
+            let ((result, sent), warned) =
+                crate::atlassian::warnings::collect(create_dated_blog_post(holders, false)).await;
+            result.unwrap();
+            assert_eq!(sent, ["POST /wiki/api/v2/blogposts"]);
+            // The document also names another site than the mock, which warns.
+            let about_title = warned
+                .iter()
+                .filter(|warning| {
+                    warning.starts_with(
+                        "the title was not checked against the blog posts of space ENG: the \
+                         site's time zone could not be read",
+                    )
+                })
+                .count();
+            assert_eq!(about_title, unchecked, "{warned:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_blog_post_with_a_parent_sends_nothing() {
         let (_dir, cmd) = blog_command(

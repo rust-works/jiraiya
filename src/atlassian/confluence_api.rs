@@ -2017,6 +2017,11 @@ impl ConfluenceApi {
 
     /// Creates a page or blog post and returns its ID. A blog post has no
     /// parent, so `parent_id` must be `None` for one.
+    ///
+    /// A check the create could not make (see
+    /// [`NewContentCheck::unchecked`]) is reported through
+    /// [`warnings::report`] before the create is sent, so it is known when
+    /// Confluence then refuses the create too.
     pub async fn create_content(
         &self,
         content_type: ConfluenceContentType,
@@ -2027,10 +2032,11 @@ impl ConfluenceApi {
         status: PageStatus,
     ) -> Result<String> {
         self.require_cloud("Creating a Confluence page or blog post", Gap::RichText)?;
-        let space_id = self
+        let check = self
             .check_new_content(content_type, space_key, title, parent_id, status)
-            .await?
-            .space_id;
+            .await?;
+        check.unchecked.into_iter().for_each(warnings::report);
+        let space_id = check.space_id;
 
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
@@ -11923,6 +11929,75 @@ mod tests {
                     .any(|r| r.contains("blogposts")),
                 "the blog posts were looked up"
             );
+        }
+    }
+
+    /// A real create says that the title was not checked, before it is sent,
+    /// so it is known when Confluence refuses the create too (issue
+    /// rust-works/jiraiya#612).
+    #[tokio::test]
+    async fn create_content_reports_a_blog_post_title_it_could_not_check() {
+        let _now = noon();
+        for status in [200, 400] {
+            let (server, api) = mock_api().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/wiki/rest/api/settings/systemInfo",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/wiki/api/v2/blogposts"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(status)
+                        .set_body_json(serde_json::json!({"id": "888"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let body = ValidatedAdfDocument::empty();
+            let (result, warned) =
+                warnings::collect(api.create_blog_post("ENG", "T", &body, PageStatus::Current))
+                    .await;
+
+            assert_eq!(result.ok().as_deref(), (status == 200).then_some("888"));
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(
+                warned[0].starts_with(
+                    "the title was not checked against the blog posts of space ENG: the site's \
+                     time zone could not be read"
+                ),
+                "{warned:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_content_warns_of_nothing_when_the_title_was_checked_or_not_held() {
+        let _now = noon();
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_blog_title_lookup(&server, "98765", serde_json::json!([])).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "888"})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let body = ValidatedAdfDocument::empty();
+        // A draft holds no title, so it has nothing left unchecked.
+        for status in [PageStatus::Current, PageStatus::Draft] {
+            let (result, warned) =
+                warnings::collect(api.create_blog_post("ENG", "T", &body, status)).await;
+            assert_eq!(result.unwrap(), "888");
+            assert!(warned.is_empty(), "{warned:?}");
         }
     }
 
