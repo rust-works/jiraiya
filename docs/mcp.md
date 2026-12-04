@@ -149,8 +149,9 @@ dropped. That is so when:
   comma, a value of the wrong type, a file that is empty, blank or cut off, or
   one that starts with a byte order mark;
 - the file loads but cannot be searched for a [misplaced
-  selection](#a-selection-in-the-wrong-place), because a key the server does
-  not know holds a number too large to represent (`1e999`);
+  selection](#a-selection-in-the-wrong-place), because the value of a key the
+  server does not know cannot be read, a number too large to represent
+  (`1e999`) for example;
 - the file sets a `JIRAIYA_MCP_*` variable in an `env` map, where the server
   does not read it.
 
@@ -172,13 +173,13 @@ This holds for a file that configures no tools at all: a typo in a
 where the CLI warns and carries on without the file. An empty file is not a
 missing one. To have no settings, remove the file or write `{}` in it.
 
-The tool selection is read once, at start-up. A file that stops loading while
-the server runs does not stop it: the selection stays as it was, and the file's
-profiles, credentials and other `mcp` settings have no effect until it loads
-again. The server says so:
+The tool selection and `log_level` are read once, at start-up. A file that stops
+loading while the server runs does not stop it: those two stay as they were,
+and the file's profiles, credentials and `max_response_bytes` have no effect
+until it loads again. The server says so:
 
-- it logs a warning on stderr when it next reads the file (the filter is
-  `RUST_LOG`, otherwise `warn`);
+- it logs a warning on stderr when it next reads the file, unless the filter
+  set at start-up leaves warnings out;
 - `atlassian_auth_status` reports it as `settings_error`, which is absent when
   the file loads or there is none;
 - a call that then fails for want of a profile, instance or credentials, the
@@ -304,9 +305,10 @@ Error: settings.json has profiles.work.mcp.read_only where the server does not r
 ```
 
 A file can load and still be impossible to search, when a key the server does
-not know holds a number too large to represent (`1e999`). The server does not
-start over such a file either: the error says that it `cannot be searched for a
-misplaced MCP tool selection`.
+not know holds a value that cannot be read: a number too large to represent
+(`1e999`), a broken `\u` escape in a string, or nesting too deep. The server
+does not start over such a file either: the error says that it `cannot be
+searched for a misplaced MCP tool selection`.
 
 ### Toolsets
 

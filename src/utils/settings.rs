@@ -654,18 +654,20 @@ fn misplaced_under(path: &str, value: &serde_json::Value, under_mcp: bool) -> Op
     }
 }
 
-/// Refuses `content`, the text of a settings file that loads, when it holds a
-/// tool selection that loading it ignores, which would leave exposed a tool it
-/// was meant to hide (rust-works/jiraiya#601).
-fn refuse_misplaced_selection(content: &str) -> Result<()> {
+/// Refuses `content`, the text of the settings file at `path` that loads, when
+/// it holds a tool selection that loading it ignores, which would leave exposed
+/// a tool it was meant to hide (rust-works/jiraiya#601), or cannot be searched
+/// for one (rust-works/jiraiya#602).
+fn refuse_misplaced_selection(path: &Path, content: &str) -> Result<()> {
     // Loading skips an unknown key's value without reading it, so a file can
-    // load and yet not parse here: a number out of range there.
-    let file = serde_json::from_str::<serde_json::Value>(content).map_err(|e| {
-        anyhow::Error::msg(describe_parse_error(&e)).context(
+    // load and yet not parse here, over a number out of range there for one.
+    let file = serde_json::from_str::<serde_json::Value>(content)
+        .map_err(|e| anyhow::Error::msg(describe_parse_error(&e)))
+        .with_context(|| format!("Failed to parse settings file: {}", path.display()))
+        .context(
             "settings.json cannot be searched for a misplaced MCP tool selection, so the server \
              does not start; fix the file, or remove it",
-        )
-    })?;
+        )?;
     match find_misplaced_selection(&file) {
         None => Ok(()),
         Some(Misplaced::Section(path)) => Err(anyhow!(
@@ -832,9 +834,18 @@ impl Settings {
             )
             .context(UNREADABLE_SETTINGS));
         }
+        // The parser would only point at line 1, column 1, where an editor
+        // shows nothing wrong.
+        if content.starts_with('\u{feff}') {
+            return Err(anyhow!(
+                "{} starts with a byte order mark, which is not JSON; save it as UTF-8 without one",
+                path.display()
+            )
+            .context(UNPARSABLE_SETTINGS));
+        }
         let settings = Self::parse(path, &content).context(UNPARSABLE_SETTINGS)?;
         settings.refuse_mcp_variables_in_env_maps()?;
-        refuse_misplaced_selection(&content)?;
+        refuse_misplaced_selection(path, &content)?;
         Ok(settings.mcp)
     }
 
@@ -2937,8 +2948,6 @@ mod tests {
             r#"{"env":{"ATLASSIAN_API_TOKEN":"sekrit",}}"#,
             r#"{"env":{"ATLASSIAN_API_TOKEN":"sekrit"}} x"#,
             r#"{"mcp":{"log_level":"info",}}"#,
-            // A byte order mark is not JSON either.
-            "\u{feff}{}",
             // One that selects tools, as before.
             "{'mcp':{'read_only':true}}",
         ] {
@@ -2946,6 +2955,17 @@ mod tests {
             assert_unparsable(&path, content);
             Settings::load_from_path(&path).unwrap_err();
         }
+
+        // A byte order mark is not JSON either, and is named.
+        fs::write(&path, "\u{feff}{}").unwrap();
+        Settings::load_from_path(&path).unwrap_err();
+        let error = Settings::load_mcp_checked_from(&path).unwrap_err();
+        assert_eq!(error.to_string(), UNPARSABLE_SETTINGS);
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!("{} starts with a byte order mark", path.display())),
+            "{message}"
+        );
     }
 
     /// rust-works/jiraiya#588: the server does not read its selection from an
@@ -3211,23 +3231,34 @@ mod tests {
     }
 
     /// rust-works/jiraiya#601 and #602: a file that loads but cannot be
-    /// searched, for a number out of range under a key loading skips, stops the
-    /// server whatever it holds.
+    /// searched, for a value under a key loading skips that does not parse,
+    /// stops the server whatever it holds.
     #[test]
     fn load_mcp_checked_fails_closed_when_it_cannot_search_a_file() {
         let (_tmp, path) = temp_settings_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
 
-        for content in [
-            r#"{"x":1e999,"note":"sekrit"}"#,
-            r#"{"x":1e999,"mcpp":{"read_only":"sekrit"}}"#,
+        for (content, reason) in [
+            (r#"{"x":1e999,"note":"sekrit"}"#, "number out of range"),
+            (
+                r#"{"x":1e999,"mcpp":{"read_only":"sekrit"}}"#,
+                "number out of range",
+            ),
+            (
+                r#"{"x":"\ud800","note":"sekrit"}"#,
+                "unexpected end of hex escape",
+            ),
         ] {
             fs::write(&path, content).unwrap();
             Settings::load_from_path(&path).unwrap();
             let message = format!("{:#}", Settings::load_mcp_checked_from(&path).unwrap_err());
             assert!(
                 message.starts_with("settings.json cannot be searched for a misplaced")
-                    && message.contains("number out of range")
+                    && message.contains(&format!(
+                        "Failed to parse settings file: {}: ",
+                        path.display()
+                    ))
+                    && message.contains(reason)
                     && !message.contains("sekrit"),
                 "{content}: {message}"
             );
