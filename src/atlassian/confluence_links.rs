@@ -105,7 +105,9 @@ pub enum LinkWrite {
 }
 
 /// The warnings for what Confluence will drop or change in `doc` when it is
-/// sent with `write`: [`link_warnings`], then [`cell_mark_warnings`], then
+/// sent with `write`.
+///
+/// These are [`link_warnings`], then [`cell_mark_warnings`],
 /// [`inline_file_border_warning`], [`moved_inline_file_warning`],
 /// [`external_inline_media_warning`] and [`file_media_single_warning`].
 pub fn body_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
@@ -433,9 +435,12 @@ pub fn external_inline_media_warning(doc: &AdfDocument) -> Option<String> {
     ))
 }
 
-/// The warning for the `mediaSingle` nodes of `doc` that hold a file which is
-/// not an image or a video, as far as the document says, when it is sent with
-/// `write`, saying how many there are and giving the file ID of the first.
+/// The warning for `doc`'s `mediaSingle` nodes of other files, sent with
+/// `write`.
+///
+/// It is for those holding a file which is not an image or a video, as far as
+/// the document says, and says how many there are, with the file ID of the
+/// first.
 ///
 /// Confluence keeps a `mediaSingle` for an image or a video. One holding any
 /// other file it stores as a file card, saying the write succeeded: a
