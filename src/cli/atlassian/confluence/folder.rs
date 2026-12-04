@@ -332,9 +332,11 @@ mod tests {
     use crate::atlassian::confluence_types::FolderAncestor;
     use crate::test_support::{
         folder_json, mount_folder, mount_folder_restore, mount_folder_space, mount_folder_titles,
-        mount_parent, put_bodies,
+        mount_home_page, mount_parent, put_bodies, Answer, HOME_PAGE_CHILDREN,
     };
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -806,6 +808,51 @@ mod tests {
             "{out}"
         );
         assert_eq!(restores, 1);
+    }
+
+    #[tokio::test]
+    async fn a_title_taken_while_the_prompt_waits_is_not_restored_onto() {
+        let server = MockServer::start().await;
+        mount_folder_restore(&server, "555", 2).await;
+        mount_home_page(&server, serde_json::json!([])).await;
+        // Folder 777 is created while the question waits, too new for the
+        // search (rust-works/jiraiya#699).
+        let holder = serde_json::json!(
+            {"id": "777", "type": "folder", "title": "Plans", "status": "current"}
+        );
+        let asked = Arc::new(AtomicBool::new(false));
+        let created = Arc::clone(&asked);
+        Mock::given(method("GET"))
+            .and(move |_: &wiremock::Request| created.load(Ordering::SeqCst))
+            .and(path(HOME_PAGE_CHILDREN))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [holder.clone()]})),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/folders/777"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(holder))
+            .mount(&server)
+            .await;
+
+        let mut reader = Answer::reader("y\n", &asked);
+        let mut out = Vec::new();
+        let result = restore_command(false, false)
+            .run(
+                &api(&server),
+                "https://example.atlassian.net",
+                &mut reader,
+                &mut out,
+            )
+            .await;
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("folder 777 is titled \"Plans\""), "{err}");
+        assert!(String::from_utf8(out).unwrap().contains("[y/N]"));
+        assert!(put_bodies(&server).await.is_empty());
     }
 
     #[tokio::test]

@@ -586,6 +586,8 @@ pub(crate) struct ConfluenceAtlasDoc {
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceSpaceResponse {
     pub(crate) key: String,
+    #[serde(rename = "homepageId", default)]
+    pub(crate) homepage_id: Option<String>,
 }
 
 #[derive(Deserialize)]
