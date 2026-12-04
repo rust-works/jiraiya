@@ -137,18 +137,15 @@ impl DeleteCommand {
         // caught rather than acted on as if it had not happened. After the
         // question the ID is known to be the type's; under `--force` this is
         // the first read.
-        let (removal, parent) = match &asked {
-            Some(asked) => (
-                asked.removal,
-                recheck_removal(api, content_type, asked).await?,
-            ),
-            None => {
-                let planned = api
-                    .plan_removal(content_type, &self.id, self.purge, self.draft)
-                    .await;
-                api.hint_content_type(planned, content_type, &self.id, DELETE_CLI)
-                    .await?
-            }
+        let (removal, parent) = if let Some(asked) = &asked {
+            let parent = recheck_removal(api, content_type, asked).await?;
+            (asked.removal, parent)
+        } else {
+            let planned = api
+                .plan_removal(content_type, &self.id, self.purge, self.draft)
+                .await;
+            api.hint_content_type(planned, content_type, &self.id, DELETE_CLI)
+                .await?
         };
         api.send_removal(content_type, &self.id, removal, parent.as_ref())
             .await?;
