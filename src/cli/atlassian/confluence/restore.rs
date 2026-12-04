@@ -8,9 +8,9 @@ use clap::Parser;
 
 use crate::atlassian::confluence_api::{ConfluenceApi, RESTORED_PAGE_PLACE, RESTORE_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
-use crate::atlassian::editor_draft::{check_restore_draft, OnEditorDraft};
+use crate::atlassian::editor_draft::{check_restore_draft, recheck_restore_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_restore_anchors, OnDetach};
-use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
+use crate::cli::atlassian::helpers::{create_client, print_new_warnings, print_write_warnings};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_writeln};
@@ -160,7 +160,8 @@ impl RestoreCommand {
         };
         print_write_warnings(restore.unchecked.as_slice());
         print_write_warnings(&check_restore_anchors(api, &restore, on_detach).await?);
-        print_write_warnings(&check_restore_draft(api, &restore, on_editor_draft).await?);
+        let draft_warnings = check_restore_draft(api, &restore, on_editor_draft).await?;
+        print_write_warnings(&draft_warnings);
         let title = restore
             .restored_title
             .as_ref()
@@ -173,6 +174,12 @@ impl RestoreCommand {
             restore.current_version
         );
         if self.confirm(&what, None, reader, writer)? {
+            // The draft may have been saved while the question waited; with
+            // `--force` none was asked.
+            if !self.force {
+                let warnings = recheck_restore_draft(api, &restore, on_editor_draft).await?;
+                print_new_warnings(&warnings, &draft_warnings);
+            }
             let made = api.send_version_restore(&restore).await?;
             safe_writeln!(
                 writer,
@@ -191,6 +198,8 @@ mod tests {
     use crate::atlassian::client::AtlassianClient;
     use clap::CommandFactory;
     use std::io::Cursor;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     use wiremock::matchers::{method, path, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -732,6 +741,90 @@ mod tests {
         result.unwrap();
         assert_eq!(out, "Restored version 2 of page 12345 as version 5.\n");
         assert_eq!(sent(&server, "POST").await.len(), 1);
+    }
+
+    /// Restores version 2 of published page 12345, asking first and answering
+    /// `y`, with an unpublished change saved in the editor while it asks when
+    /// `draft_saved`, and version 5 published when `published`. Returns the
+    /// result, the output and the numbers of draft reads and restores.
+    async fn restore_asking(
+        draft_saved: bool,
+        published: bool,
+        adjust: impl FnOnce(&mut RestoreCommand),
+    ) -> (Result<()>, String, usize, usize) {
+        let (server, api) = setup("current").await;
+        let asked = Arc::new(AtomicBool::new(false));
+        if draft_saved {
+            crate::test_support::mount_editor_draft_once(
+                &server,
+                "pages",
+                "12345",
+                "Plan",
+                &crate::test_support::paragraph_body("Saved meanwhile."),
+                &asked,
+            )
+            .await;
+        }
+        if published {
+            crate::test_support::mount_page_published_once(&server, "1", 5, &asked).await;
+        }
+        let mut cmd = command(Some(2));
+        cmd.force = false;
+        adjust(&mut cmd);
+        let mut reader = crate::test_support::Answer::new("y\n", &asked);
+        let mut output = Vec::<u8>::new();
+        let result = cmd
+            .execute_with_io(ConfluenceContentType::Page, &api, &mut reader, &mut output)
+            .await;
+        (
+            result,
+            String::from_utf8(output).unwrap(),
+            crate::test_support::draft_reads(&server).await,
+            sent(&server, "POST").await.len(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_draft_saved_while_the_prompt_waits_is_not_restored_over() {
+        // Issue #555: the draft was only read before the question.
+        let (result, out, reads, restores) = restore_asking(true, false, |_| {}).await;
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.starts_with("Refusing to restore version 2 of page 12345: its draft"),
+            "{error}"
+        );
+        assert!(
+            error.ends_with("To restore it anyway, pass --overwrite-editor-draft"),
+            "{error}"
+        );
+        assert!(out.starts_with("Restore version 2 of page 12345"), "{out}");
+        assert_eq!((reads, restores), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_restore_reads_the_draft_again_before_sending() {
+        for (draft_saved, overwrite) in [(false, false), (true, true)] {
+            let (result, out, reads, restores) = restore_asking(draft_saved, false, |cmd| {
+                cmd.overwrite_editor_draft = overwrite;
+            })
+            .await;
+            result.unwrap();
+            assert!(out.ends_with("as version 5.\n"), "{out}");
+            assert_eq!((reads, restores), (2, 1), "draft saved {draft_saved}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_draft_is_compared_with_what_is_published_after_the_prompt() {
+        // The page was published while the prompt waited, with the draft left
+        // as it was first read: it differs from what is published now.
+        let (result, _, reads, restores) = restore_asking(true, true, |_| {}).await;
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("in its title (\"Plan\") and its body"),
+            "{error}"
+        );
+        assert_eq!((reads, restores), (2, 0));
     }
 
     #[tokio::test]

@@ -9,10 +9,11 @@ use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::confluence_write::no_new_version_message;
 use crate::atlassian::content_patch::{
-    parse_fragment, plan_patch, send_patch, PatchChecks, PatchPlan, PatchProduct,
+    parse_fragment, plan_patch, recheck_patch_draft, send_patch, PatchChecks, PatchPlan,
+    PatchProduct,
 };
 use crate::cli::atlassian::format::ContentFormat;
-use crate::cli::atlassian::helpers::{confirm_apply, print_write_warnings, read_input};
+use crate::cli::atlassian::helpers::{print_new_warnings, print_write_warnings, read_input};
 use crate::utils::terminal::{self, safe_print, safe_println};
 
 /// What to edit, and how.
@@ -121,7 +122,8 @@ impl PatchArgs {
 }
 
 /// Plans `edit` of `current`, shows it, and unless it is a dry run sends it,
-/// asking first unless `force`.
+/// asking `confirm` first unless `force`. The editor's draft is checked again
+/// after a yes.
 pub(crate) async fn run_patch(
     api: &dyn AtlassianApi,
     current: &ContentItem,
@@ -129,6 +131,7 @@ pub(crate) async fn run_patch(
     checks: PatchChecks,
     noun: &str,
     args: &PatchArgs,
+    confirm: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
     let plan = plan_patch(api, current, edit, checks).await?;
     print_write_warnings(&plan.warnings);
@@ -140,8 +143,13 @@ pub(crate) async fn run_patch(
     if args.dry_run {
         return Ok(());
     }
-    if !args.force && !confirm_apply()? {
-        return Ok(()); // patchcov: coverage ignore-line reason="process-bound: taken only when the person at the real stdin declines the prompt; tests pass --force or --dry-run"
+    if !args.force {
+        if !confirm()? {
+            return Ok(());
+        }
+        // The draft may have been saved while the question waited.
+        let warnings = recheck_patch_draft(api, &plan, checks.on_editor_draft).await?;
+        print_new_warnings(&warnings, &plan.warnings);
     }
     let kept = send_patch(api, &plan).await?;
     safe_println!("{}", sent_patch_message(noun, &plan.id, kept));

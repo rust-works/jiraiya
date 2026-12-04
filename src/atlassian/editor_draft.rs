@@ -8,6 +8,11 @@
 //! the API does not say which a write will do, any change to a published page
 //! or blog post whose draft says something else is refused unless the caller
 //! allows it.
+//!
+//! A command that asks before making the change checks once more after the
+//! answer, as the draft may have been saved while the question waited
+//! (rust-works/jiraiya#555). Confluence offers no update conditional on the
+//! draft, so a save between that check and the update is still not seen.
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -16,6 +21,7 @@ use crate::atlassian::adf_compare::same_draft_body;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, VersionRestore};
+use crate::atlassian::error::AtlassianError;
 
 /// The draft of a published page or blog post in the Confluence editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +53,14 @@ enum DraftChange {
 }
 
 impl DraftChange {
+    /// The change `restore` makes.
+    fn of(restore: &VersionRestore) -> Self {
+        Self::Restore {
+            version: restore.version,
+            with_title: restore.restored_title.is_some(),
+        }
+    }
+
     /// The change as the subject of a sentence.
     fn subject(self) -> &'static str {
         match self {
@@ -130,6 +144,41 @@ pub async fn check_write_draft(
     report_draft(&published, draft, DraftChange::Write, on_draft)
 }
 
+/// Repeats [`check_write_draft`] for a write planned some time ago, against
+/// version `based_on`: after an edit, or a confirmation prompt.
+///
+/// The page or blog post is read again, so that the draft is compared with the
+/// content as it is now. Content published since `based_on` is a version
+/// conflict, as the update would answer, not an unpublished change.
+pub async fn recheck_write_draft(
+    api: &dyn AtlassianApi,
+    id: &str,
+    based_on: Option<u32>,
+    on_draft: OnEditorDraft,
+) -> Result<Vec<String>> {
+    let current = api.get_content(id).await?;
+    if let (
+        Some(based_on),
+        ContentMetadata::Confluence {
+            content_type,
+            version: Some(version),
+            ..
+        },
+    ) = (based_on, &current.metadata)
+    {
+        if *version != based_on {
+            return Err(AtlassianError::VersionConflict {
+                content_type: *content_type,
+                page_id: id.to_string(),
+                based_on,
+                current: Some(*version),
+            }
+            .into());
+        }
+    }
+    check_write_draft(api, id, &current, on_draft).await
+}
+
 /// Checks a planned restore of an earlier version of a page or blog post
 /// against its draft in the Confluence editor, as [`check_write_draft`]
 /// checks a write.
@@ -157,15 +206,30 @@ pub async fn check_restore_draft(
         body: body.as_ref(),
     };
     let draft = api.editor_draft_of(content_type, id).await;
-    report_draft(
-        &published,
-        draft,
-        DraftChange::Restore {
-            version: restore.version,
-            with_title: restore.restored_title.is_some(),
-        },
-        on_draft,
-    )
+    report_draft(&published, draft, DraftChange::of(restore), on_draft)
+}
+
+/// Repeats [`check_restore_draft`] for a restore planned some time ago: after
+/// a confirmation prompt.
+///
+/// The page or blog post is read again, so that the draft is compared with the
+/// content as it is now. A restore is not conditional on a version, so content
+/// published since it was planned does not refuse it.
+pub async fn recheck_restore_draft(
+    api: &ConfluenceApi,
+    restore: &VersionRestore,
+    on_draft: OnEditorDraft,
+) -> Result<Vec<String>> {
+    let id = restore.page_id.as_str();
+    let current = api.content(restore.content_type).get_content(id).await?;
+    let published = Published {
+        noun: restore.content_type.noun(),
+        id,
+        title: &current.title,
+        body: current.body_adf.as_ref(),
+    };
+    let draft = api.editor_draft_of(restore.content_type, id).await;
+    report_draft(&published, draft, DraftChange::of(restore), on_draft)
 }
 
 /// Refuses `change` to `published`, or warns of it, as `on_draft` says, when

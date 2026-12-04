@@ -380,9 +380,18 @@ comparison sets aside:
 Any other difference counts, even one no one made on purpose. A page without a
 draft (one published with `confluence publish` has none until it is edited) is
 not checked, nor is a draft page or blog post, which a write updates itself, nor
-a write skipped as [unchanged](#unchanged-writes). The draft is read before the
-change is confirmed and sent, so an edit saved after that, while the question
-waits for an answer say, is not seen.
+a write skipped as [unchanged](#unchanged-writes).
+
+`write`, `patch` and `restore --version`, and their `blog` forms, read the draft
+before asking to confirm, so that no question is asked about a change that is
+already refused, and again after a `y`, so that an edit saved while the question
+waited refuses the change too. The content is read again with it: a write or
+patch of content published meanwhile is a [version conflict](#version-conflicts),
+and a restore, which is not conditional on a version, compares the draft with
+what was published. `--force` asks nothing, so the draft is read once.
+`comment reanchor` and `edit` check the draft after their last question.
+Confluence offers no update conditional on the draft, so an edit saved between
+the last read and the update is still not seen.
 
 After overriding the check, look at the page in the editor before publishing
 from there. Confluence was also seen to merge a published change into a draft

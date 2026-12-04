@@ -11,7 +11,7 @@ use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::content_patch::{PatchChecks, PatchProduct};
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
-use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::helpers::{confirm_apply, create_client};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::patch::{run_patch, PatchArgs};
 
@@ -67,6 +67,21 @@ impl PatchCommand {
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
     {
+        self.dispatch_asking(content_type, make_client, confirm_apply)
+            .await
+    }
+
+    /// [`Self::dispatch`], putting the question before the edit to `confirm`.
+    async fn dispatch_asking<F, C>(
+        self,
+        content_type: ConfluenceContentType,
+        make_client: F,
+        confirm: C,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<(AtlassianClient, String)>,
+        C: FnOnce() -> Result<bool>,
+    {
         let edit = self.args.edit(PatchProduct::Confluence)?;
         let checks = PatchChecks {
             expected_version: self.version,
@@ -104,6 +119,7 @@ impl PatchCommand {
             checks,
             content_type.noun(),
             &self.args,
+            confirm,
         )
         .await
     }
@@ -115,6 +131,8 @@ mod tests {
     use super::*;
     use crate::cli::atlassian::format::ContentFormat;
     use crate::test_support::{mount_sectioned_content, put_bodies, sectioned_body};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     fn command(id: &str, file: &std::path::Path) -> PatchCommand {
         PatchCommand {
@@ -228,6 +246,72 @@ mod tests {
             }
             assert_eq!(put_bodies(&server).await.len(), usize::from(overwrite));
         }
+    }
+
+    /// Patches page 12345, asking first and answering `agreed`, with an
+    /// unpublished change saved in the editor while it asks when `saved`.
+    /// Returns the result and the numbers of draft reads and updates.
+    async fn patch_asking(saved: bool, agreed: bool) -> (Result<()>, usize, usize) {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_content(&server, ConfluenceContentType::Page, "12345").await;
+        let asked = Arc::new(AtomicBool::new(false));
+        if saved {
+            crate::test_support::mount_editor_draft_once(
+                &server,
+                "pages",
+                "12345",
+                "Plan",
+                &crate::test_support::paragraph_body("Saved meanwhile."),
+                &asked,
+            )
+            .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("section.md");
+        std::fs::write(&file, "Build it.\n").unwrap();
+        let mut cmd = command("12345", &file);
+        cmd.args.force = false;
+        let result = cmd
+            .dispatch_asking(
+                ConfluenceContentType::Page,
+                || {
+                    let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
+                    Ok((client, server.uri()))
+                },
+                || {
+                    asked.store(true, Ordering::SeqCst);
+                    Ok(agreed)
+                },
+            )
+            .await;
+        (
+            result,
+            crate::test_support::draft_reads(&server).await,
+            put_bodies(&server).await.len(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_draft_saved_while_the_prompt_waits_is_not_patched_over() {
+        // Issue #555: the draft was only read before the question.
+        let (result, reads, updates) = patch_asking(true, true).await;
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.starts_with("Refusing to write page 12345: its draft"),
+            "{message}"
+        );
+        assert_eq!((reads, updates), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_patch_is_sent_only_once_agreed_to() {
+        let (result, reads, updates) = patch_asking(false, true).await;
+        result.unwrap();
+        assert_eq!((reads, updates), (2, 1));
+
+        let (result, reads, updates) = patch_asking(true, false).await;
+        result.unwrap();
+        assert_eq!((reads, updates), (1, 0));
     }
 
     #[tokio::test]

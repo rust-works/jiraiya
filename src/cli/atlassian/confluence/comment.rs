@@ -26,7 +26,9 @@ use crate::atlassian::warnings;
 use crate::cli::atlassian::format::{
     print_listing, write_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
-use crate::cli::atlassian::helpers::{create_client, print_write_warnings, read_input};
+use crate::cli::atlassian::helpers::{
+    create_client, print_new_warnings, print_write_warnings, read_input,
+};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_eprintln, safe_println, safe_writeln};
@@ -513,6 +515,8 @@ impl ReanchorCommand {
         // An overridden draft check is warned of before the question, so the
         // preview is made then too.
         let preview_first = self.dry_run || (self.overwrite_editor_draft && !self.force);
+        // The warnings already shown, which the re-anchor does not repeat.
+        let mut shown = Vec::new();
         let dry_run_message = if preview_first {
             // Everything the re-anchor does short of writing the content, so
             // the preview fails when the re-anchor would.
@@ -531,7 +535,9 @@ impl ReanchorCommand {
                 .hint_content_type(preview, content_type, &self.id, BLOG_FLAG_CLI)
                 .await?;
             print_write_warnings(&preview.warnings);
-            describe_reanchor_preview(content_type, &self.id, &preview)
+            let message = describe_reanchor_preview(content_type, &self.id, &preview);
+            shown = preview.warnings;
+            message
         } else {
             String::new()
         };
@@ -564,9 +570,9 @@ impl ReanchorCommand {
         let outcome = api
             .hint_content_type(outcome, content_type, &self.id, BLOG_FLAG_CLI)
             .await?;
-        if !preview_first {
-            print_write_warnings(&outcome.warnings);
-        }
+        // The re-anchor checks the draft itself, after the question: a warning
+        // that is new since the preview is still shown.
+        print_new_warnings(&outcome.warnings, &shown);
         safe_writeln!(
             writer,
             "Re-anchored inline comment {} to {:?}.",
@@ -3235,6 +3241,48 @@ mod tests {
             let (result, _, puts) = reanchor_over_editor_draft(command).await;
             result.unwrap();
             assert_eq!(puts, usize::from(!dry_run), "dry run {dry_run}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_draft_saved_while_the_reanchor_prompt_waits_is_seen() {
+        // Issue #555: refused without the override, and made with it.
+        for overwrite in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            mount_reanchor_fixture(&server).await;
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            crate::test_support::mount_editor_draft_once(
+                &server,
+                "pages",
+                "12345",
+                "Mock",
+                &crate::test_support::paragraph_body("Saved meanwhile."),
+                &asked,
+            )
+            .await;
+            let api = mock_api(&server);
+            let command = ReanchorCommand {
+                overwrite_editor_draft: overwrite,
+                ..reanchor_command(false, false)
+            };
+            let mut reader = crate::test_support::Answer::new("y\n", &asked);
+            let mut writer: Vec<u8> = Vec::new();
+            let result = command
+                .execute_with_io(&api, &mut reader, &mut writer)
+                .await;
+            assert_eq!(result.is_ok(), overwrite, "{result:?}");
+            if let Err(error) = result {
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("Refusing to write page 12345"),
+                    "{error}"
+                );
+            }
+            assert_eq!(
+                crate::test_support::put_bodies(&server).await.len(),
+                usize::from(overwrite)
+            );
         }
     }
 

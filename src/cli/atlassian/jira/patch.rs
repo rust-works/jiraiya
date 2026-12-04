@@ -11,7 +11,7 @@ use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::helpers::{confirm_apply, create_client};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::patch::{run_patch, PatchArgs};
 
@@ -51,7 +51,16 @@ impl PatchCommand {
             on_unknown_media: OnUnknownMedia::Refuse(None),
             on_editor_draft: OnEditorDraft::Refuse(None),
         };
-        run_patch(&api, &current, &edit, checks, "issue", &self.args).await
+        run_patch(
+            &api,
+            &current,
+            &edit,
+            checks,
+            "issue",
+            &self.args,
+            confirm_apply,
+        )
+        .await
     }
 }
 
@@ -138,5 +147,38 @@ mod tests {
         cmd.args.dry_run = true;
         cmd.execute().await.unwrap();
         assert!(put_bodies(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_description_has_no_editor_draft_to_read_again_after_the_prompt() {
+        for agreed in [true, false] {
+            let server = wiremock::MockServer::start().await;
+            mount_sectioned_issue(&server).await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "token").unwrap();
+            let api = JiraApi::new(client);
+            let current = api.get_content("PROJ-1").await.unwrap();
+            let mut args = command().args;
+            args.force = false;
+            let checks = PatchChecks {
+                expected_version: None,
+                on_detach: OnDetach::Allow,
+                on_unknown_media: OnUnknownMedia::Refuse(None),
+                on_editor_draft: OnEditorDraft::Refuse(None),
+            };
+            let edit = args.edit(PatchProduct::Jira).unwrap();
+            run_patch(&api, &current, &edit, checks, "issue", &args, || Ok(agreed))
+                .await
+                .unwrap();
+            assert_eq!(put_bodies(&server).await.len(), usize::from(agreed));
+            // Read to plan the edit, and again only to send it.
+            let reads = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.method == wiremock::http::Method::GET)
+                .count();
+            assert_eq!(reads, 1 + usize::from(agreed));
+        }
     }
 }
