@@ -15,9 +15,10 @@ use serde::Deserialize;
 
 use super::cancel::{tool_error_or_cancelled, TaskCall};
 use super::server::JiraiyaServer;
-use super::truncate::build_truncated_result;
+use super::truncate::warned_write_result;
+use super::warnings_yaml::prepend_warnings_key;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_clone::{plan_clone, run_clone, CloneOptions};
+use crate::atlassian::jira_clone::{plan_clone, run_clone, CloneOptions, CloneReport};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Parameters for the `jira_clone` tool.
@@ -117,7 +118,17 @@ async fn jira_clone_yaml(client: &AtlassianClient, params: &JiraCloneParams) -> 
     }
     let report = run_clone(client, plan).await?;
     call.record(report.progress());
-    report.to_yaml()
+    report_yaml(report)
+}
+
+/// `report` as YAML, its warnings listed first as every MCP result lists them,
+/// so that the response cap can cut them and keep what was made and what failed
+/// (see [`warned_write_result`]).
+fn report_yaml(mut report: CloneReport) -> Result<String> {
+    let warnings = std::mem::take(&mut report.warnings);
+    report
+        .to_yaml()
+        .map(|yaml| prepend_warnings_key(&warnings, yaml))
 }
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `jira_clone_tool_router` fn.
@@ -172,7 +183,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        Ok(build_truncated_result(yaml))
+        Ok(warned_write_result(params.dry_run, yaml))
     }
 }
 
@@ -181,6 +192,8 @@ impl JiraiyaServer {
 mod tests {
     use super::*;
     use crate::atlassian::jira_clone::test_mocks::mount_plain_clone;
+    use crate::mcp::truncate::capping::{cap_responses_at, cut_answer};
+    use crate::test_support::atlassian_env::AtlassianEnvGuard;
     use wiremock::matchers::{path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -404,5 +417,51 @@ mod tests {
         assert!(!result.is_error.unwrap_or(false));
         let text = serde_json::to_string(&result.content).unwrap();
         assert!(text.contains("key: PROJ-10"), "{text}");
+    }
+
+    /// Issue rust-works/jiraiya#636: the cap cuts the warnings, never the keys
+    /// of the clones or what failed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_capped_clone_keeps_the_clones_and_what_failed() {
+        let server = MockServer::start().await;
+        // A parent, which the create screen has no field for, so a warning.
+        Mock::given(path("/rest/api/3/issue/PROJ-1"))
+            .and(query_param("fields", "*all"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "Original",
+                    "issuetype": {"name": "Task"},
+                    "parent": {"key": "PROJ-9"}
+                }
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        // The link to the original is refused.
+        mount_plain_clone(&server, 201, 404).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let _cap = cap_responses_at(20);
+        let tool = JiraiyaServer::new();
+
+        let result = tool
+            .jira_clone(Parameters(params(serde_json::json!({"key": "PROJ-1"}))))
+            .await
+            .unwrap();
+        let answer = cut_answer(&result);
+        let record = answer.strip_prefix("\n\n[output truncated]\n").unwrap();
+        assert!(record.starts_with("failed:\n"), "{answer}");
+        assert!(record.contains("was not made"), "{answer}");
+        assert!(record.contains("key: PROJ-10\n"), "{answer}");
+
+        // A dry run creates nothing, so it is capped like any answer.
+        let result = tool
+            .jira_clone(Parameters(params(
+                serde_json::json!({"key": "PROJ-1", "dry_run": true}),
+            )))
+            .await
+            .unwrap();
+        let preview = cut_answer(&result);
+        assert!(!preview.contains("clones:"), "{preview}");
     }
 }

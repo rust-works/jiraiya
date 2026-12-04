@@ -31,8 +31,8 @@ use super::confluence_tools::{on_editor_draft, parse_format};
 use super::content_input::resolve_content_input;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
-use super::truncate::build_truncated_result;
-use super::warnings_yaml::prepend_warnings_key;
+use super::truncate::{build_record_result, build_truncated_result};
+use super::warnings_yaml::{prepend_warnings_key, warnings_key_len};
 
 /// Parameters for the `confluence_patch` and `confluence_blog_patch` tools.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -276,12 +276,13 @@ struct PatchReport<'a> {
     /// Set when the edit leaves the body as it is, so that nothing is sent.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     unchanged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<u32>,
+    /// The first key the response cap may cut (see [`patch_result`]).
     edit: &'a str,
     target: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     matches: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    version: Option<u32>,
     diff: &'a str,
 }
 
@@ -294,20 +295,36 @@ fn report(plan: &PatchPlan, noun: &str, dry_run: bool, kept: Option<u32>) -> Res
         dry_run,
         updated: !dry_run && !plan.unchanged && kept.is_none(),
         unchanged: plan.unchanged,
-        edit: &plan.summary,
-        target: &plan.target,
-        matches: plan.matches,
         version: if plan.unchanged {
             plan.base_version
         } else {
             kept.or(plan.next_version)
         },
+        edit: &plan.summary,
+        target: &plan.target,
+        matches: plan.matches,
         diff: &plan.diff,
     })
     .context("Failed to serialize the edit as YAML")?;
     let mut warnings = plan.warnings.clone();
     warnings.extend(kept.map(|version| no_new_version_message(noun, &plan.id, version)));
     Ok(prepend_warnings_key(&warnings, yaml))
+}
+
+/// The answer of a patch tool, `yaml` as [`report`] renders it. A dry run's is
+/// capped as any answer is. Otherwise the cap never cuts what was written, `id`
+/// to `version`: it cuts the warnings before that, and the account of the edit
+/// after it, which grows with the matches and the change.
+fn patch_result(dry_run: bool, yaml: String) -> CallToolResult {
+    if dry_run {
+        return build_truncated_result(yaml);
+    }
+    let start = warnings_key_len(&yaml);
+    // `report` writes the `edit` key after them, always.
+    let end = yaml[start..]
+        .find("\nedit:")
+        .map_or(yaml.len(), |at| start + at + 1);
+    build_record_result(yaml, start..end)
 }
 
 /// Plans `edit` of the item `api` reads as `current`, and sends it unless it
@@ -455,7 +472,7 @@ impl JiraiyaServer {
         let text = patch_confluence(ConfluenceContentType::Page, &params)
             .await
             .map_err(tool_error)?;
-        Ok(build_truncated_result(text))
+        Ok(patch_result(params.edit.dry_run, text))
     }
 
     /// Tool: edit one section of a Confluence blog post.
@@ -484,7 +501,7 @@ impl JiraiyaServer {
         let text = patch_confluence(ConfluenceContentType::BlogPost, &params)
             .await
             .map_err(tool_error)?;
-        Ok(build_truncated_result(text))
+        Ok(patch_result(params.edit.dry_run, text))
     }
 
     /// Tool: edit one section of a JIRA issue's description.
@@ -521,7 +538,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<JiraPatchParams>,
     ) -> Result<CallToolResult, McpError> {
         let text = patch_jira(&params).await.map_err(tool_error)?;
-        Ok(build_truncated_result(text))
+        Ok(patch_result(params.edit.dry_run, text))
     }
 }
 
@@ -529,6 +546,7 @@ impl JiraiyaServer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::mcp::truncate::capping::{cap_responses_at, cut_answer};
     use crate::mcp::warnings_yaml::parse_with_warnings;
     use crate::test_support::atlassian_env::AtlassianEnvGuard;
     use crate::test_support::{
@@ -1277,5 +1295,71 @@ mod tests {
             err.message
         );
         assert_eq!(put_bodies(&server).await.len(), 2);
+    }
+
+    /// Issue rust-works/jiraiya#636: the cap cuts the warnings before what a
+    /// patch wrote and the account of the edit after it, never the record.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_capped_patch_keeps_what_was_written() {
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let server = wiremock::MockServer::start().await;
+            mount_sectioned_content(&server, content_type, "12345").await;
+            // An update that made no new version, which a warning says.
+            crate::test_support::mount_kept_version(&server, content_type.collection(), "12345", 3)
+                .await;
+            let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+            let _cap = cap_responses_at(20);
+            let tool = JiraiyaServer::new();
+            let write = |dry_run: bool| {
+                let params = Parameters(ConfluencePatchParams {
+                    id: "12345".to_string(),
+                    edit: PatchEditParams {
+                        dry_run,
+                        ..find("Call", "Use")
+                    },
+                    ..ConfluencePatchParams::default()
+                });
+                let tool = &tool;
+                async move {
+                    match content_type {
+                        ConfluenceContentType::Page => tool.confluence_patch(params).await,
+                        ConfluenceContentType::BlogPost => tool.confluence_blog_patch(params).await,
+                    }
+                    .unwrap()
+                }
+            };
+
+            assert_eq!(
+                cut_answer(&write(false).await),
+                "\n\n[output truncated]\nid: '12345'\nupdated: false\nversion: 3\n\n\n\
+                 [output truncated]"
+            );
+            let preview = cut_answer(&write(true).await);
+            assert!(!preview.contains("version:"), "{preview}");
+        }
+
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_issue(&server).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let _cap = cap_responses_at(20);
+        // A section read without a `digest`, which a warning says.
+        let section = format!(
+            "---\ntype: jira-section\ninstance: {}\nkey: PROJ-1\nsection: '## Install'\n---\n\n\
+             ## Install\n\nBuild it.\n",
+            server.uri()
+        );
+        let result = JiraiyaServer::new()
+            .jira_patch(Parameters(JiraPatchParams {
+                key: "PROJ-1".to_string(),
+                edit: section_edit(&section),
+                overwrite_changed_section: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            cut_answer(&result),
+            "\n\n[output truncated]\nid: PROJ-1\nupdated: true\n\n\n[output truncated]"
+        );
+        assert_eq!(put_bodies(&server).await.len(), 1);
     }
 }

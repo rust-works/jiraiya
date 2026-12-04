@@ -6,7 +6,10 @@
 //! ADR-0021). Errors from the client — including missing credentials — are
 //! surfaced via [`super::error::tool_error`] rather than panicking.
 
-use super::truncate::{build_truncated_result, whole_document_result};
+use super::truncate::{
+    build_truncated_result, confirmation_result, opening_record_result, warned_write_result,
+    whole_document_result, write_result,
+};
 use anyhow::{Context, Result};
 use rmcp::{
     handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
@@ -2022,7 +2025,7 @@ impl JiraiyaServer {
         let text = run_jira_create(&client, &params)
             .await
             .map_err(tool_error)?;
-        ok_text(text)
+        Ok(warned_write_result(params.dry_run, text))
     }
 
     /// Tool: create a batch of JIRA issues and (optionally) link them in one
@@ -2062,7 +2065,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        ok_text(text)
+        Ok(confirmation_result(text))
     }
 
     /// Tool: update a JIRA issue's description, assignee, reporter, or
@@ -2142,7 +2145,8 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        ok_text(text)
+        // The first line says what was done; what follows echoes the document.
+        Ok(opening_record_result(params.dry_run, 1, text))
     }
 
     /// Tool: set arbitrary fields on an existing JIRA issue by name or id.
@@ -2194,7 +2198,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        ok_text(text)
+        Ok(write_result(params.dry_run, text))
     }
 
     /// Tool: list or execute a transition on a JIRA issue.
@@ -2241,7 +2245,8 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        ok_text(text)
+        // A listing is a read.
+        Ok(write_result(list || params.transition.is_none(), text))
     }
 
     /// Tool: list workflow transitions available from the issue's current status.
@@ -2313,7 +2318,8 @@ impl JiraiyaServer {
         .await
         .map_err(|err| name_blank_comment_file(err, params.body_path.as_deref(), "body"))
         .map_err(tool_error)?;
-        ok_text(text)
+        // A listing is a read.
+        Ok(write_result(params.action == "list", text))
     }
 
     /// Tool: edit an existing JIRA comment.
@@ -2363,7 +2369,8 @@ impl JiraiyaServer {
         .await
         .map_err(|err| name_blank_comment_file(err, params.body_path.as_deref(), "body"))
         .map_err(tool_error)?;
-        ok_text(text)
+        // The comment's `id`; what follows echoes the comment.
+        Ok(opening_record_result(false, 1, text))
     }
 
     /// Tool: delete a JIRA comment.
@@ -2399,7 +2406,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        ok_text(text)
+        Ok(write_result(params.dry_run, text))
     }
 
     /// Tool: fetch development status (PRs, branches, repositories) for an issue.
@@ -11116,5 +11123,107 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains(refused), "{err:#}");
+    }
+
+    /// Issue rust-works/jiraiya#636: a new key is never cut, behind the
+    /// warnings of a document or not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_capped_create_keeps_the_new_keys() {
+        use crate::mcp::truncate::capping::{cap_responses_at, cut_answer, texts};
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        mount_create_ok(&server).await;
+        let _env = EnvGuard::set(&server.uri());
+        let _cap = cap_responses_at(20);
+        let tools = JiraiyaServer::new();
+
+        // Its `key:` is not the new issue's, which a warning says.
+        let document = "---\ntype: jira\nkey: PROJ-7\nsummary: Round-tripped\n---\n";
+        let result = tools
+            .jira_create(Parameters(
+                serde_json::from_value(serde_json::json!({"document": document})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let answer = cut_answer(&result);
+        let record = answer.strip_prefix("\n\n[output truncated]\n").unwrap();
+        assert!(record.starts_with("key: PROJ-100\n"), "{answer}");
+        assert!(record.ends_with("/100\n"), "{answer}");
+
+        let result = tools
+            .jira_create(Parameters(
+                serde_json::from_value(
+                    serde_json::json!({"project": "PROJ", "summary": "Story A"}),
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let answer = texts(&result);
+        assert_eq!(answer.len(), 1, "{answer:?}");
+        assert!(answer[0].starts_with("key: PROJ-100\n"), "{answer:?}");
+
+        // Every issue of a bulk create is reported whole.
+        let result = tools
+            .jira_bulk_create(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "issues": [{"project": "PROJ", "summary": "Story A"}]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let answer = texts(&result);
+        assert_eq!(answer.len(), 1, "{answer:?}");
+        assert!(answer[0].contains("key: PROJ-100"), "{answer:?}");
+        assert!(answer[0].contains("stopped_early: false"), "{answer:?}");
+    }
+
+    /// Issue rust-works/jiraiya#636: a write that echoes content keeps what it
+    /// did, and a listing by a tool that also writes is capped as a read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_capped_comment_write_keeps_its_record() {
+        use crate::mcp::truncate::capping::{cap_responses_at, cut_answer};
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        let comment = serde_json::json!({
+            "id": "100", "author": {"displayName": "A"}, "created": "2026-01-01",
+            "body": {"version": 1, "type": "doc", "content": []}
+        });
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comment.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "comments": [comment], "total": 1, "startAt": 0, "maxResults": 100
+            })))
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+        let _cap = cap_responses_at(5);
+        let tools = JiraiyaServer::new();
+
+        let result = tools
+            .jira_comment_edit(Parameters(
+                serde_json::from_value(
+                    serde_json::json!({"key": "PROJ-1", "comment_id": "100", "body": "x"}),
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cut_answer(&result), "id: '100'\n\n\n[output truncated]");
+
+        let result = tools
+            .jira_comment(Parameters(
+                serde_json::from_value(serde_json::json!({"key": "PROJ-1", "action": "list"}))
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert!(!cut_answer(&result).contains("author"), "a listing is cut");
     }
 }
