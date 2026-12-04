@@ -88,8 +88,9 @@ async fn jira_clone_yaml(client: &AtlassianClient, params: &JiraCloneParams) -> 
     let call = TaskCall::current();
     let options = params.options()?;
     // Planning only reads, so a cancel there drops it and creates nothing.
+    // Boxed, to keep the future its callers hold small.
     let plan = call
-        .read_before_submitting(plan_clone(client, &params.key, &options))
+        .read_before_submitting(Box::pin(plan_clone(client, &params.key, &options)))
         .await?;
     for warning in &plan.warnings {
         tracing::warn!("{warning}");
@@ -121,7 +122,10 @@ impl JiraiyaServer {
                        again with the clone in the original's place (a link between two issues \
                        being cloned joins their clones), `with_attachments` copies each \
                        attachment. Comments, worklogs, history, watchers, votes and remote links \
-                       are never copied. Everything is checked first; a failure after the clone \
+                       are never copied. Everything is checked first, types and parents too: a \
+                       clone that would be a sub-task or an epic cannot take `with_subtasks`, \
+                       and a sub-task needs a standard parent in its project (set or remove the \
+                       copied one with `custom_fields` `parent`). A failure after the clone \
                        is created (a sub-task, a link, an attachment) does not stop the rest and \
                        is listed under `failed`, which comes first: check it, as the result is \
                        not an error. Returns YAML: each clone's `original`, `key`, `self_url`, \

@@ -31,8 +31,12 @@ WHAT IS COPIED:
   Comments, worklogs, history, watchers, votes and remote links are never
   copied.
 
-  Everything is checked before anything is created. A failure after the clone
-  is created (a link, an attachment, a sub-task) does not stop the rest: it is
+  Everything is checked before anything is created, each issue's type and
+  parent too: a clone that would be a sub-task or an epic cannot take
+  --with-subtasks; a sub-task cloned as a standard issue must drop the parent
+  it keeps (--set-field parent=); and a sub-task cloned into another project
+  needs a parent there (--set-field parent=<KEY>). A failure after the clone is
+  created (a link, an attachment, a sub-task) does not stop the rest: it is
   listed under `failed:` and the command exits non-zero.";
 
 /// Clones a JIRA issue (mirrors the `jira_clone` MCP tool).
@@ -81,7 +85,8 @@ pub struct CloneCommand {
     pub with_attachments: bool,
 
     /// Shows the issues that would be created, the links and the attachments,
-    /// and creates nothing. Reads the original and the create screens.
+    /// and creates nothing. Reads the original, the create screens, the issue
+    /// types and the parent.
     #[arg(long)]
     pub dry_run: bool,
 }

@@ -3097,6 +3097,65 @@ impl JiraIssueSubtasks {
     }
 }
 
+/// Where an issue stands in the hierarchy, from
+/// [`AtlassianClient::get_issue_place`](crate::atlassian::client::AtlassianClient::get_issue_place).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JiraIssuePlace {
+    /// The issue's key.
+    pub key: String,
+    /// The key of its project.
+    pub project: Option<String>,
+    /// The name of its issue type.
+    pub issue_type: String,
+    /// Whether its type is a sub-task type.
+    pub subtask: bool,
+    /// Its type's level in the hierarchy: `1` for epics, `0` for standard
+    /// types, `-1` for sub-tasks. Server and Data Center give none.
+    pub hierarchy_level: Option<i32>,
+}
+
+/// Wire shape of `GET /rest/api/3/issue/{key}?fields=issuetype,project`.
+#[derive(Deserialize)]
+pub(crate) struct JiraIssuePlaceResponse {
+    pub(crate) key: String,
+    pub(crate) fields: JiraIssuePlaceFields,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct JiraIssuePlaceFields {
+    pub(crate) issuetype: JiraIssuePlaceType,
+    #[serde(default)]
+    pub(crate) project: Option<JiraIssuePlaceProject>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct JiraIssuePlaceType {
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) subtask: bool,
+    #[serde(rename = "hierarchyLevel", default)]
+    pub(crate) hierarchy_level: Option<i32>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct JiraIssuePlaceProject {
+    pub(crate) key: String,
+}
+
+impl From<JiraIssuePlaceResponse> for JiraIssuePlace {
+    fn from(resp: JiraIssuePlaceResponse) -> Self {
+        let JiraIssuePlaceFields { issuetype, project } = resp.fields;
+        Self {
+            key: resp.key,
+            project: project.map(|project| project.key),
+            issue_type: issuetype.name,
+            subtask: issuetype.subtask,
+            hierarchy_level: issuetype.hierarchy_level,
+        }
+    }
+}
+
 /// Wire shape of `GET /rest/api/3/issue/{key}?fields=summary,subtasks`.
 #[derive(Deserialize)]
 pub(crate) struct JiraIssueSubtasksResponse {

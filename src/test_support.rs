@@ -1285,6 +1285,96 @@ pub(crate) async fn mount_create_screen(
         .await;
 }
 
+/// Issue types as Jira lists them, each `(name, subtask, hierarchy level)`,
+/// with IDs counting from `1`.
+fn issue_types_json(types: &[(&str, bool, i32)]) -> Vec<serde_json::Value> {
+    types
+        .iter()
+        .enumerate()
+        .map(|(index, (name, subtask, level))| {
+            serde_json::json!({
+                "id": (index + 1).to_string(), "name": name, "subtask": subtask,
+                "hierarchyLevel": level
+            })
+        })
+        .collect()
+}
+
+/// An epic, two standard types and a sub-task type, for the hierarchy mocks.
+pub(crate) const HIERARCHY_TYPES: [(&str, bool, i32); 4] = [
+    ("Epic", false, 1),
+    ("Task", false, 0),
+    ("Story", false, 0),
+    ("Sub-task", true, -1),
+];
+
+/// Mocks the issue types that can be created in `project`:
+/// [`HIERARCHY_TYPES`].
+pub(crate) async fn mount_issue_types(server: &wiremock::MockServer, project: &str) {
+    let types = issue_types_json(&HIERARCHY_TYPES);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/rest/api/3/issue/createmeta/{project}/issuetypes"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0, "maxResults": 100, "total": types.len(), "issueTypes": types
+            })),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Mocks the read of project `project`'s details, whose issue types are
+/// [`HIERARCHY_TYPES`].
+pub(crate) async fn mount_project_types(server: &wiremock::MockServer, project: &str) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/rest/api/3/project/{project}"
+        )))
+        .and(wiremock::matchers::query_param(
+            "expand",
+            "description,lead,issueTypes",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10000", "key": project, "name": project,
+                "issueTypes": issue_types_json(&HIERARCHY_TYPES)
+            })),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+/// Mocks the read of where issue `key` stands in the hierarchy: its type is
+/// the one of [`HIERARCHY_TYPES`] named `issue_type`.
+pub(crate) async fn mount_issue_place(server: &wiremock::MockServer, key: &str, issue_type: &str) {
+    let (name, subtask, level) = HIERARCHY_TYPES
+        .iter()
+        .find(|(name, ..)| *name == issue_type)
+        .expect("a type of HIERARCHY_TYPES");
+    let project = key.rsplit_once('-').map_or(key, |(project, _)| project);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!("/rest/api/3/issue/{key}")))
+        .and(wiremock::matchers::query_param(
+            "fields",
+            "issuetype,project",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": key,
+                "fields": {
+                    "issuetype": {"name": name, "subtask": subtask, "hierarchyLevel": level},
+                    "project": {"key": project}
+                }
+            })),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
 /// The project ID that [`mount_project_priorities`] gives its project.
 pub(crate) const PRIORITIES_PROJECT_ID: &str = "10002";
 

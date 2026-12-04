@@ -984,7 +984,10 @@ An emptied `parent` (`parent: ''`, or a bare `parent:`) removes the parent,
 taking a story out of its epic, as `jira link parent --remove` does; the dry run
 lists it as `parent: "PROJ-37" -> (none)`. A sub-task must keep its
 parent: when the edit screen marks the field required, the removal is reported
-and the parent kept. `instance` is compared as for a
+and the parent kept. An explicit removal (`--set-field parent=`, or a `null`
+parent in `jira_write`'s `fields` or `jira_edit`) is refused instead. A parent
+is given as an issue key: a URL, in a document or a field value, is refused.
+`instance` is compared as for a
 [Confluence write](#writing-a-confluence-document-back). A changed
 `custom_fields` value for a field that is not on the edit screen, or whose type a
 document cannot express (comments, worklogs, attachments, issue links, the
@@ -998,7 +1001,9 @@ must be one of the project's priorities, and a changed `issue_type` one the edit
 screen offers; each is matched ignoring case and sent as the site spells it,
 since Jira matches these names exactly (and ignores an unknown issue type
 without an error). An `issue_type` the edit screen does not have is skipped
-with a warning. A date field takes `YYYY-MM-DD`, and a date-time field a date
+with a warning. Jira does not change a sub-task into a standard issue, or back,
+by an edit, though a sub-task's edit screen offers the standard types, so such a
+change is refused, naming `jira move` (MCP: `jira_move`), which makes it. A date field takes `YYYY-MM-DD`, and a date-time field a date
 and time with a UTC offset, which is sent in Jira's form
 (`2026-12-24T10:00:00.000+1100`). A create checks `labels` and `priority` the
 same way.
@@ -1089,6 +1094,14 @@ frontmatter key in any letter case). The
 description is the exception: the body supplies it, so a `--set-field` value for
 it is rejected unless the body is empty, as is a `Description` entry in
 `custom_fields` alongside the `description` parameter.
+A create dry run (`--dry-run`, or `dry_run: true`) with credentials also
+refuses what Jira would refuse for the issue's type or parent: a type the
+project does not have; a sub-task without a parent; a parent that does not exist
+or is a sub-task; a sub-task under anything but a standard issue of its own
+project; and another type under an issue that is not one level above it in the
+hierarchy (a task or story goes under an epic). A parent given as a URL is
+refused by the dry run and the create alike, without credentials too for a
+`parent:` or a `--set-field parent=`.
 A `--set-field` value for the summary (a `Summary` entry in `custom_fields`
 without a document) gives the summary on its own and overrides the frontmatter
 `summary:` with a warning, but is rejected together with an explicit summary

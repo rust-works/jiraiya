@@ -33,6 +33,9 @@ use crate::atlassian::jira_bulk::run_bulk_create;
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
 use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
+use crate::atlassian::jira_hierarchy::{
+    check_create, check_explicit_parent, check_explicit_type, removes_parent,
+};
 use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
     JiraVisibilityType,
@@ -907,6 +910,15 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         // the create would and nothing is sent.
         client.require_jira_cloud("Creating a Jira issue", ServerDcGap::RichText)?;
         let plan = plan_create_fields(client, &resolved).await?;
+        if params.dry_run {
+            check_create(
+                client,
+                &resolved.project,
+                &resolved.issue_type,
+                &plan.fields,
+            )
+            .await?;
+        }
         let mut warnings = resolved.warnings();
         warnings.extend(plan.warnings);
         for warning in &warnings {
@@ -986,6 +998,7 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
     summary_field(&resolved)?;
 
     if params.dry_run {
+        check_create(client, project, issue_type, &resolved).await?;
         return jira_create_dry_run_preview(
             project,
             issue_type,
@@ -1108,6 +1121,7 @@ async fn run_jira_edit(
     client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
     let scalars = json_fields_to_yaml_scalars(fields);
     let resolved = resolve_on_edit_screen(client, cache, key, &scalars).await?;
+    check_parent_override(client, cache, key, &resolved).await?;
 
     if dry_run {
         // Mirror the wire body built by `update_issue_with_custom_fields`.
@@ -1130,6 +1144,22 @@ async fn run_jira_edit(
         key: key.to_string(),
         updated_fields: resolved.keys().cloned().collect(),
     })
+}
+
+/// Checks a `parent` among the `fields` of a call that edits `key`
+/// ([`check_explicit_parent`]), reading the edit screen only for a removal.
+async fn check_parent_override(
+    client: &AtlassianClient,
+    cache: &CatalogueCache,
+    key: &str,
+    fields: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    let editmeta = if removes_parent(fields) {
+        Some(cache.editmeta(client, key).await?)
+    } else {
+        None
+    };
+    check_explicit_parent(key, fields, editmeta.as_deref())
 }
 
 /// Resolves `scalars` against the edit screen of `key`. The screen may be a
@@ -1249,6 +1279,11 @@ async fn run_jira_write(
             "no changes supplied for {key}: provide `content`, `assignee`, `reporter`, or `fields`"
         );
     }
+
+    // `fields` are passed through, so what Jira is sure to refuse is checked
+    // here.
+    check_parent_override(client, cache, key, &merged).await?;
+    check_explicit_type(client, key, &merged).await?;
 
     // With a document, the fields to send are its differences from the issue
     // plus the explicit values gathered above. A document always has a body.
@@ -1809,7 +1844,9 @@ impl JiraiyaServer {
                        first when uncertain about required fields or formatting — validates and \
                        resolves the input and returns the request that would be sent (method, path, \
                        body) without creating the issue (mirrors the CLI's \
-                       `jiraiya jira create --dry-run`). Returns the new issue key and \
+                       `jiraiya jira create --dry-run`); it fails for a type the project does not \
+                       have, a sub-task without a parent, or a parent Jira would refuse. A parent \
+                       is an issue key, not a URL. Returns the new issue key and \
                        self URL as YAML. Creates a single issue; to create several issues at once \
                        (and optionally link them, e.g. epic decomposition) use `jira_bulk_create`.",
         annotations(
@@ -1890,7 +1927,8 @@ impl JiraiyaServer {
                        `custom_fields` and custom field body sections. The result lists the \
                        `changes`, the description among them when sent, with `warnings` for requested changes that were not applied \
                        (e.g. `status`); unknown frontmatter keys, or a `key` naming another \
-                       issue, are rejected. To set the parent for hierarchy \
+                       issue, are rejected, as is an `issue_type` that would make a sub-task a \
+                       standard issue or the reverse (use `jira_move`). To set the parent for hierarchy \
                        (Epic → Story, Story → Sub-task) use the `jira_link_parent` tool — \
                        the canonical hierarchy surface. `assignee`/`reporter` \
                        accept an `accountId` (use the empty string `\"\"` to clear, where the \
@@ -1966,7 +2004,8 @@ impl JiraiyaServer {
                        conversion. `null` or `\"\"` clears a field (a list field is sent as \
                        `[]`). Complements `jira_write` (description \
                        body, assignee/reporter, raw-id fields); to change workflow status use \
-                       `jira_transition`; for hierarchy `jira_link_parent` remains the \
+                       `jira_transition`; for the issue type, `jira_write` a document or \
+                       `jira_move`; for hierarchy `jira_link_parent` remains the \
                        canonical surface. Set `dry_run: true` to preview the request (method, \
                        path, body) without updating. Returns `{status: ok, key, \
                        updated_fields}` as YAML. Mirrors the CLI's `jiraiya jira \
@@ -3679,6 +3718,7 @@ mod tests {
                    status: 'Done: \"#2\" isn''t it'\n---\n\nB\n";
         let server = MockServer::start().await;
         mount_create_ok(&server).await;
+        crate::test_support::mount_issue_types(&server, "PROJ").await;
         let client = mock_client(&server.uri());
         let mut params = jira_create_doc_params(doc, Some("PROJ"));
         for dry_run in [true, false] {
@@ -3718,6 +3758,7 @@ mod tests {
             "---\ntype: jira\nproject: PROJ\nsummary: S\npriority: major\nstatus: Done\n---\n\nB\n";
         let server = MockServer::start().await;
         crate::test_support::mount_project_priorities(&server, "PROJ", &["Major"]).await;
+        crate::test_support::mount_issue_types(&server, "PROJ").await;
         let client = mock_client(&server.uri());
         let mut params = jira_create_doc_params(doc, None);
         params.dry_run = true;
@@ -4203,6 +4244,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        crate::test_support::mount_issue_place(&server, "PROJ-48", "Task").await;
         let client = mock_client(&server.uri());
 
         let mut params = jira_create_doc_params(&doc, None);
@@ -4248,6 +4290,7 @@ mod tests {
                    summary: Moved\n---\n\nBody\n";
         let server = MockServer::start().await;
         mount_create_ok(&server).await;
+        crate::test_support::mount_issue_types(&server, "PROJ").await;
         let client = mock_client(&server.uri());
         for dry_run in [true, false] {
             let mut params = jira_create_doc_params(doc, None);
@@ -4313,6 +4356,14 @@ mod tests {
                 "self": "https://example.atlassian.net/rest/api/3/issue/100"
             })))
             .expect(1)
+            .mount(&server)
+            .await;
+        // For the dry run: a type the project names with digits.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/PROJ/issuetypes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issueTypes": [{"id": "1", "name": "10001"}]
+            })))
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
@@ -9240,13 +9291,16 @@ mod tests {
     // ── dry_run (issue #1048) ───────────────────────────────────────────────
     //
     // The unreachable `http://127.0.0.1:1` client is the short-circuit proof:
-    // if any branch made a network call, it would error instead of returning
+    // if a branch made a network call, it would error instead of returning
     // the preview. Validation runs before the dry-run branch, so malformed ADF
-    // still errors.
+    // still errors. A create dry run reads the project's issue types (issue
+    // #657), so its tests mock them, and no POST.
 
     #[tokio::test]
-    async fn run_jira_create_dry_run_returns_request_without_calling_api() {
-        let client = mock_client("http://127.0.0.1:1");
+    async fn run_jira_create_dry_run_returns_request_without_creating() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_types(&server, "PROJ").await;
+        let client = mock_client(&server.uri());
         let params = JiraCreateParams {
             description_path: None,
             document_path: None,
@@ -9361,6 +9415,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_create_dry_run_refuses_a_subtask_without_a_parent() {
+        // Issue #657, with typed parameters and with a document.
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_types(&server, "PROJ").await;
+        let client = mock_client(&server.uri());
+        let doc = "---\ntype: jira\nproject: PROJ\nsummary: S\nissue_type: Sub-task\n---\n\nB\n";
+        for params in [
+            jira_create_params(Some("PROJ"), Some("S"), None, Some("Sub-task")),
+            jira_create_doc_params(doc, None),
+        ] {
+            let params = JiraCreateParams {
+                dry_run: true,
+                ..params
+            };
+            let err = run_jira_create(&client, &params).await.unwrap_err();
+            assert!(
+                err.to_string().contains("a new Sub-task needs a parent"),
+                "{err:#}"
+            );
+        }
+    }
+
+    /// Mocks sub-task `PROJ-2`: its edit screen, which requires the parent and
+    /// offers a standard type, the issue and its project. No PUT is mocked.
+    async fn mount_subtask(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-2/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "parent": {"name": "Parent", "required": true,
+                        "schema": {"type": "issuelink", "system": "parent"}},
+                    "issuetype": {"name": "Issue Type", "schema": {"type": "issuetype"},
+                        "allowedValues": [{"name": "Task"}]}
+                }
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-2",
+                "fields": {"summary": "Sub", "issuetype": {"name": "Sub-task"}}
+            })))
+            .mount(server)
+            .await;
+        crate::test_support::mount_project_types(server, "PROJ").await;
+    }
+
+    #[tokio::test]
+    async fn a_write_or_edit_of_what_a_subtask_cannot_take_is_refused() {
+        // Issue #654: `fields` are passed through, and a dry run passed what
+        // Jira refuses.
+        let server = MockServer::start().await;
+        mount_subtask(&server).await;
+        let client = mock_client(&server.uri());
+        let url = "https://example.atlassian.net/browse/PROJ-1";
+        for (field, value, wanted) in [
+            (
+                "parent",
+                serde_json::Value::Null,
+                "`parent` is required on PROJ-2's edit screen",
+            ),
+            (
+                "parent",
+                serde_json::json!({"key": url}),
+                "`parent` takes an issue key, not a URL",
+            ),
+            (
+                "issuetype",
+                serde_json::json!({"name": "Task"}),
+                "jira move PROJ-2 --project PROJ --type Task",
+            ),
+        ] {
+            let fields = edit_fields(&[(field, value)]);
+            for dry_run in [true, false] {
+                let err = run_jira_write(
+                    &client,
+                    &mock_cache(),
+                    "PROJ-2",
+                    None,
+                    ReadFormat::Jfm,
+                    None,
+                    None,
+                    Some(&fields),
+                    dry_run,
+                )
+                .await
+                .unwrap_err();
+                assert!(format!("{err:#}").contains(wanted), "{fields:?}: {err:#}");
+            }
+        }
+        for (value, wanted) in [
+            (
+                serde_json::Value::Null,
+                "`parent` is required on PROJ-2's edit screen",
+            ),
+            (
+                serde_json::json!(url),
+                "`parent` takes an issue key, not a URL",
+            ),
+        ] {
+            let fields = edit_fields(&[("Parent", value)]);
+            let err = run_jira_edit(&client, &mock_cache(), "PROJ-2", &fields, true)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(wanted), "{fields:?}: {err:#}");
+        }
+    }
+
+    #[tokio::test]
     async fn run_jira_write_dry_run_still_validates_adf() {
         let client = mock_client("http://127.0.0.1:1");
         let err = run_jira_write(
@@ -9383,7 +9547,9 @@ mod tests {
     async fn run_jira_create_dry_run_without_description_omits_body() {
         // Exercises the `adf` is `None` path of the create dry-run branch
         // (no `description` key in the previewed payload).
-        let client = mock_client("http://127.0.0.1:1");
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_types(&server, "PROJ").await;
+        let client = mock_client(&server.uri());
         let params = JiraCreateParams {
             description_path: None,
             document_path: None,
@@ -9402,11 +9568,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_jira_create_dry_run_from_document_previews_without_api() {
+    async fn run_jira_create_dry_run_from_document_previews_without_creating() {
         // Document-mode dry-run resolves the JFM frontmatter (including labels)
-        // and previews the create without any network call (unreachable client
-        // proves it).
-        let client = mock_client("http://127.0.0.1:1");
+        // and previews the create, reading only the issue types.
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_types(&server, "PROJ").await;
+        let client = mock_client(&server.uri());
         let doc = "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-7\nsummary: Round-tripped\nlabels:\n  - backend\n---\n\nBody from document\n";
         let params = JiraCreateParams {
             dry_run: true,

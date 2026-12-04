@@ -576,8 +576,8 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
 - **Summary.** `jira create --set-field 'Summary=...'` gives the summary without
   `--summary`, and overrides a document's `summary:` with a warning. Giving it
   together with `--summary` is an error, as both are explicit.
-- **Issue links.** A parent or issue-link field takes an issue key, or a YAML
-  mapping: `{key: PROJ-1}`, or `{id: '10001'}` alone. A mapping that has a
+- **Issue links.** A parent or issue-link field takes an issue key (a parent's
+  URL is refused), or a YAML mapping: `{key: PROJ-1}`, or `{id: '10001'}` alone. A mapping that has a
   `key` is sent as that key, whatever else it holds.
 - **Version pickers.** A single version picker takes a version's name or ID
   (`'Target version=2.0'`). The name is looked up among the versions the screen
@@ -805,6 +805,10 @@ that the create screen lacks, or that a document cannot express, are skipped wit
 a warning. See [creating from frontmatter](specs/jfm.md#creating-from-frontmatter),
 and [projects](#projects) to find out which fields a project requires.
 
+With credentials, `--dry-run` also refuses a type the project does not have, a
+sub-task without a parent and a parent Jira would not take (see
+[creating from frontmatter](specs/jfm.md#creating-from-frontmatter)).
+
 ### Cloning issues
 
 ```bash
@@ -864,7 +868,12 @@ the like) are not copied and not reported.
 Comments, worklogs, history, watchers, votes and remote (web) links are never
 copied, and the clone starts in its workflow's first status.
 
-Every issue is checked against its create screen before anything is created.
+Every issue is checked against its create screen before anything is created, as
+is its type and parent: a clone that would be a sub-task (or an epic) cannot
+take `--with-subtasks`; a sub-task cloned as a standard issue must drop the
+parent it keeps (`--set-field parent=`); and a sub-task cloned into another
+project needs a parent there (`--set-field parent=<KEY>`).
+
 Prints a YAML report: each clone's `original`, `key`, `self_url`, the `links`
 made and the `attachments` copied. Jira has no transactions, so a failure
 after the clone is created (a link, an attachment, a sub-task) does not undo
@@ -1066,10 +1075,11 @@ jiraiya jira bulk status 45752
 jiraiya jira bulk create batch.yaml
 ```
 
-- `jira move` changes what `jira write` cannot: the project, or an issue type
-  the edit screen rejects. Field values are kept, statuses the destination
-  workflow lacks go to its initial status, and subtasks follow their parent.
-  `--parent` is required for a subtask type.
+- `jira move` changes what `jira write` cannot: the project, an issue type the
+  edit screen rejects, or a sub-task into a standard issue and back. Field
+  values are kept, statuses the destination workflow lacks go to its initial
+  status, and subtasks follow their parent. `--parent` is required for a
+  subtask type.
 - `jira move --status-map FROM=TO` chooses where the issues in status FROM go:
   FROM is a status the issues are in and TO one of the destination workflow's,
   each a name (any case) or ID. With any mapping Jira no longer sends the

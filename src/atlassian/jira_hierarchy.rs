@@ -1,0 +1,818 @@
+//! What Jira's issue hierarchy refuses, checked before a write is sent, so
+//! that a dry run fails where the write would (rust-works/jiraiya#654,
+//! rust-works/jiraiya#657).
+//!
+//! A new issue is checked for its type and parent ([`check_new_issue`], which
+//! the create dry runs and [`crate::atlassian::jira_clone`] run), and an edit
+//! for a change of type between a sub-task and a standard issue
+//! ([`TypeChange`]) and for a parent it cannot send ([`check_parent_text`],
+//! [`check_explicit_parent`]).
+//!
+//! Each rule rests on what Jira itself says of the types: whether one is a
+//! sub-task type, and, on Cloud, its level in the hierarchy. Where it does not
+//! say, nothing is refused.
+
+use std::collections::BTreeMap;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
+
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::error::AtlassianError;
+use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_types::{EditMeta, JiraIssueType};
+use crate::atlassian::pasted_url::{is_url, resolve, RefKind};
+
+/// The hierarchy level of a standard issue type, such as a task or a story.
+const STANDARD_LEVEL: i32 = 0;
+
+/// Refuses a parent given as a URL. The parent of a document or a field is
+/// sent to Jira as it is written, and Jira takes an issue key.
+///
+/// # Errors
+///
+/// When `parent` is a URL, naming the key it holds if it holds one.
+pub fn check_parent_text(parent: &str) -> Result<()> {
+    if !is_url(parent) {
+        return Ok(());
+    }
+    let hint = resolve(RefKind::Issue, parent)
+        .map(|resolved| format!(": give {}", resolved.value))
+        .unwrap_or_default();
+    bail!("`parent` takes an issue key, not a URL ({parent}){hint}")
+}
+
+/// What a `parent` field value in API shape names.
+fn parent_reference(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(text) => Some(text),
+        _ => value
+            .get("key")
+            .or_else(|| value.get("id"))
+            .and_then(Value::as_str),
+    }
+}
+
+/// Whether `fields`, values in API shape, remove the parent.
+#[must_use]
+pub fn removes_parent(fields: &BTreeMap<String, Value>) -> bool {
+    fields.get("parent").is_some_and(Value::is_null)
+}
+
+/// Checks a `parent` among `fields`, the values supplied for the edit of `key`.
+///
+/// They are in API shape, and so must apply: a URL is refused, and so is
+/// removing a parent that `editmeta`, the edit screen of `key`, requires, as a
+/// sub-task's is. Without the screen only the URL is checked.
+///
+/// # Errors
+///
+/// As above.
+pub fn check_explicit_parent(
+    key: &str,
+    fields: &BTreeMap<String, Value>,
+    editmeta: Option<&EditMeta>,
+) -> Result<()> {
+    let Some(parent) = fields.get("parent") else {
+        return Ok(());
+    };
+    let required = editmeta
+        .and_then(|meta| meta.fields.get("parent"))
+        .is_some_and(|field| field.required);
+    if parent.is_null() && required {
+        bail!(
+            "`parent` is required on {key}'s edit screen (as a sub-task's is) and cannot be \
+             removed: give another parent, or convert the issue with `jira move` (MCP: \
+             `jira_move`)"
+        );
+    }
+    parent_reference(parent).map_or(Ok(()), check_parent_text)
+}
+
+/// The type of `project` named `name`: spelled exactly, or else in any case,
+/// as Jira's create takes it.
+///
+/// # Errors
+///
+/// When `types`, those that can be created in `project`, has no such type,
+/// naming the ones it has.
+pub fn find_issue_type<'a>(
+    types: &'a [JiraIssueType],
+    project: &str,
+    name: &str,
+) -> Result<&'a JiraIssueType> {
+    by_name(types, name).ok_or_else(|| {
+        if types.is_empty() {
+            return anyhow!(
+                "Issue type {name:?} not found: project {project} has no issue types you may \
+                 create"
+            );
+        }
+        anyhow!(
+            "Issue type {name:?} not found in project {project}; the issue types you may create \
+             there are: {}",
+            type_names(types)
+        )
+    })
+}
+
+/// The entry of `types` named `name`, preferring an exact match over one that
+/// differs in case.
+fn by_name<'a>(types: &'a [JiraIssueType], name: &str) -> Option<&'a JiraIssueType> {
+    types
+        .iter()
+        .find(|t| t.name == name)
+        .or_else(|| types.iter().find(|t| t.name.eq_ignore_ascii_case(name)))
+}
+
+/// The names of `types`, for a message.
+fn type_names(types: &[JiraIssueType]) -> String {
+    let names: Vec<&str> = types.iter().map(|t| t.name.as_str()).collect();
+    names.join(", ")
+}
+
+/// An issue that another is to be put under.
+#[derive(Debug, Clone)]
+pub struct ParentIssue {
+    /// How messages name it: its key, or a description of one not yet made.
+    pub name: String,
+    /// The key of its project.
+    pub project: String,
+    /// The name of its issue type.
+    pub issue_type: String,
+    /// Whether it is a sub-task.
+    pub subtask: bool,
+    /// Its type's level in the hierarchy, where Jira says.
+    pub level: Option<i32>,
+}
+
+impl ParentIssue {
+    /// Reads the issue `reference`, a key or ID.
+    ///
+    /// # Errors
+    ///
+    /// When it does not exist or cannot be read.
+    async fn read(client: &AtlassianClient, reference: &str) -> Result<Self> {
+        let place = client
+            .get_issue_place(reference)
+            .await
+            .map_err(|err| match err.downcast_ref::<AtlassianError>() {
+                Some(AtlassianError::ApiRequestFailed { status: 404, .. }) => {
+                    anyhow!("the parent {reference} does not exist, or you cannot see it")
+                }
+                _ => err.context(format!("Failed to read the parent {reference}")),
+            })?;
+        let project = place.project.unwrap_or_else(|| {
+            place
+                .key
+                .rsplit_once('-')
+                .map_or_else(String::new, |(project, _)| project.to_string())
+        });
+        Ok(Self {
+            name: place.key,
+            project,
+            issue_type: place.issue_type,
+            subtask: place.subtask,
+            level: place.hierarchy_level,
+        })
+    }
+}
+
+/// Whether sub-tasks can be created under an issue of type `issue_type`.
+#[must_use]
+pub fn holds_subtasks(issue_type: &JiraIssueType) -> bool {
+    !issue_type.subtask
+        && issue_type
+            .hierarchy_level
+            .is_none_or(|level| level == STANDARD_LEVEL)
+}
+
+/// Refuses a new issue of type `child` under `parent` where Jira would.
+///
+/// That is under a sub-task; a sub-task, to be made in `project`, under
+/// anything but a standard issue of that project; and any other issue under one
+/// that is not a level above it.
+///
+/// # Errors
+///
+/// As above, saying which.
+pub fn check_under(child: &JiraIssueType, project: &str, parent: &ParentIssue) -> Result<()> {
+    let ParentIssue {
+        name,
+        project: parent_project,
+        issue_type: parent_type,
+        ..
+    } = parent;
+    let child_type = &child.name;
+    if parent.subtask {
+        bail!("{name} is a sub-task ({parent_type}), and a sub-task cannot be a parent");
+    }
+    if child.subtask {
+        if parent.level.is_some_and(|level| level != STANDARD_LEVEL) {
+            bail!(
+                "{name} cannot be the parent of a {child_type}: it is a {parent_type}, and a \
+                 sub-task's parent is a standard issue, such as a task or a story"
+            );
+        }
+        if !parent_project.eq_ignore_ascii_case(project) {
+            bail!(
+                "{name} cannot be the parent of a {child_type} in project {project}: a sub-task \
+                 is in its parent's project, which is {parent_project}"
+            );
+        }
+    } else if let (Some(child_level), Some(parent_level)) = (child.hierarchy_level, parent.level) {
+        if parent_level != child_level + 1 {
+            bail!(
+                "{name} cannot be the parent of a {child_type}: it is a {parent_type}, and a \
+                 parent is one level above its child in the issue hierarchy (a task's or a \
+                 story's is an epic)"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a new `child` without a parent when it is a sub-task.
+///
+/// # Errors
+///
+/// When `child` is a sub-task type.
+pub fn check_without_parent(child: &JiraIssueType) -> Result<()> {
+    if child.subtask {
+        let child_type = &child.name;
+        bail!(
+            "{child_type} is a sub-task type, and a new {child_type} needs a parent: give its key \
+             as the document's `parent:`, with `--set-field parent=<KEY>`, or (MCP) in \
+             `custom_fields`"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a new issue that Jira would refuse for its type or its parent.
+///
+/// `issue_type` must be among `types`, those that can be created in `project`,
+/// and `parent`, the `parent` field as it is to be sent, must be one an issue
+/// of that type can be created under. A sub-task needs one. Reads the parent.
+///
+/// # Errors
+///
+/// As above, or when the parent cannot be read.
+pub async fn check_new_issue(
+    client: &AtlassianClient,
+    types: &[JiraIssueType],
+    project: &str,
+    issue_type: &str,
+    parent: Option<&Value>,
+) -> Result<()> {
+    let child = find_issue_type(types, project, issue_type)?;
+    let Some(parent) = parent.filter(|value| !value.is_null()) else {
+        return check_without_parent(child);
+    };
+    // A shape that names no issue is left for Jira to judge.
+    let Some(reference) = parent_reference(parent) else {
+        return Ok(());
+    };
+    check_parent_text(reference)?;
+    let parent = ParentIssue::read(client, reference).await?;
+    check_under(child, project, &parent)
+}
+
+/// What a create dry run checks of the issue itself.
+///
+/// Beyond what
+/// [`plan_create_fields`](crate::atlassian::create::plan_create_fields)
+/// resolves, it checks that the project has `issue_type`, and that Jira takes
+/// the `parent` among `fields`, the fields to be sent ([`check_new_issue`]). A
+/// create leaves these to Jira, which refuses it without making anything.
+///
+/// # Errors
+///
+/// As [`check_new_issue`], or when the project's issue types cannot be read.
+pub async fn check_create(
+    client: &AtlassianClient,
+    project: &str,
+    issue_type: &str,
+    fields: &BTreeMap<String, Value>,
+) -> Result<()> {
+    let types = project_types(client, project).await?;
+    check_new_issue(client, &types, project, issue_type, fields.get("parent")).await
+}
+
+/// The issue types that can be created in `project`.
+///
+/// # Errors
+///
+/// When they cannot be read.
+pub async fn project_types(client: &AtlassianClient, project: &str) -> Result<Vec<JiraIssueType>> {
+    client
+        .get_project_issue_types(project)
+        .await
+        .with_context(|| {
+            format!("Failed to read the issue types of project {project}, to check the type")
+        })
+}
+
+/// Checks an `issuetype` among `fields`, values in API shape that were
+/// supplied for the edit of `key`: a change that takes a move is refused. Reads
+/// the issue and its project only when there is one.
+///
+/// # Errors
+///
+/// As above, or when the issue or its project cannot be read.
+pub async fn check_explicit_type(
+    client: &AtlassianClient,
+    key: &str,
+    fields: &BTreeMap<String, Value>,
+) -> Result<()> {
+    let Some(requested) = fields.get("issuetype") else {
+        return Ok(());
+    };
+    // Refused here as the write would be, rather than by the read.
+    client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
+    let current = client.get_issue(key).await?;
+    let Some(held) = current.issue_type.as_deref() else {
+        return Ok(());
+    };
+    match TypeChange::read(client, &current.key, held).await? {
+        Some(change) => change.check(requested),
+        None => Ok(()),
+    }
+}
+
+/// A change to the type of an existing issue.
+///
+/// It holds the types of the issue's project, which say which are sub-task
+/// types. Jira does not change an issue from a sub-task type to a standard one,
+/// or back, by an edit, though its edit screen may offer to; a move does.
+#[derive(Debug)]
+pub struct TypeChange {
+    key: String,
+    project: String,
+    current: String,
+    subtask: bool,
+    types: Vec<JiraIssueType>,
+}
+
+impl TypeChange {
+    /// Reads the types of the project of issue `key`, whose type is `current`.
+    /// `None` when the project does not list that type, so that whether it is a
+    /// sub-task type is not known.
+    ///
+    /// # Errors
+    ///
+    /// When the project cannot be read.
+    pub async fn read(client: &AtlassianClient, key: &str, current: &str) -> Result<Option<Self>> {
+        let project = key.rsplit_once('-').map_or(key, |(project, _)| project);
+        let types = client
+            .get_project(project)
+            .await
+            .with_context(|| {
+                format!("Failed to read the issue types of project {project}, to check the type")
+            })?
+            .issue_types;
+        let Some(subtask) = by_name(&types, current).map(|t| t.subtask) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            key: key.to_string(),
+            project: project.to_string(),
+            current: current.to_string(),
+            subtask,
+            types,
+        }))
+    }
+
+    /// Whether the issue is a sub-task.
+    #[must_use]
+    pub fn is_subtask(&self) -> bool {
+        self.subtask
+    }
+
+    /// Whether changing to the type named `name` may be done by an edit, as
+    /// far as sub-task types go. A name the project does not list may be.
+    #[must_use]
+    pub fn keeps_kind(&self, name: &str) -> bool {
+        by_name(&self.types, name).is_none_or(|t| t.subtask == self.subtask)
+    }
+
+    /// Refuses changing to `requested`, an `issuetype` field value in API shape
+    /// (`{"name"}` or `{"id"}`) or a type name, when that takes a move.
+    ///
+    /// # Errors
+    ///
+    /// When it would make a sub-task a standard issue, or the reverse.
+    pub fn check(&self, requested: &Value) -> Result<()> {
+        let text = |name: &str| requested.get(name).and_then(Value::as_str);
+        let found = match requested.as_str().or_else(|| text("name")) {
+            Some(name) => by_name(&self.types, name),
+            None => text("id").and_then(|id| self.types.iter().find(|t| t.id == id)),
+        };
+        let Some(wanted) = found.filter(|t| t.subtask != self.subtask) else {
+            return Ok(());
+        };
+        let Self {
+            key,
+            project,
+            current,
+            ..
+        } = self;
+        let name = &wanted.name;
+        let parent = if wanted.subtask {
+            " --parent <KEY>"
+        } else {
+            ""
+        };
+        let (is, becomes) = if self.subtask {
+            ("a sub-task type", "a standard issue type")
+        } else {
+            ("a standard issue type", "a sub-task type")
+        };
+        bail!(
+            "{key} is a {current}, {is}, and Jira does not make it a {name}, {becomes}, by an \
+             edit: convert it with `jira move {key} --project {project} --type \
+             {}{parent}` (MCP: `jira_move`)",
+            shell_word(name)
+        )
+    }
+}
+
+/// `word` as it can be typed in a command line.
+fn shell_word(word: &str) -> String {
+    if word.contains(char::is_whitespace) {
+        format!("\"{word}\"")
+    } else {
+        word.to_string()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::atlassian::jira_types::EditMetaField;
+    use crate::test_support::{mount_issue_place, mount_issue_types, mount_project_types};
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn client(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap()
+    }
+
+    fn issue_type(name: &str, subtask: bool, level: Option<i32>) -> JiraIssueType {
+        JiraIssueType {
+            id: name.to_lowercase(),
+            name: name.to_string(),
+            subtask,
+            hierarchy_level: level,
+            description: None,
+        }
+    }
+
+    fn parent(project: &str, name: &str, subtask: bool, level: Option<i32>) -> ParentIssue {
+        ParentIssue {
+            name: format!("{project}-1"),
+            project: project.to_string(),
+            issue_type: name.to_string(),
+            subtask,
+            level,
+        }
+    }
+
+    #[test]
+    fn a_parent_url_is_refused_naming_its_key() {
+        check_parent_text("PROJ-1").unwrap();
+        check_parent_text("10001").unwrap();
+        let err = check_parent_text("https://example.atlassian.net/browse/PROJ-1")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "`parent` takes an issue key, not a URL \
+             (https://example.atlassian.net/browse/PROJ-1): give PROJ-1"
+        );
+        let err = check_parent_text("https://example.atlassian.net/nothing")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.ends_with("(https://example.atlassian.net/nothing)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_explicit_parent_must_be_a_key_and_a_required_one_stays() {
+        let screen = |required| EditMeta {
+            fields: BTreeMap::from([(
+                "parent".to_string(),
+                EditMetaField {
+                    name: "Parent".to_string(),
+                    schema: crate::atlassian::jira_types::EditMetaSchema::default(),
+                    allowed_values: Vec::new(),
+                    allowed_options: Vec::new(),
+                    required,
+                },
+            )]),
+        };
+        let fields = |value: Value| BTreeMap::from([("parent".to_string(), value)]);
+        let url = "https://example.atlassian.net/browse/PROJ-1";
+
+        check_explicit_parent("PROJ-2", &BTreeMap::new(), Some(&screen(true))).unwrap();
+        check_explicit_parent("PROJ-2", &fields(Value::Null), Some(&screen(false))).unwrap();
+        check_explicit_parent("PROJ-2", &fields(Value::Null), None).unwrap();
+        check_explicit_parent("PROJ-2", &fields(json!({"key": "PROJ-1"})), None).unwrap();
+        check_explicit_parent("PROJ-2", &fields(json!({})), None).unwrap();
+        let err = check_explicit_parent("PROJ-2", &fields(Value::Null), Some(&screen(true)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("`parent` is required on PROJ-2's edit screen"),
+            "{err}"
+        );
+        for value in [json!(url), json!({"key": url})] {
+            let err = check_explicit_parent("PROJ-2", &fields(value), None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not a URL"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_issue_type_is_found_exactly_then_in_any_case() {
+        let types = [
+            issue_type("task", false, None),
+            issue_type("Task", false, None),
+            issue_type("Sub-task", true, None),
+        ];
+        assert_eq!(find_issue_type(&types, "P", "Task").unwrap().name, "Task");
+        assert_eq!(
+            find_issue_type(&types, "P", "sub-TASK").unwrap().name,
+            "Sub-task"
+        );
+        assert_eq!(
+            find_issue_type(&types, "P", "Subtask")
+                .unwrap_err()
+                .to_string(),
+            "Issue type \"Subtask\" not found in project P; the issue types you may create there \
+             are: task, Task, Sub-task"
+        );
+        assert_eq!(
+            find_issue_type(&[], "P", "Task").unwrap_err().to_string(),
+            "Issue type \"Task\" not found: project P has no issue types you may create"
+        );
+    }
+
+    #[test]
+    fn only_a_parent_jira_takes_is_allowed() {
+        let epic = issue_type("Epic", false, Some(1));
+        let task = issue_type("Task", false, Some(0));
+        let sub = issue_type("Sub-task", true, Some(-1));
+        for (child, parent, refused) in [
+            (&sub, parent("P", "Task", false, Some(0)), None),
+            (&sub, parent("p", "Task", false, None), None),
+            (&task, parent("P", "Epic", false, Some(1)), None),
+            // A standard issue's epic may be in another project.
+            (&task, parent("Q", "Epic", false, Some(1)), None),
+            // Without levels nothing but a sub-task parent is refused.
+            (
+                &issue_type("Task", false, None),
+                parent("P", "Task", false, Some(0)),
+                None,
+            ),
+            (&task, parent("P", "Task", false, None), None),
+            (
+                &sub,
+                parent("P", "Sub-task", true, Some(-1)),
+                Some("a sub-task cannot be a parent"),
+            ),
+            (
+                &task,
+                parent("P", "Sub-task", true, None),
+                Some("a sub-task cannot be a parent"),
+            ),
+            (
+                &sub,
+                parent("P", "Epic", false, Some(1)),
+                Some("a sub-task's parent is a standard issue"),
+            ),
+            (
+                &sub,
+                parent("Q", "Task", false, Some(0)),
+                Some("in its parent's project, which is Q"),
+            ),
+            (
+                &task,
+                parent("P", "Task", false, Some(0)),
+                Some("one level above its child"),
+            ),
+            (
+                &epic,
+                parent("P", "Epic", false, Some(1)),
+                Some("one level above its child"),
+            ),
+        ] {
+            let result = check_under(child, "P", &parent);
+            match refused {
+                None => result.unwrap(),
+                Some(why) => {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains(why), "{} under {parent:?}: {err}", child.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_standard_issue_holds_subtasks() {
+        assert!(holds_subtasks(&issue_type("Task", false, Some(0))));
+        assert!(holds_subtasks(&issue_type("Task", false, None)));
+        assert!(!holds_subtasks(&issue_type("Epic", false, Some(1))));
+        assert!(!holds_subtasks(&issue_type("Sub-task", true, None)));
+    }
+
+    #[tokio::test]
+    async fn a_new_issue_is_checked_for_its_type_and_parent() {
+        let server = MockServer::start().await;
+        mount_issue_types(&server, "PROJ").await;
+        mount_issue_place(&server, "PROJ-1", "Task").await;
+        mount_issue_place(&server, "PROJ-2", "Sub-task").await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-9"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-8"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+
+        for (issue_type, parent, refused) in [
+            ("Task", None, None),
+            ("task", Some(Value::Null), None),
+            ("Sub-task", Some(json!({"key": "PROJ-1"})), None),
+            // A shape that names no issue is left to Jira.
+            ("Sub-task", Some(json!({"data": 1})), None),
+            ("Sub-task", None, Some("a new Sub-task needs a parent")),
+            (
+                "Sub-task",
+                Some(Value::Null),
+                Some("a new Sub-task needs a parent"),
+            ),
+            (
+                "Subtask",
+                None,
+                Some("Issue type \"Subtask\" not found in project PROJ"),
+            ),
+            (
+                "Sub-task",
+                Some(json!({"key": "PROJ-2"})),
+                Some("PROJ-2 is a sub-task"),
+            ),
+            (
+                "Task",
+                Some(json!({"key": "PROJ-1"})),
+                Some("one level above its child"),
+            ),
+            (
+                "Sub-task",
+                Some(json!({"key": "PROJ-9"})),
+                Some("the parent PROJ-9 does not exist"),
+            ),
+            (
+                "Sub-task",
+                Some(json!({"id": "PROJ-8"})),
+                Some("Failed to read the parent PROJ-8"),
+            ),
+            (
+                "Sub-task",
+                Some(json!({"key": "https://example.atlassian.net/browse/PROJ-1"})),
+                Some("not a URL"),
+            ),
+        ] {
+            let fields = parent
+                .clone()
+                .map(|parent| BTreeMap::from([("parent".to_string(), parent)]))
+                .unwrap_or_default();
+            let result = check_create(&client, "PROJ", issue_type, &fields).await;
+            match refused {
+                None => result.unwrap(),
+                Some(why) => {
+                    let err = format!("{:#}", result.unwrap_err());
+                    assert!(err.contains(why), "{issue_type} {parent:?}: {err}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_issue_types_are_an_error() {
+        let server = MockServer::start().await;
+
+        let err = check_create(&client(&server), "PROJ", "Task", &BTreeMap::new())
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with("Failed to read the issue types of project PROJ"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_type_change_between_subtask_and_standard_takes_a_move() {
+        let server = MockServer::start().await;
+        mount_project_types(&server, "PROJ").await;
+        let client = client(&server);
+
+        let sub = TypeChange::read(&client, "PROJ-2", "Sub-task")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sub.is_subtask());
+        assert!(!sub.keeps_kind("task"));
+        assert!(sub.keeps_kind("Sub-task"));
+        assert!(sub.keeps_kind("Unlisted"));
+        sub.check(&json!("Unlisted")).unwrap();
+        sub.check(&json!({"name": "sub-task"})).unwrap();
+        sub.check(&json!({})).unwrap();
+        // The mocked types have IDs counting from 1: Task is 2.
+        for requested in [json!("task"), json!({"name": "Task"}), json!({"id": "2"})] {
+            assert_eq!(
+                sub.check(&requested).unwrap_err().to_string(),
+                "PROJ-2 is a Sub-task, a sub-task type, and Jira does not make it a Task, a \
+                 standard issue type, by an edit: convert it with `jira move PROJ-2 --project \
+                 PROJ --type Task` (MCP: `jira_move`)",
+                "{requested}"
+            );
+        }
+
+        let task = TypeChange::read(&client, "PROJ-1", "Task")
+            .await
+            .unwrap()
+            .unwrap();
+        task.check(&json!("Story")).unwrap();
+        let err = task.check(&json!("Sub-task")).unwrap_err().to_string();
+        assert!(
+            err.contains("`jira move PROJ-1 --project PROJ --type Sub-task --parent <KEY>`"),
+            "{err}"
+        );
+
+        // A type the project does not list says nothing about the issue.
+        assert!(TypeChange::read(&client, "PROJ-1", "Gone")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_type_name_with_a_space_is_quoted_in_the_command() {
+        assert_eq!(shell_word("Task"), "Task");
+        assert_eq!(shell_word("New Feature"), "\"New Feature\"");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_type_is_checked_against_the_issue() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": "PROJ-2", "fields": {"summary": "Sub", "issuetype": {"name": "Sub-task"}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": "PROJ-3", "fields": {"summary": "No type"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-4"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": "PROJ-4", "fields": {"summary": "Gone", "issuetype": {"name": "Gone"}}
+            })))
+            .mount(&server)
+            .await;
+        mount_project_types(&server, "PROJ").await;
+        let client = client(&server);
+        let fields = BTreeMap::from([("issuetype".to_string(), json!({"name": "Task"}))]);
+
+        // Without an issue type nothing is read.
+        check_explicit_type(&client, "PROJ-2", &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let err = check_explicit_type(&client, "PROJ-2", &fields)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("jira move PROJ-2"), "{err}");
+        for key in ["PROJ-3", "PROJ-4"] {
+            check_explicit_type(&client, key, &fields).await.unwrap();
+        }
+    }
+}

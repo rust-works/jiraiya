@@ -1157,10 +1157,10 @@ where that call would fail before writing. These read from the site:
 
 | Tool                          | What a dry run reads                                                                                                                                                 |
 |-------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `jira_create`                 | the create screen, when custom fields are given; the user and site fields, for a document                                                                            |
-| `jira_clone`                  | the original (and each sub-task) with every field, and its edit screen; the create screens; the user and site fields                                                 |
+| `jira_create`                 | the project's issue types and the parent; the create screen, when custom fields are given; the user and site fields, for a document                                  |
+| `jira_clone`                  | the original (and each sub-task) with every field, and its edit screen; the create screens and issue types; the parent; the user and site fields                      |
 | `jira_edit`                   | the edit screen, to resolve field names and values                                                                                                                   |
-| `jira_write`                  | the issue, for `content`; the edit screen, for string `fields` values                                                                                                |
+| `jira_write`                  | the issue, for `content`; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type                                    |
 | `jira_assign`                 | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                       |
 | `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen                  |
 | `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                                    |
@@ -1255,8 +1255,9 @@ needs Jira's global bulk change permission.
 
 - **`jira_move`** moves the issues to `project` as `issue_type` (a name or ID
   the destination offers), under `parent` when given; a subtask type needs one.
-  It changes what `jira_edit` cannot: the project, or an issue type the edit
-  screen rejects. Field values are kept, statuses the destination workflow lacks
+  It changes what `jira_write` cannot: the project, an issue type the edit
+  screen rejects, or a sub-task into a standard issue and back. (`jira_edit`
+  does not set the issue type.) Field values are kept, statuses the destination workflow lacks
   go to its initial status, and subtasks follow their parent. `status_map`
   (`{"In Review": "In Progress"}`) maps a status the issues are in to one of the
   destination workflow's, by name or ID; with any mapping, every status the

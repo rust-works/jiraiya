@@ -9,8 +9,8 @@
 //! in a warning.
 //!
 //! Every issue a clone creates is planned before anything is written, so a
-//! value the target rejects stops the clone with nothing created, and a dry
-//! run checks what the clone itself would. The clone is then created and
+//! value, type or parent the target rejects stops the clone with nothing
+//! created, and a dry run checks what the clone itself would. The clone is then created and
 //! linked to its original with a `Cloners` link; issue links, attachments and
 //! sub-tasks are copied when asked for. Comments, worklogs, history, watchers,
 //! votes and remote links are never copied.
@@ -28,7 +28,10 @@ use crate::atlassian::create::{
 use crate::atlassian::document::{issue_to_jfm_document, JfmFrontmatter, NamedItem};
 use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED, NOT_SENT};
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
+use crate::atlassian::jira_hierarchy::{
+    check_new_issue, check_under, find_issue_type, holds_subtasks, project_types, ParentIssue,
+};
+use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue, JiraIssueType};
 use crate::utils::path::{id_component, upload_filename};
 
 /// The link type that ties a clone to its original: the clone *clones* the
@@ -174,7 +177,8 @@ pub struct ClonePlan {
 ///
 /// Under a personal access token (Jira Server or Data Center), before
 /// anything is sent; when the original cannot be read; when a copied or
-/// explicit value cannot be created, naming the field.
+/// explicit value cannot be created, naming the field; when Jira would refuse
+/// a clone for its issue type or parent, the sub-tasks' clones included.
 pub async fn plan_clone(
     client: &AtlassianClient,
     key: &str,
@@ -192,17 +196,129 @@ pub async fn plan_clone(
     } else {
         Vec::new()
     };
-    let top = plan_issue(client, original, options, None, &mut warnings).await?;
+    let mut issues = vec![plan_issue(client, original, options, None, &mut warnings).await?];
+    // The sub-tasks' clones go where the clone does.
+    let project = issues[0].create.project.clone();
+    let types = project_types(client, &project).await?;
+    check_clone(client, &types, &issues[0]).await?;
 
-    let mut issues = vec![top];
     let placeholder = clone_placeholder(key);
-    for subtask in subtasks {
-        let original = read_original(client, &subtask).await?;
-        let planned =
-            plan_issue(client, original, options, Some(&placeholder), &mut warnings).await?;
-        issues.push(planned);
+    let clone = if subtasks.is_empty() {
+        None
+    } else {
+        Some(parent_of_subtask_clones(
+            &types,
+            &issues[0],
+            subtasks.len(),
+        )?)
+    };
+    if let Some(clone) = clone {
+        for subtask in subtasks {
+            let original = read_original(client, &subtask).await?;
+            let planned =
+                plan_issue(client, original, options, Some(&placeholder), &mut warnings).await?;
+            check_subtask_clone(&types, &planned, &clone)
+                .with_context(|| format!("Failed to clone {subtask}"))?;
+            issues.push(planned);
+        }
     }
     Ok(ClonePlan { issues, warnings })
+}
+
+/// Refuses the clone of the original when Jira would refuse it for its issue
+/// type or its parent, saying how to change either.
+async fn check_clone(
+    client: &AtlassianClient,
+    types: &[JiraIssueType],
+    planned: &PlannedIssue,
+) -> Result<()> {
+    let PlannedIssue {
+        original,
+        create,
+        fields,
+        ..
+    } = planned;
+    let child = find_issue_type(types, &create.project, &create.issue_type).with_context(|| {
+        format!(
+            "Failed to clone {original}: give the clone a type the project has with `--type` \
+             (MCP: `issue_type`)"
+        )
+    })?;
+    let parent = fields.get("parent");
+    check_new_issue(client, types, &create.project, &create.issue_type, parent)
+        .await
+        .with_context(|| {
+            // The parent the clone copies, rather than one it was given.
+            let copied = create.parent.as_deref().filter(|copied| {
+                parent
+                    .and_then(|value| value.get("key"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(*copied)
+            });
+            match copied {
+                Some(copied) if child.subtask => format!(
+                "Failed to clone {original}, whose parent {copied} the clone keeps: give another \
+                 with `--set-field parent=<KEY>` (MCP: `custom_fields`)"
+            ),
+                Some(copied) => format!(
+                    "Failed to clone {original}, whose parent {copied} the clone keeps: remove it \
+                 with `--set-field parent=` (MCP: `custom_fields` {{\"parent\": null}}), or give \
+                 another"
+                ),
+                None => format!("Failed to clone {original}"),
+            }
+        })
+}
+
+/// The clone of the original as the parent of its sub-tasks' clones, of which
+/// there are `count`. Refuses a clone that could not have them, so that none is
+/// left without them.
+fn parent_of_subtask_clones(
+    types: &[JiraIssueType],
+    top: &PlannedIssue,
+    count: usize,
+) -> Result<ParentIssue> {
+    let create = &top.create;
+    let issue_type = find_issue_type(types, &create.project, &create.issue_type)?;
+    let original = &top.original;
+    if !holds_subtasks(issue_type) {
+        anyhow::bail!(
+            "the {count} sub-task(s) of {original} cannot be cloned under a clone that is a {}: \
+             clone it as a standard issue type with `--type` (MCP: `issue_type`), or without \
+             `--with-subtasks` (MCP: `with_subtasks`)",
+            issue_type.name
+        );
+    }
+    Ok(ParentIssue {
+        name: format!("the clone of {original}"),
+        project: create.project.clone(),
+        issue_type: issue_type.name.clone(),
+        subtask: issue_type.subtask,
+        level: issue_type.hierarchy_level,
+    })
+}
+
+/// Refuses a sub-task's clone that Jira would refuse under `parent`, the clone
+/// of the original.
+fn check_subtask_clone(
+    types: &[JiraIssueType],
+    planned: &PlannedIssue,
+    parent: &ParentIssue,
+) -> Result<()> {
+    let create = &planned.create;
+    let child = find_issue_type(types, &create.project, &create.issue_type)?;
+    if planned.fields.contains_key("parent") {
+        return check_under(child, &create.project, parent);
+    }
+    if child.subtask {
+        anyhow::bail!(
+            "the create screen of {} {} has no parent field, so the clone cannot be put under {}",
+            create.project,
+            child.name,
+            parent.name
+        );
+    }
+    Ok(())
 }
 
 /// What stands in a dry run for the key of the clone of `key`, not yet made.
@@ -975,6 +1091,7 @@ mod tests {
     use crate::atlassian::interrupt::test_support::{cancelled, CancelOnRequest};
     use crate::atlassian::jira_deployment::ServerDcUnsupported;
     use crate::atlassian::jira_types::JiraCustomField;
+    use crate::test_support::mount_issue_place;
     use serde_json::{json, Value};
     use tokio_util::sync::CancellationToken;
     use wiremock::matchers::{body_partial_json, method, path, query_param};
@@ -1602,6 +1719,7 @@ mod tests {
         )
         .await;
         mount_screens(&server, "PROJ", &[("Task", "10001", task_screen())]).await;
+        mount_issue_place(&server, "PROJ-9", "Epic").await;
         let client = client(&server);
         let options = CloneOptions {
             issue_type: Some("Task".to_string()),
@@ -2162,7 +2280,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_subtask_screen_without_a_parent_is_reported() {
+    async fn a_subtask_screen_without_a_parent_stops_the_clone() {
         let server = MockServer::start().await;
         mount_original(&server).await;
         let mut screen = subtask_screen();
@@ -2177,10 +2295,6 @@ mod tests {
         )
         .await;
         crate::test_support::mount_project_priorities(&server, "OTHER", &["Medium"]).await;
-        mount_create(&server, "CLONE - Original", "OTHER-10").await;
-        mount_create(&server, "Sub", "OTHER-11").await;
-        mount_links(&server, 201).await;
-        let client = client(&server);
         let options = CloneOptions {
             project: Some("OTHER".to_string()),
             with_subtasks: true,
@@ -2188,21 +2302,234 @@ mod tests {
             ..CloneOptions::default()
         };
 
-        let plan = plan_clone(&client, "PROJ-1", &options).await.unwrap();
-        assert!(
-            plan.warnings
-                .iter()
-                .any(|w| w.starts_with("PROJ-2: `parent` is not set")),
-            "{:?}",
-            plan.warnings
-        );
-        run_clone(&client, plan).await.unwrap();
+        let err = plan_clone(&client(&server), "PROJ-1", &options)
+            .await
+            .unwrap_err();
 
-        let creates = json_bodies(&server, "POST", "/rest/api/3/issue").await;
-        assert!(
-            creates[1]["fields"].get("parent").is_none(),
-            "{}",
-            creates[1]
+        assert_eq!(
+            format!("{err:#}"),
+            "Failed to clone PROJ-2: the create screen of OTHER Sub-task has no parent field, so \
+             the clone cannot be put under the clone of PROJ-1"
+        );
+        assert!(requests(&server, "POST", "/rest/api/3/issue")
+            .await
+            .is_empty());
+    }
+
+    /// The screens of the hierarchy mocks' types in `project`, each a Task's.
+    async fn mount_hierarchy_screens(server: &MockServer, project: &str) {
+        crate::test_support::mount_issue_types(server, project).await;
+        let fields: Vec<Value> = subtask_screen()
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(id, field)| {
+                let mut field = field.clone();
+                field["fieldId"] = json!(id);
+                field
+            })
+            .collect();
+        for id in 1..=crate::test_support::HIERARCHY_TYPES.len() {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/rest/api/3/issue/createmeta/{project}/issuetypes/{id}"
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "startAt": 0, "maxResults": 100, "total": fields.len(), "fields": fields
+                })))
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// A Task `PROJ-1` with the sub-task `PROJ-2`, and their sites' mocks.
+    async fn mount_task_with_subtask(server: &MockServer) {
+        mount_issue(
+            server,
+            "PROJ-1",
+            json!({
+                "summary": "Top",
+                "issuetype": {"name": "Task"},
+                "subtasks": [{"key": "PROJ-2"}]
+            }),
+            json!({}),
+        )
+        .await;
+        mount_issue(
+            server,
+            "PROJ-2",
+            json!({
+                "summary": "Sub",
+                "issuetype": {"name": "Sub-task"},
+                "parent": {"key": "PROJ-1"}
+            }),
+            json!({}),
+        )
+        .await;
+        mount_hierarchy_screens(server, "PROJ").await;
+        mount_hierarchy_screens(server, "OTHER").await;
+        mount_issue_place(server, "PROJ-1", "Task").await;
+        mount_issue_place(server, "PROJ-3", "Task").await;
+        mount_issue_place(server, "PROJ-4", "Epic").await;
+    }
+
+    fn clone_as(issue_type: Option<&str>, parent: Option<&str>) -> CloneOptions {
+        CloneOptions {
+            issue_type: issue_type.map(str::to_string),
+            set_fields: parent
+                .map(|parent| ("parent".to_string(), parent.into()))
+                .into_iter()
+                .collect(),
+            ..CloneOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clone_that_cannot_hold_subtasks_is_refused_before_anything_is_created() {
+        // Issue #657.
+        let server = MockServer::start().await;
+        mount_task_with_subtask(&server).await;
+        let client = client(&server);
+
+        for (issue_type, parent) in [("Sub-task", Some("PROJ-3")), ("Epic", None)] {
+            let options = CloneOptions {
+                with_subtasks: true,
+                ..clone_as(Some(issue_type), parent)
+            };
+            let err = plan_clone(&client, "PROJ-1", &options).await.unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "the 1 sub-task(s) of PROJ-1 cannot be cloned under a clone that is a \
+                     {issue_type}: clone it as a standard issue type with `--type` (MCP: \
+                     `issue_type`), or without `--with-subtasks` (MCP: `with_subtasks`)"
+                )
+            );
+        }
+        // Without its sub-tasks it can be a sub-task of another issue.
+        plan_clone(
+            &client,
+            "PROJ-1",
+            &clone_as(Some("Sub-task"), Some("PROJ-3")),
+        )
+        .await
+        .unwrap();
+        assert!(requests(&server, "POST", "/rest/api/3/issue")
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_clone_jira_refuses_for_its_type_or_parent_says_how_to_change_it() {
+        // Issue #657.
+        let server = MockServer::start().await;
+        mount_task_with_subtask(&server).await;
+        let client = client(&server);
+        let into_other = |options: CloneOptions| CloneOptions {
+            project: Some("OTHER".to_string()),
+            ..options
+        };
+
+        for (key, options, wanted) in [
+            // A sub-task cloned as a task keeps its parent, a task.
+            (
+                "PROJ-2",
+                clone_as(Some("Task"), None),
+                vec![
+                    "Failed to clone PROJ-2, whose parent PROJ-1 the clone keeps: remove it with \
+                     `--set-field parent=` (MCP: `custom_fields` {\"parent\": null})",
+                    "PROJ-1 cannot be the parent of a Task",
+                ],
+            ),
+            // As a sub-task it would keep an epic.
+            (
+                "PROJ-5",
+                clone_as(Some("Sub-task"), None),
+                vec![
+                    "whose parent PROJ-4 the clone keeps: give another with \
+                     `--set-field parent=<KEY>`",
+                    "PROJ-4 cannot be the parent of a Sub-task",
+                ],
+            ),
+            // A parent it was given is not called the copied one.
+            (
+                "PROJ-2",
+                clone_as(None, Some("PROJ-4")),
+                vec!["Failed to clone PROJ-2: PROJ-4 cannot be the parent of a Sub-task"],
+            ),
+            // A sub-task in another project has no parent.
+            (
+                "PROJ-2",
+                into_other(clone_as(None, None)),
+                vec!["Failed to clone PROJ-2: Sub-task is a sub-task type, and a new Sub-task needs a parent"],
+            ),
+            // Its parent cannot be in another project.
+            (
+                "PROJ-2",
+                into_other(clone_as(None, Some("PROJ-3"))),
+                vec!["a sub-task is in its parent's project, which is PROJ"],
+            ),
+        ] {
+            if key == "PROJ-5" {
+                mount_issue(
+                    &server,
+                    "PROJ-5",
+                    json!({
+                        "summary": "Story",
+                        "issuetype": {"name": "Story"},
+                        "parent": {"key": "PROJ-4"}
+                    }),
+                    json!({}),
+                )
+                .await;
+            }
+            let err = plan_clone(&client, key, &options).await.unwrap_err();
+            let err = format!("{err:#}");
+            for part in wanted {
+                assert!(err.contains(part), "{key}: {err}");
+            }
+        }
+        assert!(requests(&server, "POST", "/rest/api/3/issue")
+            .await
+            .is_empty());
+
+        // With the parent removed, the sub-task can be cloned as a task.
+        plan_clone(&client, "PROJ-2", &clone_as(Some("Task"), Some("")))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_clone_into_a_project_without_its_type_is_refused() {
+        // Issue #657: a lone sub-task, whose create screen is not otherwise
+        // read.
+        let server = MockServer::start().await;
+        mount_issue(
+            &server,
+            "PROJ-2",
+            json!({
+                "summary": "Sub",
+                "issuetype": {"name": "Subtask"},
+                "parent": {"key": "PROJ-1"}
+            }),
+            json!({}),
+        )
+        .await;
+        mount_hierarchy_screens(&server, "OTHER").await;
+        let options = CloneOptions {
+            project: Some("OTHER".to_string()),
+            ..CloneOptions::default()
+        };
+
+        let err = plan_clone(&client(&server), "PROJ-2", &options)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "Failed to clone PROJ-2: give the clone a type the project has with `--type` (MCP: \
+             `issue_type`): Issue type \"Subtask\" not found in project OTHER; the issue types you \
+             may create there are: Epic, Task, Story, Sub-task"
         );
     }
 
@@ -2233,6 +2560,7 @@ mod tests {
         )
         .await;
         mount_screens(&server, "proj", &[("Task", "10001", task_screen())]).await;
+        mount_issue_place(&server, "PROJ-9", "Epic").await;
         let client = client(&server);
         let options = CloneOptions {
             project: Some("proj".to_string()),

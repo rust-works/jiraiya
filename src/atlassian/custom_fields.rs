@@ -18,6 +18,7 @@ use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDoc
 use crate::atlassian::document::{keep_scalars_as_written, CustomFieldSection};
 use crate::atlassian::jira_bulk::BulkFieldOption;
 use crate::atlassian::jira_bulk_edit::{pick_option, pick_option_by_name};
+use crate::atlassian::jira_hierarchy::check_parent_text;
 use crate::atlassian::jira_label::check_label;
 use crate::atlassian::jira_types::{EditMeta, EditMetaField};
 
@@ -62,8 +63,13 @@ pub fn resolve_custom_fields(
             continue;
         }
         let payload = scalar_to_api_value(value, field, &id).with_context(|| {
+            let kind = if id.starts_with("customfield_") {
+                "custom field"
+            } else {
+                "field"
+            };
             format!(
-                "Failed to convert custom field '{}' ({}) to API value",
+                "Failed to convert {kind} '{}' ({}) to API value",
                 field.name, id
             )
         })?;
@@ -466,11 +472,15 @@ fn scalar_to_api_value(
         }
         ("issuelink", _) => match value {
             _ if clears(value) => Ok(serde_json::Value::Null),
-            serde_norway::Value::String(s) => match flow_collection(s) {
+            serde_norway::Value::String(s) => {
                 // A pre-shaped payload written as text.
-                Some(serde_norway::Value::Mapping(mapping)) => issue_reference(&mapping, field),
-                _ => Ok(serde_json::json!({ "key": s })),
-            },
+                if let Some(serde_norway::Value::Mapping(mapping)) = flow_collection(s) {
+                    issue_reference(&mapping, field)
+                } else {
+                    check_issue_text(field, s)?;
+                    Ok(serde_json::json!({ "key": s }))
+                }
+            }
             serde_norway::Value::Mapping(mapping) => issue_reference(mapping, field),
             _ => Err(anyhow!(
                 "expected an issue key string (e.g. 'PROJ-123') for issue-link field '{}'",
@@ -495,6 +505,13 @@ fn scalar_to_api_value(
             }
             _ => yaml_to_json(value),
         },
+        ("issuetype", _) => Err(anyhow!(
+            "'{}' cannot be set as a field. For a new issue give the type with `--type` (MCP: \
+             `issue_type`); for an existing one change `issue_type:` in a `jira read` document and \
+             write it back, or use `jira move` (MCP: `jira_move`), which also converts between a \
+             sub-task and a standard issue",
+            field.name
+        )),
         ("user", _) => Err(anyhow!(
             "Unsupported field type 'user' for '{}'; only user-valued custom fields can be set \
              this way. Set the assignee or reporter with `--assignee` or `--reporter` (MCP: \
@@ -864,6 +881,7 @@ fn issue_reference(
 ) -> Result<serde_json::Value> {
     let text = |name: &str| mapping_text(mapping, name, &field.name);
     if let Some(key) = text("key")? {
+        check_issue_text(field, &key)?;
         return Ok(serde_json::json!({ "key": key }));
     }
     match text("id")? {
@@ -874,6 +892,14 @@ fn issue_reference(
             field.name
         )),
     }
+}
+
+/// Refuses a URL for the parent. Jira takes an issue key there.
+fn check_issue_text(field: &EditMetaField, text: &str) -> Result<()> {
+    if field.schema.system.as_deref() == Some("parent") || field.name == "Parent" {
+        check_parent_text(text)?;
+    }
+    Ok(())
 }
 
 /// Reads a list field's value: a YAML sequence element by element, text
@@ -1381,6 +1407,48 @@ mod tests {
             },
         );
         EditMeta { fields }
+    }
+
+    // ── the issue type and the parent (issues #654 and #657) ──
+
+    #[test]
+    fn an_issue_type_given_as_a_field_says_how_to_set_it() {
+        let meta = meta(&[("issuetype", "Issue Type", "issuetype", None)]);
+        let scalars = BTreeMap::from([("Issue Type".to_string(), "Task".into())]);
+        let err = format!(
+            "{:#}",
+            resolve_custom_fields(&scalars, &[], &meta).unwrap_err()
+        );
+        assert!(
+            err.starts_with("Failed to convert field 'Issue Type' (issuetype) to API value"),
+            "{err}"
+        );
+        assert!(err.contains("jira move"), "{err}");
+    }
+
+    #[test]
+    fn a_parent_url_is_refused_in_each_shape() {
+        let meta = meta_with_schema(
+            "parent",
+            "Parent",
+            EditMetaSchema {
+                kind: "issuelink".to_string(),
+                system: Some("parent".to_string()),
+                ..EditMetaSchema::default()
+            },
+        );
+        let url = "https://example.atlassian.net/browse/PROJ-1";
+        for value in [url.to_string(), format!("{{key: \"{url}\"}}")] {
+            let scalars = BTreeMap::from([("parent".to_string(), value.as_str().into())]);
+            let err = format!(
+                "{:#}",
+                resolve_custom_fields(&scalars, &[], &meta).unwrap_err()
+            );
+            assert!(
+                err.contains("`parent` takes an issue key, not a URL"),
+                "{value}: {err}"
+            );
+        }
     }
 
     // ── accepts_document_value ────────────────────────────────

@@ -57,6 +57,7 @@ pub mod jira_clone;
 pub mod jira_deployment;
 pub mod jira_filter;
 pub mod jira_filter_share;
+pub mod jira_hierarchy;
 pub mod jira_label;
 pub mod jira_notify;
 pub mod jira_types;

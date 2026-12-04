@@ -12,6 +12,7 @@ use crate::atlassian::custom_fields::{
     parse_set_field, resolve_custom_fields,
 };
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_hierarchy::check_explicit_parent;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
 use crate::atlassian::jira_write::{plan_document_fields, DescriptionEffect, JiraDocument};
 use crate::cli::atlassian::format::ContentFormat;
@@ -383,6 +384,8 @@ impl WriteCommand {
             resolve_custom_fields(scalars, &[], meta).map_err(on_edit_screen)?
         };
 
+        check_explicit_parent(&self.key, &resolved, editmeta.as_ref())?;
+
         // Layer typed user-field knobs on top, rejecting collisions with
         // anything already resolved into the same JIRA field id.
         apply_user_field_overrides(
@@ -618,6 +621,39 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(fields["customfield_10001"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_refuses_a_parent_the_write_could_not_send() {
+        // Issue #654: a sub-task cannot lose its parent, and a parent is a key.
+        for (field, wanted) in [
+            ("parent=", "`parent` is required on PROJ-1's edit screen"),
+            (
+                "parent=https://example.atlassian.net/browse/PROJ-2",
+                "`parent` takes an issue key, not a URL",
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/rest/api/3/issue/PROJ-1/editmeta",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "fields": {"parent": {
+                        "name": "Parent", "required": true,
+                        "schema": {"type": "issuelink", "system": "parent"}
+                    }}}),
+                ))
+                .mount(&server)
+                .await;
+            let mut c = cmd("PROJ-1");
+            c.set_fields = vec![field.to_string()];
+            c.dry_run = true;
+            let client = mock_client(&server.uri());
+            let err = c.execute_with_client(client).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(wanted), "{field}: {err}");
+        }
     }
 
     #[tokio::test]
