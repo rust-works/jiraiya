@@ -4304,7 +4304,8 @@ fn extract_trailing_local_id(text: &str) -> (Cow<'_, str>, Option<String>, Optio
 ///
 /// Earlier versions wrote a hardBreak that ends an item's text as a `\` ahead of
 /// the space before that block, so the text is then given the line break the
-/// `\` stands before.
+/// `\` stands before.  A marker line that starts a block, such as a code fence,
+/// is not text, and is left as it is.
 fn split_trailing_attrs<'a>(text: &'a str, keys: &[&str]) -> (Cow<'a, str>, Option<Attrs>) {
     let trimmed = text.trim_end();
     let Some((brace_pos, attrs)) = trailing_attrs(trimmed, keys) else {
@@ -4312,7 +4313,7 @@ fn split_trailing_attrs<'a>(text: &'a str, keys: &[&str]) -> (Cow<'a, str>, Opti
     };
     let head = &trimmed[..brace_pos];
     let before = match head.strip_suffix(' ') {
-        Some(before) if ends_in_lone_backslash(before) => {
+        Some(before) if ends_in_lone_backslash(before) && !starts_item_block(before) => {
             report_old_final_hard_break(before);
             Cow::Owned(format!("{before}\n"))
         }
@@ -29277,6 +29278,21 @@ C
         ] {
             assert_eq!(inline_outline(md), (outline.to_string(), 1), "{md:?}");
         }
+    }
+
+    /// A marker line that starts a block is not the text of an item, so a `\`
+    /// there is no hardBreak: a code block's language may end in one.
+    #[test]
+    fn a_code_block_in_an_item_keeps_a_language_ending_in_a_backslash() {
+        let code = AdfNode::code_block(Some("x\\"), "y");
+        let mut item = AdfNode::list_item(vec![code]);
+        item.attrs = Some(serde_json::json!({"localId": "i"}));
+        let mut doc = AdfDocument::new();
+        doc.content = vec![AdfNode::bullet_list(vec![item])];
+        let md = adf_to_markdown(&doc).unwrap();
+        let (back, warned) = warnings::collect_sync(|| markdown_to_adf(&md));
+        assert_eq!(back.unwrap(), doc, "{md:?}");
+        assert_eq!(warned, Vec::<String>::new(), "{md:?}");
     }
 
     #[test]
