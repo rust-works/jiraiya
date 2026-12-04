@@ -323,10 +323,10 @@ impl NotifySent {
 /// Block and inline structure (paragraphs, headings, lists, quotes, code,
 /// tables, rules, line breaks) and the common marks become their HTML
 /// elements. A node with no HTML form is rendered through its text and its
-/// children, so what was written is kept even where its form is lost (media,
-/// which an email cannot show, is left out). All text and attributes are
-/// escaped, and a link
-/// keeps its target only when it is `http`, `https` or `mailto`.
+/// children, so what was written is kept even where its form is lost. Media,
+/// which an email cannot show, is left out, but for an image given by URL,
+/// which is linked. All text and attributes are escaped, and a link keeps its
+/// target only when it is `http`, `https` or `mailto`.
 #[must_use]
 pub fn adf_to_html(doc: &AdfDocument) -> String {
     let mut out = String::new();
@@ -342,7 +342,8 @@ pub fn adf_to_html(doc: &AdfDocument) -> String {
 /// task boxes, quotes their `>`, and table cells are separated by `|`. A
 /// mention, emoji, status, date or card is its text or URL, and a link to an
 /// `http`, `https` or `mailto` URL is followed by it. Other formatting is
-/// left out, and so is media, which an email cannot show.
+/// left out, and so is media, which an email cannot show, but for the URL of
+/// an image given by one.
 #[must_use]
 pub fn adf_to_text(doc: &AdfDocument) -> String {
     blocks_text(&doc.content, "\n\n")
@@ -424,6 +425,11 @@ fn block_text(node: &AdfNode) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         "blockCard" | "embedCard" => card_url(node).unwrap_or_default().to_string(),
+        "media" => match external_media(node) {
+            Some((url, Some(alt))) => format!("{alt} ({url})"),
+            Some((url, None)) => url.to_string(),
+            None => String::new(),
+        },
         _ if is_inline(node) => inline_text(std::slice::from_ref(node)),
         _ => {
             let title = attr(node, "title").unwrap_or_default();
@@ -553,6 +559,14 @@ fn card_url(node: &AdfNode) -> Option<&str> {
     attr(node, "url").or_else(data_url)
 }
 
+/// The URL, and the alternative text if any, of media that is an image given
+/// by a URL an email keeps.
+fn external_media(node: &AdfNode) -> Option<(&str, Option<&str>)> {
+    let url = attr(node, "url")
+        .filter(|url| attr(node, "type") == Some("external") && is_sendable_link(url))?;
+    Some((url, attr(node, "alt").filter(|alt| !alt.is_empty())))
+}
+
 /// A string attribute of `node`.
 fn attr<'a>(node: &'a AdfNode, name: &str) -> Option<&'a str> {
     node.attrs.as_ref()?.get(name)?.as_str()
@@ -655,6 +669,13 @@ fn render_node(node: &AdfNode, out: &mut String) {
         "inlineCard" | "blockCard" | "embedCard" => {
             if let Some(url) = card_url(node) {
                 push_link(url, &escape(url), out);
+            }
+        }
+        "media" => {
+            if let Some((url, alt)) = external_media(node) {
+                out.push_str("<p>");
+                push_link(url, &escape(alt.unwrap_or(url)), out);
+                out.push_str("</p>");
             }
         }
         _ => {
@@ -953,6 +974,21 @@ mod tests {
         assert_eq!(text("a\n\n---\n\nb"), "a\n\n---\n\nb");
         assert_eq!(text("a  \nb"), "a\nb");
         assert_eq!(text("| h | i |\n|---|---|\n| c | d |"), "h | i\nc | d");
+    }
+
+    #[test]
+    fn an_image_given_by_url_is_linked() {
+        let url = "https://example.com/c.png";
+        assert_eq!(text(&format!("![chart]({url})")), format!("chart ({url})"));
+        assert_eq!(text(&format!("![]({url})")), url);
+        assert_eq!(
+            html(&format!("![chart]({url})")),
+            format!("<p><a href=\"{url}\">chart</a></p>")
+        );
+        assert_eq!(
+            html(&format!("![]({url})")),
+            format!("<p><a href=\"{url}\">{url}</a></p>")
+        );
     }
 
     #[test]
