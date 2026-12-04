@@ -1124,8 +1124,9 @@ The CLI's `confluence attachment upload` and `update` behave the same way.
 
 These behave as the CLI does:
 
-- `confluence_label_add` returns the labels as Confluence stores them
-  (lowercased). Before sending anything it refuses a name with a space or a
+- `confluence_label_add` returns the labels it added as `labels`, as Confluence
+  stores them (lowercased), and any the content already had as
+  `already_present`. Before sending anything it refuses a name with a space or a
   comma, which Confluence would split into several labels, with a character
   Confluence does not allow in a label (`! # & ( ) * . : ; < > ? @ [ ] ^`, NUL,
   or whitespace such as a tab), or longer than the 255 characters Confluence

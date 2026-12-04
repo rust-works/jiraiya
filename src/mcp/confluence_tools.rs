@@ -1387,12 +1387,15 @@ struct MutationResult<'a> {
     labels: &'a [String],
 }
 
-/// YAML response of the `confluence_label_add` tool, whose `labels` are the
-/// ones it added.
+/// YAML response of the `confluence_label_add` tool.
 #[derive(Debug, Serialize)]
 struct LabelAddResult<'a> {
-    #[serde(flatten)]
-    result: MutationResult<'a>,
+    ok: bool,
+    message: String,
+    /// Page or blog post ID the labels were added to.
+    id: &'a str,
+    /// Labels added; empty when the content had them all.
+    labels: &'a [String],
     /// Labels the content already had, so were not added.
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     already_present: &'a [String],
@@ -2189,12 +2192,10 @@ pub async fn add_labels_result(
         message.push_str(&format!(" Already on it: {}.", present.join(", ")));
     }
     to_yaml(&LabelAddResult {
-        result: MutationResult {
-            ok: true,
-            message,
-            id,
-            labels: added,
-        },
+        ok: true,
+        message,
+        id,
+        labels: added,
         already_present: present,
     })
 }
@@ -17902,6 +17903,10 @@ mod tests {
             yaml.contains("Added no labels to blog post 777. Already on it: news."),
             "{yaml}"
         );
+        // `labels` is there when nothing was added.
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(parsed["labels"].as_sequence().map(Vec::len), Some(0));
+        assert_eq!(parsed["already_present"][0].as_str(), Some("news"));
         let yaml = remove_labels_result(&api, page, "777", &labels, true, false)
             .await
             .unwrap();
