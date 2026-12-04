@@ -763,21 +763,22 @@ impl OpenEmphasis {
                 continue;
             }
             let end = at + bytes[at..].iter().take_while(|&&b| b == ch).count();
+            let flank = |c: Option<char>| c.map_or(Flank::Space, char_flank);
+            let before = flank(url[..at].chars().next_back());
+            let after = flank(text[start + end..].chars().next());
             let needed = match ch {
-                b'~' => matches!(end - at, 2 | 4).then_some(2),
+                // Only the tildes that make a run ([`push_tilde_runs`]).
+                b'~' => (end - at == 2 || (end - at == 4 && tildes_can_part(before, after)))
+                    .then_some(2),
                 _ if end == bytes.len() => Some(1),
                 b'*' if end - at >= 2 => Some(2),
                 _ => None,
             };
             let kind = delimiter_index(ch);
-            if needed.is_some_and(|needed| self.open[kind] >= needed) {
-                let flank = |c: Option<char>| c.map_or(Flank::Space, char_flank);
-                let before = flank(url[..at].chars().next_back());
-                let after = flank(text[start + end..].chars().next());
-                if can_open_close(ch, before, after).1 {
-                    let cut = url[..at].trim_end_matches(['.', ',', ';', '!', '?']);
-                    return Some((kind, cut));
-                }
+            let open = needed.is_some_and(|needed| self.open[kind] >= needed);
+            if open && can_open_close(ch, before, after).1 {
+                let cut = url[..at].trim_end_matches(['.', ',', ';', '!', '?']);
+                return Some((kind, cut));
             }
             at = end;
         }
@@ -1067,6 +1068,12 @@ mod tests {
             ),
             // With nothing open, or where the run cannot close, it is whole.
             ("https://x.com/~~", r#""inlineCard"[]"#),
+            // Four tildes with a space or nothing after them make no run.
+            (
+                "~~see https://x.com/~~~~ y",
+                r#""~~see "[] "inlineCard"[] " y"[]"#,
+            ),
+            ("~~https://x.com/a~~~~", r#""~~"[] "inlineCard"[]"#),
             ("~~a https://x.com/~~b", r#""~~a "[] "inlineCard"[]"#),
         ]);
     }
