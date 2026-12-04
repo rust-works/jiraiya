@@ -40,6 +40,8 @@ fn jiraiya_logging_to(log: &std::path::Path) -> std::process::Command {
 /// (rust-works/jiraiya#604): the settings it reads are those under `HOME`, on
 /// Windows too, so pointing `HOME` elsewhere does keep it from the
 /// developer's.
+// Not in a Windows release build, which does not read the planted `HOME`.
+#[cfg(any(unix, debug_assertions))]
 #[test]
 fn binary_reads_the_settings_under_its_home() {
     let home = TempDir::new().unwrap();

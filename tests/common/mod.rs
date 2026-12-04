@@ -19,9 +19,11 @@ use std::sync::Once;
 use std::time::Duration;
 
 /// A home directory that holds nothing, so that no settings are found in it.
-/// Nothing creates it: a test that writes under `HOME` sets one of its own.
+/// Nothing creates it: a test that writes under `HOME` sets one of its own. It
+/// is under the build directory, where nobody else can put settings in it, as
+/// they could in a shared temporary directory.
 pub fn no_home() -> PathBuf {
-    std::env::temp_dir().join(format!("jiraiya-test-no-home-{}", std::process::id()))
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("no-home-{}", std::process::id()))
 }
 
 /// Variables that choose credentials, a site or tools. They are removed
