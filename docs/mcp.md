@@ -1297,7 +1297,7 @@ where that call would fail before writing. These read from the site:
 | `jira_assign`                   | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                                                                    |
 | `jira_move`                     | the issues `keys` names, or `jql` matches; the project's issue types; for mappings, the issues' statuses and the project's statuses or create screens; the sub-tasks; for a dry run, the parent (and projects)    |
 | `jira_bulk_transition`          | the issues `keys` names, or `jql` matches; the transitions available to the issues                                                                                                                                |
-| `jira_bulk_edit`                | the issues `keys` names, or `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names                                                  |
+| `jira_bulk_edit`                | the issues `keys` names, or `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names; the versions the issues hold, to warn           |
 | `jira_link_parent`              | the issue and the new parent (and both projects, for another project's epic); with `remove`, the issue alone                                                                                                      |
 | `jira_link_remove`              | the link, to name it                                                                                                                                                                                              |
 | `jira_link_remote_delete`       | the remote link, to name it                                                                                                                                                                                       |
@@ -1516,7 +1516,9 @@ them, are of the issues so named.
   `remove_fields` work on labels, components and versions. Priorities, issue
   types, select options, components and versions are named or given by ID. An
   archived version given for Fix versions or Affects versions is refused, since
-  Jira refuses to set or add one, and removes none (see the
+  Jira refuses to set or add one, and removes none. A call that sets, clears or
+  removes either field reads those fields of the issues, in a dry run too, and
+  warns in its result of each archived version they would keep (see the
   [user guide](user-guide.md#moving-issues-and-bulk-changes)).
   Rich-text fields take JFM. The names are resolved against
   `jira_bulk_fields`, which lists the fields, their IDs and the `options` they

@@ -22,6 +22,7 @@ use crate::atlassian::jira_bulk::{
 };
 use crate::atlassian::jira_bulk_edit::{parse_field_edits, resolve_field_edits};
 use crate::atlassian::jira_marks::check_documents;
+use crate::atlassian::jira_named_ids::warn_of_bulk_kept_versions;
 use crate::cli::atlassian::format::{
     write_listing, write_scalar_jsonl, Cell, Column, JsonlSerialize, Listing, OutputFormat, Table,
 };
@@ -52,8 +53,13 @@ pub enum BulkSubcommands {
     ///
     /// Name the fields with `--set-field`, `--add-field` and `--remove-field`, or
     /// pass the API's `editedFieldsInput` object as `--edits FILE` (JSON or YAML);
-    /// `jira bulk fields` lists the fields, their IDs and options. For example,
-    /// to add a label with `--edits`:
+    /// `jira bulk fields` lists the fields, their IDs and options.
+    ///
+    /// Jira keeps an archived version in Fix versions or Affects versions when an
+    /// edit sets, clears or removes it. Such an edit reads the selected issues,
+    /// in a dry run too, and warns of each archived version they would keep.
+    ///
+    /// For example, to add a label with `--edits`:
     ///
     /// `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`
     Edit(EditCommand),
@@ -649,6 +655,7 @@ impl EditCommand {
             let (edits, actions) = resolve_field_edits(client, &keys, &field_edits).await?;
             (keys, edits, actions)
         };
+        warn_of_bulk_kept_versions(client, &keys, &edits, &actions).await;
         let submission = Submission {
             operation: BulkOperation::Edit,
             summary: format!(
@@ -3135,5 +3142,51 @@ pub(crate) mod tests {
         .execute()
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn edit_warns_of_the_archived_version_the_issues_keep() {
+        // Issue #754: in the dry run and the real run, from the flags and
+        // from `--edits`.
+        let server = MockServer::start().await;
+        crate::test_support::mount_bulk_archived_holder(&server).await;
+        mount_task(&server, "fields", "COMPLETE").await;
+        let client = mock_client(&server.uri());
+        let edits = serde_json::json!({"multipleVersionPickerFields": [
+            {"fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": "REMOVE_ALL"}
+        ]})
+        .to_string();
+
+        for dry_run in [true, false] {
+            for text in [None, Some(edits.as_str())] {
+                let write = BulkWriteArgs {
+                    dry_run,
+                    ..forced()
+                };
+                let mut cmd = set_field_cmd(&["Fix versions="], &[], write);
+                cmd.selection = selection(&["P-1"]);
+                if text.is_some() {
+                    cmd.set_fields = Vec::new();
+                    cmd.edits = Some("-".to_string());
+                }
+
+                let ((result, out), warned) =
+                    crate::atlassian::warnings::collect(run_out(async |r, w| {
+                        cmd.run_with_io(&client, text, FAST, r, w).await
+                    }))
+                    .await;
+
+                result.unwrap();
+                let sent = out.contains("Submitted bulk edit task 77.");
+                assert_eq!(sent, !dry_run, "{out}");
+                assert_eq!(warned.len(), 1, "{warned:?}");
+                assert!(
+                    warned[0].starts_with(
+                        "Fix versions keeps the archived version \"0.9\" (ID 10) on 1 issue (P-1)"
+                    ),
+                    "{warned:?}"
+                );
+            }
+        }
     }
 }

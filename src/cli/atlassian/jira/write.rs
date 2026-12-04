@@ -9,14 +9,13 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::custom_fields::{
     apply_user_field_overrides, check_user_overrides, on_edit_screen, parse_set_fields,
-    resolve_custom_fields,
 };
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_hierarchy::{
     check_changed_parent, check_explicit_parent, check_parent_input,
 };
 use crate::atlassian::jira_marks::check_marks;
-use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
+use crate::atlassian::jira_named_ids::{check_unlisted_ids, resolve_naming_held, WriteTarget};
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
 use crate::atlassian::jira_write::{
     compare_description_field, plan_document_fields, DescriptionEffect, JiraDocument,
@@ -84,8 +83,9 @@ pub struct WriteCommand {
     /// field), never a display name. A version picker takes a version's
     /// name or ID, and a components or versions list one for each value
     /// (sent as `{"id": ...}`); a name its edit screen does not list is
-    /// refused, as is an unlisted numeric ID the project does not have, and
-    /// an archived version added to Fix versions or Affects versions (Jira
+    /// refused, unless it is an archived version the issue holds in Fix
+    /// versions or Affects versions. So is an unlisted numeric ID the project
+    /// does not have, and an archived version added to either field (Jira
     /// keeps one the list leaves out, which is warned of). An empty VALUE
     /// clears the field. Overrides values
     /// from the frontmatter `custom_fields:` map for the same name. Setting
@@ -406,7 +406,9 @@ impl WriteCommand {
             std::collections::BTreeMap::new()
         } else {
             let meta = editmeta.insert(client.get_editmeta(&self.key).await?);
-            let fields = resolve_custom_fields(scalars, &[], meta).map_err(on_edit_screen)?;
+            let fields = resolve_naming_held(client, &self.key, scalars, meta)
+                .await
+                .map_err(on_edit_screen)?;
             check_unlisted_ids(client, WriteTarget::Issue(&self.key), meta, &fields).await?;
             fields
         };
@@ -2662,6 +2664,55 @@ mod tests {
                     "{err:#}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_names_an_archived_version_the_issue_holds() {
+        // Issue #754: the edit screen lists no archived version, from
+        // `--set-field` and from a document.
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        crate::test_support::mount_project_values(&server).await;
+        crate::test_support::mount_issue_with_named_lists(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": crate::test_support::named_lists_screen()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {"versions": [{"id": "10"}, {"id": "11"}]}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(
+            &file_path,
+            "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: Original\ncustom_fields:\n  \
+             Affects versions:\n  - '0.9'\n  - '1.0'\n---\n",
+        )
+        .unwrap();
+        let mut set = cmd("PROJ-1");
+        set.no_content = true;
+        set.set_fields = vec!["Affects versions=0.9,1.0".to_string()];
+        let mut document = cmd("PROJ-1");
+        document.file = Some(file_path.to_str().unwrap().to_string());
+
+        for mut command in [set, document] {
+            command.force = true;
+            command
+                .execute_with_client(mock_client(&server.uri()))
+                .await
+                .unwrap();
         }
     }
 }

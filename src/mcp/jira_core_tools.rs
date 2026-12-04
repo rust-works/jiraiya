@@ -46,7 +46,7 @@ use crate::atlassian::jira_hierarchy::{
     check_changed_parent, check_explicit_parent, check_explicit_type, removes_parent,
 };
 use crate::atlassian::jira_marks::{check_field_marks, check_marks};
-use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
+use crate::atlassian::jira_named_ids::{check_unlisted_ids, resolve_naming_held, WriteTarget};
 use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
     JiraVisibilityType,
@@ -359,7 +359,9 @@ pub struct JiraEditParams {
     /// `{"accountId": ...}`; a list of them for a multi-user field; a display
     /// name is refused, never looked up), version pickers a version's name or
     /// ID, and components and versions fields a list of names or IDs (each
-    /// becomes `{"id": ...}`; a name the screen does not list is refused).
+    /// becomes `{"id": ...}`; a name the screen does not list is refused,
+    /// unless it is an archived version the issue holds in Fix versions or
+    /// Affects versions).
     /// Rich-text fields (e.g. Acceptance Criteria) take JFM
     /// markdown (auto-converted to ADF) or a raw ADF document object
     /// (`{"type": "doc", ...}`) which is validated and forwarded as-is.
@@ -1307,7 +1309,9 @@ async fn resolve_on_edit_screen(
     }
     cache.forget_editmeta(key).await;
     let current = cache.editmeta(client, key).await?;
-    let resolved = resolve_custom_fields(scalars, &[], &current).map_err(on_edit_screen)?;
+    let resolved = resolve_naming_held(client, key, scalars, &current)
+        .await
+        .map_err(on_edit_screen)?;
     check_unlisted_ids(client, target, &current, &resolved).await?;
     Ok(resolved)
 }
@@ -11262,5 +11266,40 @@ mod tests {
         assert!(yaml.len() < 5_000, "{}", yaml.len());
         assert_eq!(yaml.matches("[output truncated]").count(), 2, "{yaml}");
         assert!(yaml.contains("links_failed: 1"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn jira_edit_names_an_archived_version_the_issue_holds() {
+        // Issue #754: the edit screen lists no archived version.
+        let server = MockServer::start().await;
+        crate::test_support::mount_project_values(&server).await;
+        crate::test_support::mount_issue_with_named_lists(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": crate::test_support::named_lists_screen()
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {"versions": [{"id": "10"}]}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fields = edit_fields(&[("Affects versions", serde_json::json!(["0.9"]))]);
+
+        run_jira_edit(
+            &mock_client(&server.uri()),
+            &mock_cache(),
+            "PROJ-1",
+            &fields,
+            false,
+        )
+        .await
+        .unwrap();
     }
 }

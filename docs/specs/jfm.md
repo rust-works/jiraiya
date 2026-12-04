@@ -1011,9 +1011,12 @@ creating anything.
 
 #### Archived Versions
 
-Jira's screens list no archived version for Fix versions or Affects versions, so
-one is given by its ID, which a read gives beside the name. What can be done
-with it, as seen on Jira Cloud:
+Jira's screens list no archived version for Fix versions or Affects versions. An
+edit can name one the issue already holds in the field: when the screen refuses a
+value there, the issue is read and the archived versions it holds are looked up
+by name too. Otherwise one is given by its ID, which a read gives beside the name
+(a name made of digits is read as an ID, so give that one as a `{name: ...}`
+mapping). What can be done with it, as seen on Jira Cloud:
 
 | Write                                       | Jira                              | jiraiya, in a dry run too     |
 |---------------------------------------------|-----------------------------------|-------------------------------|
@@ -1030,7 +1033,9 @@ does, the issue is read whenever it sets either field; if it cannot be read, the
 list is sent as written, with a warning. What Jira does with an archived version
 on a transition screen or in a multi-version picker has not been seen: it is
 sent as written, as are the raw `fields` of MCP `jira_write`. A bulk edit
-refuses an archived version for either field, even to remove it.
+refuses an archived version named for either field, even to remove it, and one
+that sets, clears or removes either field warns of the archived versions the
+issues [keep](../user-guide.md#moving-issues-and-bulk-changes).
 
 ### Writing a JIRA Document Back
 
