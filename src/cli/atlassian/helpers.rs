@@ -34,7 +34,7 @@ use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
     plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
-use crate::atlassian::recheck::{check_write_of, reread_for_write};
+use crate::atlassian::recheck::{check_write_of, reread_for_write, Replaced};
 use crate::atlassian::warnings;
 use crate::cli::confirm::ask;
 
@@ -824,9 +824,14 @@ async fn apply_page_edit(
         id,
         OnUnknownMedia::Refuse(Some(media_hint)),
     )?;
-    // The content is read now, as a comment may have been added, or the draft
-    // saved, during the edit.
-    let current = reread_for_write(api, id, plan.base_version).await?;
+    // The content is read now, as a comment may have been added, or a draft
+    // saved, during the edit. What the edit leaves as it was is kept as it is
+    // now, so a draft is compared only in what the edit replaces.
+    let replaced = Replaced {
+        title: plan.title.is_some(),
+        body: !untouched,
+    };
+    let current = reread_for_write(api, original, replaced).await?;
     // A body left as it was is sent as it is now, with the mark of any comment
     // added since, which makes no version.
     if let Some(adf) = current.body_adf.as_ref().filter(|_| untouched) {
@@ -3577,6 +3582,72 @@ mod tests {
                 api.update_body.lock().unwrap().as_ref(),
                 api.content.body_adf.as_ref()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_refuses_to_replace_what_was_saved_to_a_draft_during_the_edit() {
+        // Issue rust-works/jiraiya#663: a draft stays at version 1.
+        const SITE: &str = "https://example.atlassian.net";
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let draft = |title: &str, text: &str| {
+                let mut api =
+                    MockApi::confluence_page(Some(crate::test_support::paragraph_body(text)));
+                api.content.title = title.to_string();
+                api.content.metadata = ContentMetadata::Confluence {
+                    content_type,
+                    space_key: "ENG".to_string(),
+                    status: Some("draft".to_string()),
+                    version: Some(1),
+                    parent_id: None,
+                };
+                api
+            };
+            let original = draft("Test Page", "As read.").content;
+            let shown = content_item_to_document(&original, SITE)
+                .unwrap()
+                .render()
+                .unwrap();
+            let rewritten = replaced(&shown, &[("As read.", "As edited.")]);
+            let renamed = replaced(&shown, &[("title: Test Page", "title: Renamed")]);
+
+            // The body was saved: a new body would replace it.
+            let api = draft("Test Page", "Saved meanwhile.");
+            let err = apply_page_edit("12345", &api, SITE, &original, &rewritten)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(": its body changed since the write was planned"),
+                "{err}"
+            );
+            assert!(!api.was_update_called());
+
+            // A new title alone keeps the body as it is now.
+            apply_page_edit("12345", &api, SITE, &original, &renamed)
+                .await
+                .unwrap();
+            assert_eq!(
+                api.update_body.lock().unwrap().as_ref(),
+                api.content.body_adf.as_ref()
+            );
+
+            // The title was saved: a new title would replace it, and a new
+            // body keeps it.
+            let api = draft("Saved title", "As read.");
+            let err = apply_page_edit("12345", &api, SITE, &original, &renamed)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(": its title (now \"Saved title\") changed since"),
+                "{err}"
+            );
+            assert!(!api.was_update_called());
+            apply_page_edit("12345", &api, SITE, &original, &rewritten)
+                .await
+                .unwrap();
+            assert!(api.was_update_called());
         }
     }
 

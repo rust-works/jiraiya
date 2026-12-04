@@ -121,16 +121,15 @@ pub enum BlogSubcommands {
     ///
     /// Without `--version`, a trashed blog post returns as it was, at its old
     /// version. One whose title another blog post of the space published on
-    /// the same date has taken since is refused: Confluence would restore it,
-    /// leaving two blog posts with that title on that date. With `--version`,
-    /// Confluence makes a new version holding that version's body, keeping the
-    /// current title unless `--restore-title` is given. A version whose body
-    /// lacks the highlight of an open inline comment would detach the comment
-    /// from the text, so it is refused (dry run included) unless
-    /// `--detach-comments` is given; `--force` does not skip this check. A
-    /// `--version` restore of a blog post whose draft in the Confluence editor
-    /// differs from it is refused the same way unless
-    /// `--overwrite-editor-draft` is given.
+    /// the same date has taken since is refused: rename that blog post first,
+    /// or move it to the trash. With `--version`, Confluence makes a new
+    /// version holding that version's body, keeping the current title unless
+    /// `--restore-title` is given. A version whose body lacks the highlight of
+    /// an open inline comment would detach the comment from the text, so it is
+    /// refused (dry run included) unless `--detach-comments` is given;
+    /// `--force` does not skip this check. A `--version` restore of a blog post
+    /// whose draft in the Confluence editor differs from it is refused the same
+    /// way unless `--overwrite-editor-draft` is given.
     Restore(RestoreBlogCommand),
 }
 

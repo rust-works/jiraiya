@@ -439,4 +439,71 @@ mod tests {
             assert_eq!((listings, updates), (1, 1));
         }
     }
+
+    #[tokio::test]
+    async fn a_draft_saved_again_while_the_prompt_waits_is_not_patched_away() {
+        // Issue rust-works/jiraiya#663: a draft stays at version 1.
+        for (content_type, id) in [
+            (ConfluenceContentType::Page, "12345"),
+            (ConfluenceContentType::BlogPost, "777"),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_sectioned_content(&server, content_type, id).await;
+            let draft = |body: &serde_json::Value| {
+                crate::test_support::content_answer(id, "1", ("draft", 1), "Plan", body)
+            };
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/{}/{id}",
+                    content_type.collection()
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_json(draft(&sectioned_body())),
+                )
+                .with_priority(2)
+                .mount(&server)
+                .await;
+            let mut saved = sectioned_body();
+            saved["content"].as_array_mut().unwrap().push(
+                crate::test_support::paragraph_body("Saved meanwhile.")["content"][0].clone(),
+            );
+            let asked = Arc::new(AtomicBool::new(false));
+            crate::test_support::mount_content_changed_once(
+                &server,
+                content_type.collection(),
+                id,
+                draft(&saved),
+                &asked,
+            )
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("section.md");
+            std::fs::write(&file, "Build it.\n").unwrap();
+            let mut cmd = command(id, &file);
+            cmd.args.force = false;
+            let err = cmd
+                .dispatch_asking(
+                    content_type,
+                    || {
+                        let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
+                        Ok((client, server.uri()))
+                    },
+                    || {
+                        asked.store(true, Ordering::SeqCst);
+                        Ok(true)
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(&format!(
+                    "Refusing to write draft {} {id}: its body changed since the write was planned",
+                    content_type.noun()
+                )),
+                "{err}"
+            );
+            assert!(put_bodies(&server).await.is_empty());
+        }
+    }
 }

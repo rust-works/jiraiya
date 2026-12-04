@@ -196,6 +196,7 @@ mod tests {
             version: 2,
             based_on: 1,
             unchecked: None,
+            from_trash: false,
             request: ConfluenceUpdateRequest {
                 id: "12345".to_string(),
                 status: "current".to_string(),

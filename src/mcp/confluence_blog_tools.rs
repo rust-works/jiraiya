@@ -671,8 +671,8 @@ impl JiraiyaServer {
                        blog post (one deleted with `confluence_blog_delete`) as it was, at its \
                        old version; a blog post that is not in the trash is refused, and so is \
                        one whose title another blog post of the space published on the same \
-                       date has taken since (Confluence would restore it, leaving two with that \
-                       title on that date). With `version`, restores that earlier version of a \
+                       date has taken since (rename that blog post first, or move it to the \
+                       trash). With `version`, restores that earlier version of a \
                        published blog post on the server: Confluence makes a new version holding \
                        that version's body exactly, with `message` as its message, keeping the \
                        current title unless `restore_title: true`, which is refused when another \

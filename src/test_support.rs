@@ -632,6 +632,70 @@ pub(crate) async fn mount_page_published_once(
         .await;
 }
 
+/// The v2 read of content `id` of space `space_id`: in `status` at `version`,
+/// titled `title` and holding `body`.
+pub(crate) fn content_answer(
+    id: &str,
+    space_id: &str,
+    (status, version): (&str, u32),
+    title: &str,
+    body: &serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "title": title, "status": status, "spaceId": space_id,
+        "version": {"number": version},
+        "body": {"atlas_doc_format": {"value": body.to_string()}}
+    })
+}
+
+/// Serves content `id` of `collection` as `content` once `changed` is set, in
+/// place of what is already mocked: changed while a command runs
+/// (rust-works/jiraiya#663).
+pub(crate) async fn mount_content_changed_once(
+    server: &wiremock::MockServer,
+    collection: &str,
+    id: &str,
+    content: serde_json::Value,
+    changed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let changed = std::sync::Arc::clone(changed);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(move |_: &wiremock::Request| changed.load(std::sync::atomic::Ordering::SeqCst))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/{collection}/{id}"
+        )))
+        .and(wiremock::matchers::query_param_is_missing("get-draft"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(content))
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+/// Lists `holder` among the content of space `space_id` that holds a title
+/// (`collection` is `pages` or `blogposts`) once `taken` is set: a title taken
+/// while a command runs.
+pub(crate) async fn mount_title_taken_once(
+    server: &wiremock::MockServer,
+    collection: &str,
+    space_id: &str,
+    holder: serde_json::Value,
+    taken: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let taken = std::sync::Arc::clone(taken);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(move |_: &wiremock::Request| taken.load(std::sync::atomic::Ordering::SeqCst))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/spaces/{space_id}/{collection}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "results": [holder] })),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
 /// Serves content `id` of `collection` as it is once `added` is set, in place
 /// of what is already mocked: given inline comment 101 while a command runs.
 /// It keeps its `title`, space and `version`, and `body` gains a paragraph

@@ -94,8 +94,8 @@ pub struct PatchPlan {
     pub matches: Option<usize>,
     /// The edited body, validated.
     pub body: ValidatedAdfDocument,
-    /// The body the edit was made on, as read.
-    read_body: Option<serde_json::Value>,
+    /// The page, blog post or issue the edit was made on, as read.
+    read: ContentItem,
     /// The version of the page or blog post the edit was made on.
     pub base_version: Option<u32>,
     /// The version the write is sent as, for a page or blog post; `None` when
@@ -209,7 +209,7 @@ pub async fn plan_patch(
         target: patched.target,
         matches: patched.matches,
         body,
-        read_body: current.body_adf.clone(),
+        read: current.clone(),
         base_version,
         next_version,
         unchanged,
@@ -233,8 +233,7 @@ pub async fn recheck_patch(
     }
     recheck_write(
         api,
-        &plan.id,
-        plan.base_version,
+        &plan.read,
         &plan.body,
         checks.on_detach,
         checks.on_editor_draft,
@@ -260,7 +259,7 @@ pub async fn send_patch(api: &dyn AtlassianApi, plan: &PatchPlan) -> Result<Opti
     }
     if api.backend_name() == "jira" {
         let now = api.get_content(&plan.id).await?;
-        if !same_body(now.body_adf.as_ref(), plan.read_body.as_ref()) {
+        if !same_body(now.body_adf.as_ref(), plan.read.body_adf.as_ref()) {
             bail!(
                 "The description of {} changed while the edit was being made. Nothing was \
                  written: make the edit again",

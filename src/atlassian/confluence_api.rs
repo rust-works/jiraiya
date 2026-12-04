@@ -271,6 +271,25 @@ fn is_version_conflict(status: u16, body: &str) -> bool {
     status == 409 && body.to_ascii_lowercase().contains("version")
 }
 
+/// What an HTTP 409 to `update`, a restore from the trash, which gives no
+/// reason of its own, is told as (rust-works/jiraiya#664).
+fn trash_restore_refused(update: &PageUpdate) -> String {
+    let (noun, holder) = match update.content_type {
+        ConfluenceContentType::Page => ("page", "another page of the space"),
+        ConfluenceContentType::BlogPost => (
+            "blog post",
+            "another blog post of the space published on the same date",
+        ),
+    };
+    format!(
+        "Confluence refused to restore {noun} {} from the trash (HTTP 409) without saying why, \
+         and nothing was restored. It answers so when the title the {noun} would come back with, \
+         {:?}, is held by {holder}: if so, rename that {noun} or move it to the trash, then \
+         restore again",
+        update.page_id, update.title
+    )
+}
+
 /// Why a title `holder` has in space `space_key` cannot be taken, completing
 /// "the title ...".
 fn held_by(space_key: &str, holder: &PageSummary) -> String {
@@ -3896,6 +3915,7 @@ impl ConfluenceApi {
             version: 1,
             based_on: 1,
             unchecked,
+            from_trash: false,
             request: status_update(id, draft.title, body, 1),
         })
     }
@@ -3913,11 +3933,13 @@ impl ConfluenceApi {
     /// space, for a blog post by another current blog post of the space of
     /// the same date (the date its web link carries).
     ///
-    /// Confluence would refuse to restore such a page, with an error that
-    /// does not mention the title. It restores such a blog post, leaving two
-    /// blog posts with one title on a date, a state its creates and publishes
-    /// refuse to reach. When a blog post's link carries no date, its title is
-    /// not checked, and [`PageUpdate::unchecked`] says why.
+    /// Confluence would refuse to restore either, with an HTTP 409 that does
+    /// not mention the title (see [`Self::send_page_update`]). A restore of
+    /// such a blog post has also been seen accepted, leaving two blog posts
+    /// with one title on a date, a state its creates and publishes refuse to
+    /// reach (rust-works/jiraiya#664). When a blog post's link carries no
+    /// date, its title is not checked, and [`PageUpdate::unchecked`] says
+    /// why.
     ///
     /// The item returns with its old title, body and version number:
     /// Confluence changes only its status, and ignores the title and body that
@@ -3954,8 +3976,7 @@ impl ConfluenceApi {
             ),
             ConfluenceContentType::BlogPost => (
                 TitleScope::of_link(&page),
-                "Confluence would restore it regardless, leaving two blog posts with that title \
-                 on that date. Rename that blog post first",
+                "Rename that blog post first, or move it to the trash",
             ),
         };
         let unchecked = self
@@ -3982,6 +4003,7 @@ impl ConfluenceApi {
             version,
             based_on: current_version,
             unchecked,
+            from_trash: true,
             request: status_update(id, page.title, body, version),
         })
     }
@@ -4016,6 +4038,10 @@ impl ConfluenceApi {
 
     /// Sends a planned publish or restore from the trash, to the collection
     /// of its content type.
+    ///
+    /// Confluence refuses a restore whose title has been taken with an HTTP
+    /// 409 that gives no reason, so such an answer to a restore says what it
+    /// usually means.
     pub async fn send_page_update(&self, update: &PageUpdate) -> Result<()> {
         self.require_cloud("Writing a Confluence page or blog post", Gap::RichText)?;
         let url = self.content_v2_url(update.content_type, &update.page_id)?;
@@ -4039,7 +4065,11 @@ impl ConfluenceApi {
                 }
                 .into());
             }
-            return Err(AtlassianError::ApiRequestFailed { status, body }.into());
+            let refused = anyhow::Error::new(AtlassianError::ApiRequestFailed { status, body });
+            if status == 409 && update.from_trash {
+                return Err(refused.context(trash_restore_refused(update)));
+            }
+            return Err(refused);
         }
         Ok(())
     }
@@ -18755,6 +18785,89 @@ mod tests {
             assert!(error.to_string().contains("404"), "{error}");
         }
 
+        #[tokio::test]
+        async fn a_409_to_a_restore_from_the_trash_says_what_it_usually_means() {
+            // Issue rust-works/jiraiya#664: Confluence names no reason.
+            let refusal = r#"{"errors":[{"status":409,"title":"Unable to restore content"}]}"#;
+            for (content_type, collection, holder) in [
+                (
+                    ConfluenceContentType::Page,
+                    "page",
+                    "another page of the space",
+                ),
+                (
+                    ConfluenceContentType::BlogPost,
+                    "blog post",
+                    "another blog post of the space published on the same date",
+                ),
+            ] {
+                let server = MockServer::start().await;
+                crate::test_support::mount_space_title_holders(
+                    &server,
+                    "98765",
+                    serde_json::json!([]),
+                )
+                .await;
+                Mock::given(method("GET"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(
+                        crate::test_support::content_answer(
+                            "777",
+                            "98765",
+                            ("trashed", 3),
+                            "Plan",
+                            &serde_json::json!({"version": 1, "type": "doc", "content": []}),
+                        ),
+                    ))
+                    .with_priority(10)
+                    .mount(&server)
+                    .await;
+                Mock::given(method("PUT"))
+                    .respond_with(ResponseTemplate::new(409).set_body_string(refusal))
+                    .mount(&server)
+                    .await;
+                let api = ConfluenceApi::new(
+                    AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap(),
+                );
+                let update = api
+                    .plan_trash_restore_of(content_type, "777", None)
+                    .await
+                    .unwrap();
+                let error = api.send_page_update(&update).await.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "Confluence refused to restore {collection} 777 from the trash (HTTP \
+                         409) without saying why, and nothing was restored. It answers so when \
+                         the title the {collection} would come back with, \"Plan\", is held by \
+                         {holder}: if so, rename that {collection} or move it to the trash, then \
+                         restore again"
+                    )
+                );
+                // Confluence's own answer is kept as the cause.
+                assert!(
+                    format!("{error:#}").contains("HTTP 409: {\"errors\""),
+                    "{error:#}"
+                );
+                assert!(matches!(
+                    error.downcast_ref::<AtlassianError>(),
+                    Some(AtlassianError::ApiRequestFailed { status: 409, .. })
+                ));
+            }
+        }
+
+        #[tokio::test]
+        async fn another_409_to_a_publish_is_an_api_error() {
+            let error = send_answered(ResponseTemplate::new(409).set_body_string("Conflict"))
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("Atlassian API request failed: HTTP 409"),
+                "{error}"
+            );
+        }
+
         /// Sends the publish of a draft, answered with `response`.
         async fn send_answered(response: ResponseTemplate) -> Result<()> {
             let (server, api) = server_with(page("draft", 1, "T", Some(&adf("a")))).await;
@@ -19472,8 +19585,7 @@ mod tests {
                 "Blog post 777 was not restored from the trash: its title \"Plan\" is taken in \
                  space ENG on 2026-11-29: blog post 554 of that date is titled \"plan\", and \
                  Confluence allows one blog post per title a day in a space, ignoring case. \
-                 Confluence would restore it regardless, leaving two blog posts with that title \
-                 on that date. Rename that blog post first"
+                 Rename that blog post first, or move it to the trash"
             );
         }
 
