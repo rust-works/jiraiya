@@ -330,7 +330,8 @@ mod tests {
         // A hard link stands in for a second spelling of the same name.
         let alias = dir.path().join("alias.txt");
         std::fs::hard_link(&first, &alias).unwrap();
-        let written = [first];
+        // A file removed since it was written is no destination's file.
+        let written = [dir.path().join("removed.txt"), first];
 
         assert_eq!(
             unwritten_destination(&alias, "7", &written),
