@@ -1127,6 +1127,12 @@ project; and another type under an issue that is not one level above it in the
 hierarchy (a task or story goes under an epic). A parent given as a URL is
 refused by the dry run and the create alike, without credentials too for a
 `parent:` or a `--set-field parent=`.
+Such a dry run also refuses a create that leaves empty a field the create screen
+requires, naming each one. A field Jira gives a value of its own when none is
+sent (as it does the priority) is not counted, nor are the project, the type,
+the reporter and the assignee. A create of one issue leaves this to Jira, which
+refuses it without making anything. The issue type is named in any case
+(`sub-task` for `Sub-task`).
 A `--set-field` value for the summary (a `Summary` entry in `custom_fields`
 without a document) gives the summary on its own and overrides the frontmatter
 `summary:` with a warning, but is rejected together with an explicit summary

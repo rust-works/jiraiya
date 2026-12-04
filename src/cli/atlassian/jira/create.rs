@@ -10,11 +10,11 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::create::{
     create_planned_jira_issue, offline_create_fields, plan_create_fields, resolve_jira_create,
-    DocumentSite, ResolvedJiraCreate,
+    CreateFields, DocumentSite, ResolvedJiraCreate,
 };
 use crate::atlassian::custom_fields::parse_set_field;
+use crate::atlassian::jira_create_check::check_create;
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::jira_hierarchy::check_create;
 use crate::atlassian::section_view::refuse_view;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
@@ -107,8 +107,9 @@ pub struct CreateCommand {
     pub set_fields: Vec<String>,
 
     /// Shows what would be sent without creating. Reads the site to check the
-    /// issue type and the parent, and an assignee, a priority or custom fields;
-    /// without credentials only the input is checked.
+    /// issue type, the parent and the fields the create screen requires, and an
+    /// assignee, a priority or custom fields; without credentials only the input
+    /// is checked.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -234,8 +235,8 @@ fn print_warnings(warnings: &[String]) {
 
 /// Shows the issue that would be created. With credentials, what depends on
 /// the site is resolved against it, as the create would resolve it, and the
-/// issue type and parent are checked ([`check_create`]); without them only the
-/// input is checked.
+/// issue type, the parent and the required fields are checked
+/// ([`check_create`]); without them only the input is checked.
 async fn dry_run<F>(params: &ResolvedJiraCreate, make_client: F) -> Result<()>
 where
     F: FnOnce() -> Result<AtlassianClient>,
@@ -249,7 +250,7 @@ where
         }
         // The rest of the input can still be checked offline.
         Err(err) => {
-            let mut unchecked = vec!["the issue type", "the parent"];
+            let mut unchecked = vec!["the issue type", "the parent", "required fields"];
             if lookup {
                 unchecked.extend(["the priority", "assignee", "reporter", "custom fields"]);
             }
@@ -265,23 +266,27 @@ where
     };
     let resolved = match &client {
         Some(client) => {
-            let fields = if lookup {
+            let plan = if lookup {
                 let plan = plan_create_fields(client, params).await?;
                 print_warnings(&plan.warnings);
-                plan.fields
+                plan
             } else {
-                offline_create_fields(params)
+                CreateFields {
+                    fields: offline_create_fields(params),
+                    ..CreateFields::default()
+                }
             };
-            check_create(client, &params.project, &params.issue_type, &fields).await?;
-            Some(fields)
+            let issue = params.new_issue(&plan.fields, plan.screen.as_ref());
+            let issue_type = check_create(client, &issue).await?;
+            Some((issue_type, plan.fields))
         }
         None if lookup => None,
-        None => Some(offline_create_fields(params)),
+        None => Some((params.issue_type.clone(), offline_create_fields(params))),
     };
-    if let Some(fields) = &resolved {
+    if let Some((issue_type, fields)) = &resolved {
         return print_create_dry_run(
             &params.project,
-            &params.issue_type,
+            issue_type,
             params.summary_for(fields),
             params.description_adf(fields),
             params.labels_for(fields),
@@ -328,7 +333,8 @@ async fn run_create(client: &AtlassianClient, params: &ResolvedJiraCreate) -> Re
     client.require_jira_cloud("Creating a Jira issue", ServerDcGap::RichText)?;
     let plan = plan_create_fields(client, params).await?;
     print_warnings(&plan.warnings);
-    let result = create_planned_jira_issue(client, params, &plan.fields).await?;
+    let issue_type = plan.issue_type(&params.issue_type);
+    let result = create_planned_jira_issue(client, params, issue_type, &plan.fields).await?;
 
     safe_println!("{}", result.key);
     Ok(())
@@ -671,6 +677,85 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
         result
+    }
+
+    /// `jira create` of a body as a `sub-task`, in lower case, with
+    /// `set_fields`, against a site whose `Sub-task` create screen requires
+    /// `Team`.
+    async fn create_requiring_team(
+        set_fields: &[&str],
+        dry_run: bool,
+    ) -> (Result<()>, Vec<wiremock::Request>) {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Sub-task",
+            serde_json::json!({
+                "parent": {"name": "Parent", "schema": {"type": "issuelink", "system": "parent"}},
+                "customfield_1": {"name": "Team", "required": true, "schema": {"type": "string"}}
+            }),
+        )
+        .await;
+        crate::test_support::mount_issue_place(&server, "PROJ-1", "Task").await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100", "key": "PROJ-100", "self": "https://x/rest/api/3/issue/100"
+                })),
+            )
+            .mount(&server)
+            .await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(&file_path, "Body\n").unwrap();
+        let cmd = CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            project: Some("PROJ".to_string()),
+            r#type: Some("sub-task".to_string()),
+            summary: Some("S".to_string()),
+            set_fields: set_fields.iter().map(ToString::to_string).collect(),
+            dry_run,
+        };
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = cmd.dispatch(move || Ok(client)).await;
+        (result, server.received_requests().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_refuses_a_required_field_left_empty() {
+        // Issue rust-works/jiraiya#673.
+        let (result, requests) = create_requiring_team(&["parent=PROJ-1"], true).await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.starts_with(
+                "Project PROJ requires of a new Sub-task what this create leaves empty: \
+                 \"Team\" (customfield_1)."
+            ),
+            "{err}"
+        );
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        let (result, _) = create_requiring_team(&["parent=PROJ-1", "Team=Red"], true).await;
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_create_with_a_field_takes_the_type_in_any_case_and_sends_the_sites_spelling() {
+        // Issue rust-works/jiraiya#675.
+        let (result, requests) = create_requiring_team(&["parent=PROJ-1", "Team=Red"], false).await;
+        result.unwrap();
+        let post = requests.iter().find(|r| r.method.as_str() == "POST");
+        let body: serde_json::Value = post.unwrap().body_json().unwrap();
+        assert_eq!(body["fields"]["issuetype"]["name"], "Sub-task", "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_real_create_leaves_the_required_fields_to_jira() {
+        let (result, requests) = create_requiring_team(&["parent=PROJ-1"], false).await;
+        result.unwrap();
+        assert!(requests.iter().any(|r| r.method.as_str() == "POST"));
     }
 
     #[tokio::test]
@@ -2233,8 +2318,9 @@ mod tests {
                 "{warnings:?}"
             );
         }
-        // The dry run read the issue types; the other request is the create.
-        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        // The dry run read the issue types and the create screen; the other
+        // request is the create.
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     #[tokio::test]

@@ -3,7 +3,8 @@
 //! rust-works/jiraiya#657).
 //!
 //! A new issue is checked for its type and parent ([`check_new_issue`], which
-//! the create dry runs and [`crate::atlassian::jira_clone`] run), and an edit
+//! [`crate::atlassian::jira_create_check`] and
+//! [`crate::atlassian::jira_clone`] run), and an edit
 //! for a change of type between a sub-task and a standard issue
 //! ([`TypeChange`]) and for a parent it cannot send ([`check_parent_text`],
 //! [`check_explicit_parent`]).
@@ -313,27 +314,6 @@ pub async fn check_new_issue(
     check_under(child, project, &parent)
 }
 
-/// What a create dry run checks of the issue itself.
-///
-/// Beyond what
-/// [`plan_create_fields`](crate::atlassian::create::plan_create_fields)
-/// resolves, it checks that the project has `issue_type`, and that Jira takes
-/// the `parent` among `fields`, the fields to be sent ([`check_new_issue`]). A
-/// create leaves these to Jira, which refuses it without making anything.
-///
-/// # Errors
-///
-/// As [`check_new_issue`], or when the project's issue types cannot be read.
-pub async fn check_create(
-    client: &AtlassianClient,
-    project: &str,
-    issue_type: &str,
-    fields: &BTreeMap<String, Value>,
-) -> Result<()> {
-    let types = project_types(client, project).await?;
-    check_new_issue(client, &types, project, issue_type, fields.get("parent")).await
-}
-
 /// The issue types that can be created in `project`.
 ///
 /// # Errors
@@ -515,6 +495,18 @@ mod tests {
         }
     }
 
+    /// Reads the types of `project` and checks a new issue of them, as the
+    /// create dry runs do.
+    async fn checked(
+        client: &AtlassianClient,
+        project: &str,
+        issue_type: &str,
+        fields: &BTreeMap<String, Value>,
+    ) -> Result<()> {
+        let types = project_types(client, project).await?;
+        check_new_issue(client, &types, project, issue_type, fields.get("parent")).await
+    }
+
     #[test]
     fn a_parent_url_is_refused_naming_its_key() {
         check_parent_text("PROJ-1").unwrap();
@@ -566,6 +558,7 @@ mod tests {
                     allowed_values: Vec::new(),
                     allowed_options: Vec::new(),
                     required,
+                    has_default: false,
                 },
             )]),
         };
@@ -750,7 +743,7 @@ mod tests {
                 .clone()
                 .map(|parent| BTreeMap::from([("parent".to_string(), parent)]))
                 .unwrap_or_default();
-            let result = check_create(&client, "PROJ", issue_type, &fields).await;
+            let result = checked(&client, "PROJ", issue_type, &fields).await;
             match refused {
                 None => result.unwrap(),
                 Some(why) => {
@@ -775,7 +768,7 @@ mod tests {
             .await;
         let fields = BTreeMap::from([("parent".to_string(), json!({"key": "PROJ-7"}))]);
 
-        let err = check_create(&client(&server), "OTHER", "Sub-task", &fields)
+        let err = checked(&client(&server), "OTHER", "Sub-task", &fields)
             .await
             .unwrap_err()
             .to_string();
@@ -802,7 +795,7 @@ mod tests {
     async fn unread_issue_types_are_an_error() {
         let server = MockServer::start().await;
 
-        let err = check_create(&client(&server), "PROJ", "Task", &BTreeMap::new())
+        let err = checked(&client(&server), "PROJ", "Task", &BTreeMap::new())
             .await
             .unwrap_err();
 

@@ -9,8 +9,9 @@
 //! in a warning.
 //!
 //! Every issue a clone creates is planned before anything is written, so a
-//! value, type or parent the target rejects stops the clone with nothing
-//! created, and a dry run checks what the clone itself would. The clone is then created and
+//! value, type or parent the target rejects, or a field it requires that would
+//! be left empty, stops the clone with nothing created, and a dry run checks
+//! what the clone itself would. The clone is then created and
 //! linked to its original with a `Cloners` link; issue links, attachments and
 //! sub-tasks are copied when asked for. Comments, worklogs, history, watchers,
 //! votes and remote links are never copied.
@@ -27,12 +28,15 @@ use crate::atlassian::create::{
 };
 use crate::atlassian::document::{issue_to_jfm_document, JfmFrontmatter, NamedItem};
 use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED, NOT_SENT};
+use crate::atlassian::jira_create_check::required_left_empty;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_hierarchy::{
     check_new_issue, check_under, find_issue_type, holds_subtasks, project_types, ParentIssue,
     ParentUnread,
 };
-use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue, JiraIssueType};
+use crate::atlassian::jira_types::{
+    CreateScreen, EditMeta, FieldSelection, JiraIssue, JiraIssueType,
+};
 use crate::utils::path::{id_component, upload_filename};
 
 /// The link type that ties a clone to its original: the clone *clones* the
@@ -153,6 +157,8 @@ struct PlannedIssue {
     create: ResolvedJiraCreate,
     /// The fields resolved against the create screen.
     fields: BTreeMap<String, serde_json::Value>,
+    /// The create screen, if resolving them read it.
+    screen: Option<CreateScreen>,
     /// The links to copy.
     links: Vec<CopiedLink>,
     /// The attachments to copy.
@@ -179,7 +185,8 @@ pub struct ClonePlan {
 /// Under a personal access token (Jira Server or Data Center), before
 /// anything is sent; when the original cannot be read; when a copied or
 /// explicit value cannot be created, naming the field; when Jira would refuse
-/// a clone for its issue type or parent, the sub-tasks' clones included.
+/// a clone for its issue type, its parent or a required field it leaves empty,
+/// the sub-tasks' clones included.
 pub async fn plan_clone(
     client: &AtlassianClient,
     key: &str,
@@ -202,6 +209,7 @@ pub async fn plan_clone(
     let project = issues[0].create.project.clone();
     let types = project_types(client, &project).await?;
     check_clone(client, &types, &issues[0]).await?;
+    check_required(client, &types, &mut issues[0], None).await?;
 
     let placeholder = clone_placeholder(key);
     let clone = if subtasks.is_empty() {
@@ -216,10 +224,11 @@ pub async fn plan_clone(
     if let Some(clone) = clone {
         for subtask in subtasks {
             let original = read_original(client, &subtask).await?;
-            let planned =
+            let mut planned =
                 plan_issue(client, original, options, Some(&placeholder), &mut warnings).await?;
             check_subtask_clone(&types, &planned, &clone)
                 .with_context(|| format!("Failed to clone {subtask}"))?;
+            check_required(client, &types, &mut planned, Some(&subtask)).await?;
             issues.push(planned);
         }
     }
@@ -272,6 +281,38 @@ async fn check_clone(
             };
             err.context(context)
         })
+}
+
+/// Refuses a planned clone that leaves empty a field its create screen
+/// requires, saying how to fill it: `subtask` is the original of a sub-task's
+/// clone, and `None` for the clone of the original itself. A clone that passes
+/// takes the site's spelling of its issue type.
+async fn check_required(
+    client: &AtlassianClient,
+    types: &[JiraIssueType],
+    planned: &mut PlannedIssue,
+    subtask: Option<&str>,
+) -> Result<()> {
+    let found = find_issue_type(types, &planned.create.project, &planned.create.issue_type)?;
+    let issue = planned
+        .create
+        .new_issue(&planned.fields, planned.screen.as_ref());
+    if let Some(refusal) = required_left_empty(client, found, &issue).await? {
+        let original = &planned.original;
+        match subtask {
+            None => anyhow::bail!(
+                "Failed to clone {original}: {refusal}. Give them to the clone with `--set-field \
+                 NAME=VALUE` (MCP: `custom_fields`)"
+            ),
+            Some(subtask) => anyhow::bail!(
+                "Failed to clone {subtask}: {refusal}. `--set-field` does not reach the sub-tasks' \
+                 clones: set the fields on {subtask} first, where it has them, or clone without \
+                 `--with-subtasks` (MCP: `with_subtasks`)"
+            ),
+        }
+    }
+    planned.create.issue_type.clone_from(&found.name);
+    Ok(())
 }
 
 /// The clone of the original as the parent of its sub-tasks' clones, of which
@@ -467,6 +508,7 @@ async fn plan_issue(
         original: key,
         create,
         fields: plan.fields,
+        screen: plan.screen,
         links,
         attachments,
     })
@@ -905,7 +947,8 @@ pub async fn run_clone(client: &AtlassianClient, plan: ClonePlan) -> Result<Clon
                     .insert("parent".to_string(), serde_json::json!({ "key": top.key }));
             }
         }
-        match create_planned_jira_issue(client, &planned.create, &planned.fields).await {
+        let create = &planned.create;
+        match create_planned_jira_issue(client, create, &create.issue_type, &planned.fields).await {
             Ok(issue) => created.push(Some(ClonedIssue {
                 original: planned.original.clone(),
                 key: issue.key,
@@ -2318,6 +2361,98 @@ mod tests {
         assert!(requests(&server, "POST", "/rest/api/3/issue")
             .await
             .is_empty());
+    }
+
+    /// `screen` with a required custom field, `Team`.
+    fn requiring_team(mut screen: Value) -> Value {
+        screen["customfield_200"] = json!({
+            "name": "Team", "required": true, "schema": {"type": "string"}
+        });
+        screen
+    }
+
+    #[tokio::test]
+    async fn a_required_field_left_empty_stops_the_clone_before_anything_is_created() {
+        // Issue rust-works/jiraiya#673: the original's clone and its
+        // sub-task's are each checked, so none is made if one would be refused.
+        for (task_requires, wanted) in [
+            (
+                true,
+                "Failed to clone PROJ-1: Project OTHER requires of a new Task what this create \
+                 leaves empty: \"Team\" (customfield_200). Give them to the clone with \
+                 `--set-field NAME=VALUE` (MCP: `custom_fields`)",
+            ),
+            (
+                false,
+                "Failed to clone PROJ-2: Project OTHER requires of a new Sub-task what this \
+                 create leaves empty: \"Team\" (customfield_200). `--set-field` does not reach \
+                 the sub-tasks' clones: set the fields on PROJ-2 first, where it has them, or \
+                 clone without `--with-subtasks` (MCP: `with_subtasks`)",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_original(&server).await;
+            let task = if task_requires {
+                requiring_team(task_screen())
+            } else {
+                task_screen()
+            };
+            mount_screens(
+                &server,
+                "OTHER",
+                &[
+                    ("Task", "10001", task),
+                    ("Sub-task", "10002", requiring_team(subtask_screen())),
+                ],
+            )
+            .await;
+            crate::test_support::mount_project_priorities(&server, "OTHER", &["Medium"]).await;
+            let options = CloneOptions {
+                project: Some("OTHER".to_string()),
+                with_subtasks: true,
+                set_fields: vec![("Fix versions".to_string(), "".into())],
+                ..CloneOptions::default()
+            };
+
+            let err = plan_clone(&client(&server), "PROJ-1", &options)
+                .await
+                .unwrap_err();
+
+            assert_eq!(format!("{err:#}"), wanted);
+            assert!(requests(&server, "POST", "/rest/api/3/issue")
+                .await
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_given_value_fills_a_required_field_and_the_type_takes_the_sites_spelling() {
+        let server = MockServer::start().await;
+        mount_original(&server).await;
+        mount_screens(
+            &server,
+            "OTHER",
+            &[("Task", "10001", requiring_team(task_screen()))],
+        )
+        .await;
+        crate::test_support::mount_project_priorities(&server, "OTHER", &["Medium"]).await;
+        let options = CloneOptions {
+            project: Some("OTHER".to_string()),
+            issue_type: Some("task".to_string()),
+            set_fields: vec![
+                ("Fix versions".to_string(), "".into()),
+                ("Team".to_string(), "Red".into()),
+            ],
+            ..CloneOptions::default()
+        };
+
+        let plan = plan_clone(&client(&server), "PROJ-1", &options)
+            .await
+            .unwrap();
+
+        let preview = plan.dry_run_yaml().unwrap();
+        assert!(preview.contains("name: Task"), "{preview}");
+        assert!(!preview.contains("name: task"), "{preview}");
     }
 
     #[tokio::test]

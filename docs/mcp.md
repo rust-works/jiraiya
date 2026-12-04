@@ -1196,7 +1196,7 @@ where that call would fail before writing. These read from the site:
 
 | Tool                          | What a dry run reads                                                                                                                                                 |
 |-------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `jira_create`                 | the project's issue types and the parent; the create screen, when custom fields are given; the user and site fields, for a document                                  |
+| `jira_create`                 | the project's issue types and the parent; the create screen, for its fields and the required ones; the user and site fields, for a document                          |
 | `jira_clone`                  | the original (and each sub-task) with every field, and its edit screen; the create screens and issue types; the parent; the user and site fields                      |
 | `jira_edit`                   | the edit screen, to resolve field names and values                                                                                                                   |
 | `jira_write`                  | the issue, for `content`; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type                                    |

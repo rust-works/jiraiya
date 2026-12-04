@@ -31,13 +31,14 @@ use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
 use crate::atlassian::jira_deployment::{
     contains_adf, names_account_id, JiraUserId, ServerDcGap, TRANSITION_USER_FIELD,
 };
+use crate::atlassian::jira_hierarchy::find_issue_type;
 use crate::atlassian::jira_types::{
     AgileBoard, AgileBoardColumn, AgileBoardColumnStatus, AgileBoardConfig,
     AgileBoardConfigResponse, AgileBoardEstimation, AgileBoardList, AgileBoardListResponse,
     AgileEpic, AgileEpicList, AgileEpicListResponse, AgileIssueListResponse, AgileIssueResult,
     AgileIssueResults, AgileIssueStatusEntry, AgileIssueStatusResponse, AgileSprint,
     AgileSprintEntry, AgileSprintList, AgileSprintListResponse, AssignableScope, CreateMeta,
-    CreateMetaField, DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory,
+    CreateMetaField, CreateScreen, DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory,
     DevStatusSummaryResponse, EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw,
     JiraAttachment, JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraAuthoredComment,
     JiraChangelogEntry, JiraChangelogEntryResponse, JiraChangelogItem, JiraChangelogResponse,
@@ -597,6 +598,7 @@ fn edit_meta_from_raw_fields(
         .map(|(id, field)| {
             let allowed_values = field.allowed_value_strings();
             let allowed_options = field.allowed_options();
+            let has_default = field.has_default_value || field.default_value.is_some();
             (
                 id,
                 EditMetaField {
@@ -605,6 +607,7 @@ fn edit_meta_from_raw_fields(
                     allowed_values,
                     allowed_options,
                     required: field.required,
+                    has_default,
                 },
             )
         })
@@ -2985,21 +2988,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_createmeta_matches_the_issue_type_name_exactly() {
-        // The old createmeta endpoint matched names case-sensitively, and the
-        // create sends the name as given, so `task` must not pass for `Task`.
+    async fn get_create_screen_matches_the_issue_type_name_in_any_case() {
+        // Issue rust-works/jiraiya#675: Jira's create takes the name in any
+        // case, so the screen read must too.
         let server = wiremock::MockServer::start().await;
-        crate::test_support::mount_create_screen(&server, "PROJ", "Task", serde_json::json!({}))
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Sub-task",
+            serde_json::json!({
+                "priority": {"name": "Priority", "required": true, "hasDefaultValue": true},
+                "labels": {"name": "Labels", "required": true, "defaultValue": ["a"]},
+                "summary": {"name": "Summary", "required": true}
+            }),
+        )
+        .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let err = client.get_createmeta("PROJ", "task").await.unwrap_err();
-        let message = err.to_string();
-        assert!(
-            message.contains("\"task\" not found in project PROJ"),
-            "{message}"
-        );
-        assert!(message.contains("Task"), "{message}");
+        let screen = client.get_create_screen("PROJ", "sub-TASK").await.unwrap();
+        assert_eq!(screen.issue_type, "Sub-task");
+        assert!(screen.meta.fields["priority"].has_default);
+        assert!(screen.meta.fields["labels"].has_default);
+        assert!(!screen.meta.fields["summary"].has_default);
+        let meta = client
+            .get_project_create_meta("PROJ", "SUB-task")
+            .await
+            .unwrap();
+        assert_eq!(meta.issue_type, "Sub-task");
     }
 
     #[tokio::test]
@@ -14976,6 +14991,31 @@ impl AtlassianClient {
     /// creation. An issue type the project does not have is an error naming
     /// the ones it has.
     pub async fn get_createmeta(&self, project_key: &str, issue_type: &str) -> Result<EditMeta> {
+        Ok(self.get_create_screen(project_key, issue_type).await?.meta)
+    }
+
+    /// As [`get_createmeta`](Self::get_createmeta), with the issue type's name
+    /// as the site spells it.
+    pub async fn get_create_screen(
+        &self,
+        project_key: &str,
+        issue_type: &str,
+    ) -> Result<CreateScreen> {
+        let found = self.find_create_issue_type(project_key, issue_type).await?;
+        let meta = self.get_createmeta_of(project_key, &found).await?;
+        Ok(CreateScreen {
+            issue_type: found.name,
+            meta,
+        })
+    }
+
+    /// The create screen of `issue_type`, one of the types that can be created
+    /// in `project_key`.
+    pub(crate) async fn get_createmeta_of(
+        &self,
+        project_key: &str,
+        issue_type: &JiraIssueType,
+    ) -> Result<EditMeta> {
         let fields: Vec<(String, JiraEditMetaField)> = self
             .get_create_screen_fields(project_key, issue_type)
             .await?;
@@ -14993,9 +15033,9 @@ impl AtlassianClient {
         project_key: &str,
         issue_type: &str,
     ) -> Result<CreateMeta> {
-        let raw: Vec<(String, JiraCreateMetaFieldRaw)> = self
-            .get_create_screen_fields(project_key, issue_type)
-            .await?;
+        let found = self.find_create_issue_type(project_key, issue_type).await?;
+        let raw: Vec<(String, JiraCreateMetaFieldRaw)> =
+            self.get_create_screen_fields(project_key, &found).await?;
 
         let mut fields: Vec<CreateMetaField> = raw
             .into_iter()
@@ -15031,7 +15071,7 @@ impl AtlassianClient {
 
         Ok(CreateMeta {
             project: project_key.to_string(),
-            issue_type: issue_type.to_string(),
+            issue_type: found.name,
             fields,
         })
     }
@@ -15039,17 +15079,15 @@ impl AtlassianClient {
     /// Reads the create screen of a project and issue type: every field with
     /// its ID, parsed as `T`.
     ///
-    /// Resolves the issue type name to its ID with
-    /// [`find_create_issue_type`](Self::find_create_issue_type), then pages
+    /// Pages
     /// `GET /rest/api/3/issue/createmeta/{project}/issuetypes/{issueTypeId}`
     /// (`/rest/api/2` on Server and Data Center, which list the fields under
     /// `values`). These replace the deprecated `GET .../issue/createmeta`.
     async fn get_create_screen_fields<T: serde::de::DeserializeOwned>(
         &self,
         project_key: &str,
-        issue_type: &str,
+        issue_type: &JiraIssueType,
     ) -> Result<Vec<(String, T)>> {
-        let issue_type = self.find_create_issue_type(project_key, issue_type).await?;
         let base = self.jira_api_url(&format!(
             "issue/createmeta/{}/issuetypes/{}",
             path_segment("project key", project_key)?,
@@ -15079,9 +15117,9 @@ impl AtlassianClient {
         Ok(fields)
     }
 
-    /// The issue type of a project that a create names: the one whose name is
-    /// exactly `issue_type`, as the create itself sends it. Names are
-    /// case-sensitive, as they were on the deprecated createmeta endpoint.
+    /// The issue type of a project that a create names: the one called
+    /// `issue_type`, exactly or else in any case, as the create itself takes it
+    /// ([`find_issue_type`]).
     ///
     /// # Errors
     ///
@@ -15092,22 +15130,8 @@ impl AtlassianClient {
         project_key: &str,
         issue_type: &str,
     ) -> Result<JiraIssueType> {
-        let mut types = self.get_project_issue_types(project_key).await?;
-        if let Some(index) = types.iter().position(|t| t.name == issue_type) {
-            return Ok(types.swap_remove(index));
-        }
-        if types.is_empty() {
-            anyhow::bail!(
-                "Issue type {issue_type:?} not found: project {project_key} has no issue types \
-                 you may create"
-            );
-        }
-        let names: Vec<&str> = types.iter().map(|t| t.name.as_str()).collect();
-        anyhow::bail!(
-            "Issue type {issue_type:?} not found in project {project_key}; the issue types you \
-             may create there are: {}",
-            names.join(", ")
-        )
+        let types = self.get_project_issue_types(project_key).await?;
+        find_issue_type(&types, project_key, issue_type).cloned()
     }
 
     /// Lists the issue types that can be created in a project.

@@ -815,8 +815,10 @@ a warning. See [creating from frontmatter](specs/jfm.md#creating-from-frontmatte
 and [projects](#projects) to find out which fields a project requires.
 
 With credentials, `--dry-run` also refuses a type the project does not have, a
-sub-task without a parent and a parent Jira would not take (see
-[creating from frontmatter](specs/jfm.md#creating-from-frontmatter)).
+sub-task without a parent, a parent Jira would not take, and a field the create
+screen requires that would be left empty (see
+[creating from frontmatter](specs/jfm.md#creating-from-frontmatter)). The type
+is named in any case.
 
 ### Cloning issues
 
@@ -881,7 +883,10 @@ Every issue is checked against its create screen before anything is created, as
 is its type and parent: a clone that would be a sub-task (or an epic) cannot
 take `--with-subtasks`; a sub-task cloned as a standard issue must drop the
 parent it keeps (`--set-field parent=`); and a sub-task cloned into another
-project needs a parent there (`--set-field parent=<KEY>`).
+project needs a parent there (`--set-field parent=<KEY>`). A field a create
+screen requires that a clone would leave empty stops the clone too: give it with
+`--set-field`. That does not reach the sub-tasks' clones, so set it on the
+sub-task first, or clone without `--with-subtasks`.
 
 Prints a YAML report: each clone's `original`, `key`, `self_url`, the `links`
 made and the `attachments` copied. Jira has no transactions, so a failure
