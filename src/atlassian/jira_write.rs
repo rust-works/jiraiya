@@ -15,6 +15,7 @@
 //! ([`DescriptionEffect::read`]) or an explicit field
 //! ([`compare_description_field`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -27,10 +28,10 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use crate::atlassian::custom_fields::{
-    accepts_document_value, flow_collection, list_items, mapping_text, name_or_id_text,
-    number_from_text, on_edit_screen, resolve_custom_fields, resolve_section_field,
-    user_list_elements, user_without_account_id_warning, FieldClaims, FieldSource,
-    UserWithoutAccountId,
+    accepts_document_value, flow_collection, is_namesake, is_other_sites_id, list_items,
+    local_section, mapping_text, name_or_id_text, number_from_text, on_edit_screen,
+    resolve_custom_fields, resolve_section_field, site_fields, user_list_elements,
+    user_without_account_id_warning, FieldClaims, FieldSource, UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, user_account,
@@ -41,7 +42,8 @@ use crate::atlassian::jira_hierarchy::{check_parent_text, TypeChange};
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
 use crate::atlassian::jira_types::{
-    AssignableScope, EditMeta, EditMetaField, FieldSelection, JiraIssue, JiraUserSearchResult,
+    AssignableScope, EditMeta, EditMetaField, FieldSelection, JiraField, JiraIssue,
+    JiraUserSearchResult,
 };
 use crate::atlassian::warnings;
 
@@ -1204,26 +1206,39 @@ async fn plan_custom_fields(
     editmeta: &mut Option<EditMeta>,
     plan: &mut FieldPlan,
 ) -> Result<()> {
+    // A custom field ID in a document of another site is that site's (issue
+    // #729), so what is given by one alone is not written.
+    let instance = document.frontmatter.instance.trim();
+    let of_this_site = instance.is_empty() || same_site(instance, client.instance_url());
     // Only values that differ from the issue are resolved, so a document read
     // with its custom fields writes back even though some are read-only.
     let mut scalars = Vec::new();
     for (name, value) in &document.frontmatter.custom_fields {
+        if is_other_sites_id(name, of_this_site) {
+            if explicit.contains_key(name) {
+                plan.overridden(name);
+            } else {
+                plan.decline(other_sites_id_warning(name));
+            }
+            continue;
+        }
         let existing = current_values(current, name);
         if !existing.iter().any(|raw| same_value(value, raw)) {
             scalars.push((name, value, existing));
         }
     }
     let mut sections = Vec::new();
-    for section in &document.sections {
-        let mut existing = current_values(current, &section.id);
-        if existing.is_empty() {
-            existing = current_values(current, &section.name);
+    for (index, section) in document.sections.iter().enumerate() {
+        if is_other_sites_id(&section.name, of_this_site) {
+            plan.decline(other_sites_id_warning(&section.name));
+            continue;
         }
+        let existing = section_values(current, section, of_this_site);
         let unchanged = existing
             .iter()
             .any(|raw| same_value(&serde_norway::Value::String(section.body.clone()), raw));
         if !unchanged {
-            sections.push((section, existing));
+            sections.push((index, existing));
         }
     }
     if scalars.is_empty() && sections.is_empty() {
@@ -1234,11 +1249,16 @@ async fn plan_custom_fields(
         Some(meta) => meta,
         None => editmeta.insert(client.get_editmeta(key).await?),
     };
-    check_named_once(document, current, explicit, editmeta)?;
+    let places = place_sections(client, document, current, editmeta, of_this_site).await?;
+    check_named_once(document, current, explicit, editmeta, &places)?;
     for (name, value, existing) in scalars {
         let ids = matching_ids(editmeta, name);
         if ids.is_empty() && !existing.is_empty() {
             plan.decline(read_only_warning(name));
+            continue;
+        }
+        if let Some((held, screen)) = read_from_another(current, editmeta, name) {
+            plan.decline(read_from_another_warning(name, held, screen));
             continue;
         }
         if let [id] = ids.as_slice() {
@@ -1324,10 +1344,18 @@ async fn plan_custom_fields(
         plan.set(&id, name, payload, from, preview_document_value(value));
     }
 
-    for (section, existing) in sections {
-        let known_to_editmeta = !is_off_screen(section, current, editmeta)
-            && (editmeta.fields.contains_key(&section.id)
-                || !matching_ids(editmeta, &section.name).is_empty());
+    for (index, existing) in sections {
+        let section = match &places[index] {
+            SectionPlace::Screen(section) => section.as_ref(),
+            SectionPlace::OffScreen(field) => {
+                plan.decline(read_only_warning(field));
+                continue;
+            }
+            // Declined above.
+            SectionPlace::OtherSite => continue,
+        };
+        let known_to_editmeta = editmeta.fields.contains_key(&section.id)
+            || !matching_ids(editmeta, &section.name).is_empty();
         if !known_to_editmeta && !existing.is_empty() {
             plan.decline(read_only_warning(&section.name));
             continue;
@@ -1429,6 +1457,86 @@ fn rich_text_markdown(value: &serde_json::Value) -> Option<String> {
     warnings::discard(|| adf_to_markdown(&document)).ok()
 }
 
+/// Raw current values of the field `section` is for, as far as the issue tells
+/// without the edit screen: those under its tagged ID, else under its name. In
+/// a document that is not `of_this_site`, a custom field ID tags the section's
+/// field only when the issue's field of that ID has the tag's name.
+fn section_values(
+    current: &JiraIssue,
+    section: &CustomFieldSection,
+    of_this_site: bool,
+) -> Vec<serde_json::Value> {
+    let tagged = !is_other_sites_id(&section.id, of_this_site)
+        || current
+            .custom_fields
+            .iter()
+            .any(|f| f.id == section.id && f.name == section.name);
+    let by_id = if tagged {
+        current_values(current, &section.id)
+    } else {
+        Vec::new()
+    };
+    if by_id.is_empty() {
+        current_values(current, &section.name)
+    } else {
+        by_id
+    }
+}
+
+/// Which field a body section of a document is for, seen from the edit screen.
+enum SectionPlace<'a> {
+    /// The section is resolved against the screen, as given here.
+    Screen(Cow<'a, CustomFieldSection>),
+    /// A field the screen lacks, as a warning names it, though the screen has
+    /// another of the section's name.
+    OffScreen(String),
+    /// Given only by a custom field ID of another site.
+    OtherSite,
+}
+
+/// Places each body section of `document`, in order (see [`SectionPlace`]).
+/// The site's field list is read only for a section whose tagged ID the edit
+/// screen lacks, that holds no value on the issue, and whose name a field of
+/// the screen has.
+async fn place_sections<'a>(
+    client: &AtlassianClient,
+    document: &'a JiraDocument,
+    current: &JiraIssue,
+    editmeta: &EditMeta,
+    of_this_site: bool,
+) -> Result<Vec<SectionPlace<'a>>> {
+    let mut site: Option<Vec<JiraField>> = None;
+    let mut places = Vec::with_capacity(document.sections.len());
+    for section in &document.sections {
+        if is_other_sites_id(&section.name, of_this_site) {
+            places.push(SectionPlace::OtherSite);
+            continue;
+        }
+        let local = local_section(editmeta, section, of_this_site);
+        if is_off_screen(&local, current, editmeta) {
+            places.push(SectionPlace::OffScreen(local.name.clone()));
+            continue;
+        }
+        if of_this_site && !editmeta.fields.contains_key(&local.id) {
+            let named = matching_ids(editmeta, &local.name);
+            // The issue holds nothing under the tagged ID, as when the field
+            // was cleared since the read, or the section was added by hand
+            // (issue #729). The ID still tells it from the screen's field.
+            if !named.is_empty()
+                && is_namesake(site_fields(client, &mut site).await?, &local.id, &named)
+            {
+                places.push(SectionPlace::OffScreen(format!(
+                    "{} ({})",
+                    local.name, local.id
+                )));
+                continue;
+            }
+        }
+        places.push(SectionPlace::Screen(local));
+    }
+    Ok(places)
+}
+
 /// Whether the issue holds a value under the section's own ID, a field the
 /// edit screen lacks: the section is that field's, not that of a field of the
 /// screen which shares its name.
@@ -1437,32 +1545,62 @@ fn is_off_screen(section: &CustomFieldSection, current: &JiraIssue, editmeta: &E
         && current.custom_fields.iter().any(|f| f.id == section.id)
 }
 
+/// The field a `custom_fields:` entry keyed by `name` was read from, and the
+/// screen's field of that name, when they differ: the issue holds a value
+/// under the name only in fields the edit screen lacks (issue #729). The entry
+/// is theirs, not that of the screen's field, which holds nothing.
+fn read_from_another<'a>(
+    current: &'a JiraIssue,
+    editmeta: &'a EditMeta,
+    name: &str,
+) -> Option<(&'a str, &'a str)> {
+    let [screen] = matching_ids(editmeta, name)[..] else {
+        return None;
+    };
+    if screen == name {
+        return None;
+    }
+    // A read shows the parent and the reporter only under keys of their own.
+    let mut held = current
+        .custom_fields
+        .iter()
+        .filter(|f| f.name == name && !matches!(f.id.as_str(), "parent" | "reporter"));
+    if held.clone().any(|f| f.id == screen) {
+        return None;
+    }
+    held.find(|f| !editmeta.fields.contains_key(&f.id))
+        .map(|f| (f.id.as_str(), screen))
+}
+
 /// Refuses a document two of whose `custom_fields:` entries or body sections
 /// name one field (issue #599). An entry that matches the issue counts, as the
 /// other would be sent in its place. A field given an `explicit` value is left
-/// out: that value replaces both.
+/// out: that value replaces both. So is an entry or section of a field the
+/// screen lacks, or given only by another site's ID. `places` are those of the
+/// document's sections.
 fn check_named_once(
     document: &JiraDocument,
     current: &JiraIssue,
     explicit: &BTreeMap<String, serde_json::Value>,
     editmeta: &EditMeta,
+    places: &[SectionPlace<'_>],
 ) -> Result<()> {
     let entries = document
         .frontmatter
         .custom_fields
         .keys()
+        .filter(|name| read_from_another(current, editmeta, name).is_none())
         .map(|name| (matching_ids(editmeta, name), FieldSource::Entry(name)));
-    let sections = document
-        .sections
-        .iter()
-        .filter(|section| !is_off_screen(section, current, editmeta))
-        .map(|section| {
-            let mut ids = matching_ids(editmeta, &section.id);
-            if ids.is_empty() {
-                ids = matching_ids(editmeta, &section.name);
-            }
-            (ids, FieldSource::Section(&section.name))
-        });
+    let sections = places.iter().filter_map(|place| {
+        let SectionPlace::Screen(section) = place else {
+            return None;
+        };
+        let mut ids = matching_ids(editmeta, &section.id);
+        if ids.is_empty() {
+            ids = matching_ids(editmeta, &section.name);
+        }
+        Some((ids, FieldSource::Section(&section.name)))
+    });
     let mut claims = FieldClaims::default();
     for (ids, source) in entries.chain(sections) {
         // With no field or several, nothing is sent for it, or the resolver
@@ -1485,6 +1623,26 @@ fn conflict(name: &str, id: &str) -> anyhow::Error {
 
 fn read_only_warning(name: &str) -> String {
     format!("`{name}` is not editable on this issue; the document's new value was not written")
+}
+
+/// The warning that the `custom_fields:` entry `name` was read from field
+/// `held`, which the edit screen lacks, so it is not written to `screen`, the
+/// field of that name the screen has.
+fn read_from_another_warning(name: &str, held: &str, screen: &str) -> String {
+    format!(
+        "`{name}` was not written: the issue holds its value of that name in {held}, which is \
+         not editable on this issue; to set {screen}, the edit screen's `{name}`, key the entry \
+         by that ID"
+    )
+}
+
+/// The warning that a value given only by `id`, a custom field ID in a
+/// document of another site, was not written.
+fn other_sites_id_warning(id: &str) -> String {
+    format!(
+        "`{id}` was not written: the document's `instance` is another site, where this ID may \
+         name another field"
+    )
 }
 
 /// The single entry of a one-field resolution.
@@ -5338,6 +5496,7 @@ mod tests {
         let body = "Body\n\n---\n<!-- field: Notes (customfield_99) -->\n\nNew notes\n";
         let server = MockServer::start().await;
         mount_editmeta(&server).await;
+        mount_namesake_fields(&server).await;
         let alone = document("summary: Old summary\n", body);
         let planned = plan(&server, &alone).await.unwrap();
         assert_eq!(planned.fields["customfield_3"], adf("New notes"));
@@ -5350,6 +5509,179 @@ mod tests {
             plan(&server, &twice).await.unwrap_err().to_string(),
             "`customfield_3` and the body section `Notes` both set field 'Notes' \
              (customfield_3); give it only once"
+        );
+    }
+
+    /// Mounts the site's field list: [`editmeta_body`]'s fields, and others
+    /// that share a name with one of them.
+    async fn mount_namesake_fields(server: &MockServer) {
+        let site: Vec<_> = [
+            ("customfield_1", "Points", None),
+            ("customfield_3", "Notes", None),
+            ("customfield_4", "Notes", None),
+            ("customfield_5", "Notes", Some("10002")),
+            ("customfield_6", "Points", None),
+        ]
+        .into_iter()
+        .map(|(id, name, project)| {
+            let mut field = serde_json::json!({"id": id, "name": name, "custom": true});
+            if let Some(project) = project {
+                field["scope"] = serde_json::json!({"type": "PROJECT", "project": {"id": project}});
+            }
+            field
+        })
+        .collect();
+        Mock::given(path("/rest/api/3/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(site))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_section_of_a_namesake_that_holds_nothing_is_not_written() {
+        // Issue #729: `customfield_4` is off the edit screen, cleared since
+        // the read or added by hand, so the issue holds no value under it.
+        let tagged = |id: &str| format!("\n\n---\n<!-- field: Notes ({id}) -->\n\nMine\n");
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        mount_namesake_fields(&server).await;
+        let alone = tagged("customfield_4");
+        // Beside the screen field's own section, which it used to clash with.
+        let beside = format!("\n\n---\n<!-- field: Notes (customfield_3) -->\n\nTheirs{alone}");
+        for (body, sent) in [(&alone, None), (&beside, Some("Theirs"))] {
+            let doc = document("summary: Old summary\n", &format!("Body{body}"));
+            let planned = plan(&server, &doc).await.unwrap();
+            assert_eq!(
+                planned.fields.get("customfield_3"),
+                sent.map(adf).as_ref(),
+                "{body}"
+            );
+            assert_eq!(planned.fields.len(), usize::from(sent.is_some()));
+            let warned = read_only_warning("Notes (customfield_4)");
+            assert_eq!(planned.warnings, [warned.clone()]);
+            assert_eq!(planned.not_applied, [warned]);
+        }
+        // A field of a team-managed project is not told apart from the
+        // screen's, as on a create (issue #626).
+        let doc = document(
+            "summary: Old summary\n",
+            &format!("Body{}", tagged("customfield_5")),
+        );
+        let planned = plan(&server, &doc).await.unwrap();
+        assert_eq!(planned.fields["customfield_3"], adf("Mine"));
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+    }
+
+    #[tokio::test]
+    async fn an_entry_read_from_a_field_off_the_screen_is_not_written_into_its_namesake() {
+        // Issue #729: the issue holds `Points` only in `customfield_6`, which
+        // the edit screen lacks.
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let mut current = issue();
+        current.custom_fields[0] = custom("customfield_6", "Points", serde_json::json!(8.0));
+        let plan_of = |frontmatter: &str| {
+            let doc = on_site(&document(frontmatter, "Body\n"), &server);
+            let (client, current) = (client(&server.uri()), current.clone());
+            async move {
+                plan_document_fields(
+                    &client,
+                    "PROJ-1",
+                    &doc,
+                    &current,
+                    &BTreeMap::new(),
+                    &mut None,
+                )
+                .await
+            }
+        };
+        let planned = plan_of("summary: Old summary\ncustom_fields:\n  Points: 13\n")
+            .await
+            .unwrap();
+        assert!(planned.fields.is_empty(), "{:?}", planned.fields);
+        assert_eq!(
+            planned.not_applied,
+            [read_from_another_warning(
+                "Points",
+                "customfield_6",
+                "customfield_1"
+            )]
+        );
+        // The screen's field is set by its ID, beside the other's entry.
+        let planned =
+            plan_of("summary: Old summary\ncustom_fields:\n  Points: 8\n  customfield_1: 13\n")
+                .await
+                .unwrap();
+        assert_eq!(
+            planned.fields,
+            BTreeMap::from([("customfield_1".to_string(), serde_json::json!(13))])
+        );
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+    }
+
+    #[tokio::test]
+    async fn another_sites_field_ids_are_not_written() {
+        // Issue #729: a document without a `key` can be written here from
+        // another site, where the IDs may name other fields.
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let other = |frontmatter: &str, body: &str| {
+            JiraDocument::parse(&format!(
+                "---\ntype: jira\ninstance: https://other.atlassian.net\nsummary: Old summary\n\
+                 {frontmatter}---\n\nBody\n{body}"
+            ))
+            .unwrap()
+        };
+        let section = |tag: &str, text: &str| format!("\n---\n<!-- field: {tag} -->\n\n{text}\n");
+        // Entries and sections given only by an ID. `customfield_1` here
+        // holds 8: even a value that matches it is reported, not compared.
+        let doc = other(
+            "custom_fields:\n  customfield_1: 8\n  customfield_2: High\n",
+            &section("customfield_3 (customfield_3)", "Theirs"),
+        );
+        let planned = plan(&server, &doc).await.unwrap();
+        assert!(planned.fields.is_empty(), "{:?}", planned.fields);
+        assert_eq!(
+            planned.not_applied,
+            ["customfield_1", "customfield_2", "customfield_3"].map(other_sites_id_warning)
+        );
+        // An explicit value of the field is its own.
+        let explicit = BTreeMap::from([("customfield_2".to_string(), serde_json::json!(null))]);
+        let planned = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &other("custom_fields:\n  customfield_2: High\n", ""),
+            &issue(),
+            &explicit,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(planned.not_applied, [overridden_warning("customfield_2")]);
+
+        // A section tagged with the ID of an unrelated field here is found by
+        // its name. This one's text is what `Severity`'s ID would compare.
+        let doc = other("", &section("Notes (customfield_2)", "Mine"));
+        let planned = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            planned.fields,
+            BTreeMap::from([("customfield_3".to_string(), adf("Mine"))])
+        );
+        // The tag's ID is used when the field of it has the tag's name, and
+        // the name alone compares what the issue holds.
+        for id in ["customfield_3", "customfield_77"] {
+            let tag = format!("Notes ({id})");
+            let doc = other("", &section(&tag, "Some notes"));
+            let planned = plan(&server, &doc).await.unwrap();
+            assert!(planned.fields.is_empty(), "{:?}", planned.fields);
+            assert!(planned.not_applied.is_empty(), "{:?}", planned.not_applied);
+        }
+        // A name no field of the screen has is refused, though the ID is one.
+        let doc = other("", &section("Elsewhere (customfield_3)", "Mine"));
+        let err = plan(&server, &doc).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Unknown custom field 'Elsewhere'"),
+            "{err}"
         );
     }
 }

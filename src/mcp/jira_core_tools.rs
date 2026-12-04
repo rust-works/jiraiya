@@ -6,6 +6,8 @@
 //! ADR-0021). Errors from the client — including missing credentials — are
 //! surfaced via [`super::error::tool_error`] rather than panicking.
 
+use std::collections::BTreeSet;
+
 use super::truncate::{
     build_truncated_result, confirmation_result, opening_record_result, shorten_reason,
     warned_write_result, whole_document_result, write_result,
@@ -31,9 +33,9 @@ use crate::atlassian::create::{
 };
 use crate::atlassian::custom_fields::{
     apply_user_field_overrides, check_user_overrides, convert_textarea_string_values,
-    names_user_field, on_edit_screen, resolve_custom_fields,
+    ids_to_key_by, names_user_field, on_edit_screen, resolve_custom_fields,
 };
-use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
+use crate::atlassian::document::{issue_to_jfm_document_keyed, opens_frontmatter, strip_bom};
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_bulk::{check_bulk_descriptions, run_bulk_create};
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
@@ -689,7 +691,11 @@ async fn run_jira_read(
     let standard = matches!(selection, FieldSelection::Standard);
     let issue = client.get_issue_with_fields(key, selection).await?;
     let rendered = if standard || !matches!(format, ReadFormat::Adf) {
-        render_jira_issue(&issue, instance_url, &format)?
+        let by_id = match format {
+            ReadFormat::Jfm => ids_to_key_by(client, [&issue]).await,
+            ReadFormat::Adf => BTreeSet::new(),
+        };
+        render_jira_issue(&issue, instance_url, &format, &by_id)?
     } else {
         issue_fields_json(&issue)?
     };
@@ -752,7 +758,7 @@ async fn run_jira_read_many(
     let selected = !matches!(selection, FieldSelection::Standard);
     let entries = client.bulk_fetch_issues(&keys, selection).await?;
     let rendered: Vec<BulkEntry<String>> = match format {
-        ReadFormat::Jfm => render_jfm(entries, instance_url),
+        ReadFormat::Jfm => render_jfm(client, entries, instance_url).await,
         ReadFormat::Adf => entries
             .into_iter()
             .map(|entry| BulkEntry {
@@ -796,9 +802,10 @@ fn render_jira_issue(
     issue: &crate::atlassian::jira_types::JiraIssue,
     instance_url: &str,
     format: &ReadFormat,
+    by_id: &BTreeSet<String>,
 ) -> Result<String> {
     match format {
-        ReadFormat::Jfm => issue_to_jfm_document(issue, instance_url)?.render(),
+        ReadFormat::Jfm => issue_to_jfm_document_keyed(issue, instance_url, by_id)?.render(),
         ReadFormat::Adf => {
             let adf = issue
                 .description_adf
@@ -3236,7 +3243,8 @@ mod tests {
         // A JSON string is valid JSON but cannot deserialize into AdfDocument,
         // so issue_to_jfm_document errors out — exercising the `?` partial.
         let issue = issue_with_description(Some(serde_json::Value::String("not adf".into())));
-        let err = render_jira_issue(&issue, "https://org", &ReadFormat::Jfm).unwrap_err();
+        let err = render_jira_issue(&issue, "https://org", &ReadFormat::Jfm, &BTreeSet::new())
+            .unwrap_err();
         assert!(
             err.to_string().contains("Failed to parse ADF"),
             "got: {err}"
@@ -3246,7 +3254,8 @@ mod tests {
     #[test]
     fn render_jira_issue_adf_serialises_null_when_description_absent() {
         let issue = issue_with_description(None);
-        let json = render_jira_issue(&issue, "https://org", &ReadFormat::Adf).unwrap();
+        let json =
+            render_jira_issue(&issue, "https://org", &ReadFormat::Adf, &BTreeSet::new()).unwrap();
         assert_eq!(json.trim(), "null");
     }
 

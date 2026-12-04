@@ -11,7 +11,7 @@
 //! Markdown body content here.
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result};
@@ -876,8 +876,20 @@ impl JfmFrontmatter {
 /// fields become additional JFM sections appended to the body (prefixed
 /// with an HTML-comment tag so the `write` round-trip can identify them),
 /// while scalar fields are serialized into the frontmatter's
-/// `custom_fields` map keyed by human-readable name.
+/// `custom_fields` map keyed by human-readable name, or by ID where several
+/// fields of the issue share one.
 pub fn issue_to_jfm_document(issue: &JiraIssue, instance_url: &str) -> Result<JfmDocument> {
+    issue_to_jfm_document_keyed(issue, instance_url, &BTreeSet::new())
+}
+
+/// As [`issue_to_jfm_document`], keying by ID also the fields of `by_id`: those
+/// whose name another field of the site has (see
+/// [`ids_to_key_by`](crate::atlassian::custom_fields::ids_to_key_by)).
+pub(crate) fn issue_to_jfm_document_keyed(
+    issue: &JiraIssue,
+    instance_url: &str,
+    by_id: &BTreeSet<String>,
+) -> Result<JfmDocument> {
     let mut body = if let Some(ref adf_value) = issue.description_adf {
         let adf_doc: AdfDocument =
             serde_json::from_value(adf_value.clone()).context("Failed to parse ADF description")?;
@@ -896,9 +908,10 @@ pub fn issue_to_jfm_document(issue: &JiraIssue, instance_url: &str) -> Result<Jf
     for field in &rendered {
         // Fields that share a name are keyed by ID, or all but one would be
         // lost from the map.
-        let shared = rendered
-            .iter()
-            .any(|other| other.name == field.name && other.id != field.id);
+        let shared = by_id.contains(&field.id)
+            || rendered
+                .iter()
+                .any(|other| other.name == field.name && other.id != field.id);
         let key = if shared { &field.id } else { &field.name };
         render_custom_field(field, key, &mut body, &mut custom_scalars)?;
     }

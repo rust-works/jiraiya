@@ -7,7 +7,8 @@ use serde::Serialize;
 use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::document::issue_to_jfm_document;
+use crate::atlassian::custom_fields::ids_to_key_by;
+use crate::atlassian::document::issue_to_jfm_document_keyed;
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
 use crate::atlassian::jira_deployment::ServerDcGap;
@@ -205,7 +206,7 @@ pub(crate) async fn run_read_many(
 
     let (text, document, failure) = match format {
         ContentFormat::Jfm => {
-            let rendered = render_jfm(entries, instance_url);
+            let rendered = render_jfm(client, entries, instance_url).await;
             let documents: Vec<&str> = rendered
                 .iter()
                 .filter_map(|entry| match &entry.outcome {
@@ -247,18 +248,27 @@ pub(crate) async fn run_read_many(
     }
 }
 
-/// Renders each issue of a bulk read as a JFM document. An issue that cannot
-/// be rendered fails alone, so it does not stop the others.
-pub(crate) fn render_jfm(
+/// Renders each issue of a bulk read as a JFM document, keyed as a read of
+/// that one issue keys it ([`ids_to_key_by`]). An issue that cannot be
+/// rendered fails alone, so it does not stop the others.
+pub(crate) async fn render_jfm(
+    client: &AtlassianClient,
     entries: Vec<BulkEntry<JiraIssue>>,
     instance_url: &str,
 ) -> Vec<BulkEntry<String>> {
+    let read = entries.iter().filter_map(|entry| match &entry.outcome {
+        BulkOutcome::Read(issue) => Some(issue),
+        BulkOutcome::Failed(_) => None,
+    });
+    let by_id = ids_to_key_by(client, read).await;
     entries
         .into_iter()
         .map(|entry| BulkEntry {
             outcome: match entry.outcome {
                 BulkOutcome::Read(issue) => {
-                    match issue_to_jfm_document(&issue, instance_url).and_then(|doc| doc.render()) {
+                    match issue_to_jfm_document_keyed(&issue, instance_url, &by_id)
+                        .and_then(|doc| doc.render())
+                    {
                         Ok(document) => BulkOutcome::Read(document),
                         Err(err) => BulkOutcome::Failed(format!(
                             "the issue was read but could not be rendered as JFM: {err:#}"

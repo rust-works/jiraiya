@@ -639,6 +639,14 @@ async fn plan_issue(
         .with_context(|| format!("Failed to clone {key}"))?;
     // Replacing a copied value is asked for, not something to warn of.
     create.warn_overrides = false;
+    // The document keys most fields by name alone. The clone also knows which
+    // field each was read from, so that a value is not copied into another
+    // field of its name. (Fields that share a name are keyed by ID.)
+    create.source_ids = issue
+        .custom_fields
+        .iter()
+        .map(|field| (field.name.clone(), field.id.clone()))
+        .collect();
     let plan = plan_create_fields(client, &create)
         .await
         .with_context(|| format!("Failed to clone {key}"))?;
@@ -1425,7 +1433,7 @@ mod tests {
         match id {
             "customfield_100" => "Story Points",
             "customfield_101" => "Reviewer",
-            "customfield_102" => "Team notes",
+            "customfield_102" | "customfield_105" => "Team notes",
             "customfield_103" => "Old rank",
             "customfield_104" | "customfield_9" => "Rank",
             "issuerestriction" => "Restrict to",
@@ -2114,6 +2122,86 @@ mod tests {
                 .await
                 .is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_clone_does_not_copy_a_value_into_another_field_of_its_name() {
+        // Issue #729: the original holds `Team notes` in `customfield_105`,
+        // which the create screen lacks; it has `customfield_102` of the name.
+        for (source_project, copied) in [(None, false), (Some("10002"), true)] {
+            let server = MockServer::start().await;
+            mount_issue(
+                &server,
+                "PROJ-1",
+                json!({
+                    "summary": "Original",
+                    "issuetype": {"name": "Task"},
+                    "customfield_105": "mine"
+                }),
+                json!({"customfield_105": screen_field("Team notes", json!({"type": "string"}))}),
+            )
+            .await;
+            let mut screen = task_screen();
+            screen["customfield_102"] = screen_field("Team notes", json!({"type": "string"}));
+            mount_screens(&server, "PROJ", &[("Task", "10001", screen)]).await;
+            let mut tagged = json!({"id": "customfield_105", "name": "Team notes", "custom": true});
+            if let Some(project) = source_project {
+                tagged["scope"] = json!({"type": "PROJECT", "project": {"id": project}});
+            }
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/field"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                    {"id": "customfield_102", "name": "Team notes", "custom": true},
+                    tagged
+                ])))
+                .mount(&server)
+                .await;
+
+            let plan = plan_clone(&client(&server), "PROJ-1", &CloneOptions::default())
+                .await
+                .unwrap();
+
+            let sent = plan.issues[0].fields.get("customfield_102");
+            assert_eq!(sent, copied.then(|| json!("mine")).as_ref());
+            let warned = plan
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("`Team notes (customfield_105)`"));
+            assert_eq!(warned, !copied, "{:?}", plan.warnings);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clone_copies_a_value_into_its_own_field_among_two_of_its_name() {
+        // The create screen has two fields called `Team notes`: the clone
+        // knows which one it read (issue #729).
+        let server = MockServer::start().await;
+        mount_issue(
+            &server,
+            "PROJ-1",
+            json!({
+                "summary": "Original",
+                "issuetype": {"name": "Task"},
+                "customfield_105": "mine"
+            }),
+            json!({"customfield_105": screen_field("Team notes", json!({"type": "string"}))}),
+        )
+        .await;
+        let mut screen = task_screen();
+        for id in ["customfield_102", "customfield_105"] {
+            screen[id] = screen_field("Team notes", json!({"type": "string"}));
+        }
+        mount_screens(&server, "PROJ", &[("Task", "10001", screen)]).await;
+
+        let plan = plan_clone(&client(&server), "PROJ-1", &CloneOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(plan.issues[0].fields["customfield_105"], json!("mine"));
+        assert!(!plan.issues[0].fields.contains_key("customfield_102"));
+        assert!(requests(&server, "GET", "/rest/api/3/field")
+            .await
+            .is_empty());
     }
 
     #[test]
