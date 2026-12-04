@@ -1699,7 +1699,7 @@ than the cap by that much:
 | `confluence_copy`                                                                                                 | all but the finished `task` of a tree copy: the new page, or `task_id` and `failure`                      |
 | `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch` | the report up to `progress.failed_issues`: `task_id`, any `failure` and `processed_issue_ids`             |
 | `jira_filter_create`, `jira_filter_update`, `jira_filter_favourite`                                               | the filter's `id`                                                                                         |
-| `jira_filter_share_add`                                                                                           | a first line, a YAML comment saying the share was added; the permission list after it can be cut          |
+| `jira_filter_share_add`                                                                                           | first, YAML comments saying the share was added, or why not; the permission list can be cut               |
 | every other tool that writes to the site, such as `jira_bulk_create`, `jira_transition` or `jira_delete`          | the whole answer                                                                                          |
 
 Each reason in `jira_bulk_create`'s `error`s, a clone's `failed` and a copy's

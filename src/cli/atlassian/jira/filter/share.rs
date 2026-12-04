@@ -368,10 +368,17 @@ impl JsonlSerialize for DefaultShareScope {
     }
 }
 
-/// A filter's share (or edit) permissions after one was added: the listing,
-/// headed in `table` by what changed.
+/// A filter's share (or edit) permissions after an add: the listing, headed
+/// in `table` by what changed, or by why nothing did.
 fn added_listing(shares: &FilterShareList, edit: bool) -> Listing {
-    let heading = if edit {
+    let heading = if let Some(note) = &shares.note {
+        let kind = if edit { "edit" } else { "share" };
+        format!(
+            "{}\nFilter {}'s {kind} permissions are:",
+            terminal::line(note),
+            shares.filter_id
+        )
+    } else if edit {
         format!(
             "Changed who can edit filter {}. Its edit permissions are now:",
             shares.filter_id
@@ -483,6 +490,7 @@ mod tests {
         .collect();
         FilterShareList {
             filter_id: "10000".to_string(),
+            note: None,
             permissions,
         }
     }
@@ -587,10 +595,29 @@ mod tests {
     }
 
     #[test]
+    fn added_listing_says_when_nothing_was_added() {
+        let mut shares = sample_shares();
+        shares.note = Some("Nothing was sent: group devs can already edit filter 10000.".into());
+        for (edit, kind) in [(true, "edit"), (false, "share")] {
+            let listing = added_listing(&shares, edit);
+            let table = listing.table_view();
+            assert!(
+                table.starts_with(&format!(
+                    "Nothing was sent: group devs can already edit filter 10000.\n\
+                     Filter 10000's {kind} permissions are:\nID "
+                )),
+                "{table}"
+            );
+            assert!(listing.plain_view().starts_with("7\tproject PROJ\n"));
+        }
+    }
+
+    #[test]
     fn shares_listing_says_when_nothing_is_shared() {
         let listing = shares_listing(
             &FilterShareList {
                 filter_id: "10000".to_string(),
+                note: None,
                 permissions: vec![],
             },
             false,
@@ -1032,6 +1059,7 @@ mod tests {
         );
         let empty = FilterShareList {
             filter_id: "10000".to_string(),
+            note: None,
             permissions: vec![],
         };
         let listing = shares_listing(&empty, true);

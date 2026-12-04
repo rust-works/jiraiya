@@ -809,7 +809,11 @@ jiraiya jira filter share default --set private                     # or authent
   `--role` a role name (in any case) or ID of that project. Only the owner can
   change a filter's shares, sharing with a role needs you to be in that role,
   and a site can turn off group or public sharing; Jira's refusal is shown as
-  it comes. `share add` prints the filter's shares afterwards.
+  it comes. `share add` prints the filter's shares afterwards. Jira answers
+  some adds with success and adds nothing, as when an edit permission already
+  lets the target see the filter; `share add` then says that no share was
+  added. On Cloud, `share add --edit` for a target that can already edit the
+  filter sends nothing and says so.
 - Jira renumbers all of a filter's share IDs whenever one is added or
   removed, and answers a removal of an ID the filter does not have as if it
   worked. So `share remove` reads the current shares first, refuses an ID that

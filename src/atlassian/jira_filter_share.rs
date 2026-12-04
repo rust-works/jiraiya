@@ -13,6 +13,12 @@
 //!   `DELETE` cannot remove one. They live in the filter's `editPermissions`,
 //!   which `PUT /rest/api/3/filter/{id}` replaces as a whole.
 //!
+//! Jira answers an added share with success even when it adds none, as when
+//! an edit permission already lets the target see the filter, so
+//! [`AtlassianClient::add_filter_share_permission`] looks for the target in
+//! the list it gets back, and says in [`FilterShareList::note`] when it is
+//! not there.
+//!
 //! Together the first two make a blind delete report success while changing
 //! nothing, so [`AtlassianClient::find_filter_share_permission`] reads the
 //! current list and callers remove only a permission it finds. Edit
@@ -155,6 +161,9 @@ impl FilterSharePermission {
 pub struct FilterShareList {
     /// The filter they belong to.
     pub filter_id: String,
+    /// Why nothing was added, when an add left the filter as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// The share permissions; empty when only the owner can see the filter.
     pub permissions: Vec<FilterSharePermission>,
 }
@@ -231,6 +240,21 @@ impl std::str::FromStr for FilterShareSpec {
 }
 
 impl FilterShareSpec {
+    /// The target in words, as the caller named it.
+    fn describe(&self) -> String {
+        match self {
+            Self::Project {
+                project,
+                role: Some(role),
+            } => format!("project {project}, role {role}"),
+            Self::Project { project, .. } => format!("project {project}"),
+            Self::Group(group) | Self::GroupId(group) => format!("group {group}"),
+            Self::User(user) => format!("user {user}"),
+            Self::Authenticated => "all logged-in users".to_string(),
+            Self::Global => "everyone (public)".to_string(),
+        }
+    }
+
     /// Refuses a target that should not get edit rights: every logged-in
     /// user or everyone. Edit rights go to a project, a project role, a group
     /// or a user, as in the Jira UI.
@@ -503,6 +527,26 @@ impl ResolvedShare {
 }
 
 impl FilterSharePermission {
+    /// Whether the permission is for `target`.
+    fn is_for(&self, target: &ResolvedShare) -> bool {
+        let is = |kind: &str, mine: &Option<String>, theirs: &str| {
+            self.share_type == kind && mine.as_deref() == Some(theirs)
+        };
+        match target {
+            // Jira matches group names in any case.
+            ResolvedShare::Group(name) => {
+                self.share_type == "group"
+                    && self
+                        .group_name
+                        .as_ref()
+                        .is_some_and(|mine| mine.to_lowercase() == name.to_lowercase())
+            }
+            ResolvedShare::GroupId(id) => is("group", &self.group_id, id),
+            ResolvedShare::UserKey(key) => is("user", &self.user_key, key),
+            other => self.resolved().is_ok_and(|mine| mine == *other),
+        }
+    }
+
     /// The permission as it was read, in the form `PUT
     /// /rest/api/3/filter/{id}` takes back, or an error when it lacks the IDs
     /// to write it (such as a share with a project the caller cannot see).
@@ -706,6 +750,7 @@ impl AtlassianClient {
         .await?;
         Ok(FilterShareList {
             filter_id: filter_id.to_string(),
+            note: None,
             permissions: entries.into_iter().map(Into::into).collect(),
         })
     }
@@ -728,7 +773,9 @@ impl AtlassianClient {
     }
 
     /// Shares a filter (`POST /rest/api/3/filter/{id}/permission`) and
-    /// returns all of its share permissions, renumbered by Jira.
+    /// returns all of its share permissions, renumbered by Jira, with a
+    /// [`FilterShareList::note`] when `spec` is not among them: Jira added
+    /// nothing.
     pub async fn add_filter_share_permission(
         &self,
         filter_id: &str,
@@ -746,9 +793,18 @@ impl AtlassianClient {
             "Failed to parse filter share permissions response",
         )
         .await?;
+        let permissions: Vec<FilterSharePermission> = entries.into_iter().map(Into::into).collect();
+        let note = (!permissions.iter().any(|p| p.is_for(&resolved))).then(|| {
+            format!(
+                "Jira added no share with {}, as when an edit permission already lets that \
+                 target see the filter.",
+                spec.describe()
+            )
+        });
         Ok(FilterShareList {
             filter_id: filter_id.to_string(),
-            permissions: entries.into_iter().map(Into::into).collect(),
+            note,
+            permissions,
         })
     }
 
@@ -824,6 +880,7 @@ impl AtlassianClient {
         })?;
         Ok(FilterShareList {
             filter_id: filter_id.to_string(),
+            note: None,
             permissions,
         })
     }
@@ -844,16 +901,18 @@ impl AtlassianClient {
             .await?;
         Ok(FilterShareList {
             filter_id: filter_id.to_string(),
+            note: None,
             permissions: filter.edit_permissions.unwrap_or_default(),
         })
     }
 
     /// Lets `spec` edit a filter, keeping its other edit permissions, and
     /// returns them all. Jira has no endpoint for one edit permission, so
-    /// this reads the filter's list and writes it back with `spec` added (Jira
-    /// folds a duplicate into one). The read and the write are not atomic: an
-    /// edit permission another client adds between them is lost. Every
-    /// logged-in user and everyone are refused before any request.
+    /// this reads the filter's list and writes it back with `spec` added.
+    /// When the list read already has `spec`, nothing is written, and
+    /// [`FilterShareList::note`] says so. The read and the write are not
+    /// atomic: an edit permission another client adds between them is lost.
+    /// Every logged-in user and everyone are refused before any request.
     ///
     /// Server and Data Center post one share permission with `edit: true`
     /// (`POST /rest/api/2/filter/{id}/permission`) instead, and the edit
@@ -878,6 +937,7 @@ impl AtlassianClient {
             .await?;
             return Ok(FilterShareList {
                 filter_id: filter_id.to_string(),
+                note: None,
                 permissions: entries
                     .into_iter()
                     .map(FilterSharePermission::from)
@@ -886,12 +946,19 @@ impl AtlassianClient {
             });
         }
         let current = self.get_filter_edit_permissions(filter_id).await?;
+        let target = ShareResolver::new(self).resolve(spec).await?;
+        if current.permissions.iter().any(|p| p.is_for(&target)) {
+            let note = format!(
+                "Nothing was sent: {} can already edit filter {filter_id}.",
+                spec.describe()
+            );
+            return Ok(FilterShareList {
+                note: Some(note),
+                ..current
+            });
+        }
         let mut inputs = written_back(filter_id, &current.permissions)?;
-        inputs.extend(
-            ShareResolver::new(self)
-                .edit_inputs(std::slice::from_ref(spec))
-                .await?,
-        );
+        inputs.push(target.filter_input());
         self.put_filter_edit_permissions(filter_id, inputs).await
     }
 
@@ -935,6 +1002,7 @@ impl AtlassianClient {
                     .await?;
                 Ok(FilterShareList {
                     filter_id: filter_id.to_string(),
+                    note: None,
                     permissions: remaining,
                 })
             }
@@ -1275,6 +1343,69 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(list.permissions.len(), 1);
         assert_eq!(list.permissions[0].id, "7");
+        assert_eq!(list.note, None);
+    }
+
+    /// Jira answers 201 with the filter's shares even when it added none.
+    #[tokio::test]
+    async fn add_share_that_jira_does_not_list_says_nothing_was_added() {
+        let server = MockServer::start().await;
+        mount_add(
+            &server,
+            serde_json::json!({"type": "group", "groupname": "devs"}),
+        )
+        .await;
+        let list = client(&server)
+            .add_filter_share_permission("10000", &FilterShareSpec::Group("devs".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(
+            list.note.as_deref(),
+            Some(
+                "Jira added no share with group devs, as when an edit permission already lets \
+                 that target see the filter."
+            )
+        );
+        assert_eq!(list.permissions.len(), 1);
+    }
+
+    #[test]
+    fn a_permission_is_for_the_target_it_names() {
+        let group = FilterSharePermission {
+            group_name: Some("Devs".to_string()),
+            group_id: Some("g-1".to_string()),
+            ..permission("group")
+        };
+        assert!(group.is_for(&ResolvedShare::Group("devs".to_string())));
+        assert!(group.is_for(&ResolvedShare::GroupId("g-1".to_string())));
+        assert!(!group.is_for(&ResolvedShare::Group("ops".to_string())));
+        assert!(!group.is_for(&ResolvedShare::GroupId("g-2".to_string())));
+        let project = FilterSharePermission {
+            project_id: Some("10001".to_string()),
+            ..permission("project")
+        };
+        let role = FilterSharePermission {
+            role_id: Some("10100".to_string()),
+            ..project.clone()
+        };
+        let whole = ResolvedShare::Project("10001".to_string());
+        let developers = ResolvedShare::Role {
+            project_id: "10001".to_string(),
+            role_id: "10100".to_string(),
+        };
+        assert!(project.is_for(&whole) && !project.is_for(&developers));
+        assert!(role.is_for(&developers) && !role.is_for(&whole));
+        let user = FilterSharePermission {
+            user_account_id: Some("acc-1".to_string()),
+            user_key: Some("JIRAUSER1".to_string()),
+            ..permission("user")
+        };
+        assert!(user.is_for(&ResolvedShare::User("acc-1".to_string())));
+        assert!(user.is_for(&ResolvedShare::UserKey("JIRAUSER1".to_string())));
+        assert!(!user.is_for(&ResolvedShare::User("acc-2".to_string())));
+        assert!(permission("loggedin").is_for(&ResolvedShare::Authenticated));
+        assert!(permission("global").is_for(&ResolvedShare::Global));
+        assert!(!permission("project-unknown").is_for(&whole));
     }
 
     #[tokio::test]
@@ -1898,6 +2029,29 @@ pub(crate) mod tests {
             .unwrap();
         let ids: Vec<&str> = list.permissions.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["11", "12"]);
+    }
+
+    #[tokio::test]
+    async fn add_edit_permission_already_there_writes_nothing() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_filter(&server, serde_json::json!([role_share_json(9)]), 1).await;
+        let list = client(&server)
+            .add_filter_edit_permission(
+                "10000",
+                &FilterShareSpec::Project {
+                    project: "PROJ".to_string(),
+                    role: Some("Developers".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            list.note.as_deref(),
+            Some("Nothing was sent: project PROJ, role Developers can already edit filter 10000.")
+        );
+        assert_eq!(list.permissions[0].id, "9");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
