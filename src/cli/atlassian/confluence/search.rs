@@ -206,34 +206,27 @@ fn table_excerpt(excerpt: &str) -> String {
 
 /// Search results as a listing. `table` shows each excerpt, cut short, on an
 /// indented line under its hit; `csv` and `plain` carry it whole in an
-/// `EXCERPT` column, present when any hit has one.
+/// `EXCERPT` column, empty for a hit without one.
 fn search_results_listing(result: &ConfluenceSearchResults) -> Listing {
-    let hits = || result.results.iter();
-    let with_excerpts = hits().any(|hit| hit.excerpt.is_some());
-    let mut columns = vec![
+    let mut table = Table::new([
         Column::new("ID"),
         Column::new("TYPE"),
         Column::new("SPACE"),
         Column::new("MODIFIED").min_width(10),
         Column::new("TITLE"),
-    ];
-    if with_excerpts {
-        columns.push(Column::new("EXCERPT").data_only());
-    }
-    let mut table = Table::new(columns);
-    for hit in hits() {
+        Column::new("EXCERPT").data_only(),
+    ]);
+    for hit in &result.results {
         // `table` shows the date part of an ISO 8601 timestamp.
         let modified = hit.last_modified.as_deref().unwrap_or_default();
-        let mut row = vec![
+        let row = vec![
             Cell::new(&hit.id),
             Cell::new(&hit.content_type),
             Cell::new(&hit.space_key),
             Cell::new(modified).shown_as(modified.get(..10).unwrap_or(modified)),
             Cell::new(&hit.title),
+            Cell::new(hit.excerpt.clone().unwrap_or_default()),
         ];
-        if with_excerpts {
-            row.push(Cell::new(hit.excerpt.clone().unwrap_or_default()));
-        }
         let detail = hit
             .excerpt
             .as_deref()
@@ -548,7 +541,10 @@ mod tests {
         };
         let listing = search_results_listing(&result);
         assert_eq!(listing.table_view(), "No results found.\n");
-        assert_eq!(listing.csv_view(), "\"ID\",TYPE,SPACE,MODIFIED,TITLE\r\n");
+        assert_eq!(
+            listing.csv_view(),
+            "\"ID\",TYPE,SPACE,MODIFIED,TITLE,EXCERPT\r\n"
+        );
     }
 
     #[test]
@@ -564,9 +560,9 @@ mod tests {
         };
         assert_eq!(
             search_results_listing(&result).csv_view(),
-            "\"ID\",TYPE,SPACE,MODIFIED,TITLE\r\n\
-             12345,page,ENG,,Architecture Overview\r\n\
-             67890,page,DOC,,Getting Started\r\n"
+            "\"ID\",TYPE,SPACE,MODIFIED,TITLE,EXCERPT\r\n\
+             12345,page,ENG,,Architecture Overview,\r\n\
+             67890,page,DOC,,Getting Started,\r\n"
         );
     }
 
@@ -629,7 +625,7 @@ mod tests {
         };
         assert_eq!(
             search_results_listing(&result).plain_view(),
-            "999\tpage\t\t\tOrphan Page\n"
+            "999\tpage\t\t\tOrphan Page\t\n"
         );
     }
 

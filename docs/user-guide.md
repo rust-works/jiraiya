@@ -41,8 +41,8 @@ jiraiya confluence search --space ENG -o plain | cut -f1,5
 jiraiya jira search --project PROJ -o plain | awk -F'\t' '$2 == "Done" {print $1}'
 ```
 
-Both have the table's columns, in the table's order, with these differences in
-the values:
+Both have the table's columns, in the table's order, and the same ones whatever
+the data holds (see below), with these differences in the values:
 
 - Values are whole. Where the table shortens one (a search excerpt, a worklog
   comment, a create field's allowed values, a date), `csv` and `plain` carry all
@@ -53,11 +53,14 @@ the values:
   watcher counts) go to stderr, so stdout holds only data.
 - A note the table adds to a value, such as `[folder]`, `(disabled)` or
   `(can edit)`, is part of the value.
-- A column the table leaves out when no row fills it is left out here too:
-  `DEFAULT` (priorities and resolutions on Server and Data Center), `PARENT`
-  (field options), `VISIBLE TO` (worklogs) and `EXCERPT` (Confluence search).
-  `--fields` adds a column for each field. Read CSV by its header, and check the
-  columns before relying on a position in `plain`.
+
+The columns do not depend on the data, so a position in `plain` means the same
+from one run of a command to the next. These are there, empty where unused, even
+when the table leaves them out: `DEFAULT` (priorities and resolutions on Server
+and Data Center), `PARENT` (field options) and `VISIBLE TO` (worklogs).
+Confluence search has `EXCERPT` too, which the table shows under each result.
+What a command is asked for does change the columns: `--fields` adds one for each
+field.
 
 **`csv`** follows [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180): a header
 row, lines ending in CRLF, and double quotes (with quotes inside doubled) around
@@ -1281,11 +1284,11 @@ jiraiya jira resolution list
 ```
 
 Each lists ID, name and whether it is the default; `-o yaml` adds the
-description. Server and Data Center do not mark a default, so there the table has
-no DEFAULT column and YAML or JSON output no `is_default`, and `priority list`
-takes no `--project`. Priority names are what `--set-field "Priority=..."` and the
-`priority:` frontmatter take; resolution names are what `transition execute
---resolution` takes.
+description. Server and Data Center do not mark a default, so there the table
+has no DEFAULT column (`csv` and `plain` leave it empty) and YAML or JSON output
+no `is_default`, and `priority list` takes no `--project`. Priority names are
+what `--set-field "Priority=..."` and the `priority:` frontmatter take;
+resolution names are what `transition execute --resolution` takes.
 
 ### Fields
 
@@ -1305,8 +1308,8 @@ several fails and lists their IDs and names to choose from. Every option is
 listed, however many pages Jira splits them into. A disabled option (kept on
 the issues that have it, but no longer offered) is listed with `(disabled)`
 after its value, and `disabled: true` in YAML or JSON. For a cascading select,
-the table gains a `PARENT` column naming each child option's parent, and YAML
-or JSON gives the child's `parent_id` and `parent_value`.
+the table gains a `PARENT` column naming each child option's parent (`csv` and
+`plain` always have it), and YAML or JSON gives the child's `parent_id` and `parent_value`.
 
 To set a field on an issue:
 
@@ -1559,8 +1562,8 @@ emailing the issue's watchers, and `delete` names the estimate change and
 `--visibility-type role|group` restricts a worklog on `add` and `edit`, with
 `--visibility-value NAME` for a role or group name, or `--visibility-id ID`
 for a group ID. A role is given by name only.
-`worklog list` adds a `VISIBLE TO` column when a listed worklog is restricted,
-and its JSON and YAML output carry Jira's `visibility` object. Jira refuses a
+`worklog list` adds a `VISIBLE TO` column to the table when a listed worklog is
+restricted (`csv` and `plain` always have it), and its JSON and YAML output carry Jira's `visibility` object. Jira refuses a
 group restriction when group-level visibility is turned off for the site.
 `worklog edit --clear-visibility` removes a restriction (on its own, or with
 other changes); an `edit` without either flag keeps the current one.

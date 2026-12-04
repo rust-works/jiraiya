@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraPriority;
-use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Lists JIRA issue priorities.
@@ -65,22 +65,22 @@ async fn run_list_priorities(
 
 /// The priorities as a listing.
 fn priorities_listing(priorities: &[JiraPriority]) -> Listing {
-    // Server and Data Center do not say which is the default.
-    let with_default = priorities.iter().any(|p| p.is_default.is_some());
-    let headers: &[&str] = if with_default {
-        &["ID", "DEFAULT", "NAME"]
-    } else {
-        &["ID", "NAME"]
-    };
+    // Server and Data Center do not say which is the default, so `table`
+    // leaves the column out there.
+    let columns = [
+        Column::new("ID"),
+        Column::new("DEFAULT").when_filled(),
+        Column::new("NAME"),
+    ];
     let rows = priorities.iter().map(|p| {
-        let mut row = vec![Cell::new(&p.id)];
-        if with_default {
-            row.push(Cell::mark(p.is_default == Some(true)));
-        }
-        row.push(Cell::new(&p.name));
-        row
+        let default = p.is_default.map(Cell::mark);
+        vec![
+            Cell::new(&p.id),
+            default.unwrap_or_else(|| Cell::optional(None::<String>)),
+            Cell::new(&p.name),
+        ]
     });
-    let table = Table::new(headers.iter().copied()).full_rule().rows(rows);
+    let table = Table::new(columns).full_rule().rows(rows);
     Listing::new(table).empty_text("No priorities found.")
 }
 
@@ -125,11 +125,19 @@ mod tests {
     fn priorities_listing_without_defaults_drops_the_column() {
         let mut major = priority("3", "Major", false);
         major.is_default = None;
+        let listing = priorities_listing(&[major]);
         assert_eq!(
-            priorities_listing(&[major]).table_view(),
+            listing.table_view(),
             "ID  NAME\n\
              --  -----\n\
              3   Major\n"
+        );
+        // `csv` and `plain` have it all the same, empty.
+        assert_eq!(listing.csv_view(), "\"ID\",DEFAULT,NAME\r\n3,,Major\r\n");
+        assert_eq!(listing.plain_view(), "3\t\tMajor\n");
+        assert_eq!(
+            priorities_listing(&[]).csv_view(),
+            "\"ID\",DEFAULT,NAME\r\n"
         );
     }
 

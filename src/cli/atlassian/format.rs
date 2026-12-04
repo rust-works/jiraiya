@@ -12,6 +12,11 @@
 //! column formats show, and what `-o table` puts around it. So every command
 //! that takes `-o table` takes `csv` and `plain`, with the same columns.
 //!
+//! The columns of `csv` and `plain` do not depend on the data that comes back,
+//! so that a position or a header can be relied on (rust-works/jiraiya#562). A
+//! column the data may leave empty is added all the same, and left out of
+//! `table` alone ([`Column::when_filled`]).
+//!
 //! Most of what they show comes from other users of the site, so none of the
 //! three passes a control character to a terminal
 //! ([`crate::utils::terminal`]). `table` and `plain` also leave out the
@@ -130,6 +135,7 @@ pub struct Column {
     right: bool,
     min_width: usize,
     data_only: bool,
+    when_filled: bool,
 }
 
 impl Column {
@@ -160,6 +166,14 @@ impl Column {
     #[must_use]
     pub fn data_only(mut self) -> Self {
         self.data_only = true;
+        self
+    }
+
+    /// Has `table` leave the column out unless some row has a value in it.
+    /// `csv` and `plain` always have it.
+    #[must_use]
+    pub fn when_filled(mut self) -> Self {
+        self.when_filled = true;
         self
     }
 }
@@ -293,7 +307,10 @@ impl Table {
             .columns
             .iter()
             .enumerate()
-            .filter(|(_, column)| !column.data_only)
+            .filter(|&(i, column)| {
+                let filled = || self.rows.iter().any(|row| !row.cells[i].value.is_empty());
+                !column.data_only && (!column.when_filled || filled())
+            })
             .map(|(i, column)| {
                 let header = (!self.headerless).then(|| headers[i].chars().count());
                 let width = rows
@@ -869,6 +886,35 @@ mod tests {
             Listing::new(table).csv_view(),
             "\"ID\",TITLE,EXCERPT\r\n1,One,a long excerpt\r\n2,Two,\r\n"
         );
+    }
+
+    #[test]
+    fn a_column_shown_when_filled_is_always_in_csv_and_plain() {
+        let table = |note: Cell| {
+            let columns = [
+                Column::new("ID"),
+                Column::new("NOTE").when_filled(),
+                Column::new("NAME"),
+            ];
+            Listing::new(Table::new(columns).rows([
+                vec![
+                    Cell::new("1"),
+                    Cell::optional(None::<String>),
+                    Cell::new("a"),
+                ],
+                vec![Cell::new("2"), note, Cell::new("b")],
+            ]))
+        };
+        let unused = table(Cell::optional(None::<String>));
+        assert_eq!(unused.table_view(), "ID  NAME\n--  ----\n1   a\n2   b\n");
+        assert_eq!(unused.csv_view(), "\"ID\",NOTE,NAME\r\n1,,a\r\n2,,b\r\n");
+        assert_eq!(unused.plain_view(), "1\t\ta\n2\t\tb\n");
+        let used = table(Cell::new("x"));
+        assert_eq!(
+            used.table_view(),
+            "ID  NOTE  NAME\n--  ----  ----\n1   -     a\n2   x     b\n"
+        );
+        assert_eq!(used.csv_view(), "\"ID\",NOTE,NAME\r\n1,,a\r\n2,x,b\r\n");
     }
 
     #[test]
