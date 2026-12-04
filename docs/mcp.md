@@ -719,7 +719,8 @@ before retrying, or the retry may create issues a second time. A `jira_clone`
 cancelled while it still reads the original creates nothing. A delete cancelled
 after the move to the trash does not purge: the page, blog post or attachment
 stays in the trash, from which it can be restored, and a call cancelled before
-that move deletes nothing.
+that move deletes nothing. A purge of an item that was already in the trash is
+one request, so it runs to its end like any other change of one request.
 
 Any other change to the site runs to its end, so that it is not left half made,
 with one limit that applies to every change: once the call is cancelled, no
@@ -729,7 +730,8 @@ retrying](troubleshooting.md#rate-limits-and-timeouts) fails there instead,
 ending any wait for the retry, so that it cannot reach the site long after the
 cancel. A change of several requests whose later request fails this way is left
 part made. The exception is the labels of a new page made from a template, which
-are retried so that the page does not lack them. Reads are retried as before.
+are retried so that the page does not lack them. GETs are retried as before; a
+search or lookup that Atlassian takes as a POST is not.
 
 The MCP server library drops the response to a cancelled call, so the client
 never sees what it returned. When the client sends a `progressToken`, a call
