@@ -14,8 +14,6 @@ use rmcp::service::ServiceExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 
-use jiraiya::mcp::JiraiyaServer;
-
 /// The newest revision that still has an `initialize` handshake in rmcp 3.12.
 const NEWEST_WITH_INITIALIZE: &str = "2025-11-25";
 
@@ -28,10 +26,11 @@ struct Connection {
 impl Connection {
     fn open() -> Self {
         let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let server = common::server();
         tokio::spawn(async move {
             // The handshake may legitimately fail in some tests; the server
             // task ends either way when the client half is dropped.
-            if let Ok(service) = JiraiyaServer::new().serve(server_transport).await {
+            if let Ok(service) = server.serve(server_transport).await {
                 let _ = service.waiting().await;
             }
         });

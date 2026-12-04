@@ -45,18 +45,12 @@ fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
 
 /// `jiraiya auth login` with `HOME` at `home` and no credential variables.
 fn login_command(home: &std::path::Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_jiraiya"));
+    let mut command = common::binary(env!("CARGO_BIN_EXE_jiraiya"));
     command
         .args(["auth", "login"])
         .env("HOME", home)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for (key, _) in std::env::vars_os() {
-        let name = key.to_string_lossy();
-        if name.starts_with("ATLASSIAN_") || name.starts_with("JIRAIYA_") {
-            command.env_remove(&key);
-        }
-    }
     command
 }
 

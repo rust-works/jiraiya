@@ -64,6 +64,14 @@ Thank you for your interest in contributing to jiraiya.
    `JIRAIYA_TEST_TIMEOUT_SCALE`, for example
    `JIRAIYA_TEST_TIMEOUT_SCALE=4 cargo test --all-features`.
 
+   No test may read your own `~/.jiraiya/settings.json`. A test under
+   `tests/` therefore runs a binary only through `common::binary` or
+   `common::logged_binary`, and builds an MCP server in process only through
+   `common::server` or `common::server_with`; `tests/hermetic_test.rs` fails
+   one that goes around them. On Windows a debug build reads `HOME` as the
+   home directory, as these tests need. A release build does not, so there
+   `cargo test --release` refuses to run them while you have a settings file.
+
 4. If you changed the CLI surface (a subcommand, flag or help text), review
    the golden snapshot of `jiraiya help-all` in
    `tests/snapshots/integration_test__help_all_output.snap`. A test fails when
