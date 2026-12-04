@@ -2471,9 +2471,11 @@ fn is_table_separator(line: &str) -> bool {
 /// (see issue #579).  This allows code spans and other inline content that
 /// contain literal `|` to survive round-trip through a pipe table.
 fn parse_table_row(line: &str) -> Vec<String> {
-    let trimmed = line.trim();
-    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
+    let line = line.trim_start();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    // With no closing `|`, the end of the line is that of the last cell, to be
+    // trimmed as one: it may hold an escaped space, or a no-break space.
+    let trimmed = line.trim_end().strip_suffix('|').unwrap_or(line);
 
     let mut cells: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -2547,7 +2549,7 @@ fn apply_column_alignment(para: &mut AdfNode, alignment: Option<&str>) {
 /// Extracts `{attrs}` prefix from a pipe table cell text.
 /// Returns `(remaining_text, Option<adf_attrs_json>)`.
 fn extract_cell_attrs(cell_text: &str) -> (String, Option<serde_json::Value>) {
-    let trimmed = cell_text.trim_start();
+    let trimmed = cell_text.trim_start_matches([' ', '\t']);
     if !trimmed.starts_with('{') {
         return (cell_text.to_string(), None);
     }
@@ -20288,6 +20290,23 @@ x
         assert_eq!(pipe_cell_texts(md), [["a", "b"], ["c", "d"]]);
     }
 
+    /// With no closing `|`, the last cell runs to the end of the line.
+    #[test]
+    fn a_last_cell_without_a_closing_pipe_keeps_its_text() {
+        for (cell, text) in [
+            (" d\\    ", "d "),
+            (" d\\\t ", "d\t"),
+            (" d\\ ", "d\\"),
+            (" d\u{a0}  ", "d\u{a0}"),
+        ] {
+            let md = format!("| a | b\n|---|---\n| c |{cell}\n");
+            assert_eq!(pipe_cell_texts(&md)[1], ["c", text], "{cell:?}");
+        }
+        // White space of any kind may follow a closing `|`.
+        let md = "| a | b |\u{a0}\n|---|---|\n| c | d |  \n";
+        assert_eq!(pipe_cell_texts(md), [["a", "b"], ["c", "d"]]);
+    }
+
     #[test]
     fn a_separator_row_padded_with_tabs_gives_each_column_its_alignment() {
         let md = "|\ta\t|\tb\t|\tc\t|\n|\t:--\t|\t:-:\t|\t--:\t|\n|\td\t|\te\t|\tf\t|\n";
@@ -20327,6 +20346,8 @@ x
             (" {bg=#ff0000}    red    ", "red"),
             ("    {bg=#ff0000}\\    red\\     ", "    red "),
             (" {bg=#ff0000} \u{a0}red ", "\u{a0}red"),
+            // So braces after other white space are not the cell's attributes.
+            (" \u{a0}{bg=#ff0000} ", "\u{a0}{bg=#ff0000}"),
         ] {
             let md = format!("|{cell}| h |\n|---|---|\n|{cell}| d |\n");
             let texts = pipe_cell_texts(&md);
