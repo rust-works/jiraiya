@@ -454,6 +454,29 @@ mod tests {
     }
 
     #[test]
+    fn list_objects_without_the_field_are_left_alone() {
+        for schema in [
+            // `share` refers to no definition, and `editors` to a malformed one.
+            json!({"properties": {
+                "share": {"items": {"type": "object"}},
+                "editors": {"items": {"$ref": 5}},
+            }}),
+            // The definition referred to is missing, or lacks the field.
+            json!({
+                "properties": {
+                    "share": {"items": {"$ref": "#/$defs/Gone"}},
+                    "editors": {"items": {"$ref": "#/$defs/Other"}},
+                },
+                "$defs": {"Other": {"properties": {"group": {"type": "string"}}}},
+            }),
+        ] {
+            let mut described = object(schema.clone());
+            describe_parameters("jira_filter_create", &mut described);
+            assert_eq!(Value::Object(described), schema);
+        }
+    }
+
+    #[test]
     fn urls_in_list_objects_become_keys() {
         let schema = JsonObject::new();
         let mut arguments = object(json!({
