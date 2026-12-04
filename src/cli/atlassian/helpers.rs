@@ -2427,13 +2427,19 @@ mod tests {
             .unwrap()
             .render()
             .unwrap();
-        let changed = replaced(&original, &[("\nBody", "\n> Body\n> {fontSize=small}")]);
+        let changed = replaced(
+            &original,
+            &[(
+                "\nBody",
+                "\n:::panel{type=info}\nBody\n{fontSize=small}\n:::",
+            )],
+        );
         let err = apply_jira_edit("PROJ-1", &client, &issue, &original, &changed)
             .await
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("`fontSize` on a `paragraph` in a `blockquote`"),
+                .contains("`fontSize` on a `paragraph` in a `panel`"),
             "{err}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());

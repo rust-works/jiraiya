@@ -229,9 +229,11 @@ const NO_RULE_BREAKOUT_PARENTS: &[&str] = &[
 /// Each was written to a Confluence page and a Jira issue and read back:
 /// Confluence dropped the mark (a bodied macro holding an aligned paragraph
 /// came back as a `legacy-content` extension) and Jira refused the document
-/// with a 400 (issue rust-works/jiraiya#181). Jira refuses a panel's and a
-/// rule's `breakout` everywhere, so their rows say where Confluence drops it.
-/// Parents that were not probed are not listed, so they stay permissive.
+/// with a 400 (issue rust-works/jiraiya#181, and rust-works/jiraiya#706 for
+/// `fontSize` on a paragraph directly in a quote; a paragraph of a list item
+/// in a quote keeps it). Jira refuses a panel's and a rule's `breakout`
+/// everywhere, so their rows say where Confluence drops it. Parents that were
+/// not probed are not listed, so they stay permissive.
 const BLOCK_MARKS_REFUSED_UNDER: &[(&str, &[&str], &[&str])] = &[
     ("codeBlock", NO_CODE_BREAKOUT_PARENTS, &["breakout"]),
     ("expand", &["layoutColumn"], &["breakout"]),
@@ -244,6 +246,7 @@ const BLOCK_MARKS_REFUSED_UNDER: &[(&str, &[&str], &[&str])] = &[
         &["alignment", "indentation"],
     ),
     ("paragraph", &["tableCell", "tableHeader"], &["indentation"]),
+    ("paragraph", &["blockquote"], &["fontSize"]),
 ];
 
 /// Whether `node_type` loses `mark_type` under `parent_type`.
@@ -1648,9 +1651,6 @@ mod tests {
                     assert_eq!(disallowed(&v), vec![(mark_type.as_str(), context.as_str())]);
                 }
             }
-            // A small font size is kept everywhere.
-            let small = mark("fontSize", Some(serde_json::json!({"fontSize": "small"})));
-            assert!(run_block_under(parent, block("paragraph", vec![small])).is_empty());
         }
         for parent in ["tableCell", "tableHeader"] {
             assert!(run_block_under(parent, block("paragraph", vec![align()])).is_empty());
@@ -1659,6 +1659,39 @@ mod tests {
             let context = format!("paragraph inside {parent}");
             assert_eq!(disallowed(&v), vec![("indentation", context.as_str())]);
         }
+    }
+
+    #[test]
+    fn a_small_font_size_is_refused_on_a_paragraph_directly_in_a_quote() {
+        let small = || mark("fontSize", Some(serde_json::json!({"fontSize": "small"})));
+        for parent in [
+            "doc",
+            "bodiedExtension",
+            "expand",
+            "layoutColumn",
+            "listItem",
+            "nestedExpand",
+            "panel",
+            "tableCell",
+            "tableHeader",
+        ] {
+            let v = run_block_under(parent, block("paragraph", vec![small()]));
+            assert!(v.is_empty(), "{parent}: {v:?}");
+        }
+        let v = run_block_under("blockquote", block("paragraph", vec![small()]));
+        assert_eq!(
+            disallowed(&v),
+            vec![("fontSize", "paragraph inside blockquote")]
+        );
+
+        // As JFM writes them: the attrs line inside the quote.
+        use crate::atlassian::adf_validated::body_to_validated_adf;
+        let refused = body_to_validated_adf("> small\n> {fontSize=small}\n").unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("paragraph inside blockquote"),
+            "{refused:#}"
+        );
+        body_to_validated_adf("> - small\n>   {fontSize=small}\n").unwrap();
     }
 
     #[test]

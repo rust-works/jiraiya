@@ -1,5 +1,5 @@
-//! The block marks Jira refuses that the shared ADF validator accepts
-//! (issue rust-works/jiraiya#529).
+//! The block marks Jira refuses that the shared ADF validator accepts in some
+//! document (issue rust-works/jiraiya#529).
 //!
 //! [`crate::atlassian::adf_mark_schema`] serves both products, so it takes a
 //! block mark that Confluence stores. Jira answers a document holding one of
@@ -7,6 +7,10 @@
 //! Document Format") that names neither the mark nor the node, so [`check_marks`]
 //! refuses it first. It is the Jira counterpart of the Confluence-only
 //! [`crate::atlassian::confluence_links::check_dates`].
+//!
+//! `fontSize` on a paragraph in a quote is refused by the shared validator too,
+//! as Confluence drops it (issue rust-works/jiraiya#706). It stays listed here
+//! for the values the validator does not read (`check_documents`).
 //!
 //! It is run where a Jira body or rich-text value is read, so that a dry run
 //! refuses it too, and again by the client functions that send one, so that no
@@ -249,11 +253,6 @@ mod tests {
                 "`breakout`",
             ),
             (
-                json!([quote(json!([paragraph(small())]))]),
-                "`fontSize` on a `paragraph` in a `blockquote`.",
-                "`fontSize` (in JFM",
-            ),
-            (
                 json!([table(
                     "tableCell",
                     json!([]),
@@ -293,7 +292,8 @@ mod tests {
     #[test]
     fn every_mark_is_listed_once() {
         let message = refusal(json!([
-            quote(json!([code(breakout()), paragraph(small())])),
+            quote(json!([code(breakout())])),
+            panel(json!([paragraph(small())])),
             quote(json!([code(breakout())])),
             {"type": "rule", "marks": breakout()},
         ]));
@@ -301,9 +301,23 @@ mod tests {
             message,
             "Jira refuses these block marks, with an HTTP 400 that does not name them: \
              `breakout` on a `codeBlock` in a `blockquote`, `fontSize` on a `paragraph` in a \
-             `blockquote`, `breakout` on a `rule`. Delete `breakout` (in JFM, `breakout` and \
+             `panel`, `breakout` on a `rule`. Delete `breakout` (in JFM, `breakout` and \
              `breakoutWidth` on the `{…}` line after the block); `fontSize` (in JFM, on the \
              `{…}` line after the paragraph)"
+        );
+    }
+
+    #[test]
+    fn a_font_size_in_a_quote_is_refused_where_the_validator_does_not_read() {
+        // The shared validator refuses it as well (issue #706), but a raw bulk
+        // edit is not validated.
+        let content = json!([quote(json!([paragraph(small())]))]);
+        ValidatedAdfDocument::try_new(doc(content.clone())).unwrap_err();
+        let raw = json!({"adfValue": {"version": 1, "type": "doc", "content": content}});
+        let message = check_documents(&raw).unwrap_err().to_string();
+        assert!(
+            message.contains("`fontSize` on a `paragraph` in a `blockquote`."),
+            "{message}"
         );
     }
 
