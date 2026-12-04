@@ -886,7 +886,7 @@ mod tests {
             |c| c.submit_bulk_operation(BulkOperation::Watch, &serde_json::json!({})),
             gap
         );
-        refused!(s, |c| c.bulk_delete_subtasks(&keys), gap);
+        refused!(s, |c| c.bulk_delete_subtasks(&keys, false), gap);
         refused!(s, |c| c.bulk_task_progress("1"), gap);
         refused!(s, |c| c.bulk_transitions(&keys), gap);
         refused!(s, |c| c.bulk_editable_fields(&keys, None), gap);

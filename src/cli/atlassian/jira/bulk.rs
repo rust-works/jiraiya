@@ -738,8 +738,9 @@ impl DeleteCommand {
         let summary = if self.write.force && !self.write.dry_run {
             format!("permanently delete {selected} ({})", describe_keys(&keys))
         } else {
-            // This also refuses a key that names no issue.
-            let subtasks = client.bulk_delete_subtasks(&keys).await?;
+            // This also refuses a selected issue that cannot be read.
+            let by_query = self.selection.jql.is_some();
+            let subtasks = client.bulk_delete_subtasks(&keys, by_query).await?;
             format!(
                 "permanently delete {}",
                 describe_delete(&selected, &keys, &subtasks)
