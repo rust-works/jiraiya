@@ -2898,7 +2898,8 @@ Neither product stores a border on a table cell or header cell
   page write, a create and a comment warn that it will not be stored, and still
   send it.
 - Jira refuses a description holding one with an HTTP 400 that says only that
-  the document is not valid ADF.
+  the document is not valid ADF, so a Jira write holding one is refused before
+  it is sent, with the [other marks Jira refuses](#block-attributes).
 
 The same goes for a `backgroundColor` mark on a cell, which only ADF input can
 give: set the cell's `background` attribute (`bg=`) instead, which both keep. A
