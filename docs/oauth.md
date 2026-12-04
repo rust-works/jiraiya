@@ -163,8 +163,11 @@ a new one or to log in.
 
 `jiraiya login` or `jiraiya auth login` over a saved OAuth login removes it from
 that `env` map but **does not revoke it** at Atlassian. A copy of its tokens (in
-an old backup of `settings.json`, say) can be used until they expire. Both
-commands say so on standard error.
+an old backup of `settings.json`, say) may still work, and each use of a refresh
+token renews it: the 3LO guide gives 90 days without use as its expiry. Both
+commands note this on standard error. jiraiya cannot tell whether the access has
+been removed since, so the note also appears when what is replaced is already
+dead; there is nothing to do then.
 
 To end it, remove the app's access at
 <https://id.atlassian.com/manage-profile/apps>, signed in to the account of the

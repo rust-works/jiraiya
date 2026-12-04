@@ -155,7 +155,11 @@ fn save_login_to(
         instance_url: auth::check_instance_url_to_save(settings_path, profile, instance_url)?,
         auth,
     };
-    let replaced = auth::save_credentials_to(settings_path, profile, &credentials)?;
+    // The note goes out before anything is printed to standard output: if that
+    // fails, a later login cannot say it again, the replaced tokens being gone.
+    if auth::save_credentials_to(settings_path, profile, &credentials)? {
+        report_replaced_login(Replacement::OtherCredential, err)?;
+    }
     safe_println!(
         "\nCredentials saved to ~/.jiraiya/settings.json{}",
         profile_suffix(profile)
@@ -164,9 +168,6 @@ fn save_login_to(
     safe_println!("  Authentication: {:?}", credentials.auth.mode());
     if let AtlassianAuth::Basic { email, .. } = &credentials.auth {
         safe_println!("  Email: {email}");
-    }
-    if replaced {
-        report_replaced_login(Replacement::OtherCredential, err)?;
     }
     println!("\nRun `jiraiya auth status` to verify.");
     Ok(())
@@ -367,8 +368,11 @@ pub(super) enum Replacement {
     OtherCredential,
 }
 
-/// Says that the OAuth login just replaced in `settings.json` is still good at
-/// Atlassian, and how the user can end it.
+/// Says that the OAuth login just replaced in `settings.json` was not revoked,
+/// so may still be good at Atlassian, and how the user can end it. jiraiya
+/// cannot tell whether it is: the user may have removed the app's access
+/// already, as the note itself advises, and the dead tokens are then what is
+/// replaced.
 ///
 /// Nothing is revoked here. Atlassian keeps one grant per app and account and
 /// does not say what revoking a token does to it, so revoking the old token
@@ -385,11 +389,12 @@ pub(super) fn report_replaced_login(
     };
     safe_writeln!(
         err,
-        "Note: the OAuth login that was replaced has not been revoked at Atlassian, so a copy of \
-         its tokens (in an old backup, say) can be used until they expire. To end them, remove the \
-         app's access at https://id.atlassian.com/manage-profile/apps, signed in to that login's \
-         account. This ends every login that account made with that app, in other profiles and on \
-         other machines too; {consequence}."
+        "Note: jiraiya did not revoke the OAuth login that was replaced. Unless you have removed \
+         the app's access since that login was made, a copy of its tokens (in an old backup, say) \
+         may still work, and a refresh token is renewed each time it is used. To end them, remove \
+         the app's access at https://id.atlassian.com/manage-profile/apps, signed in to that \
+         login's account. This ends every login that account made with that app, in other \
+         profiles and on other machines too; {consequence}."
     )
 }
 
@@ -777,7 +782,8 @@ mod tests {
         ] {
             let note = note_of_saving_over(settings, profile);
             for expected in [
-                "has not been revoked at Atlassian",
+                "jiraiya did not revoke the OAuth login that was replaced",
+                "Unless you have removed the app's access since that login was made",
                 "https://id.atlassian.com/manage-profile/apps",
                 "every login that account made with that app",
                 "the credentials just saved do not depend on it",
