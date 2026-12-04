@@ -7,21 +7,30 @@
 //! - [`EditMeta`] fetched for the target issue (or create target).
 //!
 //! Output: `{ field_id -> api_json }` ready to be merged into a PUT/POST.
+//!
+//! A name or a custom field ID can mean more than one field. The write, create
+//! and read paths share the rules that tell them apart ([`is_namesake`],
+//! [`local_section`], [`ids_to_key_by`]).
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::atlassian::account_id::{is_account_id, not_an_account_id, ACCOUNT_ID_FORMS};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
-use crate::atlassian::document::{keep_scalars_as_written, CustomFieldSection};
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::document::{
+    extract_custom_field_scalar, is_adf_document, keep_scalars_as_written, CustomFieldSection,
+};
 use crate::atlassian::jira_bulk::BulkFieldOption;
 use crate::atlassian::jira_bulk_edit::{pick_option, pick_option_by_name};
 use crate::atlassian::jira_hierarchy::check_parent_text;
 use crate::atlassian::jira_label::check_label;
 use crate::atlassian::jira_marks::check_marks;
-use crate::atlassian::jira_types::{EditMeta, EditMetaField};
+use crate::atlassian::jira_types::{EditMeta, EditMetaField, JiraField, JiraIssue};
+use crate::atlassian::warnings;
 
 #[cfg(test)]
 use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
@@ -254,6 +263,125 @@ pub(crate) fn resolve_section_field<'a>(
         return Ok((section.id.clone(), field));
     }
     lookup_field(editmeta, &section.name)
+}
+
+/// Whether `id` is a custom field's ID. Such an ID names a field of one site
+/// only, while a system field, such as `duedate`, has the same ID on every
+/// site.
+fn is_custom_field_id(id: &str) -> bool {
+    id.strip_prefix("customfield_")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a document gives a field only as `name`, an ID that means nothing
+/// here: a custom field's ID in a document that is not `of_this_site` (issue
+/// #729).
+pub(crate) fn is_other_sites_id(name: &str, of_this_site: bool) -> bool {
+    !of_this_site && is_custom_field_id(name)
+}
+
+/// `section` as it is to be resolved against `screen`. In a document that is
+/// not `of_this_site`, the custom field ID of a tag is the other site's, so it
+/// is dropped and the name alone finds the field, unless the screen's field of
+/// that ID has the tag's name (issue #729).
+pub(crate) fn local_section<'a>(
+    screen: &EditMeta,
+    section: &'a CustomFieldSection,
+    of_this_site: bool,
+) -> Cow<'a, CustomFieldSection> {
+    if !is_other_sites_id(&section.id, of_this_site)
+        || screen
+            .fields
+            .get(&section.id)
+            .is_some_and(|field| field.name == section.name)
+    {
+        return Cow::Borrowed(section);
+    }
+    Cow::Owned(CustomFieldSection {
+        id: String::new(),
+        ..section.clone()
+    })
+}
+
+/// Whether `tagged` is a field of the site that is another field than one of
+/// `named`, those of a screen without it that share its name: both are fields
+/// of the whole site, or both of one team-managed project.
+///
+/// A team-managed project's field and a field outside that project are not
+/// told apart: as when an issue is copied into another team-managed project,
+/// the one of the screen stands for the other.
+pub(crate) fn is_namesake(fields: &[JiraField], tagged: &str, named: &[&str]) -> bool {
+    let find = |id: &str| fields.iter().find(|field| field.id == id);
+    find(tagged).is_some_and(|tagged| {
+        named
+            .iter()
+            .any(|id| find(id).and_then(|f| f.project_id.as_ref()) == tagged.project_id.as_ref())
+    })
+}
+
+/// Every field of the site, read into `site` the first time.
+pub(crate) async fn site_fields<'a>(
+    client: &AtlassianClient,
+    site: &'a mut Option<Vec<JiraField>>,
+) -> Result<&'a [JiraField]> {
+    Ok(match site {
+        Some(fields) => fields,
+        None => site.insert(client.get_fields().await?),
+    })
+}
+
+/// The custom fields that share their name with another field of `site` in the
+/// same place (see [`is_namesake`]).
+fn ids_with_namesakes(site: &[JiraField]) -> BTreeSet<String> {
+    let mut named: BTreeMap<(&str, Option<&str>), Vec<&str>> = BTreeMap::new();
+    for field in site {
+        named
+            .entry((&field.name, field.project_id.as_deref()))
+            .or_default()
+            .push(&field.id);
+    }
+    named
+        .into_values()
+        .filter(|ids| ids.len() > 1)
+        .flatten()
+        .filter(|id| is_custom_field_id(id))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The custom fields that documents of `issues` are to key by ID, because the
+/// site has another field of their name: keyed by name, a create from the
+/// document could put the value into that other field (issue #729).
+///
+/// The site's field list is read only when an issue holds a value that goes
+/// under `custom_fields:`; a rich-text section gives its ID anyway. A list
+/// that cannot be read is warned of (see [`warnings`]), and the documents key
+/// those fields by name.
+pub(crate) async fn ids_to_key_by<'a>(
+    client: &AtlassianClient,
+    issues: impl IntoIterator<Item = &'a JiraIssue>,
+) -> BTreeSet<String> {
+    let keyed = issues
+        .into_iter()
+        .flat_map(|issue| &issue.custom_fields)
+        .any(|field| {
+            is_custom_field_id(&field.id)
+                && !is_adf_document(&field.value)
+                && extract_custom_field_scalar(&field.value).is_some()
+        });
+    if !keyed {
+        return BTreeSet::new();
+    }
+    match client.get_fields().await {
+        Ok(site) => ids_with_namesakes(&site),
+        Err(err) => {
+            warnings::report(format!(
+                "the site's fields could not be read, so `custom_fields:` keys by name a field \
+                 whose name another field of the site has too: {err:#}"
+            ));
+            BTreeSet::new()
+        }
+    }
 }
 
 /// Converts a frontmatter / `--set-field` scalar targeting a rich-text custom
@@ -1420,6 +1548,49 @@ pub fn parse_field_args(
 mod tests {
     use super::*;
     use crate::atlassian::jira_types::{EditMetaField, EditMetaSchema};
+
+    #[test]
+    fn fields_have_namesakes_only_in_one_place() {
+        let field = |id: &str, name: &str, project: Option<&str>| JiraField {
+            id: id.to_string(),
+            name: name.to_string(),
+            custom: true,
+            schema_type: None,
+            schema_custom: None,
+            project_id: project.map(str::to_string),
+        };
+        let site = [
+            field("customfield_1", "Notes", None),
+            field("customfield_2", "Notes", None),
+            field("customfield_3", "Notes", Some("10001")),
+            field("customfield_4", "Plan", Some("10001")),
+            field("customfield_5", "Plan", Some("10001")),
+            field("customfield_6", "Plan", Some("10002")),
+            // A system field is not keyed another way, though a custom field
+            // of its name is.
+            field("duedate", "Due date", None),
+            field("customfield_7", "Due date", None),
+            field("customfield_8", "Alone", None),
+        ];
+        assert_eq!(
+            ids_with_namesakes(&site).into_iter().collect::<Vec<_>>(),
+            [
+                "customfield_1",
+                "customfield_2",
+                "customfield_4",
+                "customfield_5",
+                "customfield_7"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_custom_field_id_is_its_prefix_and_digits() {
+        assert!(is_custom_field_id("customfield_10088"));
+        for other in ["customfield_", "customfield_1a", "duedate", "Notes", ""] {
+            assert!(!is_custom_field_id(other), "{other}");
+        }
+    }
 
     fn meta(entries: &[(&str, &str, &str, Option<&str>)]) -> EditMeta {
         let mut fields = BTreeMap::new();

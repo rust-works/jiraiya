@@ -23,9 +23,10 @@ use crate::atlassian::confluence_write::{
     PageContent,
 };
 use crate::atlassian::convert::markdown_to_adf;
+use crate::atlassian::custom_fields::ids_to_key_by;
 use crate::atlassian::document::{
-    content_item_to_document, issue_to_jfm_document, CustomFieldSection, JfmDocument,
-    JfmFrontmatter,
+    content_item_to_document, issue_to_jfm_document, issue_to_jfm_document_keyed,
+    CustomFieldSection, JfmDocument, JfmFrontmatter,
 };
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
@@ -110,7 +111,8 @@ pub async fn run_read_jira_with_fields(
             output_text(&issue_fields_json(&issue)?, Document::Json, output)?;
         }
         ContentFormat::Jfm => {
-            let doc = issue_to_jfm_document(&issue, instance_url)?;
+            let by_id = ids_to_key_by(client, [&issue]).await;
+            let doc = issue_to_jfm_document_keyed(&issue, instance_url, &by_id)?;
             let rendered = doc.render()?;
             output_text(&rendered, Document::Text, output)?;
 
@@ -1852,7 +1854,9 @@ mod tests {
                     {"id": "customfield_10088", "name": "Acceptance Criteria", "custom": true}
                 ])),
             )
-            .expect(1)
+            // Once to resolve the name given, once to tell whether a custom
+            // field the document keys by name shares it (issue #729).
+            .expect(2)
             .mount(&server)
             .await;
         let instance_url = client.instance_url().to_string();
@@ -1867,6 +1871,50 @@ mod tests {
         )
         .await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_read_keys_by_id_a_custom_field_whose_name_the_site_gives_another() {
+        // Issue #729: keyed by name, a create from the document could put the
+        // value into `customfield_10002`, which this issue does not have.
+        for (listed, key) in [
+            (200, "customfield_10001"),
+            // Unread, the name stays the key, and a warning says so.
+            (500, "Planned / Unplanned Work"),
+        ] {
+            let (server, client) = setup_jira_fields_mock().await;
+            let site: Vec<_> = ["customfield_10001", "customfield_10002"]
+                .iter()
+                .map(|id| serde_json::json!({"id": id, "name": "Planned / Unplanned Work", "custom": true}))
+                .collect();
+            wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/field"))
+                .respond_with(wiremock::ResponseTemplate::new(listed).set_body_json(site))
+                .mount(&server)
+                .await;
+            let temp_dir = tempfile::tempdir().unwrap();
+            let out_path = temp_dir.path().join("issue.md");
+
+            let (result, warned) = crate::atlassian::warnings::collect(run_read_jira_with_fields(
+                "ACME-1",
+                Some(out_path.to_str().unwrap()),
+                &ContentFormat::Jfm,
+                FieldSelection::All,
+                &client,
+                "https://org.atlassian.net",
+            ))
+            .await;
+            result.unwrap();
+
+            let rendered = fs::read_to_string(&out_path).unwrap();
+            assert!(
+                rendered.contains(&format!("custom_fields:\n  {key}: Unplanned\n")),
+                "{rendered}"
+            );
+            assert_eq!(warned.len(), usize::from(listed != 200), "{warned:?}");
+            assert!(warned
+                .iter()
+                .all(|w| w.starts_with("the site's fields could not be read")));
+        }
     }
 
     // ── run_write_jira_with_resolved_fields ────────────────────────

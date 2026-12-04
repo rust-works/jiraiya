@@ -17,9 +17,9 @@ use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HISTORICAL_STATUS};
 use crate::atlassian::confluence_write::{check_frontmatter_keys, same_site};
 use crate::atlassian::custom_fields::{
-    accepts_document_value, collect_set_fields, on_create_screen, resolve_custom_fields,
-    resolve_section_field, user_without_account_id_warning, FieldClaims, FieldSource,
-    UserWithoutAccountId,
+    accepts_document_value, collect_set_fields, is_namesake, is_other_sites_id, local_section,
+    on_create_screen, resolve_custom_fields, resolve_section_field, site_fields,
+    user_without_account_id_warning, FieldClaims, FieldSource, UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, ConfluenceFrontmatter, CustomFieldSection,
@@ -140,6 +140,10 @@ pub struct ResolvedJiraCreate {
     /// Custom field values from the document, keyed by name or ID. Those the
     /// create cannot set, as in a document read from an issue, are skipped.
     pub custom_scalars: BTreeMap<String, serde_norway::Value>,
+    /// The ID of the field each of [`Self::custom_scalars`] keyed by name was
+    /// read from, as a clone knows it. Empty for a document, which does not
+    /// say.
+    pub source_ids: BTreeMap<String, String>,
     /// Rich-text custom field sections extracted from the body.
     pub custom_sections: Vec<CustomFieldSection>,
     /// Values supplied outside the document (`--set-field`), which must apply
@@ -532,6 +536,7 @@ pub fn resolve_jira_create(
         assignee_account_id,
         reporter_account_id,
         custom_scalars: fm.custom_fields,
+        source_ids: BTreeMap::new(),
         custom_sections,
         set_fields,
         warn_overrides: true,
@@ -853,12 +858,45 @@ async fn plan_document_custom_fields(
     let mut site: Option<Vec<JiraField>> = None;
     let mut off_screen = Vec::new();
     let mut unsupported = Vec::new();
+    // Values given only by a custom field ID of another site.
+    let mut other_ids = Vec::new();
     // Two of the document's values for one field are refused (issue #599).
     let mut claims = FieldClaims::default();
+    // A custom field ID in a document of another site is that site's.
+    let of_this_site = create.site.is_of(client.instance_url());
 
     for (name, value) in &create.custom_scalars {
-        let one = BTreeMap::from([(name.clone(), value.clone())]);
-        match matching_ids(screen, name).as_slice() {
+        if is_other_sites_id(name, of_this_site) {
+            // An empty entry asks for nothing, so nothing is lost.
+            if !is_empty_value(value) {
+                if explicit.contains_key(name) {
+                    plan.overridden(create, name);
+                } else {
+                    other_ids.push(name.clone());
+                }
+            }
+            continue;
+        }
+        // The field a clone read the entry from is the one meant, when the
+        // screen has it, whatever else has its name.
+        let source = create.source_ids.get(name).map(String::as_str);
+        let on_screen = source.filter(|id| screen.fields.contains_key(*id));
+        let named = match on_screen {
+            Some(id) => vec![id],
+            None => matching_ids(screen, name),
+        };
+        if let Some(source) = source {
+            if on_screen.is_none()
+                && !named.is_empty()
+                && is_namesake(site_fields(client, &mut site).await?, source, &named)
+            {
+                off_screen.push(format!("{name} ({source})"));
+                continue;
+            }
+        }
+        let key = on_screen.unwrap_or(name);
+        let one = BTreeMap::from([(key.to_string(), value.clone())]);
+        match named.as_slice() {
             [] if site_has_field(client, &mut site, &[name]).await? => {
                 off_screen.push(name.clone());
                 continue;
@@ -900,9 +938,16 @@ async fn plan_document_custom_fields(
         }
     }
 
-    // A section tagged in a document from another site carries that site's ID.
-    let tags_are_ids = create.site.is_of(client.instance_url());
     for section in &create.custom_sections {
+        // A tag with no name but the ID leaves nothing to find the field by.
+        if is_other_sites_id(&section.name, of_this_site) {
+            if !section.body.trim().is_empty() {
+                other_ids.push(section.name.clone());
+            }
+            continue;
+        }
+        let section = local_section(screen, section, of_this_site);
+        let section = section.as_ref();
         if !screen.fields.contains_key(&section.id) {
             let named = matching_ids(screen, &section.name);
             if named.is_empty() {
@@ -910,7 +955,7 @@ async fn plan_document_custom_fields(
                     off_screen.push(section.name.clone());
                     continue;
                 }
-            } else if tags_are_ids
+            } else if of_this_site
                 && is_namesake(site_fields(client, &mut site).await?, &section.id, &named)
             {
                 // The ID tells it from the field of its name that the screen
@@ -952,18 +997,14 @@ async fn plan_document_custom_fields(
             quoted(&unsupported)
         ));
     }
+    if !other_ids.is_empty() {
+        plan.warnings.push(format!(
+            "not set, as the document's `instance` is another site, where these IDs may name \
+             other fields: {}",
+            quoted(&other_ids)
+        ));
+    }
     Ok(())
-}
-
-/// Every field of the site, read into `site` the first time.
-async fn site_fields<'a>(
-    client: &AtlassianClient,
-    site: &'a mut Option<Vec<JiraField>>,
-) -> Result<&'a [JiraField]> {
-    Ok(match site {
-        Some(fields) => fields,
-        None => site.insert(client.get_fields().await?),
-    })
 }
 
 /// Whether the site has a field with one of `names` as its ID or name.
@@ -976,22 +1017,6 @@ async fn site_has_field(
         .await?
         .iter()
         .any(|field| names.iter().any(|n| field.id == *n || field.name == *n)))
-}
-
-/// Whether `tagged` is a field of the site that is another field than one of
-/// `named`, those of a screen without it that share its name: both are fields
-/// of the whole site, or both of one team-managed project.
-///
-/// A team-managed project's field and a field outside that project are not
-/// told apart: as when an issue is copied into another team-managed project,
-/// the one of the screen stands for the other.
-fn is_namesake(fields: &[JiraField], tagged: &str, named: &[&str]) -> bool {
-    let find = |id: &str| fields.iter().find(|field| field.id == id);
-    find(tagged).is_some_and(|tagged| {
-        named
-            .iter()
-            .any(|id| find(id).and_then(|f| f.project_id.as_ref()) == tagged.project_id.as_ref())
-    })
 }
 
 /// Whether a document value holds nothing to set on a new issue.
@@ -2338,6 +2363,107 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Unknown custom field"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn plan_does_not_trust_a_tagged_id_of_another_site() {
+        // Issue #729: `customfield_30` is another field here than the one the
+        // other site's document tagged.
+        let other = "https://other.atlassian.net";
+        let plan = plan_sections(other, &[("Plan", "customfield_30")], &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_texts(&plan),
+            [("customfield_40", "From customfield_30")]
+        );
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        // A name the screen lacks is that of a field off it, and one no field
+        // of the site has is refused, though the screen has the ID.
+        let plan = plan_sections(other, &[("Former name", "customfield_30")], &[])
+            .await
+            .unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(plan.warnings, [not_set("`Former name`")]);
+        let err = plan_sections(other, &[("Nothing", "customfield_30")], &[])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Unknown custom field 'Nothing'"),
+            "{err}"
+        );
+        // The screen's field of that ID and name is taken, and so is a
+        // namesake of an ID that is not the screen's: both name `Notes`.
+        for id in ["customfield_30", "customfield_31"] {
+            let plan = plan_sections(other, &[("Notes", id)], &[]).await.unwrap();
+            assert_eq!(
+                sent_texts(&plan),
+                [("customfield_30", format!("From {id}").as_str())]
+            );
+        }
+        // A tag with no name but the ID leaves nothing to find the field by.
+        let tag = [("customfield_30", "customfield_30")];
+        let plan = plan_sections(other, &tag, &[]).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(plan.warnings, [other_site_ids("`customfield_30`")]);
+        // On this site it is the field.
+        let plan = plan_sections("this", &tag, &[]).await.unwrap();
+        assert_eq!(
+            sent_texts(&plan),
+            [("customfield_30", "From customfield_30")]
+        );
+    }
+
+    fn other_site_ids(ids: &str) -> String {
+        format!(
+            "not set, as the document's `instance` is another site, where these IDs may name \
+             other fields: {ids}"
+        )
+    }
+
+    #[tokio::test]
+    async fn plan_does_not_set_an_entry_given_only_by_another_sites_id() {
+        // Issue #729: as a read keys fields that share a name.
+        let document = |instance: &str| {
+            format!(
+                "---\ntype: jira\ninstance: '{instance}'\nproject: PROJ\nsummary: S\ncustom_fields:\n  \
+                 customfield_30: Theirs\n  customfield_31: ''\n---\n"
+            )
+        };
+        let other = document("https://other.atlassian.net");
+        for (set, sent, warning) in [
+            (None, None, Some(other_site_ids("`customfield_30`"))),
+            // An explicit value of the ID is meant for this site.
+            (
+                Some("customfield_30"),
+                Some("Mine"),
+                Some(overridden_warning("customfield_30")),
+            ),
+        ] {
+            let server = namesake_site().await;
+            let set_fields = set.map(|id| (id.to_string(), "Mine".into()));
+            let create =
+                resolve_jira_create(&other, None, None, None, set_fields.into_iter().collect())
+                    .unwrap();
+            let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+            let expected: Vec<_> = sent.iter().map(|text| ("customfield_30", *text)).collect();
+            assert_eq!(sent_texts(&plan), expected);
+            assert_eq!(plan.warnings, warning.into_iter().collect::<Vec<_>>());
+        }
+        // A document of this site, or of none, gives its own fields.
+        for instance in ["", "this"] {
+            let server = namesake_site().await;
+            let instance = if instance == "this" {
+                server.uri()
+            } else {
+                String::new()
+            };
+            let create =
+                resolve_jira_create(&document(&instance), None, None, None, Vec::new()).unwrap();
+            let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+            assert_eq!(sent_texts(&plan), [("customfield_30", "Theirs")]);
+            assert_eq!(plan.warnings, [not_set("`customfield_31`")]);
+        }
     }
 
     /// Invented account IDs of the users in the create tests (issue #374).
