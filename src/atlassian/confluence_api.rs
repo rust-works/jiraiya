@@ -5056,10 +5056,11 @@ impl ConfluenceApi {
     /// Deletes a footer or inline comment from a Confluence page.
     ///
     /// `DELETE /wiki/api/v2/{segment}/{id}`, once
-    /// [`Self::comment_delete_target`] has read the comment: Cloud is reported
-    /// to delete it from either kind's endpoint, and a comment does not go to
-    /// the trash, so a wrong `kind` is refused here, and a comment with
-    /// replies is deleted only as `on_replies` allows. Returns what was read.
+    /// [`Self::comment_delete_target`] has read the comment: Cloud deletes it
+    /// from either kind's endpoint (rust-works/jiraiya#574), and a comment
+    /// does not go to the trash, so a wrong `kind` is refused here, and a
+    /// comment with replies is deleted only as `on_replies` allows. Returns
+    /// what was read.
     pub async fn delete_page_comment(
         &self,
         comment_id: &str,

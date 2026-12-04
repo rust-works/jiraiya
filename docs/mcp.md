@@ -507,8 +507,8 @@ and `confluence_comment_reopen` refuse a footer comment, and
 `confluence_comment_reanchor` says when the comment is a footer comment, a reply
 or on another page. `confluence_comment_delete` also refuses a comment that has
 replies unless `orphan_replies: true`; with it, the result lists them under
-[`warnings`](#warnings) (see [Comments](user-guide.md#comments-1) for what
-becomes of them).
+[`warnings`](#warnings). Cloud keeps those replies and moves them (see
+[Comments](user-guide.md#comments-1) for where).
 
 `confluence_comment_add`, `confluence_comment_add_inline`,
 `confluence_comment_reply` and `confluence_comment_edit` refuse a body holding

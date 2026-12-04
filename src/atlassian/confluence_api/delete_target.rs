@@ -37,6 +37,38 @@ pub struct CommentDeleteTarget {
     replies: Option<OrphanedReplies>,
 }
 
+/// What Confluence does with the replies of a comment it deletes. The cases of
+/// Cloud were observed there (rust-works/jiraiya#574): it deletes none of the
+/// replies, and each one it moves takes the time of the delete as its creation
+/// time in the v2 API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyFate<'a> {
+    /// Of a top-level footer comment: they become top-level comments.
+    TopLevel,
+    /// Of a footer reply: they become replies to the comment it replied to,
+    /// whose ID this is.
+    MovedUp(&'a str),
+    /// Of the comment that starts an inline thread: they become inline
+    /// comments of their own, open and anchored to no text.
+    Unanchored,
+    /// On Server and Data Center, where none of it has been observed, and for
+    /// an inline reply, which Cloud gives no replies.
+    Unknown,
+}
+
+impl<'a> ReplyFate<'a> {
+    /// The fate of the replies of a `kind` comment on Cloud whose parent
+    /// comment, if it is a reply, is `parent`.
+    fn on_cloud(kind: CommentKind, parent: Option<&'a str>) -> Self {
+        match (kind, parent) {
+            (CommentKind::Footer, None) => Self::TopLevel,
+            (CommentKind::Footer, Some(parent)) => Self::MovedUp(parent),
+            (CommentKind::Inline, None) => Self::Unanchored,
+            (CommentKind::Inline, Some(_)) => Self::Unknown,
+        }
+    }
+}
+
 /// The replies of a comment, and what deleting it does to them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OrphanedReplies {
@@ -47,40 +79,54 @@ struct OrphanedReplies {
 }
 
 impl OrphanedReplies {
-    /// The replies `ids` of a `kind` comment. `promoted` says whether it is
-    /// one whose replies Confluence is known to make top-level comments: a
-    /// top-level footer comment on Cloud.
-    fn new(ids: &[String], kind: CommentKind, promoted: bool) -> Self {
+    /// The replies `ids` of a `kind` comment, which meet `fate`.
+    fn new(ids: &[String], kind: CommentKind, fate: ReplyFate<'_>) -> Self {
         let count = ids.len();
         // Footer replies nest, so only the first level is counted.
         let direct = match kind {
             CommentKind::Footer => "direct ",
             CommentKind::Inline => "",
         };
-        let (noun, the, them) = if count == 1 {
-            ("reply", "the reply", "it")
+        let one = count == 1;
+        let (noun, the, them, their) = if one {
+            ("reply", "the reply", "it", "its")
         } else {
-            ("replies", "the replies", "them")
+            ("replies", "the replies", "them", "their")
         };
         let mut named = ids[..count.min(NAMED_REPLIES)].join(", ");
         if count > NAMED_REPLIES {
             named.push_str(&format!(" and {} more", count - NAMED_REPLIES));
         }
-        let consequence = if promoted {
-            let become_top_level = if count == 1 {
-                "makes it a top-level comment"
-            } else {
-                "makes them top-level comments"
-            };
-            format!(
-                "Confluence does not delete {the} with it, but {become_top_level} with a new \
-                 creation time"
-            )
-        } else {
-            format!(
+        let kept = format!("Confluence does not delete {the} with it, but");
+        let timed = format!("the time of the delete as {their} creation time");
+        let consequence = match fate {
+            ReplyFate::TopLevel => {
+                let become_top_level = if one {
+                    "makes it a top-level comment"
+                } else {
+                    "makes them top-level comments"
+                };
+                format!("{kept} {become_top_level}, keeping {their} own replies, with {timed}")
+            }
+            ReplyFate::MovedUp(parent) => {
+                let reply = if one { "a reply" } else { "replies" };
+                format!(
+                    "{kept} makes {them} {reply} to comment {parent}, keeping {their} own \
+                     replies, with {timed}"
+                )
+            }
+            ReplyFate::Unanchored => {
+                let become_separate = if one {
+                    "makes it a separate open inline comment"
+                } else {
+                    "makes them separate open inline comments"
+                };
+                format!("{kept} {become_separate}, anchored to no text, with {timed}")
+            }
+            ReplyFate::Unknown => format!(
                 "Confluence may delete {the} with the comment, or leave {them} outside the \
                  thread; neither can be undone"
-            )
+            ),
         };
         Self {
             listed: format!("{count} {direct}{noun} ({named})"),
@@ -148,7 +194,8 @@ impl ConfluenceApi {
         on_replies: OnReplies,
     ) -> Result<CommentDeleteTarget> {
         let mut name = format!("{kind} comment {comment_id}");
-        let mut promoted = false;
+        // The comment as Cloud gives it, which says whether it is a reply.
+        let mut read = None;
         if self.client.is_confluence_server_dc() {
             self.v1_check_comment(comment_id, kind).await?;
         } else {
@@ -161,7 +208,7 @@ impl ConfluenceApi {
                 read => read?,
             };
             name.push_str(&holder(&comment));
-            promoted = kind == CommentKind::Footer && comment["parentCommentId"].is_null();
+            read = Some(comment);
         }
         let ids = self
             .direct_reply_ids(comment_id, kind)
@@ -169,7 +216,10 @@ impl ConfluenceApi {
             .with_context(|| {
                 format!("Could not check {name} for replies, so nothing was deleted")
             })?;
-        let replies = (!ids.is_empty()).then(|| OrphanedReplies::new(&ids, kind, promoted));
+        let fate = read.as_ref().map_or(ReplyFate::Unknown, |comment| {
+            ReplyFate::on_cloud(kind, comment["parentCommentId"].as_str())
+        });
+        let replies = (!ids.is_empty()).then(|| OrphanedReplies::new(&ids, kind, fate));
         if let (Some(replies), OnReplies::Refuse(how)) = (&replies, on_replies) {
             let how = how
                 .map(|how| format!(". To delete it anyway, {how}"))
@@ -519,8 +569,9 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Not deleting footer comment 5 on page 456: it has 2 direct replies (8, 9). \
-             Confluence does not delete the replies with it, but makes them top-level comments \
-             with a new creation time. To delete it anyway, pass --orphan-replies"
+             Confluence does not delete the replies with it, but makes them top-level comments, \
+             keeping their own replies, with the time of the delete as their creation time. To \
+             delete it anyway, pass --orphan-replies"
         );
         // With no way to allow it, the refusal ends at what would happen.
         let err = api
@@ -528,7 +579,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.to_string().ends_with("with a new creation time"),
+            err.to_string()
+                .ends_with("with the time of the delete as their creation time"),
             "{err}"
         );
     }
@@ -544,53 +596,90 @@ mod tests {
         assert_eq!(
             target.replies_notice().unwrap(),
             "It has 1 direct reply (8). Confluence does not delete the reply with it, but makes \
-             it a top-level comment with a new creation time."
+             it a top-level comment, keeping its own replies, with the time of the delete as its \
+             creation time."
         );
         assert_eq!(
             target.replies_warning().unwrap(),
             "Footer comment 5 on page 456 had 1 direct reply (8) when it was deleted. Confluence \
-             does not delete the reply with it, but makes it a top-level comment with a new \
-             creation time"
+             does not delete the reply with it, but makes it a top-level comment, keeping its own \
+             replies, with the time of the delete as its creation time"
         );
     }
 
-    /// What happens to the replies of an inline comment, or of a footer reply,
-    /// is not known, so neither is said to move to the top level.
+    /// rust-works/jiraiya#574: what Cloud does with the replies depends on
+    /// the comment deleted. An inline reply has none there, so nothing is
+    /// said to be known of one that does.
     #[tokio::test]
-    async fn only_a_top_level_footer_comment_says_its_replies_are_promoted() {
+    async fn each_comment_says_what_becomes_of_its_replies() {
         let server = MockServer::start().await;
         for (segment, id, parent) in [
             ("inline-comments", "6", None),
             ("footer-comments", "7", Some("5")),
+            ("inline-comments", "4", Some("6")),
         ] {
             let mut body = serde_json::json!({"id": id});
             if let Some(parent) = parent {
                 body["parentCommentId"] = Value::from(parent);
             }
             serve(&server, &format!("/wiki/api/v2/{segment}/{id}"), body).await;
-            serve_replies(
-                &server,
-                &format!("/wiki/api/v2/{segment}/{id}/children"),
-                &["8", "9"],
-            )
-            .await;
+            let children = format!("/wiki/api/v2/{segment}/{id}/children");
+            serve_replies(&server, &children, &["8", "9"]).await;
         }
         let api = api(&server.uri());
-        for (id, kind, replies) in [
-            ("6", CommentKind::Inline, "2 replies (8, 9)"),
-            ("7", CommentKind::Footer, "2 direct replies (8, 9)"),
+        for (id, kind, expected) in [
+            (
+                "6",
+                CommentKind::Inline,
+                "it has 2 replies (8, 9). Confluence does not delete the replies with it, but \
+                 makes them separate open inline comments, anchored to no text, with the time of \
+                 the delete as their creation time",
+            ),
+            (
+                "7",
+                CommentKind::Footer,
+                "it has 2 direct replies (8, 9). Confluence does not delete the replies with it, \
+                 but makes them replies to comment 5, keeping their own replies, with the time of \
+                 the delete as their creation time",
+            ),
+            (
+                "4",
+                CommentKind::Inline,
+                "it has 2 replies (8, 9). Confluence may delete the replies with the comment, or \
+                 leave them outside the thread; neither can be undone",
+            ),
         ] {
             let err = api
                 .comment_delete_target(id, kind, REFUSE)
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(
-                err.contains(&format!(
-                    "it has {replies}. Confluence may delete the replies with the comment, or \
-                     leave them outside the thread; neither can be undone"
-                )),
-                "{err}"
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    /// The one reply of a footer reply or of an inline thread.
+    #[test]
+    fn one_moved_reply_is_spoken_of_alone() {
+        let ids = ["8".to_string()];
+        for (kind, fate, consequence) in [
+            (
+                CommentKind::Footer,
+                ReplyFate::MovedUp("5"),
+                "Confluence does not delete the reply with it, but makes it a reply to comment 5, \
+                 keeping its own replies, with the time of the delete as its creation time",
+            ),
+            (
+                CommentKind::Inline,
+                ReplyFate::Unanchored,
+                "Confluence does not delete the reply with it, but makes it a separate open \
+                 inline comment, anchored to no text, with the time of the delete as its creation \
+                 time",
+            ),
+        ] {
+            assert_eq!(
+                OrphanedReplies::new(&ids, kind, fate).consequence,
+                consequence
             );
         }
     }
