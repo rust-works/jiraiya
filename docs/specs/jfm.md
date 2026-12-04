@@ -1006,9 +1006,10 @@ only field, `updated_fields` is empty. Other explicit values are sent as given.
 
 A rich-text custom field, given in `custom_fields:` or as a body section, is
 sent only when its value changes the field: not when it converts to what the
-field holds, nor, for Markdown, when it converts to what the field's current
-value, as read, converts to (so that text the conversion drops, added to a
-field, does not rewrite it).
+field holds, nor when all that was edited is something the conversion drops,
+with a warning (an image title added, say), so that the rest converts as the
+field's current value, as read, does. Removing something a read shows is still
+sent.
 
 `jira edit` keeps its document while part of the edit is not applied: a value
 reported as skipped, read-only or kept (an emptied `summary` or `reporter`, a
