@@ -762,6 +762,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_parent_read_without_its_project_is_placed_by_its_key() {
+        let server = MockServer::start().await;
+        mount_issue_types(&server, "OTHER").await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": "PROJ-7",
+                "fields": {"issuetype": {"name": "Task", "subtask": false, "hierarchyLevel": 0}}
+            })))
+            .mount(&server)
+            .await;
+        let fields = BTreeMap::from([("parent".to_string(), json!({"key": "PROJ-7"}))]);
+
+        let err = check_create(&client(&server), "OTHER", "Sub-task", &fields)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.ends_with("which is PROJ"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_unread_project_is_an_error_for_a_type_change() {
+        let server = MockServer::start().await;
+
+        let err = TypeChange::read(&client(&server), "PROJ-1", "Task")
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with("Failed to read the issue types of project PROJ"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn unread_issue_types_are_an_error() {
         let server = MockServer::start().await;
 

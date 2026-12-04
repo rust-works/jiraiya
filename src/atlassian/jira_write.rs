@@ -2938,6 +2938,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_type_change_of_an_issue_read_without_a_type_reads_no_project() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document("summary: Old summary\nissue_type: bug\n", "Body\n");
+        let mut current = issue();
+        current.issue_type = None;
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &current,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"issuetype": {"name": "Bug"}})
+        );
+        assert_eq!(request_paths(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn an_edit_between_a_subtask_and_a_standard_issue_is_refused() {
         // Issue #654.
         let server = MockServer::start().await;

@@ -2320,6 +2320,55 @@ mod tests {
             .is_empty());
     }
 
+    #[tokio::test]
+    async fn a_standard_issue_listed_as_a_subtask_is_cloned_without_a_parent_field() {
+        // Only a sub-task needs one, so its clone is not refused for it.
+        let server = MockServer::start().await;
+        mount_issue(
+            &server,
+            "PROJ-1",
+            json!({
+                "summary": "Top",
+                "issuetype": {"name": "Task"},
+                "subtasks": [{"key": "PROJ-2"}]
+            }),
+            json!({}),
+        )
+        .await;
+        mount_issue(
+            &server,
+            "PROJ-2",
+            json!({"summary": "Chore", "issuetype": {"name": "Chore"}}),
+            json!({}),
+        )
+        .await;
+        let mut screen = subtask_screen();
+        screen.as_object_mut().unwrap().remove("parent");
+        mount_screens(
+            &server,
+            "PROJ",
+            &[("Task", "10001", task_screen()), ("Chore", "10002", screen)],
+        )
+        .await;
+        mount_create(&server, "CLONE - Top", "PROJ-10").await;
+        mount_create(&server, "Chore", "PROJ-11").await;
+        mount_links(&server, 201).await;
+        let client = client(&server);
+        let options = CloneOptions {
+            with_subtasks: true,
+            ..CloneOptions::default()
+        };
+
+        let plan = plan_clone(&client, "PROJ-1", &options).await.unwrap();
+        let report = run_clone(&client, plan).await.unwrap();
+
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let creates = requests(&server, "POST", "/rest/api/3/issue").await;
+        assert_eq!(creates.len(), 2);
+        let sub: Value = creates[1].body_json().unwrap();
+        assert!(sub["fields"].get("parent").is_none(), "{sub}");
+    }
+
     /// The screens of the hierarchy mocks' types in `project`, each a Task's.
     async fn mount_hierarchy_screens(server: &MockServer, project: &str) {
         crate::test_support::mount_issue_types(server, project).await;
