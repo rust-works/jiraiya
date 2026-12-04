@@ -373,6 +373,12 @@ pub(super) async fn patch_confluence(
 /// Edits the description of the issue `params.key`.
 pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
     let (edit, read) = params.edit.edit(PatchProduct::Jira)?;
+    if params.overwrite_changed_section && !matches!(edit, PatchEdit::ReplaceSection { .. }) {
+        anyhow::bail!(
+            "`overwrite_changed_section` goes with a replace of a section: not with `find` or \
+             `append`"
+        );
+    }
     let (client, instance_url) = create_client()?;
     client.require_jira_cloud("Editing a Jira issue's description", ServerDcGap::RichText)?;
     let api = JiraApi::new(client);
@@ -1250,6 +1256,22 @@ mod tests {
         assert!(
             reply.contains("replacing it discards what was changed"),
             "{reply}"
+        );
+        assert_eq!(put_bodies(&server).await.len(), 2);
+
+        let err = tool
+            .jira_patch(Parameters(params(serde_json::json!({
+                "key": "PROJ-1",
+                "find": "Call",
+                "replace": "Use",
+                "overwrite_changed_section": true,
+            }))))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("goes with a replace of a section"),
+            "{}",
+            err.message
         );
         assert_eq!(put_bodies(&server).await.len(), 2);
     }

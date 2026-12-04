@@ -385,7 +385,16 @@ pub async fn plan_patch(
             .with_context(|| format!("Failed to parse the current body of {id}"))?,
         _ => AdfDocument::new(),
     };
-    let patched = apply_patch(&before, edit)?;
+    let patched = match apply_patch(&before, edit) {
+        Ok(patched) => patched,
+        // A change made since the section was read may be why the edit cannot
+        // be made, as when a block was moved out of the section with its id:
+        // that is the thing to say.
+        Err(err) => {
+            check_stale_read(&id, checks.stale_read, checks.on_changed_section)?;
+            return Err(err);
+        }
+    };
     let unchanged = adf_compare::same_body(
         &patched.doc,
         &serde_json::to_value(&before).context("Failed to serialize ADF document")?,
@@ -1043,10 +1052,15 @@ mod tests {
     /// A read of the `Steps` section of issue PROJ-1 on `server`, taken when
     /// its description was [`description`].
     fn steps_read(server: &MockServer) -> String {
+        steps_read_of(server, description())
+    }
+
+    /// [`steps_read`], taken when the description was `body`.
+    fn steps_read_of(server: &MockServer, body: serde_json::Value) -> String {
         let item = ContentItem {
             id: "PROJ-1".to_string(),
             title: "S".to_string(),
-            body_adf: Some(description()),
+            body_adf: Some(body),
             metadata: ContentMetadata::Jira {
                 status: None,
                 issue_type: None,
@@ -1152,12 +1166,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_change_is_what_is_said_when_it_stops_the_edit() {
+        // Read with no body, and put back as read once the section has one.
+        let changed = description();
+        let server = mock_issue(&changed, &changed).await;
+        let read = steps_read_of(&server, with_steps(&[]));
+        let err = put_back(&server, &read, REFUSE_CHANGED)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has changed since it was read"), "{err}");
+        let err = put_back(&server, &read, OnChangedSection::Overwrite)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("is empty besides a copy of its heading"),
+            "{err}"
+        );
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_section_read_replaces_a_section_that_holds_what_was_read() {
         // Another section has changed, and the section has gained what
         // carries no content.
         let mut now = description();
         now["content"][3] = paragraph("Someone else's note.");
-        now["content"][1] = json!({"type": "paragraph", "attrs": {"localId": ""}, "content": [
+        now["content"][1] = json!({"type": "paragraph", "attrs": {"localId": "a1"}, "content": [
             {"type": "text", "text": "On"}, {"type": "text", "text": "e."}]});
         let server = mock_issue(&now, &now).await;
         let edited = steps_read(&server).replace("One.", "Two.");
@@ -1204,7 +1240,7 @@ mod tests {
     #[test]
     fn only_a_replace_of_a_jira_section_with_a_read_is_compared() {
         let Fragment { content, read } = section_read("Install");
-        let edit = replace_with("Install", content.clone());
+        let edit = replace_with("Install", content);
         let checks = hold_to_read(read.as_ref(), &current(), SITE, &edit, unchecked()).unwrap();
         assert_eq!(checks.stale_read, None);
         // A find and replace takes no content, so there is nothing to compare.

@@ -45,13 +45,38 @@ pub fn same_document(a: Option<&Value>, b: Option<&Value>) -> bool {
 }
 
 /// A digest of `blocks`, as `sha256:` and 64 hex digits: the same for blocks
-/// that [`same_document`] takes to hold the same content.
+/// that [`same_document`] takes to hold the same content, and for blocks that
+/// differ besides only in the `localId`s of their nodes and marks, which an
+/// editor may assign to what nobody has changed.
 pub(crate) fn content_digest(blocks: &[AdfNode]) -> serde_json::Result<String> {
-    let doc = serde_json::json!({"type": "doc", "version": 1, "content": blocks});
+    let mut content = serde_json::to_value(blocks)?;
+    remove_local_ids(&mut content);
+    let doc = serde_json::json!({"type": "doc", "version": 1, "content": content});
     // Normalizing sorts every object's keys, so equal content is written as
     // equal text.
-    let text = normalize_document(Some(&serde_json::to_value(doc)?)).to_string();
+    let text = normalize_document(Some(&doc)).to_string();
     Ok(format!("sha256:{}", hex_encode(&Sha256::digest(text))))
+}
+
+/// Takes the `localId` out of the attributes of every node and mark of
+/// `value`, a node or a list of nodes. Data held in another attribute is left
+/// as it is.
+fn remove_local_ids(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(remove_local_ids),
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                match (key.as_str(), value) {
+                    ("attrs", Value::Object(attrs)) => {
+                        attrs.remove("localId");
+                    }
+                    ("content" | "marks", value) => remove_local_ids(value),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `doc` with everything that carries no content taken out.
@@ -417,9 +442,24 @@ mod tests {
             digest(json!([para(json!([{"type": "text", "text": "ho"}]))])),
             one
         );
+        // Nor does an id an editor has assigned, to a node or a mark.
         let identified = json!([{"type": "paragraph", "attrs": {"localId": "a1"}, "content": [
             {"type": "text", "text": "hi"}]}]);
-        assert_ne!(digest(identified), one);
+        assert_eq!(digest(identified), one);
+        let marked = |id: &str| {
+            digest(json!([para(
+                json!([{"type": "text", "text": "hi", "marks": [
+                {"type": "fragment", "attrs": {"localId": id}}]}])
+            )]))
+        };
+        assert_eq!(marked("a1"), marked("b2"));
+        assert_ne!(marked("a1"), one);
+        // A `localId` among a macro's parameters is its data.
+        let macro_of = |id: &str| {
+            digest(json!([{"type": "extension", "attrs": {"extensionKey": "k",
+                "parameters": {"localId": id}}}]))
+        };
+        assert_ne!(macro_of("a1"), macro_of("b2"));
         // Empty paragraphs alone are no content.
         assert_eq!(digest(json!([{"type": "paragraph"}])), digest(json!([])));
     }

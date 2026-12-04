@@ -1321,8 +1321,9 @@ edit keeps. With the frontmatter, the edit is also held to the read:
 
 The `digest` is `sha256:` and 64 hex digits, taken over the ADF of the blocks
 below the heading, compared as for [Unchanged Writes](#unchanged-writes), so
-attributes that carry no content do not change it. It is not meant to be
-written by hand.
+attributes that carry no content do not change it. No `localId` of a node or
+mark does either, since an editor may assign one to what nobody has changed.
+It is not meant to be written by hand.
 
 Markdown with the marker line but no frontmatter is still refused for an append
 and for a replace of a section with another heading. On Jira, a replace with it
