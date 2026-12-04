@@ -1594,8 +1594,8 @@ fn preview_document_value(value: &serde_norway::Value) -> String {
 }
 
 /// Whether the document value `a` is the value `b` a read gives: YAML equality
-/// that does not distinguish `8` from `8.0`, nor a whole number from the text
-/// of its digits.
+/// that does not distinguish `8` from `8.0`, nor a whole number or boolean from
+/// the text of it.
 fn yaml_equal(a: &serde_norway::Value, b: &serde_norway::Value) -> bool {
     use serde_norway::Value as Y;
     match (a, b) {
@@ -1603,6 +1603,8 @@ fn yaml_equal(a: &serde_norway::Value, b: &serde_norway::Value) -> bool {
         // A whole number the document writes is the text of its digits (issue
         // #594), and a number it writes as text (`+5`) is that number.
         (Y::Number(wanted), Y::String(held)) => !wanted.is_f64() && wanted.to_string() == *held,
+        // So is an unquoted `true` or `false` that text (issue #627).
+        (Y::Bool(wanted), Y::String(held)) => wanted.to_string() == *held,
         (Y::String(wanted), Y::Number(held)) => {
             number_from_text(wanted).is_some_and(|wanted| wanted.as_f64() == held.as_f64())
         }
@@ -4605,6 +4607,8 @@ mod tests {
                         "schema": {"type": "string", "custom": textfield}},
                     "customfield_11": {"name": "Tags",
                         "schema": {"type": "array", "items": "string"}},
+                    "customfield_12": {"name": "Flag",
+                        "schema": {"type": "string", "custom": textfield}},
                     "fixVersions": {"name": "Fix versions",
                         "schema": {"type": "array", "items": "version"},
                         "allowedValues": [{"id": "16", "name": "16"}]}
@@ -4621,6 +4625,7 @@ mod tests {
                 "Tags",
                 serde_json::json!(["2024", "true"]),
             ),
+            custom("customfield_12", "Flag", serde_json::json!("false")),
             custom(
                 "fixVersions",
                 "Fix versions",
@@ -4651,6 +4656,35 @@ mod tests {
         // `Tags` and `Code` hold what is written; `+5` is the number held.
         assert!(plan.fields.is_empty(), "{:?}", plan.fields);
         assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_boolean_written_for_text_is_not_sent() {
+        // Issue #627: unquoted, in a list too, it is the text held.
+        let server = MockServer::start().await;
+        let plan = plan_spellings(
+            &server,
+            "custom_fields:\n  Flag: false\n  Tags: [2024, true]\n",
+        )
+        .await
+        .unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_changed_boolean_for_a_text_field_is_sent_as_text() {
+        // As written, where YAML would read it as the text held.
+        for (written, sent) in [("true", "true"), ("False", "False")] {
+            let server = MockServer::start().await;
+            let plan = plan_spellings(&server, &format!("custom_fields:\n  Flag: {written}\n"))
+                .await
+                .unwrap();
+            assert_eq!(
+                plan.fields,
+                BTreeMap::from([("customfield_12".to_string(), serde_json::json!(sent))])
+            );
+        }
     }
 
     #[tokio::test]

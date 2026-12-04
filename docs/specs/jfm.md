@@ -779,7 +779,8 @@ text. A number field takes a decimal as a number. The other frontmatter keys,
 
 A whole number stands for its digits wherever text or a name is taken: a text
 field is sent `Code: 2024` as `"2024"` (Jira refuses a number there), and an
-issue that holds the text `2024` is not written to.
+issue that holds the text `2024` is not written to. The same holds for unquoted
+`true` and `false` in text fields, options, labels and other lists of strings.
 
 In `custom_fields:`, and in a list or mapping written as text, a whole number or
 boolean that YAML would read as something else than what is written is kept as
@@ -789,10 +790,8 @@ or sent, under that name. A number field takes `+5` as 5, and refuses `0x10`, as
 it does for `--set-field "Story Points=0x10"`. A raw ADF document is read as
 YAML throughout.
 
-Unquoted `true` and `false` are written as they read, and stay booleans:
-options, labels and other lists of strings take them as that text, a component
-or version, or a mapping's `name` or `id`, refuses them, and Jira refuses one
-for a text field. Quote them where text is meant.
+A component or version, or a mapping's `name` or `id`, refuses unquoted `true`
+and `false`. Quote them where one is so named.
 
 ### Naming Each Field Once
 
