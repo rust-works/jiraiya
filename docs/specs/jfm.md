@@ -2892,6 +2892,15 @@ Any other line inside `:::decisions` is an error.
 A card with an attribute the directive does not have is preserved as
 `adf-unsupported` JSON.
 
+A bare `http://` or `https://` URL in text is an `inlineCard` too, except in the
+text of a mark such as bold or a link. (ADF to JFM conversion writes a card as
+`:card[url]`, and a URL that is text as `\https://...`.) A bare URL ends at white
+space, `)`, `]` or `>`, and leaves off any `.`, `,`, `;`, `!` and `?` at its end.
+A backslash left at its end then belongs to what follows, which it
+[escapes](#backslash-escapes): `https://example.com\ now` is a card and the text
+` now`, and `https://example.com\.` is a card and a `.`. Backslashes pair up, so
+an even number of them stays in the URL, as does a backslash that ends a block.
+
 ## Table Rendering Modes
 
 Tables use one of two rendering modes depending on cell complexity:
@@ -2913,6 +2922,12 @@ row gives), and the table has no caption and no row `localId`:
 As in GFM, the spaces and tabs around a cell's text are padding, so a table can
 be aligned: `| a    |` holds `a`. They are padding in the separator row too. A
 no-break space, or other white space, is text.
+
+A `\|` is a pipe in a cell's text, not a separator. The `|` that closes a row may
+be left out, so a row ending in `\|` has none: `| x | a\|` has the cells `x` and
+`a|`, and the compact `|C:\|` holds `C:|`. At the end of a row, backslashes pair
+up: after an even number of them the `|` closes the row, so `|C:\\|` holds `C:\`,
+and after an odd number it is a pipe in the last cell.
 
 Text that starts or ends with a space or tab has it escaped, as ADF to JFM
 conversion writes it:
