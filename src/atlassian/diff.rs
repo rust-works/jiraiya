@@ -3085,6 +3085,40 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_on_a_block_whose_status_changes_is_still_formatting() {
+        use serde_json::json;
+        let centred = |text: &str, marks: serde_json::Value| {
+            adf(json!({"type": "doc", "version": 1, "content": [
+                {"type": "paragraph", "marks": marks, "content": [
+                    {"type": "status", "attrs": {"text": text, "color": "blue"}}
+                ]}
+            ]}))
+        };
+        let deltas = deltas_between(
+            &centred("Open", json!([])),
+            &centred(
+                "Done",
+                json!([{"type": "alignment", "attrs": {"align": "center"}}]),
+            ),
+        );
+        assert_eq!(deltas[0]["kind"], "paragraph");
+        assert_eq!(
+            deltas[1]["changes"],
+            json!([r#"paragraph mark alignment(align="center") added"#])
+        );
+    }
+
+    #[test]
+    fn an_emoji_without_a_short_name_reads_as_its_character() {
+        let emoji = adf(serde_json::json!({"type": "doc", "version": 1, "content": [
+            {"type": "emoji", "attrs": {"text": "x"}}
+        ]}));
+        assert_eq!(shown_text(&emoji.content[0]).as_deref(), Some("x"));
+        // A node that shows nothing from its attributes has none to name.
+        assert!(text_attrs("paragraph").is_empty());
+    }
+
+    #[test]
     fn a_date_before_1970_is_shown_as_its_day() {
         assert_eq!(day_of("-315619200000"), "1960-01-01");
         assert_eq!(day_of("-1"), "1969-12-31");
