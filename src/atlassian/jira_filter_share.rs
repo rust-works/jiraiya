@@ -37,7 +37,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::client::{AtlassianClient, PlannedRequest};
 use crate::atlassian::jira_deployment::{JiraUserId, ServerDcGap};
 use crate::atlassian::jira_types::string_or_number;
 use crate::atlassian::request_url::path_segment;
@@ -629,6 +629,22 @@ impl<'a> ShareResolver<'a> {
     }
 }
 
+/// What removing an edit permission sends.
+enum EditRemoval {
+    /// A `DELETE` of the share permission (Server and Data Center), which
+    /// leaves `remaining`.
+    Delete {
+        remaining: Vec<FilterSharePermission>,
+    },
+    /// A write of the filter's remaining edit permissions (Cloud).
+    WriteBack(Vec<Value>),
+}
+
+/// The body that writes `inputs` as a filter's edit permissions.
+fn edit_permissions_body(inputs: &[Value]) -> Value {
+    serde_json::json!({ "editPermissions": inputs })
+}
+
 /// `permissions` in the form `PUT /rest/api/3/filter/{id}` takes, or an error
 /// naming the one that cannot be written back.
 fn written_back(filter_id: &str, permissions: &[FilterSharePermission]) -> Result<Vec<Value>> {
@@ -767,14 +783,24 @@ impl AtlassianClient {
         filter_id: &str,
         permission_id: &str,
     ) -> Result<()> {
-        let url = format!(
-            "{}/{}",
-            self.filter_permission_url(filter_id)?,
-            path_segment("share permission ID", permission_id)?
-        );
+        let url = self.filter_share_delete_url(filter_id, permission_id)?;
         let response = self.delete(&url).await?;
         Self::ensure_success(response).await?;
         Ok(())
+    }
+
+    /// The URL [`Self::delete_filter_share_permission`] sends its `DELETE`
+    /// to.
+    pub(crate) fn filter_share_delete_url(
+        &self,
+        filter_id: &str,
+        permission_id: &str,
+    ) -> Result<String> {
+        Ok(format!(
+            "{}/{}",
+            self.filter_permission_url(filter_id)?,
+            path_segment("share permission ID", permission_id)?
+        ))
     }
 
     /// Lists who besides its owner can edit a filter: the `editPermissions`
@@ -812,7 +838,7 @@ impl AtlassianClient {
         let filter = self
             .put_filter(
                 filter_id,
-                &serde_json::json!({ "editPermissions": inputs }),
+                &edit_permissions_body(&inputs),
                 "Failed to parse filter update response",
             )
             .await?;
@@ -903,6 +929,29 @@ impl AtlassianClient {
         filter_id: &str,
         expected: &FilterSharePermission,
     ) -> Result<FilterShareList> {
+        match self.plan_edit_removal(filter_id, expected).await? {
+            EditRemoval::Delete { remaining } => {
+                self.delete_filter_share_permission(filter_id, &expected.id)
+                    .await?;
+                Ok(FilterShareList {
+                    filter_id: filter_id.to_string(),
+                    permissions: remaining,
+                })
+            }
+            EditRemoval::WriteBack(inputs) => {
+                self.put_filter_edit_permissions(filter_id, inputs).await
+            }
+        }
+    }
+
+    /// Reads the filter's edit permissions and works out what removing
+    /// `expected` sends, refusing as
+    /// [`Self::remove_filter_edit_permission`] does.
+    async fn plan_edit_removal(
+        &self,
+        filter_id: &str,
+        expected: &FilterSharePermission,
+    ) -> Result<EditRemoval> {
         let current = self.get_filter_edit_permissions(filter_id).await?;
         let found = current
             .permissions
@@ -929,15 +978,30 @@ impl AtlassianClient {
             .filter(|p| p.id != expected.id)
             .collect();
         if self.jira_user_id() == JiraUserId::UserName {
-            self.delete_filter_share_permission(filter_id, &expected.id)
-                .await?;
-            return Ok(FilterShareList {
-                filter_id: filter_id.to_string(),
-                permissions: remaining,
-            });
+            return Ok(EditRemoval::Delete { remaining });
         }
-        let inputs = written_back(filter_id, &remaining)?;
-        self.put_filter_edit_permissions(filter_id, inputs).await
+        Ok(EditRemoval::WriteBack(written_back(filter_id, &remaining)?))
+    }
+
+    /// The request [`Self::remove_filter_edit_permission`] would send to
+    /// remove `expected`, made after the same read and checks.
+    pub(crate) async fn filter_edit_removal_request(
+        &self,
+        filter_id: &str,
+        expected: &FilterSharePermission,
+    ) -> Result<PlannedRequest> {
+        Ok(match self.plan_edit_removal(filter_id, expected).await? {
+            EditRemoval::Delete { .. } => PlannedRequest {
+                method: "DELETE",
+                url: self.filter_share_delete_url(filter_id, &expected.id)?,
+                body: None,
+            },
+            EditRemoval::WriteBack(inputs) => PlannedRequest {
+                method: "PUT",
+                url: self.filter_url(filter_id)?,
+                body: Some(edit_permissions_body(&inputs)),
+            },
+        })
     }
 
     /// Reads the caller's default share scope for new filters
@@ -2321,5 +2385,34 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("permission 10010 is now"), "{err}");
+    }
+
+    /// rust-works/jiraiya#541: the request a dry run shows for an edit
+    /// permission is the one the removal sends here.
+    #[tokio::test]
+    async fn server_edit_permission_removal_is_planned_as_a_delete() {
+        let server = MockServer::start().await;
+        mount_server_list(&server).await;
+        let client = pat(&server);
+        let expected = client
+            .find_filter_edit_permission("300", "10010")
+            .await
+            .unwrap();
+
+        let request = client
+            .filter_edit_removal_request("300", &expected)
+            .await
+            .unwrap();
+
+        assert_eq!(request.method, "DELETE");
+        assert!(
+            request
+                .url
+                .ends_with("/rest/api/2/filter/300/permission/10010"),
+            "{}",
+            request.url
+        );
+        assert_eq!(request.body, None);
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 }

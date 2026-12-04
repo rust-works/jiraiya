@@ -1155,15 +1155,21 @@ These behave as the CLI does:
 
 These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
 `jira_create`, `jira_clone`, `jira_write`, `jira_edit`, `jira_assign`,
-`jira_link_create`, `jira_link_parent`, `jira_link_remove`,
-`jira_link_remote_create`,
-`jira_link_remote_delete`, `jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
-`jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`,
-`jira_patch`, `confluence_create`, `confluence_write`, `confluence_patch`,
-`confluence_delete`, `confluence_publish`, `confluence_restore`,
-`confluence_blog_create`, `confluence_blog_write`, `confluence_blog_patch`,
-`confluence_blog_delete`, `confluence_blog_publish`,
-`confluence_blog_restore`, `confluence_comment_reanchor`,
+`jira_notify`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`,
+`jira_link_remote_create`, `jira_link_remote_delete`, `jira_delete`,
+`jira_comment_delete`, `jira_attachment_delete`, `jira_sprint_delete`,
+`jira_version_delete`, `jira_component_delete`, `jira_filter_delete`,
+`jira_filter_share_remove`, `jira_label_remove`, `jira_worklog_delete`,
+`jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
+`jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`,
+`jira_bulk_watch`, `jira_bulk_unwatch`, `jira_patch`, `confluence_create`,
+`confluence_write`, `confluence_patch`, `confluence_delete`,
+`confluence_publish`, `confluence_restore`, `confluence_blog_create`,
+`confluence_blog_write`, `confluence_blog_patch`, `confluence_blog_delete`,
+`confluence_blog_publish`, `confluence_blog_restore`,
+`confluence_comment_delete`, `confluence_comment_reanchor`,
+`confluence_attachment_delete`, `confluence_label_remove`,
+`confluence_watcher_remove`, `confluence_restriction_revoke`,
 `confluence_folder_create`, `confluence_folder_delete` and
 `confluence_folder_restore`. The `*_patch` tools return the change as a diff
 rather than the request (see [Section edits](#section-edits-_patch-tools)).
@@ -1171,8 +1177,8 @@ rather than the request (see [Section edits](#section-edits-_patch-tools)).
 A dry run does all local resolution and ADF validation (so malformed JFM or
 ADF still errors) but changes nothing, returning the request it would have sent
 as YAML: `dry_run: true`, the `method` and `path`, and the request `body`. A dry
-run never needs `confirm`, so the dry run of a link removal, a page, blog post
-or folder delete, or a bulk change can leave it out.
+run never needs `confirm`, so the dry run of a delete, a removal, a revoke or a
+bulk change can leave it out.
 
 A delete can send two requests (a purge of a page not yet in the trash moves it
 there first), so the dry run of `confluence_delete`, `confluence_blog_delete`
@@ -1192,6 +1198,44 @@ requests:
 Where the delete would be refused (a trashed item without `purge`, a draft
 without `draft`, `draft` on anything else, or a folder that is not current),
 the dry run fails with `Deleting page 12345 would be refused` and the reason.
+
+The dry runs of the other deletes and removals read their target too. Those of
+`jira_delete`, `jira_comment_delete`, `jira_attachment_delete`,
+`jira_sprint_delete`, `jira_version_delete`, `jira_component_delete`,
+`jira_filter_delete`, `jira_filter_share_remove`, `jira_worklog_delete` and
+`confluence_comment_delete` return the request with an `outcome` that names the
+target, and fail when it does not exist:
+
+```yaml
+dry_run: true
+outcome: Version 10100 (1.0) would be deleted.
+method: POST
+path: /rest/api/3/version/10100/removeAndSwap
+body:
+  moveFixIssuesTo: 10101
+```
+
+- `jira_delete` names any sub-tasks that would go with the issue, and fails as
+  the delete would when there are some and `delete_subtasks` is not set.
+- `confluence_comment_delete` fails for a comment with replies unless
+  `orphan_replies` is set, and then its `outcome` lists them.
+- `jira_version_delete` refuses a bad move before reading anything.
+- `jira_worklog_delete` says in the `outcome` what `adjust_estimate` and
+  `notify_users` would do.
+- `jira_filter_share_remove` with `edit: true` shows, on Jira Cloud, the `PUT`
+  that writes back the other edit permissions.
+
+`confluence_attachment_delete` and `confluence_label_remove` can send more than
+one request, so their dry runs return a list of `requests`. The former fails
+for an attachment already in the trash unless `purge` is set. The latter sends
+one request for every name given, and its `outcome` says which of them are on
+the content.
+
+When there is nothing to remove, the dry runs of `jira_label_remove`,
+`confluence_label_remove` (none of the labels is there),
+`confluence_watcher_remove` (no such watch) and `confluence_restriction_revoke`
+(no such restriction) return `changed: false` with an `outcome` that says so
+instead of a request.
 
 The dry runs of `jira_link_remove` and `jira_link_remote_delete` read the link
 and add an `outcome` that names it
@@ -1233,6 +1277,16 @@ where that call would fail before writing. These read from the site:
 | `jira_link_remote_delete`     | the remote link, to name it                                                                                                                                          |
 | `jira_watcher_remove`         | the issue's watchers, to name the watcher and tell whether they watch                                                                                                |
 | `jira_vote_remove`            | the issue's votes, to tell whether you have voted                                                                                                                    |
+| `jira_delete`                 | the issue and its sub-tasks                                                                                                                                          |
+| `jira_comment_delete`         | the comment                                                                                                                                                          |
+| `jira_attachment_delete`      | the attachment                                                                                                                                                       |
+| `jira_sprint_delete`          | the sprint                                                                                                                                                           |
+| `jira_version_delete`         | the version                                                                                                                                                          |
+| `jira_component_delete`       | the component                                                                                                                                                        |
+| `jira_filter_delete`          | the filter                                                                                                                                                           |
+| `jira_filter_share_remove`    | the filter's share or edit permissions                                                                                                                               |
+| `jira_label_remove`           | the issue's labels                                                                                                                                                   |
+| `jira_worklog_delete`         | the worklog                                                                                                                                                          |
 | `jira_bulk_delete`            | the issues `jql` matches, or the issues `keys` names, to refuse a key that names none; their sub-tasks                                                               |
 | `jira_bulk_watch`             | the issues `jql` matches                                                                                                                                             |
 | `jira_bulk_unwatch`           | the issues `jql` matches                                                                                                                                             |
@@ -1246,6 +1300,11 @@ where that call would fail before writing. These read from the site:
 | `confluence_blog_delete`      | the blog post's status                                                                                                                                               |
 | `confluence_blog_publish`     | the blog post; the site's time zone and the blog posts that may hold the title                                                                                       |
 | `confluence_blog_restore`     | the blog post; the blog posts of its date that may hold the title; with `version`, as `confluence_restore`                                                           |
+| `confluence_comment_delete`   | the comment and its replies                                                                                                                                          |
+| `confluence_attachment_delete`| the attachment                                                                                                                                                       |
+| `confluence_label_remove`     | the page's or blog post's labels                                                                                                                                     |
+| `confluence_watcher_remove`   | the watch                                                                                                                                                            |
+| `confluence_restriction_revoke`| the restriction; the group, when one is given; the page or blog post, when there is no restriction                                                                   |
 | `confluence_comment_reanchor` | the page (or, with `blog: true`, the blog post) and its inline comments, and its editor draft                                                                        |
 | `confluence_folder_create`    | the space; the folders that may hold the title; the parent                                                                                                           |
 | `confluence_folder_delete`    | the folder's status                                                                                                                                                  |
@@ -1259,7 +1318,8 @@ the document's `instance` against the site either.
 ### `confirm: true`
 
 Every tool that deletes, removes or revokes something refuses to run unless the
-caller passes `confirm: true`:
+caller passes `confirm: true`, and each accepts [`dry_run: true`](#dry_run-true),
+which needs none:
 
 - Jira: `jira_delete`, `jira_comment_delete`, `jira_attachment_delete`,
   `jira_sprint_delete`, `jira_version_delete`, `jira_component_delete`,

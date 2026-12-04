@@ -23,6 +23,8 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
 
+use crate::atlassian::delete_target::capitalised;
+
 /// A preview of the HTTP request a mutating tool would send, returned in place
 /// of performing it when `dry_run: true`.
 #[derive(Debug, Serialize)]
@@ -74,6 +76,45 @@ pub fn dry_run_outcome_yaml(
         path,
         body,
     })
+}
+
+/// The dry run of a delete of `target`, as read: an `outcome` naming it, and
+/// the `DELETE` of `path` the call would send.
+pub fn dry_run_delete_yaml(target: &str, path: String) -> Result<String> {
+    dry_run_outcome_yaml(
+        format!("{} would be deleted.", capitalised(target)),
+        "DELETE",
+        path,
+        None,
+    )
+}
+
+/// A dry run of a call that can send several requests, in order: `dry_run:
+/// true`, the `outcome`, and the `requests`, a `DELETE` of each of `paths`.
+pub fn dry_run_deletes_yaml(outcome: String, paths: Vec<String>) -> Result<String> {
+    #[derive(Serialize)]
+    struct Deletes {
+        dry_run: bool,
+        outcome: String,
+        requests: Vec<Delete>,
+    }
+    #[derive(Serialize)]
+    struct Delete {
+        method: &'static str,
+        path: String,
+    }
+    serde_norway::to_string(&Deletes {
+        dry_run: true,
+        outcome,
+        requests: paths
+            .into_iter()
+            .map(|path| Delete {
+                method: "DELETE",
+                path,
+            })
+            .collect(),
+    })
+    .context("Failed to serialize dry-run preview as YAML")
 }
 
 /// A dry run that read its target and found nothing to change, so it would

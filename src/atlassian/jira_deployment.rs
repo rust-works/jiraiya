@@ -96,6 +96,14 @@ impl AtlassianClient {
         format!("/rest/api/{version}/{path}")
     }
 
+    /// `url`, built on the instance URL, relative to it: the `path` a Jira
+    /// dry run shows.
+    pub(crate) fn path_of(&self, url: &str) -> String {
+        url.strip_prefix(self.instance_url())
+            .unwrap_or(url)
+            .to_string()
+    }
+
     /// The instance URL followed by [`Self::jira_api_path`].
     pub(crate) fn jira_api_url(&self, path: &str) -> String {
         format!("{}{}", self.instance_url(), self.jira_api_path(path))

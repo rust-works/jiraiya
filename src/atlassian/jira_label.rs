@@ -115,7 +115,7 @@ impl LabelsAdded {
 
 impl LabelsRemoved {
     /// Every requested label, as the update names them.
-    fn requested(&self) -> Vec<String> {
+    pub(crate) fn requested(&self) -> Vec<String> {
         self.removed
             .iter()
             .chain(&self.not_present)

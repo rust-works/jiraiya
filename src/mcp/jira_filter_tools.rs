@@ -11,6 +11,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 
+use super::dry_run::dry_run_delete_yaml;
 use super::error::tool_error;
 use super::jira_filter_share_tools::{share_specs, FilterShareTarget, TargetList};
 use super::server::JiraiyaServer;
@@ -112,9 +113,14 @@ pub struct FilterDeleteParams {
     /// Filter ID (from `jira_filter_list`).
     pub filter_id: String,
     /// Must be `true` to authorise the irreversible delete; the tool refuses
-    /// (without calling the API) when `false`.
+    /// (without calling the API) when `false`. Not needed with `dry_run`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read the filter and return the would-be request (`outcome`
+    /// naming it, method, path) without deleting it (and without requiring
+    /// `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `jira_filter_favourite` tool.
@@ -213,7 +219,13 @@ pub(crate) async fn filter_delete_yaml(
     client: &AtlassianClient,
     filter_id: &str,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
+    if dry_run {
+        let url = client.filter_url(filter_id)?;
+        let target = client.filter_delete_target(filter_id).await?;
+        return dry_run_delete_yaml(&target, client.path_of(&url));
+    }
     ensure_delete_confirmed(filter_id, confirm)?;
     client.delete_filter(filter_id).await?;
     serde_norway::to_string(&serde_json::json!({"status": "ok"}))
@@ -361,7 +373,10 @@ impl JiraiyaServer {
         description = "Delete a saved JIRA filter (by `filter_id`). Only the owner or a Jira \
                        administrator can. Irreversible: pass `confirm: true` to authorise — \
                        without it the tool refuses and makes no API call. Returns YAML \
-                       `{status: ok}`. Mirrors `jiraiya jira filter delete`.",
+                       `{status: ok}`. Set `dry_run: true` (no `confirm` needed) to read the \
+                       filter and preview the request (`outcome` naming it, method, path) \
+                       without deleting it; one that does not exist fails the dry run. Mirrors \
+                       `jiraiya jira filter delete` (and `--dry-run`).",
         annotations(
             title = "Delete Jira filter",
             read_only_hint = false,
@@ -375,13 +390,19 @@ impl JiraiyaServer {
         Parameters(params): Parameters<FilterDeleteParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
-            ensure_delete_confirmed(&params.filter_id, params.confirm)?;
+            if !params.dry_run {
+                ensure_delete_confirmed(&params.filter_id, params.confirm)?;
+            }
             let (client, _) = create_client()?;
-            filter_delete_yaml(&client, &params.filter_id, params.confirm).await
+            filter_delete_yaml(&client, &params.filter_id, params.confirm, params.dry_run).await
         })
         .await
         .map_err(tool_error)?;
-        Ok(confirmation_result(yaml))
+        Ok(if params.dry_run {
+            build_truncated_result(yaml)
+        } else {
+            confirmation_result(yaml)
+        })
     }
 
     /// Tool: add or remove a favourite filter.
@@ -674,13 +695,42 @@ mod tests {
     #[tokio::test]
     async fn filter_delete_yaml_refuses_without_confirm() {
         let client = AtlassianClient::new("http://127.0.0.1:1", "u", "t").unwrap();
-        let err = filter_delete_yaml(&client, "10000", false)
+        let err = filter_delete_yaml(&client, "10000", false, false)
             .await
             .unwrap_err();
         assert_eq!(
             err.to_string(),
             "Refusing to delete filter 10000: pass `confirm: true` to authorise this irreversible operation."
         );
+    }
+
+    #[tokio::test]
+    async fn filter_delete_yaml_dry_run_names_the_filter_and_deletes_nothing() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/3/filter/10000",
+            filter_json("10000", "My bugs"),
+        )
+        .await;
+        let client = mock_client(&server);
+
+        let yaml = filter_delete_yaml(&client, "10000", false, true)
+            .await
+            .unwrap();
+
+        assert!(
+            yaml.contains("outcome: Filter 10000 (My bugs) would be deleted."),
+            "{yaml}"
+        );
+        assert!(yaml.contains("method: DELETE"), "{yaml}");
+        assert!(yaml.contains("path: /rest/api/3/filter/10000"), "{yaml}");
+        let err = filter_delete_yaml(&client, "404", false, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Filter 404 does not exist"), "{err}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
@@ -692,7 +742,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let yaml = filter_delete_yaml(&mock_client(&server), "10000", true)
+        let yaml = filter_delete_yaml(&mock_client(&server), "10000", true, false)
             .await
             .unwrap();
         assert_eq!(yaml, "status: ok\n");
@@ -840,6 +890,7 @@ mod tests {
             }))
             .await,
             s.jira_filter_delete(Parameters(FilterDeleteParams {
+                dry_run: false,
                 filter_id: "10000".to_string(),
                 confirm: true,
             }))
@@ -861,6 +912,7 @@ mod tests {
         let _home = guard.clear_credentials();
         let err = JiraiyaServer::new()
             .jira_filter_delete(Parameters(FilterDeleteParams {
+                dry_run: false,
                 filter_id: "10000".to_string(),
                 confirm: false,
             }))
@@ -876,6 +928,7 @@ mod tests {
         let s = JiraiyaServer::new();
         assert!(s
             .jira_filter_delete(Parameters(FilterDeleteParams {
+                dry_run: false,
                 filter_id: "10000".to_string(),
                 confirm: false,
             }))
@@ -964,6 +1017,7 @@ mod tests {
 
         let deleted = tools
             .jira_filter_delete(Parameters(FilterDeleteParams {
+                dry_run: false,
                 filter_id: id(),
                 confirm: true,
             }))

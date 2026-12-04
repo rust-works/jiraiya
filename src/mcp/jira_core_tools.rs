@@ -60,7 +60,7 @@ use crate::cli::atlassian::jira::visibility::Caller;
 use super::cancel::TaskCall;
 use super::catalogue_cache::CatalogueCache;
 use super::content_input::{name_blank_comment_file, require_content_input, resolve_content_input};
-use super::dry_run::dry_run_request_yaml;
+use super::dry_run::{dry_run_delete_yaml, dry_run_request_yaml};
 use super::error::tool_error;
 use super::output_file::{prepare_output_file, OutputFile};
 use super::patch_tools::{SectionReadParams, SECTION_NOT_ADF};
@@ -568,9 +568,14 @@ pub struct JiraCommentDeleteParams {
     /// Comment ID to delete (from `jira_comment` with `action = "list"`).
     pub comment_id: String,
     /// Must be `true` to authorise the irreversible delete; the tool refuses
-    /// (without calling the API) when `false`.
+    /// (without calling the API) when `false`. Not needed with `dry_run`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read the comment and return the would-be request (`outcome`
+    /// naming it, method, path) without deleting it (and without requiring
+    /// `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `jira_dev` tool.
@@ -1660,13 +1665,20 @@ async fn run_jira_comment_edit(
     yaml_result(&updated)
 }
 
-/// Deletes a comment from an issue. Refuses without an explicit `confirm`.
+/// Deletes a comment from an issue. Refuses without an explicit `confirm`. A
+/// dry run needs none: it reads the comment and previews the delete.
 async fn run_jira_comment_delete(
     client: &AtlassianClient,
     key: &str,
     comment_id: &str,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
+    if dry_run {
+        let url = client.issue_comment_url(key, comment_id)?;
+        let target = client.comment_delete_target(key, comment_id).await?;
+        return dry_run_delete_yaml(&target, client.path_of(&url));
+    }
     if !confirm {
         anyhow::bail!(
             "Refusing to delete comment {comment_id} on {key}: pass `confirm: true` to authorise this irreversible operation."
@@ -2309,8 +2321,11 @@ impl JiraiyaServer {
                        from `jira_comment` with `action = \"list\"`). Irreversible: pass \
                        `confirm: true` to authorise — without it the tool refuses and makes no \
                        API call. To change a comment's text instead of removing it use \
-                       `jira_comment_edit`. Mirrors `jiraiya jira comment delete`. \
-                       Returns a short status line.",
+                       `jira_comment_edit`. Returns a short status line. Set `dry_run: true` (no \
+                       `confirm` needed) to read the comment and preview the request \
+                       (`outcome` naming it, method, path) as YAML without deleting it; one \
+                       that does not exist fails the dry run. Mirrors \
+                       `jiraiya jira comment delete` (and `--dry-run`).",
         annotations(
             title = "Delete Jira comment",
             read_only_hint = false,
@@ -2324,10 +2339,15 @@ impl JiraiyaServer {
         Parameters(params): Parameters<JiraCommentDeleteParams>,
     ) -> Result<CallToolResult, McpError> {
         let (client, _instance_url) = create_client().map_err(tool_error)?;
-        let text =
-            run_jira_comment_delete(&client, &params.key, &params.comment_id, params.confirm)
-                .await
-                .map_err(tool_error)?;
+        let text = run_jira_comment_delete(
+            &client,
+            &params.key,
+            &params.comment_id,
+            params.confirm,
+            params.dry_run,
+        )
+        .await
+        .map_err(tool_error)?;
         ok_text(text)
     }
 
@@ -8092,10 +8112,41 @@ mod tests {
     // ── run_jira_comment_delete ────────────────────────────────────────────
 
     #[tokio::test]
+    async fn run_jira_comment_delete_dry_run_names_the_comment_and_deletes_nothing() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/3/issue/PROJ-1/comment/100",
+            serde_json::json!({"author": {"displayName": "A User"}}),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+
+        let yaml = run_jira_comment_delete(&client, "PROJ-1", "100", false, true)
+            .await
+            .unwrap();
+
+        assert!(
+            yaml.contains("outcome: Comment 100 on PROJ-1 (by A User) would be deleted."),
+            "{yaml}"
+        );
+        assert!(
+            yaml.contains("path: /rest/api/3/issue/PROJ-1/comment/100"),
+            "{yaml}"
+        );
+        let err = run_jira_comment_delete(&client, "PROJ-1", "404", false, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("404 on PROJ-1 does not exist"), "{err}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn run_jira_comment_delete_without_confirm_refuses() {
         // No confirm → no API call (a live call to 127.0.0.1:1 would fail).
         let client = mock_client("http://127.0.0.1:1");
-        let err = run_jira_comment_delete(&client, "PROJ-1", "100", false)
+        let err = run_jira_comment_delete(&client, "PROJ-1", "100", false, false)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -8113,7 +8164,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let out = run_jira_comment_delete(&client, "PROJ-1", "100", true)
+        let out = run_jira_comment_delete(&client, "PROJ-1", "100", true, false)
             .await
             .unwrap();
         assert!(out.contains("Deleted comment 100 on PROJ-1."));
@@ -8128,7 +8179,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = run_jira_comment_delete(&client, "PROJ-1", "9999", true)
+        let err = run_jira_comment_delete(&client, "PROJ-1", "9999", true, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
@@ -8228,6 +8279,7 @@ mod tests {
 
         let result = JiraiyaServer::new()
             .jira_comment_delete(Parameters(JiraCommentDeleteParams {
+                dry_run: false,
                 key: "PROJ-1".to_string(),
                 comment_id: "100".to_string(),
                 confirm: true,

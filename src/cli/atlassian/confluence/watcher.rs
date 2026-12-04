@@ -7,7 +7,7 @@
 
 use std::io::{self, BufRead, Write};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
@@ -159,16 +159,7 @@ impl RemoveWatcherCommand {
             // a watcher who is not there is not asked about
             // (rust-works/jiraiya#490). `--force` alone skips it, as it skips
             // the prompt.
-            let status = api
-                .watch_status(target, account_id)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Could not read whether {who} {verb} watching {target}, so nothing was \
-                         removed"
-                    )
-                })?;
-            if !status.watching {
+            if !api.watch_removal_target(target, account_id).await? {
                 safe_writeln!(
                     writer,
                     "{} {verb} not watching {target}; nothing {}.",

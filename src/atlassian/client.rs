@@ -644,6 +644,18 @@ fn validate_iso_date(date: Option<&str>, field: &str) -> Result<()> {
     Ok(())
 }
 
+/// A request a removal would send, built by the function that sends it, so
+/// that a dry run shows what the call would do (rust-works/jiraiya#541).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlannedRequest {
+    /// `DELETE`, `POST` or `PUT`.
+    pub method: &'static str,
+    /// The absolute URL.
+    pub url: String,
+    /// The request body, when it has one.
+    pub body: Option<serde_json::Value>,
+}
+
 /// The checked moves of a version delete (see
 /// [`AtlassianClient::delete_project_version`]).
 struct VersionDeleteMoves {
@@ -15591,7 +15603,7 @@ impl AtlassianClient {
     }
 
     /// The URL of one comment on an issue.
-    fn issue_comment_url(&self, key: &str, comment_id: &str) -> Result<String> {
+    pub(crate) fn issue_comment_url(&self, key: &str, comment_id: &str) -> Result<String> {
         Ok(format!(
             "{}/comment/{}",
             self.issue_url(key)?,
@@ -15945,17 +15957,27 @@ impl AtlassianClient {
         worklog_id: &str,
         options: &WorklogWriteOptions,
     ) -> Result<()> {
-        let url = format!(
-            "{}{}",
-            self.worklog_url(key, worklog_id)?,
-            Self::worklog_query(options, WorklogWrite::Delete)?
-        );
+        let url = self.worklog_delete_url(key, worklog_id, options)?;
 
         let response = self.delete(&url).await?;
 
         Self::ensure_success(response).await?;
 
         Ok(())
+    }
+
+    /// The URL [`Self::delete_worklog`] sends its `DELETE` to.
+    pub(crate) fn worklog_delete_url(
+        &self,
+        key: &str,
+        worklog_id: &str,
+        options: &WorklogWriteOptions,
+    ) -> Result<String> {
+        Ok(format!(
+            "{}{}",
+            self.worklog_url(key, worklog_id)?,
+            Self::worklog_query(options, WorklogWrite::Delete)?
+        ))
     }
 
     /// Renders a worklog comment's ADF as JFM, the form `add_worklog` and
@@ -17451,10 +17473,15 @@ impl AtlassianClient {
     ///
     /// Issues `DELETE /rest/agile/1.0/sprint/{id}`.
     pub async fn delete_sprint(&self, sprint_id: u64) -> Result<()> {
-        let url = format!("{}/rest/agile/1.0/sprint/{}", self.instance_url, sprint_id);
+        let url = self.sprint_delete_url(sprint_id);
         let response = self.delete(&url).await?;
         Self::ensure_success(response).await?;
         Ok(())
+    }
+
+    /// The URL [`Self::delete_sprint`] sends its `DELETE` to.
+    pub(crate) fn sprint_delete_url(&self, sprint_id: u64) -> String {
+        format!("{}/rest/agile/1.0/sprint/{}", self.instance_url, sprint_id)
     }
 
     /// Lists a board's backlog in rank order, with auto-pagination.
@@ -18201,35 +18228,22 @@ impl AtlassianClient {
         })
     }
 
-    /// Deletes a project version, optionally moving the issues that
-    /// reference it to other versions first.
-    ///
-    /// `move_fix_issues_to` and `move_affected_issues_to` are target version
-    /// IDs for issues whose Fix versions or Affects versions hold the
-    /// version; `move_custom_fields` pairs a version-picker custom field
-    /// (`customfield_<n>` or `<n>`) with a target version ID. References
-    /// without a target are cleared. The moves are checked as
-    /// [`Self::check_version_delete`] does before anything is sent.
-    ///
-    /// On Jira Cloud this is `POST /rest/api/3/version/{id}/removeAndSwap`,
-    /// which also swaps custom fields; `DELETE /rest/api/3/version/{id}` is
-    /// deprecated there. A client authenticated with a personal access token
-    /// (Server or Data Center) keeps the `DELETE` form, whose query takes no
-    /// custom fields, so `move_custom_fields` is refused there.
-    pub async fn delete_project_version(
+    /// The request of [`Self::delete_project_version`], with the moves
+    /// checked.
+    pub(crate) fn version_delete_request(
         &self,
         version_id: &str,
         move_fix_issues_to: Option<&str>,
         move_affected_issues_to: Option<&str>,
         move_custom_fields: &[(String, String)],
-    ) -> Result<()> {
+    ) -> Result<PlannedRequest> {
         let mut url = self.version_url(version_id)?;
         let moves = self.version_delete_moves(
             move_fix_issues_to,
             move_affected_issues_to,
             move_custom_fields,
         )?;
-        let response = match self.auth_mode {
+        Ok(match self.auth_mode {
             AuthMode::Basic | AuthMode::OAuth => {
                 let mut body = serde_json::Map::new();
                 if let Some(v) = moves.fix {
@@ -18252,8 +18266,11 @@ impl AtlassianClient {
                     );
                 }
                 url.push_str("/removeAndSwap");
-                self.post_json(&url, &serde_json::Value::Object(body))
-                    .await?
+                PlannedRequest {
+                    method: "POST",
+                    url,
+                    body: Some(serde_json::Value::Object(body)),
+                }
             }
             AuthMode::Bearer => {
                 let mut params = Vec::new();
@@ -18267,8 +18284,46 @@ impl AtlassianClient {
                     url.push('?');
                     url.push_str(&params.join("&"));
                 }
-                self.delete(&url).await?
+                PlannedRequest {
+                    method: "DELETE",
+                    url,
+                    body: None,
+                }
             }
+        })
+    }
+
+    /// Deletes a project version, optionally moving the issues that
+    /// reference it to other versions first.
+    ///
+    /// `move_fix_issues_to` and `move_affected_issues_to` are target version
+    /// IDs for issues whose Fix versions or Affects versions hold the
+    /// version; `move_custom_fields` pairs a version-picker custom field
+    /// (`customfield_<n>` or `<n>`) with a target version ID. References
+    /// without a target are cleared. The moves are checked as
+    /// [`Self::check_version_delete`] does before anything is sent.
+    ///
+    /// On Jira Cloud this is `POST /rest/api/3/version/{id}/removeAndSwap`,
+    /// which also swaps custom fields; `DELETE /rest/api/3/version/{id}` is
+    /// deprecated there. A client authenticated with a personal access token
+    /// (Server or Data Center) keeps the `DELETE` form, whose query takes no
+    /// custom fields, so `move_custom_fields` is refused there.
+    pub async fn delete_project_version(
+        &self,
+        version_id: &str,
+        move_fix_issues_to: Option<&str>,
+        move_affected_issues_to: Option<&str>,
+        move_custom_fields: &[(String, String)],
+    ) -> Result<()> {
+        let request = self.version_delete_request(
+            version_id,
+            move_fix_issues_to,
+            move_affected_issues_to,
+            move_custom_fields,
+        )?;
+        let response = match request.body {
+            Some(body) => self.post_json(&request.url, &body).await?,
+            None => self.delete(&request.url).await?,
         };
 
         Self::ensure_success(response).await?;
@@ -18371,14 +18426,24 @@ impl AtlassianClient {
         component_id: &str,
         move_issues_to: Option<&str>,
     ) -> Result<()> {
+        let url = self.component_delete_url(component_id, move_issues_to)?;
+        let response = self.delete(&url).await?;
+        Self::ensure_success(response).await?;
+        Ok(())
+    }
+
+    /// The URL [`Self::delete_component`] sends its `DELETE` to.
+    pub(crate) fn component_delete_url(
+        &self,
+        component_id: &str,
+        move_issues_to: Option<&str>,
+    ) -> Result<String> {
         let mut url = self.component_url(component_id)?;
         if let Some(target) = move_issues_to {
             url.push_str("?moveIssuesTo=");
             url.push_str(&query_value(target));
         }
-        let response = self.delete(&url).await?;
-        Self::ensure_success(response).await?;
-        Ok(())
+        Ok(url)
     }
 
     /// Lists links on a JIRA issue.
@@ -18625,6 +18690,27 @@ impl AtlassianClient {
         Ok(())
     }
 
+    /// The request of [`Self::modify_issue_labels`].
+    pub(crate) fn issue_labels_request(
+        &self,
+        key: &str,
+        add: &[String],
+        remove: &[String],
+    ) -> Result<PlannedRequest> {
+        let mut ops: Vec<serde_json::Value> = Vec::with_capacity(add.len() + remove.len());
+        for label in add {
+            ops.push(serde_json::json!({ "add": label }));
+        }
+        for label in remove {
+            ops.push(serde_json::json!({ "remove": label }));
+        }
+        Ok(PlannedRequest {
+            method: "PUT",
+            url: self.issue_url(key)?,
+            body: Some(serde_json::json!({ "update": { "labels": ops } })),
+        })
+    }
+
     /// Incrementally adds and/or removes labels on a JIRA issue.
     ///
     /// Issues `PUT /rest/api/3/issue/{key}` with the `update` verb
@@ -18637,17 +18723,9 @@ impl AtlassianClient {
         add: &[String],
         remove: &[String],
     ) -> Result<()> {
-        let mut ops: Vec<serde_json::Value> = Vec::with_capacity(add.len() + remove.len());
-        for label in add {
-            ops.push(serde_json::json!({ "add": label }));
-        }
-        for label in remove {
-            ops.push(serde_json::json!({ "remove": label }));
-        }
-        let body = serde_json::json!({ "update": { "labels": ops } });
-
-        let url = self.issue_url(key)?;
-        let response = self.put_json(&url, &body).await?;
+        let request = self.issue_labels_request(key, add, remove)?;
+        let body = request.body.unwrap_or_default();
+        let response = self.put_json(&request.url, &body).await?;
         Self::ensure_success(response).await?;
         Ok(())
     }
@@ -18979,13 +19057,18 @@ impl AtlassianClient {
     ///
     /// `DELETE /rest/api/3/attachment/{id}` — permanent (JIRA has no trash).
     pub async fn delete_attachment(&self, attachment_id: &str) -> Result<()> {
-        let url = self.jira_api_url(&format!(
-            "attachment/{}",
-            path_segment("attachment ID", attachment_id)?
-        ));
+        let url = self.attachment_delete_url(attachment_id)?;
         let response = self.delete(&url).await?;
         Self::ensure_success(response).await?;
         Ok(())
+    }
+
+    /// The URL [`Self::delete_attachment`] sends its `DELETE` to.
+    pub(crate) fn attachment_delete_url(&self, attachment_id: &str) -> Result<String> {
+        Ok(self.jira_api_url(&format!(
+            "attachment/{}",
+            path_segment("attachment ID", attachment_id)?
+        )))
     }
 
     /// Gets the changelog of a JIRA issue, oldest first, at most `limit`
@@ -19275,16 +19358,22 @@ impl AtlassianClient {
         })
     }
 
+    /// The URL [`Self::delete_issue`] sends its `DELETE` to.
+    pub(crate) fn issue_delete_url(&self, key: &str, delete_subtasks: bool) -> Result<String> {
+        let mut url = self.issue_url(key)?;
+        if delete_subtasks {
+            url.push_str("?deleteSubtasks=true");
+        }
+        Ok(url)
+    }
+
     /// Deletes a JIRA issue.
     ///
     /// Jira refuses (HTTP 400) to delete an issue that has sub-tasks unless
     /// `delete_subtasks` is set, which sends `deleteSubtasks=true` and deletes
     /// the sub-tasks with it. Without it no query string is sent.
     pub async fn delete_issue(&self, key: &str, delete_subtasks: bool) -> Result<()> {
-        let mut url = self.issue_url(key)?;
-        if delete_subtasks {
-            url.push_str("?deleteSubtasks=true");
-        }
+        let url = self.issue_delete_url(key, delete_subtasks)?;
 
         let response = self.delete(&url).await?;
 

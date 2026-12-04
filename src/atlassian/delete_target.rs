@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::jira_types::{WorklogEstimate, WorklogWriteOptions};
 use crate::atlassian::request_url::path_segment;
 use crate::utils::terminal;
 
@@ -47,6 +48,71 @@ pub fn capitalised(target: &str) -> String {
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().collect::<String>() + chars.as_str()
     })
+}
+
+/// An issue as read before its delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueDeleteTarget {
+    /// `PROJ-1 (Fix the bug)`.
+    pub name: String,
+    /// Its sub-tasks, which are deleted with it, when it has any.
+    pub subtasks: Option<DeletedSubtasks>,
+}
+
+/// The sub-tasks of an issue about to be deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedSubtasks {
+    /// `2 sub-tasks`.
+    pub count: String,
+    /// `PROJ-2 (First), PROJ-3 (Second)`.
+    pub list: String,
+}
+
+/// `target`, naming a worklog, followed by what deleting it with `options`
+/// does beyond removing it.
+///
+/// A `target` that already ends in parentheses takes the effects inside them:
+/// `worklog 100 on PROJ-1 (2h, by A User; watchers not emailed)`.
+pub fn with_worklog_effects(target: &str, options: &WorklogWriteOptions) -> String {
+    with_effects(target, &delete_effects(options))
+}
+
+/// `target` followed by `effects` (` (…)` or empty), joining the two pairs of
+/// parentheses.
+fn with_effects(target: &str, effects: &str) -> String {
+    match (target.strip_suffix(')'), effects.strip_prefix(" (")) {
+        (Some(open), Some(more)) => format!("{open}; {more}"),
+        _ => format!("{target}{effects}"),
+    }
+}
+
+/// What a worklog delete's options do beyond removing the worklog: ` (…)`, or
+/// empty when every option is Jira's default.
+fn delete_effects(options: &WorklogWriteOptions) -> String {
+    let mut effects = Vec::new();
+    match &options.estimate {
+        None => {}
+        Some(WorklogEstimate::Auto) => {
+            effects.push("remaining estimate increased by the time removed".to_string());
+        }
+        Some(WorklogEstimate::Leave) => {
+            effects.push("remaining estimate left unchanged".to_string());
+        }
+        Some(WorklogEstimate::New(estimate)) => {
+            effects.push(format!("remaining estimate set to {estimate}"));
+        }
+        Some(WorklogEstimate::Manual(amount)) => {
+            effects.push(format!("remaining estimate increased by {amount}"));
+        }
+    }
+    if !options.notify_users {
+        effects.push("watchers not emailed".to_string());
+    }
+    if effects.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", effects.join("; "))
+    }
 }
 
 /// A string field of `value`, when it is present and not blank.
@@ -235,6 +301,34 @@ impl AtlassianClient {
         Ok(named(&target, &details))
     }
 
+    /// Reads issue `key` to name it and the sub-tasks that would go with it.
+    /// An issue with sub-tasks is refused without `delete_subtasks`, as Jira
+    /// refuses the delete; `allow` says how to set it (`--delete-subtasks`).
+    ///
+    /// `GET /rest/api/3/issue/{key}?fields=summary,subtasks`.
+    pub async fn issue_delete_target(
+        &self,
+        key: &str,
+        delete_subtasks: bool,
+        allow: &str,
+    ) -> Result<IssueDeleteTarget> {
+        let issue = self.get_issue_subtasks(key).await?;
+        let name = format!("{key} ({})", terminal::line(&issue.summary));
+        let subtasks = (!issue.subtasks.is_empty()).then(|| DeletedSubtasks {
+            count: issue.subtask_count(),
+            list: terminal::line(&issue.subtask_list()),
+        });
+        if let Some(subtasks) = subtasks.as_ref().filter(|_| !delete_subtasks) {
+            anyhow::bail!(
+                "Not deleting {name}: it has {}: {}. Jira refuses to delete an issue with \
+                 sub-tasks unless they are deleted with it; pass {allow} to do that",
+                subtasks.count,
+                subtasks.list
+            );
+        }
+        Ok(IssueDeleteTarget { name, subtasks })
+    }
+
     /// Names saved filter `filter_id`: `filter 10000 (My bugs)`.
     pub async fn filter_delete_target(&self, filter_id: &str) -> Result<String> {
         let target = format!("filter {filter_id}");
@@ -322,6 +416,52 @@ mod tests {
     /// The whole error chain, one message per line.
     fn chain(err: &anyhow::Error) -> String {
         format!("{err:#}")
+    }
+
+    #[test]
+    fn delete_effects_name_every_non_default_option() {
+        let with = |estimate, notify_users| WorklogWriteOptions {
+            estimate,
+            notify_users,
+            visibility: None,
+        };
+        assert_eq!(delete_effects(&with(None, true)), "");
+        assert_eq!(
+            delete_effects(&with(Some(WorklogEstimate::Auto), true)),
+            " (remaining estimate increased by the time removed)"
+        );
+        assert_eq!(
+            delete_effects(&with(Some(WorklogEstimate::Leave), false)),
+            " (remaining estimate left unchanged; watchers not emailed)"
+        );
+        assert_eq!(
+            delete_effects(&with(Some(WorklogEstimate::New("0m".to_string())), true)),
+            " (remaining estimate set to 0m)"
+        );
+        assert_eq!(
+            delete_effects(&with(Some(WorklogEstimate::Manual("1h".to_string())), true)),
+            " (remaining estimate increased by 1h)"
+        );
+        assert_eq!(
+            delete_effects(&with(None, false)),
+            " (watchers not emailed)"
+        );
+    }
+
+    #[test]
+    fn with_effects_shares_the_targets_parentheses() {
+        assert_eq!(
+            with_effects("worklog 1 on P-1 (2h)", " (watchers not emailed)"),
+            "worklog 1 on P-1 (2h; watchers not emailed)"
+        );
+        assert_eq!(
+            with_effects("worklog 1 on P-1", " (watchers not emailed)"),
+            "worklog 1 on P-1 (watchers not emailed)"
+        );
+        assert_eq!(
+            with_effects("worklog 1 on P-1 (2h)", ""),
+            "worklog 1 on P-1 (2h)"
+        );
     }
 
     #[tokio::test]

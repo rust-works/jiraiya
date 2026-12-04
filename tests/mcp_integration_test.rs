@@ -560,6 +560,8 @@ fn placeholder_argument(name: &str, schema: &serde_json::Value) -> serde_json::V
 /// `confirm`" instead of the documented refusal. Walks every listed tool that
 /// takes `confirm`, through the real transport: without it, a real call is
 /// refused before any request is sent, and a dry run is not refused at all.
+/// A dry run of a delete, removal or revoke reads its target, so here, where
+/// there is none, it fails (rust-works/jiraiya#541).
 #[tokio::test]
 async fn every_confirm_tool_runs_without_confirm() -> Result<()> {
     // Nothing is mounted, so a request that does go out gets a 404.
@@ -591,6 +593,13 @@ async fn every_confirm_tool_runs_without_confirm() -> Result<()> {
         // Its target is one of three optional arguments, so none is required.
         if name == "confluence_watcher_remove" {
             args.insert("content_id".to_string(), serde_json::json!("10001"));
+        }
+        // It takes a user or a group, so neither is required.
+        if name == "confluence_restriction_revoke" {
+            args.insert(
+                "account_id".to_string(),
+                serde_json::json!("123456:00000000-0000-0000-0000-00000000000a"),
+            );
         }
 
         mock.reset().await;
@@ -633,13 +642,19 @@ async fn every_confirm_tool_runs_without_confirm() -> Result<()> {
                     write.url.path()
                 ));
             }
+            let removal = name
+                .split('_')
+                .any(|word| matches!(word, "delete" | "remove" | "revoke" | "purge"));
+            if removal && result.is_error != Some(true) {
+                problems.push(format!("{name} dry run of a missing target passed: {text}"));
+            }
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     // Guard against the walk silently matching nothing.
     assert!(checked >= 26, "found {checked} tools that take `confirm`");
     assert!(
-        dry_runs >= 8,
+        dry_runs >= 23,
         "found {dry_runs} of them that take `dry_run`"
     );
 
