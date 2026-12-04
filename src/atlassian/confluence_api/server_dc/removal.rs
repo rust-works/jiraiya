@@ -335,10 +335,13 @@ mod tests {
     /// send.
     #[tokio::test]
     async fn a_removal_cancelled_while_reading_does_not_purge_trashed_content() {
-        for (id, type_name, what) in [
-            ("12345", "page", "Page"),
-            ("777", "blogpost", "Blog post"),
-            ("att7", "attachment", "Attachment"),
+        // A page's and a blog post's read asks for the version too, which a
+        // purge asked about is held to (rust-works/jiraiya#700).
+        let content = "status=any&expand=version";
+        for (id, type_name, what, query) in [
+            ("12345", "page", "Page", content),
+            ("777", "blogpost", "Blog post", content),
+            ("att7", "attachment", "Attachment", "status=any"),
         ] {
             let server = MockServer::start().await;
             let token = CancellationToken::new();
@@ -372,7 +375,7 @@ mod tests {
             );
             assert_eq!(
                 sent(&server).await,
-                [format!("GET {CONTEXT}/rest/api/content/{id}?status=any")]
+                [format!("GET {CONTEXT}/rest/api/content/{id}?{query}")]
             );
         }
     }
