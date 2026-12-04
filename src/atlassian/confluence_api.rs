@@ -6069,6 +6069,13 @@ impl ConfluenceApi {
     /// The v1/v2 APIs report `download_url` as a path relative to the
     /// Confluence context root; it is resolved against the instance URL and
     /// fetched via the shared client, which follows the media-CDN redirect.
+    ///
+    /// Confluence takes the link for published content unless it is told that
+    /// the content is a draft, and answers 404 for one that has never been
+    /// published. On Cloud, such a 404 is followed by a read of the content's
+    /// status, and the link is asked for again if that is `draft`. A read that
+    /// fails other than with a 404 is reported along with the first answer.
+    /// Server and Data Center, where this has not been tried, are asked once.
     pub async fn download_attachment_bytes(
         &self,
         attachment: &ConfluenceAttachment,
@@ -6085,7 +6092,51 @@ impl ConfluenceApi {
         } else {
             resolve_attachment_download_url(self.client.instance_url(), link)
         };
-        self.client.get_bytes(&url).await
+        match self.client.get_bytes(&url).await {
+            Err(refused) if is_not_found(&refused) && !self.client.is_confluence_server_dc() => {
+                self.download_from_draft(attachment, &url, refused).await
+            }
+            answered => answered,
+        }
+    }
+
+    /// Fetches an attachment's `url`, which was answered `refused` with a 404,
+    /// as a draft's, if the content holding the attachment is one. Otherwise
+    /// `refused` is the error.
+    async fn download_from_draft(
+        &self,
+        attachment: &ConfluenceAttachment,
+        url: &str,
+        refused: anyhow::Error,
+    ) -> Result<Vec<u8>> {
+        let owner = async {
+            if let Some(page_id) = &attachment.page_id {
+                return Ok(Some(page_id.clone()));
+            }
+            // A blog post's attachment names its owner only in its own record.
+            let entry = self.get_attachment_entry(&attachment.id).await?;
+            anyhow::Ok(entry.owner().map(|(_, id)| id.to_string()))
+        };
+        let status = async {
+            match owner.await? {
+                Some(owner) => anyhow::Ok(self.read_v1_content(&owner).await?.status),
+                None => Ok(None),
+            }
+        };
+        match status.await {
+            Ok(Some(status)) if status == "draft" => {
+                let separator = if url.contains('?') { '&' } else { '?' };
+                self.client
+                    .get_bytes(&format!("{url}{separator}status=draft"))
+                    .await
+            }
+            Err(unread) if !is_not_found(&unread) => Err(refused.context(format!(
+                "Attachment {} was not asked for as a draft's, as reading whether its content \
+                 is a draft failed: {unread:#}",
+                attachment.id
+            ))),
+            _ => Err(refused),
+        }
     }
 
     /// Fetches an attachment's metadata by ID, then downloads its binary.
@@ -17545,6 +17596,226 @@ mod tests {
 
         assert_eq!(attachment.title, "notes.txt");
         assert_eq!(bytes, b"hello");
+    }
+
+    // ── downloads from a draft (rust-works/jiraiya#649) ───────────
+
+    /// Mounts an attachment of content 12345, whose status reads as `status`.
+    /// Its link is answered 404 unless it says `status=draft`.
+    async fn mount_draft_download(
+        server: &wiremock::MockServer,
+        status: wiremock::ResponseTemplate,
+    ) {
+        use wiremock::matchers::{method, path, query_param};
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/content/12345"))
+            .and(query_param("status", "any"))
+            .respond_with(status)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(DRAFT_LINK_PATH))
+            .and(query_param("status", "draft"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+            .with_priority(1)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(DRAFT_LINK_PATH))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string(NO_CURRENT_CONTENT))
+            .mount(server)
+            .await;
+    }
+
+    const DRAFT_LINK: &str = "/rest/api/content/12345/child/attachment/att-1/download";
+    const DRAFT_LINK_PATH: &str = "/wiki/rest/api/content/12345/child/attachment/att-1/download";
+
+    fn content_reading(status: &str) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "type": "page", "status": status, "space": {"key": "ENG"}
+        }))
+    }
+
+    fn linked_attachment(link: &str, page_id: Option<&str>) -> ConfluenceAttachment {
+        ConfluenceAttachment {
+            id: "att-1".to_string(),
+            title: "a.txt".to_string(),
+            media_type: None,
+            file_size: None,
+            download_url: Some(link.to_string()),
+            version: None,
+            page_id: page_id.map(str::to_string),
+            file_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_from_a_draft_is_asked_for_again_as_one_from_a_draft() {
+        for (link, query) in [
+            (DRAFT_LINK.to_string(), ""),
+            (
+                format!("{DRAFT_LINK}?version=1&api=v2"),
+                "version=1&api=v2&",
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_draft_download(&server, content_reading("draft")).await;
+
+            let bytes = api_for(&server)
+                .download_attachment_bytes(&linked_attachment(&link, Some("12345")))
+                .await
+                .unwrap();
+
+            assert_eq!(bytes, b"hello");
+            let asked = if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", query.trim_end_matches('&'))
+            };
+            assert_eq!(
+                requests_of(&server).await,
+                [
+                    format!("GET {DRAFT_LINK_PATH}{asked}"),
+                    STATUS_READ.to_string(),
+                    format!("GET {DRAFT_LINK_PATH}?{query}status=draft"),
+                ]
+            );
+        }
+    }
+
+    /// A blog post's attachment is listed without its owner, which its own
+    /// record names.
+    #[tokio::test]
+    async fn a_download_from_a_draft_blog_post_reads_the_owner_first() {
+        let server = wiremock::MockServer::start().await;
+        mount_draft_download(&server, content_reading("draft")).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "att-1", "title": "a.txt", "blogPostId": "12345"
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let bytes = api_for(&server)
+            .download_attachment_bytes(&linked_attachment(DRAFT_LINK, None))
+            .await
+            .unwrap();
+
+        assert_eq!(bytes, b"hello");
+        assert_eq!(
+            requests_of(&server).await,
+            [
+                format!("GET {DRAFT_LINK_PATH}"),
+                "GET /wiki/api/v2/attachments/att-1".to_string(),
+                STATUS_READ.to_string(),
+                format!("GET {DRAFT_LINK_PATH}?status=draft"),
+            ]
+        );
+    }
+
+    /// Only a draft is asked again: any other 404 is reported as it came,
+    /// whatever is read about the content.
+    #[tokio::test]
+    async fn a_download_answered_404_is_not_repeated_unless_the_content_is_a_draft() {
+        for status in [
+            content_reading("current"),
+            content_reading("trashed"),
+            wiremock::ResponseTemplate::new(404),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_draft_download(&server, status).await;
+
+            let error = api_for(&server)
+                .download_attachment_bytes(&linked_attachment(DRAFT_LINK, Some("12345")))
+                .await
+                .unwrap_err();
+
+            assert!(is_not_found(&error), "{error:#}");
+            assert!(error.to_string().contains(NO_CURRENT_CONTENT), "{error:#}");
+            assert_eq!(
+                requests_of(&server).await,
+                [format!("GET {DRAFT_LINK_PATH}"), STATUS_READ.to_string()]
+            );
+        }
+
+        // An attachment whose record is gone, or names no owner, has no
+        // status to read.
+        for record in [
+            wiremock::ResponseTemplate::new(404),
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": "att-1", "title": "a.txt"})),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_draft_download(&server, content_reading("draft")).await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+                .respond_with(record)
+                .mount(&server)
+                .await;
+
+            let error = api_for(&server)
+                .download_attachment_bytes(&linked_attachment(DRAFT_LINK, None))
+                .await
+                .unwrap_err();
+
+            assert!(error.to_string().contains(NO_CURRENT_CONTENT), "{error:#}");
+            assert_eq!(requests_of(&server).await.len(), 2);
+        }
+    }
+
+    /// Without the status the draft is not known for one, so the reason is
+    /// given with the download's own answer.
+    #[tokio::test]
+    async fn a_download_says_why_the_status_could_not_be_read() {
+        let server = wiremock::MockServer::start().await;
+        mount_draft_download(
+            &server,
+            wiremock::ResponseTemplate::new(403).set_body_string("no read"),
+        )
+        .await;
+
+        let error = api_for(&server)
+            .download_attachment_bytes(&linked_attachment(DRAFT_LINK, Some("12345")))
+            .await
+            .unwrap_err();
+
+        let shown = format!("{error:#}");
+        for part in [
+            "no read",
+            NO_CURRENT_CONTENT,
+            "was not asked for as a draft's",
+        ] {
+            assert!(shown.contains(part), "{part} missing from {shown}");
+        }
+        assert_eq!(requests_of(&server).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_download_from_server_dc_is_asked_for_once() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let api = ConfluenceApi::new(client);
+
+        let error = api
+            .download_attachment_bytes(&linked_attachment("/download/a.txt", Some("12345")))
+            .await
+            .unwrap_err();
+
+        assert!(is_not_found(&error), "{error:#}");
+        assert_eq!(requests_of(&server).await.len(), 1);
     }
 
     #[tokio::test]
