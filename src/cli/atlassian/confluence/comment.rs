@@ -81,7 +81,8 @@ pub enum CommentSubcommands {
     /// This compares each comment's currently-anchored text against the reviewer's
     /// original highlight and reports the drift. A comment with no marker, such as
     /// a reply left behind when the first comment of its thread is deleted, is
-    /// reported as `UNANCHORED`. Read-only.
+    /// reported as `UNANCHORED`, with the highlight Confluence stores on it, if
+    /// any. Read-only.
     Audit(AuditCommand),
     /// Moves an inline comment's anchor to a new text run (mirrors the `confluence_comment_reanchor` MCP tool).
     ///

@@ -3845,7 +3845,8 @@ impl JiraiyaServer {
                        (`ok`/`torn`/`mark_lost`/`drifted`/`unanchored`), the original vs. \
                        current anchored text, and a `suggested_new_anchor` for drifted comments. \
                        An `unanchored` comment has no marker, such as a reply left behind when \
-                       the first comment of its thread is deleted, and cannot be re-anchored. \
+                       the first comment of its thread is deleted, and cannot be re-anchored; \
+                       its original highlight is the one Confluence stores on it, if any. \
                        Read-only — fix drift with `confluence_comment_reanchor`. Mirrors \
                        `jiraiya confluence comment audit`.",
         annotations(
