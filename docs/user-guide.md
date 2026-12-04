@@ -184,23 +184,36 @@ wherever it goes.
 
 ### Keys, IDs and URLs
 
-Wherever a command takes a Jira issue key, or a Confluence page, folder, blog
-post, space, board or sprint ID, it also takes the address a browser shows for
-it, so a link can be pasted as it is:
+Wherever a command takes a Jira issue key, project key, or filter, board or
+sprint ID, or a Confluence page, folder, blog post or space, it also takes the
+address a browser shows for it, so a link can be pasted as it is:
 
-| Argument                     | URL forms taken                                                                                                                                        |
-|------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Issue key                    | `https://example.atlassian.net/browse/PROJ-123`; a board or search URL with `?selectedIssue=PROJ-123`; `.../issues/PROJ-123`                           |
-| Page or folder ID            | `https://example.atlassian.net/wiki/spaces/SPACE/pages/123456/Title`; `.../pages/edit-v2/123456`; `.../folder/123456`; `viewpage.action?pageId=123456` |
-| Blog post ID                 | `https://example.atlassian.net/wiki/spaces/SPACE/blog/2026/01/31/123456/Title`; `.../blog/edit-v2/123456`; `viewpage.action?pageId=123456`             |
-| Page, folder or blog post ID | a tiny link, `https://example.atlassian.net/wiki/x/AbCd` (`/x/AbCd` on Server/Data Center)                                                             |
-| Space key                    | `https://example.atlassian.net/wiki/spaces/SPACE`, or any page or blog post URL in it; `/display/SPACE/...`; `?spaceKey=SPACE`                         |
-| Board ID                     | `https://example.atlassian.net/jira/software/projects/PROJ/boards/42` (and its `/backlog` and other views); `RapidBoard.jspa?rapidView=42`             |
-| Sprint ID                    | a board or sprint report URL with `?sprint=17`                                                                                                         |
+| Argument                     | URL forms taken                                                                                                                                                                                                           |
+|------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Issue key                    | `https://example.atlassian.net/browse/PROJ-123`; a board or search URL with `?selectedIssue=PROJ-123`; `.../issues/PROJ-123`                                                                                              |
+| Page or folder ID            | `https://example.atlassian.net/wiki/spaces/SPACE/pages/123456/Title`; `.../pages/edit-v2/123456`; `.../folder/123456`; `viewpage.action?pageId=123456`                                                                    |
+| Blog post ID                 | `https://example.atlassian.net/wiki/spaces/SPACE/blog/2026/01/31/123456/Title`; `.../blog/edit-v2/123456`; `viewpage.action?pageId=123456`                                                                                |
+| Page, folder or blog post ID | a tiny link, `https://example.atlassian.net/wiki/x/AbCd` (`/x/AbCd` on Server/Data Center)                                                                                                                                |
+| Space key                    | `https://example.atlassian.net/wiki/spaces/SPACE`, or any page or blog post URL in it; `/display/SPACE/...`; `?spaceKey=SPACE`                                                                                            |
+| Board ID                     | `https://example.atlassian.net/jira/software/projects/PROJ/boards/42` (and its `/backlog` and other views); `RapidBoard.jspa?rapidView=42`                                                                                |
+| Sprint ID                    | a board or sprint report URL with `?sprint=17`                                                                                                                                                                            |
+| Filter ID                    | `https://example.atlassian.net/issues/?filter=10000`, or any URL with `?filter=`; `?filterId=` or `?requestId=` on a `.jspa` URL                                                                                          |
+| Project key                  | `https://example.atlassian.net/jira/software/projects/PROJ`, or any board, queue or settings page under it; `/projects/PROJ`; `/browse/PROJ`; `/plugins/servlet/project-config/PROJ`; `?projectKey=PROJ` on a `.jspa` URL |
 
-A comma-separated list of issue keys (`--issues`) may mix keys and URLs. A
-command that takes a page or a blog post ID with `--blog` takes either kind of
-URL; one that takes only a page refuses a blog post's URL, and the reverse.
+A comma-separated list of issue keys (`--issues`) or of projects
+(`jira user assignable --project`) may mix keys and URLs. A command that takes
+a page or a blog post ID with `--blog` takes either kind of URL; one that takes
+only a page refuses a blog post's URL, and the reverse.
+
+A filter's URL names the saved filter alone: its other parameters, such as a
+`jql=` edited but not saved, are not read, and `?filter=-4` and the other
+negative numbers are Jira's built-in searches, which are refused. An issue's
+URL is not taken for its project. In a share target of `jira filter create` or
+`jira filter update`, the URL stands for the key: `--share project:<URL>`, or
+`--share project:<URL>:ROLE` for one role, where the role follows the last `:`
+and cannot hold `/`, `?` or `#` (give the key for such a role). Keys written in
+an input file, such as a document's frontmatter or a `jira bulk create` file,
+are not read as URLs.
 
 The key or ID is read from the URL on your machine. A tiny link is decoded
 rather than followed, and no request goes to the URL's host. The URL must be

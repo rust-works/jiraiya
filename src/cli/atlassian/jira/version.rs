@@ -12,6 +12,7 @@ use crate::cli::atlassian::format::{
     print_listing, write_listing, Cell, Column, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_println, safe_writeln};
 
@@ -95,7 +96,8 @@ impl VersionCommand {
 #[derive(Parser)]
 pub struct ListCommand {
     /// Project key (e.g., "PROJ").
-    #[arg(long)]
+    /// Also takes the project's URL.
+    #[arg(long, value_parser = pasted_url::project_key)]
     pub project: String,
 
     /// Show only released versions.
@@ -177,7 +179,8 @@ impl ShowCommand {
 #[derive(Parser)]
 pub struct CreateCommand {
     /// Project key (e.g., "PROJ").
-    #[arg(long)]
+    /// Also takes the project's URL.
+    #[arg(long, value_parser = pasted_url::project_key)]
     pub project: String,
 
     /// Version name (e.g., "1.0.0").

@@ -13,6 +13,7 @@ use crate::cli::atlassian::format::{
     OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_writeln};
 
@@ -67,6 +68,8 @@ impl ShareCommand {
 #[derive(Parser)]
 pub struct ShareListCommand {
     /// Filter ID (from `filter list`).
+    /// Also takes the filter's URL.
+    #[arg(value_parser = pasted_url::filter_id)]
     pub filter_id: String,
 
     /// Lists who besides the owner can edit the filter instead.
@@ -107,10 +110,13 @@ impl ShareListCommand {
 ))]
 pub struct ShareAddCommand {
     /// Filter ID (from `filter list`).
+    /// Also takes the filter's URL.
+    #[arg(value_parser = pasted_url::filter_id)]
     pub filter_id: String,
 
     /// Shares with this project (key or ID), or with one role in it with `--role`.
-    #[arg(long, value_name = "KEY")]
+    /// Also takes the project's URL.
+    #[arg(long, value_name = "KEY", value_parser = pasted_url::project_key)]
     pub project: Option<String>,
 
     /// Shares with this role (name or ID) of `--project` instead of the whole project.
@@ -200,6 +206,8 @@ impl ShareAddCommand {
 #[derive(Parser)]
 pub struct ShareRemoveCommand {
     /// Filter ID (from `filter list`).
+    /// Also takes the filter's URL.
+    #[arg(value_parser = pasted_url::filter_id)]
     pub filter_id: String,
 
     /// Share permission ID (from `filter share list`), or edit permission ID

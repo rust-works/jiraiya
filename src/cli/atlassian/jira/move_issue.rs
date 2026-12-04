@@ -25,7 +25,8 @@ pub struct MoveCommand {
     pub selection: IssueSelectionArgs,
 
     /// Destination project key.
-    #[arg(long, value_name = "KEY")]
+    /// Also takes the project's URL.
+    #[arg(long, value_name = "KEY", value_parser = pasted_url::project_key)]
     pub project: String,
 
     /// Destination issue type, by name (any case) or ID, as the destination

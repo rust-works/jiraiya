@@ -20,6 +20,7 @@ use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     create_client, print_create_dry_run, read_input, FieldPreview,
 };
+use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{safe_eprintln, safe_println};
 
 /// `--help` epilogue documenting the fields accepted only via JFM frontmatter,
@@ -62,7 +63,8 @@ pub struct CreateCommand {
     pub format: ContentFormat,
 
     /// Project key (e.g., "PROJ"). Overrides frontmatter.
-    #[arg(long)]
+    /// Also takes the project's URL.
+    #[arg(long, value_parser = pasted_url::project_key)]
     pub project: Option<String>,
 
     /// Issue type (e.g., "Task", "Bug", "Story"). Overrides frontmatter.

@@ -6,6 +6,8 @@
 //!
 //! - [`kind_of`] names, for a tool and parameter, what the parameter holds:
 //!   by the parameter's name, and for a Confluence `id` by the tool;
+//!   [`NESTED`] names the fields of the objects in a list parameter that hold
+//!   one (rust-works/jiraiya#524);
 //! - [`describe_parameters`] says in each such parameter's description that
 //!   it takes a URL, and lets an integer one (`board_id`, `sprint_id`) be a
 //!   string, when the router is built;
@@ -18,8 +20,9 @@
 //!
 //! A new tool whose key or ID parameter uses one of the names [`kind_of`]
 //! knows (`key`, `keys`, `issue_keys`, `before`, `page_id`, `space_key`, `board_id`,
-//! ...) takes URLs with no change. One with another name, or a Confluence
-//! `id`, is added to [`kind_of`]; a test fails until it is.
+//! `project`, `filter_id`, ...) takes URLs with no change. One with another
+//! name, or a Confluence `id`, is added to [`kind_of`], and one inside the
+//! objects of a list to [`NESTED`]; a test fails until it is.
 
 use rmcp::model::JsonObject;
 use serde_json::Value;
@@ -46,6 +49,37 @@ const CONTENT_ID_TOOLS: [&str; 11] = [
 /// blog post.
 const NOT_CONTENT_ID_TOOLS: [&str; 1] = ["confluence_template_read"];
 
+/// The keys held by a field of the objects in a list parameter: the tool, the
+/// parameter, the field and what it holds.
+const NESTED: [(&str, &str, &str, RefKind); 7] = [
+    ("jira_bulk_create", "issues", "project", RefKind::Project),
+    ("jira_bulk_create", "links", "inward", RefKind::Issue),
+    ("jira_bulk_create", "links", "outward", RefKind::Issue),
+    ("jira_filter_create", "share", "project", RefKind::Project),
+    ("jira_filter_create", "editors", "project", RefKind::Project),
+    ("jira_filter_update", "share", "project", RefKind::Project),
+    ("jira_filter_update", "editors", "project", RefKind::Project),
+];
+
+/// The [`NESTED`] fields of `tool`: parameter, field and kind.
+fn nested_of(tool: &str) -> impl Iterator<Item = (&'static str, &'static str, RefKind)> + '_ {
+    NESTED
+        .iter()
+        .filter(move |(name, ..)| *name == tool)
+        .map(|&(_, param, field, kind)| (param, field, kind))
+}
+
+/// The name in `$defs` of the objects list parameter `param` holds.
+fn item_definition<'a>(schema: &'a JsonObject, param: &str) -> Option<&'a str> {
+    schema
+        .get("properties")?
+        .get(param)?
+        .get("items")?
+        .get("$ref")?
+        .as_str()?
+        .strip_prefix("#/$defs/")
+}
+
 /// What parameter `param` of `tool` holds, if it is a key or ID that may be
 /// given as a URL.
 #[must_use]
@@ -56,6 +90,8 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
             | "before" | "after" => Some(RefKind::Issue),
             "board_id" => Some(RefKind::Board),
             "sprint_id" => Some(RefKind::Sprint),
+            "filter_id" => Some(RefKind::Filter),
+            "project" | "projects" => Some(RefKind::Project),
             _ => None,
         };
     }
@@ -91,6 +127,9 @@ fn takes_url(kind: RefKind, list: bool) -> &'static str {
         (RefKind::Content, _) => "Also takes the page's or blog post's URL.",
         (RefKind::Board, _) => "Also takes the board's URL.",
         (RefKind::Sprint, _) => "Also takes a URL with `?sprint=`.",
+        (RefKind::Filter, _) => "Also takes the filter's URL.",
+        (RefKind::Project, false) => "Also takes the project's URL.",
+        (RefKind::Project, true) => "Each may be a project URL.",
     }
 }
 
@@ -103,10 +142,34 @@ fn types(property: &JsonObject) -> Vec<&str> {
     }
 }
 
-/// Says in the description of each of `tool`'s key and ID parameters that it
-/// takes a URL, and adds `string` to an integer one's types so a client may
-/// send one.
+/// Adds `sentence` to the end of a property's description.
+fn append(property: &mut JsonObject, sentence: &str) {
+    let description = match property.get("description").and_then(Value::as_str) {
+        // Said already: two parameters may hold the same objects.
+        Some(text) if text.ends_with(sentence) => return,
+        Some(text) if !text.trim().is_empty() => format!("{} {sentence}", text.trim_end()),
+        _ => sentence.to_string(),
+    };
+    property.insert("description".to_string(), Value::String(description));
+}
+
+/// Says in the description of each of `tool`'s key and ID parameters (and
+/// [`NESTED`] fields) that it takes a URL, and adds `string` to an integer
+/// one's types so a client may send one.
 pub fn describe_parameters(tool: &str, schema: &mut JsonObject) {
+    for (param, field, kind) in nested_of(tool) {
+        let Some(definition) = item_definition(schema, param).map(str::to_owned) else {
+            continue;
+        };
+        let property = schema
+            .get_mut("$defs")
+            .and_then(|definitions| definitions.get_mut(&definition))
+            .and_then(|definition| definition.get_mut("properties"))
+            .and_then(|properties| properties.get_mut(field));
+        if let Some(Value::Object(property)) = property {
+            append(property, takes_url(kind, false));
+        }
+    }
     let Some(Value::Object(properties)) = schema.get_mut("properties") else {
         return;
     };
@@ -115,12 +178,7 @@ pub fn describe_parameters(tool: &str, schema: &mut JsonObject) {
             continue;
         };
         let list = types(property).contains(&"array");
-        let sentence = takes_url(kind, list);
-        let description = match property.get("description").and_then(Value::as_str) {
-            Some(text) if !text.trim().is_empty() => format!("{} {sentence}", text.trim_end()),
-            _ => sentence.to_string(),
-        };
-        property.insert("description".to_string(), Value::String(description));
+        append(property, takes_url(kind, list));
         let types = types(property);
         if types.contains(&"integer") && !types.contains(&"string") {
             let mut types: Vec<Value> = types.iter().map(|t| Value::from(*t)).collect();
@@ -130,8 +188,31 @@ pub fn describe_parameters(tool: &str, schema: &mut JsonObject) {
     }
 }
 
-/// Replaces each URL among `tool`'s key and ID arguments with the key or ID
-/// it names, and returns the URLs.
+/// Replaces `value`, if it is a URL, with the key or ID of `kind` it names
+/// (a number when `integer`), keeping the URL in `urls`. `name` is where the
+/// value is, for the message.
+fn resolve_value(
+    kind: RefKind,
+    name: &str,
+    integer: bool,
+    value: &mut Value,
+    urls: &mut Vec<Url>,
+) -> Result<(), String> {
+    let Value::String(input) = value else {
+        return Ok(());
+    };
+    let resolved =
+        resolve(kind, input).map_err(|e| format!("invalid parameter \"{name}\": {e:#}"))?;
+    urls.extend(resolved.url);
+    *value = match resolved.value.parse::<u64>() {
+        Ok(number) if integer => Value::from(number),
+        _ => Value::String(resolved.value),
+    };
+    Ok(())
+}
+
+/// Replaces each URL among `tool`'s key and ID arguments (and [`NESTED`]
+/// fields) with the key or ID it names, and returns the URLs.
 ///
 /// An integer parameter (per `schema`) given a string gets a number. Other
 /// arguments, and keys and IDs given bare, are left as they are.
@@ -158,22 +239,22 @@ pub fn resolve_arguments(
             .and_then(|p| p.get(name))
             .and_then(Value::as_object)
             .is_some_and(|property| types(property).contains(&"integer"));
-        let mut resolve_one = |value: &mut Value| -> Result<(), String> {
-            let Value::String(input) = value else {
-                return Ok(());
-            };
-            let resolved =
-                resolve(kind, input).map_err(|e| format!("invalid parameter \"{name}\": {e:#}"))?;
-            urls.extend(resolved.url);
-            *value = match resolved.value.parse::<u64>() {
-                Ok(number) if integer => Value::from(number),
-                _ => Value::String(resolved.value),
-            };
-            Ok(())
-        };
+        let mut resolve_one =
+            |value: &mut Value| resolve_value(kind, name, integer, value, &mut urls);
         match value {
             Value::Array(items) => items.iter_mut().try_for_each(&mut resolve_one)?,
             value => resolve_one(value)?,
+        }
+    }
+    for (param, field, kind) in nested_of(tool) {
+        let Some(Value::Array(items)) = arguments.get_mut(param) else {
+            continue;
+        };
+        for (i, item) in items.iter_mut().enumerate() {
+            if let Some(value) = item.get_mut(field) {
+                let name = format!("{param}[{i}].{field}");
+                resolve_value(kind, &name, false, value, &mut urls)?;
+            }
         }
     }
     Ok(urls)
@@ -203,6 +284,11 @@ mod tests {
             ("jira_board_issues", "board_id", Some(RefKind::Board)),
             ("jira_sprint_read", "sprint_id", Some(RefKind::Sprint)),
             ("jira_comment_edit", "comment_id", None),
+            ("jira_filter_get", "filter_id", Some(RefKind::Filter)),
+            ("jira_search", "filter_id", Some(RefKind::Filter)),
+            ("jira_search", "project", Some(RefKind::Project)),
+            ("jira_user_assignable", "projects", Some(RefKind::Project)),
+            ("jira_attachment_download", "filter", None),
             ("confluence_read", "id", Some(RefKind::Page)),
             ("confluence_folder_get", "id", Some(RefKind::Page)),
             ("confluence_blog_read", "id", Some(RefKind::BlogPost)),
@@ -233,7 +319,11 @@ mod tests {
     /// Parameter names that hold a key or ID on some tool. Each one a Jira or
     /// Confluence tool has must take a URL ([`kind_of`]) unless [`NOT_URL`]
     /// lists it.
-    const NAMES: [&str; 19] = [
+    const NAMES: [&str; 23] = [
+        "project",
+        "projects",
+        "filter",
+        "filter_id",
         "key",
         "keys",
         "before",
@@ -256,8 +346,12 @@ mod tests {
     ];
 
     /// Parameters named in [`NAMES`] that hold no issue, page, blog post,
-    /// space, board or sprint.
-    const NOT_URL: [(&str, &str); 1] = [("confluence_template_read", "id")];
+    /// space, board, sprint, filter or project.
+    const NOT_URL: [(&str, &str); 2] = [
+        ("confluence_template_read", "id"),
+        // A filename filter.
+        ("jira_attachment_download", "filter"),
+    ];
 
     /// A new tool whose key or ID parameter does not take a URL fails here:
     /// name it in [`kind_of`], or list it in [`NOT_URL`] if it holds
@@ -307,6 +401,115 @@ mod tests {
                 "stale NOT_URL entry: {tool} {param}"
             );
         }
+    }
+
+    /// A new tool whose list parameter holds objects with a key or ID fails
+    /// here: name the field in [`NESTED`].
+    #[test]
+    fn every_key_or_id_field_of_a_definition_takes_a_url() {
+        let server = JiraiyaServer::new();
+        let mut covered = 0;
+        for route in server.tool_router.map.values() {
+            let tool: &str = route.attr.name.as_ref();
+            if !(tool.starts_with("jira_") || tool.starts_with("confluence_")) {
+                continue;
+            }
+            let schema = &route.attr.input_schema;
+            let Some(definitions) = schema.get("$defs").and_then(Value::as_object) else {
+                continue;
+            };
+            for (definition, body) in definitions {
+                let fields = body.get("properties").and_then(Value::as_object);
+                for (field, property) in fields.into_iter().flatten() {
+                    // A restriction's `identifier` and the like are not named.
+                    if !NAMES.contains(&field.as_str()) {
+                        continue;
+                    }
+                    let params: Vec<&str> = schema["properties"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|param| item_definition(schema, param) == Some(definition))
+                        .collect();
+                    assert!(!params.is_empty(), "{tool} {definition}.{field}");
+                    for param in params {
+                        assert!(
+                            nested_of(tool).any(|(p, f, _)| p == param && f == field),
+                            "missing: {tool} {param}[].{field}"
+                        );
+                        covered += 1;
+                    }
+                    let description = property["description"].as_str().unwrap_or_default();
+                    assert_eq!(
+                        description.matches("URL").count(),
+                        1,
+                        "{tool} {definition}.{field}: {description}"
+                    );
+                }
+            }
+        }
+        // Every entry names a field a tool has.
+        assert_eq!(covered, NESTED.len());
+    }
+
+    #[test]
+    fn urls_in_list_objects_become_keys() {
+        let schema = JsonObject::new();
+        let mut arguments = object(json!({
+            "share": [
+                {"project": "https://example.atlassian.net/browse/PROJ", "role": "Developers"},
+                {"group": "https://example.atlassian.net/browse/OTHER"},
+                {"project": "BARE"},
+                {"project": null},
+                "https://example.atlassian.net/browse/OTHER",
+            ],
+            "editors": null,
+        }));
+        let urls = resolve_arguments("jira_filter_update", &schema, Some(&mut arguments)).unwrap();
+        assert_eq!(
+            Value::Object(arguments),
+            json!({
+                "share": [
+                    {"project": "PROJ", "role": "Developers"},
+                    {"group": "https://example.atlassian.net/browse/OTHER"},
+                    {"project": "BARE"},
+                    {"project": null},
+                    "https://example.atlassian.net/browse/OTHER",
+                ],
+                "editors": null,
+            })
+        );
+        assert_eq!(urls.len(), 1);
+
+        let mut arguments = object(json!({
+            "issues": [{"project": "https://example.atlassian.net/projects/PROJ"}],
+            "links": [{
+                "inward": "an-alias",
+                "outward": "https://example.atlassian.net/browse/PROJ-2",
+            }],
+        }));
+        let urls = resolve_arguments("jira_bulk_create", &schema, Some(&mut arguments)).unwrap();
+        assert_eq!(
+            Value::Object(arguments),
+            json!({
+                "issues": [{"project": "PROJ"}],
+                "links": [{"inward": "an-alias", "outward": "PROJ-2"}],
+            })
+        );
+        assert_eq!(urls.len(), 2);
+
+        let mut arguments = object(json!({"editors": [
+            {"project": "P"},
+            {"project": "https://example.atlassian.net/jira/your-work"},
+        ]}));
+        let message =
+            resolve_arguments("jira_filter_create", &schema, Some(&mut arguments)).unwrap_err();
+        assert!(
+            message.starts_with("invalid parameter \"editors[1].project\": "),
+            "{message}"
+        );
+        assert!(message.contains("names no project key"), "{message}");
     }
 
     #[test]

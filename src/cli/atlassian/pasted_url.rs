@@ -22,7 +22,8 @@ use std::cell::RefCell;
 
 use url::Url;
 
-use crate::atlassian::pasted_url::{resolve, RefKind};
+use crate::atlassian::jira_filter_share::FilterShareSpec;
+use crate::atlassian::pasted_url::{is_url, resolve, RefKind};
 
 thread_local! {
     /// The URLs this thread's parsers have resolved since they were last taken.
@@ -159,6 +160,74 @@ pub fn sprint_id(input: &str) -> Result<u64, String> {
     parse_number(RefKind::Sprint, input)
 }
 
+/// A Jira saved filter ID, or a URL with `?filter=`.
+///
+/// # Errors
+///
+/// A URL that names no saved filter.
+pub fn filter_id(input: &str) -> Result<String, String> {
+    parse(RefKind::Filter, input)
+}
+
+/// A Jira project key (or, where taken, ID), or a URL in the project.
+///
+/// # Errors
+///
+/// A URL that names no project.
+pub fn project_key(input: &str) -> Result<String, String> {
+    parse(RefKind::Project, input)
+}
+
+/// A filter share target ([`FilterShareSpec`]), whose project may be a URL in
+/// it: `project:<URL>` or `project:<URL>:ROLE`.
+///
+/// # Errors
+///
+/// A target of no known form, a URL that names no project, or a URL followed
+/// by something that cannot be told from a role.
+pub fn share_spec(input: &str) -> Result<FilterShareSpec, String> {
+    let url_value = input
+        .split_once(':')
+        .filter(|(kind, value)| kind.trim() == "project" && is_url(value));
+    let Some((_, value)) = url_value else {
+        return input.parse();
+    };
+    let (url, role) = split_role(value.trim())?;
+    let project = project_key(url)?;
+    Ok(FilterShareSpec::Project {
+        project,
+        role: role.map(str::to_string),
+    })
+}
+
+/// Splits a project URL from the role after it, at the last `:` past the
+/// URL's host (and port).
+///
+/// What follows that `:` must read as a role: with a `/`, `?` or `#` in it, it
+/// could be the rest of the URL, and cutting the URL short there would share
+/// with the whole project when a role was named.
+///
+/// # Errors
+///
+/// Such a remainder, or an empty one.
+fn split_role(value: &str) -> Result<(&str, Option<&str>), String> {
+    let host = value.find("://").map_or(0, |i| i + 3);
+    let rest = value[host..]
+        .find(['/', '?', '#'])
+        .map_or(value.len(), |i| host + i);
+    let Some(colon) = value[rest..].rfind(':').map(|i| rest + i) else {
+        return Ok((value, None));
+    };
+    let role = value[colon + 1..].trim();
+    if role.is_empty() || role.contains(['/', '?', '#']) {
+        return Err(format!(
+            "cannot tell the project URL from a role in {value:?}: give the project's key instead \
+             of its URL"
+        ));
+    }
+    Ok((value[..colon].trim_end(), Some(role)))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -201,6 +270,88 @@ mod tests {
         issue_key("https://example.atlassian.net/browse/PROJ-1").unwrap();
         let urls = take_parsed_urls();
         assert_eq!(urls.len(), 6, "{urls:?}");
+        assert!(take_parsed_urls().is_empty());
+    }
+
+    #[test]
+    fn filter_and_project_parsers_resolve_urls_and_keep_them() {
+        take_parsed_urls();
+        assert_eq!(
+            filter_id("https://example.atlassian.net/issues/?filter=10000").unwrap(),
+            "10000"
+        );
+        assert_eq!(
+            project_key("https://example.atlassian.net/jira/software/projects/P/boards/4").unwrap(),
+            "P"
+        );
+        assert_eq!(filter_id("10000").unwrap(), "10000");
+        assert_eq!(project_key("P").unwrap(), "P");
+        assert_eq!(take_parsed_urls().len(), 2);
+    }
+
+    #[test]
+    fn share_targets_take_a_project_url() {
+        take_parsed_urls();
+        let project = |project: &str, role: Option<&str>| FilterShareSpec::Project {
+            project: project.to_string(),
+            role: role.map(str::to_string),
+        };
+        for (input, expected) in [
+            (
+                "project:https://example.atlassian.net/browse/PROJ",
+                project("PROJ", None),
+            ),
+            (
+                " project : https://example.atlassian.net/jira/software/projects/PROJ/boards/4 ",
+                project("PROJ", None),
+            ),
+            (
+                "project:https://example.atlassian.net/browse/PROJ:Developers",
+                project("PROJ", Some("Developers")),
+            ),
+            (
+                "project:https://example.atlassian.net/browse/PROJ : 10002",
+                project("PROJ", Some("10002")),
+            ),
+            (
+                "project:https://jira.example.com:8443/projects/PROJ",
+                project("PROJ", None),
+            ),
+            (
+                "project:https://jira.example.com:8443/projects/PROJ:Users",
+                project("PROJ", Some("Users")),
+            ),
+            // Bare targets are parsed as before.
+            (
+                "project:PROJ:Developers",
+                project("PROJ", Some("Developers")),
+            ),
+            (
+                "group:https://example",
+                FilterShareSpec::Group("https://example".to_string()),
+            ),
+            ("authenticated", FilterShareSpec::Authenticated),
+        ] {
+            assert_eq!(share_spec(input).unwrap(), expected, "{input}");
+        }
+        assert_eq!(take_parsed_urls().len(), 3);
+
+        for input in [
+            // The role cannot be told from the rest of the URL.
+            "project:https://example.atlassian.net/browse/PROJ:Dev/Ops",
+            "project:https://example.atlassian.net/browse/PROJ?a=1:b#c",
+            "project:https://example.atlassian.net/browse/PROJ:",
+        ] {
+            let message = share_spec(input).unwrap_err();
+            assert!(message.contains("cannot tell"), "{input}: {message}");
+        }
+        let message =
+            share_spec("project:https://example.atlassian.net/browse/PROJ-1").unwrap_err();
+        assert!(message.contains("names no project key"), "{message}");
+        let message = share_spec("project:https://example.atlassian.net").unwrap_err();
+        assert!(message.contains("names no project key"), "{message}");
+        let message = share_spec("nonsense").unwrap_err();
+        assert!(message.starts_with("Invalid share target"), "{message}");
         assert!(take_parsed_urls().is_empty());
     }
 
@@ -261,7 +412,10 @@ mod tests {
     /// Argument names that hold a key or ID in this CLI. An argument with one
     /// of these names must take a URL through a parser here
     /// (rust-works/jiraiya#440), unless [`NOT_URL`] lists it.
-    const NAMES: [&str; 19] = [
+    const NAMES: [&str; 22] = [
+        "project",
+        "filter",
+        "filter_id",
         "key",
         "keys",
         "issue",
@@ -284,8 +438,11 @@ mod tests {
     ];
 
     /// Arguments with a name in [`NAMES`] that hold no issue, page, blog
-    /// post, space, board or sprint: command path and argument.
-    const NOT_URL: [(&str, &str); 7] = [
+    /// post, space, board, sprint, filter or project: command path and
+    /// argument.
+    const NOT_URL: [(&str, &str); 8] = [
+        // A filename filter.
+        ("jiraiya jira attachment download", "filter"),
         // A comment ID.
         ("jiraiya confluence comment replies", "id"),
         // Task IDs.

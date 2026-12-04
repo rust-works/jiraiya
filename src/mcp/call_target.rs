@@ -568,6 +568,75 @@ mod server_tests {
         assert!(paths(&sites.b).await.is_empty());
     }
 
+    /// Filter and project URLs (rust-works/jiraiya#524), in a parameter and
+    /// in a share target inside a list, make the requests the bare values
+    /// make; one for another site is refused before anything is sent.
+    #[tokio::test]
+    async fn filter_and_project_urls_name_their_values_on_the_calls_site() {
+        let sites = Sites::start().await;
+        let site = sites.default.uri();
+        let filter = format!("{site}/issues/?filter=10000");
+        let project = format!("{site}/projects/PROJ/summary");
+
+        let calls = [
+            (
+                "jira_filter_get",
+                serde_json::json!({"filter_id": filter}),
+                serde_json::json!({"filter_id": "10000"}),
+            ),
+            (
+                "jira_project_statuses",
+                serde_json::json!({"project": project}),
+                serde_json::json!({"project": "PROJ"}),
+            ),
+            (
+                "jira_filter_create",
+                serde_json::json!({"name": "n", "jql": "q", "share": [{"project": project}]}),
+                serde_json::json!({"name": "n", "jql": "q", "share": [{"project": "PROJ"}]}),
+            ),
+        ];
+        let mut seen = 0;
+        // The sites have nothing mounted: what is compared is what was sent.
+        for (tool, with_url, bare) in calls {
+            let mut sent = Vec::new();
+            for arguments in [with_url, bare] {
+                sites.call(tool, arguments).await;
+                let requests = sites.default.received_requests().await.unwrap();
+                let new: Vec<_> = requests[seen..]
+                    .iter()
+                    .map(|r| (r.method.to_string(), r.url.to_string(), r.body.clone()))
+                    .collect();
+                seen = requests.len();
+                assert!(!new.is_empty(), "{tool}");
+                sent.push(new);
+            }
+            assert_eq!(sent[0], sent[1], "{tool}");
+        }
+
+        for (tool, arguments) in [
+            (
+                "jira_filter_get",
+                serde_json::json!({
+                    "filter_id": "https://other.atlassian.net/issues/?filter=10000"
+                }),
+            ),
+            (
+                "jira_filter_create",
+                serde_json::json!({"name": "n", "jql": "q", "editors": [
+                    {"project": "https://other.atlassian.net/browse/PROJ"}
+                ]}),
+            ),
+        ] {
+            let result = sites.call(tool, arguments).await;
+            let texts = texts(&result);
+            assert_eq!(result.is_error, Some(true), "{texts:?}");
+            assert!(texts[0].contains("nothing was sent"), "{texts:?}");
+        }
+        let [default, a, b] = sites.auth_headers().await;
+        assert_eq!(default.len(), seen);
+        assert!(a.is_empty() && b.is_empty(), "{a:?} {b:?}");
+    }
+
     #[tokio::test]
     async fn an_instance_goes_with_the_credentials_of_its_own_site() {
         let sites = Sites::start().await;

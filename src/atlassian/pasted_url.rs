@@ -1,9 +1,10 @@
 //! Keys and IDs given as the web address they were copied from
 //! (rust-works/jiraiya#440).
 //!
-//! Wherever a command or MCP tool takes a Jira issue key or a Confluence
-//! page, blog post, space, board or sprint ID, it also takes the URL a browser
-//! shows for it. [`resolve`] turns such a URL into the bare key or ID, so the
+//! Wherever a command or MCP tool takes a Jira issue key, project key, or
+//! filter, board or sprint ID, or a Confluence page, blog post or space, it
+//! also takes the URL a browser shows for it (filters and projects:
+//! rust-works/jiraiya#524). [`resolve`] turns such a URL into the bare key or ID, so the
 //! request is exactly the one the bare value makes; any other input passes
 //! through unchanged. Nothing is ever requested from the URL: even a tiny link
 //! (`/wiki/x/<code>`) is decoded locally, so no credentials can go to the host
@@ -45,6 +46,10 @@ pub enum RefKind {
     Board,
     /// A Jira sprint ID.
     Sprint,
+    /// A Jira saved filter ID.
+    Filter,
+    /// A Jira project key.
+    Project,
 }
 
 impl RefKind {
@@ -58,6 +63,8 @@ impl RefKind {
             Self::Space => "space key",
             Self::Board => "board ID",
             Self::Sprint => "sprint ID",
+            Self::Filter => "filter ID",
+            Self::Project => "project key",
         }
     }
 
@@ -82,6 +89,11 @@ impl RefKind {
             Self::Space => "https://<site>/wiki/spaces/SPACE, or any page URL in the space",
             Self::Board => "https://<site>/jira/software/projects/PROJ/boards/42, or ?rapidView=42",
             Self::Sprint => "a board or sprint report URL with ?sprint=17",
+            Self::Filter => "https://<site>/issues/?filter=10000",
+            Self::Project => {
+                "https://<site>/jira/software/projects/PROJ/boards/42, \
+                 https://<site>/browse/PROJ or https://<site>/projects/PROJ"
+            }
         }
     }
 }
@@ -134,6 +146,8 @@ pub fn resolve(kind: RefKind, input: &str) -> Result<Resolved> {
         RefKind::Space => space_key(&url),
         RefKind::Board => board_id(&url),
         RefKind::Sprint => sprint_id(&url),
+        RefKind::Filter => filter_id(&url),
+        RefKind::Project => project_key(&url),
     };
     match found {
         Ok(value) => Ok(Resolved {
@@ -389,6 +403,68 @@ fn sprint_id(url: &Url) -> Result<String, Unfound> {
         .ok_or(Unfound::NONE)
 }
 
+/// The saved filter ID in a Jira URL: `?filter=<id>`, or `?filterId=<id>` or
+/// `?requestId=<id>` on a `.jspa` URL. The URL's other parameters, such as an
+/// unsaved `jql=`, are not read.
+fn filter_id(url: &Url) -> Result<String, Unfound> {
+    let jspa = segments(url)
+        .last()
+        .is_some_and(|last| last.ends_with(".jspa"));
+    let id = query(url, "filter")
+        .or_else(|| jspa.then(|| query(url, "filterId")).flatten())
+        .or_else(|| jspa.then(|| query(url, "requestId")).flatten())
+        .ok_or(Unfound::NONE)?;
+    if is_number(&id) {
+        Ok(id)
+    } else if id.strip_prefix('-').is_some_and(is_number) {
+        Err(Unfound(Some(
+            "a negative filter number is one of Jira's built-in searches, not a saved filter",
+        )))
+    } else {
+        Err(Unfound::NONE)
+    }
+}
+
+/// Whether `s` has the shape of a Jira project key: a letter, then letters,
+/// digits or underscores.
+fn is_project_key(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The project key in a Jira URL: `.../projects/KEY`,
+/// `/plugins/servlet/project-config/KEY`, `/browse/KEY`, or `?projectKey=KEY`
+/// on a `.jspa` URL.
+///
+/// An issue's URL is not taken for its project's: a moved issue's old address
+/// would name the project it left.
+fn project_key(url: &Url) -> Result<String, Unfound> {
+    let segments = segments(url);
+    // A Confluence URL, where `projects` may be a space's key or a title.
+    if segments
+        .iter()
+        .any(|s| matches!(s.as_str(), "wiki" | "spaces" | "display"))
+    {
+        return Err(Unfound::NONE);
+    }
+    let browsed = after(&segments, "browse");
+    let from_path = browsed
+        .or_else(|| after(&segments, "project-config"))
+        .or_else(|| after(&segments, "projects"))
+        .map(str::to_owned);
+    let jspa = segments.last().is_some_and(|last| last.ends_with(".jspa"));
+    let key = from_path
+        .or_else(|| jspa.then(|| query(url, "projectKey")).flatten())
+        .ok_or(Unfound::NONE)?;
+    if is_project_key(&key) {
+        Ok(key)
+    } else if browsed.is_some_and(is_issue_key) {
+        Err(Unfound(Some("it is an issue URL, not a project's")))
+    } else {
+        Err(Unfound::NONE)
+    }
+}
+
 /// The site part of `url` for messages: `<scheme>://host[:port]`.
 struct Origin<'a>(&'a Url);
 
@@ -498,6 +574,8 @@ mod tests {
             RefKind::Space,
             RefKind::Board,
             RefKind::Sprint,
+            RefKind::Filter,
+            RefKind::Project,
         ] {
             for input in [
                 "PROJ-123",
@@ -735,6 +813,106 @@ mod tests {
             let message = error(kind, url);
             assert!(message.contains("names no"), "{url}: {message}");
         }
+    }
+
+    #[test]
+    fn filter_urls_resolve_to_the_filter_id() {
+        for url in [
+            "https://example.atlassian.net/issues/?filter=10000",
+            "https://example.atlassian.net/issues?filter=10000",
+            "https://example.atlassian.net/issues/?filter=10000&jql=project%3DPROJ",
+            "https://example.atlassian.net/browse/PROJ-1?filter=10000",
+            "https://example.atlassian.net/jira/software/c/projects/PROJ/issues/?filter=10000",
+            "https://jira.example.com/jira/issues/?filter=10000",
+            "https://jira.example.com/secure/IssueNavigator.jspa?mode=hide&requestId=10000",
+            "https://jira.example.com/secure/EditFilter!default.jspa?filterId=10000",
+        ] {
+            assert_eq!(value(RefKind::Filter, url), "10000", "{url}");
+        }
+    }
+
+    #[test]
+    fn a_url_without_a_saved_filter_is_refused() {
+        for url in [
+            "https://example.atlassian.net/issues/",
+            "https://example.atlassian.net/issues/?jql=project%3DPROJ",
+            "https://example.atlassian.net/issues/?filter=",
+            "https://example.atlassian.net/issues/?filter=mine",
+            "https://example.atlassian.net/issues/?filter=-",
+            "https://example.atlassian.net/jira/filters",
+            // Read on a `.jspa` URL alone.
+            "https://example.atlassian.net/issues/?filterId=10000",
+            "https://example.atlassian.net/issues/?requestId=10000",
+        ] {
+            let message = error(RefKind::Filter, url);
+            assert!(message.contains("names no filter ID;"), "{url}: {message}");
+            assert!(message.contains("/issues/?filter=10000"), "{message}");
+        }
+        let message = error(
+            RefKind::Filter,
+            "https://example.atlassian.net/issues/?filter=-4",
+        );
+        assert!(message.contains("built-in searches"), "{message}");
+    }
+
+    #[test]
+    fn project_urls_resolve_to_the_project_key() {
+        for url in [
+            "https://example.atlassian.net/jira/software/projects/PROJ",
+            "https://example.atlassian.net/jira/software/projects/PROJ/boards/42",
+            "https://example.atlassian.net/jira/software/c/projects/PROJ/boards/42/backlog",
+            "https://example.atlassian.net/jira/software/projects/PROJ/list?filter=text",
+            "https://example.atlassian.net/jira/core/projects/PROJ/board",
+            "https://example.atlassian.net/jira/servicedesk/projects/PROJ/queues/custom/3",
+            "https://example.atlassian.net/jira/polaris/projects/PROJ/ideas",
+            "https://example.atlassian.net/jira/software/projects/PROJ/boards/1?selectedIssue=OTHER-1",
+            "https://example.atlassian.net/projects/PROJ",
+            "https://example.atlassian.net/projects/PROJ/summary",
+            "https://example.atlassian.net/projects/PROJ/issues/PROJ-1",
+            "https://example.atlassian.net/browse/PROJ",
+            "https://example.atlassian.net/browse/PROJ/",
+            "https://example.atlassian.net/plugins/servlet/project-config/PROJ/summary",
+            "https://jira.example.com/jira/projects/PROJ",
+            "https://jira.example.com/secure/RapidBoard.jspa?rapidView=42&projectKey=PROJ",
+        ] {
+            assert_eq!(value(RefKind::Project, url), "PROJ", "{url}");
+        }
+        assert_eq!(
+            value(
+                RefKind::Project,
+                "https://example.atlassian.net/browse/AB_2"
+            ),
+            "AB_2"
+        );
+    }
+
+    #[test]
+    fn a_url_without_a_project_is_refused() {
+        for url in [
+            "https://example.atlassian.net/jira/projects",
+            "https://example.atlassian.net/jira/your-work",
+            "https://example.atlassian.net/projects/10000",
+            "https://example.atlassian.net/browse/",
+            "https://example.atlassian.net/issues/?jql=project%3DPROJ",
+            "https://example.atlassian.net/issues/?projectKey=PROJ",
+            "https://jira.example.com/secure/RapidBoard.jspa?rapidView=42",
+            // Confluence, where `projects` is a space's key or a page's title.
+            "https://example.atlassian.net/wiki/spaces/projects/overview",
+            "https://example.atlassian.net/wiki/spaces/S/pages/12/projects/PROJ",
+            "https://confluence.example.com/display/projects/PROJ",
+        ] {
+            let message = error(RefKind::Project, url);
+            assert!(
+                message.contains("names no project key;"),
+                "{url}: {message}"
+            );
+            assert!(message.contains("/browse/PROJ"), "{message}");
+        }
+        let message = error(
+            RefKind::Project,
+            "https://example.atlassian.net/browse/PROJ-123",
+        );
+        assert!(message.contains("it is an issue URL"), "{message}");
     }
 
     #[test]

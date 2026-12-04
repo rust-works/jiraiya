@@ -10,6 +10,7 @@ use crate::atlassian::jira_types::{JiraIssue, JiraIssueCount, JiraSearchResult};
 use crate::atlassian::query_literal::jql_literal;
 use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::web::{self, WebArgs};
 
 /// Searches JIRA issues using JQL.
@@ -21,7 +22,8 @@ pub struct SearchCommand {
     pub jql: Option<String>,
 
     /// Filter by project key.
-    #[arg(long)]
+    /// Also takes the project's URL.
+    #[arg(long, value_parser = pasted_url::project_key)]
     pub project: Option<String>,
 
     /// Filter by assignee (display name or email).
@@ -33,7 +35,8 @@ pub struct SearchCommand {
     pub status: Option<String>,
 
     /// Runs the JQL of this saved filter (from `jira filter list`).
-    #[arg(long, value_name = "ID", conflicts_with_all = ["jql", "project", "assignee", "status"])]
+    /// Also takes the filter's URL.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["jql", "project", "assignee", "status"], value_parser = pasted_url::filter_id)]
     pub filter: Option<String>,
 
     /// Maximum number of results, 0 for unlimited (default: 50).

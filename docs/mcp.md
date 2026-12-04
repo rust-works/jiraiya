@@ -844,18 +844,22 @@ as unknown.
 
 ### Keys and IDs as URLs
 
-Every parameter that holds a Jira issue key, or a Confluence page, folder,
-blog post, space, board or sprint ID, also takes the address a browser shows
-for it: `key`, `keys`, `issue_keys`, `parent`, `child`, `inward`, `outward`,
-`before`, `after`, `board_id` and `sprint_id` on the `jira_*` tools; `id`, `page_id`,
-`parent_id`, `target_id`, `content_id`, `blog_post_id`, `space`, `space_key`
-(and `keys` on `confluence_space_list`) on the `confluence_*` tools. Their
-descriptions say so, and `board_id` and `sprint_id` accept a string as well
-as an integer. The URL forms are those of the CLI, listed in the
+Every parameter that holds a Jira issue key, project key, or filter, board or
+sprint ID, or a Confluence page, folder, blog post or space, also takes the
+address a browser shows for it: `key`, `keys`, `issue_keys`, `parent`, `child`,
+`inward`, `outward`, `before`, `after`, `board_id`, `sprint_id`, `filter_id`,
+`project` and `projects` on the `jira_*` tools; `id`, `page_id`, `parent_id`,
+`target_id`, `content_id`, `blog_post_id`, `space`, `space_key` (and `keys` on
+`confluence_space_list`) on the `confluence_*` tools. So do the `project` of a
+`share` or `editors` entry of `jira_filter_create` and `jira_filter_update`,
+the `project` of each of `jira_bulk_create`'s `issues`, and the `inward` and
+`outward` of its `links`. Their descriptions say so, and `board_id` and
+`sprint_id` accept a string as well as an integer. The URL forms are those of the CLI, listed in the
 [user guide](user-guide.md#keys-ids-and-urls): `/browse/PROJ-123`,
 `?selectedIssue=`, `/wiki/spaces/SPACE/pages/123456/Title`, blog post and
 folder URLs, `?pageId=`, tiny links (`/wiki/x/AbCd`), `/wiki/spaces/SPACE`,
-`/boards/42` and `?sprint=17`.
+`/boards/42`, `?sprint=17`, `/issues/?filter=10000` and
+`/jira/software/projects/PROJ`.
 
 ```json
 {"name": "jira_read", "arguments": {"key": "https://example.atlassian.net/browse/PROJ-123"}}
