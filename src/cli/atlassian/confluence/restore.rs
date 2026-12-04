@@ -1254,10 +1254,10 @@ mod tests {
                     format!(
                         "Refusing to restore version 2 of page 12345: {changed} changed since \
                          the restore was planned, at the same version. It is a live doc, whose \
-                         editor publishes what is typed without a new version, so no version \
-                         conflict shows this, and the restore would replace what you have not \
-                         been shown. Nothing was restored: look at the page, then run the \
-                         restore again"
+                         editor can publish what is typed without a new version, so no \
+                         version conflict shows this, and the restore would replace what \
+                         you have not been shown. Nothing was restored: look at the \
+                         page, then run the restore again"
                     )
                 );
                 assert_eq!(restores, 0);

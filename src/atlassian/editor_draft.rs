@@ -60,9 +60,9 @@ pub enum OnEditorDraft {
 
 /// The refusal of a change to a live doc whose editor draft differs from it.
 ///
-/// Confluence publishes the edits in such a draft by itself, without a new
-/// version number, so the reading the change was planned on goes out of date
-/// although its version still matches (rust-works/jiraiya#736; see
+/// Confluence publishes the edits in such a draft by itself, and can do so
+/// without a new version number, so the reading the change was planned on goes
+/// out of date although its version still matches (rust-works/jiraiya#736; see
 /// [`crate::atlassian::recheck::LiveDocMovedOn`]).
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -152,7 +152,13 @@ struct Published<'a> {
     id: &'a str,
     title: &'a str,
     body: Option<&'a Value>,
+    /// Whether it is a live doc, which is known although its draft is not read.
+    live_doc: bool,
 }
+
+/// What a warning of an allowed change to a live doc adds.
+const LIVE_DOC_DISCARDS: &str = ". It is a live doc: edits discarded before Confluence \
+     publishes them are in no version of it";
 
 /// Checks a write to `current`, the page or blog post `id` as it was read,
 /// against its draft in the Confluence editor.
@@ -174,6 +180,7 @@ pub async fn check_write_draft(
     let ContentMetadata::Confluence {
         content_type,
         status,
+        live_doc,
         ..
     } = &current.metadata
     else {
@@ -187,6 +194,7 @@ pub async fn check_write_draft(
         id,
         title: &current.title,
         body: current.body_adf.as_ref(),
+        live_doc: *live_doc,
     };
     let draft = api.get_editor_draft(id).await;
     report_draft(&published, draft, DraftChange::Write, on_draft)
@@ -219,6 +227,7 @@ pub async fn check_restore_draft(
         id,
         title: &restore.title,
         body: body.as_ref(),
+        live_doc: restore.live_doc,
     };
     let draft = api.editor_draft_of(content_type, id).await;
     let mut warnings = report_draft(&published, draft, DraftChange::of(restore), on_draft)?;
@@ -248,7 +257,8 @@ fn report_draft(
     on_draft: OnEditorDraft,
 ) -> Result<Vec<String>> {
     let target = format!("{} {}", published.noun, published.id);
-    let live_doc = matches!(&draft, Ok(Some(draft)) if draft.live_doc);
+    let live_doc = published.live_doc || matches!(&draft, Ok(Some(draft)) if draft.live_doc);
+    let for_good = if live_doc { LIVE_DOC_DISCARDS } else { "" };
     let difference = draft.and_then(|draft| match draft {
         Some(draft) => difference(published, &draft, change),
         None => Ok(None),
@@ -260,7 +270,7 @@ fn report_draft(
             return match on_draft {
                 OnEditorDraft::Overwrite => Ok(vec![format!(
                     "the draft of {target} in the Confluence editor could not be read \
-                     ({err:#}), so {} was not checked for unpublished changes it discards",
+                     ({err:#}), so {} was not checked for unpublished changes it discards{for_good}",
                     change.subject()
                 )]),
                 OnEditorDraft::Refuse(hint) => Err(err.context(format!(
@@ -277,19 +287,11 @@ fn report_draft(
         published.noun
     );
     match on_draft {
-        OnEditorDraft::Overwrite => {
-            let for_good = if live_doc {
-                ". It is a live doc: edits discarded before Confluence publishes them are in no \
-                 version of it"
-            } else {
-                ""
-            };
-            Ok(vec![format!(
-                "the draft of {target} in the Confluence editor {differs}; {} can discard \
-                 unpublished changes it holds{for_good}",
-                change.subject()
-            )])
-        }
+        OnEditorDraft::Overwrite => Ok(vec![format!(
+            "the draft of {target} in the Confluence editor {differs}; {} can discard \
+             unpublished changes it holds{for_good}",
+            change.subject()
+        )]),
         OnEditorDraft::Refuse(hint) => {
             let remedy = if live_doc {
                 change.live_doc_remedy()
@@ -713,6 +715,43 @@ mod tests {
                 "{warnings:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_unread_draft_of_a_live_doc_is_warned_of_as_one() {
+        // The content as read says it is a live doc, although its draft does
+        // not get to (rust-works/jiraiya#680).
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("get-draft", "true"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let confluence = confluence(&server);
+        let mut current = page("current", ConfluenceContentType::Page);
+        if let ContentMetadata::Confluence { live_doc, .. } = &mut current.metadata {
+            *live_doc = true;
+        }
+        let warnings = check_write_draft(
+            &confluence.content(ConfluenceContentType::Page),
+            "12345",
+            &current,
+            OnEditorDraft::Overwrite,
+        )
+        .await
+        .unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].ends_with(LIVE_DOC_DISCARDS), "{warnings:?}");
+
+        let published = paragraph_body("Published.").to_string();
+        let mut restore = restore(&published);
+        restore.live_doc = true;
+        let warnings = check_restore_draft(&confluence, &restore, OnEditorDraft::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[1].ends_with(LIVE_DOC_DISCARDS), "{warnings:?}");
     }
 
     #[tokio::test]

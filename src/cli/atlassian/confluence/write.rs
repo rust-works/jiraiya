@@ -2038,10 +2038,11 @@ mod tests {
                 message,
                 format!(
                     "Refusing to write page 12345: {changed} changed since the write was \
-                     planned, at the same version. It is a live doc, whose editor publishes what \
-                     is typed without a new version, so no version conflict shows this, and the \
-                     write was not planned on the page as it is now. Nothing was written: read \
-                     the page again, then make the change on that reading"
+                     planned, at the same version. It is a live doc, whose editor can \
+                     publish what is typed without a new version, so no version conflict \
+                     shows this, and the write was not planned on the page as it is now. \
+                     Nothing was written: read the page again, then make the change on \
+                     that reading"
                 )
             );
             assert_eq!(updates, 0);
