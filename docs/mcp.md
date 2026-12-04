@@ -714,10 +714,17 @@ which it waits for, so that what it did is known:
 Nothing is undone: what was made before the cancel stays, so a cancelled clone
 can lack some of its links, the `Cloners` one among them. Check the request log
 before retrying, or the retry may create issues a second time. A `jira_clone`
-cancelled while it still reads the original creates nothing. A request that
-jiraiya is retrying, after a rate limit for instance, counts as in flight.
+cancelled while it still reads the original creates nothing.
 
-Any other change to the site runs to its end, so that it is not left half made.
+Any other change to the site runs to its end, so that it is not left half made,
+with one limit that applies to every change: once the call is cancelled, no
+request that changes the site (anything but a GET) is sent again. A request
+answered with a [rate limit or another status worth
+retrying](troubleshooting.md#rate-limits-and-timeouts) fails there instead,
+ending any wait for the retry, so that it cannot reach the site long after the
+cancel. A change of several requests whose later request fails this way is left
+part made. The exception is the labels of a new page made from a template, which
+are retried so that the page does not lack them. Reads are retried as before.
 
 The MCP server library drops the response to a cancelled call, so the client
 never sees what it returned. When the client sends a `progressToken`, a call

@@ -247,7 +247,11 @@ A request is retried up to three times when it is answered:
 - `502 Bad Gateway` or `504 Gateway Timeout` with a `Retry-After` header, for
   a GET only: behind a gateway, a write may have been applied already.
 
-A POST answered `5xx`, or a `5xx` without `Retry-After`, is not retried.
+A POST answered `5xx`, or a `5xx` without `Retry-After`, is not retried. Nor is
+a request other than a GET once the MCP call that makes it is
+[cancelled](mcp.md#cancellation): the wait ends there, and the call fails with
+`HTTP 429: the request was cancelled, so jiraiya did not send it again` (with
+the status it was answered).
 
 Before each retry jiraiya prints the reason and the wait, such as
 `Rate limited (429). Retrying in 2.6s (attempt 1)...`. It waits as long as

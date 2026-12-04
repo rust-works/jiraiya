@@ -5,7 +5,9 @@
 //! could abandon a request already sent, and nobody would know what it did.
 //! A loop that writes instead asks [`requested`] before it sends its next
 //! request, and stops there, saying what it had done. A request in flight is
-//! waited for.
+//! waited for, but the retry loop ([`crate::utils::http`]) does not send a
+//! write again: it waits [`until_requested`] beside its retry delay
+//! (rust-works/jiraiya#624).
 //!
 //! The signal is the token [`scope`] puts around some work, as the MCP server
 //! does around each tool call. Outside a scope, as in the CLI, which Ctrl-C
@@ -49,6 +51,16 @@ pub fn requested() -> bool {
     TOKEN
         .try_with(CancellationToken::is_cancelled)
         .unwrap_or(false)
+}
+
+/// Resolves once the work in progress is asked to stop, at once if it already
+/// has been, so that a wait before a request can end there. Outside a
+/// [`scope`], where a stop is never requested, it never resolves.
+pub async fn until_requested() {
+    match TOKEN.try_with(Clone::clone) {
+        Ok(token) => token.cancelled_owned().await,
+        Err(_) => std::future::pending().await,
+    }
 }
 
 /// Work stopped by cancellation: the error it fails with, saying what was
@@ -122,6 +134,24 @@ mod tests {
         .await;
         assert!(!within);
         assert!(after);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_stop_ends_with_one() {
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        // The wait is polled first, and so is already waiting at the cancel.
+        scope(token, async {
+            tokio::join!(until_requested(), async { cancel.cancel() })
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outside_a_scope_no_stop_is_waited_for() {
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_secs(3600), until_requested()).await;
+        assert!(waited.is_err());
     }
 
     #[test]

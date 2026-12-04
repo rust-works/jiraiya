@@ -174,7 +174,8 @@ a new one or to log in.
   media host without the token.
 - The access token lasts about an hour. It is refreshed a minute before it
   expires, and once more if Atlassian answers `401`, and the request is sent
-  again. Refresh tokens rotate: every refresh returns a new one and spends the
+  again (unless it changes the site and its MCP call has been
+  [cancelled](mcp.md#cancellation)). Refresh tokens rotate: every refresh returns a new one and spends the
   old one. jiraiya takes the settings file's lock, reads the file again (another
   process may have refreshed), writes the new tokens **before** it uses the new
   access token, and only then continues, so two jiraiya processes (a CLI call
