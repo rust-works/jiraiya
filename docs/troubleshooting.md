@@ -199,7 +199,7 @@ Center. See also
 | `Refusing to create the issue under parent ...` | A Jira document read from another site. Create it there, pass the parent, or fix its `instance:` line.              |
 | `Page ... is trashed` (or `archived`)           | Restore a trashed page with `confluence restore`, then read it again.                                               |
 | `... is already published`                      | `publish` takes only a never-published draft. Check the pending changes in the editor, then publish there.          |
-| `... its draft in the Confluence editor ...`    | Publish or discard the changes in the editor, or discard them with `--overwrite-editor-draft`.                      |
+| `... its draft in the Confluence editor ...`    | Publish or discard the changes in the editor (a live doc: wait, and read it again), or `--overwrite-editor-draft`.  |
 | `Unknown Confluence frontmatter key(s): ...`    | Remove the key.                                                                                                     |
 | `Unknown JIRA frontmatter key(s): ...`          | Remove the key, or put a custom field under `custom_fields:`.                                                       |
 | `Unknown custom field '...'`                    | The field is not on that screen, or the name differs in case. The error lists the fields that are.                  |
@@ -213,6 +213,12 @@ refused when its draft in the Confluence editor differs from it, because the
 change can discard what the draft holds. Open the page in the editor: publish
 the changes there, or discard them, then try again. A page that someone only
 opened in the editor normally passes.
+
+A live doc has nothing to publish or discard by hand: Confluence publishes its
+edits by itself. Wait about half a minute, read it again and redo the change on
+that reading, as those edits leave the version number as it was (see
+[live docs](specs/jfm.md#live-docs)). If it is still refused, the draft may only
+be out of date.
 
 When the draft holds nothing worth keeping, as after
 `confluence restore --version --restore-title`, which leaves the old title in
