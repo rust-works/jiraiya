@@ -488,8 +488,10 @@ was sent.` If the issue cannot be read, a warning says so and the body is sent
 anyway. `--dry-run` says what would happen to the description, or warns that it
 could not compare it.
 
-To change one section of the description without rewriting it, use
-`jira patch`, as [`confluence patch`](#editing-one-section) edits a page. Only
+To read only one section of the description, use `jira read --section`, as
+for [a page](#reading-one-section). To change one section without rewriting the
+rest, use `jira patch`, as [`confluence patch`](#editing-one-section) edits a
+page. Only
 the description is sent. Jira cannot make an update conditional, so the
 description is read again just before the update, and the edit is refused if it
 has changed since. A change made between that read and the update is still
@@ -1918,6 +1920,38 @@ jiraiya confluence patch 12345678 install.md --section Install --version 7
 
 The MCP tools are `confluence_patch`, `confluence_blog_patch` and `jira_patch`
 (see [Section edits](mcp.md#section-edits-_patch-tools)).
+
+### Reading one section
+
+`confluence read --section` (and `confluence blog read --section`, and
+`jira read --section` for an issue's description)
+outputs only the section under a heading, without the rest of the body:
+
+```bash
+jiraiya confluence read 12345678 --section Install --out-file install.md
+$EDITOR install.md
+jiraiya confluence patch 12345678 install.md --section Install --dry-run
+jiraiya confluence patch 12345678 install.md --section Install
+jiraiya jira read PROJ-123 --section "## Steps"
+```
+
+- The section is the one `patch --section` names: the heading and what follows
+  it, up to the next heading of its level or higher in the same container.
+  `--level` and `--occurrence` pick among equal headings, and a missing or
+  ambiguous one is refused, listing the candidates.
+- The output is a document marked as one section
+  (`type: confluence-section` or `jira-section`). `write`, `create`, comments
+  and `convert` refuse it, since writing it as the body would delete the rest.
+  Keep its frontmatter and the comment line under it.
+- `patch --section` of the same heading takes the file back. It is refused for
+  another page or issue, with `--append`, or if the heading line was changed,
+  and a page that has changed since the section was read is a version conflict
+  (`--version` names another version to edit).
+- `--section` outputs JFM only. It goes with `--version` and `--out-file`, and
+  not with `--rendered` or `--format adf`. `jira read --section` takes one key,
+  and not `--fields` or `--all-fields`.
+
+The full rules are in [section reads](specs/jfm.md#section-reads).
 
 ### Creating, moving and copying pages
 
