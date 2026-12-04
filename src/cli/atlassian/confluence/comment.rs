@@ -4352,8 +4352,17 @@ mod tests {
                 let (result, warnings) =
                     crate::atlassian::warnings::collect(CommentCommand { command }.execute()).await;
                 result.unwrap();
-                assert_eq!(warnings.len(), 1, "{start}: {warnings:?}");
-                assert!(warnings[0].contains("`UNKNOWN_ATTACHMENT`"), "{warnings:?}");
+                // The JFM body's inline file is also moved (issue #724).
+                let moved = matches!(format, ContentFormat::Jfm);
+                assert_eq!(
+                    warnings.len(),
+                    1 + usize::from(moved),
+                    "{start}: {warnings:?}"
+                );
+                assert!(
+                    warnings[warnings.len() - 1].contains("`UNKNOWN_ATTACHMENT`"),
+                    "{warnings:?}"
+                );
             }
         }
 
