@@ -1258,9 +1258,8 @@ mod tests {
     #[test]
     fn a_description_with_a_mark_jira_refuses_is_refused() {
         let document = "---\nproject: PROJ\nsummary: S\n---\n\n***\n{breakout=wide}\n";
-        let Err(err) = resolve_jira_create(document, None, None, None, Vec::new()) else {
-            panic!("the description was taken");
-        };
+        let err = resolve_jira_create(document, None, None, None, Vec::new())
+            .expect_err("the description was taken");
         assert!(err.to_string().contains("`breakout` on a `rule`"), "{err}");
     }
 

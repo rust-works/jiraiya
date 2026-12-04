@@ -2906,4 +2906,16 @@ mod tests {
             "{progress}"
         );
     }
+
+    #[test]
+    fn a_description_that_cannot_be_converted_is_left_to_the_run() {
+        // The run reports why for that issue, and the check goes on to the next.
+        let mut issues = issue_specs(&["a", "b"]);
+        issues[0].description = Some("[`code`]{underline}".to_string());
+        check_bulk_descriptions(&issues).unwrap();
+
+        issues[1].description = Some("***\n{breakout=wide}\n".to_string());
+        let err = format!("{:#}", check_bulk_descriptions(&issues).unwrap_err());
+        assert!(err.contains("Issue 2 of the batch"), "{err}");
+    }
 }

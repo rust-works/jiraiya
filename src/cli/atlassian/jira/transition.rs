@@ -595,10 +595,8 @@ mod tests {
     #[test]
     fn a_transition_comment_with_a_mark_jira_refuses_is_refused() {
         // Before the transition, which a comment posted after it would follow.
-        let Err(err) = TransitionComment::new(Some("***\n{breakout=wide}\n"), None, Caller::Cli)
-        else {
-            panic!("the comment was taken");
-        };
+        let err = TransitionComment::new(Some("***\n{breakout=wide}\n"), None, Caller::Cli)
+            .expect_err("the comment was taken");
         assert!(err.to_string().contains("`breakout` on a `rule`"), "{err}");
     }
 
