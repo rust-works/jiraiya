@@ -1177,9 +1177,10 @@ jiraiya jira bulk create batch.yaml
 - A move takes standard issues or sub-tasks, not both: Jira refuses a
   selection that mixes them, whatever it moves them to, and so do the prompt,
   `--dry-run` and a move given a `--subtask-*` option. Leave out the sub-tasks
-  whose parents you name, which go with them, and move the others on their
-  own; in a query, `AND issuetype in standardIssueTypes()` leaves sub-tasks
-  out.
+  whose parents you name, which go with them (except to an epic, which cannot
+  keep them), and move the others on their own. A query leaves sub-tasks out
+  as `(<query>) AND issuetype in standardIssueTypes()`, with any `ORDER BY`
+  after that.
 - The prompt and `--dry-run` also read `--parent` and refuse one Jira would:
   an issue that does not exist, one of the issues moved, a sub-task, an issue
   that is not a level above the type, and, for a subtask type, an issue of

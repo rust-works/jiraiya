@@ -145,15 +145,6 @@ impl MoveCommand {
         let types = client.get_project_all_issue_types(&self.project).await?;
         let issue_type = resolve_issue_type(&self.project, &self.issue_type, &types)?;
         check_move_parent(issue_type, self.parent.as_deref())?;
-        let mut mappings = resolve_move_mappings(
-            client,
-            &keys,
-            &self.project,
-            issue_type,
-            &status_map,
-            &fields,
-        )
-        .await?;
         // Only the prompt and the dry run tell of the sub-tasks, so a forced
         // move looks them up only to map them as chosen.
         let tell = !self.write.force || self.write.dry_run;
@@ -168,6 +159,17 @@ impl MoveCommand {
             };
             plan_move_subtasks(client, &keys, destination, choices, tell).await?
         };
+        // After the sub-tasks' plan, which refuses a selection or a parent that
+        // no mapping would make good.
+        let mut mappings = resolve_move_mappings(
+            client,
+            &keys,
+            &self.project,
+            issue_type,
+            &status_map,
+            &fields,
+        )
+        .await?;
         mappings.subtasks = subtasks.mapping.clone();
         let body = move_request_body(
             &keys,

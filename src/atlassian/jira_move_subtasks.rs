@@ -246,8 +246,9 @@ fn parents_of(subtasks: &[&Subtask]) -> &'static str {
 ///
 /// Those that leave their project are mapped as `choices` say and, when
 /// `tell`, what a move to `to` does to them is worked out, and a parent `to`
-/// names is checked ([`check_move_destination`]). Nothing more is read when
-/// there are no sub-tasks, or when they stay in their project.
+/// names is checked ([`check_move_destination`], which reads it whether or not
+/// there are sub-tasks). Of the sub-tasks, nothing more is read when there are
+/// none, or when they stay in their project.
 ///
 /// # Errors
 ///
@@ -274,7 +275,7 @@ pub async fn plan_move_subtasks(
             to.issue_type.name
         );
     }
-    let subtasks = read_subtasks(client, selected, to.project).await?;
+    let subtasks = read_subtasks(client, selected, &to).await?;
     if let (true, Some(parent)) = (tell, to.parent) {
         check_move_destination(client, to.issue_type, to.project, parent, selected).await?;
     }
@@ -529,12 +530,14 @@ fn keys_of(subtasks: &[&Subtask]) -> Vec<String> {
 }
 
 /// The sub-tasks of `selected` that are not selected themselves, each marked
-/// with whether a move to `project` takes it out of its project.
+/// with whether the move `to` takes it out of its project. A selection Jira
+/// takes in no move is refused ([`refuse_mixed_selection`]).
 async fn read_subtasks(
     client: &AtlassianClient,
     selected: &[String],
-    project: &str,
+    to: &MoveDestination<'_>,
 ) -> Result<Vec<Subtask>> {
+    let project = to.project;
     // A sub-task that is selected itself moves as the selection says, so the
     // read leaves it out.
     let fields = ["issuetype", "parent", "project"].map(str::to_string);
@@ -562,7 +565,7 @@ async fn read_subtasks(
             parent: parent.map(|p| p.key),
         });
     }
-    refuse_mixed_selection(&named)?;
+    refuse_mixed_selection(&named, to)?;
     let mut subtasks = Vec::new();
     let mut destination: Option<String> = None;
     for (mut issue, entries) in issues {
@@ -592,8 +595,10 @@ async fn read_subtasks(
 
 /// Refuses a selection that holds both standard issues and sub-tasks, which
 /// Jira takes in no move: "Both standard and subtask issue types cannot be
-/// part of the same source list" (rust-works/jiraiya#741).
-fn refuse_mixed_selection(selected: &[Selected]) -> Result<()> {
+/// part of the same source list" (rust-works/jiraiya#741). The sub-tasks of
+/// the issues named are said to go along with them when left out, unless the
+/// move `to` takes those where they cannot have any.
+fn refuse_mixed_selection(selected: &[Selected], to: &MoveDestination<'_>) -> Result<()> {
     let of_kind = |subtask: bool| -> Vec<&Selected> {
         selected
             .iter()
@@ -611,9 +616,10 @@ fn refuse_mixed_selection(selected: &[Selected]) -> Result<()> {
         .iter()
         .copied()
         .filter(|s| {
-            s.parent
-                .as_ref()
-                .is_some_and(|p| standard.iter().any(|i| i.key.eq_ignore_ascii_case(p)))
+            !to.above_tasks()
+                && s.parent
+                    .as_ref()
+                    .is_some_and(|p| standard.iter().any(|i| i.key.eq_ignore_ascii_case(p)))
         })
         .collect();
     let along = if along.is_empty() {
@@ -629,8 +635,8 @@ fn refuse_mixed_selection(selected: &[Selected]) -> Result<()> {
     };
     bail!(
         "{} cannot move in one move with {}: Jira refuses a move of both standard issues and \
-         sub-tasks. Give the sub-tasks a move of their own.{along} With a query, `AND issuetype \
-         in standardIssueTypes()` leaves sub-tasks out",
+         sub-tasks. Move the two apart.{along} A query leaves sub-tasks out as `(<query>) AND \
+         issuetype in standardIssueTypes()`, with any `ORDER BY` after that",
         named.text,
         describe_keys(&keys(&standard))
     )
@@ -2134,10 +2140,10 @@ pub(crate) mod tests {
     async fn a_selection_of_standard_issues_and_subtasks_is_refused() {
         // rust-works/jiraiya#741: Jira refuses any such mix, to a standard or a
         // subtask type, whether or not the sub-task is one of theirs.
-        const REFUSED: &str = "Jira refuses a move of both standard issues and sub-tasks. Give \
-                               the sub-tasks a move of their own.";
-        const QUERY: &str = " With a query, `AND issuetype in standardIssueTypes()` leaves \
-                             sub-tasks out";
+        const REFUSED: &str =
+            "Jira refuses a move of both standard issues and sub-tasks. Move the two apart.";
+        const QUERY: &str = " A query leaves sub-tasks out as `(<query>) AND issuetype in \
+                             standardIssueTypes()`, with any `ORDER BY` after that";
         let types = types(&[("5", "Sub-task")]);
         for (issues, wanted) in [
             (
@@ -2182,6 +2188,26 @@ pub(crate) mod tests {
                 assert_eq!(requests(&server).await, 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_mix_moved_above_tasks_is_not_told_to_leave_subtasks_to_their_parents() {
+        // An epic cannot keep them.
+        let server = MockServer::start().await;
+        mount_parents(
+            &server,
+            vec![
+                selected_as("P-1", None, &[]),
+                selected_as("P-2", Some("P-1"), &[]),
+            ],
+        )
+        .await;
+        let types = types(&[("5", "Sub-task")]);
+        let err = plan(&server, &["P-1", "P-2"], &types, "Epic", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Move the two apart. A query"), "{err}");
     }
 
     #[tokio::test]
