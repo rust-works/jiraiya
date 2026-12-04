@@ -893,6 +893,14 @@ whether the body's text changed. A changed body is left out too when it
 converts to the same ADF as the markdown the editor was given, even one that
 does not convert back to the description; otherwise it is compared the same way.
 
+A description written without a document is compared the same way: a raw ADF
+body (`jira write --format adf`, or `jira_write` with `format: adf`) and
+`jira_write` content with no frontmatter. The issue is read for it, and an
+equal body is not sent; any other fields given with it still are. Should that
+read fail, the body is sent without being compared, with a warning. A
+description given as a field (`--set-field description=...`, or `description`
+in `jira_write`'s `fields`) is sent as it is.
+
 `jira edit` keeps its document while part of the edit is not applied: a value
 reported as skipped, read-only or kept (an emptied `summary`, a changed
 `status`, a field that is not on the edit screen), or text that the conversion

@@ -474,7 +474,12 @@ epic or parent, as [`jira link parent`](#links) does, and emptying it
 (`parent: ''`) takes the issue out of its epic. The full rules are in
 [writing a Jira document back](specs/jfm.md#writing-a-jira-document-back).
 
-`--format adf` writes a raw ADF document as the description.
+`--format adf` writes a raw ADF document as the description. The issue is read
+first here too, and a body equal to the description in content is not sent; with
+nothing else to change, the command says `No writable changes for KEY; nothing
+was sent.` If the issue cannot be read, a warning says so and the body is sent
+anyway. `--dry-run` says what would happen to the description, or warns that it
+could not compare it.
 
 To change one section of the description without rewriting it, use
 `jira patch`, as [`confluence patch`](#editing-one-section) edits a page. Only

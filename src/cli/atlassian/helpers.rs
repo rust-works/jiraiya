@@ -30,6 +30,7 @@ use crate::atlassian::document::{
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
     plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
@@ -344,39 +345,15 @@ pub fn confirm_apply() -> Result<bool> {
     )
 }
 
-/// Confirms and pushes content to the target.
-pub async fn run_write(
-    id: &str,
-    adf: &ValidatedAdfDocument,
-    title: &str,
-    force: bool,
-    api: &dyn AtlassianApi,
-) -> Result<()> {
-    if !force {
-        safe_println!("About to update {id}:");
-        if !title.is_empty() {
-            safe_println!("  Title: {}", terminal::line(title));
-        }
-        if !confirm_apply()? {
-            return Ok(());
-        }
-    }
-
-    let title_ref = if title.is_empty() { None } else { Some(title) };
-
-    api.update_content(id, adf, title_ref, None).await?;
-    safe_println!("Updated {id} successfully.");
-
-    Ok(())
-}
-
 /// Confirms and pushes content (description, title, and custom fields) to a
 /// JIRA issue via [`AtlassianClient::update_issue_with_custom_fields`].
 ///
 /// `description_adf` is `None` for assignee-only, reporter-only, or
 /// fields-only updates that must not overwrite the existing description.
-/// Goes direct to the client rather than through [`AtlassianApi`] since the
-/// trait does not model custom fields.
+/// A body is compared with the issue's description and left out when it says
+/// the same (issue rust-works/jiraiya#544); when that leaves nothing, nothing
+/// is sent. Goes direct to the client rather than through [`AtlassianApi`]
+/// since the trait does not model custom fields.
 pub async fn run_write_jira_with_resolved_fields(
     key: &str,
     description_adf: Option<&ValidatedAdfDocument>,
@@ -385,10 +362,29 @@ pub async fn run_write_jira_with_resolved_fields(
     custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
     client: &AtlassianClient,
 ) -> Result<()> {
+    let description = match description_adf {
+        Some(body) => {
+            // Refused here as the write would be, rather than by the read.
+            client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
+            let compared = DescriptionEffect::read(client, key, body).await;
+            Some(compared.unwrap_or_else(|| DescriptionEffect::unread(body)))
+        }
+        None => None,
+    };
+    let description_adf =
+        description_adf.filter(|_| description.is_some_and(DescriptionEffect::sends));
+    if description == Some(DescriptionEffect::Unchanged)
+        && title.is_empty()
+        && custom_fields.is_empty()
+    {
+        safe_println!("No writable changes for {key}; nothing was sent.");
+        return Ok(());
+    }
+
     if !force {
         safe_print!(
             "{}",
-            describe_jira_fields_write(key, title, description_adf.is_some(), custom_fields)
+            describe_jira_fields_write(key, title, description, custom_fields)
         );
         if !confirm_apply()? {
             return Ok(());
@@ -421,7 +417,7 @@ fn description_effect(clears: bool) -> &'static str {
 fn describe_jira_fields_write(
     key: &str,
     title: &str,
-    has_body: bool,
+    body: Option<DescriptionEffect>,
     custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> String {
     let mut out = format!("About to update {key}:\n");
@@ -429,8 +425,8 @@ fn describe_jira_fields_write(
         out.push_str(&format!("  Title: {}\n", terminal::line(title)));
     }
     let field_description = custom_fields.get("description");
-    if has_body {
-        out.push_str("  Description: (will overwrite)\n");
+    if let Some(effect) = body {
+        out.push_str(&format!("  Description: ({})\n", effect.label()));
     } else if let Some(value) = field_description {
         out.push_str(&format!(
             "  Description: ({})\n",
@@ -447,20 +443,22 @@ fn describe_jira_fields_write(
 /// Prints the dry run of a JIRA write that carries no document: the
 /// description, if one was given, and the fields the flags ask for.
 ///
-/// `adf` of `None` indicates the description will not be updated.
+/// `adf` of `None` indicates the description will not be updated. `compared`
+/// is what the write would do with `adf`, when the issue was read to find out.
 /// `assignee` / `reporter` of `None` indicate the field will not be updated;
 /// `Some("")` indicates it will be cleared. Fails when the description does
 /// not validate, as the write would.
 pub fn print_jira_fields_dry_run(
     key: &str,
     adf: Option<&AdfDocument>,
+    compared: Option<DescriptionEffect>,
     assignee: Option<&str>,
     reporter: Option<&str>,
     fields: FieldPreview<'_>,
 ) -> Result<()> {
     safe_print!(
         "{}",
-        describe_jira_fields_dry_run(key, adf.is_some(), assignee, reporter, fields)?
+        describe_jira_fields_dry_run(key, adf.is_some(), compared, assignee, reporter, fields)?
     );
     match adf {
         Some(adf) => print_adf_and_validation(adf, None),
@@ -472,12 +470,14 @@ pub fn print_jira_fields_dry_run(
 /// description body: the user fields, what happens to the description, and
 /// the field preview.
 ///
-/// A body (`has_body`) is shown in full after this text, so it gets no line
-/// here. Otherwise the description is overwritten when the fields set it
-/// (issue #201) and unchanged when they do not.
+/// A body (`has_body`) is shown in full after this text; it gets a line here
+/// only when it was `compared` with the issue's description. Without a body,
+/// the description is overwritten when the fields set it (issue #201) and
+/// unchanged when they do not.
 fn describe_jira_fields_dry_run(
     key: &str,
     has_body: bool,
+    compared: Option<DescriptionEffect>,
     assignee: Option<&str>,
     reporter: Option<&str>,
     fields: FieldPreview<'_>,
@@ -493,7 +493,11 @@ fn describe_jira_fields_dry_run(
             out.push_str(&format!("  {label}: {rendered}\n"));
         }
     }
-    if !has_body {
+    if has_body {
+        if let Some(effect) = compared {
+            out.push_str(&format!("  Description: ({})\n", effect.label()));
+        }
+    } else {
         match fields.description_effect() {
             Some(effect) => out.push_str(&format!("  Description: ({effect}, from --set-field)\n")),
             None => out.push_str("  Description: (unchanged)\n"),
@@ -1661,28 +1665,6 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    // ── run_write ──────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn run_write_force_with_title() {
-        let api = MockApi::jira_issue(None);
-        let adf = ValidatedAdfDocument::empty();
-
-        let result = run_write("PROJ-1", &adf, "My Title", true, &api).await;
-        assert!(result.is_ok());
-        assert!(api.was_update_called());
-    }
-
-    #[tokio::test]
-    async fn run_write_force_empty_title() {
-        let api = MockApi::jira_issue(None);
-        let adf = ValidatedAdfDocument::empty();
-
-        let result = run_write("PROJ-1", &adf, "", true, &api).await;
-        assert!(result.is_ok());
-        assert!(api.was_update_called());
-    }
-
     // ── print_create_dry_run ───────────────────────────────────────
 
     #[test]
@@ -2006,6 +1988,7 @@ mod tests {
             let result = print_jira_fields_dry_run(
                 "ACME-1",
                 body,
+                None,
                 assignee,
                 reporter,
                 FieldPreview::Resolved(&none),
@@ -2025,6 +2008,7 @@ mod tests {
             Some(&adf),
             None,
             None,
+            None,
             FieldPreview::Resolved(&BTreeMap::new()),
         )
         .unwrap_err();
@@ -2041,6 +2025,7 @@ mod tests {
         let text = describe_jira_fields_dry_run(
             "ACME-1",
             false,
+            None,
             None,
             None,
             FieldPreview::Resolved(&fields),
@@ -2066,6 +2051,7 @@ mod tests {
         let text = describe_jira_fields_dry_run(
             "ACME-1",
             false,
+            None,
             Some("abc123"),
             Some(""),
             FieldPreview::Resolved(&fields),
@@ -2088,6 +2074,7 @@ mod tests {
             let text = describe_jira_fields_dry_run(
                 "ACME-1",
                 false,
+                None,
                 None,
                 None,
                 FieldPreview::Unchecked {
@@ -2123,11 +2110,43 @@ mod tests {
     }
 
     #[test]
+    fn fields_dry_run_says_what_a_compared_body_does() {
+        for (compared, wanted) in [
+            (
+                Some(DescriptionEffect::Unchanged),
+                "Dry run for ACME-1:\n  Description: (unchanged)\n",
+            ),
+            (
+                Some(DescriptionEffect::Overwrite),
+                "Dry run for ACME-1:\n  Description: (will overwrite)\n",
+            ),
+            (
+                Some(DescriptionEffect::Clear),
+                "Dry run for ACME-1:\n  Description: (will clear)\n",
+            ),
+            // The issue was not read, so nothing is claimed.
+            (None, "Dry run for ACME-1:\n"),
+        ] {
+            let text = describe_jira_fields_dry_run(
+                "ACME-1",
+                true,
+                compared,
+                None,
+                None,
+                FieldPreview::Resolved(&BTreeMap::new()),
+            )
+            .unwrap();
+            assert_eq!(text, wanted);
+        }
+    }
+
+    #[test]
     fn fields_dry_run_reports_a_cleared_description() {
         let fields = BTreeMap::from([("description".to_string(), serde_json::Value::Null)]);
         let text = describe_jira_fields_dry_run(
             "ACME-1",
             false,
+            None,
             None,
             None,
             FieldPreview::Resolved(&fields),
@@ -2152,14 +2171,14 @@ mod tests {
                     .map(|(id, value)| ((*id).to_string(), (*value).clone()))
                     .collect()
             };
-        for (has_body, custom, wanted) in [
+        for (body, custom, wanted) in [
             (
-                false,
+                None,
                 fields(&[("description", &doc)]),
                 "About to update ACME-1:\n  Description: (will overwrite)\n",
             ),
             (
-                false,
+                None,
                 fields(&[
                     ("description", &serde_json::Value::Null),
                     ("customfield_10001", &flagged),
@@ -2167,38 +2186,35 @@ mod tests {
                 "About to update ACME-1:\n  Description: (will clear)\n  Custom fields: 1\n",
             ),
             (
-                false,
+                None,
                 fields(&[("customfield_10001", &flagged)]),
                 "About to update ACME-1:\n  Custom fields: 1\n",
             ),
             (
-                true,
+                Some(DescriptionEffect::Overwrite),
                 fields(&[]),
                 "About to update ACME-1:\n  Description: (will overwrite)\n",
             ),
+            (
+                Some(DescriptionEffect::Clear),
+                fields(&[]),
+                "About to update ACME-1:\n  Description: (will clear)\n",
+            ),
+            (
+                Some(DescriptionEffect::Unchanged),
+                fields(&[("customfield_10001", &flagged)]),
+                "About to update ACME-1:\n  Description: (unchanged)\n  Custom fields: 1\n",
+            ),
         ] {
             assert_eq!(
-                describe_jira_fields_write("ACME-1", "", has_body, &custom),
+                describe_jira_fields_write("ACME-1", "", body, &custom),
                 wanted
             );
         }
         assert_eq!(
-            describe_jira_fields_write("ACME-1", "New title", false, &BTreeMap::new()),
+            describe_jira_fields_write("ACME-1", "New title", None, &BTreeMap::new()),
             "About to update ACME-1:\n  Title: New title\n"
         );
-    }
-
-    #[test]
-    fn fields_dry_run_with_a_body_has_no_description_line() {
-        let text = describe_jira_fields_dry_run(
-            "ACME-1",
-            true,
-            None,
-            None,
-            FieldPreview::Resolved(&BTreeMap::new()),
-        )
-        .unwrap();
-        assert_eq!(text, "Dry run for ACME-1:\n");
     }
 
     #[tokio::test]

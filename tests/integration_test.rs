@@ -1428,7 +1428,13 @@ async fn a_declined_write_shows_the_change_without_control_characters() {
     )
     .unwrap();
     let adf = dir.path().join("body.json");
-    fs::write(&adf, r#"{"version":1,"type":"doc","content":[]}"#).unwrap();
+    // A body that differs from the issue's, which has none, so it is asked
+    // about.
+    fs::write(
+        &adf,
+        r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]}]}"#,
+    )
+    .unwrap();
     let page = dir.path().join("page.md");
     fs::write(
         &page,
