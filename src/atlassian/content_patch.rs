@@ -1159,9 +1159,18 @@ mod tests {
     #[test]
     fn a_section_read_is_refused_elsewhere() {
         let Fragment { content, read } = section_read("Install");
-        let Some(SectionRead::From(source)) = read else {
-            unreachable!("a section read with its frontmatter: {read:?}");
+        let source = SectionSource {
+            content_type: Some(ConfluenceContentType::Page),
+            instance: SITE.to_string(),
+            id: "12345".to_string(),
+            version: Some(3),
+            at: Some(ReadAt {
+                heading: "## Install".to_string(),
+                occurrence: None,
+                matching: 1,
+            }),
         };
+        assert_eq!(read, Some(SectionRead::From(source.clone())));
         let edit = replace_with("Install", content.clone());
         let refused = |source: &SectionSource, current: &ContentItem, edit: &PatchEdit| {
             let read = SectionRead::From(source.clone());
