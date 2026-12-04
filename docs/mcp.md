@@ -488,10 +488,12 @@ post's `confluence_history` and `confluence_compare` keep their header under
 `page`, with `content_type: blogpost` added.
 
 Given a blog post's `id` without `blog: true`, those tools fail with an error
-that says to pass `blog: true`, except `confluence_label_add` and
-`confluence_label_remove`, which send the same request for either and so work
-on a blog post's ID without it. Given a page's `id` with `blog: true`, they
-fail with an error that says to drop `blog: true`. Either costs one extra
+that says to pass `blog: true`, except the three label tools, which take either
+ID and say which it is in their result (`Added 1 label(s) to blog post 777.`).
+Given a page's `id` with `blog: true`, they fail with an error that says to drop
+`blog: true`, the label tools too. The label tools read the content's labels
+first, to tell what the `id` is, and refuse a folder or other content that is
+neither a page nor a blog post. Either costs one extra
 request, made only after Confluence answers the tool's request with a 404 or a
 400. When Confluence's answer to it does not say, the error offers the advice
 as a possibility.
@@ -539,7 +541,12 @@ reports. The result names the parent the page is under, and a dry run says where
 it will go, in `outcome`. `confluence_delete` names the page or folder the page
 was under when it moves it to the trash (not on Server or Data Center); pass
 that ID to `confluence_move` as `target_id` after a restore. Child pages that
-moved up when the page was deleted stay where they are.
+moved up when the page was deleted stay where they are. The `outcome` of a
+`confluence_delete` dry run says where the pages and folders under the page move
+up to (its parent, or the top level of the space), that they are not deleted, and
+that a restore would not move them back; the refusal without `confirm` says that
+they move up. A blog post, a purge of a trashed page, a draft and a delete under
+a Server or Data Center token have no such sentence.
 
 `confluence_publish` and `confluence_blog_publish` publish only a draft that has
 never been published. The unpublished changes of a published page or blog post
