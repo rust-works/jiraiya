@@ -1301,8 +1301,8 @@ needs Jira's global bulk change permission.
     status: COMPLETE
     progress_percent: 100
     total_issue_count: 3
-    processed_issue_ids: []
     invalid_or_inaccessible_issue_count: 0
+    processed_issue_ids: []
   ```
 - **`jira_bulk_watch`** and **`jira_bulk_unwatch`** add or remove the caller's
   watch on each issue. They send no email and need no `confirm`; their dry
@@ -1384,19 +1384,35 @@ warnings above still come in their own block after any of these.
 
 ### Response size cap
 
-Every tool except `jira_read`, `confluence_read`, `confluence_blog_read` and
-`atlassian_convert` caps its response: an oversized one is truncated on a UTF-8
-boundary, a `[output truncated]` marker is appended, and a second JSON payload,
-`{"truncated": true, "original_bytes": N, "limit_bytes": L}`, tells the caller
-what happened so it can narrow the query. The cap defaults to 100 KB and is set
-by `mcp.max_response_bytes` in `settings.json`; `0` disables it.
+Every tool caps its response, documents excepted (below): an oversized one is
+truncated on a UTF-8 boundary, a `[output truncated]` marker is appended, and a
+second JSON payload, `{"truncated": true, "original_bytes": N, "limit_bytes":
+L}`, tells the caller what happened so it can narrow the query. The cap
+defaults to 100 KB and is set by `mcp.max_response_bytes` in `settings.json`;
+`0` disables it. It applies to results, not to error messages.
 
-Those four return a document whole, since one cut short and written back would
-delete the rest of the issue or page. A rendered read (`rendered: true`, see
-[Rendered reads](#rendered-reads)) is never written back, so it is capped like
-the other tools. To keep a large document out of the
-assistant's context, use `jira_read_to_file` or `confluence_read_to_file` (with
-`overwrite: true` to refresh a file written earlier), and ask searches and listings for fewer results with `limit`.
+The cap never cuts the record of what some writes did, so an answer can be
+longer than the cap by that much:
+
+| Tool                                                                                                              | Always whole                                                                                  |
+|-------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------|
+| `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`          | what was done, such as the new ID or `Updated …`; the `warning:` lines before it can be cut   |
+| the same five `confluence_blog_*` tools                                                                           | as above                                                                                      |
+| `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch` | the report up to `progress.failed_issues`: `task_id`, any `failure` and `processed_issue_ids` |
+| `jira_filter_create`, `jira_filter_update`, `jira_filter_favourite`                                               | the filter's `id`                                                                             |
+| `jira_filter_delete`, `jira_filter_share_add`, `jira_filter_share_remove`, `jira_filter_share_default` (`scope`)  | the whole answer                                                                              |
+
+A dry run writes nothing, so its preview is capped like any other result.
+
+`jira_read`, `jira_read_many`, `confluence_read`, `confluence_blog_read`,
+`confluence_template_read` and `atlassian_convert` return a document whole,
+since one cut short and written back would delete the rest of the issue or page.
+A rendered read (`rendered: true`, see [Rendered reads](#rendered-reads)) is
+never written back, so it is capped like the other tools. To keep a large
+document out of the assistant's context, use `jira_read_to_file`,
+`confluence_read_to_file` or `confluence_blog_read_to_file` (with
+`overwrite: true` to refresh a file written earlier), and ask searches and
+listings for fewer results with `limit`.
 
 ## Troubleshooting
 
