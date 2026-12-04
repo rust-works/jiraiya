@@ -2172,7 +2172,9 @@ pub async fn add_labels_result(
 /// Removes labels from a Confluence page or blog post and returns a YAML
 /// confirmation.
 ///
-/// The confirmation names what the ID is (see
+/// The labels are read first, and only the names on the content are removed:
+/// `labels` lists those removed and `not_present` the others, for which
+/// nothing is sent. The confirmation names what the ID is (see
 /// [`ConfluenceApi::find_labels`]). A dry run needs no `confirm`: it reads the
 /// labels and says what would be removed.
 pub async fn remove_labels_result(
@@ -2195,67 +2197,95 @@ pub async fn remove_labels_result(
         return label_removal_preview(api, content_type, id, labels).await;
     }
 
-    // A bad name is refused before the ID is read.
-    label_names(labels)?;
-    let (content_type, _) = api
-        .find_labels(content_type, id, LABELS_MCP, Some("removed"))
-        .await?;
-    let removed = api.remove_labels_from(content_type, id, labels).await?;
-    TaskCall::current().record(format!(
-        "Removed {} from {content_type} {id}",
-        removed.join(", ")
-    ));
-
-    let result = MutationResult {
-        ok: true,
-        message: format!(
+    let (content_type, present, absent) = plan_label_removal(api, content_type, id, labels).await?;
+    let removed = api.remove_labels_from(content_type, id, &present).await?;
+    let mut message = if removed.is_empty() {
+        format!("Removed no labels from {content_type} {id}.")
+    } else {
+        TaskCall::current().record(format!(
+            "Removed {} from {content_type} {id}",
+            removed.join(", ")
+        ));
+        format!(
             "Removed {} label(s) from {content_type} {id}.",
             removed.len()
-        ),
-        id,
-        labels: &removed,
+        )
     };
-    to_yaml(&result)
+    if !absent.is_empty() {
+        message.push(' ');
+        message.push_str(&not_on_content(content_type, id, &absent));
+    }
+
+    to_yaml(&LabelRemovalResult {
+        mutation: MutationResult {
+            ok: true,
+            message,
+            id,
+            labels: &removed,
+        },
+        not_present: &absent,
+    })
+}
+
+/// YAML response of the `confluence_label_remove` tool.
+#[derive(Serialize)]
+struct LabelRemovalResult<'a> {
+    #[serde(flatten)]
+    mutation: MutationResult<'a>,
+    /// The names that were not on the content.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    not_present: &'a [String],
+}
+
+/// Reads the labels of content `id` for a removal of `labels`, and returns
+/// what the content is, the names on it and the names that are not. The call
+/// and its dry run both send requests only for the former: Confluence answers
+/// the removal of a label that is not there with a 404
+/// (rust-works/jiraiya#709).
+async fn plan_label_removal(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    labels: &[String],
+) -> Result<(ConfluenceContentType, Vec<String>, Vec<String>)> {
+    // A bad name is refused before the ID is read.
+    let names = label_names(labels)?;
+    let (content_type, on) = api
+        .label_removal_target(content_type, id, LABELS_MCP)
+        .await?;
+    let (present, absent) = partition_labels(names, &on);
+    Ok((content_type, present, absent))
+}
+
+/// The sentence naming the labels of a removal that are not on the content.
+fn not_on_content(content_type: ConfluenceContentType, id: &str, absent: &[String]) -> String {
+    format!("Not on {content_type} {id}: {}.", absent.join(", "))
 }
 
 /// The dry run of a label removal: which of `labels` are on the content and
-/// would be removed, and the requests the call sends, one for every name given,
-/// on the content or not.
-///
-/// Confluence answers the removal of a label that is not there with a 404, so
-/// the call reports a failure for such a name: the outcome says so, and when
-/// none of the names is on the content the dry run fails, as the call would.
+/// would be removed, with the request for each, and which are not. When none
+/// is there, it says that nothing would change.
 async fn label_removal_preview(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
     id: &str,
     labels: &[String],
 ) -> Result<String> {
-    // A bad name is refused before the ID is read.
-    let names = label_names(labels)?;
-    let (content_type, on) = api
-        .label_removal_target(content_type, id, LABELS_MCP)
-        .await?;
-    let mut paths = Vec::with_capacity(names.len());
-    for name in &names {
-        paths.push(request_path(&api.label_removal_url(id, name)?));
-    }
-    let (present, absent) = partition_labels(names, &on);
+    let (content_type, present, absent) = plan_label_removal(api, content_type, id, labels).await?;
     if present.is_empty() {
-        anyhow::bail!(
-            "Removing from {content_type} {id} would fail, removing nothing: it does not have \
-             label(s) {}",
+        return dry_run_no_change_yaml(format!(
+            "No labels would be removed from {content_type} {id}: it does not have label(s) {}.",
             absent.join(", ")
-        );
+        ));
+    }
+    let mut paths = Vec::with_capacity(present.len());
+    for name in &present {
+        paths.push(request_path(&api.label_removal_url(id, name)?));
     }
     let not_on = if absent.is_empty() {
         String::new()
     } else {
-        format!(
-            " Not on {content_type} {id}: {}. The call would remove the rest and then report a \
-             failure for these.",
-            absent.join(", ")
-        )
+        format!(" {}", not_on_content(content_type, id, &absent))
     };
     dry_run_deletes_yaml(
         format!(
@@ -2744,9 +2774,14 @@ pub async fn remove_watcher_result(
 }
 
 /// The YAML a restriction grant or revocation returns: `{status: ok}`, with
-/// `group: {id, name}` when a group was looked up.
-fn restriction_result(subject: &RestrictionSubject) -> Result<String> {
+/// `group: {id, name}` when a group was looked up. `unchanged`, saying why
+/// nothing was sent, adds `changed: false` and that `message`.
+fn restriction_result(subject: &RestrictionSubject, unchanged: Option<String>) -> Result<String> {
     let mut result = serde_json::json!({ "status": "ok" });
+    if let Some(message) = unchanged {
+        result["changed"] = false.into();
+        result["message"] = message.into();
+    }
     if let Some(group) = subject.group() {
         result["group"] = serde_json::json!({ "id": group.id, "name": group.name });
     }
@@ -2765,16 +2800,18 @@ pub async fn grant_restriction_result(
     let subject = api
         .grant_content_restriction(content_id, operation, account_id, group)
         .await?;
-    restriction_result(&subject)
+    restriction_result(&subject, None)
 }
 
 /// Revokes a user's or group's page restriction and returns YAML
 /// `{status: ok}` (with the group it resolved, for a group).
 ///
-/// Refuses without an explicit `confirm`. A dry run needs none: it reads
-/// whether the restriction is in place, and says what would be revoked. For
-/// one that is not in place it fails, as the call does: Confluence answers its
-/// removal with a 404.
+/// Whether the restriction is in place is read first. For one that is not,
+/// nothing is sent and the result says `changed: false`: Confluence answers its
+/// removal with a 404 (rust-works/jiraiya#709).
+///
+/// Refuses without an explicit `confirm`. A dry run needs none: it makes the
+/// same read, and says what would be revoked, or that nothing would be.
 pub async fn revoke_restriction_result(
     api: &ConfluenceApi,
     content_id: &str,
@@ -2789,17 +2826,22 @@ pub async fn revoke_restriction_result(
             "Refusing to revoke a restriction on page {content_id}: pass `confirm: true` to authorise this destructive operation."
         );
     }
+    let restriction = api
+        .resolve_restriction(content_id, operation, account_id, group)
+        .await?;
+    let who = restriction.subject.label();
+    if !api.restriction_in_place(content_id, &restriction).await? {
+        let none = format!("Page {content_id} has no {operation} restriction for {who}");
+        return if dry_run {
+            dry_run_no_change_yaml(format!("{none}; nothing would be revoked."))
+        } else {
+            restriction_result(
+                &restriction.subject,
+                Some(format!("{none}; nothing was revoked.")),
+            )
+        };
+    }
     if dry_run {
-        let restriction = api
-            .resolve_restriction(content_id, operation, account_id, group)
-            .await?;
-        let who = restriction.subject.label();
-        if !api.restriction_in_place(content_id, &restriction).await? {
-            anyhow::bail!(
-                "Revoking would fail, changing nothing: page {content_id} has no {operation} \
-                 restriction for {who}"
-            );
-        }
         return dry_run_outcome_yaml(
             format!(
                 "The {operation} restriction on page {content_id} from {who} would be revoked."
@@ -2809,10 +2851,8 @@ pub async fn revoke_restriction_result(
             None,
         );
     }
-    let subject = api
-        .revoke_content_restriction(content_id, operation, account_id, group)
-        .await?;
-    restriction_result(&subject)
+    api.revoke_restriction(&restriction).await?;
+    restriction_result(&restriction.subject, None)
 }
 
 /// Builds the YAML output for the `confluence_group_search` tool.
@@ -3533,13 +3573,15 @@ impl JiraiyaServer {
                        `operation` is `\"read\"` or `\"update\"`; supply exactly one of \
                        `account_id` or `group`. `group` is a group ID or name; a name is \
                        looked up, and must match exactly one group. Revoking can widen who \
-                       sees or edits the page: requires `confirm: true`. Returns YAML \
-                       `{status: ok}`, plus `group: {id, name}` for a group. Set \
-                       `dry_run: true` (no `confirm` needed) to read whether the restriction \
-                       is in place and return the request that would be sent (`outcome`, \
-                       method, path) without revoking anything; it fails, as the call \
-                       would, when the restriction is not in place. Mirrors \
-                       `jiraiya confluence restriction revoke` (and `--dry-run`).",
+                       sees or edits the page: requires `confirm: true`. Reads whether the \
+                       restriction is in place first. Returns YAML `{status: ok}`, plus \
+                       `group: {id, name}` for a group; when the restriction is not in place \
+                       nothing is sent, and the result adds `changed: false` and a `message`. \
+                       Set `dry_run: true` (no `confirm` needed) to make the same read and \
+                       return the request that would be sent (`outcome`, method, path), or \
+                       `changed: false` when the restriction is not in place, without \
+                       revoking anything. Mirrors `jiraiya confluence restriction revoke` \
+                       (and `--dry-run`).",
         annotations(
             title = "Revoke Confluence page restriction",
             read_only_hint = false,
@@ -4230,12 +4272,14 @@ impl JiraiyaServer {
         description = "Remove one or more labels from a Confluence page or blog post; \
                        `blog: true` says the `id` is a blog post's. Destructive \
                        operation: callers must explicitly pass `confirm: true` for the \
-                       removal to proceed; otherwise the tool refuses with an error. Set \
-                       `dry_run: true` (no `confirm` needed) to read the labels and return \
-                       what would be removed (`outcome`) and the requests, one for every name \
-                       given, without removing any. A name that is not on the content makes \
-                       the call report a failure: `outcome` says so, and the dry run fails \
-                       when none of them is there. Mirrors \
+                       removal to proceed; otherwise the tool refuses with an error. Reads \
+                       the labels first and removes only the names on the content; returns \
+                       YAML `{ok, message, id, labels, not_present}` (the names removed, and \
+                       those that were not there; an empty list is left out), and succeeds, \
+                       sending nothing, when none is there. Set `dry_run: true` (no \
+                       `confirm` needed) to read the labels and return what would be removed \
+                       (`outcome`) and a request for each name there, or `changed: false` \
+                       when none is, without removing any. Mirrors \
                        `jiraiya confluence label remove` (and `--dry-run`).",
         annotations(
             title = "Remove Confluence labels",
@@ -12359,16 +12403,11 @@ mod tests {
             yaml.contains("1 label(s) would be removed from page 12345: draft."),
             "{yaml}"
         );
-        assert!(
-            yaml.contains(
-                "Not on page 12345: stale. The call would remove the rest and then report a \
-                 failure for these."
-            ),
-            "{yaml}"
-        );
-        // The call sends one request for every name given.
-        assert_eq!(yaml.matches("method: DELETE").count(), 2, "{yaml}");
-        assert!(yaml.contains("draft"), "{yaml}");
+        assert!(yaml.contains("Not on page 12345: stale."), "{yaml}");
+        // The call sends a request only for the name that is there.
+        assert_eq!(yaml.matches("method: DELETE").count(), 1, "{yaml}");
+        assert!(yaml.contains("label?name=draft"), "{yaml}");
+        assert!(!yaml.contains("name=stale"), "{yaml}");
 
         let only = ["draft".to_string()];
         let yaml = remove_labels_result(&api, page, "12345", &only, false, true)
@@ -12377,14 +12416,13 @@ mod tests {
         assert!(!yaml.contains("Not on"), "{yaml}");
 
         let absent = ["stale".to_string()];
-        let err = remove_labels_result(&api, page, "12345", &absent, false, true)
+        let yaml = remove_labels_result(&api, page, "12345", &absent, false, true)
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap();
         assert_eq!(
-            err,
-            "Removing from page 12345 would fail, removing nothing: it does not have label(s) \
-             stale"
+            yaml,
+            "dry_run: true\noutcome: 'No labels would be removed from page 12345: it does not \
+             have label(s) stale.'\nchanged: false\n"
         );
 
         let bad = ["  ".to_string()];
@@ -12602,7 +12640,7 @@ mod tests {
             "{yaml}"
         );
 
-        let err = revoke_restriction_result(
+        let yaml = revoke_restriction_result(
             &api,
             "12345",
             "update",
@@ -12612,13 +12650,144 @@ mod tests {
             true,
         )
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.starts_with("Revoking would fail, changing nothing: page 12345 has no update"),
-            "{err}"
+        .unwrap();
+        assert_eq!(
+            yaml,
+            format!(
+                "dry_run: true\noutcome: Page 12345 has no update restriction for user \
+                 {DRY_RUN_ACCOUNT}; nothing would be revoked.\nchanged: false\n"
+            )
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// A confirmed revoke of a restriction that is not in place sends nothing
+    /// and succeeds, and one on a page that does not exist still fails
+    /// (rust-works/jiraiya#709).
+    #[tokio::test]
+    async fn a_confirmed_revoke_of_an_absent_restriction_sends_nothing() {
+        let server = wiremock::MockServer::start().await;
+        mount_devs_group(&server).await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/pages/12345",
+            serde_json::json!({
+                "id": "12345", "title": "Plan", "status": "current", "spaceId": "1",
+                "version": {"number": 1}
+            }),
+        )
+        .await;
+        let api = phase2d_mock_api(&server);
+
+        let yaml =
+            revoke_restriction_result(&api, "12345", "read", None, Some("devs"), true, false)
+                .await
+                .unwrap();
+        let result: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "status": "ok",
+                "changed": false,
+                "message": "Page 12345 has no read restriction for group devs (g-1); nothing \
+                            was revoked.",
+                "group": {"id": "g-1", "name": "devs"},
+            })
+        );
+
+        let err = revoke_restriction_result(
+            &api,
+            "404",
+            "read",
+            Some(DRY_RUN_ACCOUNT),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("so nothing was revoked"),
+            "{err:#}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// A read of the restriction that fails otherwise than with a 404 does not
+    /// say it is absent, so the call fails with nothing sent.
+    #[tokio::test]
+    async fn a_revoke_whose_read_fails_sends_nothing() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .mount(&server)
+            .await;
+        let api = phase2d_mock_api(&server);
+
+        let err = revoke_restriction_result(
+            &api,
+            "12345",
+            "read",
+            Some(DRY_RUN_ACCOUNT),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// A confirmed label removal sends a request only for the names that are
+    /// there, and succeeds when none is (rust-works/jiraiya#709).
+    #[tokio::test]
+    async fn a_confirmed_label_removal_skips_the_labels_that_are_not_there() {
+        let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft"]).await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/label",
+            ))
+            .and(wiremock::matchers::query_param("name", "Draft"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = phase2d_mock_api(&server);
+        let page = ConfluenceContentType::Page;
+        let parsed = |yaml: String| serde_norway::from_str::<serde_json::Value>(&yaml).unwrap();
+
+        // Confluence ignores a label's case.
+        let some = ["stale".to_string(), "Draft".to_string(), "old".to_string()];
+        let yaml = remove_labels_result(&api, page, "12345", &some, true, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            parsed(yaml),
+            serde_json::json!({
+                "ok": true,
+                "message": "Removed 1 label(s) from page 12345. Not on page 12345: stale, old.",
+                "id": "12345",
+                "labels": ["Draft"],
+                "not_present": ["stale", "old"],
+            })
+        );
+
+        let none = ["stale".to_string()];
+        let yaml = remove_labels_result(&api, page, "12345", &none, true, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            parsed(yaml),
+            serde_json::json!({
+                "ok": true,
+                "message": "Removed no labels from page 12345. Not on page 12345: stale.",
+                "id": "12345",
+                "not_present": ["stale"],
+            })
+        );
+        assert_eq!(crate::test_support::writes_sent(&server).await.len(), 1);
     }
 
     #[tokio::test]
@@ -15379,6 +15548,12 @@ mod tests {
         let _lock = env_lock();
         let srv = wiremock::MockServer::start().await;
         mount_devs_group(&srv).await;
+        crate::test_support::mount_delete_target(
+            &srv,
+            "/wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/g-1",
+            serde_json::json!({}),
+        )
+        .await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/g-1",

@@ -126,6 +126,7 @@ confluence-v1	POST	/wiki/rest/api/content/{id}/label	write:confluence-content	sp
 confluence-v1	DELETE	/wiki/rest/api/content/{id}/label	write:confluence-content	spec
 confluence-v1	POST	/wiki/rest/api/content/{id}/pagehierarchy/copy	write:confluence-content	spec
 confluence-v1	GET	/wiki/rest/api/content/{id}/restriction	read:confluence-content.all	spec
+confluence-v1	GET	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/byGroupId/{groupId}	read:confluence-content.all	spec
 confluence-v1	PUT	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/byGroupId/{groupId}	write:confluence-content	spec
 confluence-v1	DELETE	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/byGroupId/{groupId}	write:confluence-content	spec
 confluence-v1	GET	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/user	read:confluence-content.all	spec
