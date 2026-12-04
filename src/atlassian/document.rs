@@ -442,10 +442,9 @@ impl<'de> serde::de::DeserializeSeed<'de> for AsWritten<'_> {
             }
             _ => return serde::de::IgnoredAny::deserialize(deserializer).map(drop),
         };
-        if let Some(written) = deserialize_written(deserializer)? {
-            if written != read_as {
-                *self.0 = Y::String(written);
-            }
+        let written = deserialize_written(deserializer)?;
+        if let Some(written) = written.filter(|written| *written != read_as) {
+            *self.0 = Y::String(written);
         }
         Ok(())
     }
@@ -459,10 +458,8 @@ impl<'de> serde::de::Visitor<'de> for AsWritten<'_> {
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        if let serde_norway::Value::Sequence(items) = self.0 {
-            for item in items {
-                seq.next_element_seed(AsWritten(item))?;
-            }
+        for item in self.0.as_sequence_mut().into_iter().flatten() {
+            seq.next_element_seed(AsWritten(item))?;
         }
         Ok(())
     }
