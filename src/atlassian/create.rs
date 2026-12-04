@@ -2548,6 +2548,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_body_section_nothing_replaces_is_sent() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "customfield_30": {"name": "Criteria", "schema": {"type": "string",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textarea"}},
+            }),
+        )
+        .await;
+        let doc = "---\nproject: PROJ\nsummary: S\n---\n\nB\n\n---\n\
+                   <!-- field: Criteria (customfield_30) -->\n\nTheirs\n";
+        let create = resolve_jira_create(doc, None, None, None, Vec::new()).unwrap();
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert_eq!(
+            plan.fields["customfield_30"]["content"][0]["content"][0]["text"],
+            "Theirs"
+        );
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[tokio::test]
     async fn an_explicit_summary_replaces_a_summary_body_section_with_a_warning() {
         let server = wiremock::MockServer::start().await;
         crate::test_support::mount_create_screen(
