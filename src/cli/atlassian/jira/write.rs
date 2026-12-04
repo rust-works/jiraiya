@@ -12,7 +12,7 @@ use crate::atlassian::custom_fields::{
     parse_set_field, resolve_custom_fields,
 };
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::jira_hierarchy::check_explicit_parent;
+use crate::atlassian::jira_hierarchy::{check_explicit_parent, check_parent_input};
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
 use crate::atlassian::jira_write::{plan_document_fields, DescriptionEffect, JiraDocument};
 use crate::cli::atlassian::format::ContentFormat;
@@ -269,6 +269,7 @@ impl WriteCommand {
                 Ok(client) => self.explicit_fields(&client, scalars, &mut None).await?,
                 // The rest of the input can still be checked offline.
                 Err(err) => {
+                    check_parent_input(None, scalars)?;
                     safe_eprintln!(
                         "warning: the issue was not read ({err:#}); --set-field values were not \
                          validated"
@@ -312,6 +313,7 @@ impl WriteCommand {
                     {
                         anyhow::bail!(DESCRIPTION_TWICE);
                     }
+                    check_parent_input(document.frontmatter.parent.as_deref(), scalars)?;
                     safe_eprintln!(
                         "warning: the current issue was not read ({err:#}); showing the \
                          document's values rather than the changes"
@@ -1872,6 +1874,31 @@ mod tests {
             let requests = server.received_requests().await.unwrap();
             let paths: Vec<_> = requests.iter().map(|r| r.url.path()).collect();
             assert_eq!(paths, ["/rest/api/3/issue/PROJ-1/editmeta"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_offline_dry_run_refuses_a_parent_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://example.atlassian.net/browse/PROJ-2";
+        let file = dir.path().join("issue.md");
+        fs::write(
+            &file,
+            format!(
+                "---\ntype: jira\ninstance: https://example.atlassian.net\nkey: PROJ-1\n\
+                 summary: S\nparent: {url}\n---\n\nBody\n"
+            ),
+        )
+        .unwrap();
+        let mut document = cmd("PROJ-1");
+        document.file = Some(file.to_str().unwrap().to_string());
+        let mut fields_only = cmd("PROJ-1");
+        fields_only.no_content = true;
+        fields_only.set_fields = vec![format!("parent={url}")];
+        for mut c in [document, fields_only] {
+            c.dry_run = true;
+            let err = c.dispatch(no_credentials).await.unwrap_err();
+            assert!(err.to_string().contains("not a URL"), "{err}");
         }
     }
 
