@@ -103,8 +103,9 @@ pub fn body_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
 }
 
 /// The [`body_warnings`] for what will not be in the content as `doc` asks:
-/// all but those of a relative address Confluence stores as a full one, whose
-/// link still goes where it did.
+/// all but those of a relative address Confluence stores as a full one that
+/// goes where it did. One that names another host (`//example.com/spaces/…`),
+/// or a space with a query, does not.
 pub fn body_losses(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     let mut warnings = find_link_warnings(doc, write, false);
     warnings.extend(cell_mark_warnings(doc));
@@ -227,7 +228,8 @@ fn marked_cells<'a>(nodes: &'a [AdfNode], mark: &str, found: &mut Vec<&'a AdfNod
     }
 }
 
-/// The start of the text of `cell`, trimmed, or nothing when it has none.
+/// The start of the text of `cell`, with each run of whitespace made one
+/// space, or nothing when it has none.
 fn cell_text(cell: &AdfNode) -> String {
     fn collect(node: &AdfNode, out: &mut String) {
         if let Some(text) = &node.text {
@@ -236,13 +238,17 @@ fn cell_text(cell: &AdfNode) -> String {
         for child in node.content.iter().flatten() {
             collect(child, out);
         }
+        // Blocks and lines are apart.
+        if node.content.is_some() || node.node_type == "hardBreak" {
+            out.push(' ');
+        }
     }
     let mut text = String::new();
     collect(cell, &mut text);
-    let text = text.trim();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match text.char_indices().nth(CONTEXT_CHARS) {
         Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_string(),
+        None => text,
     }
 }
 
@@ -612,6 +618,18 @@ fn site_target(href: &str) -> Option<SiteTarget> {
     }
 }
 
+/// Whether the full address Confluence stores for `href`, which names
+/// `target`, leaves out part of where `href` points: the host of an address
+/// that starts `//`, or the query (with any fragment) of a space's.
+fn site_address_loses(href: &str, target: SiteTarget) -> bool {
+    let query = href
+        .split('#')
+        .next()
+        .and_then(|address| address.split_once('?'));
+    href.starts_with("//")
+        || (target == SiteTarget::Space && query.is_some_and(|(_, q)| !q.is_empty()))
+}
+
 /// Whether `text` is a number: one or more ASCII digits.
 fn is_number(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
@@ -950,8 +968,10 @@ impl Found {
     fn close(&mut self, run: Option<(&str, String)>) {
         let Some((href, text)) = run else { return };
         if let Some(change) = href_change(href, self.write) {
-            if !self.site_addresses && matches!(change, HrefChange::SiteAddress(_)) {
-                return;
+            if let HrefChange::SiteAddress(target) = change {
+                if !self.site_addresses && !site_address_loses(href, target) {
+                    return;
+                }
             }
             let text = if text.trim().is_empty() {
                 "a link".to_string()
@@ -991,13 +1011,13 @@ fn change_warning(change: &HrefChange, text: &str, href: &str) -> String {
         HrefChange::CommentAddress => format!(
             "Confluence will replace the address of {text} with the comment's own address, so \
              it will not point to the fragment: a comment keeps no link to a bare fragment; \
-             write the page's address before the `#`, such as \
-             `/wiki/spaces/SPACE/pages/123{}` ({href:?})",
+             write the page's full address before the `#`, such as \
+             `https://example.atlassian.net/wiki/spaces/SPACE/pages/123{}` ({href:?})",
             href.escape_debug()
         ),
         HrefChange::SiteAddress(target) => {
             let (named, stored) = match target {
-                SiteTarget::Space => ("space", "without `/overview` or a query"),
+                SiteTarget::Space => ("space", "without `/overview`, a query or a fragment"),
                 SiteTarget::Page => (
                     "page",
                     "under the key of its own space, with nothing after the ID but a fragment",
@@ -1007,10 +1027,15 @@ fn change_warning(change: &HrefChange, text: &str, href: &str) -> String {
                     "under its own space key and date, with nothing after the ID but a fragment",
                 ),
             };
+            let host = if href.starts_with("//") {
+                ", in place of the host it names"
+            } else {
+                ""
+            };
             format!(
                 "Confluence will store the address of {text} as the full address of the \
-                 {named} it names, {stored}, if the site has that {named}, so it will not read \
-                 back as written ({href:?})"
+                 {named} it names{host}, {stored}, if the site has that {named}, so it will not \
+                 read back as written ({href:?})"
             )
         }
     }
@@ -1148,8 +1173,8 @@ mod tests {
             (
                 "/wiki/spaces/ENG/overview",
                 "Confluence will store the address of the link \"docs\" as the full address of \
-                 the space it names, without `/overview` or a query, if the site has that space, \
-                 so it will not read back as written (\"/wiki/spaces/ENG/overview\")",
+                 the space it names, without `/overview`, a query or a fragment, if the site has that \
+                 space, so it will not read back as written (\"/wiki/spaces/ENG/overview\")",
             ),
             (
                 "/wiki/spaces/ENG/pages/123",
@@ -1188,6 +1213,27 @@ mod tests {
         assert_eq!(
             body_losses(&doc, LinkWrite::Update),
             [all[0].clone(), all[2].clone(), all[3].clone()]
+        );
+    }
+
+    #[test]
+    fn a_site_address_that_would_go_elsewhere_is_a_loss() {
+        for (href, lost) in [
+            ("//example.com/wiki/spaces/ENG/pages/123", true),
+            ("/wiki/spaces/ENG/overview?x=1", true),
+            ("/wiki/spaces/ENG/overview?x=1#top", true),
+            ("/wiki/spaces/ENG/overview?", false),
+            ("/wiki/spaces/ENG/overview", false),
+            ("/wiki/spaces/ENG/pages/123/Title?#top", false),
+            ("/wiki/spaces/ENG/blog/123", false),
+        ] {
+            let losses = body_losses(&linked(href), LinkWrite::Update);
+            assert_eq!(!losses.is_empty(), lost, "{href:?}: {losses:?}");
+        }
+        let warnings = link_warnings(&linked("//example.com/spaces/ENG"), LinkWrite::Update);
+        assert!(
+            warnings[0].contains("the space it names, in place of the host it names, without"),
+            "{warnings:?}"
         );
     }
 
@@ -1252,6 +1298,19 @@ mod tests {
     }
 
     #[test]
+    fn a_cell_is_quoted_with_its_blocks_and_lines_apart() {
+        let doc = markdown_to_adf(
+            "::::table\n:::tr\n:::td{border-size=1}\nTotal\\\nof\n\n42\n:::\n:::\n::::\n",
+        )
+        .unwrap();
+        let warnings = cell_mark_warnings(&doc);
+        assert!(
+            warnings[0].contains("(holding \"Total of 42\")"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
     fn a_bare_fragment_on_a_create_has_the_reasons_of_a_relative_address() {
         for (href, reason) in [
             ("#a b", "`%20`"),
@@ -1313,8 +1372,8 @@ mod tests {
             [
                 "Confluence will replace the address of the link \"docs\" with the comment's \
                  own address, so it will not point to the fragment: a comment keeps no link to a \
-                 bare fragment; write the page's address before the `#`, such as \
-                 `/wiki/spaces/SPACE/pages/123#top` (\"#top\")"
+                 bare fragment; write the page's full address before the `#`, such as \
+                 `https://example.atlassian.net/wiki/spaces/SPACE/pages/123#top` (\"#top\")"
             ]
         );
         assert!(link_warnings(&doc, LinkWrite::Create).is_empty());
@@ -1322,7 +1381,8 @@ mod tests {
 
         let warnings = link_warnings(&linked("#a\tb"), LinkWrite::Comment);
         assert!(
-            warnings[0].contains("`/wiki/spaces/SPACE/pages/123#a\\tb`"),
+            warnings[0]
+                .contains("`https://example.atlassian.net/wiki/spaces/SPACE/pages/123#a\\tb`"),
             "{warnings:?}"
         );
     }
