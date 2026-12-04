@@ -436,8 +436,9 @@ fn is_project_key(s: &str) -> bool {
 /// `/plugins/servlet/project-config/KEY`, `/browse/KEY`, or `?projectKey=KEY`
 /// on a `.jspa` URL.
 ///
-/// An issue's URL is not taken for its project's: a moved issue's old address
-/// would name the project it left.
+/// A `/browse/PROJ-1` URL, which names an issue alone, is not taken for a
+/// project's: a moved issue's old key would name the project it left. A URL
+/// with the project in its path names that project, whatever it shows there.
 fn project_key(url: &Url) -> Result<String, Unfound> {
     let segments = segments(url);
     // A Confluence URL, where `projects` may be a space's key or a title.

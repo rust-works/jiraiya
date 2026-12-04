@@ -134,7 +134,7 @@ pub struct UserAssignableCommand {
     /// comma-separated keys list the users who can be assigned issues in
     /// those projects.
     /// Each may be a project URL.
-    #[arg(long, value_name = "KEY", value_delimiter = ',', value_parser = pasted_url::project_key)]
+    #[arg(long, value_name = "KEY", value_parser = pasted_url::project_keys)]
     pub project: Vec<String>,
 
     /// Search text, matched like `jira user search`'s. Without it, every
@@ -162,7 +162,13 @@ impl UserAssignableCommand {
     fn scope(&self) -> AssignableScope {
         match &self.issue {
             Some(key) => AssignableScope::Issue(key.clone()),
-            None => AssignableScope::Projects(self.project.clone()),
+            None => AssignableScope::Projects(
+                self.project
+                    .iter()
+                    .flat_map(|keys| keys.split(','))
+                    .map(str::to_string)
+                    .collect(),
+            ),
         }
     }
 
