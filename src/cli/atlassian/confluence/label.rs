@@ -5,7 +5,9 @@ use clap::{Parser, Subcommand};
 
 use std::io::{self, BufRead, Write};
 
-use crate::atlassian::confluence_api::{label_names, partition_labels, ConfluenceApi, LABELS_CLI};
+use crate::atlassian::confluence_api::{
+    label_names, partition_labels, ConfluenceApi, ContentLabelsAdded, LABELS_CLI,
+};
 use crate::atlassian::confluence_types::{ConfluenceContentType, ConfluenceLabel};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
@@ -132,20 +134,37 @@ async fn run_add(
     id: &str,
     labels: &[String],
 ) -> Result<()> {
-    let (content_type, added) = api
+    let (content_type, labels) = api
         .add_labels_to(content_type, id, labels, LABELS_CLI)
         .await?;
-    safe_println!("{}", add_confirmation(&added, content_type, id));
+    safe_println!("{}", add_confirmation(&labels, content_type, id));
     Ok(())
 }
 
-/// The confirmation printed after adding labels.
-fn add_confirmation(added: &[String], content_type: ConfluenceContentType, id: &str) -> String {
-    format!(
-        "Added {} label(s) to {content_type} {id}: {}.",
-        added.len(),
-        added.join(", ")
-    )
+/// The confirmation printed after adding labels: those added, then on a line
+/// of their own those the content already had.
+fn add_confirmation(
+    labels: &ContentLabelsAdded,
+    content_type: ConfluenceContentType,
+    id: &str,
+) -> String {
+    let added = &labels.added;
+    let mut text = if added.is_empty() {
+        format!("Added no labels to {content_type} {id}.")
+    } else {
+        format!(
+            "Added {} label(s) to {content_type} {id}: {}.",
+            added.len(),
+            added.join(", ")
+        )
+    };
+    if !labels.already_present.is_empty() {
+        text.push_str(&format!(
+            "\nAlready on {content_type} {id}: {}.",
+            labels.already_present.join(", ")
+        ));
+    }
+    text
 }
 
 /// Removes labels from a Confluence page or blog post.
@@ -382,11 +401,38 @@ mod tests {
 
     // ── print confirmations ───────────────────────────────────────
 
+    /// What an add of `added` did, to content that already had `present`.
+    fn labels_added(added: &[&str], present: &[&str]) -> ContentLabelsAdded {
+        let names = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        ContentLabelsAdded {
+            added: names(added),
+            already_present: names(present),
+        }
+    }
+
     #[test]
     fn print_add_confirmation_single() {
         assert_eq!(
-            add_confirmation(&["draft".to_string()], ConfluenceContentType::Page, "12345"),
+            add_confirmation(
+                &labels_added(&["draft"], &[]),
+                ConfluenceContentType::Page,
+                "12345"
+            ),
             "Added 1 label(s) to page 12345: draft."
+        );
+    }
+
+    /// rust-works/jiraiya#508: a label already there is not counted as added.
+    #[test]
+    fn print_add_confirmation_names_what_was_already_there() {
+        let page = ConfluenceContentType::Page;
+        assert_eq!(
+            add_confirmation(&labels_added(&["b"], &["a"]), page, "12345"),
+            "Added 1 label(s) to page 12345: b.\nAlready on page 12345: a."
+        );
+        assert_eq!(
+            add_confirmation(&labels_added(&[], &["a", "c"]), page, "12345"),
+            "Added no labels to page 12345.\nAlready on page 12345: a, c."
         );
     }
 
@@ -394,7 +440,7 @@ mod tests {
     fn print_add_confirmation_multiple() {
         assert_eq!(
             add_confirmation(
-                &["a".to_string(), "b".to_string()],
+                &labels_added(&["a", "b"], &[]),
                 ConfluenceContentType::BlogPost,
                 "12345"
             ),

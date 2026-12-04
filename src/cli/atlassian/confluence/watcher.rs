@@ -12,7 +12,6 @@ use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::WatchTarget;
-use crate::atlassian::delete_target::capitalised;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -53,6 +52,22 @@ impl WatcherCommand {
     }
 }
 
+/// The user a sentence is about, to start it with: `You`, or the account ID
+/// exactly as it was given.
+fn sentence_subject(account_id: Option<&str>) -> &str {
+    account_id.unwrap_or("You")
+}
+
+/// What `watcher status` prints.
+fn status_line(account_id: Option<&str>, watching: bool, target: WatchTarget<'_>) -> String {
+    format!(
+        "{} {} {}watching {target}.",
+        sentence_subject(account_id),
+        if account_id.is_some() { "is" } else { "are" },
+        if watching { "" } else { "not " }
+    )
+}
+
 /// Shared arguments for the watcher subcommands: what is watched, and by whom.
 #[derive(Parser)]
 #[command(group(ArgGroup::new("target").required(true).args(["id", "space", "label"])))]
@@ -90,14 +105,9 @@ impl WatchArgs {
         let api = ConfluenceApi::new(client);
         let target = self.target()?;
         let status = api.watch_status(target, self.account_id.as_deref()).await?;
-        let who = self.account_id.as_deref().unwrap_or("you");
         safe_println!(
-            "{who} {} watching {target}.",
-            if status.watching {
-                "are/is"
-            } else {
-                "are/is NOT"
-            },
+            "{}",
+            status_line(self.account_id.as_deref(), status.watching, target)
         );
         Ok(())
     }
@@ -163,7 +173,7 @@ impl RemoveWatcherCommand {
                 safe_writeln!(
                     writer,
                     "{} {verb} not watching {target}; nothing {}.",
-                    capitalised(who),
+                    sentence_subject(account_id),
                     if self.dry_run {
                         "would be removed"
                     } else {
@@ -479,6 +489,21 @@ mod tests {
             ))
             .respond_with(wiremock::ResponseTemplate::new(200))
             .expect(1)
+    }
+
+    /// rust-works/jiraiya#508: the line names one subject and its verb, and
+    /// an account ID keeps the case it was given in.
+    #[test]
+    fn a_status_line_agrees_with_its_subject() {
+        let page = || WatchTarget::from_parts(Some("12345"), None, None).unwrap();
+        for (account_id, watching, line) in [
+            (None, true, "You are watching page 12345."),
+            (None, false, "You are not watching page 12345."),
+            (Some("abc123"), true, "abc123 is watching page 12345."),
+            (Some("abc123"), false, "abc123 is not watching page 12345."),
+        ] {
+            assert_eq!(status_line(account_id, watching, page()), line);
+        }
     }
 
     #[tokio::test]

@@ -927,10 +927,11 @@ mod tests {
             .unwrap();
         assert!(text(&result).contains("Release notes"));
         let sent = received(&server).await;
+        // No space is resolved by key; the post's space is read for its key.
+        assert!(!sent.iter().any(|(r, _)| r.contains("keys=")), "{sent:?}");
         assert!(
-            !sent
-                .iter()
-                .any(|(r, _)| r.starts_with("GET /wiki/api/v2/spaces")),
+            sent.iter()
+                .any(|(r, _)| r == "GET /wiki/api/v2/spaces?limit=1&ids=98765"),
             "{sent:?}"
         );
     }
@@ -1483,7 +1484,10 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(text(&result), "Deleted blog post 777");
+        assert_eq!(
+            text(&result),
+            "Moved blog post 777 to the trash, then purged it (deleted permanently)"
+        );
         let sent: Vec<String> = received(&server)
             .await
             .into_iter()
@@ -2227,7 +2231,7 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(texts(&deleted), ["Deleted blog post 777"]);
+        assert_eq!(texts(&deleted), ["Moved blog post 777 to the trash"]);
     }
 
     #[tokio::test]

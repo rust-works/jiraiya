@@ -4,7 +4,7 @@
 //! Pages are fetched with ADF body format and updated with version
 //! number increments for optimistic locking.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -1135,6 +1135,21 @@ impl ContentRemoval {
             Self::TrashThenPurge => &[None, Some("purge=true")],
             Self::Purge => &[Some("purge=true")],
             Self::Discard => &[Some("draft=true")],
+        }
+    }
+
+    /// What a sent removal of `what`, such as `page 123`, is reported as,
+    /// with `place` (such as ` on https://…`) naming where. It says whether
+    /// the content went to the trash, and so can be restored
+    /// (rust-works/jiraiya#508).
+    pub(crate) fn done(self, what: &str, place: &str) -> String {
+        match self {
+            Self::Trash => format!("Moved {what} to the trash{place}"),
+            Self::TrashThenPurge => {
+                format!("Moved {what} to the trash{place}, then purged it (deleted permanently)")
+            }
+            Self::Purge => format!("Purged {what} from the trash{place} (deleted permanently)"),
+            Self::Discard => format!("Discarded {what}{place}"),
         }
     }
 
@@ -2571,9 +2586,11 @@ impl ConfluenceApi {
     /// [`Self::list_blog_posts`] in the space with key `space_key`, or across
     /// the site.
     ///
-    /// On Confluence Cloud it resolves the key to a space ID first. On Server
-    /// and Data Center it lists by key, the server's order, with no sort, and
-    /// the cursor is the offset of the next response.
+    /// On Confluence Cloud it resolves the key to a space ID first, and reads
+    /// the posts' spaces afterwards for [`BlogPostSummary::space_key`], which
+    /// stays empty when they cannot be read. On Server and Data Center it
+    /// lists by key, the server's order, with no sort, and the cursor is the
+    /// offset of the next response.
     pub async fn list_blog_posts_by_key(
         &self,
         space_key: Option<&str>,
@@ -2591,8 +2608,49 @@ impl ConfluenceApi {
             Some(key) => Some(self.resolve_space_id(key).await?),
             None => None,
         };
-        self.list_blog_posts(space_id.as_deref(), status, sort, cursor, limit)
-            .await
+        let mut page = self
+            .list_blog_posts(space_id.as_deref(), status, sort, cursor, limit)
+            .await?;
+        self.name_blog_post_spaces(&mut page.results).await;
+        Ok(page)
+    }
+
+    /// Fills in each blog post's space key from its space ID, on Cloud, whose
+    /// blog post listing gives the ID alone. The listing is already read, so a
+    /// failure here only leaves keys out.
+    async fn name_blog_post_spaces(&self, posts: &mut [BlogPostSummary]) {
+        let ids: BTreeSet<&str> = posts
+            .iter()
+            .filter_map(|post| post.space_id.as_deref())
+            .collect();
+        let ids: Vec<&str> = ids.into_iter().collect();
+        let mut keys = HashMap::new();
+        for some in ids.chunks(MAX_PAGE_LIMIT as usize) {
+            let url = format!(
+                "{}/wiki/api/v2/spaces?limit={}&ids={}",
+                self.client.instance_url(),
+                some.len(),
+                query_list(some.iter().copied())
+            );
+            match self
+                .drain_listing::<ConfluenceSpaceEntry>(url, "Confluence spaces")
+                .await
+            {
+                Ok(spaces) => keys.extend(
+                    spaces
+                        .into_iter()
+                        .filter_map(|space| Some((space.id, space.key?))),
+                ),
+                Err(err) => debug!("Could not read the spaces of the blog posts: {err:#}"),
+            }
+        }
+        for post in posts {
+            post.space_key = post
+                .space_id
+                .as_deref()
+                .and_then(|id| keys.get(id))
+                .cloned();
+        }
     }
 
     /// Lists blog posts, in one space or across the site (one response at a
@@ -5533,8 +5591,9 @@ impl ConfluenceApi {
     }
 
     /// Adds labels to content `id`, which a label command was given as
-    /// `asked` content, and returns what it is with the names added, as
-    /// Confluence stores them.
+    /// `asked` content, and returns what it is with the names added and the
+    /// names it already had, as Confluence stores them. Every name is sent,
+    /// so one removed after the read is put back.
     ///
     /// The names are checked as [`Self::add_labels`] checks them, before the
     /// ID is read. Content that is neither a page nor a blog post is refused,
@@ -5546,10 +5605,11 @@ impl ConfluenceApi {
         id: &str,
         labels: &[String],
         hint: ContentTypeHint,
-    ) -> Result<(ConfluenceContentType, Vec<String>)> {
+    ) -> Result<(ConfluenceContentType, ContentLabelsAdded)> {
         check_labels_can_be_added(&label_names(labels)?)?;
-        let (found, _) = self.find_labels(asked, id, hint, None).await?;
-        Ok((found, self.add_labels(id, labels).await?))
+        let (found, on) = self.find_labels(asked, id, hint, None).await?;
+        let sent = self.add_labels(id, labels).await?;
+        Ok((found, ContentLabelsAdded::of(sent, &on)))
     }
 
     /// Adds one or more labels to a Confluence page.
@@ -7307,6 +7367,33 @@ fn listed_or_none(items: &[String], separator: &str) -> String {
         "none".to_string()
     } else {
         items.join(separator)
+    }
+}
+
+/// What adding labels to a page or blog post did
+/// ([`ConfluenceApi::add_labels_to`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentLabelsAdded {
+    /// The labels that were added.
+    pub added: Vec<String>,
+    /// The labels it already had.
+    pub already_present: Vec<String>,
+}
+
+impl ContentLabelsAdded {
+    /// Splits `sent`, the names of a request, by the labels `on` the content
+    /// before it. Only a `global` label is one the request would add: a
+    /// personal or team label of the same name is another label.
+    fn of(sent: Vec<String>, on: &[ConfluenceLabel]) -> Self {
+        let (already_present, added) = sent.into_iter().partition(|name| {
+            let name = name.to_lowercase();
+            on.iter()
+                .any(|label| label.prefix == "global" && label.name.to_lowercase() == name)
+        });
+        Self {
+            added,
+            already_present,
+        }
     }
 }
 
@@ -21431,6 +21518,70 @@ mod tests {
             err.to_string().starts_with("Blog post 999 not found"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn listed_blog_posts_are_given_the_keys_of_their_spaces() {
+        let (server, api) = setup_blog_mock().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        {"id": "1", "title": "A", "spaceId": "20"},
+                        {"id": "2", "title": "B", "spaceId": "10"},
+                        {"id": "3", "title": "C", "spaceId": "20"},
+                        {"id": "4", "title": "D"}
+                    ]
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param("ids", "10,20"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "20", "key": "ENG"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let posts = api
+            .list_blog_posts_by_key(None, None, None, None, 25)
+            .await
+            .unwrap();
+        let keys: Vec<Option<&str>> = posts
+            .results
+            .iter()
+            .map(|post| post.space_key.as_deref())
+            .collect();
+        // The space that was not returned, and the post with no space, have none.
+        assert_eq!(keys, [Some("ENG"), None, Some("ENG"), None]);
+    }
+
+    #[tokio::test]
+    async fn blog_posts_are_listed_when_their_spaces_cannot_be_read() {
+        let (server, api) = setup_blog_mock().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results": [{"id": "1", "title": "A", "spaceId": "20"}]}),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .respond_with(wiremock::ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let posts = api
+            .list_blog_posts_by_key(None, None, None, None, 25)
+            .await
+            .unwrap();
+        assert_eq!(posts.results[0].space_id.as_deref(), Some("20"));
+        assert_eq!(posts.results[0].space_key, None);
     }
 
     #[tokio::test]
