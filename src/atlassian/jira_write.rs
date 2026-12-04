@@ -4503,4 +4503,26 @@ mod tests {
             assert_eq!(plan.warnings, expected);
         }
     }
+
+    #[tokio::test]
+    async fn a_section_with_an_id_the_issue_lacks_is_found_by_its_name() {
+        // As a section copied from another issue can be: `customfield_99` is
+        // no field of this one.
+        let body = "Body\n\n---\n<!-- field: Notes (customfield_99) -->\n\nNew notes\n";
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let alone = document("summary: Old summary\n", body);
+        let planned = plan(&server, &alone).await.unwrap();
+        assert_eq!(planned.fields["customfield_3"], adf("New notes"));
+
+        let twice = document(
+            "summary: Old summary\ncustom_fields:\n  customfield_3: Other\n",
+            body,
+        );
+        assert_eq!(
+            plan(&server, &twice).await.unwrap_err().to_string(),
+            "`customfield_3` and the body section `Notes` both set field 'Notes' \
+             (customfield_3); give it only once"
+        );
+    }
 }
