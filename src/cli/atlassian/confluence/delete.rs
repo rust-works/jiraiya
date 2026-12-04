@@ -140,7 +140,7 @@ impl DeleteCommand {
         let (removal, parent) = match &asked {
             Some(asked) => (
                 asked.removal,
-                recheck_removal(api, content_type, &self.id, asked).await?,
+                recheck_removal(api, content_type, asked).await?,
             ),
             None => {
                 let planned = api
@@ -963,6 +963,28 @@ mod tests {
             result.unwrap();
             assert_eq!(sent, [Some("draft=true".to_string())]);
             assert_eq!(body_reads, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discard_needs_neither_the_space_nor_a_body_it_can_parse() {
+        let draft = |body: &str| {
+            serde_json::json!({
+                "id": "777", "title": "Notes", "status": "draft", "spaceId": "refused",
+                "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": body}}
+            })
+        };
+        for (then, discarded) in [("not JSON", true), ("not JSON either", false)] {
+            let (result, sent, _) = delete_changed_while_asked(
+                ConfluenceContentType::Page,
+                (false, true),
+                draft("not JSON"),
+                draft(then),
+            )
+            .await;
+            assert_eq!(result.is_ok(), discarded, "{then}: {result:?}");
+            assert_eq!(sent.len(), usize::from(discarded), "{then}");
         }
     }
 

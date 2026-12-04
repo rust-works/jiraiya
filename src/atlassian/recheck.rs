@@ -26,7 +26,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::{same_document, same_draft_body};
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::{
-    ensure_discardable, ConfluenceApi, ContentRemoval, RemovalSubject,
+    ensure_discardable, ConfluenceApi, ContentRemoval, HeldContent, RemovalSubject,
 };
 use crate::atlassian::confluence_types::{
     ConfluenceContentType, ContentParent, PageStatus, PageUpdate, VersionRestore,
@@ -151,7 +151,8 @@ fn check_draft_as_read(
         .into());
     }
     let title = replaced.title && current.title != read.title;
-    let body = replaced.body && !same_draft_bodies(read, current);
+    let body =
+        replaced.body && !same_draft_bodies(read.body_adf.as_ref(), current.body_adf.as_ref(), id);
     if let Some(changed) = what_changed(title.then_some(current.title.as_str()), body) {
         return Err(DraftMovedOn(format!(
             "Refusing to write draft {noun} {id}: {changed} changed since the write was planned, \
@@ -164,21 +165,27 @@ fn check_draft_as_read(
     Ok(())
 }
 
-/// Whether the draft `read` and `current`, the same draft read again, have
-/// the same body, as `same_draft_body` compares them. No body and an empty one
-/// are the same.
-fn same_draft_bodies(read: &ContentItem, current: &ContentItem) -> bool {
+/// Whether draft `id` has the same body as `read` and as `current`, read
+/// again, as `same_draft_body` compares them. No body and an empty one are the
+/// same.
+fn same_draft_bodies(read: Option<&Value>, current: Option<&Value>, id: &str) -> bool {
     let empty = json!({"version": 1, "type": "doc", "content": []});
-    let or_empty = |body: &'_ Option<Value>| {
-        body.clone()
-            .filter(|body| !body.is_null())
-            .unwrap_or_else(|| empty.clone())
+    let or_empty = |body: Option<&Value>| {
+        body.filter(|body| !body.is_null())
+            .unwrap_or(&empty)
+            .clone()
     };
-    same_draft_body(
-        &or_empty(&read.body_adf),
-        &or_empty(&current.body_adf),
-        &read.id,
-    )
+    same_draft_body(&or_empty(read), &or_empty(current), id)
+}
+
+/// [`same_draft_bodies`] of two bodies as Confluence holds them, strings of
+/// JSON. Where either is not JSON, they are compared as text.
+fn same_held_bodies(read: Option<&str>, current: Option<&str>, id: &str) -> bool {
+    let parsed = |body: Option<&str>| body.map(serde_json::from_str::<Value>).transpose();
+    match (parsed(read), parsed(current)) {
+        (Ok(read), Ok(current)) => same_draft_bodies(read.as_ref(), current.as_ref(), id),
+        _ => read == current,
+    }
 }
 
 /// Which of a title, now `title` if it changed, and a body changed, as the
@@ -302,8 +309,9 @@ pub struct AskedRemoval {
     /// The title the question names.
     pub title: String,
     version: Option<u32>,
+    id: String,
     /// A draft to be discarded, read with its body.
-    draft: Option<ContentItem>,
+    draft: Option<HeldContent>,
 }
 
 /// Reads what a question about `removal` of page or blog post `id`, read as
@@ -319,19 +327,20 @@ pub async fn read_asked_removal(
     subject: &RemovalSubject,
 ) -> Result<AskedRemoval> {
     let draft = match removal {
-        ContentRemoval::Discard => Some(api.content(content_type).get_content(id).await?),
+        ContentRemoval::Discard => Some(api.held_content(content_type, id).await?),
         _ => None,
     };
     Ok(AskedRemoval {
         removal,
         title: draft.as_ref().map_or(&subject.title, |d| &d.title).clone(),
         version: subject.version,
+        id: id.to_string(),
         draft,
     })
 }
 
-/// Checks `asked`, a delete of page or blog post `id` that a question was
-/// asked about, again after the answer. Returns the page or folder the content
+/// Checks `asked`, a delete of a page or blog post that a question was asked
+/// about, again after the answer. Returns the page or folder the content
 /// sits under now, which is not read on Server and Data Center.
 ///
 /// The delete is planned again from the content's status, and refused when it
@@ -343,9 +352,9 @@ pub async fn read_asked_removal(
 pub async fn recheck_removal(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
-    id: &str,
     asked: &AskedRemoval,
 ) -> Result<Option<ContentParent>> {
+    let id = asked.id.as_str();
     let discard = asked.removal == ContentRemoval::Discard;
     let purge = matches!(
         asked.removal,
@@ -363,48 +372,41 @@ pub async fn recheck_removal(
         );
     }
     if let Some(read) = &asked.draft {
-        check_discard_as_asked(api, content_type, read).await?;
+        check_discard_as_asked(api, content_type, id, read).await?;
     } else if purge {
-        check_purge_as_asked(content_type, id, asked, &now)?;
+        check_purge_as_asked(content_type, asked, &now)?;
     }
     Ok(now.parent)
 }
 
-/// Reads again the draft `read`, which a question about discarding it was
-/// asked about, and fails when it is no longer a draft, or its title or body
-/// has changed.
+/// Reads again draft `id`, which a question about discarding it was asked
+/// about as `read`, and fails when it is no longer a draft, or its title or
+/// body has changed.
 async fn check_discard_as_asked(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
-    read: &ContentItem,
+    id: &str,
+    read: &HeldContent,
 ) -> Result<()> {
-    let current = api.content(content_type).get_content(&read.id).await?;
-    if let ContentMetadata::Confluence {
-        status: Some(status),
-        ..
-    } = &current.metadata
-    {
-        ensure_discardable(content_type, &read.id, status)?;
-    }
+    let current = api.held_content(content_type, id).await?;
+    ensure_discardable(content_type, id, &current.status)?;
     let title = (current.title != read.title).then_some(current.title.as_str());
-    let body = !same_draft_bodies(read, &current);
+    let body = !same_held_bodies(read.body.as_deref(), current.body.as_deref(), id);
     if let Some(changed) = what_changed(title, body) {
         anyhow::bail!(
-            "Draft {} {} was not discarded: {changed} changed while you were asked, and a \
+            "Draft {} {id} was not discarded: {changed} changed while you were asked, and a \
              discarded draft is deleted permanently. Nothing was deleted: look at the draft, \
              then run the command again",
-            content_type.noun(),
-            read.id
+            content_type.noun()
         );
     }
     Ok(())
 }
 
-/// Fails when page or blog post `id`, which a question about purging it was
-/// asked about as `asked`, is `now` at another version or under another title.
+/// Fails when the page or blog post that a question about purging it was asked
+/// about as `asked` is `now` at another version or under another title.
 fn check_purge_as_asked(
     content_type: ConfluenceContentType,
-    id: &str,
     asked: &AskedRemoval,
     now: &RemovalSubject,
 ) -> Result<()> {
@@ -423,9 +425,10 @@ fn check_purge_as_asked(
     }
     if !changed.is_empty() {
         anyhow::bail!(
-            "{} {id} was not deleted: {} changed while you were asked, and a purge cannot be \
+            "{} {} was not deleted: {} changed while you were asked, and a purge cannot be \
              undone. Nothing was deleted: look at the {}, then run the command again",
             content_type.capitalized(),
+            asked.id,
             changed.join(" and "),
             content_type.noun()
         );
@@ -531,7 +534,7 @@ mod tests {
         .await
         .unwrap();
 
-        let err = recheck_removal(&confluence, page, "12345", &asked)
+        let err = recheck_removal(&confluence, page, &asked)
             .await
             .unwrap_err()
             .to_string();
