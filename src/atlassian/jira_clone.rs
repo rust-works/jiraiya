@@ -720,6 +720,12 @@ impl ClonePlan {
     ///
     /// When the preview cannot be serialized.
     pub fn dry_run_yaml(&self) -> Result<String> {
+        serde_norway::to_string(&self.preview()?)
+            .context("Failed to serialize the clone preview as YAML")
+    }
+
+    /// What a dry run shows, to serialize.
+    pub(crate) fn preview(&self) -> Result<impl Serialize + '_> {
         let originals: HashSet<&str> = self.issues.iter().map(|i| i.original.as_str()).collect();
         let links = tree_links(&self.issues, |key| {
             originals.contains(key).then(|| clone_placeholder(key))
@@ -748,12 +754,11 @@ impl ClonePlan {
                 })
             })
             .collect::<Result<Vec<_>>>()?; // patchcov: coverage ignore-line reason="create_body fails only if serializing a JSON value fails, which it cannot"
-        serde_norway::to_string(&ClonePlanPreview {
+        Ok(ClonePlanPreview {
             dry_run: true,
             warnings: &self.warnings,
             clones,
         })
-        .context("Failed to serialize the clone preview as YAML")
     }
 }
 

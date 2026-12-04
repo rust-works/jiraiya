@@ -7,6 +7,10 @@
 //! serialize the data are written here; the ones that show rows and columns
 //! ([`Columnar`]) are handed to the renderer the caller passes.
 //!
+//! The serialized data is kept as it is into a pipe or a file. For a terminal,
+//! the characters one acts on are written as escapes, which say the same
+//! (rust-works/jiraiya#618).
+//!
 //! Atlassian-specific `JsonlSerialize` impls for its collection wrapper types,
 //! and the shared `table`, `csv` and `plain` renderer, live in
 //! `crate::cli::atlassian::format` (they need the wrapper types); this module
@@ -17,6 +21,8 @@ use std::io::Write;
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use serde::Serialize;
+
+use crate::utils::terminal;
 
 /// Display format for list/table commands.
 #[derive(Clone, Debug, Default, ValueEnum)]
@@ -88,11 +94,14 @@ impl<T: Serialize> JsonlSerialize for Vec<T> {
 
 /// Writes `data` to `out` in the requested format.
 ///
-/// `json`, `yaml`, `yamls` and `jsonl` serialize `data`. For `table`, `csv`
-/// and `plain`, `columns` writes the rows to `out` instead.
+/// `json`, `yaml`, `yamls` and `jsonl` serialize `data`, and `for_terminal`
+/// has them write what a terminal acts on as escapes
+/// ([`crate::utils::terminal`]). For `table`, `csv` and `plain`, `columns`
+/// writes the rows to `out` instead.
 pub(crate) fn write_output<T: Serialize + JsonlSerialize>(
     data: &T,
     format: &OutputFormat,
+    for_terminal: bool,
     out: &mut dyn Write,
     columns: impl FnOnce(Columnar, &mut dyn Write) -> Result<()>,
 ) -> Result<()> {
@@ -101,25 +110,39 @@ pub(crate) fn write_output<T: Serialize + JsonlSerialize>(
         OutputFormat::Csv => columns(Columnar::Csv, out),
         OutputFormat::Plain => columns(Columnar::Plain, out),
         OutputFormat::Json => {
-            let rendered =
+            let mut rendered =
                 serde_json::to_string_pretty(data).context("Failed to serialize as JSON")?;
+            if for_terminal {
+                rendered = terminal::json(&rendered);
+            }
             writeln!(out, "{rendered}").context("Failed to write JSON output")
         }
         OutputFormat::Yaml => {
-            let rendered = serde_norway::to_string(data).context("Failed to serialize as YAML")?;
+            let rendered =
+                terminal::yaml(data, for_terminal).context("Failed to serialize as YAML")?;
             write!(out, "{rendered}").context("Failed to write YAML output")
         }
         OutputFormat::Yamls => {
-            let rendered = format_yaml_stream(data)?;
+            let rendered = format_yaml_stream(data, for_terminal)?;
             write!(out, "{rendered}").context("Failed to write YAML stream output")
         }
+        OutputFormat::Jsonl if for_terminal => write_terminal_jsonl(data, out),
         OutputFormat::Jsonl => data.write_jsonl(out),
     }
 }
 
+/// Writes `data` as JSON Lines for a terminal.
+fn write_terminal_jsonl(data: &dyn JsonlSerialize, out: &mut dyn Write) -> Result<()> {
+    let mut lines = Vec::new();
+    data.write_jsonl(&mut lines)?;
+    let lines = String::from_utf8(lines).context("JSON Lines output was not valid UTF-8")?;
+    let shown = terminal::json(&lines);
+    write!(out, "{shown}").context("Failed to write JSONL output")
+}
+
 /// Serializes a single YAML value as one `---`-prefixed document.
-fn yaml_stream_doc(value: &serde_norway::Value) -> Result<String> {
-    let s = serde_norway::to_string(value).context("Failed to serialize YAML stream item")?;
+fn yaml_stream_doc(value: &serde_norway::Value, for_terminal: bool) -> Result<String> {
+    let s = terminal::yaml(value, for_terminal).context("Failed to serialize YAML stream item")?;
     Ok(format!("---\n{s}"))
 }
 
@@ -128,10 +151,13 @@ fn yaml_stream_doc(value: &serde_norway::Value) -> Result<String> {
 /// If the serialized value is a sequence, each element is emitted as its own
 /// `---`-prefixed YAML document. Otherwise the whole value is emitted as a
 /// single `---`-prefixed document. The result always ends with a newline.
-fn format_yaml_stream<T: Serialize>(data: &T) -> Result<String> {
+fn format_yaml_stream<T: Serialize>(data: &T, for_terminal: bool) -> Result<String> {
     match serde_norway::to_value(data).context("Failed to serialize as YAML stream")? {
-        serde_norway::Value::Sequence(items) => items.iter().map(yaml_stream_doc).collect(),
-        other => yaml_stream_doc(&other),
+        serde_norway::Value::Sequence(items) => items
+            .iter()
+            .map(|item| yaml_stream_doc(item, for_terminal))
+            .collect(),
+        other => yaml_stream_doc(&other, for_terminal),
     }
 }
 
@@ -252,7 +278,7 @@ mod tests {
                 summary: "Add feature",
             },
         ];
-        let out = format_yaml_stream(&data).unwrap();
+        let out = format_yaml_stream(&data, false).unwrap();
         assert_eq!(
             out,
             "---\nkey: PROJ-1\nsummary: Fix login\n---\nkey: PROJ-2\nsummary: Add feature\n"
@@ -262,7 +288,7 @@ mod tests {
     #[test]
     fn yaml_stream_empty_sequence_emits_nothing() {
         let data: Vec<Issue> = vec![];
-        let out = format_yaml_stream(&data).unwrap();
+        let out = format_yaml_stream(&data, false).unwrap();
         assert_eq!(out, "");
     }
 
@@ -272,7 +298,7 @@ mod tests {
             key: "PROJ-1",
             summary: "Fix login",
         }];
-        let out = format_yaml_stream(&data).unwrap();
+        let out = format_yaml_stream(&data, false).unwrap();
         assert_eq!(out, "---\nkey: PROJ-1\nsummary: Fix login\n");
     }
 
@@ -282,21 +308,21 @@ mod tests {
             key: "PROJ-1",
             summary: "Fix login",
         };
-        let out = format_yaml_stream(&data).unwrap();
+        let out = format_yaml_stream(&data, false).unwrap();
         assert_eq!(out, "---\nkey: PROJ-1\nsummary: Fix login\n");
     }
 
     #[test]
     fn yaml_stream_scalar_emits_single_doc() {
         let data: i32 = 42;
-        let out = format_yaml_stream(&data).unwrap();
+        let out = format_yaml_stream(&data, false).unwrap();
         assert_eq!(out, "---\n42\n");
     }
 
     #[test]
     fn yaml_stream_nested_sequences_treat_outer_only() {
         let data = vec![vec![1, 2], vec![3, 4]];
-        let out = format_yaml_stream(&data).unwrap();
+        let out = format_yaml_stream(&data, false).unwrap();
         assert_eq!(out, "---\n- 1\n- 2\n---\n- 3\n- 4\n");
     }
 
@@ -314,7 +340,7 @@ mod tests {
                 summary: "Add feature",
             },
         ];
-        let out = format_yaml_stream(&data).unwrap();
+        let out = format_yaml_stream(&data, false).unwrap();
 
         let docs: Vec<serde_norway::Value> = serde_norway::Deserializer::from_str(&out)
             .map(serde_norway::Value::deserialize)
@@ -336,7 +362,7 @@ mod tests {
     /// What `write_output` writes for `data`.
     fn serialized<T: Serialize + JsonlSerialize>(data: &T, format: &OutputFormat) -> String {
         let mut buf = Vec::new();
-        write_output(data, format, &mut buf, name_columns).unwrap();
+        write_output(data, format, false, &mut buf, name_columns).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -378,6 +404,82 @@ mod tests {
         assert_eq!(out, "1\n2\n3\n");
     }
 
+    #[test]
+    fn serialized_formats_for_a_terminal_say_the_same_without_what_one_acts_on() {
+        // Controls and bidirectional marks, which a site can put in any text.
+        let hostile = "a\u{1b}\u{7f}\u{9b}\u{202e}\u{2066}b\nc";
+        let data = vec![hostile.to_string(), "plain".to_string()];
+        let acted_on = |c: char| c != '\n' && crate::utils::terminal::is_removed_from_block(c);
+        let written = |format: &OutputFormat, for_terminal: bool| {
+            let mut buf = Vec::new();
+            write_output(&data, format, for_terminal, &mut buf, name_columns).unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        for format in [
+            OutputFormat::Json,
+            OutputFormat::Jsonl,
+            OutputFormat::Yaml,
+            OutputFormat::Yamls,
+        ] {
+            let kept = written(&format, false);
+            let shown = written(&format, true);
+            assert!(kept.contains('\u{202e}'), "{format:?}: {kept:?}");
+            assert!(!shown.chars().any(acted_on), "{format:?}: {shown:?}");
+            let read: Vec<String> = match format {
+                OutputFormat::Jsonl => shown
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect(),
+                OutputFormat::Yamls => serde_norway::Deserializer::from_str(&shown)
+                    .map(|doc| serde::Deserialize::deserialize(doc).unwrap())
+                    .collect(),
+                _ => serde_norway::from_str(&shown).unwrap(),
+            };
+            assert_eq!(read, data, "{format:?}: {shown:?}");
+        }
+        // The column formats have rules of their own.
+        assert_eq!(written(&OutputFormat::Table, true), "Table\n");
+    }
+
+    #[test]
+    fn write_output_for_a_terminal_propagates_errors() {
+        struct FailingJsonl;
+        impl Serialize for FailingJsonl {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                s: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                s.serialize_unit()
+            }
+        }
+        impl JsonlSerialize for FailingJsonl {
+            fn write_jsonl(&self, _out: &mut dyn Write) -> Result<()> {
+                anyhow::bail!("no lines")
+            }
+        }
+        let mut buf = Vec::new();
+        let err = write_output(
+            &FailingJsonl,
+            &OutputFormat::Jsonl,
+            true,
+            &mut buf,
+            name_columns,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "no lines");
+        assert!(serialized(&FailingJsonl, &OutputFormat::Json).starts_with("null"));
+        for format in [OutputFormat::Jsonl, OutputFormat::Yaml] {
+            let result = write_output(
+                &vec![1_i32],
+                &format,
+                true,
+                &mut FailingWriter,
+                name_columns,
+            );
+            assert!(result.is_err(), "{format:?}");
+        }
+    }
+
     struct FailingWriter;
 
     impl Write for FailingWriter {
@@ -400,7 +502,7 @@ mod tests {
             OutputFormat::Yamls,
             OutputFormat::Jsonl,
         ] {
-            let result = write_output(&data, &format, &mut writer, name_columns);
+            let result = write_output(&data, &format, false, &mut writer, name_columns);
             assert!(result.is_err(), "{format:?}");
         }
         assert!(writer.write(b"x").is_err());
@@ -430,6 +532,7 @@ mod tests {
         let err = write_output(
             &FailingSerialize,
             &OutputFormat::Json,
+            false,
             &mut buf,
             name_columns,
         )
@@ -443,6 +546,7 @@ mod tests {
         let err = write_output(
             &FailingSerialize,
             &OutputFormat::Yaml,
+            false,
             &mut buf,
             name_columns,
         )

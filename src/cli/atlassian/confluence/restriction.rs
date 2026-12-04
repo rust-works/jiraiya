@@ -75,7 +75,7 @@ impl GetCommand {
         let api = ConfluenceApi::new(client);
         let value = api.get_content_restrictions(&self.id).await?;
         let yaml =
-            serde_norway::to_string(&value).context("Failed to serialize restrictions as YAML")?;
+            terminal::stdout_yaml(&value).context("Failed to serialize restrictions as YAML")?;
         print!("{yaml}");
         Ok(())
     }

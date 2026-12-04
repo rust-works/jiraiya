@@ -13,6 +13,7 @@ use crate::atlassian::confluence_types::{
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
+use crate::utils::terminal;
 
 /// Position for a Confluence page or folder move.
 #[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
@@ -102,7 +103,7 @@ async fn run_move(
 }
 
 fn print_moved_page(moved: &MovedPage) -> Result<()> {
-    let yaml = serde_norway::to_string(moved).context("Failed to serialize moved page as YAML")?;
+    let yaml = terminal::stdout_yaml(moved).context("Failed to serialize moved page as YAML")?;
     print!("{yaml}");
     Ok(())
 }

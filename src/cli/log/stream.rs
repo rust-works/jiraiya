@@ -4,6 +4,10 @@
 //! the most recent N matches in a ring buffer); `--follow` then tails newly
 //! appended complete lines. A broken pipe (e.g. piping into `head`) is treated
 //! as a clean exit, not an error.
+//!
+//! On a terminal the JSON of a record has what one acts on written as escapes
+//! (rust-works/jiraiya#618); into a pipe or a file `json` is the line as the
+//! file holds it.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -17,6 +21,7 @@ use super::format;
 use super::query::Filter;
 use super::Format;
 use crate::request_log::LogRecord;
+use crate::utils::terminal;
 
 /// Poll interval while following the log.
 const FOLLOW_POLL: Duration = Duration::from_millis(250);
@@ -40,7 +45,7 @@ pub(crate) fn run_capture(
     match File::open(path) {
         Ok(file) => {
             let mut reader = BufReader::new(file);
-            emit_backlog(&mut reader, filter, format, limit, &mut out)?;
+            emit_backlog(&mut reader, filter, format, false, limit, &mut out)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
@@ -56,6 +61,7 @@ pub fn run(
     limit: Option<usize>,
     follow: bool,
 ) -> Result<()> {
+    let for_terminal = terminal::shows_data();
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
@@ -63,7 +69,7 @@ pub fn run(
     match File::open(path) {
         Ok(file) => {
             let mut reader = BufReader::new(file);
-            pos = emit_backlog(&mut reader, filter, format, limit, &mut out)?;
+            pos = emit_backlog(&mut reader, filter, format, for_terminal, limit, &mut out)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if !follow {
@@ -74,7 +80,7 @@ pub fn run(
     }
 
     if follow {
-        if let Err(e) = follow_loop(path, filter, format, pos, &mut out) {
+        if let Err(e) = follow_loop(path, filter, format, for_terminal, pos, &mut out) {
             return swallow_broken_pipe(e);
         }
     }
@@ -88,6 +94,7 @@ fn emit_backlog<R: BufRead, W: Write>(
     reader: &mut R,
     filter: &Filter,
     format: Format,
+    for_terminal: bool,
     limit: Option<usize>,
     out: &mut W,
 ) -> Result<u64> {
@@ -101,7 +108,7 @@ fn emit_backlog<R: BufRead, W: Write>(
             break;
         }
         pos += n as u64;
-        if let Some(rendered) = render_if_match(&line, filter, format) {
+        if let Some(rendered) = render_if_match(&line, filter, format, for_terminal) {
             match limit {
                 Some(cap) => {
                     ring.push_back(rendered);
@@ -125,11 +132,12 @@ fn follow_loop<W: Write>(
     path: &Path,
     filter: &Filter,
     format: Format,
+    for_terminal: bool,
     mut pos: u64,
     out: &mut W,
 ) -> Result<()> {
     loop {
-        pos = drain_appended(path, filter, format, pos, out)?;
+        pos = drain_appended(path, filter, format, for_terminal, pos, out)?;
         std::thread::sleep(FOLLOW_POLL);
     }
 }
@@ -142,6 +150,7 @@ fn drain_appended<W: Write>(
     path: &Path,
     filter: &Filter,
     format: Format,
+    for_terminal: bool,
     mut pos: u64,
     out: &mut W,
 ) -> Result<u64> {
@@ -163,7 +172,7 @@ fn drain_appended<W: Write>(
                 break; // EOF or partial trailing line — wait for more
             }
             pos += n as u64;
-            if let Some(rendered) = render_if_match(&line, filter, format) {
+            if let Some(rendered) = render_if_match(&line, filter, format, for_terminal) {
                 writeln!(out, "{rendered}")?;
                 out.flush()?;
             }
@@ -174,17 +183,27 @@ fn drain_appended<W: Write>(
 
 /// Parses one raw line, returning its rendering when it matches the filter.
 /// Malformed lines (and empties) are silently skipped.
-fn render_if_match(line: &str, filter: &Filter, format: Format) -> Option<String> {
+fn render_if_match(
+    line: &str,
+    filter: &Filter,
+    format: Format,
+    for_terminal: bool,
+) -> Option<String> {
     let raw = line.trim_end_matches(['\n', '\r']);
     if raw.is_empty() {
         return None;
     }
     let rec: LogRecord = serde_json::from_str(raw).ok()?;
-    if filter.matches(&rec, raw) {
-        Some(format::render(&rec, raw, format))
-    } else {
-        None
+    if !filter.matches(&rec, raw) {
+        return None;
     }
+    let rendered = format::render(&rec, raw, format);
+    Some(if for_terminal {
+        // What `oneline` makes holds nothing that this changes.
+        terminal::json(&rendered)
+    } else {
+        rendered
+    })
 }
 
 /// Maps a broken-pipe write error to `Ok(())`; propagates anything else.
@@ -245,12 +264,53 @@ mod tests {
     fn backlog_emits_all_without_limit() {
         let mut reader = BufReader::new(Cursor::new(sample_lines()));
         let mut out = Vec::new();
-        emit_backlog(&mut reader, &empty_filter(), Format::Json, None, &mut out).unwrap();
+        emit_backlog(
+            &mut reader,
+            &empty_filter(),
+            Format::Json,
+            false,
+            None,
+            &mut out,
+        )
+        .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert_eq!(text.lines().count(), 5);
         // JSON format is byte-identical to the input lines.
         assert!(text.contains(r#""url":"/x/0""#));
         assert!(text.contains(r#""url":"/x/4""#));
+    }
+
+    #[test]
+    fn a_terminal_is_shown_a_record_without_what_it_acts_on() {
+        let line = "{\"id\":\"1\",\"kind\":\"http\",\"url\":\"/x/\u{7f}\u{9b}\u{202e}\"}\n";
+        for format in [Format::Json, Format::Full, Format::Oneline] {
+            let emitted = |for_terminal: bool| {
+                let mut reader = BufReader::new(Cursor::new(line));
+                let mut out = Vec::new();
+                emit_backlog(
+                    &mut reader,
+                    &empty_filter(),
+                    format,
+                    for_terminal,
+                    None,
+                    &mut out,
+                )
+                .unwrap();
+                String::from_utf8(out).unwrap()
+            };
+            let shown = emitted(true);
+            assert!(
+                !shown.contains(['\u{7f}', '\u{9b}', '\u{202e}']),
+                "{shown:?}"
+            );
+            if matches!(format, Format::Json) {
+                assert_eq!(emitted(false), line);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&shown).unwrap(),
+                    serde_json::from_str::<serde_json::Value>(line).unwrap()
+                );
+            }
+        }
     }
 
     #[test]
@@ -261,6 +321,7 @@ mod tests {
             &mut reader,
             &empty_filter(),
             Format::Json,
+            false,
             Some(2),
             &mut out,
         )
@@ -277,7 +338,15 @@ mod tests {
         let input = "not json\n\n{\"id\":\"1\",\"kind\":\"http\"}\n";
         let mut reader = BufReader::new(Cursor::new(input));
         let mut out = Vec::new();
-        emit_backlog(&mut reader, &empty_filter(), Format::Json, None, &mut out).unwrap();
+        emit_backlog(
+            &mut reader,
+            &empty_filter(),
+            Format::Json,
+            false,
+            None,
+            &mut out,
+        )
+        .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains(r#""id":"1""#));
@@ -301,7 +370,7 @@ mod tests {
         .unwrap();
         let mut reader = BufReader::new(Cursor::new(sample_lines()));
         let mut out = Vec::new();
-        emit_backlog(&mut reader, &filter, Format::Json, None, &mut out).unwrap();
+        emit_backlog(&mut reader, &filter, Format::Json, false, None, &mut out).unwrap();
         // All sample lines are status 200, so nothing matches 5xx.
         assert!(String::from_utf8(out).unwrap().is_empty());
     }
@@ -366,7 +435,7 @@ mod tests {
 
         // First drain reads the whole backlog and advances the position.
         let mut out = Vec::new();
-        let pos = drain_appended(&path, &empty_filter(), Format::Json, 0, &mut out).unwrap();
+        let pos = drain_appended(&path, &empty_filter(), Format::Json, false, 0, &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap().lines().count(), 5);
         assert!(pos > 0);
 
@@ -378,7 +447,8 @@ mod tests {
         writeln!(f, r#"{{"id":"5","kind":"http"}}"#).unwrap();
         writeln!(f, r#"{{"id":"6","kind":"http"}}"#).unwrap();
         let mut out = Vec::new();
-        let pos2 = drain_appended(&path, &empty_filter(), Format::Json, pos, &mut out).unwrap();
+        let pos2 =
+            drain_appended(&path, &empty_filter(), Format::Json, false, pos, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert_eq!(text.lines().count(), 2);
         assert!(text.contains(r#""id":"5""#));
@@ -391,21 +461,22 @@ mod tests {
             .unwrap();
         write!(f, r#"{{"id":"7","kind":"http"}}"#).unwrap();
         let mut out = Vec::new();
-        let pos3 = drain_appended(&path, &empty_filter(), Format::Json, pos2, &mut out).unwrap();
+        let pos3 =
+            drain_appended(&path, &empty_filter(), Format::Json, false, pos2, &mut out).unwrap();
         assert!(String::from_utf8(out).unwrap().is_empty());
         assert_eq!(pos3, pos2, "partial line does not advance the position");
 
         // Truncation resets to the top and re-reads.
         std::fs::write(&path, "{\"id\":\"x\",\"kind\":\"http\"}\n").unwrap();
         let mut out = Vec::new();
-        drain_appended(&path, &empty_filter(), Format::Json, pos2, &mut out).unwrap();
+        drain_appended(&path, &empty_filter(), Format::Json, false, pos2, &mut out).unwrap();
         assert!(String::from_utf8(out).unwrap().contains(r#""id":"x""#));
 
         // A missing file is a no-op that preserves the position.
         let missing = dir.path().join("gone.jsonl");
         let mut out = Vec::new();
         assert_eq!(
-            drain_appended(&missing, &empty_filter(), Format::Json, 7, &mut out).unwrap(),
+            drain_appended(&missing, &empty_filter(), Format::Json, false, 7, &mut out).unwrap(),
             7
         );
         assert!(String::from_utf8(out).unwrap().is_empty());
