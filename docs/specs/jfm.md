@@ -2620,8 +2620,10 @@ writes back as it was read.
 **Marks Jira refuses.** Some of these marks Jira answers with an HTTP 400 that
 names neither the mark nor the node. A Jira description, comment, worklog
 comment or rich-text field holding one is refused before it is sent, by the CLI
-and the MCP tools, dry runs included, with an error that names both. This
-applies to a body copied from a Confluence page, too.
+and the MCP tools, with an error that names both. This applies to a body copied
+from a Confluence page, too. Dry runs refuse it as well, except for field values
+that a dry run which cannot read the site leaves unchecked. A bulk create with
+such a description creates nothing.
 
 | Mark                        | Refused on, in Jira                         |
 |-----------------------------|---------------------------------------------|

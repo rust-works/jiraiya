@@ -13,13 +13,14 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
-    delete_request_body, derive_edit_actions, describe_delete, describe_keys, edit_request_body,
-    ensure_every_issue_grouped, issue_count, parse_bulk_create_input, plan_bulk_transition,
-    resolve_issue_selection, run_bulk_create, transition_request_body, wait_for_bulk_task,
-    watch_request_body, BulkEditableField, BulkOperation, BulkTaskProgress, BulkTransitionGroup,
-    WAIT_INTERVAL, WAIT_TIMEOUT,
+    check_bulk_descriptions, delete_request_body, derive_edit_actions, describe_delete,
+    describe_keys, edit_request_body, ensure_every_issue_grouped, issue_count,
+    parse_bulk_create_input, plan_bulk_transition, resolve_issue_selection, run_bulk_create,
+    transition_request_body, wait_for_bulk_task, watch_request_body, BulkEditableField,
+    BulkOperation, BulkTaskProgress, BulkTransitionGroup, WAIT_INTERVAL, WAIT_TIMEOUT,
 };
 use crate::atlassian::jira_bulk_edit::{parse_field_edits, resolve_field_edits};
+use crate::atlassian::jira_marks::check_documents;
 use crate::cli::atlassian::format::{
     write_listing, write_scalar_jsonl, Cell, Column, JsonlSerialize, Listing, OutputFormat, Table,
 };
@@ -596,6 +597,7 @@ impl EditCommand {
     ) -> Result<()> {
         let (keys, edits, actions) = if let Some(text) = edits {
             let edits = parse_edits(text)?;
+            check_documents(&edits).context("The edits cannot be sent")?;
             let actions = if self.actions.is_empty() {
                 derive_edit_actions(&edits)?
             } else {
@@ -960,6 +962,7 @@ impl CreateCommand {
         if batch.issues.is_empty() && batch.links.is_empty() {
             bail!("The file names no issues and no links to create");
         }
+        check_bulk_descriptions(&batch.issues)?;
         let summary = format!(
             "create {} and {}",
             issue_count(batch.issues.len()),
@@ -1553,6 +1556,31 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn edit_refuses_edits_holding_a_mark_jira_refuses() {
+        // Nothing listens there: a request would fail with another error.
+        let client = mock_client("http://127.0.0.1:1");
+        let cmd = EditCommand {
+            selection: selection(&["P-1"]),
+            edits: Some("-".to_string()),
+            set_fields: vec![],
+            add_fields: vec![],
+            remove_fields: vec![],
+            actions: vec![],
+            write: forced(),
+        };
+        let edits = r#"{"richTextFields": [{"fieldId": "environment", "richText": {"adfValue":
+            {"version": 1, "type": "doc", "content":
+                [{"type": "rule", "marks": [{"type": "breakout", "attrs": {"mode": "wide"}}]}]}}}]}"#;
+        let (result, _) =
+            run_out(async |r, w| cmd.run_with_io(&client, Some(edits), FAST, r, w).await).await;
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(
+            message.starts_with("The edits cannot be sent: Jira refuses"),
+            "{message}"
+        );
+    }
+
     fn set_field_cmd(set: &[&str], add: &[&str], write: BulkWriteArgs) -> EditCommand {
         let strings = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect();
         EditCommand {
@@ -1977,6 +2005,24 @@ pub(crate) mod tests {
             "Would create 2 issues and 1 link:\n  PROJ Task: Story A (alias a)\n  PROJ Bug: \
              Story B\n  a Blocks PROJ-9\n"
         );
+    }
+
+    #[tokio::test]
+    async fn create_refuses_a_description_with_a_mark_jira_refuses() {
+        // In a dry run, and before the first issue of a real run is created.
+        let batch = "issues:\n  - project: PROJ\n    summary: Story A\n  - project: PROJ\n    \
+            summary: Story B\n    description: \"***\\n{breakout=wide}\"\n";
+        for cmd in [create_cmd(false, true), create_cmd(true, false)] {
+            let (result, out) =
+                run_out(async |r, w| cmd.run_with_io(None, batch, r, w).await).await;
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(
+                message.starts_with("Issue 2 of the batch (\"Story B\") cannot be created"),
+                "{message}"
+            );
+            assert!(message.contains("`breakout` on a `rule`"), "{message}");
+            assert_eq!(out, "");
+        }
     }
 
     #[tokio::test]

@@ -32,7 +32,7 @@ use crate::atlassian::custom_fields::{
 };
 use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
 use crate::atlassian::jira_api::JiraApi;
-use crate::atlassian::jira_bulk::run_bulk_create;
+use crate::atlassian::jira_bulk::{check_bulk_descriptions, run_bulk_create};
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
 use crate::atlassian::jira_create_check::{check_create, NewIssue};
@@ -1070,6 +1070,7 @@ async fn run_jira_bulk_create(
     links: &[BulkLinkSpec],
     fail_fast: bool,
 ) -> Result<String> {
+    check_bulk_descriptions(issues)?;
     let report = run_bulk_create(client, issues, links, fail_fast).await;
     TaskCall::current().record(report.progress(issues.len(), links.len()));
     yaml_result(&report)
@@ -4844,6 +4845,24 @@ mod tests {
             let message = format!("{err:#}");
             assert!(message.contains("`breakout` on a `rule`"), "{message}");
         }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_jira_bulk_create_creates_nothing_with_a_mark_jira_refuses() {
+        let server = MockServer::start().await;
+        let issues: Vec<BulkIssueSpec> = serde_json::from_value(serde_json::json!([
+            {"project": "PROJ", "summary": "A"},
+            {"project": "PROJ", "summary": "B", "description": "***\n{breakout=wide}"}
+        ]))
+        .unwrap();
+        let err = run_jira_bulk_create(&mock_client(&server.uri()), &issues, &[], false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("`breakout` on a `rule`"),
+            "{err:#}"
+        );
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
