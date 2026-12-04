@@ -2428,16 +2428,24 @@ page), and Jira refuses the write with an opaque 400.
 | layout section                                             | anywhere                                                                 | `breakout`                      |
 | panel                                                      | top level                                                                | `breakout`                      |
 | panel                                                      | layout column, expand, nested expand, table cell or header, bodied macro | none                            |
-| list, task list, decision list, quote, rule, nested expand | anywhere                                                                 | none                            |
+| rule                                                       | top level, panel, bodied macro                                           | `breakout`                      |
+| rule                                                       | layout column, expand, nested expand, table cell or header               | none                            |
+| list, task list, decision list, quote, nested expand       | anywhere                                                                 | none                            |
 
 A paragraph or heading takes `align` or `indent`, not both: Confluence answers
 both with a 500.
 
 The Confluence editor puts `{breakout=wide breakoutWidth=760}` on every panel
-it inserts, so a top-level panel takes `breakout` although the pinned schema
-gives a panel no marks: a page holding one writes back as it was read. Jira
-refuses a panel's `breakout` with a 400, as it does a code block's in a quote
-or panel; both are kept here because Confluence stores them.
+and divider it inserts, so a panel and a rule take `breakout` where Confluence
+keeps it although the pinned schema gives neither any marks: a page holding one
+writes back as it was read. Jira refuses a panel's `breakout` with a 400, as it
+does a code block's in a quote or panel; these are kept here because Confluence
+stores them.
+
+```markdown
+---
+{breakout=wide breakoutWidth=760}
+```
 
 **An attrs line ends a list.** A list runs until a line that is not one of
 its own items, and a trailing `{…}` line is such a line — so the attrs
