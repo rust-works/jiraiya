@@ -552,9 +552,11 @@ const ENDS_PHRASE: &str = ".:!?)\"”’»。：！？）";
 ///   the text ahead ends a phrase; or
 /// - between punctuation that ends a phrase, other than `.`, and a word.
 ///
-/// Or the opening one has a space just inside it and a word beyond that, and
-/// the closing one ends a word or a phrase.  A run that touches a `/` is part
-/// of a path, and a `_` inside a word is part of a name.
+/// A digit after such a closing run makes it a footnote mark instead.  Or the
+/// opening one has a space just inside it, and the closing one ends the single
+/// word beyond that, as in `a * note* b`: further apart, they are most likely a
+/// lone asterisk and a mark of something else.  A run that touches a `/` is
+/// part of a path, and a `_` inside a word is part of a name.
 fn meant_as_italic<'a>(text: &str, runs: &'a [Judged<'a>]) -> Option<Meant<'a>> {
     // The latest run of `*` and of `_` that looks to open italic, and the
     // latest with a space just inside it.
@@ -563,6 +565,7 @@ fn meant_as_italic<'a>(text: &str, runs: &'a [Judged<'a>]) -> Option<Meant<'a>> 
     let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
     let word = |c: char| char_flank(c) == Flank::Other;
     let starts_word = |c: char| word(c) || "([\"'“‘«`".contains(c);
+    let resumes_text = |c: char| starts_word(c) && !c.is_numeric();
     for judged in runs {
         let DelimiterRun { ch, start, end, .. } = *judged.run;
         if ch == b'~' || end - start != 1 || judged.left == 0 {
@@ -586,16 +589,20 @@ fn meant_as_italic<'a>(text: &str, runs: &'a [Judged<'a>]) -> Option<Meant<'a>> 
             match after {
                 None => phrase || named,
                 Some(c) if c.is_whitespace() => phrase,
-                Some(c) => starts_word(c) && (phrase || named),
+                Some(c) => resumes_text(c) && (phrase || named),
             }
         } else {
-            before.is_some_and(|c| c != '.' && ENDS_PHRASE.contains(c)) && after.is_some_and(word)
+            before.is_some_and(|c| c != '.' && ENDS_PHRASE.contains(c))
+                && after.is_some_and(|c| word(c) && !c.is_numeric())
         };
         let closes_spaced = before.is_some_and(|c| word(c) || ENDS_PHRASE.contains(c))
             && after.is_none_or(|c| c.is_whitespace() || ".,;:!?)".contains(c));
-        let first = opening[kind]
-            .filter(|_| closes)
-            .or_else(|| spaced[kind].filter(|_| closes_spaced));
+        let first = opening[kind].filter(|_| closes).or_else(|| {
+            spaced[kind].filter(|first| {
+                let inside = &text[first.run.end + 1..start];
+                closes_spaced && !inside.contains(char::is_whitespace)
+            })
+        });
         if let Some(first) = first {
             return Some(Meant {
                 first,
@@ -1590,7 +1597,7 @@ mod tests {
             ("*Note *", "*"),
             ("*Note: * text", "*"),
             ("a * note* b", "*"),
-            ("see * the docs*.", "*"),
+            ("see * docs*.", "*"),
             ("(*see: *below)", "*"),
             ("*see *[docs](https://example.com)", "*"),
             ("_Note: _text", "_"),
@@ -1638,6 +1645,12 @@ mod tests {
             "a single *stray",
             "a single stray* mark",
             "SELECT * FROM t WHERE a = b*c",
+            "Fields marked * are required, such as Name* and Email*.",
+            "Use * as a wildcard, as in foo*.",
+            "Multiply with * or match a prefix with log*.",
+            "The _ placeholder replaces name_ here",
+            "価格*1。*2",
+            "Model A *1 B *2",
             "a*b and c*d",
             "f(*x) = g(y*)",
             "*italic* and _italic_",
