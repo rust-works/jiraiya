@@ -3624,13 +3624,15 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains(refused), "{err:#}");
 
-        // The project's archived version, which its screen leaves out, is sent.
+        // The project's archived version, which its screen leaves out: Jira
+        // refuses it on a new issue.
         let create =
             resolve("custom_fields:\n  Fix versions:\n  - name: '0.9'\n    id: '10'\n").unwrap();
-        let plan = plan_create_fields(&client, &create).await.unwrap();
-        assert_eq!(
-            plan.fields["fixVersions"],
-            serde_json::json!([{"id": "10"}])
+        let err = plan_create_fields(&client, &create).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the version \"0.9\" (ID 10) is archived"),
+            "{err:#}"
         );
     }
 }

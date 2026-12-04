@@ -84,9 +84,10 @@ pub struct WriteCommand {
     /// field), never a display name. A version picker takes a version's
     /// name or ID, and a components or versions list one for each value
     /// (sent as `{"id": ...}`); a name its edit screen does not list is
-    /// refused, as is an unlisted numeric ID the project does not have.
-    /// An empty VALUE clears the field.
-    /// Overrides values
+    /// refused, as is an unlisted numeric ID the project does not have, and
+    /// an archived version added to Fix versions or Affects versions (Jira
+    /// keeps one the list leaves out, which is warned of). An empty VALUE
+    /// clears the field. Overrides values
     /// from the frontmatter `custom_fields:` map for the same name. Setting
     /// the description this way needs `--no-content` (or no FILE), since a
     /// document's body is the description; it is sent only when it differs

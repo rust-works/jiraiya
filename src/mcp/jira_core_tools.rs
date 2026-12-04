@@ -1570,7 +1570,8 @@ async fn run_jira_transition(
         "the `jira_edit` tool",
     )?;
     if let Some(screen) = metas.get(&matched.id) {
-        check_unlisted_ids(client, WriteTarget::Issue(key), screen, &resolved.fields).await?;
+        let target = WriteTarget::Transition(key);
+        check_unlisted_ids(client, target, screen, &resolved.fields).await?;
     }
 
     // The comment rides in the transition when it has a screen, else it is

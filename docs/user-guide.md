@@ -670,7 +670,9 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
 - **Components and versions.** Components, Fix versions, Affects versions and
   multi-version pickers take a list of names or IDs, each looked up the same way
   (`'Fix versions=1.0,2.0'`). An ID the screen does not list, as an archived
-  version's may not be, must be one of the project's. See
+  version's may not be, must be one of the project's. An edit can keep an
+  [archived version](specs/jfm.md#archived-versions) in Fix versions or Affects
+  versions, but cannot add or remove one. See
   [setting components and versions](specs/jfm.md#setting-components-and-versions).
 - **Users.** A user-valued custom field takes an account ID:
   `Reviewer=123456:00000000-0000-0000-0000-00000000000a`. A multi-user field
@@ -944,9 +946,11 @@ the like) are not copied and not reported.
   have, stops the clone before anything is created and names the field: clear
   it with `--set-field "Fix versions="` to leave it out (of the sub-tasks'
   clones too). Components and versions are matched by name. An archived version
-  the create screen leaves out is sent by its ID, for Jira to judge, when the
-  clone stays in the original's project; into another project it is matched by
-  name like the rest.
+  the create screen leaves out is matched by its ID when the clone stays in the
+  original's project; into another project it is matched by name like the rest.
+  Jira takes no [archived version](specs/jfm.md#archived-versions) in the Fix
+  versions or Affects versions of a new issue, so such a clone is refused until
+  the field is set without it.
 - **Links.** The clone *clones* the original (a `Cloners` link).
   `--with-links` makes each of the original's issue links again with the clone
   in its place, of the same type and in the same direction, except its own
@@ -1349,8 +1353,11 @@ jiraiya jira bulk create batch.yaml
     remove them from, a labels, components or versions field. Each field can
     be named once per command.
   - An archived version given for Fix versions or Affects versions is refused,
-    in a dry run too: Jira refuses the whole edit, even one that only removes
-    that version. `jira version unarchive` restores it.
+    in a dry run too: Jira refuses the whole edit that sets or adds one, and
+    removes none (it refuses that edit, or, seen in a company-managed project,
+    reports it done and keeps the version). There, setting or clearing either
+    field also leaves the archived versions the issues hold. `jira version
+    unarchive` restores a version.
   - A field whose type takes no value this way (a cascading select, a sprint,
     rank, ...) is refused, as is one Jira says cannot be bulk edited on these
     issues, with its reason.

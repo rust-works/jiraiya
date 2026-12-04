@@ -180,7 +180,13 @@ async fn run_execute_transition(
         "`jira write --set-field`",
     )?;
     if let Some(screen) = metas.get(&matched_id) {
-        check_unlisted_ids(client, WriteTarget::Issue(key), screen, &resolved.fields).await?;
+        check_unlisted_ids(
+            client,
+            WriteTarget::Transition(key),
+            screen,
+            &resolved.fields,
+        )
+        .await?;
     }
 
     // The comment rides in the transition when it has a screen, else it is

@@ -239,10 +239,11 @@ async fn add_project_options(
     refuse_archived(edits, fields, &archived)
 }
 
-/// Refuses an `archived` version given for Fix versions or Affects versions:
-/// Jira refuses the whole edit (`Cannot assign issue to versions ... as they
-/// have been archived`), whether the version is to be set, added or removed
-/// (seen live).
+/// Refuses an `archived` version given for Fix versions or Affects versions.
+/// Jira refuses the whole edit that sets or adds one (`Cannot assign issue to
+/// versions ... as they have been archived`). One that removes it is refused
+/// the same way in a team-managed project; in a company-managed one the task
+/// completes and the issue keeps the version (both seen live).
 ///
 /// # Errors
 ///
@@ -268,8 +269,8 @@ fn refuse_archived(
         if let Some(id) = found {
             bail!(
                 "Cannot {} field \"{}\" ({}) in a bulk edit: the version with the ID {id} is \
-                 archived, and Jira refuses an archived version in a bulk edit, even to remove \
-                 it. `jira version unarchive {id}` (MCP: `jira_version_unarchive`) restores it",
+                 archived, and Jira neither adds nor removes an archived version there. `jira \
+                 version unarchive {id}` (MCP: `jira_version_unarchive`) restores it",
                 edit.op.verb(),
                 field.name,
                 field.id
