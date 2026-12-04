@@ -28,7 +28,7 @@ use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use crate::atlassian::custom_fields::{
     accepts_document_value, flow_collection, list_items, mapping_text, name_or_id_text,
-    number_from_text, on_edit_screen, raw_adf_text, resolve_custom_fields, resolve_section_field,
+    number_from_text, on_edit_screen, resolve_custom_fields, resolve_section_field,
     user_list_elements, user_without_account_id_warning, FieldClaims, FieldSource,
     UserWithoutAccountId,
 };
@@ -1269,6 +1269,8 @@ async fn plan_custom_fields(
                 .map(|f| (*id, f.schema.kind == "array")),
             _ => None,
         };
+        // What converting the value warns about.
+        let mut dropped = Vec::new();
         let (id, payload) = if let Some((id, is_array)) = clearable {
             let empty = if is_array {
                 serde_json::json!([])
@@ -1280,6 +1282,7 @@ async fn plan_custom_fields(
             let one = BTreeMap::from([(name.clone(), value.clone())]);
             let (resolved, warned) =
                 warnings::observe(|| resolve_custom_fields(&one, &[], editmeta));
+            dropped.clone_from(&warned);
             plan.not_applied.extend(newly_warned(warned, &existing));
             match resolved {
                 Ok(resolved) => single(resolved, name)?,
@@ -1305,7 +1308,7 @@ async fn plan_custom_fields(
             .fields
             .get(&id)
             .is_some_and(EditMetaField::is_adf_rich_text)
-            && says_what_is_held(&payload, current, &id, value.as_str())
+            && says_what_is_held(&payload, current, &id, &dropped)
         {
             continue;
         }
@@ -1344,8 +1347,9 @@ async fn plan_custom_fields(
                 section.name
             );
         }
+        let unsent = says_what_is_held(&payload, current, &id, &warned);
         plan.not_applied.extend(newly_warned(warned, &existing));
-        if says_what_is_held(&payload, current, &id, Some(&section.body)) {
+        if unsent {
             continue;
         }
         plan.set(
@@ -1380,18 +1384,20 @@ fn newly_warned(mut warned: Vec<String>, held: &[serde_json::Value]) -> Vec<Stri
 
 /// Whether `payload`, a value about to be sent for the rich-text field `id`,
 /// changes nothing of what `current` holds there, so that it is not sent
-/// (issue rust-works/jiraiya#639).
+/// (issue rust-works/jiraiya#639). `warned` is what converting the value
+/// warned about.
 ///
-/// It changes nothing when it holds the same content, or, for a value written
-/// as the Markdown `written`, when it is what converting the held value, as a
-/// read renders it, gives: nothing of the edit then survived the conversion,
-/// and sending it could only lose what a read does not show. A raw ADF value
-/// says exactly what it holds, so only the first applies to it.
+/// It changes nothing when it holds the same content. Nor when all that was
+/// edited is something the conversion drops and warns about: the payload is
+/// then what converting the held value, as a read renders it, gives, and
+/// sending it could only lose what a read does not show. That takes a warning
+/// the held value does not give, and every warning it does give, so that
+/// removing something a read shows is still sent.
 fn says_what_is_held(
     payload: &serde_json::Value,
     current: &JiraIssue,
     id: &str,
-    written: Option<&str>,
+    warned: &[String],
 ) -> bool {
     if !is_rich_text_value(payload) {
         return false;
@@ -1404,13 +1410,17 @@ fn says_what_is_held(
     if same_document(held, Some(payload)) {
         return true;
     }
-    let markdown = written.filter(|text| raw_adf_text(text).is_none());
-    markdown.is_some()
-        && held
-            .and_then(rich_text_markdown)
-            .and_then(|shown| warnings::discard(|| markdown_to_adf(&shown)).ok())
-            .and_then(|shown| serde_json::to_value(shown).ok())
-            .is_some_and(|shown| same_document(Some(&shown), Some(payload)))
+    let Some(shown) = held.and_then(rich_text_markdown) else {
+        return false;
+    };
+    // Only what the document says is being written, so nothing is said here.
+    let (converted, shown_warned) = warnings::probe(|| markdown_to_adf(&shown));
+    shown_warned.iter().all(|warning| warned.contains(warning))
+        && warned.iter().any(|warning| !shown_warned.contains(warning))
+        && converted
+            .ok()
+            .and_then(|converted| serde_json::to_value(converted).ok())
+            .is_some_and(|converted| same_document(Some(&converted), Some(payload)))
 }
 
 /// The markdown a read gives for `value`, if it is rich text.
@@ -2129,6 +2139,10 @@ mod tests {
         assert_eq!(notes_sent(held(), "", &notes_section(TITLED)).await, None);
         let entry = notes_entry(&serde_json::json!(TITLED));
         assert_eq!(notes_sent(held(), &entry, "").await, None);
+        // A respelling that drops nothing is a value like any other.
+        let respelt = NOTES.replace("\n\n", "\n\n\n");
+        let sent = notes_sent(held(), "", &notes_section(&respelt)).await;
+        assert!(sent.is_some());
         // A raw ADF value says exactly what it holds, so it is sent, whether
         // written as a mapping or as text.
         for raw in [notes_body(), serde_json::json!(notes_body().to_string())] {
@@ -2141,6 +2155,34 @@ mod tests {
         }
         let sent = notes_sent(held(), "", &notes_section("Other notes")).await;
         assert_eq!(sent, Some(adf("Other notes")));
+    }
+
+    #[test]
+    fn only_a_new_warning_beside_all_the_held_ones_leaves_a_value_unsent() {
+        // A value a read does not show whole, whose markdown conversion warns
+        // about too: a table without cells.
+        let mut held = notes_jfm_does_not_carry();
+        held["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "table",
+                "content": [{"type": "tableRow", "content": []}]}));
+        let shown = rich_text_markdown(&held).unwrap();
+        let (converted, own) = warnings::probe(|| markdown_to_adf(&shown));
+        let payload = serde_json::to_value(converted.unwrap()).unwrap();
+        // Not what the field holds, so the warnings decide.
+        assert!(!same_document(Some(&held), Some(&payload)), "{payload}");
+        assert!(!own.is_empty(), "{shown:?}");
+        let current = issue_with_notes(Some(held));
+        let unsent =
+            |warned: &[String]| says_what_is_held(&payload, &current, "customfield_3", warned);
+        let typed = "something typed".to_string();
+        assert!(unsent(&[own.clone(), vec![typed.clone()]].concat()));
+        // Nothing typed was dropped.
+        assert!(!unsent(&own));
+        assert!(!unsent(&[]));
+        // Something the held value warns about was removed.
+        assert!(!unsent(&[typed]));
     }
 
     #[tokio::test]

@@ -1189,8 +1189,7 @@ async fn run_jira_edit(
         .map(|_| "description".to_string())
         .into_iter()
         .collect();
-    // Something was supplied, so nothing left means it is all unchanged.
-    let report = |updated_fields| {
+    let report = |updated_fields, unchanged_fields| {
         yaml_result(&JiraEditReport {
             status: "ok",
             key: key.to_string(),
@@ -1198,8 +1197,9 @@ async fn run_jira_edit(
             unchanged_fields,
         })
     };
+    // Something was supplied, so nothing left means it is all unchanged.
     if resolved.is_empty() {
-        return report(Vec::new());
+        return report(Vec::new(), unchanged_fields);
     }
 
     if dry_run {
@@ -1209,17 +1209,23 @@ async fn run_jira_edit(
             .iter()
             .map(|(id, value)| (id.clone(), value.clone()))
             .collect();
-        return dry_run_request_yaml(
+        let mut preview = dry_run_request_yaml(
             "PUT",
             format!("/rest/api/3/issue/{}", path_segment("issue key", key)?),
             Some(serde_json::json!({ "fields": body })),
-        );
+        )?;
+        if !unchanged_fields.is_empty() {
+            let left_out =
+                std::collections::BTreeMap::from([("unchanged_fields", unchanged_fields)]);
+            preview.push_str(&yaml_result(&left_out)?);
+        }
+        return Ok(preview);
     }
 
     client
         .update_issue_with_custom_fields(key, None, None, &resolved)
         .await?;
-    report(resolved.keys().cloned().collect())
+    report(resolved.keys().cloned().collect(), unchanged_fields)
 }
 
 /// Checks a new parent among the `fields` a call would send to edit `key`, as a
@@ -10837,6 +10843,7 @@ mod tests {
             preview["body"]["fields"].get("description").is_none(),
             "{preview:?}"
         );
+        assert_eq!(preview["unchanged_fields"][0].as_str(), Some("description"));
         let report = edit_report(&server, &fields, false).await;
         assert_eq!(report["updated_fields"][0].as_str(), Some("labels"));
         assert_eq!(report["unchanged_fields"][0].as_str(), Some("description"));
