@@ -285,10 +285,11 @@ fn held_by(space_key: &str, holder: &PageSummary) -> String {
     )
 }
 
-/// What a parent of content type `kind` is called when Confluence is known to
-/// refuse a page or folder under it, answering HTTP 500: a blog post, comment
-/// or attachment has no children of that kind. `None` for every other type,
-/// which is left to the create.
+/// What a parent of content type `kind` is called when it cannot have a page
+/// or folder under it: a blog post, comment or attachment. Confluence answers
+/// a create under a blog post with HTTP 500 (found live for #584); the other
+/// two are refused for the same reason, not tried. `None` for every other
+/// type, which is left to the create.
 fn childless_kind(kind: &str) -> Option<&'static str> {
     [
         ("blogpost", "a blog post"),
@@ -2378,9 +2379,8 @@ impl ConfluenceApi {
         let parent_kind = parent.content_type.as_deref().unwrap_or_default().trim();
         if let Some(kind) = childless_kind(parent_kind) {
             anyhow::bail!(
-                "Parent {parent_id} is {kind}, which cannot have a {what} under it (Confluence \
-                 answers HTTP 500). Name a page or folder as the parent, or create the {what} \
-                 without one"
+                "Parent {parent_id} is {kind}, which cannot have a {what} under it. Name another \
+                 parent, or create the {what} without one"
             );
         }
         let parent_status = parent.status.as_deref().unwrap_or_default().trim();
@@ -11458,9 +11458,8 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "Parent 11111 is {noun}, which cannot have a page under it (Confluence \
-                     answers HTTP 500). Name a page or folder as the parent, or create the page \
-                     without one"
+                    "Parent 11111 is {noun}, which cannot have a page under it. Name another \
+                     parent, or create the page without one"
                 )
             );
         }
