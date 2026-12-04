@@ -576,6 +576,20 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
+        // The missing key, asked for again.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "issueIdsOrKeys": ["PROJ-404"],
+                "fields": ["summary"]
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"issues": []})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/changelog/bulkfetch"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({

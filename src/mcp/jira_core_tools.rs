@@ -2881,6 +2881,19 @@ mod tests {
             })))
             .mount(server)
             .await;
+        // A key not found, asked for again.
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "issueIdsOrKeys": ["PROJ-404"],
+                "fields": ["summary"]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": []
+            })))
+            .with_priority(1)
+            .mount(server)
+            .await;
     }
 
     #[tokio::test]

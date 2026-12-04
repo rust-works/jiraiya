@@ -9621,6 +9621,19 @@ mod tests {
     #[tokio::test]
     async fn changelog_many_yaml_reads_in_bulk_and_lists_each_key() {
         let server = MockServer::start().await;
+        // The missing key, asked for again.
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(body_json(serde_json::json!({
+                "issueIdsOrKeys": ["PROJ-404"],
+                "fields": ["summary"]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/bulkfetch"))
             .and(body_json(serde_json::json!({

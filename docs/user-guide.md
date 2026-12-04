@@ -440,11 +440,16 @@ the others. The issues that were read are output, and the command then exits
 non-zero with an error naming each such key; in ADF output the key also has a
 `{key, error}` entry. A key in another case, an issue ID or a moved issue's old
 key comes back under the issue's current key, in the place of the key asked for.
-Jira's bulk read does not say which old key an issue answers, so when that is
-not clear (two or more moved issues, say), each such key is also asked for in a
-request of its own. One case stays unclear and is reported as not returned: an
-old key asked for together with the same issue's current key or ID. Repeated
-keys are read once.
+An issue asked for by two keys, such as its old key and its current one, is
+output in the place of each. A key repeated exactly is read once.
+
+Jira's bulk read does not say which old key an issue answers, and returns an
+issue once however many of the keys name it. When that leaves it unclear, further
+requests are made. With two or more moved issues, say, each old key is asked for
+in a request of its own. Where a key was left out and nothing else came back for
+it, as for a missing key or an old key beside the current one, the keys left out
+are first asked for together, in one more request per 100 keys, and one at a time
+only if that returns something.
 Several keys need Jira Cloud; with a personal access token, read one issue at a
 time. The `jira_read_many` MCP tool reads several issues in one call.
 
@@ -1657,9 +1662,9 @@ error, and in JSON or YAML output it has an `error` entry in place of `entries`.
 The command then exits non-zero.
 
 On Jira Cloud, two or more keys are read together with Jira's bulk changelog
-endpoint: one request maps up to 100 keys to issue IDs (and more, one per key,
-where [moved keys](#reading-issues) leave it unclear which issue is whose), then
-the changelogs of up to 1000 issues are read page by page. `--limit` still keeps each issue's oldest
+endpoint: one request maps up to 100 keys to issue IDs (and more where
+[moved or missing keys](#reading-issues) call for them), then the changelogs of
+up to 1000 issues are read page by page. `--limit` still keeps each issue's oldest
 changes. Times from the bulk endpoint are in UTC (`2026-04-01T10:00:00.000Z`),
 whereas a single issue's changelog uses the time zone of your Jira profile. An
 error from a bulk request (rejected credentials, an unreachable site, a server

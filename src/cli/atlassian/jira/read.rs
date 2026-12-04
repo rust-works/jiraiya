@@ -491,6 +491,21 @@ mod tests {
     async fn run_read_many_outputs_what_was_read_and_names_each_failed_key() {
         let server = wiremock::MockServer::start().await;
         mount_bulk(&server).await;
+        // The missing key, asked for again.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "issueIdsOrKeys": ["PROJ-404"],
+                "fields": ["summary"]
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"issues": []})),
+            )
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("issues.json");
 
