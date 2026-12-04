@@ -511,6 +511,12 @@ replies unless `orphan_replies: true`; with it, the result lists them under
 [`warnings`](#warnings). Cloud keeps those replies and moves them (see
 [Comments](user-guide.md#comments-1) for where).
 
+Cloud keeps the highlight mark of a deleted inline comment in the body, so
+`confluence_read` still shows its `annotation-id` span, though page view no
+longer highlights the text. When `confluence_comment_delete` deletes the comment
+that starts a thread, the result's `message` says so and names the
+`annotation-id`. A `confluence_write` without it removes the mark.
+
 `confluence_comment_add`, `confluence_comment_add_inline`,
 `confluence_comment_reply` and `confluence_comment_edit` refuse a body holding
 media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as for one

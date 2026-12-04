@@ -2562,6 +2562,15 @@ jiraiya confluence comment reopen 555
   reanchor` refuses them. An inline reply has no replies of its own. On Server
   and Data Center, what happens to replies is not known: they may be deleted
   too, or left outside the thread.
+- Cloud keeps the highlight mark of a deleted inline comment, resolved or not,
+  in the body, and makes no new version. Page view no longer highlights the text
+  (what the editor does with the mark has not been checked), but
+  `confluence read` still shows its `annotation-id` span, which looks like one
+  whose comment exists. Deleting the comment that starts a thread says so and
+  names the `annotation-id`. To remove the mark, `confluence write` the page
+  without that `annotation-id`, keeping the text; this needs no
+  `--detach-comments`. On Server and Data Center, what happens to the mark is
+  not known.
 - Cloud would delete a comment named with the wrong `--kind`; jiraiya reads it
   first and refuses.
 - `add-inline` anchors to exact text on the page. If the text appears more than

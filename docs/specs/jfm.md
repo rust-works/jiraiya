@@ -637,6 +637,11 @@ current body with those of the new body:
 - When a kept mark covers different text, the write warns which comment will
   highlight which words.
 
+A span can also outlast its comment. Cloud keeps the mark in the body when an
+inline comment is deleted: page view no longer highlights the text, but a read
+still shows the span. Writing the body without its `annotation-id` removes the
+mark and is not refused.
+
 Resolved comments, and comments the current body already lacks a mark for,
 are not reported. The page's inline comments are listed only when a mark is
 dropped or covers other text, so a write that keeps every span costs no extra

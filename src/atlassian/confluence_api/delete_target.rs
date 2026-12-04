@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::comment_kind::holder;
 use super::{is_not_found, ConfluenceApi, ContentTypeHint, ResolvedRestriction};
@@ -35,6 +36,9 @@ pub struct CommentDeleteTarget {
     pub name: String,
     /// What becomes of its replies, when it has any.
     replies: Option<OrphanedReplies>,
+    /// The `id` of its highlight mark, which a delete leaves in the body
+    /// (rust-works/jiraiya#683).
+    mark: Option<String>,
 }
 
 /// What Confluence does with the replies of a comment it deletes. The cases of
@@ -155,6 +159,33 @@ impl CommentDeleteTarget {
             )
         })
     }
+
+    /// What the delete leaves in the body, to say once the comment is deleted,
+    /// or `None` when the read named no highlight mark of its own. Cloud takes
+    /// no mark out of the body, and makes no new version of it
+    /// (rust-works/jiraiya#683).
+    pub fn mark_note(&self) -> Option<String> {
+        self.mark.as_ref().map(|id| {
+            format!(
+                "Confluence keeps its highlight mark, annotation-id {id}, in the body, though \
+                 page view no longer shows it. To remove it, write the content without that \
+                 annotation-id, keeping the text."
+            )
+        })
+    }
+}
+
+/// The `id` of the highlight mark of the `kind` comment `read` from Cloud.
+/// Only an inline comment that starts a thread has one, and one anchored to no
+/// text has a marker that is empty or left out.
+fn own_mark(kind: CommentKind, read: &Value) -> Option<String> {
+    if kind != CommentKind::Inline || !read["parentCommentId"].is_null() {
+        return None;
+    }
+    read["properties"]["inlineMarkerRef"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(terminal::line)
 }
 
 /// A reply, as far as counting the replies of a comment reads it.
@@ -230,7 +261,12 @@ impl ConfluenceApi {
                 replies.consequence
             );
         }
-        Ok(CommentDeleteTarget { name, replies })
+        let mark = read.as_ref().and_then(|comment| own_mark(kind, comment));
+        Ok(CommentDeleteTarget {
+            name,
+            replies,
+            mark,
+        })
     }
 
     /// The IDs of the direct replies of comment `comment_id`: the `children`
@@ -541,6 +577,55 @@ mod tests {
              reply with the comment, or leave it outside the thread; neither can be undone. To \
              delete it anyway, pass --orphan-replies"
         );
+    }
+
+    /// rust-works/jiraiya#683: only an inline comment that starts a thread and
+    /// has a marker leaves a mark of its own behind.
+    #[tokio::test]
+    async fn only_a_comment_with_a_mark_of_its_own_leaves_one_behind() {
+        let marked = serde_json::json!({"inlineMarkerRef": "m-1"});
+        for (kind, mut read, mark) in [
+            (
+                CommentKind::Inline,
+                serde_json::json!({"properties": marked}),
+                Some("m-1"),
+            ),
+            (
+                CommentKind::Inline,
+                serde_json::json!({"parentCommentId": "4", "properties": marked}),
+                None,
+            ),
+            (
+                CommentKind::Footer,
+                serde_json::json!({"properties": marked}),
+                None,
+            ),
+            (
+                CommentKind::Inline,
+                serde_json::json!({"properties": {"inlineMarkerRef": ""}}),
+                None,
+            ),
+            (CommentKind::Inline, serde_json::json!({}), None),
+        ] {
+            let server = MockServer::start().await;
+            let route = format!("/wiki/api/v2/{kind}-comments/5");
+            read["id"] = serde_json::json!("5");
+            serve(&server, &route, read.clone()).await;
+            serve_replies(&server, &format!("{route}/children"), &[]).await;
+            let note = api(&server.uri())
+                .comment_delete_target("5", kind, REFUSE)
+                .await
+                .unwrap()
+                .mark_note();
+            let expected = mark.map(|id| {
+                format!(
+                    "Confluence keeps its highlight mark, annotation-id {id}, in the body, \
+                     though page view no longer shows it. To remove it, write the content \
+                     without that annotation-id, keeping the text."
+                )
+            });
+            assert_eq!(note, expected, "{kind} {read}");
+        }
     }
 
     /// Answers the read of footer comment 5 on page 456, whose replies are
