@@ -190,25 +190,40 @@ impl ConfluenceApi {
     /// for the replies of a comment that does not exist, as it does for other
     /// mistakes, and 404 for its versions (rust-works/jiraiya#573). Neither is
     /// taken at its word: the comment is read, and only a 404 for that says it
-    /// is gone. When it can be read, or the read fails otherwise, `failed`
-    /// stands.
+    /// is gone. A 404 is also what losing sight of the whole thread or page
+    /// gives, so `around`, the thread or listing the comment is in, must
+    /// still be readable. Otherwise `failed` stands.
     pub(super) async fn deleted_since_listed(
         &self,
         failed: &anyhow::Error,
         comment_id: &str,
         kind: CommentKind,
+        around: &str,
     ) -> bool {
         if !is_not_found(failed) && !is_bad_request(failed) {
             return false;
         }
         match self.read_comment(comment_id, kind).await {
-            Ok(_) => false,
-            Err(err) if is_not_found(&err) => true,
+            Err(err) if is_not_found(&err) => {}
+            Ok(_) => return false,
             Err(err) => {
-                debug!(error = %err, "Could not tell whether the comment was deleted");
+                debug!(error = %err, comment_id, "Could not tell whether the comment was deleted");
+                return false;
+            }
+        }
+        match self.check_readable(around).await {
+            Ok(()) => true,
+            Err(err) => {
+                debug!(error = %err, comment_id, "What the missing comment is in cannot be read");
                 false
             }
         }
+    }
+
+    /// Fails unless a `GET` of `url` succeeds.
+    async fn check_readable(&self, url: &str) -> Result<()> {
+        AtlassianClient::ensure_success(self.client.get_json(url).await?).await?;
+        Ok(())
     }
 
     /// Checks a listing of replies that gave none, or failed as that of a

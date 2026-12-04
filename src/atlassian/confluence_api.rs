@@ -131,6 +131,7 @@ use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value, rest_next_url,
 };
+use crate::atlassian::warnings;
 
 mod comment_kind;
 mod delete_target;
@@ -4304,8 +4305,10 @@ impl ConfluenceApi {
     /// comment, so an inline thread is one listing.
     ///
     /// A comment of the other kind, or none, is an error rather than a thread
-    /// with no replies. A reply deleted after it was listed does not fail the
-    /// walk: it stays as it was listed, with no replies of its own.
+    /// with no replies. A reply deleted while the thread is read does not fail
+    /// the walk, and is warned of: it stays as it was listed, with no replies
+    /// of its own, or is left out if it was edited and its first version could
+    /// no longer be read.
     ///
     /// Returns the replies and whether there are more than `limit`.
     pub async fn get_comment_reply_tree(
@@ -4317,6 +4320,7 @@ impl ConfluenceApi {
     ) -> Result<(Vec<ConfluenceComment>, bool)> {
         let walk =
             |depth: u32| kind == CommentKind::Footer && (max_depth == 0 || depth < max_depth);
+        let thread = self.comment_url(comment_id, kind)?;
         let replies = match self.get_comment_replies(comment_id, kind).await {
             Ok(replies) if !replies.is_empty() => replies,
             listed => self.check_no_replies(comment_id, kind, listed).await?,
@@ -4341,7 +4345,13 @@ impl ConfluenceApi {
                 let nested = match self.get_comment_replies(&id, kind).await {
                     Ok(nested) => nested,
                     // A reply deleted while the thread is read has no replies.
-                    Err(err) if self.deleted_since_listed(&err, &id, kind).await => Vec::new(),
+                    Err(err) if self.deleted_since_listed(&err, &id, kind, &thread).await => {
+                        warnings::report(format!(
+                            "comment {id} was deleted while the thread was read, so any replies \
+                             to it are not listed"
+                        ));
+                        Vec::new()
+                    }
                     Err(err) => return Err(err),
                 };
                 pending.extend(nested.into_iter().rev().map(|r| (r, depth + 1)));
@@ -4352,14 +4362,16 @@ impl ConfluenceApi {
 
     /// Shared paginated GET for the comments and replies endpoints.
     ///
-    /// An edited comment deleted before its first version is read is left out.
+    /// An edited comment deleted before its first version is read is left
+    /// out, with a warning.
     async fn fetch_comments_paginated(
         &self,
         url: String,
         kind: CommentKind,
     ) -> Result<Vec<ConfluenceComment>> {
-        let entries: Vec<ConfluenceCommentEntry> =
-            self.drain_listing(url, "Confluence comments").await?;
+        let entries: Vec<ConfluenceCommentEntry> = self
+            .drain_listing(url.clone(), "Confluence comments")
+            .await?;
 
         let mut all_comments = Vec::with_capacity(entries.len());
         for c in entries {
@@ -4375,7 +4387,13 @@ impl ConfluenceApi {
                 match self.get_first_comment_version(&c.id, kind).await {
                     Ok(first) => (first, Some(latest)),
                     // Who wrote a deleted comment, and when, cannot be read.
-                    Err(err) if self.deleted_since_listed(&err, &c.id, kind).await => continue,
+                    Err(err) if self.deleted_since_listed(&err, &c.id, kind, &url).await => {
+                        warnings::report(format!(
+                            "comment {} was deleted while the comments were read, so it is left out",
+                            c.id
+                        ));
+                        continue;
+                    }
                     Err(err) => return Err(err),
                 }
             } else {
@@ -7958,6 +7976,12 @@ mod tests {
         serde_json::json!({"id": id, "version": {"number": 2}})
     }
 
+    /// Mounts the read of `c1`, the comment that starts the thread.
+    async fn mount_thread(server: &wiremock::MockServer, status: u16, expect: u64) {
+        let body = serde_json::json!({"id": "c1"});
+        mount_v2_get(server, "footer-comments/c1", status, body, expect).await;
+    }
+
     #[tokio::test]
     async fn get_comment_reply_tree_skips_a_reply_deleted_while_it_is_read() {
         for status in [400, 404] {
@@ -7975,12 +7999,21 @@ mod tests {
             mount_v2_get(&server, route, status, invalid_input(), 1).await;
             let gone = serde_json::json!({});
             mount_v2_get(&server, "footer-comments/r1", 404, gone, 1).await;
+            mount_thread(&server, 200, 1).await;
 
-            let (replies, more) = mock_confluence_api(&server)
-                .get_comment_reply_tree("c1", CommentKind::Footer, 0, 0)
-                .await
-                .unwrap();
+            let api = mock_confluence_api(&server);
+            let (walked, warned) =
+                warnings::collect(api.get_comment_reply_tree("c1", CommentKind::Footer, 0, 0))
+                    .await;
+            let (replies, more) = walked.unwrap();
             assert!(!more, "{status}");
+            assert_eq!(
+                warned,
+                [
+                    "comment r1 was deleted while the thread was read, so any replies to it are \
+                  not listed"
+                ]
+            );
             assert_eq!(ids_and_parents(&replies), [("r1", "c1"), ("r2", "c1")]);
         }
     }
@@ -8004,6 +8037,26 @@ mod tests {
             let err = format!("{err:#}");
             assert!(err.contains(&format!("HTTP {listing}")), "{read}: {err}");
             assert!(err.contains("Invalid input"), "{read}: {err}");
+        }
+    }
+
+    /// Losing sight of the thread answers as a deleted reply does.
+    #[tokio::test]
+    async fn get_comment_reply_tree_does_not_skip_a_reply_of_a_thread_that_cannot_be_read() {
+        for thread in [403, 404] {
+            let server = wiremock::MockServer::start().await;
+            mount_footer_children(&server, &[("c1", serde_json::json!([{"id": "r1"}]))], 1).await;
+            let route = "footer-comments/r1/children";
+            mount_v2_get(&server, route, 400, invalid_input(), 1).await;
+            let gone = serde_json::json!({});
+            mount_v2_get(&server, "footer-comments/r1", 404, gone, 1).await;
+            mount_thread(&server, thread, 1).await;
+
+            let err = mock_confluence_api(&server)
+                .get_comment_reply_tree("c1", CommentKind::Footer, 0, 0)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("HTTP 400"), "{err:#}");
         }
     }
 
@@ -8035,6 +8088,8 @@ mod tests {
         //    ├─ r2 (edited, then deleted)
         //    └─ r3
         let server = wiremock::MockServer::start().await;
+        // A listing holding a deleted comment is read again, to see that it
+        // still can be.
         mount_footer_children(
             &server,
             &[
@@ -8043,9 +8098,13 @@ mod tests {
                     serde_json::json!([{"id": "r1"}, edited("r2"), {"id": "r3"}]),
                 ),
                 ("r1", serde_json::json!([edited("g1"), {"id": "g2"}])),
-                ("g2", serde_json::json!([])),
-                ("r3", serde_json::json!([])),
             ],
+            2,
+        )
+        .await;
+        mount_footer_children(
+            &server,
+            &[("g2", serde_json::json!([])), ("r3", serde_json::json!([]))],
             1,
         )
         .await;
@@ -8070,7 +8129,7 @@ mod tests {
     #[tokio::test]
     async fn get_comment_reply_tree_lists_none_when_the_only_reply_is_deleted_while_read() {
         let server = wiremock::MockServer::start().await;
-        mount_footer_children(&server, &[("c1", serde_json::json!([edited("r1")]))], 1).await;
+        mount_footer_children(&server, &[("c1", serde_json::json!([edited("r1")]))], 2).await;
         let gone = serde_json::json!({});
         let version = "footer-comments/r1/versions/1";
         mount_v2_get(&server, version, 404, gone.clone(), 1).await;
@@ -8121,18 +8180,48 @@ mod tests {
     async fn get_page_comments_leaves_out_a_comment_deleted_before_its_first_version_is_read() {
         let server = wiremock::MockServer::start().await;
         let listing = serde_json::json!({"results": [edited("c1"), {"id": "c2"}]});
-        mount_v2_get(&server, "pages/12345/footer-comments", 200, listing, 1).await;
+        mount_v2_get(&server, "pages/12345/footer-comments", 200, listing, 2).await;
         let gone = serde_json::json!({});
         let version = "footer-comments/c1/versions/1";
         mount_v2_get(&server, version, 404, gone.clone(), 1).await;
         mount_v2_get(&server, "footer-comments/c1", 404, gone, 1).await;
 
-        let comments = mock_confluence_api(&server)
-            .get_page_comments("12345")
-            .await
-            .unwrap();
+        let api = mock_confluence_api(&server);
+        let (listed, warned) = warnings::collect(api.get_page_comments("12345")).await;
+        let comments = listed.unwrap();
         let ids: Vec<&str> = comments.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["c2"]);
+        assert_eq!(
+            warned,
+            ["comment c1 was deleted while the comments were read, so it is left out"]
+        );
+    }
+
+    /// Losing sight of the page answers as a deleted comment does.
+    #[tokio::test]
+    async fn get_page_comments_fails_when_the_page_can_no_longer_be_read() {
+        let server = wiremock::MockServer::start().await;
+        let route = "/wiki/api/v2/pages/12345/footer-comments";
+        let listing = serde_json::json!({"results": [edited("c1")]});
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(route))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(listing))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Read again, it is not found.
+        let gone = serde_json::json!({});
+        mount_v2_get(&server, "pages/12345/footer-comments", 404, gone.clone(), 1).await;
+        let version = "footer-comments/c1/versions/1";
+        mount_v2_get(&server, version, 404, gone.clone(), 1).await;
+        mount_v2_get(&server, "footer-comments/c1", 404, gone, 1).await;
+
+        let err = mock_confluence_api(&server)
+            .get_page_comments("12345")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("HTTP 404"), "{err:#}");
     }
 
     #[tokio::test]
