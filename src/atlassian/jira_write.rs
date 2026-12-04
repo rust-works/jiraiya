@@ -1362,8 +1362,6 @@ async fn plan_custom_fields(
                 plan.decline(read_only_warning(field));
                 continue;
             }
-            // Declined above.
-            SectionPlace::OtherSite => continue,
         };
         let known_to_editmeta = editmeta.fields.contains_key(&section.id)
             || !matching_ids(editmeta, &section.name).is_empty();
@@ -1498,11 +1496,11 @@ fn section_values(
 enum SectionPlace<'a> {
     /// The section is resolved against the screen, as given here.
     Screen(Cow<'a, CustomFieldSection>),
-    /// A field the screen lacks, as a warning names it, though the screen has
-    /// another of the section's name.
+    /// No field of the screen, whatever it has of the section's name: the
+    /// field the section is for is one the screen lacks, as a warning names
+    /// it here, or is given only by a custom field ID of another site (which
+    /// is declined before the sections are placed).
     OffScreen(String),
-    /// Given only by a custom field ID of another site.
-    OtherSite,
 }
 
 /// Places each body section of `document`, in order (see [`SectionPlace`]).
@@ -1519,12 +1517,10 @@ async fn place_sections<'a>(
     let mut site: Option<Vec<JiraField>> = None;
     let mut places = Vec::with_capacity(document.sections.len());
     for section in &document.sections {
-        if is_other_sites_id(&section.name, of_this_site) {
-            places.push(SectionPlace::OtherSite);
-            continue;
-        }
         let local = local_section(editmeta, section, of_this_site);
-        if is_off_screen(&local, current, editmeta) {
+        if is_other_sites_id(&section.name, of_this_site)
+            || is_off_screen(&local, current, editmeta)
+        {
             places.push(SectionPlace::OffScreen(local.name.clone()));
             continue;
         }
