@@ -70,7 +70,8 @@ Thank you for your interest in contributing to jiraiya.
    `common::server` or `common::server_with`; `tests/hermetic_test.rs` fails
    one that goes around them. On Windows a debug build reads `HOME` as the
    home directory, as these tests need. A release build does not, so there
-   `cargo test --release` refuses to run them while you have a settings file.
+   `cargo test --release` leaves out the tests that plant settings, and fails
+   the others rather than run them while you have a settings file.
 
 4. If you changed the CLI surface (a subcommand, flag or help text), review
    the golden snapshot of `jiraiya help-all` in

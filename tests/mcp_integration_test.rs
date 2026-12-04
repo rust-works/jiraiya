@@ -1667,6 +1667,8 @@ async fn list_tools_includes_atlassian_auth_status() -> Result<()> {
     Ok(())
 }
 
+// Not in a Windows release build, which does not read the planted `HOME`.
+#[cfg(any(unix, debug_assertions))]
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn atlassian_auth_status_never_leaks_secrets() -> Result<()> {
@@ -3225,6 +3227,8 @@ async fn run_mcp(
 
 /// rust-works/jiraiya#522: the server reports a `settings.json` it ignores,
 /// once, on stderr and in `atlassian_auth_status`, without quoting the file.
+// Not in a Windows release build, which does not read the planted `HOME`.
+#[cfg(any(unix, debug_assertions))]
 #[tokio::test]
 async fn mcp_binary_warns_about_a_malformed_settings_file() -> Result<()> {
     use std::path::MAIN_SEPARATOR as SEPARATOR;
@@ -3265,6 +3269,8 @@ async fn mcp_binary_warns_about_a_malformed_settings_file() -> Result<()> {
 }
 
 /// rust-works/jiraiya#522: a `settings.json` that loads is not reported.
+// Not in a Windows release build, which does not read the planted `HOME`.
+#[cfg(any(unix, debug_assertions))]
 #[tokio::test]
 async fn mcp_binary_is_silent_about_a_valid_settings_file() -> Result<()> {
     let calls = [
@@ -3288,6 +3294,8 @@ async fn mcp_binary_is_silent_about_a_valid_settings_file() -> Result<()> {
 
 /// rust-works/jiraiya#522: a call that fails for want of something an ignored
 /// `settings.json` may hold says that the file is ignored.
+// Not in a Windows release build, which does not read the planted `HOME`.
+#[cfg(any(unix, debug_assertions))]
 #[tokio::test]
 async fn mcp_binary_errors_say_that_the_settings_file_is_ignored() -> Result<()> {
     let settings = r#"{ "profiles": { "work": { "env": {} } }, "env": "sekrit" }"#;
@@ -3330,6 +3338,8 @@ async fn mcp_binary_errors_say_that_the_settings_file_is_ignored() -> Result<()>
 
 /// rust-works/jiraiya#441 and #522: a broken file that configures the tool
 /// selection still stops the server, and the error does not quote it.
+// Not in a Windows release build, which does not read the planted `HOME`.
+#[cfg(any(unix, debug_assertions))]
 #[tokio::test]
 async fn mcp_binary_refuses_a_broken_selection_without_quoting_it() -> Result<()> {
     use std::process::Stdio;

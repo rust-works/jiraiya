@@ -24,7 +24,7 @@ const LIVE_PROBE: &str = "live_link_probe.rs";
 const HELPERS: [&str; 2] = ["common::binary(env!(\"", "common::logged_binary(env!(\""];
 
 /// What a test may not contain, written without spaces, and why.
-const FORBIDDEN: [(&str, &str); 7] = [
+const FORBIDDEN: [(&str, &str); 11] = [
     (
         "env_clear(",
         "removes the sandboxed HOME, so a binary finds the developer's; `common::binary` \
@@ -35,18 +35,32 @@ const FORBIDDEN: [(&str, &str); 7] = [
         "removes the sandboxed HOME, so a binary finds the developer's",
     ),
     (
+        "remove_var(\"HOME\")",
+        "removes the sandboxed HOME, so the developer's is found",
+    ),
+    (
         "JiraiyaServer::",
         "builds a server that reads the developer's settings; use `common::server` or \
          `common::server_with`",
+    ),
+    (
+        "JiraiyaServeras",
+        "renames the server, hiding how it is built from this guard",
     ),
     (
         "build_server(",
         "builds a server that reads the developer's settings; use `common::server_with`",
     ),
     (
-        "jiraiya::Cli",
+        "Cli::",
         "runs a command in process, on the developer's settings; spawn it with `common::binary`",
     ),
+    (
+        "cli::Cli",
+        "imports the command line to run in process, on the developer's settings; spawn it \
+         with `common::binary`",
+    ),
+    ("create_client", "loads the developer's credentials"),
     ("load_credentials", "loads the developer's credentials"),
     ("Settings::load", "loads the developer's settings"),
 ];
@@ -132,10 +146,14 @@ fn the_guard_catches_each_way_around_the_helpers() {
         "let bin = env!(\"CARGO_BIN_EXE_jiraiya-mcp\");",
         r"common::binary(exe).env_clear()",
         r#"command.env_remove("HOME")"#,
+        r#"std::env::remove_var("HOME")"#,
         "let server = JiraiyaServer::new();",
         "JiraiyaServer::with_tool_selection(&selection)",
         "jiraiya::mcp::build_server(&env, &settings)",
         "jiraiya::Cli::parse_from(args)",
+        "use jiraiya::cli::Cli;",
+        "use jiraiya::mcp::JiraiyaServer as Server;",
+        "let (client, _) = create_client()?;",
         "let credentials = load_credentials();",
         "let settings = Settings::load();",
         "let env = SettingsEnv::load();",
