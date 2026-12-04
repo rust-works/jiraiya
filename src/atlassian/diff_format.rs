@@ -528,7 +528,11 @@ fn summarize_delta(delta: &NodeDelta) -> String {
         }
         NodeDelta::Added(s) => format!("+{}", truncate(&s.text, 60)),
         NodeDelta::Removed(s) => format!("-{}", truncate(&s.text, 60)),
-        NodeDelta::Opaque(o) => format!("{} changed", o.node_type),
+        NodeDelta::Opaque(o) => format!(
+            "{} changed: {}",
+            o.node_type,
+            quoted_change(&o.from_summary, &o.to_summary)
+        ),
         NodeDelta::Formatting(f) => {
             let mut text = f.changes.first().map_or_else(
                 || format!("{} reformatted", f.node_type),
@@ -543,9 +547,39 @@ fn summarize_delta(delta: &NodeDelta) -> String {
 }
 
 fn summarize_paragraph(p: &ParagraphDelta) -> String {
-    let from = truncate(&p.from_text, 30);
-    let to = truncate(&p.to_text, 30);
-    format!("\"{from}\" → \"{to}\"")
+    quoted_change(&p.from_text, &p.to_text)
+}
+
+/// Most characters of each side of a text change an outline quotes.
+const QUOTED_CHARS: usize = 30;
+
+/// Characters quoted before the first difference when the start is left out.
+const LEAD_CHARS: usize = 10;
+
+/// A text change as `"from" → "to"`, each cut to [`QUOTED_CHARS`]. When the
+/// two first differ too far in for that to show it, both start
+/// [`LEAD_CHARS`] before the difference.
+fn quoted_change(from: &str, to: &str) -> String {
+    let same = from
+        .chars()
+        .zip(to.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let long = from.chars().count().max(to.chars().count()) > QUOTED_CHARS;
+    let skip = if long && same >= QUOTED_CHARS - LEAD_CHARS {
+        same - LEAD_CHARS
+    } else {
+        0
+    };
+    let quote = |text: &str| {
+        if skip == 0 {
+            truncate(text, QUOTED_CHARS)
+        } else {
+            let rest: String = text.chars().skip(skip).collect();
+            format!("…{}", truncate(&rest, QUOTED_CHARS - 1))
+        }
+    };
+    format!("\"{}\" → \"{}\"", quote(from), quote(to))
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1780,7 +1814,29 @@ mod tests {
             from_summary: "x".to_string(),
             to_summary: "y".to_string(),
         }));
-        assert!(s.contains("panel changed"));
+        assert_eq!(s, "panel changed: \"x\" → \"y\"");
+    }
+
+    #[test]
+    fn a_text_change_far_into_a_block_is_quoted_around_the_difference() {
+        // rust-works/jiraiya#504: a status changed this far in showed two
+        // equal quotes.
+        let before = "The current state of the migration project is Open now";
+        let after = "The current state of the migration project is Done now";
+        assert_eq!(
+            quoted_change(before, after),
+            "\"…ject is Open now\" → \"…ject is Done now\""
+        );
+        // A difference the start of each shows is quoted from the start.
+        assert_eq!(
+            quoted_change("Open: the current state of the migration", "Done: so"),
+            "\"Open: the current state of th…\" → \"Done: so\""
+        );
+        // Short texts are quoted whole.
+        assert_eq!(
+            quoted_change("aaaaaaaaaaaaaaaaaaaaaaaaa1", "aaaaaaaaaaaaaaaaaaaaaaaaa2"),
+            "\"aaaaaaaaaaaaaaaaaaaaaaaaa1\" → \"aaaaaaaaaaaaaaaaaaaaaaaaa2\""
+        );
     }
 
     #[test]

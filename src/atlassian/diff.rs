@@ -33,7 +33,6 @@ use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
 
 use crate::atlassian::adf::{is_editor_attr, AdfDocument, AdfNode};
-use crate::atlassian::convert::epoch_ms_to_iso_date;
 
 // ── Public IR ────────────────────────────────────────────────────────
 
@@ -306,7 +305,9 @@ type SectionTest<'a> = &'a dyn Fn(&RawSection, &RawSection) -> bool;
 /// heading level and title.
 ///
 /// Where a title is repeated, sections that read the same are paired first,
-/// then those with the same text, and the rest in order. Adding or removing one
+/// then those with the same text, then those whose headings read the same
+/// (headings of one title can differ in a status or date), and the rest in
+/// order. Adding or removing one
 /// of them therefore does not pair the others with the wrong text.
 fn match_sections(
     from: &[RawSection],
@@ -330,8 +331,9 @@ fn match_sections(
             && shapes(&a.blocks, opts) == shapes(&b.blocks, opts)
     };
     let same_text = |a: &RawSection, b: &RawSection| text(a) == text(b);
+    let same_heading = |a: &RawSection, b: &RawSection| a.heading == b.heading;
     let any = |_: &RawSection, _: &RawSection| true;
-    let passes: [SectionTest<'_>; 3] = [&same_shape, &same_text, &any];
+    let passes: [SectionTest<'_>; 4] = [&same_shape, &same_text, &same_heading, &any];
 
     let mut matches = vec![None; to.len()];
     for alike in passes {
@@ -582,6 +584,19 @@ fn text_attrs(node_type: &str) -> &'static [&'static str] {
     }
 }
 
+/// The day in UTC of a date's `timestamp`, milliseconds since 1970 that may be
+/// negative, as `YYYY-MM-DD`, or the timestamp as written when it is not one.
+fn day_of(timestamp: &str) -> String {
+    timestamp
+        .parse()
+        .ok()
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map_or_else(
+            || timestamp.to_string(),
+            |at| jiff::tz::Offset::UTC.to_datetime(at).date().to_string(),
+        )
+}
+
 /// What a status, date, emoji, mention or smart link node shows, which it
 /// keeps in its attributes: a status its text, a date its day in UTC, an emoji
 /// its short name (which it always has, unlike its character), a mention its
@@ -595,7 +610,7 @@ fn shown_text(node: &AdfNode) -> Option<String> {
     };
     match node.node_type.as_str() {
         "status" => attr("text").map(str::to_string),
-        "date" => attr("timestamp").map(epoch_ms_to_iso_date),
+        "date" => attr("timestamp").map(day_of),
         "emoji" => attr("shortName")
             .or_else(|| attr("text"))
             .map(str::to_string),
@@ -917,8 +932,9 @@ type Shown<'a> = (&'a str, &'a str);
 /// The marks and attributes found anywhere in a block.
 #[derive(Default)]
 struct Features<'a> {
-    /// Each one described, with what its node shows if it says that.
-    found: BTreeMap<String, Option<Shown<'a>>>,
+    /// Each one described, with what each node it is found on shows, if it
+    /// says that.
+    found: BTreeMap<String, BTreeSet<Option<Shown<'a>>>>,
     /// What the block's nodes show from their attributes.
     shown: BTreeSet<Shown<'a>>,
 }
@@ -933,21 +949,26 @@ impl<'a> Features<'a> {
         self.shown.extend(shown);
         for (key, value) in &shape.attrs {
             let says = shown.filter(|_| text_attrs(&shape.node_type).contains(&key.as_str()));
-            self.found
-                .insert(format!("{} {key}={value}", shape.node_type), says);
+            self.insert(format!("{} {key}={value}", shape.node_type), says);
         }
         for mark in &shape.marks {
-            self.found
-                .insert(format!("{} mark {mark}", shape.node_type), None);
+            self.insert(format!("{} mark {mark}", shape.node_type), None);
         }
         for part in &shape.children {
             match part {
-                Part::Text { marks, .. } => self
-                    .found
-                    .extend(marks.iter().map(|mark| (mark.clone(), None))),
+                Part::Text { marks, .. } => {
+                    for mark in marks {
+                        self.insert(mark.clone(), None);
+                    }
+                }
                 Part::Node(node) => self.collect(node),
             }
         }
+    }
+
+    /// Adds `feature`, found on a node that says `says` with it.
+    fn insert(&mut self, feature: String, says: Option<Shown<'a>>) {
+        self.found.entry(feature).or_default().insert(says);
     }
 
     /// The features found here and not in `other`, leaving out those the text
@@ -957,7 +978,9 @@ impl<'a> Features<'a> {
             .iter()
             .filter(|(feature, says)| {
                 !other.found.contains_key(*feature)
-                    && says.is_none_or(|shown| other.shown.contains(&shown))
+                    && says
+                        .iter()
+                        .any(|says| says.is_none_or(|shown| other.shown.contains(&shown)))
             })
             .map(|(feature, _)| feature)
     }
@@ -3058,6 +3081,73 @@ mod tests {
                 "from_summary": "Release Open",
                 "to_summary": "Release Done",
             }])
+        );
+    }
+
+    #[test]
+    fn a_date_before_1970_is_shown_as_its_day() {
+        assert_eq!(day_of("-315619200000"), "1960-01-01");
+        assert_eq!(day_of("-1"), "1969-12-31");
+        assert_eq!(day_of("0"), "1970-01-01");
+        assert_eq!(day_of("2026-01-02"), "2026-01-02");
+        assert_eq!(day_of("9223372036854775807"), "9223372036854775807");
+    }
+
+    #[test]
+    fn headings_that_differ_in_a_date_are_paired_by_what_they_read() {
+        use serde_json::json;
+        let page = |sections: &[(&str, &str)]| {
+            let content: Vec<_> = sections
+                .iter()
+                .flat_map(|(ms, body)| {
+                    [
+                        json!({"type": "heading", "attrs": {"level": 2}, "content": [
+                            {"type": "date", "attrs": {"timestamp": ms}}
+                        ]}),
+                        json!({"type": "paragraph",
+                               "content": [{"type": "text", "text": body}]}),
+                    ]
+                })
+                .collect();
+            adf(json!({"type": "doc", "version": 1, "content": content}))
+        };
+        let diff = diff_documents(
+            &page(&[("1796083200000", "x")]),
+            &page(&[("1796774400000", "new"), ("1796083200000", "x, y")]),
+            &DiffOptions::default(),
+        );
+        let changes: Vec<_> = diff
+            .sections
+            .iter()
+            .map(|s| (s.heading.as_str(), s.change))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                ("2026-12-09", ChangeKind::Added),
+                ("2026-12-01", ChangeKind::Modified)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_attribute_two_nodes_share_is_reported_for_the_one_that_remains() {
+        use serde_json::json;
+        let emoji =
+            |name: &str, id: &str| json!({"type": "emoji", "attrs": {"shortName": name, "id": id}});
+        let paragraph = |text: &str, nodes: Vec<serde_json::Value>| {
+            let mut content = vec![json!({"type": "text", "text": text})];
+            content.extend(nodes);
+            adf(json!({"type": "doc", "version": 1,
+                       "content": [{"type": "paragraph", "content": content}]}))
+        };
+        let deltas = deltas_between(
+            &paragraph("a ", vec![emoji(":a:", "x"), emoji(":b:", "x")]),
+            &paragraph("b ", vec![emoji(":a:", "y")]),
+        );
+        assert_eq!(
+            deltas[1]["changes"],
+            json!([r#"emoji id="x" removed"#, r#"emoji id="y" added"#])
         );
     }
 
