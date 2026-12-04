@@ -2,6 +2,8 @@
 //! that a dry run fails where the write would (rust-works/jiraiya#654,
 //! rust-works/jiraiya#657, rust-works/jiraiya#674).
 //!
+//! A bulk move's parent is checked as well ([`check_move_destination`]).
+//!
 //! A new issue is checked for its type and parent ([`check_new_issue`], which
 //! [`crate::atlassian::jira_create_check`] and
 //! [`crate::atlassian::jira_clone`] run), and an edit for a change of type
@@ -23,6 +25,7 @@ use serde_json::Value;
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::jira_bulk::ProjectIssueType;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{EditMeta, JiraIssuePlace, JiraIssueType, JiraProjectDetails};
 use crate::atlassian::pasted_url::{is_url, resolve, RefKind};
@@ -470,6 +473,58 @@ pub async fn check_changed_parent(
     }
     let project = project_of(place.project.as_deref(), key);
     let child = edited_type(client, &project, &place, new_type).await?;
+    check_under(&child, &project, &parent)?;
+    check_epic_project(client, &child, &project, &parent).await
+}
+
+/// Refuses the parent a bulk move of the issues `moved` (keys) names for them,
+/// as issues of type `child` in `project`, where Jira would
+/// (rust-works/jiraiya#741).
+///
+/// Refused are a parent that does not exist or cannot be read, one of the
+/// issues moved, one the type cannot be put under ([`check_under`]: among
+/// others, a sub-task goes under a standard issue of `project`), and an epic of
+/// a team-managed project for a standard issue of a company-managed one. A move
+/// of a standard issue under another project's epic is otherwise left to Jira,
+/// which was seen to refuse no other such pairing.
+///
+/// # Errors
+///
+/// As above, or when the parent, or a project it takes to judge it, cannot be
+/// read.
+pub async fn check_move_destination(
+    client: &AtlassianClient,
+    child: &ProjectIssueType,
+    project: &str,
+    parent: &str,
+    moved: &[String],
+) -> Result<()> {
+    check_parent_url(parent)?;
+    let parent = ParentIssue::read(client, parent).await?;
+    if moved
+        .iter()
+        .any(|key| key.eq_ignore_ascii_case(&parent.name))
+    {
+        bail!(
+            "{} is one of the issues moved, and cannot be their parent",
+            parent.name
+        );
+    }
+    let child = JiraIssueType {
+        id: child.id.clone(),
+        name: child.name.clone(),
+        subtask: child.subtask,
+        hierarchy_level: child.hierarchy_level,
+        description: None,
+    };
+    // The move may name the project by its ID or a former key, and
+    // [`check_under`] compares a sub-task's by key.
+    let mut project = project.to_string();
+    if child.subtask && !parent.project.eq_ignore_ascii_case(&project) {
+        project = read_parents_project(client, &project.to_ascii_uppercase(), &parent.name)
+            .await?
+            .key;
+    }
     check_under(&child, &project, &parent)?;
     check_epic_project(client, &child, &project, &parent).await
 }
@@ -1429,5 +1484,155 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("Failed to read PROJ-3"), "{err}");
+    }
+
+    /// `GET /rest/api/3/issue/{key}`, a parent of a move: `key` of `project`,
+    /// at `level` of the hierarchy.
+    async fn mount_move_parent(server: &MockServer, key: &str, project: &str, level: i32) {
+        let name = match level {
+            1 => "Epic",
+            0 => "Task",
+            _ => "Sub-task",
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{key}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": format!("{project}-1"),
+                "fields": {
+                    "issuetype": {"name": name, "subtask": level < 0, "hierarchyLevel": level},
+                    "project": {"key": project},
+                },
+            })))
+            .mount(server)
+            .await;
+    }
+
+    async fn check_move(
+        server: &MockServer,
+        level: i32,
+        project: &str,
+        parent: &str,
+        moved: &[&str],
+    ) -> Result<()> {
+        let child = ProjectIssueType {
+            id: "1".to_string(),
+            name: "Kind".to_string(),
+            subtask: level < 0,
+            hierarchy_level: Some(level),
+        };
+        let moved: Vec<String> = moved.iter().map(|k| (*k).to_string()).collect();
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        check_move_destination(&client, &child, project, parent, &moved).await
+    }
+
+    /// rust-works/jiraiya#741: what a bulk move was seen to refuse of its
+    /// parent.
+    #[tokio::test]
+    async fn a_move_refuses_a_parent_jira_would() {
+        let server = MockServer::start().await;
+        mount_move_parent(&server, "task", "DEST", 0).await;
+        mount_move_parent(&server, "epic", "DEST", 1).await;
+        mount_move_parent(&server, "sub", "DEST", -1).await;
+        mount_move_parent(&server, "other", "ELSE", 0).await;
+        mount_styled_project(&server, "DEST", "7", "classic").await;
+
+        check_move(&server, 0, "DEST", "epic", &["P-1"])
+            .await
+            .unwrap();
+        check_move(&server, -1, "dest", "task", &["P-1"])
+            .await
+            .unwrap();
+
+        for (level, parent, moved, wanted) in [
+            (
+                1,
+                "epic",
+                "dest-1",
+                "DEST-1 is one of the issues moved, and cannot be their parent",
+            ),
+            (
+                0,
+                "task",
+                "P-1",
+                "DEST-1 cannot be the parent of a Kind: it is a Task",
+            ),
+            (0, "sub", "P-1", "DEST-1 is a sub-task (Sub-task)"),
+            (
+                -1,
+                "epic",
+                "P-1",
+                "DEST-1 cannot be the parent of a Kind: it is a Epic",
+            ),
+            (
+                -1,
+                "other",
+                "P-1",
+                "ELSE-1 cannot be the parent of a Kind in project DEST: a sub-task is in its \
+                 parent's project, which is ELSE",
+            ),
+            (
+                0,
+                "none",
+                "P-1",
+                "the parent none does not exist, or you cannot see it",
+            ),
+            (
+                0,
+                "https://x.example/browse/P-9",
+                "P-1",
+                "`parent` takes an issue key",
+            ),
+        ] {
+            let err = check_move(&server, level, "DEST", parent, &[moved])
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with(wanted), "{err}");
+        }
+    }
+
+    /// A destination named by its ID or a former key is the sub-task parent's
+    /// own project.
+    #[tokio::test]
+    async fn a_move_reads_a_destination_named_otherwise_than_the_parents() {
+        let server = MockServer::start().await;
+        mount_move_parent(&server, "task", "DEST", 0).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "7", "key": "DEST", "name": "Dest", "issueTypes": [],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        check_move(&server, -1, "7", "task", &["P-1"])
+            .await
+            .unwrap();
+        let err = check_move(&server, -1, "gone", "task", &["P-1"])
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with("Failed to check the parent DEST-1: Failed to read project GONE"),
+            "{err}"
+        );
+    }
+
+    /// A standard issue's epic of a team-managed project is refused to a
+    /// company-managed one, as on create (rust-works/jiraiya#705).
+    #[tokio::test]
+    async fn a_move_refuses_a_team_managed_epic_for_a_company_managed_project() {
+        let server = MockServer::start().await;
+        mount_move_parent(&server, "epic", "TEAM", 1).await;
+        mount_styled_project(&server, "TEAM", "1", "next-gen").await;
+        mount_styled_project(&server, "COMP", "2", "classic").await;
+        let err = check_move(&server, 0, "COMP", "epic", &["P-1"])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("TEAM-1 cannot be the parent of a Kind in project COMP"),
+            "{err}"
+        );
     }
 }

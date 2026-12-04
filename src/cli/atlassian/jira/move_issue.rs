@@ -37,7 +37,10 @@ pub struct MoveCommand {
     pub issue_type: String,
 
     /// Destination parent issue (key or ID). Required when the type is a
-    /// subtask type; makes the issues children of an epic otherwise. Also takes the issue's URL.
+    /// subtask type; makes the issues children of an epic otherwise. The
+    /// prompt and the dry run refuse a parent Jira would: one of the issues
+    /// moved, one that is not a level above the type, or, for a subtask, one
+    /// in another project. Also takes the issue's URL.
     #[arg(long, value_name = "KEY", value_parser = pasted_url::issue_key)]
     pub parent: Option<String>,
 
@@ -47,8 +50,8 @@ pub struct MoveCommand {
     /// destination workflow lacks (Jira keeps a status it has), TO one of the
     /// destination workflow's. With it Jira stops sending statuses the
     /// destination lacks to its initial status, so each such status must be
-    /// mapped. Subtasks that move with the issues are not mapped: one in a
-    /// status the destination lacks goes to its initial status.
+    /// mapped. It does not reach subtasks that move with the issues: see
+    /// --subtask-status-map.
     #[arg(long = "status-map", value_name = "FROM=TO")]
     pub status_map: Vec<String>,
 
@@ -68,11 +71,23 @@ pub struct MoveCommand {
 
     /// The type the subtasks that move to the destination project with the
     /// issues take there, by name (any case) or ID: one of its subtask types.
-    /// Without it, and without --subtask-field, Jira picks one. The issues
-    /// must stay able to have subtasks, so not with a --type that is a
-    /// subtask type or above a task, such as an epic.
+    /// Without it, and without --subtask-status-map or --subtask-field, Jira
+    /// picks one. The subtasks must stay subtasks, so not with a --type above a
+    /// task, such as an epic. With a subtask --type they go under --parent
+    /// beside the issues.
     #[arg(long = "subtask-type", value_name = "NAME|ID")]
     pub subtask_type: Option<String>,
+
+    /// Moves the subtasks that go to the destination project with the issues
+    /// and are in status FROM to the status TO of their type's workflow there,
+    /// each a name (any case) or ID, as --status-map does for the issues. Can
+    /// be used multiple times. With it, map every status that workflow lacks
+    /// among them. Without it such a subtask goes to the initial status; with
+    /// a subtask --type and no --subtask option Jira refuses the move instead.
+    /// Where the destination has more than one subtask type, name theirs with
+    /// --subtask-type.
+    #[arg(long = "subtask-status-map", value_name = "FROM=TO")]
+    pub subtask_status_map: Vec<String>,
 
     /// Gives the subtasks that move to the destination project with the
     /// issues a value for a field their type there requires, as --field gives
@@ -110,7 +125,7 @@ impl MoveCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
-        let status_map = parse_status_map_args(&self.status_map)?;
+        let status_map = parse_status_map_args("--status-map", &self.status_map)?;
         let parse = |flag: &str, fields: &[String]| {
             fields
                 .iter()
@@ -119,8 +134,11 @@ impl MoveCommand {
         };
         let fields = parse("--field", &self.fields)?;
         let subtask_fields = parse("--subtask-field", &self.subtask_fields)?;
+        let subtask_status_map =
+            parse_status_map_args("--subtask-status-map", &self.subtask_status_map)?;
         let choices = SubtaskChoices {
             issue_type: self.subtask_type.as_deref(),
+            status_map: &subtask_status_map,
             fields: &subtask_fields,
         };
         let keys = self.selection.resolve(client).await?;
@@ -183,7 +201,7 @@ impl MoveCommand {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod tests {
     use super::*;
-    use crate::atlassian::jira_move_subtasks::tests::{mount_parents, parent};
+    use crate::atlassian::jira_move_subtasks::tests::{mount_parents, mount_place, parent};
     use crate::cli::atlassian::jira::bulk::tests::{
         forced, mock_client, mount_task, run_out, selection, FAST,
     };
@@ -215,6 +233,7 @@ pub(crate) mod tests {
             status_map: vec![],
             fields: vec![],
             subtask_type: None,
+            subtask_status_map: vec![],
             subtask_fields: vec![],
             write,
         }
@@ -398,6 +417,7 @@ pub(crate) mod tests {
             vec![parent("P-1", "P", &[]), parent("P-2", "P", &[])],
         )
         .await;
+        mount_place(&server, "DEST-5", "DEST", 0).await;
         let client = mock_client(&server.uri());
         let mut cmd = move_cmd(BulkWriteArgs::default());
         cmd.issue_type = "10113".to_string();
@@ -424,6 +444,7 @@ pub(crate) mod tests {
             vec![parent("P-1", "P", &[]), parent("P-2", "P", &[])],
         )
         .await;
+        mount_place(&server, "DEST-5", "DEST", 0).await;
         let client = mock_client(&server.uri());
         let mut cmd = move_cmd(BulkWriteArgs {
             dry_run: true,
@@ -469,6 +490,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         cmd.parent = Some("P-9".to_string());
+        mount_place(&server, "P-9", "P", 0).await;
         // The project is the issues' own, so they are only converted.
         cmd.project = "P".to_string();
         Mock::given(method("GET"))
@@ -604,6 +626,151 @@ pub(crate) mod tests {
         assert_eq!(err, "expected --subtask-field \"NAME=VALUE\", got 'Labels'");
     }
 
+    #[tokio::test]
+    async fn a_move_maps_the_subtasks_statuses_to_a_subtask_type() {
+        // rust-works/jiraiya#742: the sub-tasks of an issue converted in
+        // another project, in a status the workflow there lacks.
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_parents(
+            &server,
+            vec![
+                parent("P-1", "P", &[("P-3", "1", "Review")]),
+                parent("P-2", "P", &[]),
+            ],
+        )
+        .await;
+        mount_mapping_reads(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/move"))
+            .and(body_partial_json(
+                serde_json::json!({"targetToSourcesMapping": {
+                    "DEST,10113,DEST-5": {
+                        "inferStatusDefaults": true,
+                        "inferSubtaskTypeDefault": false,
+                        "issueIdsOrKeys": ["P-1", "P-2"],
+                    },
+                    "DEST,10113": {
+                        "inferStatusDefaults": false,
+                        "issueIdsOrKeys": ["P-3"],
+                        "targetStatus": [{"statuses": {"3": ["1"]}}],
+                    },
+                }}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "80"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/DEST/statuses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "10113", "name": "Subtask", "subtask": true,
+                 "statuses": [{"id": "3", "name": "In Progress"}]},
+            ])))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut cmd = move_cmd(forced());
+        cmd.issue_type = "Subtask".to_string();
+        cmd.parent = Some("DEST-5".to_string());
+        cmd.subtask_status_map = vec!["review=in progress".to_string()];
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        result.unwrap();
+        assert!(out.starts_with("Submitted bulk move task 80."), "{out}");
+
+        cmd.subtask_status_map = vec!["review".to_string()];
+        let (result, _) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        let err = result.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "expected --subtask-status-map \"FROM=TO\", got 'review'"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_and_a_prompt_refuse_what_jira_would() {
+        // rust-works/jiraiya#741: a sub-task beside a standard issue, and a
+        // parent Jira refuses.
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_parents(
+            &server,
+            vec![
+                serde_json::json!({"id": "1", "key": "P-1", "fields": {
+                    "issuetype": {"subtask": false},
+                }}),
+                serde_json::json!({"id": "2", "key": "P-2", "fields": {
+                    "issuetype": {"subtask": true}, "parent": {"key": "P-1"},
+                }}),
+            ],
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        for write in [
+            BulkWriteArgs::default(),
+            BulkWriteArgs {
+                dry_run: true,
+                ..BulkWriteArgs::default()
+            },
+        ] {
+            let cmd = move_cmd(write);
+            let (result, out) =
+                run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.starts_with("Sub-task P-2 cannot move in one move with P-1:"),
+                "{err}"
+            );
+            assert!(out.is_empty(), "{out}");
+        }
+
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_parents(
+            &server,
+            vec![parent("P-1", "P", &[]), parent("P-2", "P", &[])],
+        )
+        .await;
+        mount_place(&server, "P-2", "DEST", 1).await;
+        let client = mock_client(&server.uri());
+        let mut cmd = move_cmd(BulkWriteArgs {
+            dry_run: true,
+            ..BulkWriteArgs::default()
+        });
+        cmd.parent = Some("P-2".to_string());
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "P-2 is one of the issues moved, and cannot be their parent"
+        );
+        assert!(out.is_empty(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_forced_move_leaves_the_parent_to_jira() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_task(&server, "move", "COMPLETE").await;
+        let client = mock_client(&server.uri());
+        let mut cmd = move_cmd(forced());
+        cmd.parent = Some("DEST-5".to_string());
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        result.unwrap();
+        assert!(out.starts_with("Submitted bulk move task 77."), "{out}");
+        assert!(
+            !server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.url.path() == "/rest/api/3/issue/DEST-5"),
+            "the parent is not read"
+        );
+    }
+
     #[test]
     fn move_parses_the_subtask_flags() {
         let cmd = MoveCommand::try_parse_from([
@@ -619,8 +786,11 @@ pub(crate) mod tests {
             "Team=Red",
             "--subtask-field",
             "Size=1",
+            "--subtask-status-map",
+            "In Review=Done",
         ])
         .unwrap();
+        assert_eq!(cmd.subtask_status_map, ["In Review=Done"]);
         assert_eq!(cmd.subtask_type.as_deref(), Some("Sub-task"));
         assert_eq!(cmd.subtask_fields, ["Team=Red", "Size=1"]);
     }

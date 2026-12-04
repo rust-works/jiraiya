@@ -1162,9 +1162,13 @@ jiraiya jira move PROJ-7 --project NEW --type Subtask --parent NEW-3
 jiraiya jira move --jql "project = PROJ AND labels = migrate" --project NEW --type Story --wait
 jiraiya jira move PROJ-1 --project NEW --type Task --status-map "In Review=In Progress" \
   --field "Fix versions=1.0" --field "Team=Platform"
-# Choosing the type of the subtasks that go along, and their required fields
+# Choosing the type of the subtasks that go along, their statuses and fields
 jiraiya jira move PROJ-1 --project NEW --type Task --field "Team=Platform" \
-  --subtask-type "Sub-task" --subtask-field "Team=Platform"
+  --subtask-type "Sub-task" --subtask-status-map "In Review=In Progress" \
+  --subtask-field "Team=Platform"
+# Converting an issue with subtasks to a subtask type in another project
+jiraiya jira move PROJ-1 --project NEW --type Sub-task --parent NEW-3 \
+  --subtask-status-map "In Review=In Progress"
 
 # Transition many issues; the name is resolved in each workflow
 jiraiya jira bulk transitions --jql "sprint in openSprints()"
@@ -1197,6 +1201,19 @@ jiraiya jira bulk create batch.yaml
   status, and subtasks follow their parent. `--parent` is required for a
   subtask type, and its key is sent in upper case, which Jira's bulk move
   insists on.
+- A move takes standard issues or sub-tasks, not both: Jira refuses a
+  selection that mixes them, whatever it moves them to, and so do the prompt,
+  `--dry-run` and a move given a `--subtask-*` option. Leave out the sub-tasks
+  whose parents you name, which go with them, and move the others on their
+  own; in a query, `AND issuetype in standardIssueTypes()` leaves sub-tasks
+  out.
+- The prompt and `--dry-run` also read `--parent` and refuse one Jira would:
+  an issue that does not exist, one of the issues moved, a sub-task, an issue
+  that is not a level above the type, and, for a subtask type, an issue of
+  another project than `--project`. For a standard type, an epic of a
+  team-managed project is refused for a company-managed destination; other
+  epics of another project are left to Jira. A forced move reads none of this
+  and is refused by Jira itself, before anything changes.
 - Converting an issue that has subtasks to a subtask type moves them too: a
   subtask cannot have subtasks, so they end up under `--parent` beside it.
   Converting one to an epic is not refused, and can leave its subtasks with no
@@ -1208,8 +1225,8 @@ jiraiya jira bulk create batch.yaml
   have (labels, due date and priority were kept in a live move).
 - Jira refuses to convert an issue to a subtask type in another project when
   one of its subtasks is in a status the workflow there lacks, and
-  `--status-map` does not help. Move it to that project as another type first,
-  then convert it there, naming it by its new key.
+  `--status-map` does not help: it does not reach subtasks.
+  `--subtask-status-map` maps their statuses in the same move.
 - The prompt and `--dry-run` name the subtasks of the selected issues and say
   which of the above applies, including the required fields they leave empty,
   for which Jira refuses the whole move:
@@ -1218,14 +1235,15 @@ jiraiya jira bulk create batch.yaml
   Would move 1 issue (PROJ-1) and its 2 sub-tasks (PROJ-2, PROJ-3) to NEW as Task.
   Sub-tasks PROJ-2, PROJ-3 move to NEW with their parent.
   In NEW, PROJ-2, PROJ-3 get new keys and the type "Sub-task".
-  The "Sub-task" workflow of NEW lacks "In Review" (PROJ-3): that sub-task goes to its initial status, whatever the status mappings say.
+  The "Sub-task" workflow of NEW lacks "In Review" (PROJ-3): that sub-task goes to its initial status, whatever `--status-map` (MCP: `status_map`) says. `--subtask-status-map` (MCP: `subtask_status_map`) can choose another.
   NEW requires of a "Sub-task" what sub-tasks leave empty: "Team" (customfield_10001; empty on PROJ-2, PROJ-3). Expect Jira to refuse the whole move unless `--subtask-field` (MCP: `subtask_fields`) gives each a value; `--field` (MCP: `fields`) values do not reach sub-tasks.
   Expect Jira to clear what belongs to the old project: components (PROJ-2); and the values of sub-task fields that NEW does not have.
   ```
 
   These are warnings read from the destination's workflows and create screens,
   so the move is still yours to confirm. `--force` without `--dry-run` reads the
-  subtasks only for `--subtask-type` or `--subtask-field`.
+  subtasks only for `--subtask-type`, `--subtask-status-map` or
+  `--subtask-field`.
 - `jira move --status-map FROM=TO` chooses where the issues in status FROM go:
   FROM is a status the issues are in and TO one of the destination workflow's,
   each a name (any case) or ID. With any mapping Jira no longer sends the
@@ -1234,25 +1252,32 @@ jiraiya jira bulk create batch.yaml
   Jira keeps an issue in a status the destination workflow also has and ignores
   a mapping of it, so mapping such a status to another one is refused:
   transition the issues after the move instead.
-- Subtasks that move with their parent are not mapped. Jira sends a subtask in
-  a status the destination lacks to the destination's initial status, even
-  when a mapping names that status. A subtask keeps its own field values, and
+- `--status-map` does not reach subtasks that move with their parent. Jira
+  sends such a subtask in a status the destination lacks to the destination's
+  initial status, even when a mapping names that status, or, converting to a
+  subtask type in another project, refuses the move; `--subtask-status-map`
+  maps it. A subtask keeps its own field values, and
   `--field` does not reach it: if one leaves a field the destination requires
   empty, Jira refuses the whole move (HTTP 400, before anything changes),
   naming the subtask and the field. `--subtask-field` gives it a value.
 - `jira move --subtask-type NAME|ID` chooses the type the subtasks that move to
   another project with the selected issues take there (without it Jira picks
-  one of the project's subtask types), and `--subtask-field NAME=VALUE` gives
-  them a value for a field that type requires, resolved and sent as `--field`
-  is: subtasks that have a value keep it, a field the type does not require is
+  one of the project's subtask types), `--subtask-status-map FROM=TO` maps
+  their statuses to those of that type's workflow, and `--subtask-field
+  NAME=VALUE` gives them a value for a field the type requires. The last two
+  are resolved and checked as `--status-map` and `--field` are: with any status
+  mapping, map every status the workflow lacks among the subtasks; subtasks
+  that have a field value keep it, a field the type does not require is
   refused, and with any, give one for each required field that some subtask
-  leaves empty. Without `--subtask-type`, `--subtask-field` takes the
-  destination's only subtask type, and is refused where there are several. Each
-  subtask keeps its parent. Both are refused when the move names no subtask
-  that leaves its project, when `--type` is a subtask type or above a task
-  (an epic), and when some subtask of the selected issues is already in the
-  destination: Jira takes this mapping only for every subtask of the issues
-  moved, so move the issues already there on their own.
+  leaves empty. Without `--subtask-type` the other two take the destination's
+  only subtask type, and are refused where there are several. A subtask so
+  mapped goes to the initial status when its own is lacking and unmapped. Each
+  keeps its parent; with a subtask `--type`, it goes under `--parent` beside
+  the issues. All three are refused when the move names no subtask that leaves
+  its project, when `--type` is above a task (an epic), and when some subtask
+  of the selected issues is already in the destination: Jira takes this
+  mapping only for every subtask of the issues moved, so move the issues
+  already there on their own.
 - `jira move --field NAME=VALUE` gives a value for a field the destination
   requires, named (any case) or by ID as its create screen lists it. Issues
   that have a value keep it. VALUE is JFM for a rich-text field and `a,b` or

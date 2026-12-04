@@ -11,9 +11,9 @@
 //! status the destination lacks must be mapped; one left out is refused before
 //! the request. Jira keeps an issue in a status the destination has and
 //! ignores a mapping of it, so such a mapping is refused too. Subtasks that
-//! move with their parent take neither: Jira sends one in a status the
-//! destination lacks to its initial status, whatever the mapping. What else a
-//! move does to them is in [`crate::atlassian::jira_move_subtasks`].
+//! move with their parent take none of them: they are mapped apart
+//! (`--subtask-status-map`, `subtask_status_map`), and what else a move does to
+//! them is in [`crate::atlassian::jira_move_subtasks`].
 //!
 //! A field mapping (`--field NAME=VALUE`, `fields`) gives a value for a field
 //! the destination requires. It is resolved against the destination's create
@@ -96,18 +96,18 @@ impl AtlassianClient {
     }
 }
 
-/// Splits `FROM=TO` arguments (`--status-map`) into pairs, at the first
-/// `=`.
+/// Splits the `FROM=TO` arguments of `flag` (`--status-map`,
+/// `--subtask-status-map`) into pairs, at the first `=`.
 ///
 /// # Errors
 ///
 /// When an argument has no `=`, or either side is empty.
-pub fn parse_status_map_args(args: &[String]) -> Result<Vec<(String, String)>> {
+pub fn parse_status_map_args(flag: &str, args: &[String]) -> Result<Vec<(String, String)>> {
     args.iter()
         .map(|arg| {
             let (from, to) = arg
                 .split_once('=')
-                .with_context(|| format!("expected --status-map \"FROM=TO\", got '{arg}'"))?;
+                .with_context(|| format!("expected {flag} \"FROM=TO\", got '{arg}'"))?;
             status_pair(from, to)
         })
         .collect()
@@ -593,12 +593,14 @@ mod tests {
 
     #[test]
     fn status_map_arguments_split_on_the_first_equals() {
-        let parsed =
-            parse_status_map_args(&[" In Review = Done ".to_string(), "a=b=c".to_string()])
-                .unwrap();
+        let parsed = parse_status_map_args(
+            "--status-map",
+            &[" In Review = Done ".to_string(), "a=b=c".to_string()],
+        )
+        .unwrap();
         assert_eq!(parsed, pairs(&[("In Review", "Done"), ("a", "b=c")]));
         for bad in ["Review", "=Done", "Review= "] {
-            let e = parse_status_map_args(&[bad.to_string()]).unwrap_err();
+            let e = parse_status_map_args("--status-map", &[bad.to_string()]).unwrap_err();
             assert!(e.to_string().contains("FROM=TO"), "{bad}: {e}");
         }
         assert_eq!(
