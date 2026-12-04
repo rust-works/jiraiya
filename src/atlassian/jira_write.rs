@@ -862,7 +862,8 @@ const SITE_SEARCH_LIMIT: u32 = 1000;
 /// after the caller's advice. Jira can hide a user's email address (their
 /// profile visibility), and one it hides cannot be matched (see
 /// [`exact_matches`]), so no advice may count on it.
-const MATCH_RULE: &str = "a display name or email must match in full, and an email only matches \
+pub(crate) const MATCH_RULE: &str =
+    "a display name or email must match in full, and an email only matches \
      where Jira shows it to you";
 
 /// Finds the one active user a frontmatter `assignee` names among the users
@@ -3335,8 +3336,7 @@ mod tests {
                      (`jira_user_assignable`) lists them. Give their account ID instead, in \
                      `assignee_account_id:` or as `jira write --assignee` (the `assignee` \
                      parameter of `jira_write`; `jira user search`, MCP `jira_user_search`, \
-                     finds it): a display name or email must match in full, and an email only \
-                     matches where Jira shows it to you"
+                     finds it): {MATCH_RULE}"
                 )
             );
         }

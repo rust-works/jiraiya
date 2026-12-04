@@ -174,6 +174,7 @@ mod tests {
     use super::*;
     use crate::atlassian::auth::AtlassianAuth;
     use crate::atlassian::jira_deployment::ServerDcUnsupported;
+    use crate::atlassian::jira_write::MATCH_RULE;
 
     const ALICE: &str = "123456:00000000-0000-0000-0000-00000000000a";
 
@@ -313,11 +314,11 @@ mod tests {
             .to_string();
         assert_eq!(
             err,
-            "assignee `Nobody Here` matches 0 active users who can be assigned PROJ-1, so it \
-             cannot be applied; `jira user assignable --issue PROJ-1` (`jira_user_assignable`) \
-             lists them. Give their account ID instead (`jira user search`, MCP \
-             `jira_user_search`, finds it): a display name or email must match in full, and an \
-             email only matches where Jira shows it to you"
+            format!(
+                "assignee `Nobody Here` matches 0 active users who can be assigned PROJ-1, so \
+                 it cannot be applied; `jira user assignable --issue PROJ-1` \
+                 (`jira_user_assignable`) lists them. {OTHERWISE}: {MATCH_RULE}"
+            )
         );
     }
 
@@ -345,8 +346,7 @@ mod tests {
             format!(
                 "assignee `Sam` matches 2 active users who can be assigned PROJ-1, so it cannot \
                  be applied. The matches: Sam <sam@example.com> (account ID sam-1); sam \
-                 (account ID sam-2). {OTHERWISE}: a display name or email must match in full, \
-                 and an email only matches where Jira shows it to you"
+                 (account ID sam-2). {OTHERWISE}: {MATCH_RULE}"
             )
         );
         let requests = server.received_requests().await.unwrap();
