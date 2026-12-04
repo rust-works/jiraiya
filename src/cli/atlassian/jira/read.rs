@@ -22,7 +22,7 @@ use crate::cli::atlassian::web::{self, WebArgs};
 use crate::utils::terminal::{safe_eprintln, Document};
 
 /// Fetches one or more JIRA issues and outputs them as JFM markdown or ADF
-/// JSON. `--section` outputs one section of an issue's description.
+/// JSON.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// JIRA issue keys (e.g., PROJ-123), one or more, separated by spaces or

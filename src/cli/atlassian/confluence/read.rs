@@ -15,7 +15,7 @@ use crate::cli::atlassian::web::{self, WebArgs};
 use crate::utils::terminal::{safe_eprintln, Document};
 
 /// Fetches a Confluence page and outputs it as JFM markdown, ADF JSON or, with
-/// `--rendered`, as it shows. `--section` outputs one section of it.
+/// `--rendered`, as it shows.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.

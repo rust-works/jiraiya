@@ -1912,10 +1912,12 @@ jiraiya jira read PROJ-123 --section "## Steps"
   (`type: confluence-section` or `jira-section`). `write`, `create`, comments
   and `convert` refuse it, since writing it as the body would delete the rest.
   Keep its frontmatter and the comment line under it.
-- `patch --section` of the same heading takes the file back. It is refused for
-  another page or issue, with `--append`, or if the heading line was changed,
-  and a page that has changed since the section was read is a version conflict
-  (`--version` names another version to edit).
+- `patch --section` of the same heading (and `--occurrence`) takes the file
+  back. It is refused for another page, issue or section, with `--append`, or
+  if the heading line was changed, and a page that has changed since the
+  section was read is a version conflict (`--version` names another version to
+  edit). A Jira description has no version, so the section is replaced as it is
+  then.
 - `--section` outputs JFM only. It goes with `--version` and `--out-file`, and
   not with `--rendered` or `--format adf`. `jira read --section` takes one key,
   and not `--fields` or `--all-fields`.

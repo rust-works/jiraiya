@@ -10,7 +10,9 @@ use anyhow::{bail, Context, Result};
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::adf_compare;
-use crate::atlassian::adf_patch::{apply_patch, jfm_diff, starts_with_heading, PatchEdit};
+use crate::atlassian::adf_patch::{
+    apply_patch, jfm_diff, names_heading_read, starts_with_heading, PatchEdit,
+};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
@@ -24,7 +26,7 @@ use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::recheck::recheck_write;
-use crate::atlassian::section_view::{take_section_view, SectionSource};
+use crate::atlassian::section_view::{take_section_view, SectionRead, SectionSource};
 
 /// The product whose content an edit is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,10 +42,10 @@ pub enum PatchProduct {
 pub struct Fragment {
     /// The blocks.
     pub content: Vec<AdfNode>,
-    /// Where they were read from, when the input is a section read with its
-    /// frontmatter (see [`crate::atlassian::section_view`]). The edit is held
-    /// to it by [`hold_to_source`].
-    pub source: Option<SectionSource>,
+    /// Set when the input is a section read (see
+    /// [`crate::atlassian::section_view`]). The edit is held to it by
+    /// [`hold_to_read`].
+    pub read: Option<SectionRead>,
 }
 
 /// Converts the new content of a section edit: JFM markdown without
@@ -55,8 +57,8 @@ pub struct Fragment {
 pub fn parse_fragment(input: &str, adf: bool, product: PatchProduct) -> Result<Fragment> {
     // A section read is the one view a section edit takes.
     let view = if adf { None } else { take_section_view(input)? };
-    let (input, source) = match &view {
-        Some((markdown, source)) => (markdown.as_str(), source.clone()),
+    let (input, read) = match &view {
+        Some((markdown, read)) => (markdown.as_str(), Some(read.clone())),
         None => (input, None),
     };
     refuse_rendered(input)?;
@@ -67,7 +69,7 @@ pub fn parse_fragment(input: &str, adf: bool, product: PatchProduct) -> Result<F
         };
         return Ok(Fragment {
             content: doc.content,
-            source,
+            read,
         });
     }
     // A whole document is the whole body, not a section's: refuse it rather
@@ -86,32 +88,96 @@ pub fn parse_fragment(input: &str, adf: bool, product: PatchProduct) -> Result<F
     };
     Ok(Fragment {
         content: doc.content,
-        source,
+        read,
     })
 }
 
-/// Holds `edit` of `current`, on the site at `instance_url`, to `source`, the
+/// Holds `edit` of `current`, on the site at `instance_url`, to `read`, the
 /// section read its new content is: returns `checks` with the version read,
 /// unless a version is already expected.
 ///
 /// # Errors
 ///
 /// Fails when the read is of another page, blog post, issue or site, when the
-/// edit appends it (which would repeat the section), or when it does not start
-/// with the heading of the section being replaced (a section edit cannot
-/// rename a heading, so another heading would be added below it).
-pub fn hold_to_source(
-    source: Option<&SectionSource>,
+/// edit appends it (which would repeat the section), when it replaces another
+/// section than the one read, or when the content does not start with that
+/// section's heading as read (a section edit cannot change a heading, so
+/// another would be added below it, or the change dropped). The last two are
+/// left to [`plan_patch`]'s version conflict when the page has moved on.
+pub fn hold_to_read(
+    read: Option<&SectionRead>,
     current: &ContentItem,
     instance_url: &str,
     edit: &PatchEdit,
     mut checks: PatchChecks,
 ) -> Result<PatchChecks> {
-    let Some(source) = source else {
-        return Ok(checks);
+    let source = match read {
+        None => return Ok(checks),
+        Some(SectionRead::Marked) => None,
+        Some(SectionRead::From(source)) => Some(source),
     };
+    if let Some(source) = source {
+        check_read_of(source, current, instance_url)?;
+        checks.expected_version = checks.expected_version.or(source.version);
+    }
+    let (section, content) = match edit {
+        PatchEdit::ReplaceSection { section, content } => (section, content),
+        PatchEdit::AppendToSection { .. } => bail!(
+            "The new content is a read of the whole section, so appending it would repeat what \
+             the section holds. Replace the section with it (without `--append`; MCP `append`), \
+             or append only the new blocks, without the frontmatter and marker line"
+        ),
+        PatchEdit::FindReplace { .. } => return Ok(checks),
+    };
+    // On a page that has moved on, that is the thing to say.
+    if let ContentMetadata::Confluence {
+        version: Some(version),
+        ..
+    } = current.metadata
+    {
+        if checks
+            .expected_version
+            .is_some_and(|expected| expected != version)
+        {
+            return Ok(checks);
+        }
+    }
+    let body = match &current.body_adf {
+        Some(value) if !value.is_null() => serde_json::from_value(value.clone())
+            .with_context(|| format!("Failed to parse the current body of {}", current.id))?,
+        _ => AdfDocument::new(),
+    };
+    if let Some(at) = source.and_then(|source| source.at.as_ref()) {
+        match names_heading_read(&body, section, at)? {
+            Some(true) => {}
+            Some(false) => bail!(
+                "The new content is a read of another section than the one being replaced. \
+                 Nothing was changed: name the section it was read from, with the same heading \
+                 and occurrence (`--section`/`--occurrence`; MCP `section`/`occurrence`)"
+            ),
+            None => bail!(
+                "The headings named {:?} in {} are not those there were when the section was \
+                 read. Nothing was changed: read the section again",
+                at.heading,
+                current.id
+            ),
+        }
+    }
+    if !starts_with_heading(&body, section, content)? {
+        bail!(
+            "The new content is a section read that does not start with the heading of the \
+             section being replaced. Nothing was changed: name the section it was read from, and \
+             leave its heading line as read (a section edit cannot change a heading)"
+        );
+    }
+    Ok(checks)
+}
+
+/// Fails unless `source` is a read of `current`, on the site at
+/// `instance_url`.
+fn check_read_of(source: &SectionSource, current: &ContentItem, instance_url: &str) -> Result<()> {
     let noun = |content_type: Option<ConfluenceContentType>| {
-        content_type.map_or("issue", |content_type| content_type.noun())
+        content_type.map_or("issue", ConfluenceContentType::noun)
     };
     let target = match &current.metadata {
         ContentMetadata::Confluence { content_type, .. } => Some(*content_type),
@@ -120,48 +186,22 @@ pub fn hold_to_source(
     // Issue keys are matched in any case, as Jira matches them.
     let other_id = !source.id.is_empty() && !source.id.eq_ignore_ascii_case(&current.id);
     let other_site = !source.instance.is_empty() && !same_site(&source.instance, instance_url);
-    if source.content_type != target || other_id || other_site {
-        let site = if other_site {
-            format!(" on {}", source.instance)
-        } else {
-            String::new()
-        };
-        bail!(
-            "The new content is a read of a section of {} {}{site}, not of {} {} being patched. \
-             Nothing was changed. To copy it there, remove its frontmatter and marker line",
-            noun(source.content_type),
-            source.id,
-            noun(target),
-            current.id
-        );
+    if source.content_type == target && !other_id && !other_site {
+        return Ok(());
     }
-    match edit {
-        PatchEdit::AppendToSection { .. } => bail!(
-            "The new content is a read of the whole section, so appending it would repeat what \
-             the section holds. Replace the section with it (without `--append`; MCP `append`), \
-             or append only the new blocks, without the frontmatter and marker line"
-        ),
-        PatchEdit::ReplaceSection { section, content } => {
-            let body = match &current.body_adf {
-                Some(value) if !value.is_null() => serde_json::from_value(value.clone())
-                    .with_context(|| {
-                        format!("Failed to parse the current body of {}", current.id)
-                    })?,
-                _ => AdfDocument::new(),
-            };
-            if !starts_with_heading(&body, section, content)? {
-                bail!(
-                    "The new content is a section read that does not start with the heading of \
-                     the section being replaced. Nothing was changed: name the section it was \
-                     read from, and leave its heading line as read (a section edit cannot rename \
-                     a heading)"
-                );
-            }
-        }
-        PatchEdit::FindReplace { .. } => {}
-    }
-    checks.expected_version = checks.expected_version.or(source.version);
-    Ok(checks)
+    let site = if other_site {
+        format!(" on {}", source.instance)
+    } else {
+        String::new()
+    };
+    bail!(
+        "The new content is a read of a section of {} {}{site}, not of {} {} being patched. \
+         Nothing was changed. To copy it there, remove its frontmatter and marker line",
+        noun(source.content_type),
+        source.id,
+        noun(target),
+        current.id
+    )
 }
 
 /// What an edit checks before it is made.
@@ -382,7 +422,7 @@ fn same_body(a: Option<&serde_json::Value>, b: Option<&serde_json::Value>) -> bo
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::atlassian::adf_patch::{Matches, SectionSelector};
+    use crate::atlassian::adf_patch::{Matches, ReadAt, SectionSelector};
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_api::ConfluenceApi;
     use crate::atlassian::confluence_media::UNKNOWN_MEDIA_ID;
@@ -1100,29 +1140,32 @@ mod tests {
 
     #[test]
     fn a_section_read_holds_the_edit_to_the_version_read() {
-        let Fragment { content, source } = section_read("Install");
+        let Fragment { content, read } = section_read("Install");
         let edit = replace_with("Install", content);
-        let checks = hold_to_source(source.as_ref(), &current(), SITE, &edit, unchecked()).unwrap();
+        let checks = hold_to_read(read.as_ref(), &current(), SITE, &edit, unchecked()).unwrap();
         assert_eq!(checks.expected_version, Some(3));
         // A version given takes its place.
         let given = PatchChecks {
             expected_version: Some(9),
             ..unchecked()
         };
-        let checks = hold_to_source(source.as_ref(), &current(), SITE, &edit, given).unwrap();
+        let checks = hold_to_read(read.as_ref(), &current(), SITE, &edit, given).unwrap();
         assert_eq!(checks.expected_version, Some(9));
         // New content that is no section read holds the edit to nothing.
-        let checks = hold_to_source(None, &current(), SITE, &edit, unchecked()).unwrap();
+        let checks = hold_to_read(None, &current(), SITE, &edit, unchecked()).unwrap();
         assert_eq!(checks.expected_version, None);
     }
 
     #[test]
     fn a_section_read_is_refused_elsewhere() {
-        let Fragment { content, source } = section_read("Install");
-        let source = source.unwrap();
+        let Fragment { content, read } = section_read("Install");
+        let Some(SectionRead::From(source)) = read else {
+            unreachable!("a section read with its frontmatter: {read:?}");
+        };
         let edit = replace_with("Install", content.clone());
         let refused = |source: &SectionSource, current: &ContentItem, edit: &PatchEdit| {
-            hold_to_source(Some(source), current, SITE, edit, unchecked())
+            let read = SectionRead::From(source.clone());
+            hold_to_read(Some(&read), current, SITE, edit, unchecked())
                 .unwrap_err()
                 .to_string()
         };
@@ -1169,8 +1212,64 @@ mod tests {
         assert!(err.contains("appending it would repeat"), "{err}");
 
         // A read of another section would put its heading below this one's.
-        let err = refused(&source, &current(), &replace_with("Usage", content));
+        let err = refused(&source, &current(), &replace_with("Usage", content.clone()));
+        assert!(err.contains("a read of another section"), "{err}");
+        // Without the line it was read at, the heading still has to match.
+        let unplaced = SectionSource {
+            at: None,
+            ..source.clone()
+        };
+        let err = refused(
+            &unplaced,
+            &current(),
+            &replace_with("Usage", content.clone()),
+        );
         assert!(err.contains("does not start with the heading"), "{err}");
+        // The headings of that name are no longer those read.
+        let regrown = SectionSource {
+            at: source.at.clone().map(|at| ReadAt { matching: 2, ..at }),
+            ..source.clone()
+        };
+        let err = refused(&regrown, &current(), &edit);
+        assert!(
+            err.starts_with("The headings named \"## Install\" in 12345 are not those"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_section_read_of_a_page_that_has_moved_on_is_left_to_the_version_conflict() {
+        let Fragment { content, read } = section_read("Install");
+        let moved = ContentItem {
+            body_adf: Some(json!({"version": 1, "type": "doc", "content": []})),
+            metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::Page,
+                space_key: "ENG".to_string(),
+                status: Some("current".to_string()),
+                version: Some(4),
+                parent_id: None,
+            },
+            ..current()
+        };
+        let edit = replace_with("Install", content);
+        let checks = hold_to_read(read.as_ref(), &moved, SITE, &edit, unchecked()).unwrap();
+        assert_eq!(checks.expected_version, Some(3));
+    }
+
+    #[test]
+    fn marked_content_without_frontmatter_is_not_appended_or_put_elsewhere() {
+        let marked = SectionRead::Marked;
+        let content = section_read("Install").content;
+        let held =
+            |edit: &PatchEdit| hold_to_read(Some(&marked), &current(), SITE, edit, unchecked());
+        let checks = held(&replace_with("Install", content.clone())).unwrap();
+        assert_eq!(checks.expected_version, None);
+        assert!(held(&replace_with("Usage", content.clone())).is_err());
+        assert!(held(&PatchEdit::AppendToSection {
+            section: section("Install"),
+            content,
+        })
+        .is_err());
     }
 
     #[test]
@@ -1203,25 +1302,27 @@ mod tests {
                 instance: String::new(),
                 id: id.to_string(),
                 version: None,
+                at: None,
             };
-            let checks = hold_to_source(Some(&source), &current, SITE, &find, unchecked()).unwrap();
+            let read = SectionRead::From(source);
+            let checks = hold_to_read(Some(&read), &current, SITE, &find, unchecked()).unwrap();
             assert_eq!(checks.expected_version, None, "{id:?}");
         }
     }
 
     #[test]
     fn a_section_read_of_a_body_that_cannot_be_read_is_an_error() {
-        let Fragment { content, source } = section_read("Install");
+        let Fragment { content, read } = section_read("Install");
         for (body, wanted) in [
             (Some(json!(7)), "Failed to parse the current body of 12345"),
-            (None, "the document has no headings"),
+            (None, "are not those there were when the section was read"),
         ] {
             let broken = ContentItem {
                 body_adf: body,
                 ..current()
             };
-            let err = hold_to_source(
-                source.as_ref(),
+            let err = hold_to_read(
+                read.as_ref(),
                 &broken,
                 SITE,
                 &replace_with("Install", content.clone()),

@@ -1238,6 +1238,7 @@ Run the installer.
 | `version`      | The version of the page or blog post read. Jira issues have none.                                           |
 | `section`      | The heading, as `--section` (`section`) takes it.                                                           |
 | `occurrence`   | Which of the headings `section` matches this is, for `--occurrence` (`occurrence`); only when more than one. |
+| `occurrences`  | How many headings `section` matched; only with `occurrence`.                                                |
 
 A section read is not the document, and writing it as one would delete the rest.
 So everything that takes a whole body (a write, create, comment, description or
@@ -1253,9 +1254,13 @@ The frontmatter and the marker line are dropped, as is the heading, which the
 edit keeps. With the frontmatter, the edit is also held to the read:
 
 - It is refused for another page, blog post, issue or site than the one read.
+- A replace is refused unless `--section` and `--occurrence` name the section
+  `section` and `occurrence` say was read, and refused when the number of
+  headings of that name has changed since, since which one was read can then
+  not be told.
 - A replace is refused unless the content still starts with the heading of the
-  section being replaced, so a renamed heading, or a read of another section,
-  is not added below it.
+  section being replaced, of the same level, text and formatting, since an edit
+  cannot change a heading.
 - An append is refused, since it would repeat the section.
 - A Confluence edit is refused, as a version conflict, unless the page is still
   at `version`. After one edit of a page, read its other sections again, or
@@ -1263,8 +1268,9 @@ edit keeps. With the frontmatter, the edit is also held to the read:
   of the document's. A Jira description has no version: the edit replaces the
   section as it is then.
 
-To use the markdown of a section somewhere else, remove the frontmatter and the
-marker line.
+Markdown with the marker line but no frontmatter is still refused for an append
+and for a replace of a section with another heading. To use the markdown of a
+section somewhere else, remove the frontmatter and the marker line.
 
 ### Section Edits
 

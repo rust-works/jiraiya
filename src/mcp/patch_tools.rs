@@ -16,14 +16,14 @@ use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::confluence_write::no_new_version_message;
 use crate::atlassian::content_patch::{
-    hold_to_source, parse_fragment, plan_patch, send_patch, Fragment, PatchChecks, PatchPlan,
+    hold_to_read, parse_fragment, plan_patch, send_patch, Fragment, PatchChecks, PatchPlan,
     PatchProduct,
 };
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::section_view::SectionSource;
+use crate::atlassian::section_view::SectionRead;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
 
@@ -194,7 +194,7 @@ pub struct PatchEditParams {
 impl PatchEditParams {
     /// The edit asked for, reading `content_path` when given, and where its
     /// content was read from when that is a section read.
-    fn edit(&self, product: PatchProduct) -> Result<(PatchEdit, Option<SectionSource>)> {
+    fn edit(&self, product: PatchProduct) -> Result<(PatchEdit, Option<SectionRead>)> {
         let section = self.section.as_ref().map(|heading| SectionSelector {
             heading: heading.clone(),
             level: self.level,
@@ -250,13 +250,13 @@ impl PatchEditParams {
             anyhow::bail!("Provide the section's new body as `content` or `content_path`");
         };
         let adf = matches!(parse_format(self.format.as_deref())?, ContentFormat::Adf);
-        let Fragment { content, source } = parse_fragment(&content, adf, product)?;
+        let Fragment { content, read } = parse_fragment(&content, adf, product)?;
         let edit = if self.append {
             PatchEdit::AppendToSection { section, content }
         } else {
             PatchEdit::ReplaceSection { section, content }
         };
-        Ok((edit, source))
+        Ok((edit, read))
     }
 }
 
@@ -331,7 +331,7 @@ pub(super) async fn patch_confluence(
     content_type: ConfluenceContentType,
     params: &ConfluencePatchParams,
 ) -> Result<String> {
-    let (edit, source) = params.edit.edit(PatchProduct::Confluence)?;
+    let (edit, read) = params.edit.edit(PatchProduct::Confluence)?;
     let checks = PatchChecks {
         expected_version: params.version,
         on_detach: if params.detach_comments {
@@ -357,13 +357,13 @@ pub(super) async fn patch_confluence(
             PATCH_MCP,
         )
         .await?;
-    let checks = hold_to_source(source.as_ref(), &current, &instance_url, &edit, checks)?;
+    let checks = hold_to_read(read.as_ref(), &current, &instance_url, &edit, checks)?;
     run(&api, &current, &edit, checks, params.edit.dry_run).await
 }
 
 /// Edits the description of the issue `params.key`.
 pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
-    let (edit, source) = params.edit.edit(PatchProduct::Jira)?;
+    let (edit, read) = params.edit.edit(PatchProduct::Jira)?;
     let (client, instance_url) = create_client()?;
     client.require_jira_cloud("Editing a Jira issue's description", ServerDcGap::RichText)?;
     let api = JiraApi::new(client);
@@ -374,7 +374,7 @@ pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
         on_unknown_media: OnUnknownMedia::Refuse(None),
         on_editor_draft: OnEditorDraft::Refuse(None),
     };
-    let checks = hold_to_source(source.as_ref(), &current, &instance_url, &edit, checks)?;
+    let checks = hold_to_read(read.as_ref(), &current, &instance_url, &edit, checks)?;
     run(&api, &current, &edit, checks, params.edit.dry_run).await
 }
 
