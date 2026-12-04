@@ -60,12 +60,16 @@ const MAX_PAGES: usize = 100;
 /// issues `jql` matches (exactly one of the two).
 ///
 /// Keys are trimmed, blanks dropped and duplicates (in any case) removed,
-/// keeping the first occurrence's position.
+/// keeping the first occurrence's position. They are then read, so that an
+/// issue named twice, as by its key and its ID, is selected once, and a key in
+/// another case or a moved issue's old key is replaced by the current one;
+/// either is reported as a warning. A query's search returns each issue once,
+/// under its key.
 ///
 /// # Errors
 ///
-/// When both or neither are given, when the query matches nothing, or when the
-/// selection exceeds [`MAX_BULK_ISSUES`].
+/// When both or neither are given, when the query matches nothing, when the
+/// selection exceeds [`MAX_BULK_ISSUES`], or when reading the keys fails.
 pub async fn resolve_issue_selection(
     client: &AtlassianClient,
     keys: &[String],
@@ -80,7 +84,15 @@ pub async fn resolve_issue_selection(
     let selected = match (keys.is_empty(), jql) {
         (false, Some(_)) => bail!("Pass issue keys or a JQL query, not both"),
         (true, None) => bail!("Name the issues: pass one or more issue keys, or a JQL query"),
-        (false, None) => keys,
+        (false, None) => {
+            if keys.len() > MAX_BULK_ISSUES {
+                bail!(
+                    "{} issues were named; one bulk operation takes at most {MAX_BULK_ISSUES}",
+                    keys.len()
+                );
+            }
+            name_each_issue_once(client, keys).await?
+        }
         (true, Some(query)) => {
             // One more than the limit, to tell "exactly 1,000" from "too many".
             let limit = u32::try_from(MAX_BULK_ISSUES + 1).unwrap_or(u32::MAX);
@@ -97,11 +109,50 @@ pub async fn resolve_issue_selection(
             found.issues.into_iter().map(|issue| issue.key).collect()
         }
     };
-    if selected.len() > MAX_BULK_ISSUES {
-        bail!(
-            "{} issues were named; one bulk operation takes at most {MAX_BULK_ISSUES}",
-            selected.len()
-        );
+    Ok(selected)
+}
+
+/// The issues `names` (keys or IDs) stand for, each once, in the order first
+/// named, spelled as every bulk operation takes them.
+///
+/// Jira refuses a bulk operation that names one issue twice, as by its key and
+/// its ID, so only the first name of an issue is kept. Its bulk move also
+/// refuses any key but the current one as Jira spells it, so a key in another
+/// case and a moved issue's old key are replaced by that; an ID stays as it
+/// is. A name Jira returns no issue for is kept, for the operation to refuse.
+/// A name dropped, or replaced by another key, is reported as a warning
+/// ([`warnings::report`]).
+async fn name_each_issue_once(client: &AtlassianClient, names: Vec<String>) -> Result<Vec<String>> {
+    let read = client
+        .read_named_issues(&names)
+        .await
+        .context("Failed to read the issues named")?;
+    // The name each issue is selected under was first given as, by its ID.
+    let mut first: HashMap<String, String> = HashMap::new();
+    let mut selected = Vec::with_capacity(names.len());
+    for (name, issue) in names.into_iter().zip(read) {
+        let Some(issue) = issue else {
+            selected.push(name);
+            continue;
+        };
+        if let Some(earlier) = first.get(&issue.id) {
+            warnings::report(format!(
+                "{earlier} and {name} name the same issue, which is taken once"
+            ));
+            continue;
+        }
+        let sent = if name == issue.id {
+            name.clone()
+        } else {
+            issue.key
+        };
+        if !sent.eq_ignore_ascii_case(&name) {
+            warnings::report(format!(
+                "{name} is now {sent}: the issue has moved, and is taken under its current key"
+            ));
+        }
+        first.insert(issue.id, name);
+        selected.push(sent);
     }
     Ok(selected)
 }
@@ -470,7 +521,7 @@ pub struct SubtaskMapping {
 /// `inferSubtaskTypeDefault` off, since Jira takes no mapping of a subtask it
 /// moves by itself, and is sent as an entry of its own,
 /// `<project>,<subtaskTypeId>`, which names no parent so that each subtask
-/// keeps its own.
+/// keeps its own. The parent is sent in upper case.
 ///
 /// # Errors
 ///
@@ -496,7 +547,8 @@ pub fn move_request_body(
     let mut target = format!("{project},{issue_type_id}");
     if let Some(parent) = parent {
         target.push(',');
-        target.push_str(parent);
+        // Jira's bulk move refuses a parent key in lower case.
+        target.push_str(&parent.to_ascii_uppercase());
     }
     let infer_subtasks = mappings.subtasks.is_none();
     let mut sources = move_sources(keys, &mappings.fields, infer_subtasks);
@@ -1633,12 +1685,125 @@ mod tests {
 
     #[tokio::test]
     async fn selection_keeps_keys_in_order_without_duplicates_or_blanks() {
-        let client = mock_client("http://127.0.0.1:1");
+        let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
+        let client = mock_client(&server.uri());
         let got =
             resolve_issue_selection(&client, &keys(&["PROJ-2", " PROJ-1 ", "", "PROJ-2"]), None)
                 .await
                 .unwrap();
         assert_eq!(got, keys(&["PROJ-2", "PROJ-1"]));
+    }
+
+    /// Answers one read of `names` for a selection with `issues`, as
+    /// `(ID, key)`.
+    async fn mount_names(server: &MockServer, names: &[&str], issues: &[(&str, &str)]) {
+        let issues: Vec<_> = issues
+            .iter()
+            .map(|(id, key)| serde_json::json!({"id": id, "key": key, "fields": {}}))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(body_json(serde_json::json!({
+                "issueIdsOrKeys": names,
+                "fields": ["summary"],
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": issues})),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn selected_with_warnings(
+        client: &AtlassianClient,
+        names: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
+        let names = keys(names);
+        let (selected, warnings) =
+            warnings::collect(resolve_issue_selection(client, &names, None)).await;
+        (selected.unwrap(), warnings)
+    }
+
+    /// An issue named by its key and its ID is selected once, under whichever
+    /// came first, and one Jira returns nothing for is kept for the operation
+    /// to refuse (rust-works/jiraiya#711).
+    #[tokio::test]
+    async fn selection_takes_an_issue_named_by_key_and_id_once() {
+        let server = MockServer::start().await;
+        let names = ["10001", "P-1", "P-2", "10002", "P-404"];
+        mount_names(&server, &names, &[("10001", "P-1"), ("10002", "P-2")]).await;
+        // `P-404` was left out: asked again, alone, and still nothing.
+        mount_names(&server, &["P-404"], &[]).await;
+        let client = mock_client(&server.uri());
+        let (selected, warnings) = selected_with_warnings(&client, &names).await;
+        assert_eq!(selected, keys(&["10001", "P-2", "P-404"]));
+        assert_eq!(
+            warnings,
+            [
+                "10001 and P-1 name the same issue, which is taken once",
+                "P-2 and 10002 name the same issue, which is taken once",
+            ]
+        );
+    }
+
+    /// A moved issue's old key, and a key in lower case, are replaced by the
+    /// current key, which Jira's bulk move insists on
+    /// (rust-works/jiraiya#705). Only the old key is worth a warning.
+    #[tokio::test]
+    async fn selection_sends_each_issue_under_its_current_key() {
+        let server = MockServer::start().await;
+        mount_names(&server, &["OLD-1", "p-2"], &[("1", "NEW-1"), ("2", "P-2")]).await;
+        let client = mock_client(&server.uri());
+        let (selected, warnings) = selected_with_warnings(&client, &["OLD-1", "p-2"]).await;
+        assert_eq!(selected, keys(&["NEW-1", "P-2"]));
+        assert_eq!(
+            warnings,
+            ["OLD-1 is now NEW-1: the issue has moved, and is taken under its current key"]
+        );
+    }
+
+    /// A name left unmatched may stand for any issue, so a failed further read
+    /// fails the selection.
+    #[tokio::test]
+    async fn selection_fails_when_a_further_read_fails() {
+        let server = MockServer::start().await;
+        mount_names(&server, &["OLD-1", "NEW-1"], &[("1", "NEW-1")]).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = resolve_issue_selection(&client, &keys(&["OLD-1", "NEW-1"]), None)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with(
+                "Failed to read the issues named: Failed to find which issue each key stands for"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("500"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn selection_fails_when_the_read_fails() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = resolve_issue_selection(&client, &keys(&["P-1"]), None)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.starts_with("Failed to read the issues named"), "{err}");
+        assert!(err.contains("403"), "{err}");
     }
 
     #[tokio::test]
@@ -1740,6 +1905,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("more than 1000"), "{err}");
+    }
+
+    /// Jira's bulk move refuses a parent key in lower case
+    /// (rust-works/jiraiya#705).
+    #[test]
+    fn move_sends_the_parent_in_upper_case() {
+        let body = move_request_body(
+            &keys(&["P-1"]),
+            "DEST",
+            "10113",
+            Some("dest-7"),
+            &MoveMappings::default(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            body["targetToSourcesMapping"]["DEST,10113,DEST-7"].is_object(),
+            "{body}"
+        );
     }
 
     #[test]
@@ -2248,11 +2432,13 @@ mod tests {
 
     #[tokio::test]
     async fn selection_drops_keys_that_differ_only_in_case() {
-        let client = mock_client("http://127.0.0.1:1");
+        let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
+        let client = mock_client(&server.uri());
         let got = resolve_issue_selection(&client, &keys(&["proj-1", "PROJ-1"]), None)
             .await
             .unwrap();
-        assert_eq!(got, keys(&["proj-1"]));
+        assert_eq!(got, keys(&["PROJ-1"]));
     }
 
     #[test]

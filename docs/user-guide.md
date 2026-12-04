@@ -1117,6 +1117,17 @@ permission. Each takes issue keys, or `--jql` for the issues a query matches,
 1 to 1,000 of them. The query is [checked first](#searching), so one that names
 an unknown field, project or value is refused before anything is selected.
 
+Keys you name are read before anything else (one request for each 100, more
+where Jira's answer leaves a key unaccounted for), so that each issue is taken
+once, under its current key. Jira refuses a bulk operation that names one issue
+twice, as by its key and its ID, or by an old key beside the current one, and
+changes nothing; only the first of those names is kept, and a warning names the
+other. Jira's bulk move also refuses any key but the current one as Jira spells
+it, so a key in another case is sent as Jira spells it, and a moved issue's old
+key is replaced by the current one, with a warning. An issue ID is sent as
+given, and so is a name that matches no issue, for the operation to refuse.
+`--jql` needs no such read. These reads are made with `--force` too.
+
 ```bash
 # Move to another project or issue type (a name or ID the destination offers)
 jiraiya jira move PROJ-1 PROJ-2 --project NEW --type Task
@@ -1157,7 +1168,8 @@ jiraiya jira bulk create batch.yaml
   edit screen rejects, or a sub-task into a standard issue and back. Field
   values are kept, statuses the destination workflow lacks go to its initial
   status, and subtasks follow their parent. `--parent` is required for a
-  subtask type.
+  subtask type, and its key is sent in upper case, which Jira's bulk move
+  insists on.
 - Converting an issue that has subtasks to a subtask type moves them too: a
   subtask cannot have subtasks, so they end up under `--parent` beside it.
   Converting one to an epic is not refused, and can leave its subtasks with no
@@ -1245,7 +1257,7 @@ jiraiya jira bulk create batch.yaml
   (a key that names no issue you can see, or one the query still returns just
   after it was deleted) stops the command, naming it. The issues it asks about
   are the ones it deletes: the query is not run again after the question.
-  `--force` skips the question (and the look-ups), and `--dry-run`
+  `--force` skips the question (and the look-up of sub-tasks), and `--dry-run`
   shows the same counts and the request without deleting anything. `--wait`
   and `jira bulk status` report Jira's count, which leaves the sub-tasks out.
   `--no-notify` sends no bulk change email.

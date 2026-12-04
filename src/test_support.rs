@@ -901,6 +901,7 @@ pub(crate) async fn mount_delete_read(
     selected: &[&str],
     issues: Vec<serde_json::Value>,
 ) {
+    mount_named_keys(server).await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
         .and(wiremock::matchers::body_json(serde_json::json!({
@@ -945,6 +946,53 @@ pub(crate) async fn mount_delete_selection(
         })
         .collect();
     mount_delete_read(server, selected, issues).await;
+}
+
+/// Matches the read a bulk selection makes of the keys it names.
+struct NamesRead;
+
+impl wiremock::Match for NamesRead {
+    fn matches(&self, request: &wiremock::Request) -> bool {
+        request
+            .body_json::<serde_json::Value>()
+            .is_ok_and(|body| body["fields"] == serde_json::json!(["summary"]))
+    }
+}
+
+/// Answers the read a bulk selection makes of the keys it names
+/// (rust-works/jiraiya#711): each stands for an issue of its own, under that
+/// key in upper case. A name of digits is the ID of an issue `ID-<digits>`.
+pub(crate) async fn mount_named_keys(server: &wiremock::MockServer) {
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
+        .and(NamesRead)
+        .respond_with(|request: &wiremock::Request| {
+            let body: serde_json::Value = request.body_json().unwrap_or_default();
+            let issues: Vec<serde_json::Value> = body["issueIdsOrKeys"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(|name| {
+                    let (id, key) = if name.bytes().all(|b| b.is_ascii_digit()) {
+                        (name.to_string(), format!("ID-{name}"))
+                    } else {
+                        (
+                            format!("id-{}", name.to_ascii_uppercase()),
+                            name.to_ascii_uppercase(),
+                        )
+                    };
+                    serde_json::json!({"id": id, "key": key, "fields": {}})
+                })
+                .collect();
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"issues": issues}))
+        })
+        // Above a mock that answers every bulk read. A test that names issues
+        // itself gives its mock this priority and mounts it first.
+        .with_priority(1)
+        .mount(server)
+        .await;
 }
 
 /// The methods and paths of every request `server` received other than a

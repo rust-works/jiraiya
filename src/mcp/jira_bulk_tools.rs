@@ -1169,6 +1169,7 @@ mod tests {
     }
 
     async fn mount_project(server: &MockServer) {
+        crate::test_support::mount_named_keys(server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/project/DEST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1179,6 +1180,7 @@ mod tests {
     }
 
     async fn mount_queue(server: &MockServer, failed: bool) {
+        crate::test_support::mount_named_keys(server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/queue/77"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1271,6 +1273,7 @@ mod tests {
     async fn move_maps_the_subtasks_as_chosen() {
         // rust-works/jiraiya#658.
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/project/DEST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1472,6 +1475,7 @@ mod tests {
     #[tokio::test]
     async fn transition_without_wait_returns_the_task() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/issues/transition"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1517,6 +1521,7 @@ mod tests {
     #[tokio::test]
     async fn edit_derives_actions_and_honours_explicit_ones() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/bulk/issues/fields"))
             .and(body_json(serde_json::json!({
@@ -1614,6 +1619,7 @@ mod tests {
     #[tokio::test]
     async fn edit_by_field_name_sends_the_resolved_buckets() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/issues/fields"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1665,6 +1671,7 @@ mod tests {
     #[tokio::test]
     async fn edit_names_components_and_versions_from_the_project() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/issues/fields"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1733,6 +1740,7 @@ mod tests {
     #[tokio::test]
     async fn edit_refuses_a_user_that_is_not_an_account_id() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/issues/fields"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1752,8 +1760,14 @@ mod tests {
             err.contains("user field 'Assignee': \"Alice Smith\" is not an account ID: "),
             "{err}"
         );
+        // Nothing but reads, one of them of the issues named.
         let sent = server.received_requests().await.unwrap();
-        assert!(sent.iter().all(|r| r.method.as_str() == "GET"), "{sent:?}");
+        assert!(
+            sent.iter().all(
+                |r| r.method.as_str() == "GET" || r.url.path() == "/rest/api/3/issue/bulkfetch"
+            ),
+            "{sent:?}"
+        );
     }
 
     #[tokio::test]
@@ -1847,6 +1861,7 @@ mod tests {
     #[tokio::test]
     async fn transition_refuses_issues_jira_left_out() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/issues/transition"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1925,9 +1940,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/search/jql"))
-            .and(wiremock::matchers::body_partial_json(
-                serde_json::json!({"jql": "project = P"}),
-            ))
+            .and(body_partial_json(serde_json::json!({"jql": "project = P"})))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issues": [
                     {"key": "P-1", "fields": {"summary": "a"}},
@@ -2103,6 +2116,117 @@ mod tests {
         );
     }
 
+    /// An issue named by two keys, an old one and the current one, counts
+    /// once, in the dry run and in the confirmed call's check of
+    /// `expected_issue_count`, and is sent once, under its current key
+    /// (rust-works/jiraiya#711). The caller is told.
+    #[tokio::test]
+    async fn an_issue_named_twice_counts_once() {
+        let server = MockServer::start().await;
+        // Jira returns the issue once, under the key it has now.
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(body_json(serde_json::json!({
+                "issueIdsOrKeys": ["OLD-1", "P-1"],
+                "fields": ["summary"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"id": "1", "key": "P-1", "fields": {}}],
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        // Asked again for the name left out, then for it alone: one name, so
+        // one request.
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(body_json(serde_json::json!({
+                "issueIdsOrKeys": ["OLD-1"],
+                "fields": ["summary"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"id": "1", "key": "P-1", "fields": {}}],
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_delete_read(
+            &server,
+            &["P-1"],
+            vec![issue_with_subtasks("1", "P-1", &[])],
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .and(body_json(serde_json::json!({
+                "selectedIssueIdsOrKeys": ["P-1"],
+                "sendBulkNotification": false,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut params = delete_params(false, true);
+        params.keys = keys(&["OLD-1", "P-1"]);
+        let (yaml, warnings) = crate::atlassian::warnings::collect(bulk_delete_yaml(
+            &client,
+            &params,
+            Wait::default(),
+        ))
+        .await;
+        let yaml = yaml.unwrap();
+        assert!(
+            yaml.contains("outcome: 1 issue (P-1), which has no sub-tasks would be deleted"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("\nissue_count: 1\n"), "{yaml}");
+        assert!(!yaml.contains("OLD-1"), "{yaml}");
+        assert_eq!(
+            warnings,
+            [
+                "OLD-1 is now P-1: the issue has moved, and is taken under its current key",
+                "OLD-1 and P-1 name the same issue, which is taken once",
+            ]
+        );
+
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(body_partial_json(
+                serde_json::json!({"fields": ["summary"]}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"id": "1", "key": "P-1", "fields": {}}],
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_delete_read(
+            &server,
+            &["P-1"],
+            vec![issue_with_subtasks("1", "P-1", &[])],
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        params.dry_run = false;
+        params.confirm = true;
+        params.expected_issue_count = Some(1);
+        let yaml = bulk_delete_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap();
+        assert!(yaml.contains("issue_count: 1"), "{yaml}");
+    }
+
     #[tokio::test]
     async fn the_expected_count_includes_the_subtasks() {
         let server = MockServer::start().await;
@@ -2155,6 +2279,7 @@ mod tests {
     #[tokio::test]
     async fn delete_sends_nothing_when_the_subtask_read_fails() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/bulkfetch"))
             .respond_with(ResponseTemplate::new(400))
@@ -2321,6 +2446,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_wait_returns_the_task_and_says_it_continues() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         mount_running_watch(&server, 1).await;
         let client = mock_client(&server.uri());
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -2423,7 +2549,9 @@ mod tests {
 
     #[tokio::test]
     async fn watch_dry_run_returns_the_request() {
-        let client = mock_client("http://127.0.0.1:1");
+        let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
+        let client = mock_client(&server.uri());
         let yaml = bulk_watch_yaml(
             &client,
             BulkOperation::Unwatch,
@@ -2630,6 +2758,7 @@ mod tests {
         tempfile::TempDir,
     ) {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/bulk/issues/watch"))
             .respond_with(

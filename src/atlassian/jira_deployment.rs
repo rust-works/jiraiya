@@ -1191,11 +1191,14 @@ mod tests {
             err.downcast_ref::<ServerDcUnsupported>().map(|e| e.gap),
             Some(ServerDcGap::CloudOnly)
         );
+        assert!(sent(&s).await.is_empty());
+        crate::test_support::mount_named_keys(&s).await;
         let yaml = bulk_watch_yaml(&cloud(&s), BulkOperation::Watch, &params, Wait::default())
             .await
             .unwrap();
         assert!(yaml.contains("/rest/api/3/bulk/issues/watch"), "{yaml}");
-        assert!(sent(&s).await.is_empty());
+        // Only the read of the issues named: the dry run submits nothing.
+        assert_eq!(sent(&s).await, ["POST /rest/api/3/issue/bulkfetch"]);
     }
 
     #[tokio::test]
