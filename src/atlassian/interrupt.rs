@@ -5,8 +5,8 @@
 //! could abandon a request already sent, and nobody would know what it did.
 //! A loop that writes instead asks [`requested`] before it sends its next
 //! request, and stops there, saying what it had done. A request in flight is
-//! waited for, but the retry loop ([`crate::utils::http`]) does not send a
-//! write again: it waits [`until_requested`] beside its retry delay
+//! waited for, but the retry loop (`utils::http`) does not send a write
+//! again: it waits [`until_requested`] beside its retry delay
 //! (rust-works/jiraiya#624).
 //!
 //! The signal is the token [`scope`] puts around some work, as the MCP server
