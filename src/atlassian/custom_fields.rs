@@ -280,15 +280,9 @@ pub(crate) fn rich_text_scalar_to_api_value(
     id: &str,
 ) -> Result<serde_json::Value> {
     let s = match value {
-        serde_norway::Value::String(s) => match flow_collection(s) {
-            // `{type: doc, ...}` written as text is the raw ADF escape hatch;
-            // any other text is Markdown.
-            Some(mapping)
-                if mapping.get("type").and_then(serde_norway::Value::as_str) == Some("doc") =>
-            {
-                return adf_mapping_to_api_value(&mapping, name, id);
-            }
-            _ => s.clone(),
+        serde_norway::Value::String(s) => match raw_adf_text(s) {
+            Some(mapping) => return adf_mapping_to_api_value(&mapping, name, id),
+            None => s.clone(),
         },
         serde_norway::Value::Null => String::new(),
         serde_norway::Value::Mapping(_) => return adf_mapping_to_api_value(value, name, id),
@@ -297,6 +291,13 @@ pub(crate) fn rich_text_scalar_to_api_value(
         ),
     };
     string_to_rich_text_api_value(&s, name, id)
+}
+
+/// The mapping `text`, a value for a rich-text field, writes when it is raw ADF
+/// (`{type: doc, ...}`) rather than Markdown.
+pub(crate) fn raw_adf_text(text: &str) -> Option<serde_norway::Value> {
+    flow_collection(text)
+        .filter(|mapping| mapping.get("type").and_then(serde_norway::Value::as_str) == Some("doc"))
 }
 
 /// Validates and forwards a raw ADF document supplied for a rich-text field.
