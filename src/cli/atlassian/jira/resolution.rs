@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraResolution;
-use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Lists JIRA issue resolutions.
@@ -56,22 +56,22 @@ async fn run_list_resolutions(client: &AtlassianClient, output: &OutputFormat) -
 
 /// The resolutions as a listing.
 fn resolutions_listing(resolutions: &[JiraResolution]) -> Listing {
-    // Server and Data Center do not say which is the default.
-    let with_default = resolutions.iter().any(|r| r.is_default.is_some());
-    let headers: &[&str] = if with_default {
-        &["ID", "DEFAULT", "NAME"]
-    } else {
-        &["ID", "NAME"]
-    };
+    // Server and Data Center do not say which is the default, so `table`
+    // leaves the column out there.
+    let columns = [
+        Column::new("ID"),
+        Column::new("DEFAULT").when_filled(),
+        Column::new("NAME"),
+    ];
     let rows = resolutions.iter().map(|r| {
-        let mut row = vec![Cell::new(&r.id)];
-        if with_default {
-            row.push(Cell::mark(r.is_default == Some(true)));
-        }
-        row.push(Cell::new(&r.name));
-        row
+        let default = r.is_default.map(Cell::mark);
+        vec![
+            Cell::new(&r.id),
+            default.unwrap_or_else(|| Cell::optional(None::<String>)),
+            Cell::new(&r.name),
+        ]
     });
-    let table = Table::new(headers.iter().copied()).full_rule().rows(rows);
+    let table = Table::new(columns).full_rule().rows(rows);
     Listing::new(table).empty_text("No resolutions found.")
 }
 
@@ -92,11 +92,19 @@ mod tests {
             description: None,
             is_default: None,
         };
+        let listing = resolutions_listing(&[fixed]);
         assert_eq!(
-            resolutions_listing(&[fixed]).table_view(),
+            listing.table_view(),
             "ID  NAME\n\
              --  -----\n\
              1   Fixed\n"
+        );
+        // `csv` and `plain` have it all the same, empty.
+        assert_eq!(listing.csv_view(), "\"ID\",DEFAULT,NAME\r\n1,,Fixed\r\n");
+        assert_eq!(listing.plain_view(), "1\t\tFixed\n");
+        assert_eq!(
+            resolutions_listing(&[]).csv_view(),
+            "\"ID\",DEFAULT,NAME\r\n"
         );
     }
 

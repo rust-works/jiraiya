@@ -136,29 +136,26 @@ fn fields_listing(fields: &[&JiraField]) -> Listing {
         .empty_text("No fields found.")
 }
 
-/// The field options as a listing. A `PARENT` column, showing each child's
-/// parent value (or `id <ID>` for a parent not in the listing), appears
-/// when any option has a parent.
+/// The field options as a listing. The `PARENT` column shows each child's
+/// parent value (or `id <ID>` for a parent not in the listing); `table` has it
+/// only when some option has a parent.
 fn options_listing(options: &[JiraFieldOption]) -> Listing {
-    let with_parents = options.iter().any(|o| o.parent_id.is_some());
-    let mut columns = vec![Column::new("ID")];
-    if with_parents {
-        columns.push(Column::new("PARENT"));
-    }
-    columns.push(Column::new("VALUE"));
+    let columns = [
+        Column::new("ID"),
+        Column::new("PARENT").when_filled(),
+        Column::new("VALUE"),
+    ];
     let rows = options.iter().map(|option| {
-        let mut row = vec![Cell::new(&option.id)];
-        if with_parents {
-            row.push(Cell::optional(option.parent_value.clone().or_else(|| {
-                option.parent_id.as_ref().map(|id| format!("id {id}"))
-            })));
-        }
-        row.push(if option.disabled {
+        let parent = option
+            .parent_value
+            .clone()
+            .or_else(|| option.parent_id.as_ref().map(|id| format!("id {id}")));
+        let value = if option.disabled {
             Cell::new(format!("{} (disabled)", option.value))
         } else {
             Cell::new(&option.value)
-        });
-        row
+        };
+        vec![Cell::new(&option.id), Cell::optional(parent), value]
     });
     Listing::new(Table::new(columns).rows(rows)).empty_text("No options found.")
 }
@@ -272,8 +269,9 @@ mod tests {
         ];
         assert_eq!(
             options_listing(&options).csv_view(),
-            "\"ID\",VALUE\r\n1,High\r\n2,Medium\r\n3,Low\r\n"
+            "\"ID\",PARENT,VALUE\r\n1,,High\r\n2,,Medium\r\n3,,Low\r\n"
         );
+        assert_eq!(options_listing(&[]).csv_view(), "\"ID\",PARENT,VALUE\r\n");
     }
 
     #[test]

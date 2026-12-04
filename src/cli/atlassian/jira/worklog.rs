@@ -576,35 +576,26 @@ const UNRENDERED_COMMENT: &str = "[ADF content]";
 /// `worklog delete` take. `table` shows each comment on one line, cut to
 /// [`COMMENT_WIDTH`] characters; `csv` and `plain` carry it whole.
 fn worklogs_listing(result: &JiraWorklogList) -> Listing {
-    // A restriction column only when some worklog is restricted, so a list of
-    // unrestricted worklogs reads as before.
-    let restricted = result.worklogs.iter().any(|w| w.visibility.is_some());
-    let mut columns = vec![
+    let columns = [
         Column::new("ID"),
         Column::new("AUTHOR").min_width(6),
         Column::new("SPENT"),
         Column::new("STARTED").min_width(10),
+        // `table` has it only when some worklog is restricted, so a list of
+        // unrestricted worklogs stays narrow.
+        Column::new(VISIBLE_TO).when_filled(),
+        Column::new("COMMENT"),
     ];
-    if restricted {
-        columns.push(Column::new(VISIBLE_TO));
-    }
-    columns.push(Column::new("COMMENT"));
-
     let rows = result.worklogs.iter().map(|worklog| {
         let started = Cell::new(&worklog.started).shown_as(format_date(&worklog.started));
-        let mut row = vec![
+        vec![
             Cell::new(&worklog.id),
             Cell::new(&worklog.author),
             Cell::new(&worklog.time_spent),
             started,
-        ];
-        if restricted {
-            row.push(Cell::optional(
-                worklog.visibility.as_ref().map(ToString::to_string),
-            ));
-        }
-        row.push(comment_cell(worklog));
-        row
+            Cell::optional(worklog.visibility.as_ref().map(ToString::to_string)),
+            comment_cell(worklog),
+        ]
     });
 
     let shown = result.worklogs.len();
@@ -740,12 +731,14 @@ mod tests {
         };
         let listing = worklogs_listing(&result);
         assert!(listing.table_view().contains("Debugging login"));
+        // `VISIBLE TO` is there, empty, though no worklog is restricted.
         assert_eq!(
             listing.csv_view(),
-            "\"ID\",AUTHOR,SPENT,STARTED,COMMENT\r\n\
-             1,Alice,2h,2026-04-16T09:00:00.000+0000,Debugging login\r\n\
-             2,Bob,1d,2026-04-15T10:00:00.000+0000,\r\n"
+            "\"ID\",AUTHOR,SPENT,STARTED,VISIBLE TO,COMMENT\r\n\
+             1,Alice,2h,2026-04-16T09:00:00.000+0000,,Debugging login\r\n\
+             2,Bob,1d,2026-04-15T10:00:00.000+0000,,\r\n"
         );
+        assert!(!listing.table_view().contains(VISIBLE_TO));
     }
 
     #[test]
@@ -2215,6 +2208,15 @@ mod tests {
 
     #[test]
     fn rendered_worklogs_show_a_restriction_column_when_one_is_restricted() {
+        // `csv` has the column whatever the worklogs are, even none.
+        let empty = worklogs_listing(&JiraWorklogList {
+            worklogs: vec![],
+            total: 0,
+        });
+        assert_eq!(
+            empty.csv_view(),
+            "\"ID\",AUTHOR,SPENT,STARTED,VISIBLE TO,COMMENT\r\n"
+        );
         let mut restricted =
             sample_worklog("10001", "Alice", "2h", 7200, "2026-04-16", Some("Fix"));
         restricted.visibility = Some(JiraReportedVisibility {
