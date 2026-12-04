@@ -1339,17 +1339,37 @@ fn checked_user(field: &str, value: &str) -> Result<serde_json::Value> {
     Ok(user_field_value(value))
 }
 
-/// Merges CLI `--set-field` overrides into a frontmatter scalar map,
-/// with CLI overriding frontmatter on name conflicts.
-pub fn merge_set_field_overrides(
-    frontmatter: BTreeMap<String, serde_norway::Value>,
-    overrides: Vec<(String, serde_norway::Value)>,
-) -> BTreeMap<String, serde_norway::Value> {
-    let mut merged = frontmatter;
-    for (name, value) in overrides {
-        merged.insert(name, value);
+/// Keys `--set-field` values by the field name or ID each was given for.
+///
+/// # Errors
+///
+/// When a name is given more than once: only one of its values could be sent
+/// (issue #628). Two spellings of one field, such as its name and its ID, are
+/// told apart only against a screen; see [`resolve_custom_fields`].
+pub fn collect_set_fields(
+    set_fields: Vec<(String, serde_norway::Value)>,
+) -> Result<BTreeMap<String, serde_norway::Value>> {
+    let mut collected = BTreeMap::new();
+    for (name, value) in set_fields {
+        if collected.contains_key(&name) {
+            bail!("--set-field gives `{name}` more than once; give each field only once");
+        }
+        collected.insert(name, value);
     }
-    merged
+    Ok(collected)
+}
+
+/// Reads every `--set-field NAME=VALUE` argument of a command.
+///
+/// # Errors
+///
+/// As [`parse_set_field`] and [`collect_set_fields`].
+pub fn parse_set_fields(inputs: &[String]) -> Result<BTreeMap<String, serde_norway::Value>> {
+    let parsed = inputs
+        .iter()
+        .map(|input| parse_set_field(input))
+        .collect::<Result<Vec<_>>>()?;
+    collect_set_fields(parsed)
 }
 
 #[cfg(test)]
@@ -2700,7 +2720,7 @@ content:
         assert!(err.to_string().contains("Unknown custom field"));
     }
 
-    // ── parse_set_field / merge_set_field_overrides ─────────────────
+    // ── parse_set_field / parse_set_fields ──────────────────────────
 
     #[test]
     fn parse_set_field_bare_string_value() {
@@ -3035,41 +3055,40 @@ content:
     }
 
     #[test]
-    fn merge_set_field_overrides_cli_wins() {
-        let mut frontmatter = BTreeMap::new();
-        frontmatter.insert(
-            "Priority".to_string(),
-            serde_norway::Value::String("Low".to_string()),
-        );
-        frontmatter.insert(
-            "Keep".to_string(),
-            serde_norway::Value::String("from-fm".to_string()),
-        );
-        let overrides = vec![(
-            "Priority".to_string(),
-            serde_norway::Value::String("High".to_string()),
-        )];
-        let merged = merge_set_field_overrides(frontmatter, overrides);
+    fn parse_set_fields_keys_each_value_by_its_name() {
+        let given = |inputs: &[&str]| {
+            parse_set_fields(&inputs.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        let fields =
+            given(&["Priority=High", "Team=", "story points=1", "Story Points=2"]).unwrap();
         assert_eq!(
-            merged.get("Priority"),
-            Some(&serde_norway::Value::String("High".to_string()))
+            fields.keys().collect::<Vec<_>>(),
+            ["Priority", "Story Points", "Team", "story points"]
         );
-        assert_eq!(
-            merged.get("Keep"),
-            Some(&serde_norway::Value::String("from-fm".to_string()))
-        );
+        assert_eq!(fields["Priority"], serde_norway::Value::from("High"));
+        assert!(fields["Team"].is_null());
+        assert!(given(&[]).unwrap().is_empty());
+        let err = given(&["no equals sign"]).unwrap_err().to_string();
+        assert!(err.contains("NAME=VALUE"), "{err}");
     }
 
     #[test]
-    fn merge_set_field_overrides_with_empty_overrides_preserves_frontmatter() {
-        let mut frontmatter = BTreeMap::new();
-        frontmatter.insert("K".to_string(), serde_norway::Value::from("v"));
-        let merged = merge_set_field_overrides(frontmatter, vec![]);
-        assert_eq!(merged.len(), 1);
-        assert_eq!(
-            merged.get("K"),
-            Some(&serde_norway::Value::String("v".to_string()))
-        );
+    fn a_set_field_name_given_twice_is_refused() {
+        // The same value, an emptied one, and a name spaced differently are
+        // all the name given again (issue #628).
+        for inputs in [
+            ["Team=A", "Team=B"],
+            ["Team=A", "Team=A"],
+            ["Team=", "Team=B"],
+            ["Team=A", " Team =B"],
+        ] {
+            let inputs = inputs.map(str::to_string);
+            let err = parse_set_fields(&inputs).unwrap_err().to_string();
+            assert_eq!(
+                err, "--set-field gives `Team` more than once; give each field only once",
+                "{inputs:?}"
+            );
+        }
     }
 
     #[test]

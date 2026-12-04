@@ -1,7 +1,5 @@
 //! CLI commands for listing and executing JIRA issue transitions.
 
-use std::collections::BTreeMap;
-
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
@@ -10,7 +8,7 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::convert::adf_to_plain_text;
-use crate::atlassian::custom_fields::{names_user_field, parse_set_field};
+use crate::atlassian::custom_fields::{names_user_field, parse_set_fields};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
 use crate::atlassian::jira_marks::check_marks;
@@ -160,16 +158,15 @@ async fn run_execute_transition(
     resolution: Option<&str>,
     comment: Option<&TransitionComment>,
 ) -> Result<String> {
+    // Read first, so that a malformed or repeated one is refused before any
+    // request.
+    let scalars = parse_set_fields(set_fields)?;
     let (transitions, metas) = client.get_transitions_with_fields(key).await?;
     let matched = resolve_transition(transition, &transitions)?;
     let matched_id = matched.id.clone();
     let matched_name = matched.name.clone();
 
     // Resolve `--set-field` / `--resolution` against this transition's screen.
-    let scalars = set_fields
-        .iter()
-        .map(|s| parse_set_field(s))
-        .collect::<Result<BTreeMap<_, _>>>()?;
     // Server and Data Center name users by user name, not account ID.
     if names_user_field(&scalars, metas.get(&matched_id)) {
         client.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
@@ -920,6 +917,22 @@ mod tests {
         serde_json::json!({
             "assignee": {"name": "Assignee", "schema": {"type": "user", "system": "assignee"}}
         })
+    }
+
+    #[tokio::test]
+    async fn run_execute_transition_refuses_a_set_field_name_given_twice() {
+        // Issue #628: before any request.
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let set_fields = vec!["Severity=High".to_string(), "Severity=Low".to_string()];
+        let err = run_execute_transition(&client, "PROJ-1", "Resolve", &set_fields, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("gives `Severity` more than once"),
+            "{err}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

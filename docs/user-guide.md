@@ -588,8 +588,8 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   is a field ID (`customfield_10016`, `labels`) or the exact, case-sensitive
   field name. The field must be on the relevant screen: edit, create or
   transition. An unknown name fails and lists the fields that are; an ambiguous
-  name lists the matching IDs. Giving one field twice, by its name and by its
-  ID, is refused, naming both.
+  name lists the matching IDs. Giving one field twice is refused: the same name
+  again, or its name and its ID, naming both.
 - **Value.** Everything after the first `=`, taken as text exactly as written,
   so `'Description=# Heading'` sets a heading and `'Summary=Fix: the bug'` sets
   that summary. An empty value (`'Team='`) clears the field: it is sent as

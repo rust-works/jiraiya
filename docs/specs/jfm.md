@@ -797,7 +797,8 @@ and `false`. Quote them where one is so named.
 A field can be given by its display name or by its ID, but only once. Two
 entries, or an entry and a body section, that name one field are refused before
 anything is sent, with both named: in a document, in `--set-field` values and in
-the MCP field maps. On a write this includes an entry that matches the issue,
+the MCP field maps. So is one name given to `--set-field` twice, whatever the
+values. On a write this includes an entry that matches the issue,
 since the other would be sent in its place. An explicit value (below) replaces
 every document value of its field, and two document values that both match the
 issue send nothing.

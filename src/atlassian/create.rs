@@ -17,7 +17,7 @@ use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HISTORICAL_STATUS};
 use crate::atlassian::confluence_write::{check_frontmatter_keys, same_site};
 use crate::atlassian::custom_fields::{
-    accepts_document_value, merge_set_field_overrides, on_create_screen, resolve_custom_fields,
+    accepts_document_value, collect_set_fields, on_create_screen, resolve_custom_fields,
     resolve_section_field, user_without_account_id_warning, FieldClaims, FieldSource,
     UserWithoutAccountId,
 };
@@ -498,7 +498,7 @@ pub fn resolve_jira_create(
     }
     let assignee = non_blank(fm.assignee).filter(|_| assignee_account_id.is_none());
 
-    let set_fields = merge_set_field_overrides(BTreeMap::new(), set_field_overrides);
+    let set_fields = collect_set_fields(set_field_overrides)?;
     // Names are resolved against the site later; the plain ones are caught
     // here, before anything is read.
     let sets = |field: &str| {

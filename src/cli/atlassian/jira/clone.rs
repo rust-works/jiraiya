@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::custom_fields::parse_set_field;
+use crate::atlassian::custom_fields::parse_set_fields;
 use crate::atlassian::jira_clone::{plan_clone, run_clone, CloneOptions};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
@@ -112,11 +112,7 @@ impl CloneCommand {
             summary_prefix: self.summary_prefix.clone(),
             project: self.project.clone(),
             issue_type: self.r#type.clone(),
-            set_fields: self
-                .set_fields
-                .iter()
-                .map(|field| parse_set_field(field))
-                .collect::<Result<_>>()?,
+            set_fields: parse_set_fields(&self.set_fields)?.into_iter().collect(),
             with_subtasks: self.with_subtasks,
             with_links: self.with_links,
             with_attachments: self.with_attachments,
@@ -225,6 +221,14 @@ mod tests {
     fn a_set_field_without_a_name_is_refused() {
         let cmd = parse(&["PROJ-1", "--set-field", "no equals sign"]).unwrap();
         assert!(cmd.options().is_err());
+    }
+
+    #[test]
+    fn a_set_field_name_given_twice_is_refused() {
+        // Issue #628.
+        let cmd = parse(&["PROJ-1", "--set-field", "Team=A", "--set-field", "Team=B"]).unwrap();
+        let err = cmd.options().unwrap_err().to_string();
+        assert!(err.contains("gives `Team` more than once"), "{err}");
     }
 
     #[tokio::test]

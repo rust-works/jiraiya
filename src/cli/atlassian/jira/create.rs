@@ -12,7 +12,7 @@ use crate::atlassian::create::{
     create_planned_jira_issue, offline_create_fields, plan_create_fields, resolve_jira_create,
     CreateFields, DocumentSite, ResolvedJiraCreate,
 };
-use crate::atlassian::custom_fields::parse_set_field;
+use crate::atlassian::custom_fields::parse_set_fields;
 use crate::atlassian::jira_create_check::check_create;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
@@ -146,11 +146,7 @@ impl CreateCommand {
 
     /// Resolves creation parameters from input file and CLI flags.
     fn resolve_params(&self) -> Result<ResolvedJiraCreate> {
-        let overrides = self
-            .set_fields
-            .iter()
-            .map(|s| parse_set_field(s))
-            .collect::<Result<Vec<_>>>()?;
+        let overrides: Vec<_> = parse_set_fields(&self.set_fields)?.into_iter().collect();
         match self.format {
             ContentFormat::Jfm => self.resolve_from_jfm(overrides),
             ContentFormat::Adf => {
@@ -1674,6 +1670,21 @@ mod tests {
         assert_eq!(
             params.set_fields.get("Priority"),
             Some(&serde_norway::Value::String("High".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_set_field_name_given_twice_is_refused_during_resolve() {
+        // Issue #628: before the input, which is not there, is read.
+        let cmd = create_cmd(
+            std::path::Path::new("no-such-file.md"),
+            &["Team=A", "Team=B"],
+            false,
+        );
+        let err = cmd.resolve_params().unwrap_err();
+        assert!(
+            err.to_string().contains("gives `Team` more than once"),
+            "{err}"
         );
     }
 
