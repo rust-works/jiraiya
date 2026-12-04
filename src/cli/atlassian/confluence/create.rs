@@ -930,6 +930,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blog_post_parent_is_refused_by_the_dry_run_and_the_real_create() {
+        for dry_run in [true, false] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            crate::test_support::mount_parent_of_type(
+                &server, "11111", "blogpost", "current", 98765, "ENG",
+            )
+            .await;
+            let (result, requests) = dry_run_on(server, |cmd| {
+                cmd.parent = Some("11111".to_string());
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("Parent 11111 is a blog post, which cannot have a page under it"),
+                "{err}"
+            );
+            assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        }
+    }
+
+    #[tokio::test]
     async fn dry_run_accepts_a_parent_in_the_space() {
         let server = wiremock::MockServer::start().await;
         crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;

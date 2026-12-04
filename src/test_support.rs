@@ -171,9 +171,22 @@ pub(crate) fn dated_blog_post(id: &str, title: &str, date: &str) -> serde_json::
 
 /// Mocks the v1 read of `parent_id`, the parent of a new page: its `status`,
 /// and its space, `space_key` with ID `space_id` (a number, as v1 sends it).
+/// The parent is a page.
 pub(crate) async fn mount_parent(
     server: &wiremock::MockServer,
     parent_id: &str,
+    status: &str,
+    space_id: u64,
+    space_key: &str,
+) {
+    mount_parent_of_type(server, parent_id, "page", status, space_id, space_key).await;
+}
+
+/// [`mount_parent`] for a parent of content type `kind` (`blogpost`, `folder`).
+pub(crate) async fn mount_parent_of_type(
+    server: &wiremock::MockServer,
+    parent_id: &str,
+    kind: &str,
     status: &str,
     space_id: u64,
     space_key: &str,
@@ -185,7 +198,7 @@ pub(crate) async fn mount_parent(
         .respond_with(
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": parent_id,
-                "type": "page",
+                "type": kind,
                 "status": status,
                 "space": {"id": space_id, "key": space_key},
             })),
