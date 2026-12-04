@@ -216,6 +216,13 @@ pub struct AttachmentDeleteTarget {
     /// Its status, such as `current`, or `trashed` once it is in the trash,
     /// when Confluence says.
     pub status: Option<String>,
+    /// Its file name, as the site has it.
+    pub title: String,
+    /// Its version number, when Confluence says. A new upload, which may
+    /// rename it, adds one.
+    pub version: Option<u32>,
+    /// The content holding it, such as `page 456`, when Confluence says.
+    pub holder: Option<String>,
 }
 
 impl ConfluenceApi {
@@ -303,7 +310,9 @@ impl ConfluenceApi {
 
     /// Names attachment `attachment_id`:
     /// `attachment att123 (report.pdf on page 456)`, and gives its status,
-    /// since one in the trash can only be purged (rust-works/jiraiya#494).
+    /// since one in the trash can only be purged (rust-works/jiraiya#494), and
+    /// what a purge is held to after its question
+    /// (rust-works/jiraiya#714).
     pub async fn attachment_delete_target(
         &self,
         attachment_id: &str,
@@ -318,15 +327,21 @@ impl ConfluenceApi {
                 .await
                 .map_err(|err| missing_target(err, &target))?
         };
-        let on = match entry.owner() {
-            Some(("pages", id)) => format!(" on page {id}"),
-            Some(("blogposts", id)) => format!(" on blog post {id}"),
-            Some((_, id)) => format!(" on custom content {id}"),
-            None => String::new(),
-        };
+        let holder = entry.owner().map(|(collection, id)| match collection {
+            "pages" => format!("page {id}"),
+            "blogposts" => format!("blog post {id}"),
+            _ => format!("custom content {id}"),
+        });
+        let on = holder
+            .as_deref()
+            .map(|holder| format!(" on {holder}"))
+            .unwrap_or_default();
         Ok(AttachmentDeleteTarget {
             name: format!("{target} ({}{on})", terminal::line(&entry.title)),
             status: entry.status,
+            version: entry.version.map(|v| v.number),
+            title: entry.title,
+            holder,
         })
     }
 
