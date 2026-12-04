@@ -1617,7 +1617,9 @@ This paragraph ends in a line break.\
 ```
 
 A line holding only the two-space indent does the same, but an editor that
-trims trailing spaces removes it.
+trims trailing spaces removes it. Such a line is not a blank one: after a
+`hardBreak` it continues the block, and a paragraph also takes in an unindented
+line of text directly after it.
 
 Earlier versions wrote such a `hardBreak` as the `\` alone. Two of their forms
 differ from anything else, and are still read as a `hardBreak`, with a
