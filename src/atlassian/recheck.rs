@@ -118,8 +118,16 @@ pub async fn reread_for_write(
     Ok(current)
 }
 
-/// Fails when the draft `read` is now `current`, whose status is `status`, and
-/// no longer a draft, or differs in what is `replaced` of it.
+/// The refusal of a change to a draft that is no longer as it was when the
+/// change was planned. Sending the same change again against that reading
+/// cannot succeed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct DraftMovedOn(String);
+
+/// Fails with [`DraftMovedOn`] when the draft `read` is now `current`, whose
+/// status is `status`, and no longer a draft, or differs in what is
+/// `replaced` of it.
 fn check_draft_as_read(
     content_type: ConfluenceContentType,
     read: &ContentItem,
@@ -130,12 +138,13 @@ fn check_draft_as_read(
     let noun = content_type.noun();
     let id = &read.id;
     if status != PageStatus::Draft {
-        anyhow::bail!(
+        return Err(DraftMovedOn(format!(
             "Refusing to write {noun} {id}: it was a draft when the write was planned, and has \
              been published since. Publishing leaves it at the same version, so the write would \
              replace published content you have not been shown. Nothing was written: look at \
              the {noun}, then make the change again"
-        );
+        ))
+        .into());
     }
     let title = replaced.title && current.title != read.title;
     let body = replaced.body && {
@@ -148,11 +157,12 @@ fn check_draft_as_read(
         !same_draft_body(&or_empty(&read.body_adf), &or_empty(&current.body_adf), id)
     };
     if let Some(changed) = what_changed(title.then_some(current.title.as_str()), body) {
-        anyhow::bail!(
+        return Err(DraftMovedOn(format!(
             "Refusing to write draft {noun} {id}: {changed} changed since the write was planned. \
              A draft stays at version 1 however often it is saved, so the write would replace \
              what was saved. Nothing was written: look at the draft, then make the change again"
-        );
+        ))
+        .into());
     }
     Ok(())
 }

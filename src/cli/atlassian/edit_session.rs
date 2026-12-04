@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::recheck::DraftMovedOn;
 use crate::utils::fs::ensure_dir_0700;
 use crate::utils::terminal::{safe_eprintln, safe_println};
 
@@ -157,8 +158,9 @@ impl EditSession {
         if matches!(
             error.downcast_ref::<AtlassianError>(),
             Some(AtlassianError::VersionConflict { .. })
-        ) {
-            // The session is tied to the version it started from.
+        ) || error.is::<DraftMovedOn>()
+        {
+            // The session is tied to the content it started from.
             safe_println!(
                 "\nAccepting again cannot succeed. Quit, run `edit` again, and copy your changes \
                  from {file}"
