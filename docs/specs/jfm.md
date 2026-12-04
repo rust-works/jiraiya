@@ -1359,7 +1359,8 @@ ADF v1.
 
 > **Repeated marks.** Emphasis inside emphasis of the same kind adds nothing:
 > `_*text*_` is italic and `**__text__**` bold, each carrying its mark once.
-> Written back, they are `*text*` and `**text**`.
+> Written back, they are `*text*` and `**text**`. Strikethrough is the same:
+> `~~a ~~b~~~~` is `a b`, struck once.
 
 > **Mark combinations.** ADF models inline text marks as two
 > mutually-exclusive groups: a *monospace* run (`code`, optionally with
@@ -1391,21 +1392,24 @@ ADF v1.
 > conflicting marks (issue #1047). Without that validator the API would
 > reject such a document as an opaque `INVALID_INPUT`.
 
-### Bold and italic
+### Bold, italic and strikethrough
 
-`**bold**` and `__bold__` are bold, `*italic*` and `_italic_` italic. Which
-runs of `*` and `_` open and close them is decided by CommonMark's rules, so
-the two nest and share runs as they do there:
+`**bold**` and `__bold__` are bold, `*italic*` and `_italic_` italic, and
+`~~struck~~` struck through. Which runs of `*`, `_` and `~~` open and close
+them is decided by CommonMark's rules, with GFM's strikethrough, so they nest
+and share runs as they do there:
 
-| JFM            | Reads as                                  |
-|----------------|-------------------------------------------|
-| `***both***`   | `both`, bold and italic                   |
-| `**a *b***`    | bold `a `, bold italic `b`                |
-| `*a **b***`    | italic `a `, bold italic `b`              |
-| `***a** b*`    | bold italic `a`, italic ` b`              |
-| `***a* b**`    | bold italic `a`, bold ` b`                |
-| `*foo**bar**`  | `*foo`, bold `bar`                        |
-| `** a **`      | the text `** a **`                        |
+| JFM             | Reads as                      |
+|-----------------|-------------------------------|
+| `***both***`    | `both`, bold and italic       |
+| `**a *b***`     | bold `a `, bold italic `b`    |
+| `*a **b***`     | italic `a `, bold italic `b`  |
+| `***a** b*`     | bold italic `a`, italic ` b`  |
+| `***a* b**`     | bold italic `a`, bold ` b`    |
+| `*foo**bar**`   | `*foo`, bold `bar`            |
+| `** a **`       | the text `** a **`            |
+| `a ~~ b ~~ c`   | the text `a ~~ b ~~ c`        |
+| `**a ~~b** c~~` | bold `a ~~b`, the text ` c~~` |
 
 - A run opens emphasis only where what follows it is not a space, and closes it
   only where what precedes it is not a space. A run with punctuation on its
@@ -1416,10 +1420,14 @@ the two nest and share runs as they do there:
   from each for bold and one for italic. Where either run can both open and
   close, two whose lengths add to a multiple of 3 do not pair unless both
   lengths are multiples of 3 (`*foo**bar*` is italic `foo**bar`).
-- Code spans, links, bracketed spans, directives, strikethrough and autolinks
-  are read first: emphasis does not open inside one and close outside it, or
-  the other way round.
-- A delimiter left without a partner is text. `\*` and `\_` are always text.
+- Only a run of two tildes opens or closes strikethrough. One tilde is text,
+  although GFM strikes with it, and so are three or more.
+- Pairs do not cross: of `*a ~~b* c~~`, only the italic is made.
+- Code spans, links, bracketed spans, directives and autolinks are read first:
+  emphasis does not open inside one and close outside it, or the other way
+  round.
+- A delimiter left without a partner is text. `\*`, `\_` and `\~` are always
+  text.
 
 Delimiters that make no emphasis are not an error, so a space left inside them
 (`**Note: **`) leaves the asterisks on the page. Put the space outside
@@ -1430,23 +1438,26 @@ meant as formatting, the conversion gives a
 JFM departs from CommonMark in these ways:
 
 - An escaped character, a link, span, code span, directive or other syntax, and
-  a run of the other delimiter character, beside a run count as neither a space
+  a run of another delimiter character, beside a run count as neither a space
   nor punctuation on that side, and let an `_` run open or close there. So a
   [backslash escape](#backslash-escapes), of a space included, lets the run
   beside it open or close: `**a\ **b` is bold `a `, and `x*__a__*y` is `a`,
   italic and bold.
 - Where bold and italic open and close at the same two runs, as in
   `***both***`, the marks are bold then italic.
-- A bare URL ends before a `*` or `_` run at its end, or a `**` within it,
-  that closes emphasis still open before it, so `**https://example.com**` is
-  the URL in bold, as text rather than a [smart link
+- A run of four tildes with other than a space or the end of the text on both
+  sides ends one strikethrough and starts another, so `~~a~~~~b~~` is two
+  struck texts, side by side. GFM leaves the four as text.
+- A bare URL ends before a `*` or `_` run at its end, or a `**` or `~~` within
+  it, that closes emphasis still open before it, so `**https://example.com**`
+  is the URL in bold, as text rather than a [smart link
   card](#smart-link-cards). With no such emphasis open, the URL keeps them.
 - Emphasis inside emphasis of the same kind adds nothing (see **Repeated
   marks** above).
 
-ADF to JFM conversion writes bold as `**` and italic as `*`, and neighbouring
-text that shares a mark under one pair (`**a *b***`). So that what it writes
-reads back as it was, it also:
+ADF to JFM conversion writes bold as `**`, italic as `*` and strikethrough as
+`~~`, and neighbouring text that shares a mark under one pair (`**a *b***`). So
+that what it writes reads back as it was, it also:
 
 - escapes a space or punctuation character at the edge of the text
   (`**Note:\ **text`);
@@ -1456,7 +1467,11 @@ reads back as it was, it also:
 - where nothing else will do, writes the empty span `[]{underline}`, which adds
   nothing, beside a delimiter. A letter or digit has no escape, so this takes
   an `_` pair that must open or close next to one, as formatting that changes
-  several times inside one word can need.
+  several times inside one word can need; and
+- where it finds no delimiters at all that read back, as it may for a long
+  stretch of formatting that changes every character or two, writes the text
+  beside those that would not as [`:adf-unsupported[]`](#nodes-jfm-cannot-hold),
+  which holds it exactly.
 
 ### Links
 
@@ -1607,6 +1622,9 @@ their own use, are not carried. Confluence adds some of them, such as
 `__confluenceMetadata` on a link and `__fileName` on an image, to the body it
 returns for an older version, so `confluence compare` follows the same rule and
 does not count them as changes.
+
+So is formatted text for which no [bold, italic or strikethrough
+delimiters](#bold-italic-and-strikethrough) can be found that read back.
 
 A block node not listed under [Supported Block Nodes](#supported-block-nodes)
 is always written this way, whatever it holds. The one readers meet most is
@@ -2191,11 +2209,12 @@ stays as written. Write `\![` for a `!` before a link.
 
 #### Delimiters left as text
 
-`**` and `__` that pair with nothing stay on the page (see [Bold and
-italic](#bold-and-italic)). The conversion warns of the first such place in each
-paragraph, heading, cell or other stretch of text where they look meant as
-formatting. The warning names the run, quotes the text around it, says what can
-have left it over and gives the escape that keeps it as text:
+`**`, `__` and `~~` that pair with nothing stay on the page (see [Bold, italic
+and strikethrough](#bold-italic-and-strikethrough)). The conversion warns of
+the first such place in each paragraph, heading, cell or other stretch of text
+where they look meant as formatting. The warning names the run, quotes the text
+around it, says what can have left it over and gives the escape that keeps it
+as text:
 
 ```text
 Left `**` as text in `**Note: **text`, where it pairs with nothing, which a
@@ -2206,18 +2225,21 @@ text, write `\*\*` or use a code span
 
 A warning is given when two or more delimiters are left
 
-- inside bold or italic, even between spaces, as in `**a****b**` or `*b ** c*`;
-- with another run of `**` (or `__`) that they look meant to pair with, the
-  first having text after it or the second text before it, as in
-  `**Note: **text`, `**Note:**text` and `**see ****[docs](url)**`; or
+- inside bold, italic or strikethrough, even between spaces, as in
+  `**a****b**` or `*b ** c*`;
+- with another run of `**` (or `__`, or `~~`) that they look meant to pair
+  with, the first having text after it or the second text before it, as in
+  `**Note: **text`, `**Note:**text`, `costs ~~5 and ~~6` and
+  `**see ****[docs](url)**`; or
 - beside two single `*` which are left too (`*b **b *`), or at the start or
   end of a word where a `***` run made emphasis (`**a****a***a*`).
 
 So are two `_` left as text, each beside a `**` (`**a **_**b**_`), as an earlier
 version wrote italic around bold.
 
-No warning is given for a single stray run (`**kwargs`, `2**10`), for runs
-between spaces outside bold and italic (`a ** b ** c`, `a * b * c`), for runs
+No warning is given for a single stray run (`**kwargs`, `2**10`, `~~5`), for
+runs between spaces outside bold, italic and strikethrough (`a ** b ** c`,
+`a ~~ b ~~ c`, `a * b * c`), for runs
 touching a `/` (`**/*.md`), for `__` inside a word or beside a single `*`
 (`*__*.py`), for an `_` beside a single `*` (`log_*`), or for escaped
 delimiters and code spans. The test is of how the text looks, so two unrelated
@@ -2254,7 +2276,8 @@ holding only dashes or asterisks, such as `- - -`, is not a list. A task
 item holds only text, so `- [ ] - x` is the text `- x`.
 
 Inline content within paragraphs is parsed for:
-- Bold, italic, code, strikethrough
+- Bold, italic, code, strikethrough (see [Bold, italic and
+  strikethrough](#bold-italic-and-strikethrough))
 - Links and bare URLs
 - Inline directives (status, date, mention, emoji)
 - Bracketed spans for underline and inline comments (`[text]{underline}`,
@@ -2765,25 +2788,25 @@ autolinks have no escapes.
 Most escapes are added only where the text would otherwise be read as markup:
 `#hashtag`, `[WIP]` and `a - b` are written as they are.
 
-| Pattern                          | Escape                   | Prevents                          |
-|----------------------------------|--------------------------|-----------------------------------|
-| `*` in text                      | `\*`                     | Spurious bold/italic              |
-| `_` other than within a word     | `\_`                     | Spurious bold/italic              |
-| Space just inside `**` or `*`    | `**\ a**`                | Delimiters read as text           |
-| `` ` `` in text                  | `` \` ``                 | Spurious code spans               |
-| `~~` or `~~~`, `~` in struck text| `\~\~`                   | Strikethrough and code fences     |
-| `[` that would open a link/span  | `see \[docs](below)`     | Spurious links and spans          |
-| `[` `]` in link text             | `\[` `\]`                 | Link syntax ambiguity             |
-| `!` before a link                | `\![docs](url)`          | The `!` read as an image's        |
-| Unpaired `[` `]` in a span       | `1\] item`               | Span or comment ending early      |
-| `{` right after a directive      | `\{`                     | Taken for the directive's attrs   |
-| `:name[` of a known directive    | `\:status[x]`            | Spurious status, card, mention, … |
-| `:name:` that would be an emoji  | `\:name:`                | Emoji shortcode parsing           |
-| `http://` `https://`             | `\http://`               | Auto-link / inlineCard detection  |
-| `<` before `scheme:`             | `\<mailto:`              | Autolink                          |
-| Trailing double-spaces           | `\ ` (last space)        | `hardBreak` misinterpretation     |
-| `\` in text                      | `\\`                     | Silent backslash consumption      |
-| Literal newline in text          | `\n` (two characters)    | Paragraph splitting               |
+| Pattern                           | Escape                | Prevents                          |
+|-----------------------------------|-----------------------|-----------------------------------|
+| `*` in text                       | `\*`                  | Spurious bold/italic              |
+| `_` other than within a word      | `\_`                  | Spurious bold/italic              |
+| Space just inside `**`, `*`, `~~` | `**\ a**`             | Delimiters read as text           |
+| `` ` `` in text                   | `` \` ``              | Spurious code spans               |
+| `~~` or `~~~`                     | `\~\~`                | Strikethrough and code fences     |
+| `[` that would open a link/span   | `see \[docs](below)`  | Spurious links and spans          |
+| `[` `]` in link text              | `\[` `\]`             | Link syntax ambiguity             |
+| `!` before a link                 | `\![docs](url)`       | The `!` read as an image's        |
+| Unpaired `[` `]` in a span        | `1\] item`            | Span or comment ending early      |
+| `{` right after a directive       | `\{`                  | Taken for the directive's attrs   |
+| `:name[` of a known directive     | `\:status[x]`         | Spurious status, card, mention, … |
+| `:name:` that would be an emoji   | `\:name:`             | Emoji shortcode parsing           |
+| `http://` `https://`              | `\http://`            | Auto-link / inlineCard detection  |
+| `<` before `scheme:`              | `\<mailto:`           | Autolink                          |
+| Trailing double-spaces            | `\ ` (last space)     | `hardBreak` misinterpretation     |
+| `\` in text                       | `\\`                  | Silent backslash consumption      |
+| Literal newline in text           | `\n` (two characters) | Paragraph splitting               |
 
 At the start of a line, where the block parser would take the text for something
 else:
