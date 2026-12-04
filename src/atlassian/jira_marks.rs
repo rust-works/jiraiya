@@ -27,7 +27,7 @@ struct Refused {
     nodes: &'static [&'static str],
     /// The parents it is refused under; `None` is every parent.
     parents: Option<&'static [&'static str]>,
-    /// How to remove it.
+    /// What to delete, in ADF or JFM, to remove it.
     remedy: &'static str,
 }
 
@@ -37,8 +37,8 @@ const QUOTE_OR_PANEL: &[&str] = &["blockquote", "panel"];
 /// The table cells, which take no marks in Jira.
 const CELLS: &[&str] = &["tableCell", "tableHeader"];
 
-const REMOVE_BREAKOUT: &str =
-    "delete `breakout` and `breakoutWidth` from the `{…}` line after the block";
+const BREAKOUT_REMEDY: &str =
+    "`breakout` (in JFM, `breakout` and `breakoutWidth` on the `{…}` line after the block)";
 
 /// Each mark here was written to a Jira issue and refused, beside controls that
 /// Jira stored: `breakout` on a code block, an expand and a layout section at
@@ -50,36 +50,38 @@ const REFUSED: &[Refused] = &[
         mark: "breakout",
         nodes: &["panel", "rule"],
         parents: None,
-        remedy: REMOVE_BREAKOUT,
+        remedy: BREAKOUT_REMEDY,
     },
     Refused {
         mark: "breakout",
         nodes: &["codeBlock"],
         parents: Some(QUOTE_OR_PANEL),
-        remedy: REMOVE_BREAKOUT,
+        remedy: BREAKOUT_REMEDY,
     },
     Refused {
         mark: "fontSize",
         nodes: &["paragraph"],
         parents: Some(QUOTE_OR_PANEL),
-        remedy: "delete `fontSize` from the `{…}` line after the paragraph",
+        remedy: "`fontSize` (in JFM, on the `{…}` line after the paragraph)",
     },
     Refused {
         mark: "border",
         nodes: CELLS,
         parents: None,
-        remedy: "delete `border-color` and `border-size` from the table cell",
+        remedy: "`border` (in JFM, `border-color` and `border-size` on the table cell)",
     },
     Refused {
         mark: "backgroundColor",
         nodes: CELLS,
         parents: None,
-        remedy: "give a table cell's colour as its `background` attribute (`bg=`) instead",
+        remedy:
+            "`backgroundColor`, giving the cell's colour as its `background` attribute (`bg=` in \
+                 JFM) instead",
     },
 ];
 
 /// The refused marks found in a document: each once, as it is named in the
-/// error, and how to remove them.
+/// error, and what to delete.
 #[derive(Default)]
 struct Found {
     marks: Vec<String>,
@@ -128,24 +130,35 @@ pub fn check_marks(doc: &AdfDocument) -> Result<()> {
         return Ok(());
     }
     bail!(
-        "Jira refuses these block marks, with an HTTP 400 that does not name them: {}. Remove \
-         them: in JFM, {}",
+        "Jira refuses these block marks, with an HTTP 400 that does not name them: {}. Delete \
+         {}",
         found.marks.join(", "),
         found.remedies.join("; ")
     )
 }
 
-/// [`check_marks`] for each of `fields`, Jira field values keyed by field ID,
-/// that is an ADF document. Any other value is left for Jira to judge.
+/// [`check_marks`] for each ADF document anywhere in `value`, such as a bulk
+/// edit given as Jira's own `editedFieldsInput`. Anything else is left for Jira
+/// to judge.
+pub(crate) fn check_documents(value: &Value) -> Result<()> {
+    match value {
+        Value::Object(members) if members.get("type").and_then(Value::as_str) == Some("doc") => {
+            match serde_json::from_value::<AdfDocument>(value.clone()) {
+                Ok(doc) => check_marks(&doc),
+                Err(_) => Ok(()),
+            }
+        }
+        Value::Object(members) => members.values().try_for_each(check_documents),
+        Value::Array(items) => items.iter().try_for_each(check_documents),
+        _ => Ok(()),
+    }
+}
+
+/// [`check_documents`] for each of `fields`, Jira field values keyed by field
+/// ID, naming the field that holds a refused mark.
 pub(crate) fn check_field_marks(fields: &BTreeMap<String, Value>) -> Result<()> {
     for (id, value) in fields {
-        if value.get("type").and_then(Value::as_str) != Some("doc") {
-            continue;
-        }
-        let Ok(doc) = serde_json::from_value::<AdfDocument>(value.clone()) else {
-            continue;
-        };
-        check_marks(&doc).with_context(|| format!("The field `{id}` cannot be sent"))?;
+        check_documents(value).with_context(|| format!("The field `{id}` cannot be sent"))?;
     }
     Ok(())
 }
@@ -238,7 +251,7 @@ mod tests {
             (
                 json!([quote(json!([paragraph(small())]))]),
                 "`fontSize` on a `paragraph` in a `blockquote`.",
-                "delete `fontSize`",
+                "`fontSize` (in JFM",
             ),
             (
                 json!([table(
@@ -247,7 +260,7 @@ mod tests {
                     json!([panel(json!([paragraph(small())]))])
                 )]),
                 "`fontSize` on a `paragraph` in a `panel`.",
-                "delete `fontSize`",
+                "`fontSize` (in JFM",
             ),
             (
                 json!([table("tableCell", border.clone(), plain.clone())]),
@@ -262,12 +275,12 @@ mod tests {
             (
                 json!([table("tableCell", colour.clone(), plain.clone())]),
                 "`backgroundColor` on a `tableCell`.",
-                "(`bg=`)",
+                "(`bg=` in JFM)",
             ),
             (
                 json!([table("tableHeader", colour, plain)]),
                 "`backgroundColor` on a `tableHeader`.",
-                "(`bg=`)",
+                "(`bg=` in JFM)",
             ),
         ] {
             let message = refusal(content);
@@ -288,9 +301,9 @@ mod tests {
             message,
             "Jira refuses these block marks, with an HTTP 400 that does not name them: \
              `breakout` on a `codeBlock` in a `blockquote`, `fontSize` on a `paragraph` in a \
-             `blockquote`, `breakout` on a `rule`. Remove them: in JFM, delete `breakout` and \
-             `breakoutWidth` from the `{…}` line after the block; delete `fontSize` from the \
-             `{…}` line after the paragraph"
+             `blockquote`, `breakout` on a `rule`. Delete `breakout` (in JFM, `breakout` and \
+             `breakoutWidth` on the `{…}` line after the block); `fontSize` (in JFM, on the \
+             `{…}` line after the paragraph)"
         );
     }
 
@@ -350,6 +363,18 @@ mod tests {
             message.starts_with("The field `customfield_4` cannot be sent: Jira refuses"),
             "{message}"
         );
+        assert!(message.contains("`breakout` on a `rule`"), "{message}");
+    }
+
+    #[test]
+    fn documents_anywhere_in_a_value_are_checked() {
+        let edits = |marks: Value| {
+            json!({"richTextFields": [{"fieldId": "environment", "richText": {"adfValue":
+                {"version": 1, "type": "doc", "content": [{"type": "rule", "marks": marks}]}
+            }}]})
+        };
+        check_documents(&edits(json!([]))).unwrap();
+        let message = check_documents(&edits(breakout())).unwrap_err().to_string();
         assert!(message.contains("`breakout` on a `rule`"), "{message}");
     }
 }

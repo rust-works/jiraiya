@@ -36,8 +36,10 @@ use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::interrupt;
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::JiraCreatedIssue;
 use crate::atlassian::request_url::{path_segment, query_list, query_value};
+use crate::atlassian::warnings;
 
 /// The most issues one bulk operation takes.
 pub const MAX_BULK_ISSUES: usize = 1000;
@@ -1376,6 +1378,29 @@ fn in_brackets(items: &[String]) -> String {
     } else {
         format!(" ({})", items.join(", "))
     }
+}
+
+/// Refuses a batch with a description holding a mark Jira refuses, naming the
+/// issue, so that a dry run says so and a run creates nothing.
+pub fn check_bulk_descriptions(issues: &[BulkIssueSpec]) -> Result<()> {
+    for (index, spec) in issues.iter().enumerate() {
+        let Some(markdown) = spec.description.as_deref() else {
+            continue;
+        };
+        // [`run_bulk_create`] reports what converting a description loses, and
+        // why one cannot be converted.
+        let Ok(adf) = warnings::discard(|| body_to_validated_adf(markdown)) else {
+            continue;
+        };
+        check_marks(&adf).with_context(|| {
+            format!(
+                "Issue {} of the batch ({:?}) cannot be created",
+                index + 1,
+                spec.summary
+            )
+        })?;
+    }
+    Ok(())
 }
 
 async fn create_one_issue(

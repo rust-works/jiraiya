@@ -40,6 +40,7 @@ use crate::atlassian::jira_bulk::{
 };
 use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edits, FieldEditOp};
 use crate::atlassian::jira_bulk_move::{resolve_move_mappings, status_pair};
+use crate::atlassian::jira_marks::check_documents;
 use crate::atlassian::jira_move_subtasks::{plan_move_subtasks, MoveDestination};
 use crate::cli::atlassian::helpers::create_client;
 
@@ -547,6 +548,7 @@ pub(crate) async fn bulk_edit_yaml(
                  `editedFieldsInput` as `edits`"
             ),
             (Some(edits), true) => {
+                check_documents(edits).context("The `edits` cannot be sent")?;
                 let actions = match explicit_actions {
                     Some(actions) => actions.clone(),
                     None => derive_edit_actions(edits)?,
@@ -1456,6 +1458,30 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Refusing to edit issues"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn bulk_edit_refuses_edits_holding_a_mark_jira_refuses() {
+        // Nothing listens there: a request would fail with another error.
+        let client = mock_client("http://127.0.0.1:1");
+        let mut params = field_edit_params(&[], &[]);
+        params.edits = Some(serde_json::json!({"richTextFields": [{
+            "fieldId": "environment",
+            "richText": {"adfValue": {"version": 1, "type": "doc", "content": [
+                {"type": "rule", "marks": [{"type": "breakout", "attrs": {"mode": "wide"}}]}
+            ]}}
+        }]}));
+        for dry_run in [true, false] {
+            params.dry_run = dry_run;
+            let err = bulk_edit_yaml(&client, &params, Wait::default())
+                .await
+                .unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.starts_with("The `edits` cannot be sent: Jira refuses"),
+                "{message}"
+            );
+        }
     }
 
     fn field_edit_params(set: &[(&str, &str)], add: &[(&str, &str)]) -> BulkEditParams {
