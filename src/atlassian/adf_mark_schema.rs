@@ -155,8 +155,8 @@ const INLINE_MARKS_ENTRIES: &[(&str, &[&str])] = &[
 /// 760}` on every panel and divider it inserts, and Confluence keeps the mark
 /// on a top-level panel (issue rust-works/jiraiya#484) and on a divider at the
 /// top level, in a panel or in a bodied macro (issue rust-works/jiraiya#678),
-/// so a page holding one must write back. Jira refuses a panel's with a 400,
-/// as it does a code block's `breakout` in a quote.
+/// so a page holding one must write back. Jira refuses either with a 400, as
+/// it does a code block's `breakout` in a quote.
 const BLOCK_MARKS_ENTRIES: &[(&str, &[&str])] = &[
     ("blockquote", NO_BLOCK_MARKS),
     ("bulletList", NO_BLOCK_MARKS),
@@ -228,9 +228,9 @@ const NO_RULE_BREAKOUT_PARENTS: &[&str] = &[
 /// Each was written to a Confluence page and a Jira issue and read back:
 /// Confluence dropped the mark (a bodied macro holding an aligned paragraph
 /// came back as a `legacy-content` extension) and Jira refused the document
-/// with a 400 (issue rust-works/jiraiya#181). The rows for a panel and a rule,
-/// whose `breakout` only Confluence keeps, were probed there alone. Parents
-/// that were not probed are not listed, so they stay permissive.
+/// with a 400 (issue rust-works/jiraiya#181). Jira refuses a panel's and a
+/// rule's `breakout` everywhere, so their rows say where Confluence drops it.
+/// Parents that were not probed are not listed, so they stay permissive.
 const BLOCK_MARKS_REFUSED_UNDER: &[(&str, &[&str], &[&str])] = &[
     ("codeBlock", NO_CODE_BREAKOUT_PARENTS, &["breakout"]),
     ("expand", &["layoutColumn"], &["breakout"]),

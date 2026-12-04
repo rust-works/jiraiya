@@ -2438,8 +2438,8 @@ both with a 500.
 The Confluence editor puts `{breakout=wide breakoutWidth=760}` on every panel
 and divider it inserts, so a panel and a rule take `breakout` where Confluence
 keeps it although the pinned schema gives neither any marks: a page holding one
-writes back as it was read. Jira refuses a panel's `breakout` with a 400, as it
-does a code block's in a quote or panel; these are kept here because Confluence
+writes back as it was read. Jira refuses either with a 400, as it does a code
+block's `breakout` in a quote or panel; these are kept here because Confluence
 stores them.
 
 ```markdown
