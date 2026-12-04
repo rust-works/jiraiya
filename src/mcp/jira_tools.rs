@@ -8142,10 +8142,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn link_parent_yaml_dry_run_reads_the_two_issues_and_writes_nothing() {
+    async fn link_parent_yaml_dry_run_reads_what_it_checks_and_writes_nothing() {
         let server = MockServer::start().await;
         crate::test_support::mount_issue_place(&server, "PROJ-2", "Task").await;
         crate::test_support::mount_issue_place(&server, "EPIC-1", "Epic").await;
+        // An epic of another project, whose style decides (rust-works/jiraiya#705).
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/EPIC"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "1", "key": "EPIC", "name": "Epics", "style": "classic", "issueTypes": [],
+            })))
+            .mount(&server)
+            .await;
         let client = mock_client(&server.uri());
         let yaml = link_parent_yaml(&client, Some("EPIC-1"), "PROJ-2", false, true)
             .await
@@ -8157,7 +8165,7 @@ mod tests {
         assert!(yaml.contains("EPIC-1"));
         let requests = server.received_requests().await.unwrap();
         assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
     }
 
     #[tokio::test]

@@ -1078,13 +1078,16 @@ parent in `jira_write`'s `fields` or `jira_edit`) is refused instead. A parent
 is given as an issue key: a URL or an issue ID, in a document or a field value,
 is refused. In `jira_write`'s `fields` the parent is an object,
 `{"key": "PROJ-1"}` (or `{"id": "..."}`); plain text is refused, as Jira refuses
-it. A dry run with credentials also reads a new parent, and refuses one that does
-not exist or cannot hold the issue: the issue itself; a sub-task; for a
-sub-task, anything but a standard issue of its own project; and for another
-type, an issue that is not one level above it in the hierarchy (the type being
-the one the same request changes it to, if it does). A parent the issue already
-has is not checked. The write itself leaves this to Jira, which refuses it
-without changing anything.
+it. A dry run with credentials also reads a new parent, and refuses one that
+does not exist or cannot hold the issue: the issue itself; a sub-task; for a
+sub-task, anything but a standard issue of its own project; for another type, an
+issue that is not one level above it in the hierarchy (the type being the one
+the same request changes it to, if it does); and for a standard issue of a
+company-managed project, an epic of a team-managed one, which Jira refuses
+(`Issues with this Issue Type must be created in the same project as the
+parent`). Other epics of another project are left to Jira. A parent the issue
+already has is not checked. The write itself leaves this to Jira, which refuses
+it without changing anything.
 `instance` is compared as for a
 [Confluence write](#writing-a-confluence-document-back). A changed
 `custom_fields` value for a field that is not on the edit screen, or whose type a
@@ -1201,14 +1204,15 @@ frontmatter key in any letter case). The
 description is the exception: the body supplies it, so a `--set-field` value for
 it is rejected unless the body is empty, as is a `Description` entry in
 `custom_fields` alongside the `description` parameter.
-A create dry run (`--dry-run`, or `dry_run: true`) with credentials also
-refuses what Jira would refuse for the issue's type or parent: a type the
-project does not have; a sub-task without a parent; a parent that does not exist
-or is a sub-task; a sub-task under anything but a standard issue of its own
-project; and another type under an issue that is not one level above it in the
-hierarchy (a task or story goes under an epic). A parent given as a URL or an
-issue ID is refused by the dry run and the create alike, without credentials too
-for a `parent:` or a `--set-field parent=`.
+A create dry run (`--dry-run`, or `dry_run: true`) with credentials also refuses
+what Jira would refuse for the issue's type or parent: a type the project does
+not have; a sub-task without a parent; a parent that does not exist or is a
+sub-task; a sub-task under anything but a standard issue of its own project;
+another type under an issue that is not one level above it in the hierarchy (a
+task or story goes under an epic); and a standard issue of a company-managed
+project under an epic of a team-managed one. A parent given as a URL or an issue
+ID is refused by the dry run and the create alike, without credentials too for a
+`parent:` or a `--set-field parent=`.
 Such a dry run also refuses a create that leaves empty a field the create screen
 requires, naming each one. A field Jira gives a value of its own when none is
 sent (as it does the priority) is not counted, nor are the project, the type,
