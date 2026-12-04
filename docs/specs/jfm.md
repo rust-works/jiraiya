@@ -1520,6 +1520,10 @@ Roses are red,\
 
 As in CommonMark, a `\` that ends a block is text, so a path such as `C:\` at
 the end of a paragraph, heading, list item or table cell is kept as written.
+Two trailing spaces that end a block make no `hardBreak` either, and are kept
+as text: a blank line after them ends the paragraph. A [bare
+URL](#smart-link-cards) ends before a `\` that makes a `hardBreak`, so
+`https://example.com/\` with a further line after it is a card and a break.
 
 A `hardBreak` that ends a block therefore needs something after it. ADF to JFM
 conversion writes a line holding the empty span `[]{underline}`, which adds

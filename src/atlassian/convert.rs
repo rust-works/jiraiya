@@ -1673,21 +1673,17 @@ impl<'a> MarkdownParser<'a> {
                     .last()
                     .is_some_and(|prev| has_trailing_hard_break(prev));
             if line.trim().is_empty() && !is_hardbreak_cont {
-                match lines.last() {
-                    // A blank line ends the block, so a `\` before it is text,
-                    // except in the form earlier versions wrote.
-                    Some(prev) if ends_in_lone_backslash(prev) => {
-                        if self.at_old_final_break_line() {
-                            report_old_final_hard_break(prev);
-                            lines.push("");
-                            self.advance();
-                        }
-                        break;
+                // A blank line ends the block, so a `\` or two spaces before
+                // it make no hardBreak, except for a `\` in the form earlier
+                // versions wrote.
+                if let Some(prev) = lines.last().filter(|prev| ends_in_lone_backslash(prev)) {
+                    if self.at_old_final_break_line() {
+                        report_old_final_hard_break(prev);
+                        lines.push("");
+                        self.advance();
                     }
-                    // After two trailing spaces it is part of the paragraph.
-                    Some(prev) if has_trailing_hard_break(prev) => {}
-                    _ => break,
                 }
+                break;
             }
             if (!is_hardbreak_cont && CodeFence::open(line).is_some())
                 || (is_horizontal_rule(line) && !lines.is_empty())
@@ -3808,7 +3804,8 @@ fn is_scheme_byte(b: u8) -> bool {
 }
 
 /// Tries to parse a bare URL (`http://` or `https://`) starting at position `i`.
-/// Scans forward until whitespace, `)`, `]`, or end of string.
+/// Scans forward until whitespace, `)`, `]`, `>`, or end of string, and leaves
+/// out a `\` that makes a hardBreak at the end of a line.
 fn try_parse_bare_url(text: &str, i: usize) -> Option<(usize, &str)> {
     let rest = &text[i..];
     if !rest.starts_with("http://") && !rest.starts_with("https://") {
@@ -3818,8 +3815,12 @@ fn try_parse_bare_url(text: &str, i: usize) -> Option<(usize, &str)> {
     let end = rest
         .find(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == '>')
         .unwrap_or(rest.len());
+    let mut scanned = &rest[..end];
+    if rest[end..].starts_with('\n') && ends_in_lone_backslash(scanned) {
+        scanned = &scanned[..scanned.len() - 1];
+    }
     // Strip trailing punctuation that's likely not part of the URL
-    let url = rest[..end].trim_end_matches(['.', ',', ';', '!', '?']);
+    let url = scanned.trim_end_matches(['.', ',', ';', '!', '?']);
     if url.len() <= "https://".len() {
         return None; // too short to be a real URL
     }
@@ -29377,6 +29378,120 @@ C
             assert_eq!(warned, Vec::<String>::new(), "{md:?}");
             // Trimming the end of the text, as editors and agents do, keeps it.
             assert_eq!(markdown_to_adf(md.trim_end()).unwrap(), doc, "{md:?}");
+        }
+    }
+
+    // ── Issues #669 and #670: the ends of lines ──────────────────────
+
+    #[test]
+    fn a_blank_line_after_two_trailing_spaces_ends_the_paragraph() {
+        let para = |text: &str| AdfNode::paragraph(vec![AdfNode::text(text)]);
+        // The spaces end the block, so they make no hardBreak and are its text.
+        let two = || vec![para("a  "), para("b")];
+        let cases = [
+            ("a  \n\nb\n", two()),
+            ("a  \n \nb\n", two()),
+            ("a  \n\t\nb\n", two()),
+            ("a  \n\n\nb\n", two()),
+            ("a  \n\n", vec![para("a  ")]),
+            ("a  \n\n  b\n", vec![para("a  "), para("  b")]),
+            ("> a  \n>\n> b\n", vec![AdfNode::blockquote(two())]),
+            (
+                "- x\n\n  a  \n\n  b\n",
+                vec![AdfNode::bullet_list(vec![AdfNode::list_item(vec![
+                    para("x"),
+                    para("a  "),
+                    para("b"),
+                ])])],
+            ),
+            (
+                "a  \nb  \n\nc\n",
+                vec![
+                    AdfNode::paragraph(vec![
+                        AdfNode::text("a"),
+                        AdfNode::hard_break(),
+                        AdfNode::text("b  "),
+                    ]),
+                    para("c"),
+                ],
+            ),
+        ];
+        for (md, blocks) in cases {
+            let (doc, warned) = warnings::collect_sync(|| markdown_to_adf(md));
+            assert_eq!(doc.unwrap().content, blocks, "{md:?}");
+            assert_eq!(warned, Vec::<String>::new(), "{md:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_url_ends_before_the_backslash_of_a_hard_break() {
+        let card = AdfNode::inline_card;
+        let text = AdfNode::text;
+        let broken = || vec![card("http://x.test/"), AdfNode::hard_break(), text("b")];
+        let inlines = |md: &str, depth: usize| {
+            let mut node = markdown_to_adf(md).unwrap().content.remove(0);
+            for _ in 0..depth {
+                node = node.content.unwrap().remove(0);
+            }
+            node.content.unwrap()
+        };
+        // Each block, with how far down its inline content is.
+        for (md, depth) in [
+            ("http://x.test/\\\nb\n", 0),
+            ("http://x.test/\\\n  b\n", 0),
+            ("# http://x.test/\\\n  b\n", 0),
+            ("- http://x.test/\\\n  b\n", 2),
+            ("1. http://x.test/\\\n  b\n", 2),
+            ("- [ ] http://x.test/\\\n  b\n", 1),
+            (":::decisions\n- <> http://x.test/\\\n  b\n:::\n", 1),
+        ] {
+            assert_eq!(inlines(md, depth), broken(), "{md:?}");
+        }
+        let cases = [
+            // Punctuation before the break is not part of the URL either.
+            (
+                "http://x.test/.\\\nb\n",
+                vec![
+                    card("http://x.test/"),
+                    text("."),
+                    AdfNode::hard_break(),
+                    text("b"),
+                ],
+            ),
+            // Of three backslashes only the last makes the break.
+            (
+                "http://x.test/\\\\\\\nb\n",
+                vec![card("http://x.test/\\\\"), AdfNode::hard_break(), text("b")],
+            ),
+            // Two make none.
+            (
+                "http://x.test/\\\\\nb\n",
+                vec![card("http://x.test/\\\\"), text("\nb")],
+            ),
+            // What is left is too short for a card.
+            (
+                "https://\\\nb\n",
+                vec![text("https://"), AdfNode::hard_break(), text("b")],
+            ),
+            // Emphasis closes right before the break.
+            (
+                "*http://x.test/*\\\nb\n",
+                vec![
+                    AdfNode::text_with_marks("http://x.test/", vec![AdfMark::em()]),
+                    AdfNode::hard_break(),
+                    text("b"),
+                ],
+            ),
+            // A `\` that ends a block makes no break.
+            ("http://x.test/\\\n", vec![card("http://x.test/\\")]),
+            // In the form earlier versions wrote it does.
+            (
+                "http://x.test/\\\n\n\n",
+                vec![card("http://x.test/"), AdfNode::hard_break()],
+            ),
+        ];
+        for (md, expected) in cases {
+            assert_eq!(inlines(md, 0), expected, "{md:?}");
         }
     }
 }
