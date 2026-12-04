@@ -1146,7 +1146,7 @@ where that call would fail before writing. These read from the site:
 | `jira_create`                 | the create screen, when custom fields are given; the user and site fields, for a document                                                                            |
 | `jira_clone`                  | the original (and each sub-task) with every field, and its edit screen; the create screens; the user and site fields                                                 |
 | `jira_edit`                   | the edit screen, to resolve field names and values                                                                                                                   |
-| `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                                                                                               |
+| `jira_write`                  | the issue, for `content`; the edit screen, for string `fields` values                                                                                                |
 | `jira_assign`                 | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                       |
 | `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen                  |
 | `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                                    |
@@ -1376,9 +1376,9 @@ block. When the call fails, the same block follows the error text in its
 
 Some tools also give warnings of their own: a create whose frontmatter an
 argument overrides or that leaves part of a document out, a dry run that could
-not read the site, a page or blog post write or version restore that leaves
-part of a document out, detaches inline comments or whose links Confluence will
-change, a blog post publish or restore whose title could not be checked, and a
+not read the site, a `jira_write` that could not read the issue to compare its
+`content`, a page or blog post write or version restore that leaves part of a
+document out, detaches inline comments or whose links Confluence will change, a blog post publish or restore whose title could not be checked, and a
 comment delete that leaves replies behind. A
 result that is a YAML document (the dry-run previews of `confluence_create`,
 `confluence_blog_create`, `confluence_write`, `confluence_blog_write`,
@@ -1405,8 +1405,15 @@ warning: the ID `confluence_create` and `confluence_blog_create` return, the
 `Published …` of `confluence_blog_publish`, and the `Restored …` of
 `confluence_restore` and `confluence_blog_restore`. `jira_write` lists what a
 document write leaves out under `warnings` after its `changes`, which name the
-description only when it is sent: a body equal to it in content is left out. The conversion
-warnings above still come in their own block after any of these.
+description only when it is sent. The conversion warnings above still come in
+their own block after any of these.
+
+`jira_write` sends the description only when `content` differs from it in
+content, whatever its form: a JFM document, plain markdown or raw ADF. When
+that leaves nothing to send, it replies `No writable changes for KEY; nothing
+was sent.` with `changes: []` (`nothing would be sent` on a dry run). Raw ADF
+and plain markdown are sent without being compared when the issue cannot be
+read, with a [warning](#warnings).
 
 ### Response size cap
 

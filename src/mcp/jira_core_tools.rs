@@ -1158,6 +1158,10 @@ async fn resolve_on_edit_screen(
 /// body becomes the description and each writable frontmatter field that
 /// differs from the issue is sent too. The typed parameters take precedence.
 /// A `description` in `extra_fields` alongside `content` is rejected.
+///
+/// Content is sent as the description only when it differs from the issue's,
+/// whether or not it is a document. Without a document, an issue that cannot be
+/// read gets it uncompared, with a warning.
 #[allow(clippy::too_many_arguments)]
 async fn run_jira_write(
     client: &AtlassianClient,
@@ -1261,19 +1265,33 @@ async fn run_jira_write(
     } else {
         None
     };
-    // Issue #486: an unchanged body is not sent, so the issue's history
-    // records no description change, and a `null` one stays `null`.
-    if plan.as_ref().is_some_and(|plan| !plan.description.sends()) {
+    // Issues #486 and rust-works/jiraiya#544: an unchanged body is not sent,
+    // so the issue's history records no description change, and a `null` one
+    // stays `null`.
+    let effect = match (&plan, &adf) {
+        (Some(plan), _) => Some(plan.description),
+        (None, Some(body)) => {
+            // Refused here as the write would be, rather than by the read.
+            client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
+            DescriptionEffect::read(client, key, body).await
+        }
+        (None, None) => None,
+    };
+    if effect.is_some_and(|effect| !effect.sends()) {
         adf = None;
     }
 
-    if let (Some(plan), None, true) = (&plan, &adf, merged.is_empty()) {
+    // Something was supplied, so nothing left means it is all unchanged.
+    if adf.is_none() && merged.is_empty() {
         // As the write itself would, so that "nothing to send" never hides
         // that the site cannot be written this way.
         client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
         let would = if dry_run { "would be" } else { "was" };
         let mut report = format!("No writable changes for {key}; nothing {would} sent.\n");
-        report.push_str(&yaml_result(&JiraWritePreview::from(plan))?);
+        let preview = plan
+            .as_ref()
+            .map_or_else(Default::default, JiraWritePreview::from);
+        report.push_str(&yaml_result(&preview)?);
         return Ok(report);
     }
 
@@ -1313,7 +1331,7 @@ async fn run_jira_write(
 
 /// What a document write changes and what it leaves out, appended to the
 /// `jira_write` result.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct JiraWritePreview {
     /// One line per changed field, the description included when it is
     /// sent.
@@ -1861,13 +1879,14 @@ impl JiraiyaServer {
                        description unchanged. Supply the description as `content` (inline) OR \
                        `content_path` (a filesystem path the server reads) — not both; prefer the \
                        path form when the body is already on disk. JFM is GitHub-style markdown — \
-                       see resource `jiraiya://specs/jfm` for syntax. JFM content that opens with \
+                       see resource `jiraiya://specs/jfm` for syntax. Whatever its form, `content` is \
+                       compared with the issue's description and sent only when it differs in \
+                       content; when that leaves nothing to send, nothing is. Content that is \
+                       no document is sent anyway, with a warning, if the issue cannot be read. JFM content that opens with \
                        a `---` line is a document with YAML frontmatter (e.g. edited `jira_read` \
                        output), and the writable fields that differ from the issue are applied too: `summary`, `labels`, `priority`, \
                        `issue_type`, `parent` (an issue key), `assignee` (a display name matching exactly one active user), \
-                       `custom_fields` and custom field body sections. The description is sent only \
-                       when the body differs from it in content; a body equal to it (or empty, \
-                       for an issue with none) is left out. The result lists the \
+                       `custom_fields` and custom field body sections. The result lists the \
                        `changes`, the description among them when sent, with `warnings` for requested changes that were not applied \
                        (e.g. `status`); unknown frontmatter keys, or a `key` naming another \
                        issue, are rejected. To set the parent for hierarchy \
@@ -9825,6 +9844,191 @@ mod tests {
             preview.contains("description: (rich text) -> (none)"),
             "{preview}"
         );
+    }
+
+    // ── an unchanged description without a document (rust-works/jiraiya#544) ──
+
+    /// Raw ADF and plain markdown saying `Body`, each with its `format`.
+    const BODY_CONTENT: [(&str, &str); 2] = [
+        (
+            r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Body"}]}]}"#,
+            "adf",
+        ),
+        ("Body\n", "jfm"),
+    ];
+
+    /// Mounts PROJ-1 with the description `description` (`Null` for none),
+    /// and a PUT that succeeds.
+    async fn mount_description(description: serde_json::Value) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"key": "PROJ-1", "fields": {"description": description}}),
+            ))
+            .mount(&server)
+            .await;
+        mount_put(&server).await;
+        server
+    }
+
+    async fn mount_put(server: &MockServer) {
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(server)
+            .await;
+    }
+
+    /// Writes `content` to PROJ-1 on `server`, with `assignee`.
+    async fn write_plain(
+        server: &MockServer,
+        content: &str,
+        format: &str,
+        assignee: Option<&str>,
+        dry_run: bool,
+    ) -> String {
+        run_jira_write(
+            &mock_client(&server.uri()),
+            &mock_cache(),
+            "PROJ-1",
+            Some(content),
+            ReadFormat::parse(Some(format)).unwrap(),
+            assignee,
+            None,
+            None,
+            dry_run,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The method of each request, in order, and the fields of each PUT.
+    async fn traffic(server: &MockServer) -> (Vec<String>, Vec<serde_json::Value>) {
+        let requests = server.received_requests().await.unwrap();
+        let methods = requests.iter().map(|r| r.method.to_string()).collect();
+        let puts = requests
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json::<serde_json::Value>().unwrap()["fields"].clone())
+            .collect();
+        (methods, puts)
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_of_identical_plain_content_sends_nothing() {
+        let empty = r#"{"version":1,"type":"doc","content":[]}"#;
+        let cases = BODY_CONTENT
+            .map(|(content, format)| (stored_body(), content, format))
+            .into_iter()
+            .chain([
+                (serde_json::Value::Null, empty, "adf"),
+                (serde_json::Value::Null, "", "jfm"),
+            ]);
+        for (stored, content, format) in cases {
+            let server = mount_description(stored).await;
+            for (dry_run, would) in [(false, "was"), (true, "would be")] {
+                let report = write_plain(&server, content, format, None, dry_run).await;
+                assert_eq!(
+                    report,
+                    format!("No writable changes for PROJ-1; nothing {would} sent.\nchanges: []\n")
+                );
+            }
+            assert_eq!(traffic(&server).await.0, ["GET", "GET"], "{content}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_sends_different_plain_content() {
+        let empty = r#"{"version":1,"type":"doc","content":[]}"#;
+        let cases = BODY_CONTENT
+            .map(|(content, format)| (serde_json::Value::Null, content, format))
+            .into_iter()
+            .chain([
+                (stored_body(), empty, "adf"),
+                (stored_body(), "", "jfm"),
+                (stored_body(), "Other\n", "jfm"),
+            ]);
+        for (stored, content, format) in cases {
+            let server = mount_description(stored).await;
+            let report = write_plain(&server, content, format, None, false).await;
+            assert_eq!(report, "Updated PROJ-1.\n");
+            let (methods, puts) = traffic(&server).await;
+            assert_eq!(methods, ["GET", "PUT"], "{content}");
+            assert!(puts[0]["description"].is_object(), "{puts:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_leaves_identical_plain_content_out_beside_a_field() {
+        const ID: &str = "000000000000000000000abc";
+        let assignee = serde_json::json!({"assignee": {"accountId": ID}});
+        for (content, format) in BODY_CONTENT {
+            let server = mount_description(stored_body()).await;
+            let preview = write_plain(&server, content, format, Some(ID), true).await;
+            let yaml: serde_norway::Value = serde_norway::from_str(&preview).unwrap();
+            assert!(
+                yaml["body"]["fields"].get("description").is_none(),
+                "{preview}"
+            );
+            let report = write_plain(&server, content, format, Some(ID), false).await;
+            assert_eq!(report, "Updated PROJ-1.\n");
+            assert_eq!(traffic(&server).await.1, std::slice::from_ref(&assignee));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_sends_plain_content_when_the_issue_cannot_be_read() {
+        // Leaving it out by mistake would lose a change.
+        for (content, format) in BODY_CONTENT {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(403))
+                .mount(&server)
+                .await;
+            mount_put(&server).await;
+            let (preview, warned) = crate::atlassian::warnings::collect(write_plain(
+                &server, content, format, None, true,
+            ))
+            .await;
+            assert!(preview.contains("description:"), "{preview}");
+            assert!(
+                warned[0].starts_with("PROJ-1 was not read, so the description was not compared"),
+                "{warned:?}"
+            );
+            let report = write_plain(&server, content, format, None, false).await;
+            assert_eq!(report, "Updated PROJ-1.\n");
+            let (methods, puts) = traffic(&server).await;
+            assert_eq!(methods, ["GET", "GET", "PUT"]);
+            assert_eq!(
+                puts,
+                [serde_json::json!({"description": adf_paragraph("Body")})]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_of_plain_content_is_refused_with_a_pat_before_any_request() {
+        let server = MockServer::start().await;
+        for (content, format) in BODY_CONTENT {
+            for dry_run in [false, true] {
+                let err = run_jira_write(
+                    &pat_client(&server.uri()),
+                    &mock_cache(),
+                    "PROJ-1",
+                    Some(content),
+                    ReadFormat::parse(Some(format)).unwrap(),
+                    None,
+                    None,
+                    None,
+                    dry_run,
+                )
+                .await
+                .unwrap_err();
+                assert_rich_text_refusal(&err);
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     /// `jira_write` refuses a rendered Confluence read in either format,

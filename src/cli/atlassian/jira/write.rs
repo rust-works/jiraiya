@@ -11,13 +11,12 @@ use crate::atlassian::custom_fields::{
     apply_user_field_overrides, check_user_overrides, merge_set_field_overrides, on_edit_screen,
     parse_set_field, resolve_custom_fields,
 };
-use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
 use crate::atlassian::jira_write::{plan_document_fields, DescriptionEffect, JiraDocument};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     create_client, prepare_write, print_jira_document_dry_run, print_jira_fields_dry_run,
-    print_jira_offline_dry_run, read_input, run_write, run_write_jira_document,
+    print_jira_offline_dry_run, read_input, run_write_jira_document,
     run_write_jira_with_resolved_fields, FieldPreview,
 };
 use crate::cli::atlassian::pasted_url;
@@ -89,9 +88,9 @@ pub struct WriteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Shows what would change without writing. With a document, reads the
-    /// issue to compare it; with `--set-field`, reads its edit screen to check
-    /// the values. Otherwise no API calls are made.
+    /// Shows what would change without writing. With a document or a raw ADF
+    /// body, reads the issue to compare it; with `--set-field`, reads its edit
+    /// screen to check the values. Otherwise no API calls are made.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -167,18 +166,6 @@ impl WriteCommand {
 
         let client = make_client()?;
 
-        // Fast path: a raw ADF description with no other field changes.
-        if !other_fields_present {
-            // SAFETY: `body_adf` is always Some here because the
-            // skip_body && !other_fields_present case was rejected above.
-            let Some(body_adf) = body_adf else {
-                unreachable!("skip_body without other fields was rejected above");
-            };
-            let validated = ValidatedAdfDocument::try_new(body_adf)?;
-            let api = JiraApi::new(client);
-            return run_write(&self.key, &validated, "", self.force, &api).await;
-        }
-
         let resolved = self.explicit_fields(&client, &scalars, &mut None).await?;
 
         let validated_body = body_adf.map(ValidatedAdfDocument::try_new).transpose()?;
@@ -193,9 +180,10 @@ impl WriteCommand {
         .await
     }
 
-    /// Shows a write that carries no document. `--set-field` values are
-    /// resolved against the issue's edit screen, as the write would resolve
-    /// them; without them nothing is read.
+    /// Shows a write that carries no document. A body is compared with the
+    /// issue's description, and `--set-field` values are resolved against its
+    /// edit screen, as the write would do both; without either nothing is
+    /// read.
     async fn dry_run_without_document<F>(
         &self,
         body_adf: Option<&AdfDocument>,
@@ -205,10 +193,19 @@ impl WriteCommand {
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
-        let fields = self.dry_run_fields(scalars, make_client).await?;
+        let (compared, fields) = match body_adf {
+            // `--set-field` is refused with a raw body, so the client is only
+            // needed for the comparison.
+            Some(adf) => (
+                self.dry_run_comparison(adf, make_client).await,
+                Some(std::collections::BTreeMap::new()),
+            ),
+            None => (None, self.dry_run_fields(scalars, make_client).await?),
+        };
         print_jira_fields_dry_run(
             &self.key,
             body_adf,
+            compared,
             self.assignee.as_deref(),
             self.reporter.as_deref(),
             match &fields {
@@ -219,6 +216,31 @@ impl WriteCommand {
                 },
             },
         )
+    }
+
+    /// What the write would do with the raw body `adf`, or `None` when the
+    /// issue could not be read. An invalid body is not compared: the dry run
+    /// rejects it, and stays an offline check of it.
+    async fn dry_run_comparison<F>(
+        &self,
+        adf: &AdfDocument,
+        make_client: F,
+    ) -> Option<DescriptionEffect>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+    {
+        let body = ValidatedAdfDocument::try_new(adf.clone()).ok()?;
+        match make_client() {
+            Ok(client) => DescriptionEffect::read(&client, &self.key, &body).await,
+            Err(err) => {
+                safe_eprintln!(
+                    "warning: {} was not read, so the description was not compared with its \
+                     current one: {err:#}",
+                    self.key
+                );
+                None
+            }
+        }
     }
 
     /// The fields a dry run without a document shows as being sent, keyed by
@@ -710,7 +732,7 @@ mod tests {
         c.dry_run = true;
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(c.execute());
+        let result = rt.block_on(c.dispatch(no_credentials));
         assert!(result.is_ok());
     }
 
@@ -833,7 +855,11 @@ mod tests {
             .unwrap();
 
         let requests = server.received_requests().await.unwrap();
-        let sent: serde_json::Value = requests[0].body_json().unwrap();
+        let put = requests
+            .iter()
+            .find(|r| r.method == wiremock::http::Method::PUT)
+            .unwrap();
+        let sent: serde_json::Value = put.body_json().unwrap();
         let content = &sent["fields"]["description"]["content"];
         assert_eq!(content[0]["attrs"], serde_json::json!({"localId": ""}));
         assert_eq!(
@@ -2019,5 +2045,193 @@ mod tests {
             write_over(Some(stored_body()), "old", "").await,
             [serde_json::json!({"description": {"type": "doc", "version": 1, "content": []}})]
         );
+    }
+
+    // ── an unchanged raw description (rust-works/jiraiya#544) ─────────
+
+    /// Mounts PROJ-1 with the description `description` (`Null` for none),
+    /// and a PUT that succeeds.
+    async fn mount_description(description: serde_json::Value) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"key": "PROJ-1", "fields": {
+                    "summary": "T", "description": description
+                }}),
+            ))
+            .mount(&server)
+            .await;
+        mount_put(&server).await;
+        server
+    }
+
+    async fn mount_put(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(server)
+            .await;
+    }
+
+    /// The method of each request, in order, and the fields of each PUT.
+    async fn traffic(server: &wiremock::MockServer) -> (Vec<String>, Vec<serde_json::Value>) {
+        let requests = server.received_requests().await.unwrap();
+        let methods = requests.iter().map(|r| r.method.to_string()).collect();
+        let puts = requests
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json::<serde_json::Value>().unwrap()["fields"].clone())
+            .collect();
+        (methods, puts)
+    }
+
+    /// A raw ADF write of the file `json` to PROJ-1.
+    fn raw_write(dir: &tempfile::TempDir, json: &str) -> WriteCommand {
+        let path = dir.path().join("body.json");
+        fs::write(&path, json).unwrap();
+        let mut c = cmd("PROJ-1");
+        c.file = Some(path.to_str().unwrap().to_string());
+        c.format = ContentFormat::Adf;
+        c
+    }
+
+    const BODY: &str = r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Body"}]}]}"#;
+    const EMPTY: &str = r#"{"version":1,"type":"doc","content":[]}"#;
+
+    #[tokio::test]
+    async fn an_identical_raw_body_sends_nothing() {
+        for (stored, written) in [
+            (stored_body(), BODY),
+            (serde_json::Value::Null, EMPTY),
+            (serde_json::Value::Null, "null"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = mount_description(stored).await;
+            // Without `--force` too: there is nothing to confirm.
+            for force in [true, false] {
+                let mut c = raw_write(&dir, written);
+                c.force = force;
+                c.execute_with_client(mock_client(&server.uri()))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(traffic(&server).await.0, ["GET", "GET"], "{written}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_different_raw_body_is_sent() {
+        for (stored, written) in [
+            (serde_json::Value::Null, BODY),
+            (stored_body(), EMPTY),
+            // An attribute that carries content.
+            (
+                stored_body(),
+                r#"{"version":1,"type":"doc","content":[{"type":"paragraph","attrs":{"localId":"mine"},"content":[{"type":"text","text":"Body"}]}]}"#,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = mount_description(stored).await;
+            raw_write(&dir, written)
+                .execute_with_client(mock_client(&server.uri()))
+                .await
+                .unwrap();
+            let (methods, puts) = traffic(&server).await;
+            assert_eq!(methods, ["GET", "PUT"], "{written}");
+            let sent: serde_json::Value = serde_json::from_str(written).unwrap();
+            assert_eq!(puts, [serde_json::json!({"description": sent})]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_identical_raw_body_is_left_out_of_a_write_with_user_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = mount_description(stored_body()).await;
+        let mut c = raw_write(&dir, BODY);
+        c.assignee = Some("000000000000000000abc123".to_string());
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(
+            traffic(&server).await.1,
+            [serde_json::json!({"assignee": {"accountId": "000000000000000000abc123"}})]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_raw_body_is_sent_when_the_issue_cannot_be_read() {
+        // Leaving it out by mistake would lose a change.
+        for body in [BODY, EMPTY] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(wiremock::ResponseTemplate::new(403))
+                .mount(&server)
+                .await;
+            mount_put(&server).await;
+            raw_write(&dir, body)
+                .execute_with_client(mock_client(&server.uri()))
+                .await
+                .unwrap();
+            let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(
+                traffic(&server).await.1,
+                [serde_json::json!({"description": sent})]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raw_dry_run_compares_the_body_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = mount_description(stored_body()).await;
+        for body in [BODY, EMPTY] {
+            let mut c = raw_write(&dir, body);
+            c.dry_run = true;
+            c.execute_with_client(mock_client(&server.uri()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(traffic(&server).await.0, ["GET", "GET"]);
+    }
+
+    #[tokio::test]
+    async fn a_raw_dry_run_stands_when_the_issue_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let mut c = raw_write(&dir, BODY);
+        c.dry_run = true;
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(traffic(&server).await.0, ["GET"]);
+    }
+
+    #[tokio::test]
+    async fn a_raw_write_is_refused_on_server_before_any_request() {
+        use crate::atlassian::jira_deployment::{ServerDcGap, ServerDcUnsupported};
+        let dir = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let err = raw_write(&dir, BODY)
+            .execute_with_client(client)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ServerDcUnsupported>(),
+            Some(&ServerDcUnsupported {
+                what: "Editing a Jira issue",
+                gap: ServerDcGap::RichText
+            }),
+            "{err:#}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

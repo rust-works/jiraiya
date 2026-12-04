@@ -10,7 +10,8 @@
 //! The description is not planned with the fields. Callers convert
 //! [`JiraDocument::body`] themselves, so it can be validated before any request
 //! is made, and [`DescriptionEffect::of`] says whether it differs from the
-//! issue's, and so whether it is sent.
+//! issue's, and so whether it is sent. A description written without a
+//! document is compared the same way ([`DescriptionEffect::read`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -337,6 +338,38 @@ impl DescriptionEffect {
         } else {
             Self::Overwrite
         })
+    }
+
+    /// Reads the issue `key` and compares `wanted` with its description, as
+    /// [`Self::of`] does, for a write that carries no document. `None`, with a
+    /// warning, when the issue cannot be read: the body is then sent, since
+    /// leaving it out by mistake would lose a change.
+    pub async fn read(client: &AtlassianClient, key: &str, wanted: &AdfDocument) -> Option<Self> {
+        let compared = match client.get_issue(key).await {
+            Ok(current) => Self::of(&current, wanted),
+            Err(err) => Err(err),
+        };
+        compared
+            .map_err(|err| {
+                warnings::report(format!(
+                    "{key} was not read, so the description was not compared with its current \
+                     one: {err:#}"
+                ));
+            })
+            .ok()
+    }
+
+    /// The effect to report for `wanted` when there is no description to
+    /// compare it with, so it is sent: `Clear` for an empty body, otherwise
+    /// `Overwrite`.
+    pub fn unread(wanted: &AdfDocument) -> Self {
+        let empty =
+            serde_json::to_value(wanted).is_ok_and(|wanted| same_document(None, Some(&wanted)));
+        if empty {
+            Self::Clear
+        } else {
+            Self::Overwrite
+        }
     }
 
     /// Whether the write sends the description.
