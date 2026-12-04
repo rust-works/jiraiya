@@ -18613,12 +18613,12 @@ impl AtlassianClient {
         Ok(resp.id)
     }
 
-    /// Reads where an issue stands in the hierarchy: its project, and its
-    /// issue type with whether it is a sub-task type and its level.
+    /// Reads where an issue stands in the hierarchy: its project, its parent,
+    /// and its issue type with whether it is a sub-task type and its level.
     ///
-    /// `GET /rest/api/3/issue/{key}?fields=issuetype,project`.
+    /// `GET /rest/api/3/issue/{key}?fields=issuetype,project,parent`.
     pub async fn get_issue_place(&self, key: &str) -> Result<JiraIssuePlace> {
-        let url = format!("{}?fields=issuetype,project", self.issue_url(key)?);
+        let url = format!("{}?fields=issuetype,project,parent", self.issue_url(key)?);
         let response = self.get_json(&url).await?;
         let resp: JiraIssuePlaceResponse = Self::parse_json(
             Self::ensure_success(response).await?,

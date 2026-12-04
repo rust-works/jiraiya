@@ -1197,13 +1197,14 @@ where that call would fail before writing. These read from the site:
 | Tool                          | What a dry run reads                                                                                                                                                 |
 |-------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `jira_create`                 | the project's issue types and the parent; the create screen, for its fields and the required ones; the user and site fields, for a document                          |
-| `jira_clone`                  | the original (and each sub-task) with every field, and its edit screen; the create screens and issue types; the parent; the user and site fields                      |
-| `jira_edit`                   | the edit screen, to resolve field names and values                                                                                                                   |
-| `jira_write`                  | the issue, for `content`; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type                                    |
+| `jira_clone`                  | the original (and each sub-task) with every field, and its edit screen; the create screens and issue types; the parent; the user and site fields                     |
+| `jira_edit`                   | the edit screen, to resolve field names and values; for a `parent`, the issue and the new parent                                                                     |
+| `jira_write`                  | the issue, for `content`; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type; the issue and a new parent        |
 | `jira_assign`                 | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                       |
 | `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen; the sub-tasks     |
 | `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                                    |
 | `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names                      |
+| `jira_link_parent`            | the issue and the new parent; with `remove`, the issue alone                                                                                                         |
 | `jira_link_remove`            | the link, to name it                                                                                                                                                 |
 | `jira_link_remote_delete`     | the remote link, to name it                                                                                                                                          |
 | `jira_watcher_remove`         | the issue's watchers, to name the watcher and tell whether they watch                                                                                                |

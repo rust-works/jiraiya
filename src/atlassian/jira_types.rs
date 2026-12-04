@@ -3129,9 +3129,21 @@ pub struct JiraIssuePlace {
     /// Its type's level in the hierarchy: `1` for epics, `0` for standard
     /// types, `-1` for sub-tasks. Server and Data Center give none.
     pub hierarchy_level: Option<i32>,
+    /// The parent it has.
+    pub parent: Option<JiraIssuePlaceParent>,
 }
 
-/// Wire shape of `GET /rest/api/3/issue/{key}?fields=issuetype,project`.
+/// The parent of an issue, as [`JiraIssuePlace`] holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct JiraIssuePlaceParent {
+    /// The parent's key.
+    pub key: String,
+    /// The parent's ID.
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// Wire shape of `GET /rest/api/3/issue/{key}?fields=issuetype,project,parent`.
 #[derive(Deserialize)]
 pub(crate) struct JiraIssuePlaceResponse {
     pub(crate) key: String,
@@ -3143,6 +3155,8 @@ pub(crate) struct JiraIssuePlaceFields {
     pub(crate) issuetype: JiraIssuePlaceType,
     #[serde(default)]
     pub(crate) project: Option<JiraIssuePlaceProject>,
+    #[serde(default)]
+    pub(crate) parent: Option<JiraIssuePlaceParent>,
 }
 
 #[derive(Deserialize)]
@@ -3162,13 +3176,18 @@ pub(crate) struct JiraIssuePlaceProject {
 
 impl From<JiraIssuePlaceResponse> for JiraIssuePlace {
     fn from(resp: JiraIssuePlaceResponse) -> Self {
-        let JiraIssuePlaceFields { issuetype, project } = resp.fields;
+        let JiraIssuePlaceFields {
+            issuetype,
+            project,
+            parent,
+        } = resp.fields;
         Self {
             key: resp.key,
             project: project.map(|project| project.key),
             issue_type: issuetype.name,
             subtask: issuetype.subtask,
             hierarchy_level: issuetype.hierarchy_level,
+            parent,
         }
     }
 }

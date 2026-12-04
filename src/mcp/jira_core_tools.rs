@@ -38,7 +38,7 @@ use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
 use crate::atlassian::jira_create_check::{check_create, NewIssue};
 use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
 use crate::atlassian::jira_hierarchy::{
-    check_explicit_parent, check_explicit_type, removes_parent,
+    check_changed_parent, check_explicit_parent, check_explicit_type, removes_parent,
 };
 use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
@@ -1166,6 +1166,7 @@ async fn run_jira_edit(
     check_parent_override(client, cache, key, &resolved).await?;
 
     if dry_run {
+        check_new_parent(client, key, &resolved).await?;
         // Mirror the wire body built by `update_issue_with_custom_fields`.
         let body: serde_json::Map<String, serde_json::Value> = resolved
             .iter()
@@ -1186,6 +1187,19 @@ async fn run_jira_edit(
         key: key.to_string(),
         updated_fields: resolved.keys().cloned().collect(),
     })
+}
+
+/// Checks a new parent among the `fields` a call would send to edit `key`, as a
+/// dry run does: the edit itself leaves it to Jira.
+async fn check_new_parent(
+    client: &AtlassianClient,
+    key: &str,
+    fields: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    match fields.get("parent") {
+        Some(parent) => check_changed_parent(client, key, parent, fields.get("issuetype")).await,
+        None => Ok(()),
+    }
 }
 
 /// Checks a `parent` among the `fields` of a call that edits `key`
@@ -1379,6 +1393,7 @@ async fn run_jira_write(
 
     if dry_run {
         client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
+        check_new_parent(client, key, &merged).await?;
         // Mirror the wire body built by `update_issue_with_custom_fields`.
         let mut fields = serde_json::Map::new();
         if let Some(adf) = &adf {
@@ -1916,7 +1931,7 @@ impl JiraiyaServer {
                        `jiraiya jira create --dry-run`); it fails for a type the project does not \
                        have, a sub-task without a parent, a parent Jira would refuse, or a field \
                        the create screen requires that is left empty. A parent \
-                       is an issue key, not a URL. Returns the new issue key and \
+                       is an issue key, not a URL or an issue ID. Returns the new issue key and \
                        self URL as YAML. Creates a single issue; to create several issues at once \
                        (and optionally link them, e.g. epic decomposition) use `jira_bulk_create`.",
         annotations(
@@ -2018,7 +2033,8 @@ impl JiraiyaServer {
                        At least one of `content`, `assignee`, `reporter`, or `fields` must be \
                        supplied. Set `dry_run: true` first when uncertain about required fields \
                        or formatting — validates the input and returns the request that would be \
-                       sent (method, path, body) without updating the issue. Mirrors the CLI's \
+                       sent (method, path, body) without updating the issue; it fails for a new \
+                       `parent` that does not exist or cannot hold the issue. Mirrors the CLI's \
                        `jiraiya jira write --dry-run`.",
         annotations(
             title = "Update Jira issue",
@@ -2077,7 +2093,8 @@ impl JiraiyaServer {
                        `jira_transition`; for the issue type, `jira_write` a document or \
                        `jira_move`; for hierarchy `jira_link_parent` remains the \
                        canonical surface. Set `dry_run: true` to preview the request (method, \
-                       path, body) without updating. Returns `{status: ok, key, \
+                       path, body) without updating; it fails for a new parent that does not \
+                       exist or cannot hold the issue. Returns `{status: ok, key, \
                        updated_fields}` as YAML. Mirrors the CLI's `jiraiya jira \
                        write --set-field`.",
         annotations(
@@ -9709,6 +9726,72 @@ mod tests {
                 .unwrap_err();
             assert!(format!("{err:#}").contains(wanted), "{fields:?}: {err:#}");
         }
+    }
+
+    #[tokio::test]
+    async fn write_and_edit_dry_runs_read_a_new_parent() {
+        // Issue rust-works/jiraiya#674.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {"parent": {
+                    "name": "Parent", "schema": {"type": "issuelink", "system": "parent"}
+                }}
+            })))
+            .mount(&server)
+            .await;
+        crate::test_support::mount_issue_place(&server, "PROJ-1", "Task").await;
+        crate::test_support::mount_issue_place(&server, "PROJ-2", "Epic").await;
+        crate::test_support::mount_issue_place(&server, "PROJ-3", "Story").await;
+        let client = mock_client(&server.uri());
+        let write = |fields: std::collections::BTreeMap<String, serde_json::Value>, dry_run| {
+            let client = &client;
+            async move {
+                run_jira_write(
+                    client,
+                    &mock_cache(),
+                    "PROJ-1",
+                    None,
+                    ReadFormat::Jfm,
+                    None,
+                    None,
+                    Some(&fields),
+                    dry_run,
+                )
+                .await
+            }
+        };
+        let parent = |value: serde_json::Value| edit_fields(&[("parent", value)]);
+
+        let preview = write(parent(serde_json::json!({"key": "PROJ-2"})), true)
+            .await
+            .unwrap();
+        assert!(preview.contains("PROJ-2"), "{preview}");
+        let err = write(parent(serde_json::json!({"key": "PROJ-3"})), true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("one level above"), "{err}");
+        // Text is refused by the write too, as Jira refuses it.
+        for dry_run in [true, false] {
+            let err = write(parent(serde_json::json!("PROJ-2")), dry_run)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("takes an object"), "{err}");
+        }
+
+        let fields = edit_fields(&[("Parent", serde_json::json!("PROJ-2"))]);
+        run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, true)
+            .await
+            .unwrap();
+        let fields = edit_fields(&[("Parent", serde_json::json!("PROJ-3"))]);
+        let err = run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("one level above"), "{err}");
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
     }
 
     #[tokio::test]

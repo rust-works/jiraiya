@@ -1138,6 +1138,8 @@ mod tests {
             }
         }
         // Server and Data Center do not let an issue edit set the parent.
+        crate::test_support::mount_issue_place(&s, "PROJ-1", "Task").await;
+        crate::test_support::mount_issue_place(&s, "PROJ-2", "Epic").await;
         let yaml = link_parent_yaml(&cloud(&s), Some("PROJ-2"), "PROJ-1", false, true)
             .await
             .unwrap();
@@ -1156,6 +1158,8 @@ mod tests {
                 "GET /rest/api/3/issue/PROJ-1/remotelink/30",
                 "GET /rest/api/2/issueLink/40",
                 "GET /rest/api/2/issue/PROJ-1/remotelink/30",
+                "GET /rest/api/3/issue/PROJ-1?fields=issuetype,project,parent",
+                "GET /rest/api/3/issue/PROJ-2?fields=issuetype,project,parent",
             ]
         );
     }

@@ -478,7 +478,9 @@ a document whose `key` names another issue, or an issue on another site. The
 document is compared with the issue as it is now, so writing an old document
 restores its old values. Changing the `parent:` line moves the issue to another
 epic or parent, as [`jira link parent`](#links) does, and emptying it
-(`parent: ''`) takes the issue out of its epic. The full rules are in
+(`parent: ''`) takes the issue out of its epic. A `--dry-run` reads a new
+parent, and refuses one that does not exist or cannot hold the issue. The full
+rules are in
 [writing a Jira document back](specs/jfm.md#writing-a-jira-document-back).
 
 `--format adf` writes a raw ADF document as the description. The issue is read

@@ -1,13 +1,14 @@
 //! What Jira's issue hierarchy refuses, checked before a write is sent, so
 //! that a dry run fails where the write would (rust-works/jiraiya#654,
-//! rust-works/jiraiya#657).
+//! rust-works/jiraiya#657, rust-works/jiraiya#674).
 //!
 //! A new issue is checked for its type and parent ([`check_new_issue`], which
 //! [`crate::atlassian::jira_create_check`] and
-//! [`crate::atlassian::jira_clone`] run), and an edit
-//! for a change of type between a sub-task and a standard issue
-//! ([`TypeChange`]) and for a parent it cannot send ([`check_parent_text`],
-//! [`check_explicit_parent`]).
+//! [`crate::atlassian::jira_clone`] run), and an edit for a change of type
+//! between a sub-task and a standard issue ([`TypeChange`]) and for a parent
+//! that cannot be sent ([`check_parent_text`], [`check_explicit_parent`]). An
+//! edit leaves it to Jira to judge a new parent, so its dry run reads that
+//! too ([`check_changed_parent`], [`check_parent_removal`]).
 //!
 //! Each rule rests on what Jira itself says of the types: whether one is a
 //! sub-task type, and, on Cloud, its level in the hierarchy. Where it does not
@@ -22,19 +23,32 @@ use serde_json::Value;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::jira_types::{EditMeta, JiraIssueType};
+use crate::atlassian::jira_types::{EditMeta, JiraIssuePlace, JiraIssueType};
 use crate::atlassian::pasted_url::{is_url, resolve, RefKind};
 
 /// The hierarchy level of a standard issue type, such as a task or a story.
 const STANDARD_LEVEL: i32 = 0;
 
-/// Refuses a parent given as a URL. The parent of a document or a field is
-/// sent to Jira as it is written, and Jira takes an issue key.
+/// Refuses a parent given as a URL or as an issue ID. The parent of a document
+/// or a field is sent to Jira as an issue key, as it is written, and Jira looks
+/// up neither of the others as one.
 ///
 /// # Errors
 ///
-/// When `parent` is a URL, naming the key it holds if it holds one.
+/// When `parent` is a URL, naming the key it holds if it holds one, or is all
+/// digits, as an issue ID is.
 pub fn check_parent_text(parent: &str) -> Result<()> {
+    if !parent.is_empty() && parent.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!(
+            "`parent` takes an issue key, not an issue ID ({parent}): Jira looks the value up as \
+             a key and refuses an ID"
+        );
+    }
+    check_parent_url(parent)
+}
+
+/// Refuses a URL where a `parent` is named.
+fn check_parent_url(parent: &str) -> Result<()> {
     if !is_url(parent) {
         return Ok(());
     }
@@ -44,7 +58,8 @@ pub fn check_parent_text(parent: &str) -> Result<()> {
     bail!("`parent` takes an issue key, not a URL ({parent}){hint}")
 }
 
-/// Refuses a URL for the parent where it can be told without reading the site.
+/// Refuses a URL or an ID for the parent where it can be told without reading
+/// the site.
 ///
 /// The parent is the one among `fields`, explicit values as they are written,
 /// or else `document`, the `parent` of a document, which those replace.
@@ -66,15 +81,29 @@ pub fn check_parent_input<'a>(
     parent.map_or(Ok(()), |parent| check_parent_text(parent.trim()))
 }
 
-/// What a `parent` field value in API shape names.
+/// What a `parent` field value in API shape names: its key, or else its ID.
 fn parent_reference(value: &Value) -> Option<&str> {
-    match value {
-        Value::String(text) => Some(text),
-        _ => value
-            .get("key")
-            .or_else(|| value.get("id"))
-            .and_then(Value::as_str),
+    value
+        .get("key")
+        .or_else(|| value.get("id"))
+        .and_then(Value::as_str)
+}
+
+/// Refuses a `parent` field value, in API shape, that Jira would refuse
+/// however the issues stand: text in place of an object, a URL, and an ID
+/// given as a key. A shape that names no issue is left for Jira to judge.
+fn check_parent_value(value: &Value) -> Result<()> {
+    if let Some(text) = value.as_str() {
+        check_parent_text(text)?;
+        bail!(
+            "the `parent` field takes an object, not text: give {{\"key\": \"{text}\"}} \
+             (`jira edit --set-field` and `jira_edit` take the key alone)"
+        );
     }
+    if let Some(key) = value.get("key").and_then(Value::as_str) {
+        return check_parent_text(key);
+    }
+    parent_reference(value).map_or(Ok(()), check_parent_url)
 }
 
 /// Whether `fields`, values in API shape, remove the parent.
@@ -85,9 +114,10 @@ pub fn removes_parent(fields: &BTreeMap<String, Value>) -> bool {
 
 /// Checks a `parent` among `fields`, the values supplied for the edit of `key`.
 ///
-/// They are in API shape, and so must apply: a URL is refused, and so is
-/// removing a parent that `editmeta`, the edit screen of `key`, requires, as a
-/// sub-task's is. Without the screen only the URL is checked.
+/// They are in API shape, and so must apply: text in place of an object, a URL
+/// and an ID given as a key are refused, and so is removing a parent that
+/// `editmeta`, the edit screen of `key`, requires, as a sub-task's is. Without
+/// the screen only the value is checked.
 ///
 /// # Errors
 ///
@@ -110,7 +140,7 @@ pub fn check_explicit_parent(
              `jira_move`)"
         );
     }
-    parent_reference(parent).map_or(Ok(()), check_parent_text)
+    check_parent_value(parent)
 }
 
 /// The type of `project` named `name`: spelled exactly, or else in any case,
@@ -197,12 +227,7 @@ impl ParentIssue {
                 }
                 _ => err.context(ParentUnread(reference.to_string())),
             })?;
-        let project = place.project.unwrap_or_else(|| {
-            place
-                .key
-                .rsplit_once('-')
-                .map_or_else(String::new, |(project, _)| project.to_string())
-        });
+        let project = project_of(place.project.as_deref(), &place.key);
         Ok(Self {
             name: place.key,
             project,
@@ -305,13 +330,142 @@ pub async fn check_new_issue(
     let Some(parent) = parent.filter(|value| !value.is_null()) else {
         return check_without_parent(child);
     };
+    check_parent_value(parent)?;
     // A shape that names no issue is left for Jira to judge.
     let Some(reference) = parent_reference(parent) else {
         return Ok(());
     };
-    check_parent_text(reference)?;
     let parent = ParentIssue::read(client, reference).await?;
     check_under(child, project, &parent)
+}
+
+/// Refuses a new parent for the existing issue `key` where Jira would.
+///
+/// For the dry run of an edit: refused are a parent that does not exist or
+/// cannot be read, the issue itself, and one its type cannot be put under
+/// ([`check_under`]).
+///
+/// `parent` is the `parent` field value to be sent, in API shape, and
+/// `new_type` the `issuetype` value sent with it, if any, whose type is then the
+/// one checked. A removal, a shape that names no issue and the parent the issue
+/// already has are not checked.
+///
+/// # Errors
+///
+/// As above, or when `key`, the parent or the project's issue types cannot be
+/// read.
+pub async fn check_changed_parent(
+    client: &AtlassianClient,
+    key: &str,
+    parent: &Value,
+    new_type: Option<&Value>,
+) -> Result<()> {
+    check_parent_value(parent)?;
+    let Some(reference) = parent_reference(parent) else {
+        return Ok(());
+    };
+    let place = read_edited(client, key).await?;
+    let held = |name: &str| {
+        place.parent.as_ref().is_some_and(|held| {
+            held.key.eq_ignore_ascii_case(name) || held.id.as_deref() == Some(name)
+        })
+    };
+    if held(reference) {
+        return Ok(());
+    }
+    let parent = ParentIssue::read(client, reference).await?;
+    // The parent it has, named otherwise: by the key it had before a move.
+    if held(&parent.name) {
+        return Ok(());
+    }
+    let key = &place.key;
+    if parent.name.eq_ignore_ascii_case(key) {
+        bail!("{key} cannot be its own parent");
+    }
+    let project = project_of(place.project.as_deref(), key);
+    let child = edited_type(client, &project, &place, new_type).await?;
+    check_under(&child, &project, &parent)
+}
+
+/// Refuses removing the parent of `key` when it is a sub-task, which must have
+/// one, for the dry run of a removal that no edit screen is read for.
+///
+/// # Errors
+///
+/// When `key` is a sub-task, or cannot be read.
+pub async fn check_parent_removal(client: &AtlassianClient, key: &str) -> Result<()> {
+    let place = read_edited(client, key).await?;
+    if place.subtask {
+        bail!(
+            "{} is a sub-task ({}), and a sub-task's parent cannot be removed: give another \
+             parent, or convert the issue with `jira move` (MCP: `jira_move`)",
+            place.key,
+            place.issue_type
+        );
+    }
+    Ok(())
+}
+
+/// Reads where `key`, an issue whose parent is to be edited, stands.
+async fn read_edited(client: &AtlassianClient, key: &str) -> Result<JiraIssuePlace> {
+    client
+        .get_issue_place(key)
+        .await
+        .with_context(|| format!("Failed to read {key}, to check the change of its parent"))
+}
+
+/// The type an issue standing at `place`, in `project`, has once `new_type`, an
+/// `issuetype` field value in API shape, is applied to it: the one the project
+/// lists by that name or ID, or else the type it has.
+async fn edited_type(
+    client: &AtlassianClient,
+    project: &str,
+    place: &JiraIssuePlace,
+    new_type: Option<&Value>,
+) -> Result<JiraIssueType> {
+    if let Some(requested) = new_type {
+        let types = read_types_of(client, project).await?;
+        if let Some(found) = requested_type(&types, requested) {
+            return Ok(found.clone());
+        }
+    }
+    Ok(JiraIssueType {
+        id: String::new(),
+        name: place.issue_type.clone(),
+        subtask: place.subtask,
+        hierarchy_level: place.hierarchy_level,
+        description: None,
+    })
+}
+
+/// The type of `types` that `requested`, an `issuetype` field value in API
+/// shape (`{"name"}` or `{"id"}`) or a type name, names.
+fn requested_type<'a>(types: &'a [JiraIssueType], requested: &Value) -> Option<&'a JiraIssueType> {
+    let text = |name: &str| requested.get(name).and_then(Value::as_str);
+    match requested.as_str().or_else(|| text("name")) {
+        Some(name) => by_name(types, name),
+        None => text("id").and_then(|id| types.iter().find(|t| t.id == id)),
+    }
+}
+
+/// The issue types of `project`, as its details list them.
+async fn read_types_of(client: &AtlassianClient, project: &str) -> Result<Vec<JiraIssueType>> {
+    Ok(client
+        .get_project(project)
+        .await
+        .with_context(|| {
+            format!("Failed to read the issue types of project {project}, to check the type")
+        })?
+        .issue_types)
+}
+
+/// The key of the project of issue `key`: `project`, as Jira reports it, or
+/// else the part of the key before its number.
+fn project_of(project: Option<&str>, key: &str) -> String {
+    project
+        .or_else(|| key.rsplit_once('-').map(|(project, _)| project))
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The issue types that can be created in `project`.
@@ -379,13 +533,7 @@ impl TypeChange {
     /// When the project cannot be read.
     pub async fn read(client: &AtlassianClient, key: &str, current: &str) -> Result<Option<Self>> {
         let project = key.rsplit_once('-').map_or(key, |(project, _)| project);
-        let types = client
-            .get_project(project)
-            .await
-            .with_context(|| {
-                format!("Failed to read the issue types of project {project}, to check the type")
-            })?
-            .issue_types;
+        let types = read_types_of(client, project).await?;
         let Some(subtask) = by_name(&types, current).map(|t| t.subtask) else {
             return Ok(None);
         };
@@ -418,11 +566,7 @@ impl TypeChange {
     ///
     /// When it would make a sub-task a standard issue, or the reverse.
     pub fn check(&self, requested: &Value) -> Result<()> {
-        let text = |name: &str| requested.get(name).and_then(Value::as_str);
-        let found = match requested.as_str().or_else(|| text("name")) {
-            Some(name) => by_name(&self.types, name),
-            None => text("id").and_then(|id| self.types.iter().find(|t| t.id == id)),
-        };
+        let found = requested_type(&self.types, requested);
         let Some(wanted) = found.filter(|t| t.subtask != self.subtask) else {
             return Ok(());
         };
@@ -466,7 +610,9 @@ fn shell_word(word: &str) -> String {
 mod tests {
     use super::*;
     use crate::atlassian::jira_types::EditMetaField;
-    use crate::test_support::{mount_issue_place, mount_issue_types, mount_project_types};
+    use crate::test_support::{
+        mount_issue_place, mount_issue_place_under, mount_issue_types, mount_project_types,
+    };
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -510,7 +656,13 @@ mod tests {
     #[test]
     fn a_parent_url_is_refused_naming_its_key() {
         check_parent_text("PROJ-1").unwrap();
-        check_parent_text("10001").unwrap();
+        // An empty one removes the parent.
+        check_parent_text("").unwrap();
+        let err = check_parent_text("10001").unwrap_err().to_string();
+        assert!(
+            err.starts_with("`parent` takes an issue key, not an issue ID (10001)"),
+            "{err}"
+        );
         let err = check_parent_text("https://example.atlassian.net/browse/PROJ-1")
             .unwrap_err()
             .to_string();
@@ -898,5 +1050,156 @@ mod tests {
         for key in ["PROJ-3", "PROJ-4"] {
             check_explicit_type(&client, key, &fields).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_changed_parent_must_exist_and_be_able_to_hold_the_issue() {
+        // Issue rust-works/jiraiya#674.
+        let server = MockServer::start().await;
+        mount_project_types(&server, "PROJ").await;
+        mount_issue_place(&server, "PROJ-1", "Task").await;
+        mount_issue_place_under(&server, "PROJ-2", "Sub-task", Some(("PROJ-1", "101"))).await;
+        mount_issue_place(&server, "PROJ-3", "Epic").await;
+        mount_issue_place(&server, "PROJ-4", "Story").await;
+        mount_issue_place(&server, "PROJ-5", "Sub-task").await;
+        mount_issue_place(&server, "OTHER-1", "Task").await;
+        // `PROJ-8` cannot be read, so its parent is not looked at again.
+        mount_issue_place_under(&server, "PROJ-6", "Sub-task", Some(("PROJ-8", "108"))).await;
+        // `PROJ-1` by the key it had before a move.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/OLD-7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": "PROJ-1",
+                "fields": {"issuetype": {"name": "Task", "subtask": false, "hierarchyLevel": 0}}
+            })))
+            .mount(&server)
+            .await;
+        for missing in ["PROJ-8", "PROJ-9"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/3/issue/{missing}")))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+        }
+        let client = client(&server);
+        let key = |key: &str| json!({ "key": key });
+
+        for (child, parent, new_type, refused) in [
+            ("PROJ-1", key("PROJ-3"), None, None),
+            ("PROJ-1", json!({"id": "PROJ-3"}), None, None),
+            ("PROJ-2", key("PROJ-4"), None, None),
+            // The parent it has, however it is named.
+            ("PROJ-2", key("proj-1"), None, None),
+            ("PROJ-2", json!({"id": "101"}), None, None),
+            ("PROJ-2", key("OLD-7"), None, None),
+            ("PROJ-6", key("PROJ-8"), None, None),
+            // A removal, and a shape that names no issue, are not looked at.
+            ("PROJ-9", Value::Null, None, None),
+            ("PROJ-9", json!({"data": 1}), None, None),
+            (
+                "PROJ-1",
+                key("PROJ-9"),
+                None,
+                Some("the parent PROJ-9 does not exist"),
+            ),
+            (
+                "PROJ-1",
+                key("PROJ-4"),
+                None,
+                Some("one level above its child"),
+            ),
+            ("PROJ-1", key("PROJ-5"), None, Some("PROJ-5 is a sub-task")),
+            (
+                "PROJ-1",
+                key("PROJ-1"),
+                None,
+                Some("PROJ-1 cannot be its own parent"),
+            ),
+            (
+                "PROJ-2",
+                key("PROJ-3"),
+                None,
+                Some("a sub-task's parent is a standard issue"),
+            ),
+            (
+                "PROJ-2",
+                key("OTHER-1"),
+                None,
+                Some("is in its parent's project, which is OTHER"),
+            ),
+            (
+                "PROJ-9",
+                key("PROJ-3"),
+                None,
+                Some("Failed to read PROJ-9, to check"),
+            ),
+            ("PROJ-1", key("10001"), None, Some("not an issue ID")),
+            (
+                "PROJ-1",
+                key("https://example.atlassian.net/browse/PROJ-3"),
+                None,
+                Some("not a URL"),
+            ),
+            (
+                "PROJ-1",
+                json!("PROJ-3"),
+                None,
+                Some("takes an object, not text: give {\"key\": \"PROJ-3\"}"),
+            ),
+            // The type sent with the parent is the one checked.
+            (
+                "PROJ-1",
+                key("PROJ-3"),
+                Some(json!({"name": "epic"})),
+                Some("cannot be the parent of a Epic"),
+            ),
+            (
+                "PROJ-1",
+                key("PROJ-3"),
+                Some(json!({"name": "story"})),
+                None,
+            ),
+            ("PROJ-1", key("PROJ-3"), Some(json!({"id": "3"})), None),
+            // One the project does not list leaves the issue's own.
+            (
+                "PROJ-1",
+                key("PROJ-3"),
+                Some(json!({"name": "Chore"})),
+                None,
+            ),
+        ] {
+            let result = check_changed_parent(&client, child, &parent, new_type.as_ref()).await;
+            match refused {
+                None => result.unwrap(),
+                Some(why) => {
+                    let err = format!("{:#}", result.unwrap_err());
+                    assert!(err.contains(why), "{child} {parent}: {err}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_subtasks_parent_cannot_be_removed() {
+        let server = MockServer::start().await;
+        mount_issue_place(&server, "PROJ-1", "Task").await;
+        mount_issue_place(&server, "PROJ-2", "Sub-task").await;
+        let client = client(&server);
+
+        check_parent_removal(&client, "PROJ-1").await.unwrap();
+        let err = check_parent_removal(&client, "PROJ-2")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.starts_with("PROJ-2 is a sub-task (Sub-task), and a sub-task's parent"),
+            "{err}"
+        );
+        let err = check_parent_removal(&client, "PROJ-3")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("Failed to read PROJ-3"), "{err}");
     }
 }

@@ -33,6 +33,7 @@ use crate::atlassian::delete_target::capitalised;
 use crate::atlassian::error::with_subtask_delete_hint;
 use crate::atlassian::jira_assign::JiraAssignment;
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_hierarchy::{check_changed_parent, check_parent_removal};
 use crate::atlassian::jira_label::{
     add_issue_labels, plan_label_removal, remove_planned_labels, requested_labels,
 };
@@ -1769,8 +1770,9 @@ pub struct LinkParentParams {
     /// parent cannot be removed. Defaults to `false`.
     #[serde(default)]
     pub remove: bool,
-    /// When true, validate and return the would-be request (method, path,
-    /// body) without changing the parent. Defaults to `false`.
+    /// When true, check the change against the two issues and return the
+    /// would-be request (method, path, body) without changing the parent.
+    /// Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -1805,6 +1807,10 @@ pub(crate) async fn link_parent_yaml(
             serde_json::Value::Null,
             |key| serde_json::json!({ "key": key }),
         );
+        match parent {
+            Some(_) => check_changed_parent(client, child, &value, None).await?,
+            None => check_parent_removal(client, child).await?,
+        }
         return dry_run_request_yaml(
             "PUT",
             client.jira_api_path(&format!("issue/{}", path_segment("issue key", child)?)),
@@ -4112,8 +4118,9 @@ impl JiraiyaServer {
                        child's parent (a story out of its epic; a sub-task's parent cannot \
                        be removed). Returns YAML `{status: ok}`. Set `dry_run: true` to \
                        preview the request that would be sent (method, path, body) without \
-                       changing the parent; it does not check that the parent can be \
-                       removed. Mirrors `jiraiya jira link parent`.",
+                       changing the parent; it fails for a parent that does not exist or \
+                       cannot hold the child, and for removing a sub-task's parent. \
+                       Mirrors `jiraiya jira link parent`.",
         annotations(
             title = "Set or remove Jira issue parent",
             read_only_hint = false,
@@ -7855,6 +7862,9 @@ mod tests {
             }
         }
         // An empty `parent` beside `remove: true` is no parent.
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_place(&server, "PROJ-2", "Story").await;
+        let client = mock_client(&server.uri());
         let yaml = link_parent_yaml(&client, Some(""), "PROJ-2", true, true)
             .await
             .unwrap();
@@ -7926,8 +7936,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn link_parent_yaml_dry_run_previews_without_api() {
-        let client = mock_client("http://127.0.0.1:1");
+    async fn link_parent_yaml_dry_run_reads_the_two_issues_and_writes_nothing() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_place(&server, "PROJ-2", "Task").await;
+        crate::test_support::mount_issue_place(&server, "EPIC-1", "Epic").await;
+        let client = mock_client(&server.uri());
         let yaml = link_parent_yaml(&client, Some("EPIC-1"), "PROJ-2", false, true)
             .await
             .unwrap();
@@ -7936,11 +7949,51 @@ mod tests {
         // The child issue (`PROJ-2`) is the one PUT-updated with the parent field.
         assert!(yaml.contains("path: /rest/api/3/issue/PROJ-2"));
         assert!(yaml.contains("EPIC-1"));
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn link_parent_yaml_dry_run_refuses_what_jira_would() {
+        // Issue rust-works/jiraiya#674.
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_place(&server, "PROJ-1", "Task").await;
+        crate::test_support::mount_issue_place(&server, "PROJ-2", "Sub-task").await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-9"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        for (parent, child, remove, wanted) in [
+            (
+                Some("PROJ-9"),
+                "PROJ-1",
+                false,
+                "the parent PROJ-9 does not exist",
+            ),
+            (Some("PROJ-2"), "PROJ-1", false, "PROJ-2 is a sub-task"),
+            (Some("10001"), "PROJ-1", false, "not an issue ID"),
+            (
+                None,
+                "PROJ-2",
+                true,
+                "a sub-task's parent cannot be removed",
+            ),
+        ] {
+            let err = link_parent_yaml(&client, parent, child, remove, true)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(wanted), "{parent:?}: {err:#}");
+        }
     }
 
     #[tokio::test]
     async fn link_parent_yaml_dry_run_previews_a_removal() {
-        let client = mock_client("http://127.0.0.1:1");
+        let server = MockServer::start().await;
+        crate::test_support::mount_issue_place(&server, "PROJ-2", "Story").await;
+        let client = mock_client(&server.uri());
         let yaml = link_parent_yaml(&client, None, "PROJ-2", true, true)
             .await
             .unwrap();
