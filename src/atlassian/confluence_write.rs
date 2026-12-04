@@ -1805,9 +1805,8 @@ mod tests {
         let without = |line: &'static str| {
             move |document: String| {
                 document
-                    .lines()
+                    .split_inclusive('\n')
                     .filter(|l| !l.starts_with(line))
-                    .map(|l| format!("{l}\n"))
                     .collect::<String>()
             }
         };
