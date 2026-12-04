@@ -3875,9 +3875,14 @@ mod tests {
     async fn confluence_edit_of_a_live_doc_published_since_it_began_is_refused() {
         // Issue rust-works/jiraiya#736: the version stays as it was.
         let mut api = commented(ConfluenceContentType::Page);
-        if let ContentMetadata::Confluence { live_doc, .. } = &mut api.content.metadata {
-            *live_doc = true;
-        }
+        api.content.metadata = ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::Page,
+            space_key: "ENG".to_string(),
+            status: Some("current".to_string()),
+            version: Some(1),
+            parent_id: None,
+            live_doc: true,
+        };
         let original = api.content.clone();
         // Confluence published what was typed in the editor during the edit.
         api.content.body_adf = Some(crate::test_support::paragraph_body("Typed meanwhile."));
