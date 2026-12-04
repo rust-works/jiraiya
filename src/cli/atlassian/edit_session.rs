@@ -190,8 +190,8 @@ impl EditSession {
     fn say_accepting_is_closed(&self) {
         safe_println!(
             "\nThis session accepts nothing more: it is tied to the live doc as it was read, and \
-             Confluence publishes what the doc's draft holds without a new version. Quit, run \
-             `edit` again, and copy your changes from {}",
+             Confluence can publish what the doc's draft holds without a new version. \
+             Quit, run `edit` again, and copy your changes from {}",
             self.file.display()
         );
     }

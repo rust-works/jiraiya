@@ -68,7 +68,7 @@ pub enum ContentMetadata {
         version: Option<u32>,
         /// Parent page ID. A blog post has none.
         parent_id: Option<String>,
-        /// Whether it is a live doc, whose editor publishes what is typed
+        /// Whether it is a live doc, whose editor can publish what is typed
         /// without a new version number, so that [`Self::Confluence::version`]
         /// does not say whether the content has changed
         /// (rust-works/jiraiya#736).

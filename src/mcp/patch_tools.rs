@@ -435,7 +435,7 @@ impl JiraiyaServer {
                        crosses formatting. New content reusing a `localId` or `annotation-id` \
                        held elsewhere on the page is refused. The edit is written only if the \
                        page has not changed since it was read (and `version`, if given, is \
-                       refused on mismatch: read again and reapply). A live doc is edited \
+                       refused on mismatch: read again and reapply). A live doc can be edited \
                        without a new version, so a section read of one gives a `digest`: keep \
                        it, and a replace is refused once the section differs. Dropping the highlight \
                        of an open inline comment is refused unless `detach_comments: true`, and \

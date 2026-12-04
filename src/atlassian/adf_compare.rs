@@ -65,9 +65,9 @@ pub(crate) fn content_digest(blocks: &[AdfNode]) -> serde_json::Result<String> {
 /// where one is given, as `sha256:` and 64 hex digits: the same for content
 /// that [`same_draft_body`] takes to say the same under the same title.
 ///
-/// A live doc is edited without a new version, so a read of one is told apart
-/// from what it holds later by this (rust-works/jiraiya#736). An absent body,
-/// and a `null` one, count as an empty one.
+/// A live doc can be edited without a new version, so a read of one is told
+/// apart from what it holds later by this (rust-works/jiraiya#736). An absent
+/// body, and a `null` one, count as an empty one.
 pub(crate) fn held_digest(title: Option<&str>, body: Option<&Value>, content_id: &str) -> String {
     let body = draft_form(body.unwrap_or(&Value::Null), content_id);
     // A JSON array keeps a title apart from the body that follows it.

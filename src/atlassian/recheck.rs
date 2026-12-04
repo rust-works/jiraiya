@@ -10,7 +10,7 @@
 //! again, once, and each check compares what is to be sent with what is there
 //! now. An inline comment adds its mark to the stored body without making a
 //! version, a draft stays at version 1 however often it is saved, and a live
-//! doc's editor publishes what is typed without a new version
+//! doc's editor can publish what is typed without a new version
 //! (rust-works/jiraiya#736), so no version conflict shows any of these.
 //!
 //! A permanent delete is checked the same way, as it cannot be undone: what it
@@ -86,8 +86,8 @@ pub async fn recheck_write(
 /// itself, and the highlight of an inline comment, which
 /// [`check_write_anchors`] answers for, are set aside.
 ///
-/// A live doc is edited without a new version too, so one that says something
-/// else in what is `replaced` is refused as a draft is
+/// A live doc can be edited without a new version too, so one that says
+/// something else in what is `replaced` is refused as a draft is
 /// (rust-works/jiraiya#736).
 pub async fn reread_for_write(
     api: &dyn AtlassianApi,
@@ -184,7 +184,7 @@ fn check_draft_as_read(
 pub struct LiveDocMovedOn(pub(crate) String);
 
 /// What a refusal says of why a live doc changed at the same version.
-const LIVE_DOC_PUBLISHES: &str = "It is a live doc, whose editor publishes what is typed \
+const LIVE_DOC_PUBLISHES: &str = "It is a live doc, whose editor can publish what is typed \
      without a new version, so no version conflict shows this";
 
 /// Fails with [`LiveDocMovedOn`] when the live doc `read` is now `current`, at
@@ -395,7 +395,7 @@ pub struct AskedRemoval {
 /// Reads what a question about `removal` of page or blog post `id`, read as
 /// `subject`, asks about.
 ///
-/// A draft to be discarded, or a live doc to be purged, whose body changes
+/// A draft to be discarded, or a live doc to be purged, whose body can change
 /// without a new version (rust-works/jiraiya#736), is read again, with its
 /// body, and the question names it as that read found it. Nothing more is read
 /// for any other delete.

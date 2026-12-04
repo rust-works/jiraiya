@@ -288,8 +288,8 @@ pub struct ConfluenceFrontmatter {
     )]
     pub parent_id: Option<String>,
 
-    /// For a live doc, a digest of the title and body as read. A live doc is
-    /// edited without a new version, so this, not [`Self::version`], says
+    /// For a live doc, a digest of the title and body as read. A live doc can
+    /// be edited without a new version, so this, not [`Self::version`], says
     /// whether it has changed since (rust-works/jiraiya#736). Omitted for any
     /// other content.
     #[serde(default, skip_serializing_if = "Option::is_none")]

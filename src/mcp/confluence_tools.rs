@@ -3169,18 +3169,17 @@ impl JiraiyaServer {
                        The frontmatter `version` is an optimistic lock: if the page has changed \
                        since, the write fails with a version conflict — read the page again and \
                        reapply the change (`ignore_version: true` overwrites the newer version). \
-                       A live doc is edited without a new version, so a read of one also gives a \
-                       `digest`: keep it, and the write is refused in the same way once the live \
-                       doc has another title or body. \
-                       A draft is updated as a draft; a trashed or archived page is not written. \
-                       Content with the page's own title and body is not written: the result \
-                       says no changes were detected (`allow_unchanged: true` sends it anyway). \
-                       When Confluence accepts a write but makes no new version, the result \
-                       says which version the page is still at. \
-                       Set `dry_run: true` first when uncertain about required fields or \
-                       formatting — validates the input, reads the page, and returns the \
-                       request that would be sent (method, path, body) without updating it. \
-                       Mirrors `jiraiya confluence write --force` (and `--dry-run`).",
+                       A live doc can be edited without a new version, so a read of one also gives \
+                       a `digest`: keep it, and the write is refused in the same way once the live \
+                       doc has another title or body. A draft is updated as a draft; a trashed or \
+                       archived page is not written. Content with the page's own title and body is \
+                       not written: the result says no changes were detected (`allow_unchanged: \
+                       true` sends it anyway). When Confluence accepts a write but makes no new \
+                       version, the result says which version the page is still at. Set `dry_run: \
+                       true` first when uncertain about required fields or formatting — validates \
+                       the input, reads the page, and returns the request that would be sent \
+                       (method, path, body) without updating it. Mirrors `jiraiya confluence write \
+                       --force` (and `--dry-run`).",
         annotations(
             title = "Overwrite Confluence page",
             read_only_hint = false,
@@ -3320,15 +3319,15 @@ impl JiraiyaServer {
                        YAML's `warnings`). Restoring a `version` replaces the body of the page's \
                        draft in the Confluence editor, so it is also refused, dry run included, \
                        when that draft differs from the page and may hold unpublished changes, \
-                       unless `overwrite_editor_draft: true` (ask the user first). The draft \
-                       does not yet hold what is being typed in a live doc, which a restore \
-                       replaces at once and for good, so ask the user that nobody is typing \
-                       there; the result warns of a live doc. Find \
-                       version numbers with `confluence_history`. Prefer this to reading an old \
-                       version and writing it back. Set `dry_run: true` to read the page and \
-                       return the request that would be sent (method, path, body) without \
-                       restoring anything. Mirrors `jiraiya confluence restore --force` (and \
-                       `--dry-run`).",
+                       unless `overwrite_editor_draft: true` (ask the user first). A restore of a \
+                       live doc also replaces at once, and for good, what is being typed there, \
+                       which its draft does not yet hold, so no check sees it: the result warns of \
+                       a live doc, so dry run first, and if it does, have the user confirm that \
+                       nobody is typing there. Find version numbers with `confluence_history`. \
+                       Prefer this to reading an old version and writing it back. Set `dry_run: \
+                       true` to read the page and return the request that would be sent (method, \
+                       path, body) without restoring anything. Mirrors `jiraiya confluence restore \
+                       --force` (and `--dry-run`).",
         annotations(
             title = "Restore Confluence page",
             read_only_hint = false,

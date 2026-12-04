@@ -219,8 +219,8 @@ opened in the editor normally passes.
 
 A live doc has nothing to publish or discard by hand: Confluence publishes its
 edits by itself. Wait about half a minute, read it again and redo the change on
-that reading, as those edits leave the version number as it was, and a document
-read before them is refused for its `digest` (see
+that reading, as those edits can leave the version number as it was, and a
+document read before them is refused for its `digest` (see
 [live docs](specs/jfm.md#live-docs)). If it is still refused, the draft may only
 be out of date. Overriding the refusal sooner can lose the edits for good (see
 [changes while a live doc is edited](specs/jfm.md#changes-while-a-live-doc-is-edited)).

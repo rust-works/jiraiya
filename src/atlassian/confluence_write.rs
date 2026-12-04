@@ -701,9 +701,9 @@ fn check_version(
 }
 
 /// Compares the `digest` that a read of a live doc gives with `current`, the
-/// content as it is. A live doc's editor publishes what is typed without a new
-/// version, so [`check_version`] does not tell that such a document is stale
-/// (rust-works/jiraiya#736).
+/// content as it is. A live doc's editor can publish what is typed without a
+/// new version, so [`check_version`] does not tell that such a document is
+/// stale (rust-works/jiraiya#736).
 ///
 /// Returns a warning when a stale document is to overwrite the content anyway,
 /// or when a document read at a version of a live doc gives no digest to
@@ -726,10 +726,10 @@ fn check_digest(
         );
         return Ok((live_doc && frontmatter.version.is_some()).then(|| {
             format!(
-                "{noun} {id} is a live doc, whose editor publishes edits without a new version, \
-                 and the document gives no `digest`, so whether the {noun} was edited since the \
-                 document was read cannot be told: what it holds now is replaced. Read the \
-                 {noun} again to have that checked"
+                "{noun} {id} is a live doc, whose editor can publish edits without a new \
+                version, and the document gives no `digest`, so whether the {noun} was \
+                edited since the document was read cannot be told: what it holds now is \
+                replaced. Read the {noun} again to have that checked"
             )
         }));
     };

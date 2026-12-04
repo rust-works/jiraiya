@@ -15,7 +15,8 @@
 //! edit with the read can be refused once the page has moved on. A Jira
 //! description has none, so its section read gives a digest of the section's
 //! body instead (rust-works/jiraiya#698). So does the read of a section of a
-//! live doc, which is edited without a new version (rust-works/jiraiya#736).
+//! live doc, which can be edited without a new version
+//! (rust-works/jiraiya#736).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

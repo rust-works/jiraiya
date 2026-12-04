@@ -969,7 +969,7 @@ pub struct RemovalSubject {
     /// The page or folder it sits under, which is not read on Server and Data
     /// Center.
     pub parent: Option<ContentParent>,
-    /// Whether it is a live doc, whose body changes without a new version.
+    /// Whether it is a live doc, whose body can change without a new version.
     /// Server and Data Center have none.
     pub live_doc: bool,
 }
