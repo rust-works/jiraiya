@@ -437,7 +437,10 @@ whole batch. A key that does not exist, or that you cannot see, does not stop
 the others. The issues that were read are output, and the command then exits
 non-zero with an error naming each such key; in ADF output the key also has a
 `{key, error}` entry. A key in another case, an issue ID or a moved issue's old
-key comes back under the issue's current key. Repeated keys are read once.
+key comes back under the issue's current key, in the place of the key asked for.
+Jira's bulk read does not say which old key an issue answers, so when that is
+not clear (two or more moved issues, say), each such key is also asked for in a
+request of its own. Repeated keys are read once.
 Several keys need Jira Cloud; with a personal access token, read one issue at a
 time. The `jira_read_many` MCP tool reads several issues in one call.
 

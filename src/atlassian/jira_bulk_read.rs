@@ -10,7 +10,9 @@
 //! caller cannot see, is left out without an error, so each key asked for is
 //! matched to the issue returned for it (see `match_requested`). Jira also
 //! finds an issue whose key differs in case or that has moved, and returns it
-//! under its current key.
+//! under its current key, without saying which key asked for it. When that
+//! leaves it unclear, each such key is asked for again on its own (see
+//! `to_ask_alone`).
 //!
 //! Observed on a Cloud site, where `changelog/bulkfetch` differs from its
 //! published schema:
@@ -183,38 +185,84 @@ struct Fetched<T> {
     value: T,
 }
 
+impl<T> Fetched<T> {
+    /// Whether `identifier` is this issue's key, in any case, or its ID.
+    fn is_named(&self, identifier: &str) -> bool {
+        self.key.eq_ignore_ascii_case(identifier) || self.id == identifier
+    }
+}
+
+/// The identifiers of `requested` to ask Jira for one at a time, to learn
+/// which issue each stands for: those that name no issue or error returned,
+/// when there are several and something returned is named by none.
+///
+/// Such a leftover answers one of them, a moved issue's old key for example,
+/// and the response does not say which: Jira orders issues by ID, whatever the
+/// order asked. A single unnamed identifier needs no second request.
+fn to_ask_alone<'a, T>(
+    requested: &'a [String],
+    fetched: &[Fetched<T>],
+    errors: &[BulkIssueError],
+) -> Vec<&'a String> {
+    let unnamed: Vec<&String> = requested
+        .iter()
+        .filter(|wanted| {
+            !fetched.iter().any(|f| f.is_named(wanted)) && !errors.iter().any(|e| e.id == **wanted)
+        })
+        .collect();
+    let left_over = fetched
+        .iter()
+        .any(|f| !requested.iter().any(|wanted| f.is_named(wanted)))
+        || errors.iter().any(|e| !requested.contains(&e.id));
+    if unnamed.len() > 1 && left_over {
+        unnamed
+    } else {
+        Vec::new()
+    }
+}
+
 /// Matches the keys or IDs asked for to the issues and errors Jira returned
 /// for them, one entry per identifier in the order asked.
 ///
-/// An identifier matches an issue with that key in any case, or with that ID.
-/// An unmatched one matches an error for that issue ID. Jira also returns an
-/// issue that has moved under its new key. So when exactly one identifier is
-/// unmatched and exactly one issue or error is left over, the two are paired.
-/// Otherwise each unmatched identifier fails with [`NOT_RETURNED`] (saying
-/// what else came back), and the leftovers follow the requested entries.
+/// An identifier matches an issue with that key in any case, or with that ID,
+/// or with the ID in `answers`: the one Jira returned when the identifier was
+/// asked for alone. An unmatched one matches an error for that issue ID, or
+/// for the ID in `answers`. Jira also returns an issue that has moved under
+/// its new key. So when exactly one identifier is unmatched and exactly one
+/// issue or error is left over, the two are paired. Otherwise each unmatched
+/// identifier fails with [`NOT_RETURNED`] (saying what else came back), and
+/// the leftovers follow the requested entries.
 fn match_requested<T: Clone>(
     requested: &[String],
     fetched: Vec<Fetched<T>>,
     errors: Vec<BulkIssueError>,
+    answers: &HashMap<&str, String>,
 ) -> Vec<BulkEntry<T>> {
     let mut used_issues = vec![false; fetched.len()];
     let mut used_errors = vec![false; errors.len()];
     let mut entries: Vec<Option<BulkEntry<T>>> = requested
         .iter()
         .map(|wanted| {
+            let answer = answers.get(wanted.as_str());
             if let Some(i) = fetched
                 .iter()
-                .position(|f| f.key.eq_ignore_ascii_case(wanted) || f.id == *wanted)
+                .position(|f| f.is_named(wanted) || answer == Some(&f.id))
             {
                 used_issues[i] = true;
                 let issue = &fetched[i];
                 return Some(BulkEntry::read(issue.key.clone(), issue.value.clone()));
             }
-            let i = errors.iter().position(|e| e.id == *wanted)?;
+            if let Some(i) = errors.iter().position(|e| e.id == *wanted) {
+                used_errors[i] = true;
+                let message = errors[i].error_message.clone();
+                return Some(BulkEntry::failed(wanted.clone(), message));
+            }
+            let i = errors.iter().position(|e| answer == Some(&e.id))?;
             used_errors[i] = true;
+            let error = &errors[i];
             Some(BulkEntry::failed(
                 wanted.clone(),
-                errors[i].error_message.clone(),
+                with_issue_id(&error.error_message, &error.id),
             ))
         })
         .collect();
@@ -239,10 +287,7 @@ fn match_requested<T: Clone>(
     if let ([slot], [_]) = (unmatched.as_slice(), leftovers.as_slice()) {
         let mut entry = leftovers.remove(0);
         if let BulkOutcome::Failed(error) = &entry.outcome {
-            entry = BulkEntry::failed(
-                requested[*slot].clone(),
-                format!("{error} (issue ID {})", entry.key),
-            );
+            entry = BulkEntry::failed(requested[*slot].clone(), with_issue_id(error, &entry.key));
         }
         entries[*slot] = Some(entry);
     }
@@ -269,6 +314,11 @@ fn match_requested<T: Clone>(
     result
 }
 
+/// `error`, for an issue asked for by something other than its ID `id`.
+fn with_issue_id(error: &str, id: &str) -> String {
+    format!("{error} (issue ID {id})")
+}
+
 /// `n` and `noun`, with an `s` unless `n` is 1.
 fn plural(n: usize, noun: &str) -> String {
     if n == 1 {
@@ -287,7 +337,9 @@ impl AtlassianClient {
     ///
     /// Returns one entry per key, in the order given, each the issue (under
     /// its own key) or why it could not be read; see `match_requested` for
-    /// keys that differ from the issue's.
+    /// keys that differ from the issue's. When several such keys leave it
+    /// unclear which issue is whose, each is asked for in a request of its
+    /// own (see `to_ask_alone`).
     ///
     /// # Errors
     ///
@@ -320,7 +372,10 @@ impl AtlassianClient {
                     }
                 })
                 .collect();
-            entries.extend(match_requested(chunk, fetched, response.issue_errors));
+            entries.extend(
+                self.match_chunk(chunk, fetched, response.issue_errors)
+                    .await?,
+            );
         }
         Ok(entries)
     }
@@ -357,7 +412,10 @@ impl AtlassianClient {
                     key: envelope.key,
                 })
                 .collect();
-            issue_ids.extend(match_requested(chunk, fetched, response.issue_errors));
+            issue_ids.extend(
+                self.match_chunk(chunk, fetched, response.issue_errors)
+                    .await?,
+            );
         }
 
         let mut ids: Vec<String> = Vec::new();
@@ -403,6 +461,34 @@ impl AtlassianClient {
                 key: entry.key,
             })
             .collect())
+    }
+
+    /// [`match_requested`] for the response to one request for `chunk`, after
+    /// asking for each identifier [`to_ask_alone`] names.
+    async fn match_chunk<T: Clone + Send>(
+        &self,
+        chunk: &[String],
+        fetched: Vec<Fetched<T>>,
+        errors: Vec<BulkIssueError>,
+    ) -> Result<Vec<BulkEntry<T>>> {
+        let summary = ["summary".to_string()];
+        let mut answers = HashMap::new();
+        for identifier in to_ask_alone(chunk, &fetched, &errors) {
+            let response = self
+                .post_issue_bulkfetch(std::slice::from_ref(identifier), &summary, false)
+                .await
+                .with_context(|| format!("Failed to find the issue that {identifier} names"))?;
+            let id = response
+                .issues
+                .into_iter()
+                .map(|issue| issue.id)
+                .chain(response.issue_errors.into_iter().map(|error| error.id))
+                .next();
+            if let Some(id) = id {
+                answers.insert(identifier.as_str(), id);
+            }
+        }
+        Ok(match_requested(chunk, fetched, errors, &answers))
     }
 
     /// `POST /rest/api/3/issue/bulkfetch` for `ids` with `fields`, and
@@ -585,6 +671,7 @@ mod tests {
                 fetched("10003", "PROJ-3"),
             ],
             vec![],
+            &HashMap::new(),
         );
         let got: Vec<(&str, &str)> = entries
             .iter()
@@ -606,6 +693,7 @@ mod tests {
             &keys(&["PROJ-1", "PROJ-404"]),
             vec![fetched("10001", "PROJ-1")],
             vec![],
+            &HashMap::new(),
         );
         assert_eq!(entries.len(), 2);
         assert_eq!(read_value(&entries[0]), "value of PROJ-1");
@@ -619,6 +707,7 @@ mod tests {
             &keys(&["10009", "PROJ-1"]),
             vec![fetched("10001", "PROJ-1")],
             vec![error("10009", "Try again later")],
+            &HashMap::new(),
         );
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].key, "10009");
@@ -632,6 +721,7 @@ mod tests {
             &keys(&["OLD-7", "PROJ-1"]),
             vec![fetched("10001", "PROJ-1"), fetched("10007", "NEW-3")],
             vec![],
+            &HashMap::new(),
         );
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].key, "NEW-3");
@@ -644,6 +734,7 @@ mod tests {
             &keys(&["PROJ-9"]),
             vec![],
             vec![error("10009", "Try again later")],
+            &HashMap::new(),
         );
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].key, "PROJ-9");
@@ -656,6 +747,7 @@ mod tests {
             &keys(&["OLD-1", "OLD-2"]),
             vec![fetched("10007", "NEW-3")],
             vec![error("10008", "Try again later")],
+            &HashMap::new(),
         );
         let names: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(names, ["OLD-1", "OLD-2", "NEW-3", "10008"]);
@@ -677,6 +769,7 @@ mod tests {
             &keys(&["OLD-1", "OLD-2"]),
             vec![fetched("10007", "NEW-3")],
             vec![],
+            &HashMap::new(),
         );
         assert!(
             failure(&entries[0])
@@ -684,6 +777,55 @@ mod tests {
             "{}",
             failure(&entries[0])
         );
+    }
+
+    #[test]
+    fn an_answer_pairs_a_key_with_the_issue_or_error_it_names() {
+        let answers = HashMap::from([
+            ("OLD-1", "10008".to_string()),
+            ("OLD-2", "10007".to_string()),
+            // Nothing returned has this ID.
+            ("NOPE-1", "10099".to_string()),
+        ]);
+        let entries = match_requested(
+            &keys(&["OLD-1", "NOPE-1", "OLD-2"]),
+            vec![fetched("10007", "NEW-2")],
+            vec![error("10008", "Try again later")],
+            &answers,
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(names, ["OLD-1", "NOPE-1", "NEW-2"]);
+        assert_eq!(failure(&entries[0]), "Try again later (issue ID 10008)");
+        assert_eq!(failure(&entries[1]), NOT_RETURNED);
+        assert_eq!(read_value(&entries[2]), "value of NEW-2");
+    }
+
+    #[test]
+    fn keys_are_asked_alone_only_when_several_could_name_a_leftover() {
+        let ask = |wanted: &[&str], issues: &[(&str, &str)], errors: &[&str]| -> Vec<String> {
+            let issues: Vec<Fetched<String>> =
+                issues.iter().map(|(id, key)| fetched(id, key)).collect();
+            let errors: Vec<BulkIssueError> = errors.iter().map(|id| error(id, "no")).collect();
+            to_ask_alone(&keys(wanted), &issues, &errors)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        // Two keys could each be either leftover, or the one there is.
+        let two = [("10007", "NEW-1"), ("10008", "NEW-2")];
+        assert_eq!(ask(&["OLD-2", "OLD-1"], &two, &[]), ["OLD-2", "OLD-1"]);
+        assert_eq!(ask(&["OLD-1", "NOPE-1"], &two[..1], &[]).len(), 2);
+        assert_eq!(ask(&["OLD-1", "OLD-2"], &[], &["10007"]).len(), 2);
+        // Only the unnamed ones are asked.
+        assert_eq!(
+            ask(&["new-1", "OLD-2", "10009", "NOPE-1"], &two, &["10009"]),
+            ["OLD-2", "NOPE-1"]
+        );
+        // One unnamed key can only be the leftover's.
+        assert!(ask(&["OLD-1", "NEW-2"], &two, &[]).is_empty());
+        // Nothing is left over: the keys are simply not there.
+        assert!(ask(&["NOPE-1", "NOPE-2", "NEW-1"], &two[..1], &[]).is_empty());
+        assert!(ask(&["NOPE-1", "NOPE-2", "10009"], &[], &["10009"]).is_empty());
     }
 
     // ── bulk_fetch_issues ──────────────────────────────────────────────
@@ -809,6 +951,182 @@ mod tests {
             .map(|f| (f.id.as_str(), f.name.as_str()))
             .collect();
         assert_eq!(fields, [("customfield_10001", "Story Points")]);
+    }
+
+    /// Mounts `issue/bulkfetch` as a site that knows each of `known`, an
+    /// identifier with the ID and key of the issue it names. It answers as
+    /// Jira does: each issue once, under its current key, in ID order.
+    async fn mount_site(server: &MockServer, known: &'static [(&str, &str, &str)]) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let asked = body["issueIdsOrKeys"].as_array().unwrap();
+                let found: std::collections::BTreeMap<&str, &str> = known
+                    .iter()
+                    .filter(|(identifier, ..)| asked.iter().any(|a| a == identifier))
+                    .map(|(_, id, key)| (*id, *key))
+                    .collect();
+                let issues: Vec<_> = found.into_iter().map(|(id, key)| issue(id, key)).collect();
+                ResponseTemplate::new(200).set_body_json(json!({ "issues": issues }))
+            })
+            .mount(server)
+            .await;
+    }
+
+    /// The identifiers of each `issue/bulkfetch` request the server received.
+    async fn asked(server: &MockServer) -> Vec<serde_json::Value> {
+        bodies(server, "/rest/api/3/issue/bulkfetch")
+            .await
+            .into_iter()
+            .map(|mut body| body["issueIdsOrKeys"].take())
+            .collect()
+    }
+
+    const MOVED: &[(&str, &str, &str)] = &[
+        ("OLD-1", "10007", "NEW-1"),
+        // An earlier key of the same issue.
+        ("OLDER-1", "10007", "NEW-1"),
+        ("OLD-2", "10008", "NEW-2"),
+        ("PROJ-1", "10001", "PROJ-1"),
+    ];
+
+    /// rust-works/jiraiya#655: each of several moved issues takes the place of
+    /// its old key, although Jira returns them in ID order.
+    #[tokio::test]
+    async fn bulk_fetch_issues_reads_several_moved_issues_in_the_order_asked() {
+        let server = MockServer::start().await;
+        mount_site(&server, MOVED).await;
+        let entries = mock_client(&server.uri())
+            .bulk_fetch_issues(&keys(&["OLD-2", "PROJ-1", "OLD-1"]), FieldSelection::All)
+            .await
+            .unwrap();
+
+        let got: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|e| (e.key.as_str(), summary(e)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("NEW-2", "Summary of NEW-2"),
+                ("PROJ-1", "Summary of PROJ-1"),
+                ("NEW-1", "Summary of NEW-1"),
+            ]
+        );
+        assert_eq!(
+            asked(&server).await,
+            [
+                json!(["OLD-2", "PROJ-1", "OLD-1"]),
+                json!(["OLD-2"]),
+                json!(["OLD-1"])
+            ]
+        );
+        // The second requests only identify the issue.
+        let sent = bodies(&server, "/rest/api/3/issue/bulkfetch").await;
+        assert_eq!(sent[1]["fields"], json!(["summary"]));
+        assert!(sent[1].get("expand").is_none());
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_issues_fails_a_missing_key_alone_beside_moved_ones() {
+        let server = MockServer::start().await;
+        mount_site(&server, MOVED).await;
+        let entries = mock_client(&server.uri())
+            .bulk_fetch_issues(
+                &keys(&["NOPE-1", "OLD-1", "OLDER-1"]),
+                FieldSelection::Standard,
+            )
+            .await
+            .unwrap();
+
+        let names: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(names, ["NOPE-1", "NEW-1", "NEW-1"]);
+        assert_eq!(failure(&entries[0]), NOT_RETURNED);
+        assert_eq!(summary(&entries[1]), "Summary of NEW-1");
+        assert_eq!(summary(&entries[2]), "Summary of NEW-1");
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_issues_asks_once_when_the_response_is_clear() {
+        let server = MockServer::start().await;
+        mount_site(&server, MOVED).await;
+        let client = mock_client(&server.uri());
+        // One moved key, then keys that are only missing.
+        for wanted in [&["PROJ-1", "OLD-1"][..], &["PROJ-1", "NOPE-1", "NOPE-2"]] {
+            client
+                .bulk_fetch_issues(&keys(wanted), FieldSelection::Standard)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            asked(&server).await,
+            [
+                json!(["PROJ-1", "OLD-1"]),
+                json!(["PROJ-1", "NOPE-1", "NOPE-2"])
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_issues_places_an_issue_error_by_asking_alone() {
+        let server = MockServer::start().await;
+        let error = json!({"id": "10008", "errorMessage": "Try again later"});
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let asked = &body["issueIdsOrKeys"];
+                let moved = issue("10007", "NEW-1");
+                ResponseTemplate::new(200).set_body_json(if *asked == json!(["OLD-1"]) {
+                    json!({"issues": [moved]})
+                } else if *asked == json!(["OLD-2"]) {
+                    json!({"issueErrors": [error]})
+                } else {
+                    json!({"issues": [moved], "issueErrors": [error]})
+                })
+            })
+            .expect(3)
+            .mount(&server)
+            .await;
+        let entries = mock_client(&server.uri())
+            .bulk_fetch_issues(&keys(&["OLD-2", "OLD-1"]), FieldSelection::Standard)
+            .await
+            .unwrap();
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "OLD-2");
+        assert_eq!(failure(&entries[0]), "Try again later (issue ID 10008)");
+        assert_eq!(entries[1].key, "NEW-1");
+    }
+
+    #[tokio::test]
+    async fn bulk_fetch_issues_fails_when_a_key_cannot_be_asked_alone() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [issue("10007", "NEW-1"), issue("10008", "NEW-2")]
+            })))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("no"))
+            .mount(&server)
+            .await;
+        let err = mock_client(&server.uri())
+            .bulk_fetch_issues(&keys(&["OLD-1", "OLD-2"]), FieldSelection::Standard)
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.starts_with("Failed to find the issue that OLD-1 names: ")
+                && message.contains("403"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -1026,6 +1344,38 @@ mod tests {
             assert_eq!(entry.key, "PROJ-1");
             assert_eq!(read_of(entry).expect("read").len(), 1);
         }
+    }
+
+    /// rust-works/jiraiya#655: the changelogs of several moved issues, by
+    /// their old keys.
+    #[tokio::test]
+    async fn bulk_fetch_changelogs_reads_several_moved_issues() {
+        let server = MockServer::start().await;
+        mount_site(&server, MOVED).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/changelog/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issueChangeLogs": [{"issueId": "10008", "changeHistories": [
+                    change("1", json!(1_700_000_100_000_i64), "Review")
+                ]}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let entries = mock_client(&server.uri())
+            .bulk_fetch_changelogs(&keys(&["OLD-2", "OLD-1"]), 50)
+            .await
+            .unwrap();
+
+        let got: Vec<(&str, usize)> = entries
+            .iter()
+            .map(|e| (e.key.as_str(), read_of(e).expect("read").len()))
+            .collect();
+        assert_eq!(got, [("NEW-2", 1), ("NEW-1", 0)]);
+        assert_eq!(
+            bodies(&server, "/rest/api/3/changelog/bulkfetch").await[0]["issueIdsOrKeys"],
+            json!(["10008", "10007"])
+        );
     }
 
     #[tokio::test]
