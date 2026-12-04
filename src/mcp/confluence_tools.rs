@@ -216,11 +216,13 @@ pub struct ConfluenceCreateParams {
     /// Ignored for the `document` path (a document is always JFM).
     #[serde(default)]
     pub format: Option<String>,
-    /// Creates from a body (or a template) holding media whose attachment
-    /// Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as for an attachment in
-    /// the trash), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken
-    /// reference. Without it such a create (and its dry run) is refused.
-    /// Defaults to `false`.
+    /// Creates from a body (or a template) holding media the new content would
+    /// not show: media of a stored file, such as another page's attachment,
+    /// which Confluence keeps by file name alone (a file of that name uploaded
+    /// to the new content then shows), and media whose attachment Confluence
+    /// cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as
+    /// `UNKNOWN_ATTACHMENT`. Without it such a create (and its dry run) is
+    /// refused. Defaults to `false`.
     #[serde(default)]
     pub unlink_media: bool,
     /// When true, validate, make the create's checks against the site (the
@@ -2753,11 +2755,15 @@ impl JiraiyaServer {
                        override frontmatter and a warning is returned when they do. A `document` \
                        whose `instance` names another site is refused when it gives the parent, \
                        and otherwise created with a warning. `content` is the body alone: one \
-                       that opens with frontmatter is refused. A body holding media whose \
-                       attachment Confluence cannot find (read as `id=UNKNOWN_MEDIA_ID`, as \
-                       when the attachment is in the trash), or a template holding such media, \
-                       is refused, dry run included, unless `unlink_media: true`: Confluence \
-                       would store each as `UNKNOWN_ATTACHMENT`, a broken reference. JFM is \
+                       that opens with frontmatter is refused. A body (or template) holding \
+                       media the new page would not show is refused, dry run included, unless \
+                       `unlink_media: true`: media of a stored file, as a read of another page \
+                       holds (`collection=contentId-...`), since a new page has no attachments, \
+                       and media whose attachment Confluence cannot find \
+                       (`id=UNKNOWN_MEDIA_ID`). To keep stored files, create without that \
+                       media and add it with `confluence_write`, which links the attachment \
+                       where it is, or set `unlink_media: true` and then upload files of the \
+                       same names to the new page. JFM is \
                        GitHub-style markdown, NOT Confluence wiki markup — see resource \
                        `jiraiya://specs/jfm`. The `document`/`content` bodies each also accept a \
                        filesystem-path form (`document_path`/`content_path`) the server reads from \
@@ -5071,8 +5077,8 @@ pub(super) fn confluence_create_dry_run_preview(
     )
 }
 
-/// What a tool does with media whose attachment Confluence cannot find, as its
-/// `unlink_media` says.
+/// What a tool does with media that what it sends would lose, as its
+/// `unlink_media` says (see [`check_unknown_media`]).
 pub(super) fn on_unknown_media(unlink: bool) -> OnUnknownMedia {
     if unlink {
         OnUnknownMedia::Unlink
@@ -7052,6 +7058,100 @@ mod tests {
                     let body = posted[0]["body"]["value"].as_str().unwrap();
                     assert!(body.contains("\"id\":\"UNKNOWN_MEDIA_ID\""), "{body}");
                 }
+            }
+        }
+    }
+
+    // ── #581: media of another page's attachments ───────────────────
+
+    /// Creates of a body holding an image of page 111's attachment, as a read
+    /// of that page gives it: as a `document`, as JFM `content` and as ADF
+    /// `content`.
+    fn borrowed_media_creates() -> [ConfluenceCreateParams; 3] {
+        let image = "![](){type=file id=bbb collection=contentId-111}";
+        let adf = r#"{"version":1,"type":"doc","content":[{"type":"mediaSingle","content":[{"type":"media","attrs":{"type":"file","id":"bbb","collection":"contentId-111"}}]}]}"#;
+        let document =
+            format!("---\ntype: confluence\ntitle: Copy\nspace_key: ENG\n---\n\n{image}\n");
+        let content = |body: &str, format: Option<&str>| ConfluenceCreateParams {
+            title: Some("Copy".to_string()),
+            format: format.map(String::from),
+            ..confluence_create_content_params(body)
+        };
+        [
+            confluence_create_doc_params(&document, None),
+            content(image, None),
+            content(adf, Some("adf")),
+        ]
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_create_refuses_another_pages_media_before_any_request() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+        for dry_run in [false, true] {
+            for mut params in borrowed_media_creates() {
+                params.dry_run = dry_run;
+                let err = make_server()
+                    .confluence_create(Parameters(params.into()))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.message.starts_with(
+                        "Refusing to create page \"Copy\": its body holds an image with file ID \
+                         \"bbb\" from content 111, which the new page would not show"
+                    ),
+                    "{}",
+                    err.message
+                );
+                assert!(
+                    err.message
+                        .ends_with("To unlink it anyway, set `unlink_media: true`"),
+                    "{}",
+                    err.message
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_create_sends_another_pages_media_when_asked_and_says_so() {
+        let _lock = env_lock();
+        for dry_run in [false, true] {
+            for mut params in borrowed_media_creates() {
+                let server = wiremock::MockServer::start().await;
+                mount_space_and_page(&server, "54321").await;
+                let _env = EnvGuard::set(&server.uri());
+                params.unlink_media = true;
+                params.dry_run = dry_run;
+                let (result, reported) =
+                    crate::atlassian::warnings::collect(run_confluence_create(&params)).await;
+                let text = result.unwrap();
+                let posted: Vec<serde_json::Value> = server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.method == wiremock::http::Method::POST)
+                    .map(|r| r.body_json().unwrap())
+                    .collect();
+                let warnings = if dry_run {
+                    assert!(posted.is_empty(), "{posted:?}");
+                    assert!(reported.is_empty(), "{reported:?}");
+                    parse_with_warnings(&text).1
+                } else {
+                    assert_eq!(text, "54321");
+                    assert_eq!(posted.len(), 1, "{posted:?}");
+                    let body = posted[0]["body"]["value"].as_str().unwrap();
+                    assert!(body.contains("\"collection\":\"contentId-111\""), "{body}");
+                    reported
+                };
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(
+                    warnings[0].starts_with("Confluence keeps an image with file ID \"bbb\""),
+                    "{warnings:?}"
+                );
             }
         }
     }

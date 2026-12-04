@@ -1,5 +1,5 @@
 //! Guards a write, a create or a comment against media whose attachment
-//! Confluence cannot find.
+//! Confluence cannot find, or could not find once sent.
 //!
 //! When Confluence converts a stored page or comment to ADF and cannot find the
 //! attachment a `media` or `mediaInline` names (it is in the trash, deleted,
@@ -16,11 +16,22 @@
 //! (rust-works/jiraiya#580).
 //! [`check_unknown_media`] refuses such a write or create unless the caller
 //! allows it, and [`check_comment_unknown_media`] such a comment.
+//!
+//! A create has a second kind of media to lose: any that names a stored file,
+//! as a healthy read of another page does with `collection=contentId-…`. The
+//! new page or blog post has no attachments, and Confluence keeps such media
+//! on a create by file name alone, as an attachment of the new content,
+//! whatever the `collection` says, so a read of it gives
+//! [`UNKNOWN_MEDIA_ID`] until a file of that name is uploaded there
+//! (rust-works/jiraiya#581). A write to a page that exists, and a comment on
+//! one, instead keep a link to the file where it is, so only
+//! [`check_unknown_media`] for a create refuses it.
 
 use anyhow::{bail, Result};
 use serde_json::Value;
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
+use crate::atlassian::adf_attr_schema::media_names_a_file;
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 
 /// The `id` Confluence gives a media node whose attachment it cannot find.
@@ -31,7 +42,7 @@ pub const UNKNOWN_MEDIA_ID: &str = "UNKNOWN_MEDIA_ID";
 pub const UNKNOWN_ATTACHMENT: &str = "UNKNOWN_ATTACHMENT";
 
 /// What to do with a body that holds media whose attachment Confluence cannot
-/// find.
+/// find or, for a create, could not find on the new content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnUnknownMedia {
     /// Fail. The string, if any, tells the user how to write it regardless.
@@ -90,6 +101,26 @@ impl BodyWrite {
             Self::TemplateCreate => format!("Remove {it} from the template"),
         }
     }
+
+    /// What to do instead of creating from a body or template that names
+    /// stored files: both ways leave media that show.
+    fn stored_file_remedy(self, words: Words, noun: &str) -> String {
+        let Words {
+            it,
+            in_place,
+            namesake,
+            ..
+        } = words;
+        let source = match self {
+            Self::TemplateCreate => "template",
+            _ => "body",
+        };
+        format!(
+            "Either remove {it} from the {source} and add {it} with a write once the {noun} is \
+             created, which keeps a link to {in_place}, or create the {noun} anyway and then \
+             upload {namesake} to it"
+        )
+    }
 }
 
 /// What sends a comment's body to Confluence.
@@ -104,6 +135,15 @@ pub enum CommentWrite<'a> {
 }
 
 impl CommentWrite<'_> {
+    /// What is refused: "comment on page 12345".
+    fn action(self) -> String {
+        match self {
+            Self::Add(content_type, id) => format!("comment on {content_type} {id}"),
+            Self::Reply(kind, id) => format!("reply to {kind} comment {id}"),
+            Self::Edit(kind, id) => format!("edit {kind} comment {id}"),
+        }
+    }
+
     /// The words of the refusal and the warning for media counted by `words`.
     fn wording(self, words: Words) -> Wording {
         let Words {
@@ -124,24 +164,21 @@ impl CommentWrite<'_> {
             )
         };
         match self {
-            Self::Add(content_type, id) => Wording {
-                action: format!("comment on {content_type} {id}"),
+            Self::Add(content_type, _) => Wording {
                 body: "the comment's body",
                 new: true,
                 warns_before_sending: true,
                 holder: format!("that {content_type}"),
                 remedy: restore(content_type.noun()),
             },
-            Self::Reply(kind, id) => Wording {
-                action: format!("reply to {kind} comment {id}"),
+            Self::Reply(..) => Wording {
                 body: "the reply's body",
                 new: true,
                 warns_before_sending: true,
                 holder: format!("the {unnamed} commented on"),
                 remedy: restore(unnamed),
             },
-            Self::Edit(kind, id) => Wording {
-                action: format!("edit {kind} comment {id}"),
+            Self::Edit(..) => Wording {
                 body: "the new body",
                 new: false,
                 warns_before_sending: true,
@@ -163,6 +200,12 @@ struct Words {
     attachment: &'static str,
     belongs: &'static str,
     broken: &'static str,
+    /// Where the stored file(s) named are: "the file where it is".
+    in_place: &'static str,
+    /// What to upload to show the stored file(s) named.
+    namesake: &'static str,
+    /// That the media do not show.
+    unseen: &'static str,
 }
 
 impl Words {
@@ -175,6 +218,9 @@ impl Words {
                 attachment: "the attachment",
                 belongs: "belongs",
                 broken: "a broken reference",
+                in_place: "the file where it is",
+                namesake: "a file of the same name",
+                unseen: "it does not show",
             }
         } else {
             Self {
@@ -184,6 +230,9 @@ impl Words {
                 attachment: "the attachments",
                 belongs: "belong",
                 broken: "broken references",
+                in_place: "the files where they are",
+                namesake: "files of the same names",
+                unseen: "they do not show",
             }
         }
     }
@@ -192,8 +241,6 @@ impl Words {
 /// The parts of a refusal or a warning that depend on what sends the body.
 #[derive(Debug)]
 struct Wording {
-    /// What is refused: "write page 12345".
-    action: String,
     /// What holds the media: "its body".
     body: &'static str,
     /// Whether the content is new, so that it has no reference of its own to
@@ -227,9 +274,46 @@ impl UnknownMedia {
     }
 }
 
-/// Collects the media of `nodes` that are unresolved, in document order.
-/// `parent` is the type of the node holding them.
-fn collect(nodes: &[AdfNode], parent: &str, out: &mut Vec<UnknownMedia>) {
+/// A media node of a body that names a stored file, which content that is
+/// yet to be created does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredFile {
+    /// What the node shows, with its article: "an image", "an inline file".
+    kind: &'static str,
+    /// The file name Confluence's editor attribute `__fileName` gives, if
+    /// any.
+    name: Option<String>,
+    /// The `id` of the file.
+    id: String,
+    /// The ID of the content the node's `collection` names, if it names one.
+    content: Option<String>,
+}
+
+impl StoredFile {
+    fn describe(&self) -> String {
+        let file = match &self.name {
+            Some(name) => format!("{} named \"{name}\"", self.kind),
+            None => format!("{} with file ID \"{}\"", self.kind, self.id),
+        };
+        match &self.content {
+            Some(content) => format!("{file} from content {content}"),
+            None => file,
+        }
+    }
+}
+
+/// The media of a body that a check is about, each kind in document order.
+#[derive(Debug, Default)]
+struct Media {
+    /// The media Confluence already could not find.
+    unknown: Vec<UnknownMedia>,
+    /// The other media that name a stored file.
+    stored: Vec<StoredFile>,
+}
+
+/// Collects the [`Media`] of `nodes`. `parent` is the type of the node holding
+/// them.
+fn collect(nodes: &[AdfNode], parent: &str, out: &mut Media) {
     for node in nodes {
         let attrs = node.attrs.as_ref();
         let text = |key: &str| attrs.and_then(|a| a.get(key)).and_then(Value::as_str);
@@ -241,11 +325,26 @@ fn collect(nodes: &[AdfNode], parent: &str, out: &mut Vec<UnknownMedia>) {
             ("media", _) => Some("a file"),
             _ => None,
         };
-        if let Some(kind) = kind.filter(|_| text("id") == Some(UNKNOWN_MEDIA_ID)) {
+        if let Some(kind) = kind {
             let name = text("__fileName")
                 .filter(|name| !name.is_empty() && *name != UNKNOWN_ATTACHMENT)
                 .map(ToString::to_string);
-            out.push(UnknownMedia { kind, name });
+            match text("id") {
+                Some(UNKNOWN_MEDIA_ID) => out.unknown.push(UnknownMedia { kind, name }),
+                Some(id) if !id.is_empty() && media_names_a_file(&node.node_type, text("type")) => {
+                    let content = text("collection")
+                        .and_then(|collection| collection.strip_prefix("contentId-"))
+                        .filter(|content| !content.is_empty())
+                        .map(ToString::to_string);
+                    out.stored.push(StoredFile {
+                        kind,
+                        name,
+                        id: id.to_string(),
+                        content,
+                    });
+                }
+                _ => {}
+            }
         }
         if let Some(content) = &node.content {
             collect(content, &node.node_type, out);
@@ -253,11 +352,10 @@ fn collect(nodes: &[AdfNode], parent: &str, out: &mut Vec<UnknownMedia>) {
     }
 }
 
-/// Lists `media` as a phrase: "an image", or "2 media (an image and an
-/// inline file)".
-fn describe(media: &[UnknownMedia]) -> String {
-    let items: Vec<String> = media.iter().map(UnknownMedia::describe).collect();
-    match items.as_slice() {
+/// Lists `items`, one for each of some media, as a phrase: "an image", or
+/// "2 media (an image and an inline file)".
+fn list(items: &[String]) -> String {
+    match items {
         [one] => one.clone(),
         [init @ .., last] => format!("{} media ({} and {last})", items.len(), init.join(", ")),
         [] => String::new(),
@@ -265,20 +363,23 @@ fn describe(media: &[UnknownMedia]) -> String {
 }
 
 /// Checks `body`, which `write` sends to Confluence, for media whose
-/// attachment Confluence cannot find (see the [module docs](self)).
+/// attachment Confluence cannot find and, for a create, media that names any
+/// stored file (see the [module docs](self)).
 ///
 /// `target` names the page or blog post: its ID, or for a create the title it
 /// is to be given.
 ///
-/// Each such node would be stored as `UNKNOWN_ATTACHMENT`, losing the
-/// reference it holds, so the write or create is refused unless `on_unknown`
-/// allows it, in which case a warning naming the media is returned. Needs no
-/// request, so callers run it before any that writes.
+/// Each unknown node would be stored as `UNKNOWN_ATTACHMENT`, losing the
+/// reference it holds, and each stored file of a create by its name alone, on
+/// content that has no such file. So the write or create is refused unless
+/// `on_unknown` allows it, in which case a warning naming the media is
+/// returned for each of the two kinds the body holds. Needs no request, so
+/// callers run it before any that writes.
 ///
-/// A node that still carries Confluence's `__fileName` (as in ADF read raw)
-/// is refused too: Confluence would keep only the name, as an attachment of
-/// the page written or created, which points a reference to another page's
-/// attachment at this one's.
+/// An unknown node that still carries Confluence's `__fileName` (as in ADF
+/// read raw) is refused too: Confluence would keep only the name, as an
+/// attachment of the page written or created, which points a reference to
+/// another page's attachment at this one's.
 pub fn check_unknown_media(
     body: &AdfDocument,
     write: BodyWrite,
@@ -286,21 +387,28 @@ pub fn check_unknown_media(
     target: &str,
     on_unknown: OnUnknownMedia,
 ) -> Result<Vec<String>> {
-    check(body, on_unknown, |words| {
-        let (holder, target) = if write.creates() {
-            ("the new", format!("\"{target}\""))
-        } else {
-            ("this", target.to_string())
-        };
-        Wording {
-            action: format!("{} {content_type} {target}", write.verb()),
-            body: "its body",
-            new: write.creates(),
-            warns_before_sending: write.creates(),
-            holder: format!("{holder} {content_type}"),
-            remedy: write.remedy(words.attachment, words.it, content_type.noun()),
-        }
-    })
+    let media = media_of(body);
+    let (holder, target) = if write.creates() {
+        ("the new", format!("\"{target}\""))
+    } else {
+        ("this", target.to_string())
+    };
+    let action = format!("{} {content_type} {target}", write.verb());
+    let noun = content_type.noun();
+    let mut findings = Vec::new();
+    findings.extend(unknown_finding(&media.unknown, |words| Wording {
+        body: "its body",
+        new: write.creates(),
+        warns_before_sending: write.creates(),
+        holder: format!("{holder} {content_type}"),
+        remedy: write.remedy(words.attachment, words.it, noun),
+    }));
+    // Content that exists keeps a link to a stored file; only new content
+    // cannot.
+    if write.creates() {
+        findings.extend(stored_finding(&media.stored, write, content_type));
+    }
+    resolve(&action, findings, on_unknown)
 }
 
 /// [`check_unknown_media`] for the body of a comment, which `write` sends.
@@ -312,22 +420,39 @@ pub fn check_comment_unknown_media(
     write: CommentWrite<'_>,
     on_unknown: OnUnknownMedia,
 ) -> Result<Vec<String>> {
-    check(body, on_unknown, |words| write.wording(words))
+    let media = media_of(body);
+    let finding = unknown_finding(&media.unknown, |words| write.wording(words));
+    resolve(&write.action(), finding.into_iter().collect(), on_unknown)
 }
 
-/// Refuses `body`, or warns of it as `on_unknown` allows, when it holds media
-/// Confluence cannot find, in the words `wording` gives for their number.
-fn check(
-    body: &AdfDocument,
-    on_unknown: OnUnknownMedia,
-    wording: impl FnOnce(Words) -> Wording,
-) -> Result<Vec<String>> {
-    let mut media = Vec::new();
+/// The [`Media`] of `body`.
+fn media_of(body: &AdfDocument) -> Media {
+    let mut media = Media::default();
     collect(&body.content, &body.doc_type, &mut media);
+    media
+}
+
+/// What a check found in a body, in the words of the refusal and the warning.
+#[derive(Debug)]
+struct Finding {
+    /// How many media it is about.
+    count: usize,
+    /// What the refusal says of them, and what to do instead.
+    refusal: String,
+    /// What is said of them when they are sent regardless.
+    warning: String,
+}
+
+/// What to say of `media`, which Confluence cannot find, in the words
+/// `wording` gives for their number. `None` when there are none.
+fn unknown_finding(
+    media: &[UnknownMedia],
+    wording: impl FnOnce(Words) -> Wording,
+) -> Option<Finding> {
     if media.is_empty() {
-        return Ok(Vec::new());
+        return None;
     }
-    let listed = describe(&media);
+    let listed = list(&media.iter().map(UnknownMedia::describe).collect::<Vec<_>>());
     let words = Words::of(media.len());
     let Words {
         it,
@@ -338,7 +463,6 @@ fn check(
         ..
     } = words;
     let Wording {
-        action,
         body,
         new,
         warns_before_sending,
@@ -353,41 +477,105 @@ fn check(
     } else {
         String::new()
     };
+    // New content has no reference to lose: it would make a broken one.
+    let harm = if new {
+        format!("{broken} that restoring {attachment} would not repair")
+    } else {
+        format!("losing {its}, so restoring {attachment} would no longer bring {it} back")
+    };
+    let refusal = format!(
+        "{body} holds {listed} whose attachment Confluence cannot find (one in the trash, \
+         deleted, or on a page you cannot view), read as `id={UNKNOWN_MEDIA_ID}`. Confluence \
+         would store {it} as `{UNKNOWN_ATTACHMENT}`{by_name}, {harm}. {remedy}"
+    );
+    // A request that may yet fail is warned of in the words of what
+    // Confluence does rather than what was done. New content has no link to
+    // lose.
+    let warning = if warns_before_sending {
+        let outcome = if new {
+            format!("leaving {broken}")
+        } else {
+            format!("unlinking {it} for good")
+        };
+        format!(
+            "Confluence stores {listed} whose attachment it cannot find as \
+             `{UNKNOWN_ATTACHMENT}`{by_name}, {outcome}"
+        )
+    } else {
+        format!(
+            "{listed} whose attachment Confluence cannot find {is} stored as \
+             `{UNKNOWN_ATTACHMENT}`{by_name}, unlinking {it} for good"
+        )
+    };
+    Some(Finding {
+        count: media.len(),
+        refusal,
+        warning,
+    })
+}
+
+/// What to say of the stored files `media` names in the body a create of a
+/// `content_type` sends. `None` when there are none.
+fn stored_finding(
+    media: &[StoredFile],
+    write: BodyWrite,
+    content_type: ConfluenceContentType,
+) -> Option<Finding> {
+    if media.is_empty() {
+        return None;
+    }
+    let listed = list(&media.iter().map(StoredFile::describe).collect::<Vec<_>>());
+    let words = Words::of(media.len());
+    let Words {
+        namesake, unseen, ..
+    } = words;
+    let noun = content_type.noun();
+    // A JFM read gives no file name, so say where one is found.
+    let names = if media
+        .iter()
+        .any(|m| m.name.is_none() && m.content.is_some())
+    {
+        " (listing the attachments of the content named gives the name for a file ID)"
+    } else {
+        ""
+    };
+    let remedy = write.stored_file_remedy(words, noun);
+    Some(Finding {
+        count: media.len(),
+        refusal: format!(
+            "its body holds {listed}, which the new {noun} would not show: it has no \
+             attachments, and Confluence keeps such media on a create by file name alone, as \
+             an attachment of the new {noun}, so a read gives `id={UNKNOWN_MEDIA_ID}`. \
+             {remedy}{names}"
+        ),
+        warning: format!(
+            "Confluence keeps {listed} on the new {noun} by file name alone, as an attachment \
+             it does not have, so {unseen} until {namesake} {is} uploaded to it{names}",
+            is = words.is
+        ),
+    })
+}
+
+/// Refuses `action`, which sends a body, or warns as `on_unknown` allows, when
+/// there are `findings` about the body.
+fn resolve(
+    action: &str,
+    findings: Vec<Finding>,
+    on_unknown: OnUnknownMedia,
+) -> Result<Vec<String>> {
+    if findings.is_empty() {
+        return Ok(Vec::new());
+    }
     match on_unknown {
         OnUnknownMedia::Refuse(hint) => {
+            let it = Words::of(findings.iter().map(|f| f.count).sum()).it;
             let hint = hint
                 .map(|hint| format!(". To unlink {it} anyway, {hint}"))
                 .unwrap_or_default();
-            // New content has no reference to lose: it would make a broken one.
-            let harm = if new {
-                format!("{broken} that restoring {attachment} would not repair")
-            } else {
-                format!("losing {its}, so restoring {attachment} would no longer bring {it} back")
-            };
-            bail!(
-                "Refusing to {action}: {body} holds {listed} whose attachment Confluence cannot \
-                 find (one in the trash, deleted, or on a page you cannot view), read as \
-                 `id={UNKNOWN_MEDIA_ID}`. Confluence would store {it} as \
-                 `{UNKNOWN_ATTACHMENT}`{by_name}, {harm}. {remedy}{hint}"
-            )
+            let refusals: Vec<&str> = findings.iter().map(|f| f.refusal.as_str()).collect();
+            bail!("Refusing to {action}: {}{hint}", refusals.join(". Also, "))
         }
-        // The request may yet fail, so the warning says what Confluence does
-        // rather than what was done. New content has no link to lose.
-        OnUnknownMedia::Unlink if warns_before_sending => {
-            let outcome = if new {
-                format!("leaving {broken}")
-            } else {
-                format!("unlinking {it} for good")
-            };
-            Ok(vec![format!(
-                "Confluence stores {listed} whose attachment it cannot find as \
-                 `{UNKNOWN_ATTACHMENT}`{by_name}, {outcome}"
-            )])
-        }
-        OnUnknownMedia::Unlink => Ok(vec![format!(
-            "{listed} whose attachment Confluence cannot find {is} stored as \
-             `{UNKNOWN_ATTACHMENT}`{by_name}, unlinking {it} for good"
-        )]),
+        OnUnknownMedia::Unlink => Ok(findings.into_iter().map(|f| f.warning).collect()),
     }
 }
 
@@ -854,8 +1042,243 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
+    /// An inline file and an image as a healthy JFM read of page 111 gives
+    /// them: their attachments' file IDs, and the page in `collection`.
+    fn borrowed() -> AdfDocument {
+        body(json!([
+            {"type": "paragraph", "content": [{"type": "mediaInline", "attrs": {
+                "id": "aaa", "collection": "contentId-111"
+            }}]},
+            {"type": "mediaSingle", "content": [{"type": "media", "attrs": {
+                "type": "file", "id": "bbb", "collection": "contentId-111"
+            }}]}
+        ]))
+    }
+
+    fn create(
+        body: &AdfDocument,
+        write: BodyWrite,
+        on_unknown: OnUnknownMedia,
+    ) -> Result<Vec<String>> {
+        check_unknown_media(
+            body,
+            write,
+            ConfluenceContentType::Page,
+            "Copied page",
+            on_unknown,
+        )
+    }
+
+    #[test]
+    fn a_create_refuses_media_of_another_pages_attachments() {
+        let message = create(
+            &borrowed(),
+            BodyWrite::Create,
+            OnUnknownMedia::Refuse(Some("pass --unlink-media")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            message,
+            "Refusing to create page \"Copied page\": its body holds 2 media (an inline file \
+             with file ID \"aaa\" from content 111 and an image with file ID \"bbb\" from \
+             content 111), which the new page would not show: it has no attachments, and \
+             Confluence keeps such media on a create by file name alone, as an attachment of \
+             the new page, so a read gives `id=UNKNOWN_MEDIA_ID`. Either remove them from the \
+             body and add them with a write once the page is created, which keeps a link to \
+             the files where they are, or create the page anyway and then upload files of the \
+             same names to it (listing the attachments of the content named gives the name \
+             for a file ID). To unlink them anyway, pass --unlink-media"
+        );
+    }
+
+    /// Raw ADF gives the file's name, so there is none to look up; a
+    /// collection that names no content breaks on a create all the same.
+    #[test]
+    fn a_create_refuses_a_stored_file_whatever_its_collection() {
+        for collection in ["", "some-name", "contentId-"] {
+            let body = body(json!([{"type": "paragraph", "content": [
+                {"type": "mediaInline", "attrs": {
+                    "id": "aaa", "collection": collection, "__fileName": "note.txt"
+                }}
+            ]}]));
+            let message = create(&body, BodyWrite::Create, OnUnknownMedia::Refuse(None))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.starts_with(
+                    "Refusing to create page \"Copied page\": its body holds an inline file \
+                     named \"note.txt\", which the new page would not show:"
+                ),
+                "{message}"
+            );
+            assert!(
+                message.ends_with(
+                    "Either remove it from the body and add it with a write once the page is \
+                     created, which keeps a link to the file where it is, or create the page \
+                     anyway and then upload a file of the same name to it"
+                ),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_create_refuses_each_form_of_stored_file_media() {
+        let body = body(json!([
+            {"type": "mediaGroup", "content": [
+                {"type": "media", "attrs": {"type": "file", "id": "a", "collection": "contentId-1"}},
+                {"type": "media", "attrs": {"type": "link", "id": "b", "collection": "contentId-1"}}
+            ]},
+            {"type": "paragraph", "content": [
+                {"type": "mediaInline", "attrs": {"type": "image", "id": "c", "collection": ""}}
+            ]}
+        ]));
+        let message = create(&body, BodyWrite::Create, OnUnknownMedia::Refuse(None))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains(
+                "its body holds 3 media (a file with file ID \"a\" from content 1, a file with \
+                 file ID \"b\" from content 1 and an inline file with file ID \"c\")"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_create_of_media_that_names_no_stored_file_passes() {
+        let body = body(json!([
+            {"type": "paragraph", "content": [
+                {"type": "mediaInline", "attrs": {"type": "external", "url": "https://example.com/a"}},
+                {"type": "mediaInline", "attrs": {"id": "", "collection": ""}}
+            ]},
+            {"type": "mediaSingle", "content": [{"type": "media", "attrs": {
+                "type": "external", "url": "https://example.com/a.png", "id": "x"
+            }}]},
+            {"type": "mediaSingle", "content": [{"type": "media"}]}
+        ]));
+        for write in [BodyWrite::Create, BodyWrite::TemplateCreate] {
+            let warnings = create(&body, write, OnUnknownMedia::Refuse(None)).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+    }
+
+    /// Content that exists keeps a link to another page's attachment, so only
+    /// a create is refused.
+    #[test]
+    fn a_write_or_comment_of_another_pages_media_passes() {
+        for write in [BodyWrite::Document, BodyWrite::Publish, BodyWrite::Reanchor] {
+            let warnings = create(&borrowed(), write, OnUnknownMedia::Refuse(None)).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+        for write in [
+            CommentWrite::Add(ConfluenceContentType::Page, "1"),
+            CommentWrite::Reply(CommentKind::Footer, "55"),
+            CommentWrite::Edit(CommentKind::Footer, "55"),
+        ] {
+            let warnings =
+                check_comment_unknown_media(&borrowed(), write, OnUnknownMedia::Refuse(None))
+                    .unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn a_template_create_says_to_remove_stored_files_from_the_template() {
+        let message = create(
+            &borrowed(),
+            BodyWrite::TemplateCreate,
+            OnUnknownMedia::Refuse(None),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.contains(
+                "Either remove them from the template and add them with a write once the page \
+                 is created"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unlinking_on_a_create_warns_that_stored_files_will_not_show() {
+        let one = body(
+            json!([{"type": "mediaSingle", "content": [{"type": "media", "attrs": {
+                "type": "file", "id": "bbb", "collection": "contentId-111",
+                "__fileName": "pic.png"
+            }}]}]),
+        );
+        assert_eq!(
+            create(&one, BodyWrite::Create, OnUnknownMedia::Unlink).unwrap(),
+            [
+                "Confluence keeps an image named \"pic.png\" from content 111 on the new page \
+                 by file name alone, as an attachment it does not have, so it does not show \
+                 until a file of the same name is uploaded to it"
+            ]
+        );
+        assert_eq!(
+            create(&borrowed(), BodyWrite::Create, OnUnknownMedia::Unlink).unwrap(),
+            [
+                "Confluence keeps 2 media (an inline file with file ID \"aaa\" from content \
+                 111 and an image with file ID \"bbb\" from content 111) on the new page by \
+                 file name alone, as an attachment it does not have, so they do not show until \
+                 files of the same names are uploaded to it (listing the attachments of the \
+                 content named gives the name for a file ID)"
+            ]
+        );
+    }
+
+    /// One refusal speaks of both kinds, so the override is not given having
+    /// been told of only one.
+    #[test]
+    fn a_create_refuses_unknown_and_stored_media_together() {
+        let body = body(json!([
+            trashed_image(),
+            {"type": "paragraph", "content": [{"type": "mediaInline", "attrs": {
+                "id": "aaa", "collection": "contentId-111", "__fileName": "note.txt"
+            }}]}
+        ]));
+        let message = create(
+            &body,
+            BodyWrite::Create,
+            OnUnknownMedia::Refuse(Some("pass --unlink-media")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.starts_with(
+                "Refusing to create page \"Copied page\": its body holds an image whose \
+                 attachment Confluence cannot find"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "and added with a write. Also, its body holds an inline file named \
+                 \"note.txt\" from content 111, which the new page would not show"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("To unlink them anyway, pass --unlink-media"),
+            "{message}"
+        );
+        let warnings = create(&body, BodyWrite::Create, OnUnknownMedia::Unlink).unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("Confluence stores an image"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].starts_with("Confluence keeps an inline file"),
+            "{warnings:?}"
+        );
+    }
+
     #[test]
     fn describing_no_media_is_empty() {
-        assert_eq!(describe(&[]), "");
+        assert_eq!(list(&[]), "");
     }
 }
