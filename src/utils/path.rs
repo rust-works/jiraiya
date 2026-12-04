@@ -8,13 +8,14 @@ use crate::utils::terminal;
 
 /// The current user's home directory, as [`dirs::home_dir`] finds it.
 ///
-/// A Windows test build reads a non-empty `HOME` first. On Unix
-/// `dirs::home_dir` already does that, but on Windows it asks the system for
-/// the profile folder, so the tests that point `HOME` at a temporary directory
-/// would otherwise read and write the real `~\.jiraiya`
-/// (rust-works/jiraiya#331).
+/// A Windows debug or test build reads a non-empty `HOME` first; a release
+/// build does not. On Unix `dirs::home_dir` already does that, but on Windows
+/// it asks the system for the profile folder, so a test that points `HOME` at
+/// a temporary directory, for the library or for a binary it spawns, would
+/// otherwise read and write the real `~\.jiraiya` (rust-works/jiraiya#331,
+/// rust-works/jiraiya#604).
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, debug_assertions)))]
     if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
         return Some(PathBuf::from(home));
     }
