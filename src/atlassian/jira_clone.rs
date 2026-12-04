@@ -1588,6 +1588,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_attachment_whose_temporary_file_cannot_be_written_is_reported() {
+        let server = MockServer::start().await;
+        mount_attachment_copy(&server, "PROJ-10").await;
+        // Two of one ID share a temporary file, which is never written twice.
+        let attachments: Vec<CopiedAttachment> = ["one.txt", "two.txt"]
+            .iter()
+            .map(|filename| CopiedAttachment {
+                id: "30".to_string(),
+                filename: (*filename).to_string(),
+                size: 5,
+                content_url: format!("{}/rest/api/3/attachment/content/30", server.uri()),
+            })
+            .collect();
+
+        let (_, failed) =
+            copy_attachments(&client(&server), &attachments, "PROJ-1", "PROJ-10").await;
+
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(
+            failed[0].starts_with("attachment two.txt of PROJ-1 was not copied to PROJ-10: ")
+                && failed[0].contains("Failed to write"),
+            "{failed:?}"
+        );
+        let uploads = requests(&server, "POST", "/rest/api/3/issue/PROJ-10/attachments").await;
+        let upload = String::from_utf8_lossy(&uploads[0].body);
+        assert!(upload.contains("filename=\"one.txt\""), "{upload}");
+        assert!(!upload.contains("two.txt"), "{upload}");
+    }
+
+    #[tokio::test]
     async fn a_dry_run_shows_the_clone_and_creates_nothing() {
         let server = MockServer::start().await;
         mount_original(&server).await;
