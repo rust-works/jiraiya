@@ -291,19 +291,24 @@ mention the title, so jiraiya checks both first:
   restoring it (`confluence blog restore`, MCP `confluence_blog_restore`)
   looks the title up among the blog posts of its own date, and so does
   `--restore-title` (MCP `restore_title: true`) when the version's title
-  differs from the current one. Confluence does not refuse either restore: it
-  leaves two blog posts with one title on a date, a state a create refuses to
-  reach, so jiraiya refuses them first, dry run included, naming the blog
-  post that holds the title. A blog post whose link carries no date is
-  restored without the check, with a warning.
+  differs from the current one. jiraiya refuses either restore first, dry run
+  included, naming the blog post that holds the title. Confluence refuses a
+  restore from the trash onto a taken title with HTTP 409, without naming the
+  title (it has also been seen to accept one), and does not refuse
+  `--restore-title`: it leaves two blog posts with one title on a date, a
+  state a create refuses to reach. A blog post whose link carries no date is
+  restored without the check, with a warning. A 409 to a restore from the
+  trash, of a page or a blog post, is reported with what it usually means.
 
 #### Drafts and Trashed Pages
 
 A draft is updated as a draft: a write never publishes it. Publish it with
 `confluence publish` (`confluence_publish` over MCP), or a draft blog post
 with `confluence blog publish` (`confluence_blog_publish`). A draft has only
-version 1 until it is published, so a change someone else made to a draft
-cannot be detected, and the write replaces it.
+version 1 until it is published, so its version does not show a change someone
+else made to it, and a write made after that change replaces it. A change made
+while a command waits is seen by reading the draft again (see
+[version conflicts](#version-conflicts)).
 
 A trashed or archived page is not written, and the command fails. Confluence
 would answer an update of a trashed page by restoring it and discarding the new
@@ -501,8 +506,19 @@ read again before it can be written a second time. A write that makes none (see
 [Unchanged Writes](#unchanged-writes)) leaves the document current.
 
 The update is also conditional on the version the write was planned against, so
-a change made between the check and the update (while a confirmation prompt or
-the `edit` editor is open, for instance) is rejected too. `confluence comment
+a version published between the check and the update (while a confirmation
+prompt or the `edit` editor is open, for instance) is rejected too. A draft
+stays at version 1 however often it is saved, and publishing it leaves it
+there, so its version shows neither. After a `y`, `write`, `patch` and
+`publish`, and their `blog` forms, read a draft again, and refuse when it has
+been published or its title or body has changed since the question. `edit` and
+`blog edit` do the same after the editor, for the title or body the edit
+replaces. No flag sends the change anyway: look at the draft, and make the
+change again. `publish` also looks its title up again, and a `restore` from the
+trash checks after its `y` that the content is still in the trash and its title
+still free. Confluence offers no update conditional on a draft, so a save
+between that read and the update is still replaced. With `--force`, and over
+MCP, nothing is asked and nothing is read again. `confluence comment
 reanchor` applies the same condition to the page or blog post it read. Without
 a `version` line, and for markdown or ADF input, only this last condition
 applies: the write replaces whatever version is current.

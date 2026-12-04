@@ -1766,7 +1766,10 @@ the page first:
 - A changed space, parent or status, or an unknown frontmatter key, is an error.
   Use `confluence move` to move a page.
 - Drafts stay drafts: `confluence publish` publishes one. Trashed and archived
-  pages are not written.
+  pages are not written. A draft stays at version 1 however often it is saved,
+  so after you agree it is read again, and nothing is written if it has been
+  published, or its title or body changed, since the question. `edit` refuses
+  the same for what you changed, and keeps your document.
 - A document with the page's own title and body is not written, since there is
   nothing to change. The write says `No changes detected` and sends nothing;
   `--allow-unchanged` sends it anyway. Confluence may accept an update without
@@ -2193,7 +2196,9 @@ publishing it could replace newer content (see
 [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)). A
 trashed or archived page is refused too, and so is a draft whose title another
 current or archived page of the space holds, as Confluence would refuse to
-publish it.
+publish it. After you agree, the draft is read again, and nothing is published
+if it was saved with another title or body since the question, or its title
+has been taken (see [version conflicts](specs/jfm.md#version-conflicts)).
 
 `restore` without `--version` restores a trashed page. It returns with its old
 title, body and version number, but not to its old place:
@@ -2240,11 +2245,12 @@ the comment was there keeps its span and restores without a word (see
 [inline comments](specs/jfm.md#inline-comments)).
 
 Each command reads the page first. `--dry-run` says what it would do, and
-`--force` skips the question. After you agree, `restore --version` reads the
-page again, and restores nothing if it was published since the question, if the
-title that `--restore-title` brings back has been taken, or if an inline comment
-or an unpublished change in the editor would now be lost. Run it again to be
-asked about the page as it is (see
+`--force` skips the question. After you agree, a restore from the trash checks
+again that the page is still there and its title free, and `restore --version`
+reads the page again, and restores nothing if it was published since the
+question, if the title that `--restore-title` brings back has been taken, or if
+an inline comment or an unpublished change in the editor would now be lost. Run
+it again to be asked about the page as it is (see
 [version conflicts](specs/jfm.md#version-conflicts)).
 
 ### Blog posts
@@ -2287,11 +2293,13 @@ for a page. `blog publish` and `blog restore` publish a draft blog post and
 restore a trashed one, or an earlier version, as `publish` and `restore` do
 for a page (see [drafts, the trash and old versions](#drafts-the-trash-and-old-versions)).
 Their title checks compare the blog posts of one date: the day of publishing
-for a draft, the post's own date for a restore. Confluence would restore a
-blog post whose title another post of its date has taken since, leaving two;
-`blog restore` refuses it instead. A write, patch or version restore of a blog
-post with [unpublished changes in the editor](#unpublished-changes-in-the-editor)
-is refused as a page's is.
+for a draft, the post's own date for a restore. `blog restore` refuses a post
+whose title another post of its date has taken since: Confluence answers such
+a restore from the trash with a bare HTTP 409, and accepts one that brings the
+title back with `--restore-title`, leaving two. A write, patch or version
+restore of a blog post with
+[unpublished changes in the editor](#unpublished-changes-in-the-editor) is
+refused as a page's is.
 
 The history, compare, comment, label and download commands take `--blog` to
 work on a blog post instead of a page; `attachment list` finds a blog post's

@@ -154,7 +154,7 @@ pub(crate) async fn run_patch(
         if !confirm()? {
             return Ok(());
         }
-        // A comment may have been added, or the draft saved, while the
+        // A comment may have been added, or a draft saved, while the
         // question waited.
         let warnings = recheck_patch(api, &plan, checks_after_asking(checks)).await?;
         print_new_warnings(&warnings, &plan.warnings);

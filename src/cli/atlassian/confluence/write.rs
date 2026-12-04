@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
-use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, WRITE_CLI};
 use crate::atlassian::confluence_links::{body_warnings, LinkWrite};
@@ -225,7 +225,7 @@ impl WriteCommand {
         let confirm = (!self.force).then_some(confirm);
         run_write(
             content_type,
-            &self.id,
+            &current,
             &validated,
             &plan,
             checks,
@@ -333,18 +333,19 @@ struct WriteChecks {
     on_editor_draft: OnEditorDraft,
 }
 
-/// Sends a planned write of the `content_type` `id`, asking `confirm` first
-/// when there is one. What the write could lose is checked again after a yes
-/// (see [`recheck_write`]).
+/// Sends a write of the `content_type` planned on `current`, the content as
+/// read, asking `confirm` first when there is one. What the write could lose is
+/// checked again after a yes (see [`recheck_write`]).
 async fn run_write(
     content_type: ConfluenceContentType,
-    id: &str,
+    current: &ContentItem,
     adf: &ValidatedAdfDocument,
     plan: &PageWritePlan,
     checks: WriteChecks,
     confirm: Option<impl FnOnce() -> Result<bool>>,
     api: &dyn AtlassianApi,
 ) -> Result<()> {
+    let id = current.id.as_str();
     print_write_warnings(&plan.warnings);
     if let Some(confirm) = confirm {
         safe_println!("About to update {id}:");
@@ -353,17 +354,10 @@ async fn run_write(
         if !confirm()? {
             return Ok(());
         }
-        // A comment may have been added, or the draft saved, while the
+        // A comment may have been added, or a draft saved, while the
         // question waited.
-        let warnings = recheck_write(
-            api,
-            id,
-            plan.base_version,
-            adf,
-            checks.on_detach,
-            checks.on_editor_draft,
-        )
-        .await?;
+        let warnings =
+            recheck_write(api, current, adf, checks.on_detach, checks.on_editor_draft).await?;
         print_new_warnings(&warnings, &plan.warnings);
     }
 
@@ -1865,5 +1859,97 @@ mod tests {
             write_commented_while_asking(ConfluenceContentType::Page, |cmd| cmd.force = true).await;
         result.unwrap();
         assert_eq!((listings, updates), (0, 1));
+    }
+
+    /// Writes [`DOCUMENT`] to draft page 12345, asking first and answering
+    /// `y`, with the draft read as `meanwhile` (status, title, body) while it
+    /// asks. Returns the result and the number of updates sent.
+    async fn write_draft_asking(
+        meanwhile: Option<(&str, &str, serde_json::Value)>,
+        force: bool,
+    ) -> (Result<()>, usize) {
+        let server = mock_page("draft", 1).await;
+        let asked = Arc::new(AtomicBool::new(false));
+        if let Some((status, title, body)) = meanwhile {
+            let read =
+                crate::test_support::content_answer("12345", "98765", (status, 1), title, &body);
+            crate::test_support::mount_content_changed_once(
+                &server, "pages", "12345", read, &asked,
+            )
+            .await;
+        }
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        fs::write(&file_path, DOCUMENT.replace("INSTANCE", &server.uri())).unwrap();
+        let mut cmd = command(&file_path);
+        cmd.force = force;
+        let result = cmd
+            .dispatch_asking(
+                ConfluenceContentType::Page,
+                || {
+                    let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                    Ok((client, server.uri()))
+                },
+                || {
+                    asked.store(true, Ordering::SeqCst);
+                    Ok(true)
+                },
+            )
+            .await;
+        (result, crate::test_support::put_bodies(&server).await.len())
+    }
+
+    #[tokio::test]
+    async fn a_draft_page_saved_while_the_prompt_waits_is_not_written_over() {
+        // Issue rust-works/jiraiya#663: a draft stays at version 1.
+        let saved = crate::test_support::paragraph_body("Saved meanwhile.");
+        let empty = serde_json::json!({"version": 1, "type": "doc", "content": []});
+        for (title, body, changed) in [
+            ("Old", saved.clone(), "its body"),
+            ("Newer", empty, "its title (now \"Newer\")"),
+            ("Newer", saved, "its title (now \"Newer\") and its body"),
+        ] {
+            let (result, updates) = write_draft_asking(Some(("draft", title, body)), false).await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "Refusing to write draft page 12345: {changed} changed since the write was \
+                     planned"
+                )),
+                "{message}"
+            );
+            assert_eq!(updates, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_draft_published_while_the_prompt_waits_is_not_written_over() {
+        // Publishing leaves it at version 1.
+        let empty = serde_json::json!({"version": 1, "type": "doc", "content": []});
+        let (result, updates) = write_draft_asking(Some(("current", "Old", empty)), false).await;
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.starts_with(
+                "Refusing to write page 12345: it was a draft when the write was planned, and \
+                 has been published since"
+            ),
+            "{message}"
+        );
+        assert_eq!(updates, 0);
+    }
+
+    #[tokio::test]
+    async fn a_draft_left_alone_while_the_prompt_waits_is_written() {
+        let (result, updates) = write_draft_asking(None, false).await;
+        result.unwrap();
+        assert_eq!(updates, 1);
+    }
+
+    #[tokio::test]
+    async fn a_forced_write_of_a_draft_does_not_read_it_again() {
+        let saved = crate::test_support::paragraph_body("Saved meanwhile.");
+        let (result, updates) = write_draft_asking(Some(("draft", "Old", saved)), true).await;
+        result.unwrap();
+        assert_eq!(updates, 1);
     }
 }

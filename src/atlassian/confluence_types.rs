@@ -1759,6 +1759,9 @@ pub struct PageUpdate {
     /// Why the title was not checked against the space's blog posts, when
     /// the date it is compared within could not be told.
     pub unchecked: Option<String>,
+    /// Whether it restores the content from the trash, rather than publishing
+    /// a draft.
+    pub(crate) from_trash: bool,
     /// The request body.
     pub(crate) request: ConfluenceUpdateRequest,
 }

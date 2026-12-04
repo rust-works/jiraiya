@@ -10,7 +10,7 @@ use crate::atlassian::confluence_api::{ConfluenceApi, RESTORED_PAGE_PLACE, RESTO
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::editor_draft::{check_restore_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_restore_anchors, OnDetach};
-use crate::atlassian::recheck::recheck_restore;
+use crate::atlassian::recheck::{recheck_restore, recheck_trash_restore};
 use crate::cli::atlassian::helpers::{create_client, print_new_warnings, print_write_warnings};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -122,6 +122,12 @@ impl RestoreCommand {
             let is_page = content_type == ConfluenceContentType::Page;
             let note = is_page.then_some(RESTORED_PAGE_PLACE);
             if self.confirm(&what, note, reader, writer)? {
+                // The title may have been taken while the question waited;
+                // with `--force` none was asked.
+                if !self.force {
+                    let warnings = recheck_trash_restore(api, &update).await?;
+                    print_new_warnings(&warnings, update.unchecked.as_slice());
+                }
                 api.send_page_update(&update).await?;
                 safe_writeln!(writer, "Restored {what}.")?;
                 if is_page {
@@ -968,7 +974,8 @@ mod tests {
             "Restore blog post 777 (Launch) from the trash? [y/N] Restored blog post 777 \
              (Launch) from the trash.\n"
         );
-        assert_eq!(gets(&server, "/wiki/api/v2/blogposts/777").await.len(), 1);
+        // Read before the question, and again after the answer.
+        assert_eq!(gets(&server, "/wiki/api/v2/blogposts/777").await.len(), 2);
         let puts = sent(&server, "PUT").await;
         assert_eq!(puts.len(), 1);
         assert_eq!(puts[0]["status"], "current");
@@ -1267,6 +1274,97 @@ mod tests {
             .await;
             result.unwrap();
             assert_eq!(restores, 1);
+        }
+    }
+
+    /// Restores trashed page 12345, or trashed blog post 777, asking first and
+    /// answering `y`, with its title taken while it asks, or, `restored`, with
+    /// the content restored by someone else. Returns the result and the number
+    /// of updates sent.
+    async fn trash_restore_asking(
+        content_type: ConfluenceContentType,
+        restored: bool,
+        force: bool,
+    ) -> (Result<()>, usize) {
+        use crate::test_support::{
+            content_answer, dated_blog_post, mount_content_changed_once, mount_title_taken_once,
+        };
+        let (server, api) = match content_type {
+            ConfluenceContentType::Page => setup("trashed").await,
+            ConfluenceContentType::BlogPost => blog_setup("trashed", serde_json::json!([])).await,
+        };
+        let (id, collection) = match content_type {
+            ConfluenceContentType::Page => ("12345", "pages"),
+            ConfluenceContentType::BlogPost => ("777", "blogposts"),
+        };
+        let asked = Arc::new(AtomicBool::new(false));
+        if restored {
+            let current = content_answer(
+                id,
+                "1",
+                ("current", 5),
+                "Plan",
+                &crate::test_support::paragraph_body("Back."),
+            );
+            mount_content_changed_once(&server, collection, id, current, &asked).await;
+        } else {
+            let title = match content_type {
+                ConfluenceContentType::Page => "Plan",
+                ConfluenceContentType::BlogPost => "Launch",
+            };
+            let holder = dated_blog_post("555", title, "2026/11/29");
+            mount_title_taken_once(&server, collection, "1", holder, &asked).await;
+        }
+        let cmd = RestoreCommand {
+            id: id.to_string(),
+            force,
+            ..command(None)
+        };
+        let mut reader = crate::test_support::Answer::reader("y\n", &asked);
+        let result = cmd
+            .execute_with_io(content_type, &api, &mut reader, &mut Vec::new())
+            .await;
+        (result, sent(&server, "PUT").await.len())
+    }
+
+    #[tokio::test]
+    async fn a_title_taken_while_the_prompt_waits_is_not_restored_onto() {
+        // Issue rust-works/jiraiya#664: the title was only looked up before the question.
+        for (content_type, target) in [
+            (ConfluenceContentType::Page, "Page 12345"),
+            (ConfluenceContentType::BlogPost, "Blog post 777"),
+        ] {
+            let (result, updates) = trash_restore_asking(content_type, false, false).await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "{target} was not restored from the trash: its title"
+                )),
+                "{message}"
+            );
+            assert_eq!(updates, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn content_restored_while_the_prompt_waits_is_not_restored_again() {
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let (result, updates) = trash_restore_asking(content_type, true, false).await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("is current, not in the trash"),
+                "{message}"
+            );
+            assert_eq!(updates, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forced_restore_from_the_trash_checks_once() {
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let (result, updates) = trash_restore_asking(content_type, false, true).await;
+            result.unwrap();
+            assert_eq!(updates, 1);
         }
     }
 }

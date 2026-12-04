@@ -7,7 +7,8 @@ use clap::Parser;
 
 use crate::atlassian::confluence_api::{ConfluenceApi, PUBLISH_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
-use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
+use crate::atlassian::recheck::recheck_publish;
+use crate::cli::atlassian::helpers::{create_client, print_new_warnings, print_write_warnings};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_writeln};
@@ -78,6 +79,12 @@ impl PublishCommand {
             return Ok(());
         }
 
+        // The draft may have been saved, or its title taken, while the
+        // question waited; with `--force` none was asked.
+        if !self.force {
+            let warnings = recheck_publish(api, &update).await?;
+            print_new_warnings(&warnings, update.unchecked.as_slice());
+        }
         api.send_page_update(&update).await?;
         safe_writeln!(writer, "Published {what}.")?;
         Ok(())
@@ -464,5 +471,160 @@ mod tests {
             .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         command(true, false).execute().await.unwrap();
+    }
+
+    /// What happens while the publish's prompt waits.
+    #[derive(Debug, Clone, Copy)]
+    enum Meanwhile {
+        Nothing,
+        BodySaved,
+        TitleSaved,
+        TitleTaken,
+        Published,
+    }
+
+    /// Publishes draft page 12345, or draft blog post 777, asking first and
+    /// answering `y`, with `meanwhile` happening while it asks. `force` asks
+    /// nothing. Returns the result and the numbers of reads of the draft and
+    /// of publishes sent.
+    async fn publish_asking(
+        content_type: ConfluenceContentType,
+        meanwhile: Meanwhile,
+        force: bool,
+    ) -> (Result<()>, usize, usize) {
+        use crate::test_support::{
+            content_answer, dated_blog_post, mount_blog_title_lookup, mount_content_changed_once,
+            mount_space_title_holders, mount_title_taken_once, paragraph_body,
+        };
+        let _now = crate::atlassian::blog_date::fix_now("2026-11-30T12:00:00Z".parse().unwrap());
+        let (id, collection) = match content_type {
+            ConfluenceContentType::Page => ("12345", "pages"),
+            ConfluenceContentType::BlogPost => ("777", "blogposts"),
+        };
+        let server = MockServer::start().await;
+        mount_space_title_holders(&server, "1", serde_json::json!([])).await;
+        mount_blog_title_lookup(&server, "1", serde_json::json!([])).await;
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read = |status: &str, title: &str, text: &str| {
+            content_answer(id, "1", (status, 1), title, &paragraph_body(text))
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/wiki/api/v2/{collection}/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(read(
+                "draft",
+                "Plan",
+                "As asked.",
+            )))
+            .mount(&server)
+            .await;
+        let changed = match meanwhile {
+            Meanwhile::Nothing | Meanwhile::TitleTaken => None,
+            Meanwhile::BodySaved => Some(read("draft", "Plan", "Saved meanwhile.")),
+            Meanwhile::TitleSaved => Some(read("draft", "Plan B", "As asked.")),
+            Meanwhile::Published => Some(read("current", "Plan", "As asked.")),
+        };
+        if let Some(changed) = changed {
+            mount_content_changed_once(&server, collection, id, changed, &asked).await;
+        }
+        if matches!(meanwhile, Meanwhile::TitleTaken) {
+            let holder = dated_blog_post("555", "Plan", "2026/11/30");
+            mount_title_taken_once(&server, collection, "1", holder, &asked).await;
+        }
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let cmd = PublishCommand {
+            id: id.to_string(),
+            force,
+            dry_run: false,
+        };
+        let mut reader = crate::test_support::Answer::reader("y\n", &asked);
+        let result = cmd
+            .execute_with_io(content_type, &api, &mut reader, &mut Vec::new())
+            .await;
+        let reads = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "GET" && r.url.path().ends_with(id))
+            .count();
+        (result, reads, puts(&server).await.len())
+    }
+
+    const TYPES: [ConfluenceContentType; 2] =
+        [ConfluenceContentType::Page, ConfluenceContentType::BlogPost];
+
+    #[tokio::test]
+    async fn a_draft_saved_while_the_prompt_waits_is_not_published_over() {
+        // Issue rust-works/jiraiya#663: the body read before the question was sent.
+        for content_type in TYPES {
+            for (meanwhile, changed) in [
+                (Meanwhile::BodySaved, "its body"),
+                (Meanwhile::TitleSaved, "its title (now \"Plan B\")"),
+            ] {
+                let (result, reads, publishes) =
+                    publish_asking(content_type, meanwhile, false).await;
+                let message = result.unwrap_err().to_string();
+                let noun = content_type.noun();
+                assert!(
+                    message.starts_with(&format!("Refusing to publish {noun} ")),
+                    "{message}"
+                );
+                assert!(
+                    message.contains(&format!(
+                        ": {changed} changed since the publish was planned"
+                    )),
+                    "{message}"
+                );
+                assert_eq!((reads, publishes), (2, 0), "{meanwhile:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_title_taken_while_the_prompt_waits_refuses_the_publish() {
+        for content_type in TYPES {
+            let (result, _, publishes) =
+                publish_asking(content_type, Meanwhile::TitleTaken, false).await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("was not published: its title \"Plan\" is taken"),
+                "{message}"
+            );
+            assert_eq!(publishes, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn content_published_while_the_prompt_waits_is_not_published_again() {
+        for content_type in TYPES {
+            let (result, _, publishes) =
+                publish_asking(content_type, Meanwhile::Published, false).await;
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("is already published"), "{message}");
+            assert_eq!(publishes, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_draft_is_read_again_and_published() {
+        for content_type in TYPES {
+            let (result, reads, publishes) =
+                publish_asking(content_type, Meanwhile::Nothing, false).await;
+            result.unwrap();
+            assert_eq!((reads, publishes), (2, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forced_publish_asks_nothing_and_reads_the_draft_once() {
+        let (result, reads, publishes) =
+            publish_asking(ConfluenceContentType::Page, Meanwhile::BodySaved, true).await;
+        result.unwrap();
+        assert_eq!((reads, publishes), (1, 1));
     }
 }
