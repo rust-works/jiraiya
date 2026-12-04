@@ -100,7 +100,9 @@ pub enum BlogSubcommands {
     /// `content_type: blogpost`) is refused, and so is one with a `parent_id`, as
     /// a blog post has no parent page. A body holding media whose attachment
     /// Confluence cannot find is refused (dry run included) unless
-    /// `--unlink-media` is given.
+    /// `--unlink-media` is given. A published blog post's title is looked up
+    /// among the blog posts of the day, dry runs included; when that day cannot
+    /// be told, it is not, with a warning.
     Create(CreateBlogCommand),
     /// Deletes a blog post (mirrors the `confluence_blog_delete` MCP tool).
     Delete(DeleteBlogCommand),

@@ -488,8 +488,11 @@ impl JiraiyaServer {
                        files of the same names to the new blog post. The body/document also \
                        accept a path form (`content_path`/`document_path`). The blog post is \
                        published unless the document says `status: draft`. A space holds one \
-                       blog post per title a day, so a published blog post's title is looked up among the blog posts \
-                       of the day. Set `dry_run: true` to validate, make the same checks and \
+                       blog post per title a day, so a published blog post's title is looked up among \
+                       the blog posts of the day; when that day cannot be told (the site's time zone cannot be \
+                       read, or it is nearly midnight there), the title is not checked and the \
+                       result carries a warning. Set `dry_run: true` to validate, make the same \
+                       checks and \
                        return the request that would be sent without creating it. \
                        Returns the new blog post's ID. Mirrors `jiraiya confluence blog create`.",
         annotations(

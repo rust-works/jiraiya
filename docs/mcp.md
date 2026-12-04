@@ -1392,7 +1392,7 @@ Some tools also give warnings of their own: a create whose frontmatter an
 argument overrides or that leaves part of a document out, a dry run that could
 not read the site, a `jira_write` that could not read the issue to compare its
 `content`, a page or blog post write or version restore that leaves part of a
-document out, detaches inline comments or whose links Confluence will change, a blog post publish or restore whose title could not be checked, and a
+document out, detaches inline comments or whose links Confluence will change, a blog post create, publish or restore whose title could not be checked, and a
 comment delete that leaves replies behind. A
 result that is a YAML document (the dry-run previews of `confluence_create`,
 `confluence_blog_create`, `confluence_write`, `confluence_blog_write`,
@@ -1420,7 +1420,8 @@ warning: the ID `confluence_create` and `confluence_blog_create` return, the
 `confluence_restore` and `confluence_blog_restore`. `jira_write` lists what a
 document write leaves out under `warnings` after its `changes`, which name the
 description only when it is sent. The conversion warnings above still come in
-their own block after any of these.
+their own block after any of these, and so does the unchecked title of a
+`confluence_blog_create` that is not a dry run.
 
 `jira_write` sends the description only when `content` differs from it in
 content, whatever its form: a JFM document, plain markdown or raw ADF. When

@@ -364,7 +364,8 @@ pub struct JiraTransitionParams {
     /// Optional comment (JFM markdown). Sent in the transition request when
     /// the transition has a screen, so both apply or neither does; otherwise
     /// posted as a separate comment after the transition succeeds (before it
-    /// when restricted).
+    /// when restricted). `""` adds no comment; one that is otherwise blank,
+    /// such as spaces alone, is refused before anything is sent.
     #[serde(default)]
     pub comment: Option<String>,
     /// Restricts the `comment` to a group or project role, on either path.
@@ -2074,7 +2075,9 @@ impl JiraiyaServer {
                        `action = \"list\"` returns comments as YAML; `action = \"add\"` posts the \
                        given `body` (JFM markdown — GitHub-style, see resource \
                        `jiraiya://specs/jfm`). Supply the body as `body` (inline) OR `body_path` \
-                       (a filesystem path the server reads) — not both. With `add`, optional \
+                       (a filesystem path the server reads) — not both. A blank body (no \
+                       content, or only empty paragraphs and whitespace) is refused before anything is sent. \
+                       With `add`, optional \
                        `visibility = {type: \"group\"|\"role\", value: <name>}` (or \
                        `identifier: <group id>` instead of `value`) restricts the new comment to \
                        that group or project role; listed comments carry their `visibility`. \
@@ -2120,6 +2123,8 @@ impl JiraiyaServer {
                        resource `jiraiya://specs/jfm`) and replaces the current comment text; \
                        supply it as `body` (inline) OR `body_path` (a filesystem path the server \
                        reads) — not both. \
+                       A blank body (no content, or only empty \
+                       paragraphs and whitespace) is refused before anything is sent. \
                        Optional \
                        `visibility = {type: \"group\"|\"role\", value: <name>}` (or \
                        `identifier: <group id>` instead of `value`) sets the restriction, and \
