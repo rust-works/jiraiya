@@ -165,8 +165,7 @@ pub const MCP_TOOL_SELECTION_KEYS: [&str; 4] =
     ["read_only", "toolsets", "enabled_tools", "disabled_tools"];
 
 /// The names, folded by [`fold_selection_name`], that are taken to mean a
-/// tool-selection key, with that key. The bare `tool` is also taken to mean
-/// `enabled_tools`, but only where it is written as a key.
+/// tool-selection key, with that key.
 const SELECTION_SPELLINGS: [(&str, &str); 14] = [
     ("readonly", "read_only"),
     ("readonlymode", "read_only"),
@@ -516,35 +515,6 @@ fn dangling_link(path: &Path) -> Option<&Path> {
         .filter(|entry| entry.is_symlink() && !entry.exists())
 }
 
-/// Whether the text of a settings file that does not parse may configure the
-/// MCP tool selection: it mentions a selection key
-/// ([`MCP_TOOL_SELECTION_KEYS`]), a likely misspelling of one
-/// ([`SELECTION_SPELLINGS`]) or a `JIRAIYA_MCP_*` variable, in any case and
-/// however it is quoted. The text is not JSON, so it cannot be searched by key.
-fn may_select_tools(content: &str) -> bool {
-    let folded = fold_selection_name(content);
-    folded.contains("jiraiyamcp")
-        || SELECTION_SPELLINGS.iter().any(|(spelling, _)| {
-            folded.match_indices(spelling).any(|(at, _)| {
-                // The bare word is too common to count anywhere but as a key.
-                *spelling != "tool" || is_key_at(&folded, at, spelling.len())
-            })
-        })
-}
-
-/// Whether the `len` bytes of `text` at `at`, with any plural `s`, are written
-/// as a key: a word of their own, before any closing quote and a colon.
-fn is_key_at(text: &str, at: usize, len: usize) -> bool {
-    let after = &text[at + len..];
-    !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
-        && after
-            .strip_prefix('s')
-            .unwrap_or(after)
-            .trim_start_matches(['"', '\''])
-            .trim_start()
-            .starts_with(':')
-}
-
 /// A tool selection written where the MCP server does not read it
 /// (rust-works/jiraiya#601). The paths name keys, never values.
 #[derive(Debug)]
@@ -688,18 +658,14 @@ fn misplaced_under(path: &str, value: &serde_json::Value, under_mcp: bool) -> Op
 /// tool selection that loading it ignores, which would leave exposed a tool it
 /// was meant to hide (rust-works/jiraiya#601).
 fn refuse_misplaced_selection(content: &str) -> Result<()> {
-    let file = match serde_json::from_str::<serde_json::Value>(content) {
-        Ok(file) => file,
-        // Loading skips an unknown key's value without reading it, so a file
-        // can load and yet not be searchable: a number out of range there.
-        Err(e) if may_select_tools(content) => {
-            return Err(anyhow::Error::msg(describe_parse_error(&e)).context(
-                "settings.json may configure the MCP tool selection, as it names a selection \
-                 key, but cannot be searched for a misplaced one, so the server does not start",
-            ))
-        }
-        Err(_) => return Ok(()),
-    };
+    // Loading skips an unknown key's value without reading it, so a file can
+    // load and yet not parse here: a number out of range there.
+    let file = serde_json::from_str::<serde_json::Value>(content).map_err(|e| {
+        anyhow::Error::msg(describe_parse_error(&e)).context(
+            "settings.json cannot be searched for a misplaced MCP tool selection, so the server \
+             does not start; fix the file, or remove it",
+        )
+    })?;
     match find_misplaced_selection(&file) {
         None => Ok(()),
         Some(Misplaced::Section(path)) => Err(anyhow!(
@@ -713,6 +679,12 @@ fn refuse_misplaced_selection(content: &str) -> Result<()> {
         )),
     }
 }
+
+/// Why the MCP server does not start over a `settings.json` it cannot parse
+/// (rust-works/jiraiya#602).
+const UNPARSABLE_SETTINGS: &str =
+    "settings.json cannot be loaded, so the MCP tool selection it may configure is unknown and \
+     the server does not start; fix the file, or remove it";
 
 /// Why the MCP server does not start over a `settings.json` it cannot read.
 const UNREADABLE_SETTINGS: &str =
@@ -807,7 +779,8 @@ impl Settings {
     /// Loads just the [`mcp`](McpSettings) section, with the same
     /// warn-then-default contract as [`Self::load_or_warn_default`] (issue
     /// #1744): for a setting a running server reads again, such as the
-    /// response cap. The server starts through [`Self::load_mcp_checked`].
+    /// response cap. The server starts through [`Self::load_mcp_checked`],
+    /// which refuses a file this ignores.
     pub fn load_mcp() -> McpSettings {
         Self::load_or_warn_default().mcp
     }
@@ -815,29 +788,25 @@ impl Settings {
     /// Loads the [`mcp`](McpSettings) section for the MCP server, which must
     /// not start with more tools exposed than `settings.json` asks for.
     ///
-    /// A missing file gives the defaults. A file that does not parse also
-    /// does, unless it mentions a tool-selection key
-    /// ([`MCP_TOOL_SELECTION_KEYS`]) or a likely misspelling of one
-    /// (rust-works/jiraiya#441). With those defaults comes why the file was
-    /// ignored. Nothing is logged here, because the server calls this before it
-    /// installs tracing (the log level is in the file): pass the failure to
-    /// [`Self::warn_bootstrap_failure`] afterwards (rust-works/jiraiya#522).
+    /// A missing file gives the defaults. A file that does not parse never
+    /// does, whatever it holds, an empty one included: what it would have
+    /// selected cannot be known (rust-works/jiraiya#602).
     ///
     /// # Errors
     ///
-    /// When what the file selects cannot be known (rust-works/jiraiya#588):
-    /// there is no home directory to find it in; it exists, or may exist, and
-    /// cannot be read; or it is not UTF-8 text. Also when it does not parse and
-    /// may select tools, and when an `env` map sets a `JIRAIYA_MCP_*`
+    /// When what the file selects cannot be known: there is no home directory
+    /// to find it in; it exists, or may exist, and cannot be read; or it is
+    /// not UTF-8 text (rust-works/jiraiya#588); or it does not parse
+    /// (rust-works/jiraiya#602). Also when an `env` map sets a `JIRAIYA_MCP_*`
     /// variable, which the server does not read from the file. Also when the
     /// file loads but holds a tool selection anywhere else than directly in its
     /// `mcp` section, or a miscased `mcp` (rust-works/jiraiya#601).
-    pub fn load_mcp_checked() -> Result<(McpSettings, Option<String>)> {
+    pub fn load_mcp_checked() -> Result<McpSettings> {
         Self::load_mcp_checked_at(Self::get_settings_path())
     }
 
     /// [`Self::load_mcp_checked`] for the settings path `path` resolved to.
-    fn load_mcp_checked_at(path: Result<PathBuf>) -> Result<(McpSettings, Option<String>)> {
+    fn load_mcp_checked_at(path: Result<PathBuf>) -> Result<McpSettings> {
         let path = path.context(
             "settings.json cannot be looked for, so the MCP tool selection it may configure is \
              unknown and the server does not start; set HOME",
@@ -850,12 +819,12 @@ impl Settings {
     /// # Errors
     ///
     /// As for [`Self::load_mcp_checked`], a missing home directory apart.
-    pub fn load_mcp_checked_from(path: &Path) -> Result<(McpSettings, Option<String>)> {
+    pub fn load_mcp_checked_from(path: &Path) -> Result<McpSettings> {
         let Some(content) = read_settings_file(path).context(UNREADABLE_SETTINGS)? else {
-            return Ok((McpSettings::default(), None));
+            return Ok(McpSettings::default());
         };
-        // JSON has no NUL byte. UTF-16 and UTF-32 text does, between the
-        // letters of the key names the search below looks for.
+        // JSON has no NUL byte. UTF-16 and UTF-32 text does, so this says what
+        // is wrong with such a file better than the parser would.
         if content.contains('\0') {
             return Err(anyhow!(
                 "{} contains NUL bytes, so it is not UTF-8 text",
@@ -863,18 +832,10 @@ impl Settings {
             )
             .context(UNREADABLE_SETTINGS));
         }
-        match Self::parse(path, &content) {
-            Ok(settings) => {
-                settings.refuse_mcp_variables_in_env_maps()?;
-                refuse_misplaced_selection(&content)?;
-                Ok((settings.mcp, None))
-            }
-            Err(e) if may_select_tools(&content) => Err(e.context(
-                "settings.json may configure the MCP tool selection, as it names a selection key, \
-                 but cannot be loaded, so the server does not start",
-            )),
-            Err(e) => Ok((McpSettings::default(), Some(format!("{e:#}")))),
-        }
+        let settings = Self::parse(path, &content).context(UNPARSABLE_SETTINGS)?;
+        settings.refuse_mcp_variables_in_env_maps()?;
+        refuse_misplaced_selection(&content)?;
+        Ok(settings.mcp)
     }
 
     /// Refuses a `JIRAIYA_MCP_*` variable set in an `env` map, the base one or
@@ -909,12 +870,6 @@ impl Settings {
              the server does not start; use the mcp {setting} instead, or set the variable in \
              the MCP client's env block"
         ))
-    }
-
-    /// Records a bootstrap settings failure after tracing has been installed.
-    /// Shares deduplication with later settings reads in the same process.
-    pub fn warn_bootstrap_failure(message: &str) {
-        warn_settings_fallback(&LOAD_WARN_DEDUP, message);
     }
 
     /// Loads settings from a specific path.
@@ -1762,19 +1717,6 @@ mod tests {
                 "{contents}: {detail}"
             );
         }
-    }
-
-    #[test]
-    fn warn_bootstrap_failure_reports_the_failure_it_is_handed() {
-        // The bootstrap load in `main` fails before tracing exists, so it hands
-        // its error over afterwards. Repeat suppression is asserted above on a
-        // private dedup: doing it here would race every parallel test whose
-        // successful load resets the process-wide one.
-        let message = "Failed to parse settings file: /bootstrap-test/settings.json";
-        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
-            Settings::warn_bootstrap_failure(message);
-        });
-        assert!(logs.contains("/bootstrap-test/settings.json"), "{logs}");
     }
 
     #[test]
@@ -2679,43 +2621,48 @@ mod tests {
         assert!(settings.mcp.disabled_tools.is_none());
     }
 
-    /// rust-works/jiraiya#441: a settings file that cannot be loaded stops
-    /// the MCP server when it configures the tool selection, and is ignored as
-    /// before otherwise.
+    /// rust-works/jiraiya#602: a file the MCP server cannot load stops it,
+    /// whether or not it configures the tool selection.
     #[test]
-    fn load_mcp_checked_refuses_a_broken_file_that_selects_tools() {
+    fn load_mcp_checked_refuses_a_file_of_the_wrong_shape() {
         let (_tmp, path) = temp_settings_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let (settings, failure) = Settings::load_mcp_checked_from(&path).unwrap();
-        assert!(settings.read_only.is_none());
-        assert_eq!(failure, None);
+        assert!(Settings::load_mcp_checked_from(&path)
+            .unwrap()
+            .read_only
+            .is_none());
 
-        fs::write(&path, r#"{ "mcp": { "read_only": "true" } }"#).unwrap();
-        let err = Settings::load_mcp_checked_from(&path).unwrap_err();
-        assert!(
-            err.to_string()
-                .starts_with("settings.json may configure the MCP tool selection"),
-            "{err:#}"
-        );
-
-        // Any other broken file: the defaults, and why, with nothing logged
-        // yet (rust-works/jiraiya#522).
-        fs::write(&path, r#"{ "mcp": { "log_level": 3 } }"#).unwrap();
-        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
-            let (settings, failure) = Settings::load_mcp_checked_from(&path).unwrap();
-            assert!(settings.log_level.is_none());
-            let failure = failure.unwrap();
-            assert!(
-                failure.contains("settings.json: invalid type at line 1"),
-                "{failure}"
-            );
-        });
-        assert!(logs.is_empty(), "{logs}");
+        for content in [
+            r#"{ "mcp": { "read_only": "true" } }"#,
+            r#"{ "mcp": { "log_level": 3 } }"#,
+            r#"{ "env": "ATLASSIAN_API_TOKEN=sekrit" }"#,
+            r#"["sekrit"]"#,
+        ] {
+            fs::write(&path, content).unwrap();
+            assert_unparsable(&path, content);
+        }
 
         fs::write(&path, r#"{ "mcp": { "read_only": true, "x": 1 } }"#).unwrap();
-        let (settings, _) = Settings::load_mcp_checked_from(&path).unwrap();
+        let settings = Settings::load_mcp_checked_from(&path).unwrap();
         assert_eq!(settings.read_only, Some(true));
         assert_eq!(settings.other.keys().collect::<Vec<_>>(), ["x"]);
+    }
+
+    /// Asserts that the MCP server's loader refuses the file at `path`, which
+    /// holds `content`, as one that does not parse, naming the file and quoting
+    /// nothing in it.
+    fn assert_unparsable(path: &Path, content: &str) {
+        let error = Settings::load_mcp_checked_from(path).unwrap_err();
+        assert_eq!(error.to_string(), UNPARSABLE_SETTINGS, "{content}");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!(
+                "Failed to parse settings file: {}: ",
+                path.display()
+            )) && message.contains("line "),
+            "{content}: {message}"
+        );
+        assert!(!message.contains("sekrit"), "{content}: {message}");
     }
 
     #[test]
@@ -2751,8 +2698,8 @@ mod tests {
 
         // With one, the path is read.
         let (_tmp, path) = temp_settings_path();
-        let (settings, failure) = Settings::load_mcp_checked_at(Ok(path)).unwrap();
-        assert!(settings.read_only.is_none() && failure.is_none());
+        let settings = Settings::load_mcp_checked_at(Ok(path)).unwrap();
+        assert!(settings.read_only.is_none());
     }
 
     /// Asserts that every reader and writer takes the settings file at `path`
@@ -2760,8 +2707,8 @@ mod tests {
     fn assert_missing(path: &Path) {
         assert!(read_settings_file(path).unwrap().is_none(), "{path:?}");
         assert!(Settings::load_from_path(path).unwrap().env.is_empty());
-        let (mcp, failure) = Settings::load_mcp_checked_from(path).unwrap();
-        assert!(mcp.read_only.is_none() && failure.is_none(), "{path:?}");
+        let mcp = Settings::load_mcp_checked_from(path).unwrap();
+        assert!(mcp.read_only.is_none(), "{path:?}");
         assert!(!Settings::remove_env_vars(path, &["ATLASSIAN_API_TOKEN"]).unwrap());
         Settings::ensure_secrets_replaceable(path, None, &["ATLASSIAN_API_TOKEN"], &MapEnv::new())
             .unwrap();
@@ -2973,63 +2920,31 @@ mod tests {
         assert!(!message.contains("sekrit"), "{message}");
     }
 
-    /// rust-works/jiraiya#588: in a file that does not parse, a selection key
-    /// stops the server however it is written; without one, the file is
-    /// ignored as before.
+    /// rust-works/jiraiya#602: a file that does not parse stops the server,
+    /// whether or not it names a selection key; only the CLI's loaders carry on
+    /// without it.
     #[test]
-    fn load_mcp_checked_refuses_a_broken_file_that_may_select_tools() {
+    fn load_mcp_checked_refuses_every_file_that_does_not_parse() {
         let (_tmp, path) = temp_settings_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         for content in [
-            "{'mcp':{'read_only':true}}",
-            "{mcp: {toolsets: []}}",
-            r#"{"mcp":{"readonly":true,}}"#,
-            r#"{"mcp":{"READ-ONLY":true,}}"#,
-            r#"{"mcp":{"read only":true,}}"#,
-            r#"{"mcp":{"toolset":[],}}"#,
-            r#"{"mcp":{"enabledTools":[],}}"#,
-            r#"{"mcp":{"disabled_tools":[],}}"#,
-            r#"{"mcp":{"allowed_tools":[],}}"#,
-            r#"{"mcp":{"allow_tools":[],}}"#,
-            r#"{"mcp":{"denied_tools":[],}}"#,
-            r#"{"mcp":{"deny_tools":[],}}"#,
-            r#"{"mcp":{"blocked_tools":[],}}"#,
-            r#"{"env":{"JIRAIYA_MCP_READ_ONLY":"1",}}"#,
-            r#"{"env":{"JIRAIYA_MCP_TOOLS":"jira_read",}}"#,
-            r#"{"mcp":{"disable_tools":[],}}"#,
-            r#"{"mcp":{"enable_tools":[],}}"#,
-            r#"{"mcp":{"block_tools":[],}}"#,
-            r#"{"mcp":{"tools":["jira_read"],}}"#,
-            r#"{"mcp":{"Tool" : [],}}"#,
-            "{mcp: {tools\n: []}}",
-            "{'mcp':{'tools':[]}}",
-        ] {
-            fs::write(&path, content).unwrap();
-            let err = Settings::load_mcp_checked_from(&path).unwrap_err();
-            assert!(
-                err.to_string()
-                    .starts_with("settings.json may configure the MCP tool selection"),
-                "{content}: {err:#}"
-            );
-        }
-        for content in [
+            // Empty, blank, and cut off before it names anything.
             "",
+            " \n",
+            "{",
             r#"{"mcp":{"read_on"#,
-            r#"{"mcp":{"log_level":"info",}}"#,
+            // A typo in a file that holds only credentials.
             r#"{"env":{"ATLASSIAN_API_TOKEN":"sekrit",}}"#,
-            // `tool` that is no key of its own.
-            r#"{"env":{"JIRAIYA_EDITOR":"/opt/tools/edit","mytools":"x",}}"#,
-            r#"{"profiles":{"tooling":{},}}"#,
+            r#"{"env":{"ATLASSIAN_API_TOKEN":"sekrit"}} x"#,
+            r#"{"mcp":{"log_level":"info",}}"#,
+            // A byte order mark is not JSON either.
+            "\u{feff}{}",
+            // One that selects tools, as before.
+            "{'mcp':{'read_only':true}}",
         ] {
             fs::write(&path, content).unwrap();
-            let (settings, failure) = Settings::load_mcp_checked_from(&path).unwrap();
-            assert!(settings.read_only.is_none(), "{content}");
-            let failure = failure.unwrap();
-            assert!(
-                failure.starts_with("Failed to parse settings file: ")
-                    && !failure.contains("sekrit"),
-                "{content}: {failure}"
-            );
+            assert_unparsable(&path, content);
+            Settings::load_from_path(&path).unwrap_err();
         }
     }
 
@@ -3075,8 +2990,7 @@ mod tests {
             r#"{"env":{"JIRAIYA_MCP_READ_ONLY":" ","JIRAIYA_PROFILE":"x"}}"#,
         )
         .unwrap();
-        let (_, failure) = Settings::load_mcp_checked_from(&path).unwrap();
-        assert_eq!(failure, None);
+        Settings::load_mcp_checked_from(&path).unwrap();
     }
 
     /// rust-works/jiraiya#601: in a file that loads, a tool selection where
@@ -3256,8 +3170,7 @@ mod tests {
             r#"{"profiles":{"p":[]}}"#,
         ] {
             fs::write(&path, content).unwrap();
-            let (_, failure) = Settings::load_mcp_checked_from(&path).unwrap();
-            assert_eq!(failure, None, "{content}");
+            Settings::load_mcp_checked_from(&path).expect(content);
         }
     }
 
@@ -3293,32 +3206,32 @@ mod tests {
             "mcp": { "read_only": true },
         });
         fs::write(&path, content.to_string()).unwrap();
-        let (settings, _) = Settings::load_mcp_checked_from(&path).unwrap();
+        let settings = Settings::load_mcp_checked_from(&path).unwrap();
         assert_eq!(settings.read_only, Some(true));
     }
 
-    /// rust-works/jiraiya#601: a file that loads but cannot be searched, for a
-    /// number out of range under a key loading skips, stops the server only
-    /// when it may select tools.
+    /// rust-works/jiraiya#601 and #602: a file that loads but cannot be
+    /// searched, for a number out of range under a key loading skips, stops the
+    /// server whatever it holds.
     #[test]
     fn load_mcp_checked_fails_closed_when_it_cannot_search_a_file() {
         let (_tmp, path) = temp_settings_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
 
-        fs::write(&path, r#"{"x":1e999,"note":"sekrit"}"#).unwrap();
-        let (_, failure) = Settings::load_mcp_checked_from(&path).unwrap();
-        assert_eq!(failure, None);
-
-        fs::write(&path, r#"{"x":1e999,"mcpp":{"read_only":"sekrit"}}"#).unwrap();
-        Settings::load_from_path(&path).unwrap();
-        let message = format!("{:#}", Settings::load_mcp_checked_from(&path).unwrap_err());
-        assert!(
-            message.starts_with("settings.json may configure the MCP tool selection")
-                && message.contains("cannot be searched")
-                && message.contains("number out of range")
-                && !message.contains("sekrit"),
-            "{message}"
-        );
+        for content in [
+            r#"{"x":1e999,"note":"sekrit"}"#,
+            r#"{"x":1e999,"mcpp":{"read_only":"sekrit"}}"#,
+        ] {
+            fs::write(&path, content).unwrap();
+            Settings::load_from_path(&path).unwrap();
+            let message = format!("{:#}", Settings::load_mcp_checked_from(&path).unwrap_err());
+            assert!(
+                message.starts_with("settings.json cannot be searched for a misplaced")
+                    && message.contains("number out of range")
+                    && !message.contains("sekrit"),
+                "{content}: {message}"
+            );
+        }
     }
 
     #[test]
@@ -3331,9 +3244,8 @@ mod tests {
             r#"{ "mcp": { "log_level": "trace" } }"#,
         )
         .unwrap();
-        let (settings, failure) = Settings::load_mcp_checked().unwrap();
+        let settings = Settings::load_mcp_checked().unwrap();
         assert_eq!(settings.log_level.as_deref(), Some("trace"));
-        assert_eq!(failure, None);
     }
 
     #[test]

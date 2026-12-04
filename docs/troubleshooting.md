@@ -54,7 +54,8 @@ If you believe they are already set:
   A profile that does not exist is reported as `unknown profile`, with the
   ones that do.
 - **`settings.json` does not parse.** A warning says
-  `Failed to parse settings file`, and the whole file is ignored.
+  `Failed to parse settings file`, and the whole file is ignored. The MCP
+  server does not start over such a file.
 - **Something else started the program.** An MCP client or a scheduled job may
   not have the variables your shell exports. See [MCP](#mcp-server).
 
@@ -296,6 +297,10 @@ If requests time out on a slow connection, raise
   configuration. Restart the client after changing its environment.
 - **A secret command does not run.** A client may start the server with a short
   `PATH`; give the helper's absolute path.
+- **The server exits with `settings.json cannot be loaded`.** The file does
+  not parse: any mistake in it, or an empty file, stops the server. Correct it
+  at the line and column the error gives, or remove the file. See [A settings
+  file that cannot be loaded](mcp.md#a-settings-file-that-cannot-be-loaded).
 - **The server exits with `unexpected argument`.** `jiraiya-mcp` accepts only
   `--help` and `--version`. Remove any `args` from the client configuration
   and pass settings through its `env` block, for example `JIRAIYA_PROFILE`

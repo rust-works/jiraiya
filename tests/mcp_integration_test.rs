@@ -3146,16 +3146,18 @@ async fn run_mcp_with_settings(
     env: &[(&str, &str)],
     calls: &[(&str, serde_json::Value)],
 ) -> Result<(Vec<serde_json::Value>, String)> {
-    run_mcp(Some(settings), env, calls).await
+    run_mcp(Some(settings), None, env, calls).await
 }
 
 /// Runs the `jiraiya-mcp` binary with `settings`, if any, as the
 /// `settings.json` under a temporary `HOME` and `env` added to its
 /// environment, calls each of `calls` (a tool name and its arguments), and
-/// returns their results in order and everything it wrote to stderr. Every
-/// stdout line must be a JSON-RPC frame.
+/// returns their results in order and everything it wrote to stderr. With
+/// `later`, the `settings.json` is replaced by it once the server has started,
+/// before the first call. Every stdout line must be a JSON-RPC frame.
 async fn run_mcp(
     settings: Option<&str>,
+    later: Option<&str>,
     env: &[(&str, &str)],
     calls: &[(&str, serde_json::Value)],
 ) -> Result<(Vec<serde_json::Value>, String)> {
@@ -3181,12 +3183,20 @@ async fn run_mcp(
     let stderr = child.stderr.take().expect("stderr pipe");
 
     let exchange = async {
-        let mut messages = vec![
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-                "protocolVersion": "2025-06-18", "capabilities": {},
-                "clientInfo": {"name": "settings-test", "version": "0.0.0"}}}),
-            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        ];
+        let initialize = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "settings-test", "version": "0.0.0"}}});
+        stdin
+            .write_all(format!("{initialize}\n").as_bytes())
+            .await?;
+        if let Some(later) = later {
+            // The server answers only once it has read the file at start-up.
+            let line = stdout.next_line().await?.expect("initialize response");
+            assert_eq!(json_rpc_frame_id(&line), Some(1), "{line}");
+            std::fs::write(home.path().join(".jiraiya/settings.json"), later)?;
+        }
+        let mut messages =
+            vec![serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})];
         // The calls' ids start at 2.
         messages.extend((2..).zip(calls).map(|(id, (name, arguments))| {
             serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
@@ -3225,12 +3235,13 @@ async fn run_mcp(
     .await?
 }
 
-/// rust-works/jiraiya#522: the server reports a `settings.json` it ignores,
-/// once, on stderr and in `atlassian_auth_status`, without quoting the file.
+/// rust-works/jiraiya#522: a running server reports a `settings.json` that
+/// breaks under it, once, on stderr and in `atlassian_auth_status`, without
+/// quoting the file.
 // Not in a Windows release build, which does not read the planted `HOME`.
 #[cfg(any(unix, debug_assertions))]
 #[tokio::test]
-async fn mcp_binary_warns_about_a_malformed_settings_file() -> Result<()> {
+async fn mcp_binary_warns_when_the_settings_file_breaks() -> Result<()> {
     use std::path::MAIN_SEPARATOR as SEPARATOR;
 
     let named = format!("{SEPARATOR}.jiraiya{SEPARATOR}settings.json: ");
@@ -3245,7 +3256,7 @@ async fn mcp_binary_warns_about_a_malformed_settings_file() -> Result<()> {
         ),
     ] {
         let calls = [("atlassian_auth_status", serde_json::json!({}))];
-        let (results, stderr) = run_mcp_with_settings(settings, &[], &calls).await?;
+        let (results, stderr) = run_mcp(Some("{}"), Some(settings), &[], &calls).await?;
         assert_eq!(
             stderr.matches("Failed to parse settings file: ").count(),
             1,
@@ -3293,7 +3304,8 @@ async fn mcp_binary_is_silent_about_a_valid_settings_file() -> Result<()> {
 }
 
 /// rust-works/jiraiya#522: a call that fails for want of something an ignored
-/// `settings.json` may hold says that the file is ignored.
+/// `settings.json`, here one broken since the server started, may hold says
+/// that the file is ignored.
 // Not in a Windows release build, which does not read the planted `HOME`.
 #[cfg(any(unix, debug_assertions))]
 #[tokio::test]
@@ -3319,7 +3331,8 @@ async fn mcp_binary_errors_say_that_the_settings_file_is_ignored() -> Result<()>
         ),
     ] {
         let calls = [("jira_read", arguments)];
-        let (results, stderr) = run_mcp_with_settings(settings, env, &calls).await?;
+        let before = r#"{ "profiles": { "work": { "env": {} } } }"#;
+        let (results, stderr) = run_mcp(Some(before), Some(settings), env, &calls).await?;
         let text = results[0]["content"][0]["text"].as_str().unwrap();
         assert_eq!(results[0]["isError"], true, "{text}");
         assert!(
@@ -3336,41 +3349,67 @@ async fn mcp_binary_errors_say_that_the_settings_file_is_ignored() -> Result<()>
     Ok(())
 }
 
-/// rust-works/jiraiya#441 and #522: a broken file that configures the tool
-/// selection still stops the server, and the error does not quote it.
+/// rust-works/jiraiya#602: a `settings.json` that does not parse stops the
+/// server, whether or not it names a tool selection, and the error does not
+/// quote it (rust-works/jiraiya#522).
 // Not in a Windows release build, which does not read the planted `HOME`.
 #[cfg(any(unix, debug_assertions))]
 #[tokio::test]
-async fn mcp_binary_refuses_a_broken_selection_without_quoting_it() -> Result<()> {
+async fn mcp_binary_refuses_a_settings_file_it_cannot_parse() -> Result<()> {
     use std::process::Stdio;
     use tokio::process::Command;
 
-    let home = tempfile::tempdir()?;
-    std::fs::create_dir_all(home.path().join(".jiraiya"))?;
-    std::fs::write(
-        home.path().join(".jiraiya/settings.json"),
-        r#"{ "mcp": { "read_only": "sekrit" } }"#,
-    )?;
-    let child = Command::from(common::binary(env!("CARGO_BIN_EXE_jiraiya-mcp")))
-        .env("HOME", home.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let output = tokio::time::timeout(common::deadline(), child.wait_with_output()).await??;
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("Error: settings.json may configure the MCP tool selection")
-            && stderr.contains("invalid type at line 1 column"),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains("sekrit") && !stderr.contains("falling back to default settings"),
-        "{stderr}"
-    );
-    assert!(output.stdout.is_empty());
+    let unloadable = "Error: settings.json cannot be loaded, so the MCP tool selection";
+    for (settings, error, detail) in [
+        (
+            "",
+            unloadable,
+            "EOF while parsing a value at line 1 column 0",
+        ),
+        (
+            r#"{"mcp":{"read_on"#,
+            unloadable,
+            "EOF while parsing a string at line 1 column",
+        ),
+        (
+            r#"{"env":{"ATLASSIAN_API_TOKEN":"sekrit",}}"#,
+            unloadable,
+            "trailing comma at line 1 column",
+        ),
+        (
+            r#"{ "mcp": { "read_only": "sekrit" } }"#,
+            unloadable,
+            "invalid type at line 1 column",
+        ),
+        (
+            r#"{"x":1e999,"env":{"K":"sekrit"}}"#,
+            "Error: settings.json cannot be searched for a misplaced MCP tool selection",
+            "number out of range at line 1 column",
+        ),
+    ] {
+        let home = tempfile::tempdir()?;
+        std::fs::create_dir_all(home.path().join(".jiraiya"))?;
+        std::fs::write(home.path().join(".jiraiya/settings.json"), settings)?;
+        let child = Command::from(common::binary(env!("CARGO_BIN_EXE_jiraiya-mcp")))
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let output = tokio::time::timeout(common::deadline(), child.wait_with_output()).await??;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{settings}: {stderr}");
+        assert!(
+            stderr.contains(error) && stderr.contains(detail),
+            "{settings}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("sekrit") && !stderr.contains("falling back to default settings"),
+            "{settings}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{settings}");
+    }
     Ok(())
 }
 
@@ -3579,7 +3618,7 @@ async fn mcp_binary_refuses_a_misplaced_selection() -> Result<()> {
 #[tokio::test]
 async fn mcp_binary_takes_a_missing_settings_file_as_the_defaults() -> Result<()> {
     let calls = [("atlassian_auth_status", serde_json::json!({}))];
-    let (results, stderr) = run_mcp(None, &[], &calls).await?;
+    let (results, stderr) = run_mcp(None, None, &[], &calls).await?;
     assert!(!stderr.contains("settings"), "{stderr}");
     let status = results[0]["content"][0]["text"].as_str().unwrap();
     assert!(

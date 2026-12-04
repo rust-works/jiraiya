@@ -14,8 +14,9 @@ names the file and what is wrong (for a parse error, the kind of mistake and
 its line and column), never the file's contents. `auth login` and `auth logout`
 fail instead of changing a file they cannot read.
 
-The MCP server is stricter: it does not start over a file that may restrict its
-tools and cannot be loaded. See [A settings file that cannot be
+The MCP server is stricter: it does not start over a file that cannot be read
+or parsed, even an empty one or one that holds only credentials, since the file
+may restrict its tools. See [A settings file that cannot be
 loaded](mcp.md#a-settings-file-that-cannot-be-loaded).
 
 ```json
