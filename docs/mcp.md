@@ -357,7 +357,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 
 | Tool                   | Purpose                                                                                                                                                                                                                                                        |
 |------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `jira_read`            | Fetch an issue as JFM or ADF. `fields` (IDs or names) or `all_fields` add custom and other fields. The assignee, the reporter and user-valued fields come with their account IDs.                                                                              |
+| `jira_read`            | Fetch an issue as JFM or ADF, or one `section` of its description. `fields` (IDs or names) or `all_fields` add custom and other fields. The assignee, the reporter and user-valued fields come with their account IDs.                                         |
 | `jira_read_to_file`    | `jira_read` into a local file (`output_file`, with `overwrite`); returns a summary. See [`*_to_file` tools](#_to_file-tools).                                                                                                                                  |
 | `jira_read_many`       | Fetch several issues by key or ID in one call (Jira Cloud's bulk read): `{key, content}` each, `content` as `jira_read` returns it, or `{key, error}` for a key not found or not visible. Takes `jira_read`'s `format`, `fields` and `all_fields`.             |
 | `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both, or a saved filter's `filter_id` on its own. `has_more` says the limit cut the results. `fields` adds fields to each issue; `count: true` returns a count.     |
@@ -902,6 +902,23 @@ written through. Reading the same document again into the same file therefore
 needs `overwrite: true`. The server's own standard streams (`/dev/stdout` and
 the like) are refused, since its output carries the protocol.
 
+### Section reads
+
+`jira_read`, `confluence_read`, `confluence_blog_read` and their `*_to_file`
+siblings take `section` (with `level` and `occurrence`) to return only the
+section under a heading: the one a [`*_patch` tool](#section-edits-_patch-tools)
+names with the same parameters. A client that wants to change one section need
+not read the whole body. `section` cannot be combined with `rendered` or
+`format: "adf"`, nor with `fields` or `all_fields` on `jira_read`; `version`
+works with it. The answer is returned whole.
+
+The result is a JFM document marked as one section
+(`type: confluence-section` or `jira-section`). Every tool that takes a whole
+body refuses it, so it cannot be written over the rest of the page. A `*_patch`
+tool of the same heading takes it back, edited, as `content`; its `version`
+then defaults to the one read. See
+[section reads](specs/jfm.md#section-reads).
+
 ### Section edits (`*_patch` tools)
 
 `confluence_patch`, `confluence_blog_patch` and `jira_patch` change one part of
@@ -910,7 +927,8 @@ through the conversation. The tool reads the current ADF, makes the edit there,
 and writes it back, so everything outside the edited part keeps its exact ADF:
 inline-comment highlights, macros, `localId`s, and nodes JFM cannot spell.
 
-- `section` and `content` replace the body of the section under a heading. The
+- `section` and `content` replace the body of the section under a heading.
+  `content` may be a [section read](#section-reads) of it. The
   heading is kept, so links to its anchor still work. `append: true` adds
   `content` at the end of the section, after any subsections. Either way, a
   copy of the heading at the top of `content` is dropped, and empty `content`

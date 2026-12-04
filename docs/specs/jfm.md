@@ -1197,7 +1197,74 @@ below). To write Markdown that starts with a horizontal rule, use `***`.
 
 The content of a section edit (below) takes Markdown alone too, but refuses a
 whole document rather than drop its frontmatter, since a document is a whole
-body, not a section's.
+body, not a section's. The one document it takes is a
+[section read](#section-reads).
+
+### Section Reads
+
+`confluence read --section`, `confluence blog read --section` and
+`jira read --section` (the `section` parameter of `confluence_read`,
+`confluence_blog_read`, `jira_read` and their `*_to_file` tools) output one
+[section](#section-edits) of a body: its heading and its body, which are the
+blocks a section replace of the same heading keeps and replaces. The heading is
+named, and picked by level or occurrence, as for a section edit, and a missing
+or ambiguous one is refused in the same words. Only JFM is output, since the
+ADF of a section would be a whole document to a write. A Jira section is one of
+the description, read from Jira Cloud.
+
+```text
+---
+type: confluence-section
+instance: https://myorg.atlassian.net
+page_id: '12345'
+version: 7
+section: '## Install'
+---
+
+<!-- jiraiya:section-only: one section, not the whole body. ... -->
+
+## Install
+
+Run the installer.
+```
+
+| Field          | Meaning                                                                                                     |
+|----------------|-------------------------------------------------------------------------------------------------------------|
+| `type`         | `confluence-section` (a page or blog post) or `jira-section`.                                               |
+| `content_type` | `blogpost` for a blog post; omitted for a page.                                                             |
+| `instance`     | The site read from.                                                                                         |
+| `page_id`      | The page or blog post ID.                                                                                   |
+| `key`          | The issue key.                                                                                              |
+| `version`      | The version of the page or blog post read. Jira issues have none.                                           |
+| `section`      | The heading, as `--section` (`section`) takes it.                                                           |
+| `occurrence`   | Which of the headings `section` matches this is, for `--occurrence` (`occurrence`); only when more than one. |
+
+A section read is not the document, and writing it as one would delete the rest.
+So everything that takes a whole body (a write, create, comment, description or
+conversion) refuses it: input whose frontmatter has `type: confluence-section`
+or `type: jira-section`, or which has a line starting
+`<!-- jiraiya:section-only` outside its code blocks. A line of a page's own
+text that starts so is escaped when read. Markdown from which both marks have
+been removed cannot be told from a body, and a write of it replaces everything
+with that section.
+
+A [section edit](#section-edits) takes a section read back as its new content.
+The frontmatter and the marker line are dropped, as is the heading, which the
+edit keeps. With the frontmatter, the edit is also held to the read:
+
+- It is refused for another page, blog post, issue or site than the one read.
+- A replace is refused unless the content still starts with the heading of the
+  section being replaced, so a renamed heading, or a read of another section,
+  is not added below it.
+- An append is refused, since it would repeat the section.
+- A Confluence edit is refused, as a version conflict, unless the page is still
+  at `version`. After one edit of a page, read its other sections again, or
+  give the version to edit with `--version` (`version`), which takes the place
+  of the document's. A Jira description has no version: the edit replaces the
+  section as it is then.
+
+To use the markdown of a section somewhere else, remove the frontmatter and the
+marker line.
 
 ### Section Edits
 
@@ -1242,8 +1309,9 @@ on it stays attached, highlighting the new words. A match replaced with nothing
 removes a text node left empty. Text replaced in a heading renames the heading,
 which changes its anchor, so the edit warns of it.
 
-The new content of a replace or append is Markdown without frontmatter, or an
-ADF document whose blocks are the content. A copy of the section's heading at
+The new content of a replace or append is Markdown without frontmatter, a
+[section read](#section-reads), or an ADF document whose blocks are the
+content. A copy of the section's heading at
 its top is dropped, and content that is then empty is refused rather than taken
 as a wish to delete the section's body. It is converted alone, which loses
 nothing: JFM has no reference-style links or footnotes that would need the rest
