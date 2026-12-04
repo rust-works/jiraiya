@@ -877,6 +877,22 @@ mod tests {
     }
 
     #[test]
+    fn a_link_confluence_drops_from_a_media_group_is_reported() {
+        // Issue #738: the write succeeds, and the link is gone.
+        let adf = r#"{"version":1,"type":"doc","content":[{"type":"mediaGroup","content":[
+            {"type":"media","attrs":{"type":"file","id":"f-1","collection":"c"},
+             "marks":[{"type":"link","attrs":{"href":"https://example.com"}}]}]}]}"#;
+        let written = PageContent::from_adf_json(adf).unwrap();
+        let plan = plan(&written, OnMismatch::Refuse(None)).unwrap();
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(
+            plan.warnings[0].contains("keeps no link on media in a `mediaGroup`"),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
     fn a_link_title_is_reported_as_discarded() {
         // Issue #88: Confluence drops link titles, and the write said nothing.
         let titled = content(
