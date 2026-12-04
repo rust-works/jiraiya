@@ -31,9 +31,10 @@
 //!   strikethrough and starts another, so that two can touch (`~~a~~~~b~~`).
 //!
 //! Delimiters that pair with nothing are text, as in CommonMark.  Where they
-//! look meant as formatting, as in `**Note: **`, a conversion warning says so, of the
-//! first such place in each stretch of text ([`meant_as_formatting`],
-//! rust-works/jiraiya#564).
+//! look meant as formatting, as in `**Note: **` or `*Note: *text`, a conversion
+//! warning says so, of the first such place in each stretch of text
+//! ([`meant_as_formatting`], rust-works/jiraiya#564; [`meant_as_italic`],
+//! rust-works/jiraiya#605).
 
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -530,6 +531,92 @@ fn meant_as_formatting<'a>(text: &str, runs: &'a [Judged<'a>]) -> Option<Meant<'
     })
 }
 
+/// Punctuation that ends a phrase.  Formatting that ends in it, a space after
+/// it or not, was likely meant to close there.
+const ENDS_PHRASE: &str = ".:!?)\"”’»。：！？）";
+
+/// The first two single `*`, or `_`, left as text where they look meant as
+/// italic, as in `*Note: *text`, `*Note:*text` and `a * note* b`, and in what
+/// earlier versions wrote for italic ending in a space, `*b *a`.
+///
+/// Single asterisks and underscores are common in ordinary text, as globs,
+/// pointers, footnote marks and names, so it takes two: one that looks to open
+/// italic, with a space, a bracket, a quote or a letter beyond ASCII (or
+/// nothing) before it and the start of a word after it, and a later one that
+/// looks meant to close it but cannot:
+///
+/// - after a space and before a word, where the text ahead of the space ends a
+///   phrase or, for `*`, a word other than `and` and `or`, which join names
+///   such as `*args and *kwargs`;
+/// - after a space at the end of the text, as above, or between spaces where
+///   the text ahead ends a phrase; or
+/// - between punctuation that ends a phrase, other than `.`, and a word.
+///
+/// Or the opening one has a space just inside it and a word beyond that, and
+/// the closing one ends a word or a phrase.  A run that touches a `/` is part
+/// of a path, and a `_` inside a word is part of a name.
+fn meant_as_italic<'a>(text: &str, runs: &'a [Judged<'a>]) -> Option<Meant<'a>> {
+    // The latest run of `*` and of `_` that looks to open italic, and the
+    // latest with a space just inside it.
+    let mut opening: [Option<&Judged>; 2] = [None; 2];
+    let mut spaced: [Option<&Judged>; 2] = [None; 2];
+    let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    let word = |c: char| char_flank(c) == Flank::Other;
+    let starts_word = |c: char| word(c) || "([\"'“‘«`".contains(c);
+    for judged in runs {
+        let DelimiterRun { ch, start, end, .. } = *judged.run;
+        if ch == b'~' || end - start != 1 || judged.left == 0 {
+            continue;
+        }
+        let (head, tail) = (&text[..start], &text[end..]);
+        let before = head.chars().next_back();
+        let after = tail.chars().next();
+        if before == Some('/')
+            || after == Some('/')
+            || (ch == b'_' && before.is_some_and(word) && after.is_some_and(word))
+        {
+            continue;
+        }
+        let kind = delimiter_index(ch);
+        let closes = if space(before) {
+            let ahead = head.trim_end();
+            let phrase = ahead.ends_with(|c| ENDS_PHRASE.contains(c));
+            let last = ahead.rsplit(char::is_whitespace).next().unwrap_or_default();
+            let named = ch == b'*' && ahead.ends_with(word) && !matches!(last, "and" | "or");
+            match after {
+                None => phrase || named,
+                Some(c) if c.is_whitespace() => phrase,
+                Some(c) => starts_word(c) && (phrase || named),
+            }
+        } else {
+            before.is_some_and(|c| c != '.' && ENDS_PHRASE.contains(c)) && after.is_some_and(word)
+        };
+        let closes_spaced = before.is_some_and(|c| word(c) || ENDS_PHRASE.contains(c))
+            && after.is_none_or(|c| c.is_whitespace() || ".,;:!?)".contains(c));
+        let first = opening[kind]
+            .filter(|_| closes)
+            .or_else(|| spaced[kind].filter(|_| closes_spaced));
+        if let Some(first) = first {
+            return Some(Meant {
+                first,
+                last: Some(judged),
+                meeting: false,
+            });
+        }
+        let may_open = before.is_none_or(|c| {
+            c.is_whitespace() || "([{\"'“‘«".contains(c) || (!c.is_ascii() && word(c))
+        });
+        if may_open && after.is_some_and(starts_word) {
+            opening[kind] = Some(judged);
+        }
+        let inside = tail.strip_prefix(' ').and_then(|rest| rest.chars().next());
+        if space(before) && inside.is_some_and(char::is_alphabetic) {
+            spaced[kind] = Some(judged);
+        }
+    }
+    None
+}
+
 /// The warning for the delimiters `meant` as formatting, quoting the text
 /// around its runs.
 fn literal_run_warning(text: &str, meant: &Meant) -> String {
@@ -834,7 +921,8 @@ pub(super) fn resolve_emphasis(
         judged[pair.opener].doubled = true;
         judged[pair.closer].doubled = true;
     }
-    if let Some(meant) = meant_as_formatting(text, &judged) {
+    let meant = meant_as_formatting(text, &judged).or_else(|| meant_as_italic(text, &judged));
+    if let Some(meant) = meant {
         warnings::report(literal_run_warning(text, &meant));
     }
 
@@ -1481,6 +1569,99 @@ mod tests {
             "x_**a** and _y",
         ] {
             assert_eq!(warned(md), Vec::<String>::new(), "{md}");
+        }
+    }
+
+    /// Single delimiters left as text which look meant as italic
+    /// (rust-works/jiraiya#605), among them what earlier versions wrote for
+    /// italic ending or starting in a space.
+    #[test]
+    fn single_delimiters_which_look_meant_as_italic_warn() {
+        for (md, named) in [
+            ("*Note: *text", "*"),
+            ("*b *a", "*"),
+            ("some *very *important words", "*"),
+            ("*Note:*text", "*"),
+            ("*Done!*Next", "*"),
+            ("*(aside)*then", "*"),
+            ("*注意：*内容", "*"),
+            ("请*注意：*内容", "*"),
+            ("*Note: *", "*"),
+            ("*Note *", "*"),
+            ("*Note: * text", "*"),
+            ("a * note* b", "*"),
+            ("see * the docs*.", "*"),
+            ("(*see: *below)", "*"),
+            ("*see *[docs](https://example.com)", "*"),
+            ("_Note: _text", "_"),
+            ("_Note:_text", "_"),
+            ("a _ note_ b", "_"),
+            // Inside bold, too.
+            ("**a _Note: _text here**", "_"),
+        ] {
+            let warned = warned(md);
+            let start = format!("Left `{named}` as text in `");
+            assert_eq!(warned.len(), 1, "{md}: {warned:?} {}", spans(md));
+            assert!(warned[0].starts_with(&start), "{md}: {warned:?}");
+            assert!(
+                warned[0].contains("so move those outside")
+                    && warned[0].contains(&format!("write `\\{named}` or use a code span")),
+                "{md}: {warned:?}"
+            );
+        }
+    }
+
+    /// Single asterisks and underscores of ordinary text.
+    #[test]
+    fn ordinary_single_delimiters_do_not_warn() {
+        for md in [
+            "a * b * c",
+            "x = a * b * (c + d)",
+            "5 * 3 = 15 and 2 * 2 = 4",
+            "*.md and *.rs files",
+            "rm *.log *.tmp",
+            "match *_test.go or *_spec.rb",
+            "src/* and docs/*",
+            "/* a comment */",
+            "log_* and metric_*",
+            "pass *args and *kwargs",
+            "pass *args or *kwargs",
+            "int *a, *b;",
+            "x = *p + *q",
+            "return *this; // *that",
+            "call _init and _exit",
+            "the _id field then _key",
+            "snake_case_name and other_name_",
+            "price* and tax* apply",
+            "Prices* may vary. *Terms apply",
+            "* required",
+            "a single *stray",
+            "a single stray* mark",
+            "SELECT * FROM t WHERE a = b*c",
+            "a*b and c*d",
+            "f(*x) = g(y*)",
+            "*italic* and _italic_",
+            r"\*Note: \*text",
+            r"*Note:\ *text",
+            "`*Note: *text`",
+        ] {
+            assert_eq!(warned(md), Vec::<String>::new(), "{md}");
+        }
+    }
+
+    /// The warning for a single run quotes it and gives its escape, which
+    /// keeps the text.
+    #[test]
+    fn escaping_a_single_run_keeps_the_text() {
+        assert_eq!(
+            warned("*Note: *text"),
+            [
+                r"Left `*` as text in `*Note: *text`, where it pairs with nothing, which a space or punctuation just inside it can cause, so move those outside; read the page again if an earlier version saved this file, or, if the `*` is meant as text, write `\*` or use a code span"
+            ]
+        );
+        for (md, escaped) in [("*Note: *text", r"\*Note: \*text"), ("*b *a", r"\*b \*a")] {
+            assert_eq!(spans(escaped), spans(md), "{md}");
+            assert_eq!(warned(escaped), Vec::<String>::new(), "{escaped}");
         }
     }
 

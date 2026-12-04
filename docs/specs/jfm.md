@@ -1430,9 +1430,9 @@ and share runs as they do there:
   text.
 
 Delimiters that make no emphasis are not an error, so a space left inside them
-(`**Note: **`) leaves the asterisks on the page. Put the space outside
-(`**Note:** `), or escape it to keep it bold (`**Note:\ **`). Where they look
-meant as formatting, the conversion gives a
+(`**Note: **`, `*Note: *text`) leaves the asterisks on the page. Put the space
+outside (`**Note:** `), or escape it to keep it bold (`**Note:\ **`). Where
+they look meant as formatting, the conversion gives a
 [warning](#delimiters-left-as-text).
 
 JFM departs from CommonMark in these ways:
@@ -2252,7 +2252,7 @@ stays as written. Write `\![` for a `!` before a link.
 
 #### Delimiters left as text
 
-`**`, `__` and `~~` that pair with nothing stay on the page (see [Bold, italic
+`*`, `_` and `~~` that pair with nothing stay on the page (see [Bold, italic
 and strikethrough](#bold-italic-and-strikethrough)). The conversion warns of
 the first such place in each paragraph, heading, cell or other stretch of text
 where they look meant as formatting. The warning names the run, quotes the text
@@ -2280,16 +2280,36 @@ A warning is given when two or more delimiters are left
 So are two `_` left as text, each beside a `**` (`**a **_**b**_`), as an earlier
 version wrote italic around bold.
 
-No warning is given for a single stray run (`**kwargs`, `2**10`, `~~5`), for
-runs between spaces outside bold, italic and strikethrough (`a ** b ** c`,
+A single `*` or `_` is far more often ordinary text, so it takes two of the same
+character: one that looks to open italic, with a space, a bracket, a quote or a
+letter beyond ASCII (or nothing) before it and the start of a word after it,
+and a later one left over that
+
+- follows a space and comes before a word, where the text ahead of the space
+  ends a phrase (as with `:` or `.`) or, for `*` only, a word other than `and`
+  and `or`: `*Note: *text`, and `*b *a` as earlier versions wrote italic ending
+  in a space;
+- follows such a space at the end of the text, or stands between spaces after
+  a phrase: `*Note *`, `*Note: * text`; or
+- stands between punctuation ending a phrase, other than `.`, and a word:
+  `*Note:*text`.
+
+So does a `*` or `_` with a space just inside it and a word beyond, followed by
+one that ends a word or a phrase: `a * note* b`.
+
+No warning is given for a single stray run (`**kwargs`, `2**10`, `~~5`, `*args`),
+for runs between spaces outside bold, italic and strikethrough (`a ** b ** c`,
 `a ~~ b ~~ c`, `a * b * c`), for runs
-touching a `/` (`**/*.md`), for `__` inside a word or beside a single `*`
-(`*__*.py`), for an `_` beside a single `*` (`log_*`), or for escaped
-delimiters and code spans. The test is of how the text looks, so two unrelated
-runs in one stretch of text can warn (`**args and **kwargs`): escape them or use
-code spans. It can also miss delimiters that only look meant as formatting, and
-cannot tell when delimiters pair other than as intended. What ADF to JFM
-conversion writes gives no such warning.
+touching a `/` (`**/*.md`, `src/*`), for `__` inside a word or beside a single `*`
+(`*__*.py`), for an `_` beside a `*` (`log_*`), for globs (`*.md and *.rs`),
+for names in a list (`*args and *kwargs`, `int *a, *b`), for footnote marks
+(`price* and tax*`), or for escaped delimiters and code spans. The test is of
+how the text looks, so two unrelated runs in one stretch of text can warn
+(`**args and **kwargs`, `use *args with *kwargs`): escape them or use code
+spans. It can also miss delimiters that only look meant as formatting, such as
+italic ending in a comma and a space or `_word _word`, and cannot tell when
+delimiters pair other than as intended. What ADF to JFM conversion writes gives
+no such warning.
 
 ### Blocks in List Items
 
