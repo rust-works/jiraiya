@@ -1423,8 +1423,9 @@ them, are of the issues so named.
   `parent` too, and converting one to an epic is not refused and can leave its
   subtasks with no parent. A move takes standard issues or subtasks, not both:
   Jira refuses a selection that mixes them, and so do the dry run and a call
-  with a `subtask_*` parameter (in `jql`, `AND issuetype in
-  standardIssueTypes()` leaves subtasks out). The dry run also reads `parent`
+  with a `subtask_*` parameter (`(<query>) AND issuetype in
+  standardIssueTypes()`, with any `ORDER BY` after that, leaves subtasks out of
+  `jql`). The dry run also reads `parent`
   and refuses one Jira would: one that does not exist, one of the issues moved,
   a subtask, one that is not a level above the type, for a subtask type one of
   another project, and, for a standard type, an epic of a team-managed project

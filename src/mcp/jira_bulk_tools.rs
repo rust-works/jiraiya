@@ -464,15 +464,6 @@ pub(crate) async fn move_yaml(
         let types = client.get_project_all_issue_types(&params.project).await?;
         let issue_type = resolve_issue_type(&params.project, &params.issue_type, &types)?;
         check_move_parent(issue_type, params.parent.as_deref())?;
-        let mut mappings = resolve_move_mappings(
-            client,
-            &keys,
-            &params.project,
-            issue_type,
-            &status_map,
-            &fields,
-        )
-        .await?;
         // Only the dry run tells of the sub-tasks, so a move looks them up
         // only for it, or to map them as chosen.
         let subtasks = if params.dry_run || !choices.is_empty() {
@@ -487,6 +478,17 @@ pub(crate) async fn move_yaml(
         } else {
             None
         };
+        // After the sub-tasks' plan, which refuses a selection or a parent that
+        // no mapping would make good.
+        let mut mappings = resolve_move_mappings(
+            client,
+            &keys,
+            &params.project,
+            issue_type,
+            &status_map,
+            &fields,
+        )
+        .await?;
         mappings.subtasks = subtasks.as_ref().and_then(|s| s.mapping.clone());
         let body = move_request_body(
             &keys,
