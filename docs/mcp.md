@@ -1268,53 +1268,53 @@ clone not yet made is named `<clone of PROJ-123>`.
 A dry run also makes the read-only checks the real call makes, so it fails
 where that call would fail before writing. These read from the site:
 
-| Tool                          | What a dry run reads                                                                                                                                                 |
-|-------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `jira_create`                 | the project's issue types and the parent; the create screen, for its fields and the required ones; the user and site fields, for a document                          |
-| `jira_clone`                  | the original (and each sub-task) with every field, and its edit screen; the create screens and issue types; the parent; the user and site fields                     |
-| `jira_edit`                   | the edit screen, to resolve field names and values; for a `parent`, the issue and the new parent                                                                     |
-| `jira_write`                  | the issue, for `content`; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type; the issue and a new parent        |
-| `jira_assign`                 | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                       |
-| `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen; the sub-tasks     |
-| `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                                    |
-| `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names                      |
-| `jira_link_parent`            | the issue and the new parent; with `remove`, the issue alone                                                                                                         |
-| `jira_link_remove`            | the link, to name it                                                                                                                                                 |
-| `jira_link_remote_delete`     | the remote link, to name it                                                                                                                                          |
-| `jira_watcher_remove`         | the issue's watchers, to name the watcher and tell whether they watch                                                                                                |
-| `jira_vote_remove`            | the issue's votes, to tell whether you have voted                                                                                                                    |
-| `jira_delete`                 | the issue and its sub-tasks                                                                                                                                          |
-| `jira_comment_delete`         | the comment                                                                                                                                                          |
-| `jira_attachment_delete`      | the attachment                                                                                                                                                       |
-| `jira_sprint_delete`          | the sprint                                                                                                                                                           |
-| `jira_version_delete`         | the version                                                                                                                                                          |
-| `jira_component_delete`       | the component                                                                                                                                                        |
-| `jira_filter_delete`          | the filter                                                                                                                                                           |
-| `jira_filter_share_remove`    | the filter's share or edit permissions                                                                                                                               |
-| `jira_label_remove`           | the issue's labels                                                                                                                                                   |
-| `jira_worklog_delete`         | the worklog                                                                                                                                                          |
-| `jira_bulk_delete`            | the issues `jql` matches, or the issues `keys` names, to refuse a key that names none; their sub-tasks                                                               |
-| `jira_bulk_watch`             | the issues `jql` matches                                                                                                                                             |
-| `jira_bulk_unwatch`           | the issues `jql` matches                                                                                                                                             |
-| `confluence_create`           | the space; the pages that may hold the title; the parent                                                                                                             |
-| `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles)); the inline comments, when a commented span changes; the editor's draft  |
-| `confluence_delete`           | the page's status                                                                                                                                                    |
-| `confluence_publish`          | the page                                                                                                                                                             |
-| `confluence_restore`          | the page; with `version`, that version's body, when the page has inline-comment spans, and the inline comments, when the restore changes one, and the editor's draft |
-| `confluence_blog_create`      | the space                                                                                                                                                            |
-| `confluence_blog_write`       | the blog post; the inline comments, when a commented span changes; the editor's draft                                                                                |
-| `confluence_blog_delete`      | the blog post's status                                                                                                                                               |
-| `confluence_blog_publish`     | the blog post; the site's time zone and the blog posts that may hold the title                                                                                       |
-| `confluence_blog_restore`     | the blog post; the blog posts of its date that may hold the title; with `version`, as `confluence_restore`                                                           |
-| `confluence_comment_delete`   | the comment and its replies                                                                                                                                          |
-| `confluence_attachment_delete`| the attachment                                                                                                                                                       |
-| `confluence_label_remove`     | the page's or blog post's labels                                                                                                                                     |
-| `confluence_watcher_remove`   | the watch                                                                                                                                                            |
-| `confluence_restriction_revoke`| the restriction; the group, when one is given; the page or blog post, when there is no restriction                                                                   |
-| `confluence_comment_reanchor` | the page (or, with `blog: true`, the blog post) and its inline comments, and its editor draft                                                                        |
-| `confluence_folder_create`    | the space; the folders that may hold the title; the parent                                                                                                           |
-| `confluence_folder_delete`    | the folder's status                                                                                                                                                  |
-| `confluence_folder_restore`   | the folder; the folders of its space that may hold its title, found by search and under the home page                                                                |
+| Tool                            | What a dry run reads                                                                                                                                                 |
+|---------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `jira_create`                   | the project's issue types and the parent; the create screen, for its fields and the required ones; the user and site fields, for a document                          |
+| `jira_clone`                    | the original (and each sub-task) with every field, and its edit screen; the create screens and issue types; the parent; the user and site fields                     |
+| `jira_edit`                     | the edit screen, to resolve field names and values; for a `parent`, the issue and the new parent                                                                     |
+| `jira_write`                    | the issue, for `content`; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type; the issue and a new parent        |
+| `jira_assign`                   | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                       |
+| `jira_move`                     | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen; the sub-tasks   |
+| `jira_bulk_transition`          | the issues `jql` matches; the transitions available to the issues                                                                                                    |
+| `jira_bulk_edit`                | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names                      |
+| `jira_link_parent`              | the issue and the new parent; with `remove`, the issue alone                                                                                                         |
+| `jira_link_remove`              | the link, to name it                                                                                                                                                 |
+| `jira_link_remote_delete`       | the remote link, to name it                                                                                                                                          |
+| `jira_watcher_remove`           | the issue's watchers, to name the watcher and tell whether they watch                                                                                                |
+| `jira_vote_remove`              | the issue's votes, to tell whether you have voted                                                                                                                    |
+| `jira_delete`                   | the issue and its sub-tasks                                                                                                                                          |
+| `jira_comment_delete`           | the comment                                                                                                                                                          |
+| `jira_attachment_delete`        | the attachment                                                                                                                                                       |
+| `jira_sprint_delete`            | the sprint                                                                                                                                                           |
+| `jira_version_delete`           | the version                                                                                                                                                          |
+| `jira_component_delete`         | the component                                                                                                                                                        |
+| `jira_filter_delete`            | the filter                                                                                                                                                           |
+| `jira_filter_share_remove`      | the filter's share or edit permissions                                                                                                                               |
+| `jira_label_remove`             | the issue's labels                                                                                                                                                   |
+| `jira_worklog_delete`           | the worklog                                                                                                                                                          |
+| `jira_bulk_delete`              | the issues `jql` matches, or the issues `keys` names, to refuse a key that names none; their sub-tasks                                                               |
+| `jira_bulk_watch`               | the issues `jql` matches                                                                                                                                             |
+| `jira_bulk_unwatch`             | the issues `jql` matches                                                                                                                                             |
+| `confluence_create`             | the space; the pages that may hold the title; the parent                                                                                                             |
+| `confluence_write`              | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles)); the inline comments, when a commented span changes; the editor's draft  |
+| `confluence_delete`             | the page's status                                                                                                                                                    |
+| `confluence_publish`            | the page                                                                                                                                                             |
+| `confluence_restore`            | the page; with `version`, that version's body, when the page has inline-comment spans, and the inline comments, when the restore changes one, and the editor's draft |
+| `confluence_blog_create`        | the space                                                                                                                                                            |
+| `confluence_blog_write`         | the blog post; the inline comments, when a commented span changes; the editor's draft                                                                                |
+| `confluence_blog_delete`        | the blog post's status                                                                                                                                               |
+| `confluence_blog_publish`       | the blog post; the site's time zone and the blog posts that may hold the title                                                                                       |
+| `confluence_blog_restore`       | the blog post; the blog posts of its date that may hold the title; with `version`, as `confluence_restore`                                                           |
+| `confluence_comment_delete`     | the comment and its replies                                                                                                                                          |
+| `confluence_attachment_delete`  | the attachment                                                                                                                                                       |
+| `confluence_label_remove`       | the page's or blog post's labels                                                                                                                                     |
+| `confluence_watcher_remove`     | the watch                                                                                                                                                            |
+| `confluence_restriction_revoke` | the restriction; the group, when one is given; the page or blog post, when there is no restriction                                                                   |
+| `confluence_comment_reanchor`   | the page (or, with `blog: true`, the blog post) and its inline comments, and its editor draft                                                                        |
+| `confluence_folder_create`      | the space; the folders that may hold the title; the parent                                                                                                           |
+| `confluence_folder_delete`      | the folder's status                                                                                                                                                  |
+| `confluence_folder_restore`     | the folder; the folders of its space that may hold its title, found by search and under the home page                                                                |
 
 The other dry runs make no API calls. Without credentials, `confluence_create`,
 `confluence_write` and their blog post counterparts return the preview with a
