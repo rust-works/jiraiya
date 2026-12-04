@@ -5566,7 +5566,8 @@ impl ConfluenceApi {
         }
     }
 
-    /// Uploads an attachment to a Confluence page from a local file path.
+    /// Uploads an attachment to a Confluence page or blog post from a local
+    /// file path.
     ///
     /// The attachment is named `filename`, or after the local file. The call
     /// fails if the name cannot be stored as given, or if Confluence reports a
@@ -5577,6 +5578,11 @@ impl ConfluenceApi {
     /// from an existing one by adding a new version to that attachment. So
     /// nothing is uploaded if the page already has the name in any case: a new
     /// version is [`Self::update_attachment`]'s to write.
+    ///
+    /// Confluence takes a file for published content unless it is told that
+    /// the content is a draft, and answers 404 for one that has never been
+    /// published. On Cloud, such a 404 is followed by a read of the content's
+    /// status, and the file is sent again if that is `draft`.
     ///
     /// Streams the file body — the file is never fully buffered in memory.
     /// Sends `X-Atlassian-Token: no-check` (Atlassian convention for
@@ -5605,10 +5611,13 @@ impl ConfluenceApi {
         form().await?;
         self.ensure_attachment_name_unused(page_id, &name).await?;
 
-        let response = self
-            .client
-            .post_multipart(&url, form, &[("X-Atlassian-Token", "no-check")])
-            .await?;
+        let headers = [("X-Atlassian-Token", "no-check")];
+        let mut response = self.client.post_multipart(&url, &form, &headers).await?;
+        // A 404 stored nothing, so the file can be sent again.
+        if response.status().as_u16() == 404 && self.is_unpublished_draft(page_id).await {
+            let url = format!("{url}?status=draft");
+            response = self.client.post_multipart(&url, &form, &headers).await?;
+        }
 
         let resp: ConfluenceV1AttachmentResponse = AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
@@ -5624,6 +5633,18 @@ impl ConfluenceApi {
         let attachment = ConfluenceAttachment::from(entry);
         check_stored_name(&attachment, &name)?;
         Ok(attachment)
+    }
+
+    /// Whether `content_id` is a page or blog post that has never been
+    /// published. `false` when Confluence does not say, and on Server and Data
+    /// Center, where an upload to a draft has not been tried.
+    async fn is_unpublished_draft(&self, content_id: &str) -> bool {
+        if self.client.is_confluence_server_dc() {
+            return false;
+        }
+        self.read_v1_content(content_id)
+            .await
+            .is_ok_and(|content| content.status.as_deref() == Some("draft"))
     }
 
     /// Uploads a **new binary version** of an existing attachment, bumping its
@@ -16009,6 +16030,160 @@ mod tests {
 
     fn api_for(server: &wiremock::MockServer) -> ConfluenceApi {
         ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap())
+    }
+
+    // ── uploads to a draft (rust-works/jiraiya#531) ───────────────
+
+    /// What Confluence answers an upload to a draft that does not say so.
+    const NO_CURRENT_CONTENT: &str = "No content found with id : ContentId{id=12345} and \
+                                      status [current], there is a content object with status : \
+                                      draft";
+
+    /// Mounts content 12345, with no attachments, whose status reads as
+    /// `status` (`None` for a read answered 404). An upload that says
+    /// `status=draft` is answered `as_draft`, and any other 404.
+    async fn mount_draft_upload(
+        server: &wiremock::MockServer,
+        status: Option<&str>,
+        as_draft: wiremock::ResponseTemplate,
+    ) {
+        use wiremock::matchers::{method, path, query_param};
+        crate::test_support::mount_page_attachments(server, "12345", serde_json::json!([])).await;
+        let read = status.map_or_else(
+            || wiremock::ResponseTemplate::new(404),
+            |status| {
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "type": "page", "status": status, "space": {"key": "ENG"}
+                }))
+            },
+        );
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/content/12345"))
+            .and(query_param("status", "any"))
+            .respond_with(read)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/12345/child/attachment"))
+            .and(query_param("status", "draft"))
+            .and(wiremock::matchers::header("X-Atlassian-Token", "no-check"))
+            .respond_with(as_draft)
+            .with_priority(1)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/12345/child/attachment"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string(NO_CURRENT_CONTENT))
+            .mount(server)
+            .await;
+    }
+
+    const UPLOAD: &str = "POST /wiki/rest/api/content/12345/child/attachment";
+    const STATUS_READ: &str = "GET /wiki/rest/api/content/12345?expand=space&status=any";
+    const NAME_CHECK: &str = "GET /wiki/api/v2/pages/12345/attachments?limit=250";
+
+    #[tokio::test]
+    async fn an_upload_to_a_draft_is_sent_again_as_one_for_a_draft() {
+        let server = wiremock::MockServer::start().await;
+        mount_draft_upload(
+            &server,
+            Some("draft"),
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{"id": "att-9", "title": "a.txt"}]
+            })),
+        )
+        .await;
+        let (_dir, path) = local_file("a.txt");
+
+        let attachment = api_for(&server)
+            .upload_attachment("12345", &path, None, Some("first"), true)
+            .await
+            .unwrap();
+
+        assert_eq!(attachment.id, "att-9");
+        assert_eq!(
+            requests_of(&server).await,
+            [
+                NAME_CHECK,
+                UPLOAD,
+                STATUS_READ,
+                &format!("{UPLOAD}?status=draft"),
+            ]
+        );
+        // The file is read afresh, with everything the first send had.
+        let uploads = uploads(&server).await;
+        for sent in &uploads {
+            for part in ["filename=\"a.txt\"", "new bytes", "first", "true"] {
+                assert!(sent.contains(part), "{part} missing from {sent}");
+            }
+        }
+    }
+
+    /// Only a draft is sent the file again: any other 404 is reported as it
+    /// came, whatever the read of the content says.
+    #[tokio::test]
+    async fn an_upload_answered_404_is_not_repeated_unless_the_content_is_a_draft() {
+        for status in [Some("current"), Some("trashed"), None] {
+            let server = wiremock::MockServer::start().await;
+            mount_draft_upload(&server, status, wiremock::ResponseTemplate::new(200)).await;
+            let (_dir, path) = local_file("a.txt");
+
+            let error = api_for(&server)
+                .upload_attachment("12345", &path, None, None, false)
+                .await
+                .unwrap_err();
+
+            assert!(is_not_found(&error), "{status:?}: {error:#}");
+            assert!(
+                error.to_string().contains(NO_CURRENT_CONTENT),
+                "{status:?}: {error:#}"
+            );
+            assert_eq!(
+                requests_of(&server).await,
+                [NAME_CHECK, UPLOAD, STATUS_READ],
+                "{status:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_a_draft_refuses_reports_that_answer() {
+        let server = wiremock::MockServer::start().await;
+        mount_draft_upload(
+            &server,
+            Some("draft"),
+            wiremock::ResponseTemplate::new(403).set_body_string("no permission to attach"),
+        )
+        .await;
+        let (_dir, path) = local_file("a.txt");
+
+        let error = api_for(&server)
+            .upload_attachment("12345", &path, None, None, false)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("403"), "{error}");
+        assert!(error.contains("no permission to attach"), "{error}");
+        assert_eq!(uploads(&server).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_fails_otherwise_reads_no_status() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let (_dir, path) = local_file("a.txt");
+
+        api_for(&server)
+            .upload_attachment("12345", &path, None, None, false)
+            .await
+            .unwrap_err();
+
+        assert_eq!(requests_of(&server).await, [NAME_CHECK, UPLOAD]);
     }
 
     /// The bodies of the uploads the server received.

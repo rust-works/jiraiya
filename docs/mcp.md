@@ -1017,8 +1017,7 @@ They refuse in the same way media that shows a stored file, as a read of another
 page holds it (`collection=contentId-…`), since new content has no attachments.
 Create without the media and add them with `confluence_write` to link to the
 attachments where they are, or create with `unlink_media: true` and then
-`confluence_attachment_upload` a file of the same name to the new page, which a
-draft does not take (see
+`confluence_attachment_upload` a file of the same name to the new page (see
 [Media on a New Page or Blog Post](specs/jfm.md#media-on-a-new-page-or-blog-post)).
 
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
@@ -1030,6 +1029,7 @@ is sent.
 `confluence_attachment_upload` only creates attachments. Confluence matches
 names without regard to case, so a name the page already has, in any case, is
 refused before anything is sent: `confluence_attachment_update` adds a version.
+On Cloud a page or blog post that is a draft, never published, takes uploads too.
 The CLI's `confluence attachment upload` and `update` behave the same way.
 
 ### Labels, copies, moves and attachment versions

@@ -586,7 +586,7 @@ There are two ways to keep the media:
   page's own attachments. `confluence attachment list` on the page they came
   from, with `-o yaml`, gives the name for each `file_id`. A page holds one
   attachment per name, so two files of one name would both show the one
-  uploaded. A draft takes no uploads: use the first way for one.
+  uploaded. This works for a draft too.
 
 Only a Confluence attachment can be linked or listed so. For another file, such
 as a Jira attachment's media, upload it to the new page once that exists, and

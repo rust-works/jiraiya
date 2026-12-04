@@ -65,10 +65,9 @@ pub struct CreateCommand {
     /// Creates from a body, or a template, holding media the new page would
     /// not show: media of a stored file, such as another page's attachment,
     /// which Confluence keeps by file name alone (a file of that name
-    /// uploaded to the new page then shows, once it is published), and media
-    /// whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which
-    /// it stores as `UNKNOWN_ATTACHMENT`. Without it such a create is
-    /// refused.
+    /// uploaded to the new page then shows), and media whose attachment
+    /// Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as
+    /// `UNKNOWN_ATTACHMENT`. Without it such a create is refused.
     #[arg(long)]
     pub unlink_media: bool,
 
@@ -199,7 +198,7 @@ impl CreateCommand {
         check_page_title(&params.title)?;
         report_unknown_media(
             &params.adf,
-            BodyWrite::create(params.status),
+            BodyWrite::Create,
             content_type,
             &params.title,
             self.on_unknown_media(),
@@ -1962,12 +1961,15 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_document_with_another_pages_media_is_offered_no_upload() {
+    fn a_draft_document_with_another_pages_media_is_offered_the_upload() {
         let document =
             format!("---\ntype: confluence\nstatus: draft\n---\n\n{BORROWED_MEDIA_MARKDOWN}");
         let (_dir, cmd) = media_create(&document, ContentFormat::Jfm);
         let err = cmd.resolve_params().unwrap_err().to_string();
-        assert!(err.contains("A draft takes no uploads"), "{err}");
+        assert!(
+            err.contains("or create the page anyway and then upload files of the same names"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
