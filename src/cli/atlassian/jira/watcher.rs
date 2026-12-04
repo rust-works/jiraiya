@@ -911,6 +911,30 @@ mod tests {
         assert!(err.to_string().contains("simulated write failure"));
     }
 
+    /// The message that the user is not watching is printed with `?`.
+    #[tokio::test]
+    async fn remove_execute_not_watching_propagates_a_failed_print() {
+        use crate::test_support::failing_io::FailingWriter;
+        let server = wiremock::MockServer::start().await;
+        mount_watchers(&server, &["other"]).await;
+        mount_user_lookup(&server, 200).await;
+        let client = mock_client(&server.uri());
+        let cmd = RemoveCommand {
+            dry_run: true,
+            force: false,
+            ..force_remove("000000000000000000000abc")
+        };
+        let err = cmd
+            .execute_with_io(
+                &client,
+                &mut std::io::Cursor::new(Vec::new()),
+                &mut FailingWriter,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"));
+    }
+
     /// End-to-end exercise of the public `RemoveCommand::execute()`
     /// wrapper.
     #[tokio::test]
