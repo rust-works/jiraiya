@@ -328,9 +328,10 @@ Delete PROJ-123 (Fix login)? [y/N]
   does not exist or you cannot see it. So `jira version`, `component`,
   `comment`, `worklog`, `attachment`, `filter` and `sprint delete`,
   `jira link remove` and `link remote delete`, and `confluence comment` and
-  `attachment delete` read the item; `jira watcher remove` and `jira vote
-  remove` read the issue's watchers or votes, and say so, removing nothing and
-  asking nothing, when the user is not watching or you have not voted; `confluence comment delete` also refuses
+  `attachment delete` read the item; `jira watcher remove` and
+  `jira vote remove` read the issue's watchers or votes, and say so, removing
+  nothing and asking nothing, when the user is not watching or you have not
+  voted; `confluence comment delete` also refuses
   a comment of the other `--kind`, and
   [one that has replies](#comments-1). `jira bulk delete` with keys looks them up
   and names any that do not exist. `confluence label remove` reads the labels
