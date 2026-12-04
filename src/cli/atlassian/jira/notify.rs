@@ -144,7 +144,7 @@ mod tests {
             .and(path("/rest/api/3/issue/PROJ-1/notify"))
             .and(body_json(serde_json::json!({
                 "subject": "Release 1.2",
-                "textBody": "Ready for *review*.",
+                "textBody": "Ready for review.",
                 "htmlBody": "<p>Ready for <em>review</em>.</p>",
                 "to": {"reporter": true, "users": [{"accountId": ACCOUNT}]},
             })))

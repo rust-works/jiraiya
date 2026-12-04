@@ -147,11 +147,11 @@ pub enum JiraSubcommands {
     /// Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool).
     ///
     /// The body is JFM, read from FILE or standard input, and is sent both as
-    /// text and as HTML. Name the recipients with `--to` (the issue's
-    /// reporter, assignee, watchers or voters), `--user` (an account ID) and
-    /// `--group` (a group name). Jira queues the email and reports no
-    /// delivery result, and it skips recipients who may not see the issue.
-    /// `--dry-run` shows the request and sends nothing.
+    /// plain text and as HTML, rendered from it. Name the recipients with
+    /// `--to` (the issue's reporter, assignee, watchers or voters), `--user`
+    /// (an account ID) and `--group` (a group name). Jira queues the email and
+    /// reports no delivery result, and it skips recipients who may not see the
+    /// issue. `--dry-run` shows the request and sends nothing.
     Notify(notify::NotifyCommand),
     /// Deletes a JIRA issue (mirrors the `jira_delete` MCP tool).
     Delete(delete::DeleteCommand),
