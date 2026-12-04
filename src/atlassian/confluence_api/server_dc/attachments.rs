@@ -11,9 +11,7 @@ use anyhow::Result;
 use serde::Deserialize;
 
 use super::{cursor_offset, ensure_type, id_string, next_cursor, V1Listing, V1Ref};
-use crate::atlassian::confluence_api::{
-    ensure_attachment_deletable, page_limit, ConfluenceApi, ContentRemoval,
-};
+use crate::atlassian::confluence_api::{page_limit, ConfluenceApi, ContentRemoval};
 use crate::atlassian::confluence_types::{
     ConfluenceAttachment, ConfluenceAttachmentEntry, ConfluenceAttachmentPage,
     ConfluenceAttachmentVersion,
@@ -203,12 +201,7 @@ impl ConfluenceApi {
             );
         };
         ensure_attachment(id, found.content_type.as_deref())?;
-        ensure_attachment_deletable(id, found.status.as_deref(), purge)?;
-        let removal = match (found.status.as_deref().unwrap_or("current"), purge) {
-            ("trashed", _) => ContentRemoval::Purge,
-            (_, false) => ContentRemoval::Trash,
-            (_, true) => ContentRemoval::TrashThenPurge,
-        };
+        let removal = ContentRemoval::plan_attachment(id, found.status.as_deref(), purge)?;
         self.v1_remove(id, "Attachment", removal).await
     }
 }

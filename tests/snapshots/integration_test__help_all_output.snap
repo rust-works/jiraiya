@@ -177,7 +177,7 @@ Arguments:
 Options:
       --force    Skips the confirmation prompt
       --dry-run  Prints what would be deleted without deleting it, and fails for an attachment already in the trash unless `--purge` is given. Reads the attachment to name it and check its status
-      --purge    Permanently purges the attachment instead of moving to trash (requires space admin). An attachment already in the trash is refused without this flag
+      --purge    Deletes the attachment permanently (requires space admin): one not yet in the trash is moved there, then purged. An attachment already in the trash is refused without this flag
   -h, --help     Print help
 
 

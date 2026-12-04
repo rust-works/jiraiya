@@ -1029,9 +1029,10 @@ pub struct ConfluenceAttachmentDeleteParams {
     /// tool refuses. Defaults to `false`.
     #[serde(default)]
     pub confirm: bool,
-    /// Permanently purge the attachment instead of moving it to trash
-    /// (requires space admin). An attachment already in the trash is refused
-    /// without it. Defaults to false.
+    /// Delete the attachment permanently instead of moving it to the trash
+    /// (requires space admin): one not yet in the trash is moved there, then
+    /// purged. An attachment already in the trash is refused without it.
+    /// Defaults to false.
     #[serde(default)]
     pub purge: Option<bool>,
 }
@@ -4458,9 +4459,10 @@ impl JiraiyaServer {
     /// Deletes an attachment by ID.
     #[tool(
         description = "Delete a Confluence attachment by ID. Requires `confirm: true`. \
-                       Set `purge: true` to permanently purge instead of moving to trash \
-                       (requires space admin). An attachment already in the trash is \
-                       refused without `purge: true`. Mirrors \
+                       Set `purge: true` to delete it permanently instead of moving it to the \
+                       trash (requires space admin): one not yet in the trash is moved there, \
+                       then purged. An attachment already in the trash is refused without \
+                       `purge: true`. Mirrors \
                        `jiraiya confluence attachment delete --force`.",
         annotations(
             title = "Delete Confluence attachment",

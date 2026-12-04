@@ -7,7 +7,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::confluence_api::{
-    ensure_attachment_deletable, AttachmentDeleteTarget, ConfluenceApi, ATTACHMENTS_CLI,
+    AttachmentDeleteTarget, ConfluenceApi, ContentRemoval, ATTACHMENTS_CLI,
 };
 use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceAttachmentPage};
 use crate::atlassian::request_url::path_segment;
@@ -355,9 +355,9 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Permanently purges the attachment instead of moving to trash (requires
-    /// space admin). An attachment already in the trash is refused without
-    /// this flag.
+    /// Deletes the attachment permanently (requires space admin): one not yet
+    /// in the trash is moved there, then purged. An attachment already in the
+    /// trash is refused without this flag.
     #[arg(long)]
     pub purge: bool,
 }
@@ -389,26 +389,17 @@ impl DeleteCommand {
             // (rust-works/jiraiya#494).
             let AttachmentDeleteTarget { name, status } =
                 api.attachment_delete_target(&self.attachment_id).await?;
-            ensure_attachment_deletable(&self.attachment_id, status.as_deref(), self.purge)
-                .map_err(|refusal| {
-                    if self.dry_run {
-                        refusal.context(format!("Deleting {name} would be refused"))
-                    } else {
-                        refusal
-                    }
-                })?;
-            let trashed = status.as_deref() == Some("trashed");
-            let target = if trashed {
-                format!("trashed {name}")
-            } else {
-                name
-            };
-            let prompt = format_delete_prompt(&target, self.purge);
-            let dry_run_message = if self.purge {
-                format!("Would permanently purge {target}.")
-            } else {
-                format!("Would delete {target}.")
-            };
+            let removal =
+                ContentRemoval::plan_attachment(&self.attachment_id, status.as_deref(), self.purge)
+                    .map_err(|refusal| {
+                        if self.dry_run {
+                            refusal.context(format!("Deleting {name} would be refused"))
+                        } else {
+                            refusal
+                        }
+                    })?;
+            let trashed = removal == ContentRemoval::Purge;
+            let (prompt, dry_run_message) = delete_messages(&name, removal);
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -453,14 +444,28 @@ impl DeleteCommand {
     }
 }
 
-/// Formats the deletion confirmation prompt for `target`, which names the
-/// attachment.
-fn format_delete_prompt(target: &str, purge: bool) -> String {
-    if purge {
-        format!("Permanently purge {target}? [y/N] ")
-    } else {
-        format!("Delete {target}? [y/N] ")
-    }
+/// The confirmation question and the dry-run line for `removal` of the
+/// attachment `name` names: each says what the delete will do.
+fn delete_messages(name: &str, removal: ContentRemoval) -> (String, String) {
+    let (question, dry_run) = match removal {
+        ContentRemoval::TrashThenPurge => (
+            format!(
+                "Delete {name} permanently? It is moved to the trash, then purged, and cannot be \
+                 restored."
+            ),
+            format!("Would delete {name} permanently: move it to the trash, then purge it."),
+        ),
+        ContentRemoval::Purge => (
+            format!("Permanently purge trashed {name}?"),
+            format!("Would permanently purge trashed {name}."),
+        ),
+        // An attachment is never discarded: [`ContentRemoval::plan_attachment`]
+        // gives the other two or this.
+        ContentRemoval::Trash | ContentRemoval::Discard => {
+            (format!("Delete {name}?"), format!("Would delete {name}."))
+        }
+    };
+    (format!("{question} [y/N] "), dry_run)
 }
 
 #[cfg(test)]
@@ -595,22 +600,37 @@ mod tests {
         );
     }
 
-    // ── format_delete_prompt ───────────────────────────────────────
+    // ── delete_messages ────────────────────────────────────────────
 
+    /// rust-works/jiraiya#560: each plan says what it will do.
     #[test]
-    fn format_delete_prompt_default() {
-        assert_eq!(
-            format_delete_prompt("attachment att-1 (a.png on page 1)", false),
-            "Delete attachment att-1 (a.png on page 1)? [y/N] "
-        );
-    }
-
-    #[test]
-    fn format_delete_prompt_purge() {
-        assert_eq!(
-            format_delete_prompt("attachment att-1 (a.png on page 1)", true),
-            "Permanently purge attachment att-1 (a.png on page 1)? [y/N] "
-        );
+    fn the_question_and_dry_run_say_what_the_delete_will_do() {
+        const NAME: &str = "attachment att-1 (a.png on page 1)";
+        for (removal, question, dry_run) in [
+            (
+                ContentRemoval::Trash,
+                "Delete attachment att-1 (a.png on page 1)? [y/N] ",
+                "Would delete attachment att-1 (a.png on page 1).",
+            ),
+            (
+                ContentRemoval::TrashThenPurge,
+                "Delete attachment att-1 (a.png on page 1) permanently? It is moved to the \
+                 trash, then purged, and cannot be restored. [y/N] ",
+                "Would delete attachment att-1 (a.png on page 1) permanently: move it to the \
+                 trash, then purge it.",
+            ),
+            (
+                ContentRemoval::Purge,
+                "Permanently purge trashed attachment att-1 (a.png on page 1)? [y/N] ",
+                "Would permanently purge trashed attachment att-1 (a.png on page 1).",
+            ),
+        ] {
+            assert_eq!(
+                delete_messages(NAME, removal),
+                (question.to_string(), dry_run.to_string()),
+                "{removal:?}"
+            );
+        }
     }
 
     // ── run_upload (wiremock) ─────────────────────────────────
@@ -1197,12 +1217,12 @@ mod tests {
         );
         assert!(out.contains("Deleted attachment att-1"), "{out}");
 
-        // `--force` sends the purge and reads nothing.
-        let reads = server.received_requests().await.unwrap().len();
+        // `--force` reads the status, then sends the purge.
+        let sent = server.received_requests().await.unwrap().len();
         let (result, out) = run_delete_with_io(delete_att(true, false, true), &api, b"").await;
         assert!(result.is_ok(), "{result:?}");
         assert!(out.contains("Deleted attachment att-1"), "{out}");
-        assert_eq!(server.received_requests().await.unwrap().len(), reads + 1);
+        assert_eq!(server.received_requests().await.unwrap().len(), sent + 2);
     }
 
     /// Server and Data Center read a trashed attachment (`status=any`): its
@@ -1320,13 +1340,14 @@ mod tests {
     #[tokio::test]
     async fn delete_execute_with_force_calls_delete() {
         let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
         mount_delete_mock(&server, "att-1").await;
 
         let cmd = DeleteCommand {
             attachment_id: "att-1".to_string(),
             force: true,
             dry_run: false,
-            purge: true,
+            purge: false,
         };
         let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"").await;
         assert!(result.is_ok(), "{result:?}");
@@ -1369,8 +1390,38 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(
             out,
-            "Would permanently purge attachment att-1 (a.png on page 12345).\n"
+            "Would delete attachment att-1 (a.png on page 12345) permanently: move it to the \
+             trash, then purge it.\n"
         );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// rust-works/jiraiya#560: a purge of a current attachment moves it to
+    /// the trash first, asked or forced.
+    #[tokio::test]
+    async fn delete_with_purge_of_a_current_attachment_trashes_it_first() {
+        for (force, answer) in [(false, b"y\n".as_slice()), (true, b"")] {
+            let server = wiremock::MockServer::start().await;
+            mount_attachment(&server).await;
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .mount(&server)
+                .await;
+
+            let cmd = delete_att(force, false, true);
+            let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), answer).await;
+            assert!(result.is_ok(), "{result:?}");
+            assert!(out.contains("Deleted attachment att-1"), "{out}");
+            let sent: Vec<_> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method.as_str() == "DELETE")
+                .map(|r| r.url.query().map(str::to_string))
+                .collect();
+            assert_eq!(sent, [None, Some("purge=true".to_string())]);
+        }
     }
 
     #[tokio::test]
@@ -1426,7 +1477,13 @@ mod tests {
         };
         let (result, out) = run_delete_with_io(cmd, &delete_test_api(&server), b"n\n").await;
         assert!(result.is_ok(), "{result:?}");
-        assert!(out.contains("Permanently purge attachment att-1 (a.png on page 12345)? [y/N]"));
+        assert!(
+            out.contains(
+                "Delete attachment att-1 (a.png on page 12345) permanently? It is moved to the \
+                 trash, then purged, and cannot be restored. [y/N]"
+            ),
+            "{out}"
+        );
         assert!(out.contains("Cancelled."));
         assert!(!out.contains("Deleted attachment"));
     }
