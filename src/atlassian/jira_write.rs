@@ -736,9 +736,9 @@ async fn plan_assignee(
             client,
             requested,
             &AssignableScope::Issue(current.key.clone()),
-            "Give their display name or email in `assignee:`, or their account ID in \
-             `assignee_account_id:` or as `jira write --assignee` (the `assignee` parameter of \
-             `jira_write`)",
+            "Give their account ID instead, in `assignee_account_id:` or as `jira write \
+             --assignee` (the `assignee` parameter of `jira_write`; `jira user search`, MCP \
+             `jira_user_search`, finds it)",
         )
         .await?;
         plan.set(
@@ -858,9 +858,16 @@ pub(crate) fn check_account_id(key: &str, id: &str) -> Result<()> {
 /// that the assignable search also looks at.
 const SITE_SEARCH_LIMIT: u32 = 1000;
 
+/// What an `assignee` has to match, said at the end of every refusal of one,
+/// after the caller's advice. Jira can hide a user's email address (their
+/// profile visibility), and one it hides cannot be matched (see
+/// [`exact_matches`]), so no advice may count on it.
+const MATCH_RULE: &str = "a display name or email must match in full, and an email only matches \
+     where Jira shows it to you";
+
 /// Finds the one active user a frontmatter `assignee` names among the users
 /// who can be assigned `scope`, and returns their account ID. `otherwise`
-/// tells the caller what to do when there is no such single user.
+/// tells the user what to do when there is no such single user.
 ///
 /// See [`resolve_assignee_user`], which also gives the user's display name.
 pub(crate) async fn resolve_assignee(
@@ -876,8 +883,9 @@ pub(crate) async fn resolve_assignee(
 
 /// Finds the one active user `assignee` (a display name, email or account ID)
 /// names among the users who can be assigned `scope`. `otherwise` tells the
-/// caller what to do when there is no such single user. A value that matches
-/// several of them is refused with each one listed.
+/// user what to do when there is no such single user, and the error ends with
+/// it and [`MATCH_RULE`]. A value that matches several of them is refused with
+/// each one listed.
 ///
 /// Jira's assignable search never lists app accounts by name, though some can
 /// be assigned. So when it matches no one, the name is looked up site-wide,
@@ -933,7 +941,7 @@ pub(crate) async fn resolve_assignee_user(
     };
     bail!(
         "assignee `{assignee}` matches {} active users who can be assigned {}, so it cannot be \
-         applied{next}{refused} {otherwise}",
+         applied{next}{refused} {otherwise}: {MATCH_RULE}",
         assignable.len(),
         scope.describe(),
     )
@@ -958,6 +966,11 @@ fn candidates(users: &[JiraUserSearchResult]) -> String {
 
 /// The active users whose display name or email is `assignee`, ignoring case,
 /// or whose account ID is `assignee`.
+///
+/// A search hit that shows no email is not taken for an email `assignee`, even
+/// when it is the only one. Jira's `query` matches the start of an address or
+/// display name, not only the whole of it, so nothing tells that such a hit has
+/// the address asked for: it may have a longer one, or a name that starts so.
 fn exact_matches<'a>(
     users: &'a [JiraUserSearchResult],
     assignee: &str,
@@ -3290,6 +3303,43 @@ mod tests {
         );
         assert!(err.contains("`jira_user_assignable`"), "{err}");
         assert!(err.contains("lists them. Give"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_email_jira_does_not_show_is_refused_pointing_to_the_account_id() {
+        // Jira finds the user by the address but shows none. It answers the
+        // address cut short the same way, so the lone hit confirms nothing.
+        for email in ["alice@example.com", "alice@example.co"] {
+            let server = MockServer::start().await;
+            let hidden = serde_json::json!([
+                {"accountId": ALICE_ID, "displayName": "Alice Example", "active": true}
+            ]);
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/user/assignable/search"))
+                .and(query_param("issueKey", "PROJ-1"))
+                .and(query_param("query", email))
+                .respond_with(ResponseTemplate::new(200).set_body_json(hidden.clone()))
+                .mount(&server)
+                .await;
+            mount_site_users(&server, email, hidden).await;
+            let doc = document(
+                &format!("summary: Old summary\nassignee: {email}\n"),
+                "Body\n",
+            );
+            let err = plan(&server, &doc).await.unwrap_err().to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "assignee `{email}` matches 0 active users who can be assigned PROJ-1, so \
+                     it cannot be applied; `jira user assignable --issue PROJ-1` \
+                     (`jira_user_assignable`) lists them. Give their account ID instead, in \
+                     `assignee_account_id:` or as `jira write --assignee` (the `assignee` \
+                     parameter of `jira_write`; `jira user search`, MCP `jira_user_search`, \
+                     finds it): a display name or email must match in full, and an email only \
+                     matches where Jira shows it to you"
+                )
+            );
+        }
     }
 
     /// Mounts the site-wide user search for `query`, expected once.

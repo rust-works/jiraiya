@@ -1564,7 +1564,9 @@ or at the thousandth user.
 
 A document's `assignee:` (a display name or email) is resolved the same way:
 among the users who can be assigned the issue on `jira write`, and among those
-who can be assigned issues in the project on `jira create`.
+who can be assigned issues in the project on `jira create`. An email matches only
+where Jira shows it to you; for a user who hides theirs, give the account ID in
+`assignee_account_id:`.
 [`jira assign`](#assigning-issues) resolves a name the same way. Since that list
 leaves out app accounts, a name that matches no one in it is looked up as
 `user search` does (among its first thousand users), each active account it

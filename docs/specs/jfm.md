@@ -851,6 +851,14 @@ document `jira read` wrote still works; `assignee: ''` unassigns the issue. A
 value that cannot be an account ID (it has a space, or no digit, as a display
 name usually does) is rejected before anything is sent.
 
+A looked-up `assignee` must match a user's display name or email in full,
+ignoring case. An email only matches where Jira shows it to you: a user's
+profile visibility can hide it, and a search for a hidden address may still
+return its user, but is not taken as a match. Jira's search also matches the
+start of an address or name, so nothing in such an answer shows that the user
+has the address asked for. Give the account ID in `assignee_account_id`
+instead (`jira user search`, MCP `jira_user_search`, finds it).
+
 The reporter is set by account ID only. When `reporter_account_id` differs
 from the issue's reporter, the reporter is set to that account ID; a changed
 `reporter` alongside it is not looked up, with a warning. A changed `reporter`
@@ -944,6 +952,9 @@ what it can for a new issue:
 | `instance`                        | Not sent. From another site, a `parent` is refused; otherwise a warning                     |
 | `type`                            | Not sent; when present, must be `jira`                                                      |
 | any other key                     | Rejected; put other fields under `custom_fields:`                                           |
+
+A create looks `assignee` up as a write does, so an email Jira hides does not
+match there either; give that user's account ID in `assignee_account_id`.
 
 A document `jira read` wrote has both `assignee` and `assignee_account_id`;
 the create sends the account ID and ignores the name, without looking it up. A
