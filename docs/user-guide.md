@@ -2749,7 +2749,8 @@ jiraiya confluence attachment delete att98765                  # to the trash
 - `upload` adds a new attachment. A name the page already has, in any case, is
   refused; use `update` to add a version. On Cloud a
   [draft](#drafts-the-trash-and-old-versions) page or blog post, never
-  published, takes uploads too.
+  published, takes uploads too, and its attachments download, here and with
+  `confluence download --include-attachments`.
 - `update` adds a version and keeps the attachment's name unless `--filename`
   renames it, and its comment (shown as the description) unless `--comment`
   gives another; `--comment ""` clears it. It also takes `--minor-edit`.

@@ -1045,7 +1045,8 @@ is sent.
 `confluence_attachment_upload` only creates attachments. Confluence matches
 names without regard to case, so a name the page already has, in any case, is
 refused before anything is sent: `confluence_attachment_update` adds a version.
-On Cloud a page or blog post that is a draft, never published, takes uploads too.
+On Cloud a page or blog post that is a draft, never published, takes uploads too,
+and `confluence_attachment_download` and `confluence_download` fetch them back.
 The CLI's `confluence attachment upload` and `update` behave the same way.
 
 ### Labels, copies, moves and attachment versions
