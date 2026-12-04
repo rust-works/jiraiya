@@ -5,7 +5,7 @@ mod old_copies;
 
 pub use old_copies::OldCopy;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -113,6 +113,22 @@ struct PageTask {
     dir: PathBuf,
     depth: u32,
     parent_id: Option<String>,
+    /// The parent of the item this download started at, above this one.
+    root_parent_id: Option<String>,
+}
+
+impl PageTask {
+    /// The manifest's record of this page, whose content file is at `path`.
+    fn manifest_entry(&self, path: &str) -> ManifestEntry {
+        ManifestEntry {
+            title: self.title.clone(),
+            path: path.to_string(),
+            parent_id: self.parent_id.clone(),
+            root: Some(DownloadRoot {
+                parent_id: self.root_parent_id.clone(),
+            }),
+        }
+    }
 }
 
 /// Shared download configuration.
@@ -156,6 +172,19 @@ pub struct ManifestEntry {
     pub title: String,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Where the download that wrote this entry started, which says what the
+    /// topmost directory of `path` is under. Manifests of earlier versions have
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<DownloadRoot>,
+}
+
+/// What the item a download started at is under.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DownloadRoot {
+    /// Its parent, or `None` at the top of a space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
 }
 
@@ -252,6 +281,8 @@ pub struct DownloadCancelled {
     pub output_dir: PathBuf,
     /// Why `manifest.json` could not be written, if it could not.
     pub manifest_error: Option<String>,
+    /// That old files of renamed or moved pages were moved, if any were.
+    pub moved: Option<String>,
 }
 
 impl std::fmt::Display for DownloadCancelled {
@@ -268,7 +299,11 @@ impl std::fmt::Display for DownloadCancelled {
             f,
             "Download cancelled after {} page(s); the rest were not downloaded. {listed}",
             self.pages
-        )
+        )?;
+        match &self.moved {
+            Some(note) => safe_write!(f, ". {}", terminal::line(note)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -370,6 +405,7 @@ pub async fn run_download_until(
                 pages: 0,
                 output_dir: params.output_dir.clone(),
                 manifest_error: None,
+                moved: None,
             }
             .into());
         }
@@ -389,6 +425,7 @@ pub async fn run_download_until(
             title: root.title,
             dir,
             depth: 0,
+            root_parent_id: root.parent_id.clone(),
             parent_id: root.parent_id,
         });
     }
@@ -475,14 +512,10 @@ pub async fn run_download_until(
                 detail: "resume".to_string(),
             });
             // Still record in new manifest
-            manifest_entries.lock().await.insert(
-                task.id.clone(),
-                ManifestEntry {
-                    title: task.title.clone(),
-                    path: relative_path.clone(),
-                    parent_id: task.parent_id.clone(),
-                },
-            );
+            manifest_entries
+                .lock()
+                .await
+                .insert(task.id.clone(), task.manifest_entry(&relative_path));
             if config.include_attachments {
                 spawn_attachment_restore(
                     &mut handles,
@@ -578,7 +611,8 @@ pub async fn run_download_until(
 
     // Only a manifest that records the new paths lets the old files go.
     let old_copies = if manifest_error.is_none() {
-        old_copies::retire_old_copies(&config, &old_manifest, &manifest).await
+        let saved = saved_attachments(&log_entries.lock().await);
+        old_copies::retire_old_copies(&config, &old_manifest, &manifest, &saved).await
     } else {
         Vec::new()
     };
@@ -604,12 +638,17 @@ pub async fn run_download_until(
             "\n{outcome}. Downloaded: {downloaded}, Clobbered: {clobbered}, Skipped: {skipped}, Failed: {failed}"
         );
 
+    // A run that fails returns no old copies, so its error says that files
+    // were moved.
+    let moved = moved_note(&config, &old_copies);
+
     // What finished is in the manifest; whatever else went wrong is moot.
     if cancelled {
         return Err(DownloadCancelled {
             pages: manifest.len(),
             output_dir: params.output_dir.clone(),
             manifest_error: manifest_error.map(|e| format!("{e:#}")),
+            moved,
         }
         .into());
     }
@@ -641,9 +680,10 @@ pub async fn run_download_until(
     }
     if !problems.is_empty() {
         anyhow::bail!(
-            "Download incomplete: {}. See {} for each failure.",
+            "Download incomplete: {}. See {} for each failure.{}",
             problems.join("; "),
-            params.output_dir.join("download.log").display()
+            params.output_dir.join("download.log").display(),
+            moved.map(|note| format!(" {note}")).unwrap_or_default()
         );
     }
 
@@ -651,6 +691,30 @@ pub async fn run_download_until(
         pages: manifest,
         old_copies,
     })
+}
+
+/// Says that old files were moved, if any of `old_copies` were.
+fn moved_note(config: &DownloadConfig, old_copies: &[OldCopy]) -> Option<String> {
+    let moved = old_copies
+        .iter()
+        .filter(|copy| copy.moved_to.is_some())
+        .count();
+    (moved > 0).then(|| {
+        format!(
+            "Old files of {moved} renamed or moved page(s) were moved under {}; download.log \
+             lists them.",
+            config.backup_dir.display()
+        )
+    })
+}
+
+/// The attachment files that `entries` record this run as having saved.
+fn saved_attachments(entries: &[LogEntry]) -> HashSet<PathBuf> {
+    entries
+        .iter()
+        .filter(|entry| entry.action == ATTACHMENT_SAVED)
+        .map(|entry| PathBuf::from(&entry.path))
+        .collect()
 }
 
 /// The `download.log` entry for what became of a page's old copy.
@@ -684,6 +748,9 @@ const META_FILE: &str = "meta.json";
 
 /// The directory beside a page's content file that holds its attachments.
 const ATTACHMENTS_DIR: &str = "attachments";
+
+/// The `download.log` action for an attachment file a run saved.
+const ATTACHMENT_SAVED: &str = "attachment";
 
 /// How many unlisted items the final error describes.
 const MAX_REPORTED_PROBLEMS: usize = 5;
@@ -854,6 +921,7 @@ fn child_to_task(child: ChildPage, parent: &PageTask) -> PageTask {
         dir,
         depth: parent.depth + 1,
         parent_id: Some(parent.id.clone()),
+        root_parent_id: parent.root_parent_id.clone(),
     }
 }
 
@@ -899,6 +967,7 @@ fn spawn_download(
     let task_dir = task.dir.clone();
     let task_parent = task.parent_id.clone();
     let rel_path = relative_path.to_string();
+    let entry = task.manifest_entry(relative_path);
 
     let work = async move {
         let Ok(_permit) = sem_clone.acquire().await else {
@@ -921,14 +990,7 @@ fn spawn_download(
         if !result {
             return;
         }
-        manifest_clone.lock().await.insert(
-            task_id.clone(),
-            ManifestEntry {
-                title: task_title.clone(),
-                path: rel_path,
-                parent_id: task_parent,
-            },
-        );
+        manifest_clone.lock().await.insert(task_id.clone(), entry);
         // Fetch attachment binaries beside the page content. They come after
         // the manifest entry, so a run cancelled while they download still
         // lists the page. A failure leaves the page in place and is counted
@@ -1231,12 +1293,14 @@ async fn download_page_attachments(
         let bytes = match api.download_attachment_bytes(att).await {
             Ok(bytes) => bytes,
             Err(e) => {
+                // With its causes: a draft's 404 is under why it could not
+                // be asked for as one.
                 safe_eprintln!(
-                    "  WARNING: failed to download attachment {} ({owner}): {e}",
+                    "  WARNING: failed to download attachment {} ({owner}): {e:#}",
                     terminal::line(&att.title)
                 );
                 failures += 1;
-                let entry = log("attachment-failed", format!("{e}"));
+                let entry = log("attachment-failed", format!("{e:#}"));
                 log_entries.lock().await.push(entry);
                 continue;
             }
@@ -1269,7 +1333,7 @@ async fn download_page_attachments(
             Ok(()) => {
                 safe_eprintln!("{}", attachment_line(att, &owner));
                 written.push(dest.clone());
-                log("attachment", String::new())
+                log(ATTACHMENT_SAVED, String::new())
             }
             Err(e) => {
                 safe_eprintln!(
@@ -1599,6 +1663,7 @@ mod tests {
             title: "Test Page".to_string(),
             path: "12345-test-page/index.json".to_string(),
             parent_id: Some("99999".to_string()),
+            root: None,
         };
         let json = serde_json::to_string(&entry).unwrap();
         assert!(json.contains("Test Page"));
@@ -1611,6 +1676,7 @@ mod tests {
             title: "Root".to_string(),
             path: "root/index.json".to_string(),
             parent_id: None,
+            root: None,
         };
         let json = serde_json::to_string(&entry).unwrap();
         assert!(!json.contains("parent_id"));
@@ -1625,6 +1691,7 @@ mod tests {
                 title: "Page".to_string(),
                 path: "12345-page/index.json".to_string(),
                 parent_id: None,
+                root: None,
             },
         );
         let json = serde_json::to_string_pretty(&manifest).unwrap();
@@ -1726,6 +1793,7 @@ mod tests {
                 title: "Test".to_string(),
                 path: "12345-test/index.json".to_string(),
                 parent_id: None,
+                root: None,
             },
         );
         write_manifest(dir.path(), &manifest).unwrap();
@@ -2008,6 +2076,7 @@ mod tests {
             dir: PathBuf::from("out/100-parent"),
             depth: 1,
             parent_id: None,
+            root_parent_id: None,
         };
         let child = ChildPage {
             content_type: "page".to_string(),
@@ -2134,6 +2203,7 @@ mod tests {
             dir: PathBuf::from("out/100-leaf"),
             depth: 3,
             parent_id: None,
+            root_parent_id: None,
         };
         let mut queue: VecDeque<PageTask> = VecDeque::new();
         enqueue_children(&api, &task, 3, &mut queue, &CancellationToken::new())
@@ -2166,6 +2236,7 @@ mod tests {
             dir: PathBuf::from("out/100-parent"),
             depth: 0,
             parent_id: None,
+            root_parent_id: None,
         };
         let mut queue: VecDeque<PageTask> = VecDeque::new();
         let err = enqueue_children(&api, &parent, 0, &mut queue, &CancellationToken::new())
@@ -2566,6 +2637,45 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].action, "attachment-failed");
         assert!(entries[0].path.ends_with("img.png"));
+    }
+
+    /// A draft's 404 sits under why it could not be asked for as a draft's,
+    /// and both are recorded (rust-works/jiraiya#649).
+    #[tokio::test]
+    async fn download_page_attachments_records_both_answers_about_a_draft() {
+        let server = wiremock::MockServer::start().await;
+        mock_attachment_list(
+            &server,
+            "12345",
+            serde_json::json!({"results": [{
+                "id": "att-1", "title": "a.txt", "pageId": "12345",
+                "downloadLink": "/download/attachments/a.txt"
+            }]}),
+        )
+        .await;
+        for (path, status, body) in [
+            ("/wiki/download/attachments/a.txt", 404, "draft only"),
+            ("/wiki/rest/api/content/12345", 403, "no read"),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(path))
+                .respond_with(wiremock::ResponseTemplate::new(status).set_body_string(body))
+                .mount(&server)
+                .await;
+        }
+        let temp = tempfile::tempdir().unwrap();
+
+        let log: Mutex<Vec<LogEntry>> = Mutex::new(Vec::new());
+
+        let failures =
+            fetch_attachments(&build_api(&server), "12345", "Page", temp.path(), &log).await;
+
+        assert_eq!(failures, 1);
+        let detail = log.lock().await[0].detail.clone();
+        assert!(
+            detail.contains("no read") && detail.contains("draft only"),
+            "{detail}"
+        );
     }
 
     #[tokio::test]
@@ -4167,13 +4277,14 @@ mod tests {
             pages: 2,
             output_dir: PathBuf::from("out"),
             manifest_error: Some("disk full".to_string()),
+            moved: Some("Old files were moved.".to_string()),
         };
         let manifest = PathBuf::from("out").join(MANIFEST_FILE);
         assert_eq!(
             cancelled.to_string(),
             format!(
                 "Download cancelled after 2 page(s); the rest were not downloaded. {} could \
-                 not be written to list them: disk full",
+                 not be written to list them: disk full. Old files were moved.",
                 manifest.display()
             )
         );

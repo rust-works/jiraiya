@@ -971,7 +971,9 @@ a page since renamed or moved, it moves the old files under `.backups/` once the
 new ones are written, and `skip` leaves them. The result's `old_copies` lists
 each: `path` (the old content file, below `output_dir`), `moved_to` when files
 were moved, `left` for what is still there and `reason` when something was not
-moved. [Bulk download](user-guide.md#bulk-download) says what is moved.
+moved. A call that fails or is cancelled after moving files says so in its
+error, and `download.log` lists them.
+[Bulk download](user-guide.md#bulk-download) says what is moved.
 
 The output path (`output_dir`, or `output_path` for
 `confluence_attachment_download`) resolves as `output_file` does: a relative
