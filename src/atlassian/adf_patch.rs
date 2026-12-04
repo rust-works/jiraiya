@@ -598,8 +598,9 @@ fn check_ids(
     )
 }
 
-/// Collects the non-empty `localId`s (in `attrs` or on the node) and the
-/// inline-comment `annotation` ids of `nodes` and their descendants.
+/// Collects the non-empty `localId`s (in `attrs` or on the node) and
+/// inline-comment `annotation` ids of `nodes` and their descendants. An empty
+/// id names nothing: an `annotation` mark with one anchors no comment.
 fn collect_ids(nodes: &[AdfNode], out: &mut Vec<String>) {
     for node in nodes {
         let attr_id = node
@@ -617,7 +618,8 @@ fn collect_ids(nodes: &[AdfNode], out: &mut Vec<String>) {
             .iter()
             .flatten()
             .filter(|mark| mark.mark_type == "annotation")
-            .filter_map(|mark| mark.attrs.as_ref()?.get("id")?.as_str());
+            .filter_map(|mark| mark.attrs.as_ref()?.get("id")?.as_str())
+            .filter(|id| !id.is_empty());
         out.extend(annotations.map(|id| format!("annotation-id {id}")));
         if let Some(children) = &node.content {
             collect_ids(children, out);
@@ -1410,6 +1412,29 @@ mod tests {
         let edit = PatchEdit::ReplaceSection {
             section: section("Usage"),
             content: blocks(r#"Call it :span[again]{annotation-id="ann-usage"}."#),
+        };
+        apply_patch(&before, &edit).unwrap();
+    }
+
+    /// An earlier re-anchor of an unanchored comment wrote marks with an empty
+    /// id (rust-works/jiraiya#682). They are no comment's, so content may carry
+    /// them any number of times.
+    #[test]
+    fn annotation_marks_with_an_empty_id_are_not_ids() {
+        let mut before = page();
+        let empty: AdfNode = serde_json::from_value(json!(
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "orphan", "marks": [
+                    {"type": "annotation", "attrs": {"annotationType": "inlineComment", "id": ""}}
+                ]}
+            ]}
+        ))
+        .unwrap();
+        before.content.push(empty.clone());
+        assert!(collect_ids_of(std::slice::from_ref(&empty)).is_empty());
+        let edit = PatchEdit::ReplaceSection {
+            section: first_install(),
+            content: vec![empty.clone(), empty],
         };
         apply_patch(&before, &edit).unwrap();
     }

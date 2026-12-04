@@ -89,7 +89,10 @@ pub struct CommentDrift {
     pub marker_ref: Option<String>,
     /// Drift classification.
     pub status: DriftStatus,
-    /// The plaintext the reviewer originally highlighted.
+    /// The plaintext the reviewer originally highlighted. An
+    /// [`DriftStatus::Unanchored`] comment has no mark to find it by in the
+    /// page history, so this is the selection Confluence stores on it, which a
+    /// page edit can have rewritten; empty when it stores none.
     pub original_selection: String,
     /// The text currently bearing the annotation mark (joined across runs).
     /// `None` when the mark was lost, or the comment is unanchored.
