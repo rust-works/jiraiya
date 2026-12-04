@@ -309,8 +309,10 @@ impl std::fmt::Display for DownloadCancelled {
 
 impl std::error::Error for DownloadCancelled {}
 
-/// What a finished download did.
+/// What a finished download did. The CLI has said it all as it went; the MCP
+/// tool returns it.
 #[derive(Debug, Default)]
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub struct Downloaded {
     /// The manifest entries of the pages this run found or put in place, by
     /// page ID.
