@@ -965,6 +965,44 @@ mod tests {
         drop(guard);
     }
 
+    /// A comma in a pasted URL's query adds no item to a list: every
+    /// comma-separated argument that takes URLs refuses it
+    /// (rust-works/jiraiya#721).
+    #[test]
+    fn a_comma_in_a_pasted_urls_query_adds_nothing_to_a_list() {
+        let issue = "https://example.atlassian.net/browse/PROJ-1?assignee=abc,10005";
+        let space = "https://example.atlassian.net/wiki/spaces/ONE?labels=abc,TWO";
+        let project = "https://example.atlassian.net/browse/ONE?assignee=abc,TWO";
+        for args in [
+            [
+                "jira",
+                "sprint",
+                "add",
+                "--sprint-id",
+                "1",
+                "--issues",
+                issue,
+            ]
+            .as_slice(),
+            &["jira", "backlog", "add", "--issues", issue],
+            &["jira", "board", "add", "--board-id", "1", "--issues", issue],
+            &["jira", "rank", "--before", "PROJ-2", "--issues", issue],
+            &["jira", "changelog", issue],
+            &["jira", "read", issue],
+            &["jira", "read", "PROJ-2", issue],
+            &["confluence", "space", "list", "--keys", space],
+            &["jira", "user", "assignable", "--project", project],
+        ] {
+            let argv = std::iter::once("jiraiya").chain(args.iter().copied());
+            let Err(error) = Cli::try_parse_from(argv) else {
+                panic!("{args:?} was taken");
+            };
+            let error = error.to_string();
+            assert!(error.contains("cannot tell where"), "{args:?}: {error}");
+        }
+        crate::cli::atlassian::pasted_url::take_parsed_urls();
+    }
+
     /// Filter and project URLs, in a positional argument, a flag, a
     /// comma-separated list and a share target, send exactly the requests the
     /// bare values do, and one for another site sends nothing

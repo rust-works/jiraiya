@@ -61,9 +61,29 @@ fn keep(urls: impl IntoIterator<Item = Url>) {
     PARSED_URLS.with(|parsed| parsed.borrow_mut().extend(urls));
 }
 
-/// Resolves each of `items` as a `kind`, and joins them with commas. The URLs
+/// Resolves each item of the comma-separated list `input` as a `kind`, and
+/// joins them with commas again. A list with no URL is left as it is. The URLs
 /// are kept only once every item resolves.
-fn resolve_list(kind: RefKind, items: &[&str]) -> Result<String, String> {
+///
+/// A URL with a query or fragment must be the last item, or be followed by
+/// another URL: the comma after it may be the URL's own, and the rest of the
+/// URL would be taken for another item (rust-works/jiraiya#721).
+fn parse_list(kind: RefKind, input: &str) -> Result<String, String> {
+    if !input.contains("://") {
+        return Ok(input.to_string());
+    }
+    let items: Vec<&str> = input.split(',').map(str::trim).collect();
+    // What follows a URL's query may be the rest of it.
+    if items
+        .windows(2)
+        .any(|pair| is_url(pair[0]) && pair[0].contains(['?', '#']) && !is_url(pair[1]))
+    {
+        return Err(format!(
+            "cannot tell where a URL ends in {input:?}: write a comma in a URL as %2C; if the \
+             comma separates two items, leave out the URL's query and fragment, or give its key \
+             instead"
+        ));
+    }
     let resolved = items
         .iter()
         .map(|item| resolve_one(kind, item))
@@ -103,13 +123,10 @@ pub fn nonempty_issue_key(input: &str) -> Result<String, String> {
 ///
 /// # Errors
 ///
-/// A URL that names no issue.
+/// A URL that names no issue, or one whose query or fragment holds a comma
+/// that cannot be told from the list's.
 pub fn issue_keys(input: &str) -> Result<String, String> {
-    if !input.contains("://") {
-        return Ok(input.to_string());
-    }
-    let items: Vec<&str> = input.split(',').map(str::trim).collect();
-    resolve_list(RefKind::Issue, &items)
+    parse_list(RefKind::Issue, input)
 }
 
 /// A Confluence page (or folder) ID, or a page URL.
@@ -146,6 +163,16 @@ pub fn content_id(input: &str) -> Result<String, String> {
 /// A URL that names no space.
 pub fn space_key(input: &str) -> Result<String, String> {
     parse(RefKind::Space, input)
+}
+
+/// Comma-separated space keys, each of which may be a URL in the space.
+///
+/// # Errors
+///
+/// A URL that names no space, or one whose query or fragment holds a comma
+/// that cannot be told from the list's.
+pub fn space_keys(input: &str) -> Result<String, String> {
+    parse_list(RefKind::Space, input)
 }
 
 /// A Jira board ID, or a board URL.
@@ -242,21 +269,7 @@ fn split_role(value: &str) -> Result<(&str, Option<&str>), String> {
 /// A URL that names no project, or one whose query or fragment holds a comma
 /// that cannot be told from the list's.
 pub fn project_keys(input: &str) -> Result<String, String> {
-    if !input.contains("://") {
-        return Ok(input.to_string());
-    }
-    let items: Vec<&str> = input.split(',').map(str::trim).collect();
-    // What follows a URL's query may be the rest of it.
-    if items
-        .windows(2)
-        .any(|pair| is_url(pair[0]) && pair[0].contains(['?', '#']) && !is_url(pair[1]))
-    {
-        return Err(format!(
-            "cannot tell where a URL ends in {input:?}: write a comma in a URL as %2C, or repeat \
-             the option for each project"
-        ));
-    }
-    resolve_list(RefKind::Project, &items)
+    parse_list(RefKind::Project, input)
 }
 
 #[cfg(test)]
@@ -435,6 +448,55 @@ mod tests {
         }
         let message = project_keys("ONE,https://example.atlassian.net/browse/TWO-1").unwrap_err();
         assert!(message.contains("names no project key"), "{message}");
+        assert!(take_parsed_urls().is_empty());
+    }
+
+    #[test]
+    fn a_urls_query_ends_a_list_or_comes_before_another_url() {
+        take_parsed_urls();
+        let url = |key: &str| format!("https://example.atlassian.net/browse/{key}");
+        for (parser, one, two) in [
+            (
+                issue_keys as fn(&str) -> Result<String, String>,
+                "PROJ-1",
+                "PROJ-2",
+            ),
+            (project_keys, "ONE", "TWO"),
+        ] {
+            for input in [
+                format!("{two},{}?a=1", url(one)),
+                format!("{}?a=1,{}", url(one), url(two)),
+                // Without a query or fragment the comma is the list's.
+                format!("{},{two}", url(one)),
+            ] {
+                parser(&input).unwrap();
+            }
+            for input in [
+                format!("{}?a=1,{two}", url(one)),
+                format!("{}?a=b,10005", url(one)),
+                format!("{}#a,{two}", url(one)),
+                format!("{}?a=1,", url(one)),
+                format!("{two},{}?a=1, {two}", url(one)),
+            ] {
+                let message = parser(&input).unwrap_err();
+                assert!(message.contains("cannot tell where"), "{input}: {message}");
+            }
+        }
+        take_parsed_urls();
+    }
+
+    #[test]
+    fn space_key_lists_resolve_each_url() {
+        take_parsed_urls();
+        let space = "https://example.atlassian.net/wiki/spaces/ONE";
+        assert_eq!(space_keys("ONE, TWO").unwrap(), "ONE, TWO");
+        assert_eq!(space_keys(&format!("TWO, {space}")).unwrap(), "TWO,ONE");
+        assert_eq!(take_parsed_urls().len(), 1);
+        let message = space_keys(&format!("{space}?a=b,TWO")).unwrap_err();
+        assert!(message.contains("cannot tell where"), "{message}");
+        // A comma written as %2C is not read back as two keys.
+        let message = space_keys(&format!("{space}%2CTWO")).unwrap_err();
+        assert!(message.contains("names no space key"), "{message}");
         assert!(take_parsed_urls().is_empty());
     }
 

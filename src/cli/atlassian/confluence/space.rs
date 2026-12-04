@@ -51,7 +51,9 @@ impl SpaceCommand {
 pub struct ListCommand {
     /// Filter to specific space keys. Combined with `--type`/`--status` as AND.
     /// Also takes a URL in the space.
-    #[arg(long, value_delimiter = ',', value_parser = pasted_url::space_key)]
+    // Split by `execute`, not by clap, so that the parser sees where a comma
+    // stands in a URL.
+    #[arg(long, value_parser = pasted_url::space_keys)]
     pub keys: Vec<String>,
 
     /// Filter by space type. Common values: `global`, `personal`,
@@ -84,7 +86,7 @@ impl ListCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let keys_refs: Vec<&str> = self.keys.iter().map(String::as_str).collect();
+        let keys_refs = split_keys(&self.keys);
         run_list(
             &api,
             &keys_refs,
@@ -96,6 +98,12 @@ impl ListCommand {
         )
         .await
     }
+}
+
+/// The keys of the `--keys` arguments given, each of which may list several
+/// with commas.
+fn split_keys(args: &[String]) -> Vec<&str> {
+    args.iter().flat_map(|arg| arg.split(',')).collect()
 }
 
 /// Fetches and displays a page of spaces.

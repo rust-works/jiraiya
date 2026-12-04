@@ -27,12 +27,9 @@ use crate::utils::terminal::{safe_eprintln, Document};
 pub struct ReadCommand {
     /// JIRA issue keys (e.g., PROJ-123), one or more, separated by spaces or
     /// commas. Each also takes the issue's URL.
-    #[arg(
-        required = true,
-        num_args = 1..,
-        value_delimiter = ',',
-        value_parser = pasted_url::issue_key
-    )]
+    // Split by [`dedupe_keys`], not by clap, so that the parser sees where a
+    // comma stands in a URL.
+    #[arg(required = true, num_args = 1.., value_parser = pasted_url::issue_keys)]
     pub keys: Vec<String>,
 
     /// Output file (writes to stdout if omitted).
@@ -160,11 +157,13 @@ async fn run_read_section(
     output_section(&item, selector, out_file, instance_url)
 }
 
-/// The keys given, trimmed, without blanks or repeats (the first occurrence
-/// keeps its place).
-pub(crate) fn dedupe_keys(keys: &[String]) -> Vec<String> {
+/// The keys of the arguments given, each of which may list several with
+/// commas: trimmed, without blanks or repeats (the first occurrence keeps its
+/// place).
+pub(crate) fn dedupe_keys(args: &[String]) -> Vec<String> {
     let mut unique: Vec<String> = Vec::new();
-    for key in keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
+    let keys = args.iter().flat_map(|arg| arg.split(','));
+    for key in keys.map(str::trim).filter(|k| !k.is_empty()) {
         if !unique.iter().any(|k| k == key) {
             unique.push(key.to_string());
         }
@@ -742,7 +741,7 @@ mod tests {
             read: ReadCommand,
         }
         let cli = Cli::try_parse_from(["read", "PROJ-1,PROJ-2", "PROJ-3"]).unwrap();
-        assert_eq!(cli.read.keys, ["PROJ-1", "PROJ-2", "PROJ-3"]);
+        assert_eq!(dedupe_keys(&cli.read.keys), ["PROJ-1", "PROJ-2", "PROJ-3"]);
         assert!(Cli::try_parse_from(["read"]).is_err());
     }
 }

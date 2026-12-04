@@ -200,9 +200,13 @@ address a browser shows for it, so a link can be pasted as it is:
 | Filter ID                    | `https://example.atlassian.net/issues/?filter=10000`, or any URL with `?filter=`; `?filterId=` or `?requestId=` on a `.jspa` URL                                                                                          |
 | Project key                  | `https://example.atlassian.net/jira/software/projects/PROJ`, or any board, queue or settings page under it; `/projects/PROJ`; `/browse/PROJ`; `/plugins/servlet/project-config/PROJ`; `?projectKey=PROJ` on a `.jspa` URL |
 
-A comma-separated list of issue keys (`--issues`) or of projects
-(`jira user assignable --project`) may mix keys and URLs. A command that takes
-a page or a blog post ID with `--blog` takes either kind of URL; one that takes
+A comma-separated list of issue keys (`--issues`, `jira read`,
+`jira changelog`), of projects (`jira user assignable --project`) or of spaces
+(`confluence space list --keys`) may mix keys and URLs. In one, a comma after a
+URL's query or fragment is refused unless another URL follows it, since it may
+be the URL's own: write a comma in a URL as `%2C`, and where it separates two
+items, leave out the query and fragment or give the key. A command that takes a
+page or a blog post ID with `--blog` takes either kind of URL; one that takes
 only a page refuses a blog post's URL, and the reverse.
 
 A filter's URL names the saved filter alone: its other parameters, such as a
@@ -213,10 +217,9 @@ project in its path (`/projects/PROJ/issues/PROJ-123`) names that project. In a
 share target of `jira filter create` or `jira filter update`, the URL stands
 for the key: `--share project:<URL>`, or `--share project:<URL>:ROLE` for one
 role. With a role, the URL cannot have a query or fragment, and the role cannot
-hold `:`, `/`, `?` or `#`; give the key where one does. A comma after a URL's
-query in a list of projects is refused unless another URL follows it: write it
-as `%2C`, or repeat `--project`. Keys written in an input file, such as a
-document's frontmatter or a `jira bulk create` file, are not read as URLs.
+hold `:`, `/`, `?` or `#`; give the key where one does. Keys written in an input
+file, such as a document's frontmatter or a `jira bulk create` file, are not
+read as URLs.
 
 The key or ID is read from the URL on your machine. A tiny link is decoded
 rather than followed, and no request goes to the URL's host. The URL must be
