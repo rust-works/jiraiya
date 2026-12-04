@@ -25,7 +25,9 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_link_tables::{Stored, FRAGMENTS, KEPT, REWRITTEN};
+use crate::atlassian::confluence_link_tables::{
+    Stored, FRAGMENTS, KEPT, REWRITTEN, SITE_ADDRESSES,
+};
 use crate::atlassian::confluence_links::LinkWrite;
 use crate::atlassian::confluence_types::PageStatus;
 
@@ -59,7 +61,8 @@ impl Row {
 }
 
 /// Every row of the tables: [`KEPT`], then [`REWRITTEN`], then
-/// [`FRAGMENTS`].
+/// [`FRAGMENTS`], then [`SITE_ADDRESSES`], which name nothing on the site and
+/// so are kept.
 pub fn rows() -> Vec<Row> {
     let same = |href, stored| Row {
         href,
@@ -80,6 +83,7 @@ pub fn rows() -> Vec<Row> {
                     comment,
                 }),
         )
+        .chain(SITE_ADDRESSES.iter().map(|&href| same(href, Stored::Kept)))
         .collect()
 }
 
@@ -460,7 +464,13 @@ mod tests {
     #[test]
     fn rows_hold_every_table_row_in_order() {
         let rows = rows();
-        assert_eq!(rows.len(), KEPT.len() + REWRITTEN.len() + FRAGMENTS.len());
+        assert_eq!(
+            rows.len(),
+            KEPT.len() + REWRITTEN.len() + FRAGMENTS.len() + SITE_ADDRESSES.len()
+        );
+        let site = rows[KEPT.len() + REWRITTEN.len() + FRAGMENTS.len()];
+        assert_eq!(site.href, SITE_ADDRESSES[0]);
+        assert_eq!(site.comment, Stored::Kept);
         let first = rows[0];
         assert_eq!(first.href, KEPT[0]);
         let rewritten = rows[KEPT.len()];

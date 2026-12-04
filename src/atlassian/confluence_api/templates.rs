@@ -21,7 +21,7 @@ use super::{check_labels_can_be_added, label_names, page_limit, ConfluenceApi, G
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_links::{check_links, LinkWrite};
+use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_template::{
     fill_variables, render_template, ConfluenceTemplate, ConfluenceTemplatePage, TemplateBody,
     TemplateEntry, TemplateFormat, TemplateKind,
@@ -206,7 +206,7 @@ impl ConfluenceApi {
         let filled = fill_variables(doc, values)?;
         let adf = ValidatedAdfDocument::try_new(filled.doc)
             .with_context(|| format!("The body of template {id} is not valid ADF"))?;
-        check_links(&adf, LinkWrite::Create)?;
+        check_body(&adf, LinkWrite::Create)?;
         let (global, other): (Vec<String>, Vec<String>) = template
             .labels
             .iter()

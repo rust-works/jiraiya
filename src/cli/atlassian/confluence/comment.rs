@@ -9,7 +9,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::confluence_api::{ConfluenceApi, OnReplies, BLOG_FLAG_CLI};
-use crate::atlassian::confluence_links::{check_links, LinkWrite};
+use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_media::{
     check_comment_unknown_media, CommentWrite, OnUnknownMedia,
 };
@@ -900,7 +900,7 @@ fn parse_comment_input(
         }
     };
     check_comment_body(&validated, &input_name(file))?;
-    check_links(&validated, LinkWrite::Comment)?;
+    check_body(&validated, LinkWrite::Comment)?;
     let on_unknown = if unlink_media {
         OnUnknownMedia::Unlink
     } else {

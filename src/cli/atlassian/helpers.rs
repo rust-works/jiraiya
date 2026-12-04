@@ -15,7 +15,7 @@ use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, EDIT_CLI};
-use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
+use crate::atlassian::confluence_links::{body_losses, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
@@ -717,13 +717,13 @@ fn conversion_warnings(markdown: &str) -> Vec<String> {
 
 /// What converting `markdown`, the body of a page or blog post, and updating
 /// it with the result warns about, without reporting it: what the conversion
-/// loses and what Confluence will change in the links.
+/// loses and what Confluence will not store as asked.
 fn page_body_warnings(markdown: &str) -> Vec<String> {
     let (adf, warned) = warnings::probe(|| markdown_to_adf(markdown));
-    let links = adf
+    let stored = adf
         .into_iter()
-        .flat_map(|adf| link_warnings(&adf, LinkWrite::Update));
-    warned.into_iter().chain(links).collect()
+        .flat_map(|adf| body_losses(&adf, LinkWrite::Update));
+    warned.into_iter().chain(stored).collect()
 }
 
 /// `adf`, the body of a page or blog post as it was read, to be sent back.

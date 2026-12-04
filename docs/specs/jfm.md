@@ -1343,7 +1343,7 @@ ADF v1.
 | `alignment`       | Trailing block attr: `{align=center}`                   |
 | `indentation`     | Trailing block attr: `{indent=N}`                       |
 | `breakout`        | Trailing block attr: `{breakout=wide breakoutWidth=N}`  |
-| `border`          | On media/table cells: `border-color=#hex border-size=N` |
+| `border`          | `border-color`, `border-size`: [cells](#cell-borders)   |
 
 > **Colours.** A `color` or `bg` is `#rrggbb`, six hex digits
 > (`^#[0-9a-fA-F]{6}$`, the pinned schema's pattern). The converter writes it
@@ -1578,15 +1578,17 @@ A link with no text shows its URL: `[](url)` is the text `url`, linked to it.
 
 The URL is the link mark's `href`, which the ADF schema types as a plain
 string, so any URL is accepted: an absolute URL, a fragment such as
-`[top](#section)`, or a relative reference such as
-`[x](/wiki/spaces/ENG/overview)`. Confluence stores most fragments and relative
-references as written, and replaces an `href` it cannot keep (such as
-`javascript:` links, `tel:+15551234567`, or a bare path with a space) with `#`;
-Jira stores any `href` as written.
+`[top](#section)`, or a relative reference such as `[x](/browse/ENG-1)`. Jira
+stores any `href` as written. Confluence stores most fragments and relative
+references as written, but replaces an `href` it cannot keep (such as
+`javascript:` links, `tel:+15551234567`, or a bare path with a space) with `#`,
+and a relative reference to a space, page or blog post that exists on the site,
+such as `[x](/wiki/spaces/ENG/overview)`, with [its full
+address](#relative-addresses-of-spaces-pages-and-blog-posts).
 
 A page write, a create and a comment on Confluence warn, naming the link's text,
-when Confluence will change an `href`, and still send it as written, so a page
-as Confluence stored it writes back. Confluence replaces these with `#`, as
+when Confluence will or may change an `href`, and still send it as written, so a
+page as Confluence stored it writes back. Confluence replaces these with `#`, as
 observed on Confluence Cloud (for a bare fragment, see below):
 
 - an empty `href`, or one holding a line break, a tab, U+007F, a C1 control
@@ -1682,6 +1684,47 @@ text, or without any by its URL: `see [![logo](https://example.com/a.png)](https
 is the text `logo` linked to `https://example.com`, and the image's address is
 dropped, with a warning. Put a linked image on a line of its own to keep both
 (see [Images](#links-and-comments-on-media)).
+
+#### Relative addresses of spaces, pages and blog posts
+
+On a create, an update and a comment alike, Confluence replaces a relative
+address that names a space, page or blog post with that content's full address,
+when it exists on the site (rust-works/jiraiya#503). What comes before
+`/spaces/` makes no difference: `/wiki/spaces/…`, `/spaces/…`,
+`wiki/spaces/…`, `../spaces/…` and even `//example.com/spaces/…` are all taken
+for the site's own, though an address that starts `spaces/…` is kept.
+Below, `site` stands for the site's own address.
+
+| Written                          | Stored                                             |
+|----------------------------------|----------------------------------------------------|
+| `/wiki/spaces/ENG`               | `https://site/wiki/spaces/ENG`                     |
+| `/wiki/spaces/eng/overview`      | `https://site/wiki/spaces/ENG`                     |
+| `/wiki/spaces/ENG/overview?x=1`  | `https://site/wiki/spaces/ENG`                     |
+| `/wiki/spaces/OLD/pages/123`     | `https://site/wiki/spaces/ENG/pages/123`           |
+| `/wiki/spaces/ENG/pages/123/a/b` | `https://site/wiki/spaces/ENG/pages/123`           |
+| `/wiki/spaces/ENG/pages/123#top` | `https://site/wiki/spaces/ENG/pages/123/Title#top` |
+| `/wiki/spaces/ENG/blog/456`      | `https://site/wiki/spaces/ENG/blog/2026/01/02/456` |
+
+- A space's address is replaced when it ends at the key, with or without `/`,
+  or at `/overview`. A query or fragment straight after the key keeps it as
+  written, as do `/overview#top` and `/overview/?x=1`.
+- A page's address (`/spaces/…/pages/ID`) is replaced whatever its space key and
+  whatever follows the ID, under the key of the page's own space. A fragment is
+  kept, after the page's title. A query (`?x=1`) keeps the address as written.
+- A blog post's (`/spaces/…/blog/ID`, or with `YYYY/MM/DD/` before the ID) is
+  replaced likewise, under the post's own date. A query keeps it as written, as
+  does a fragment straight after the ID.
+- An address of something that does not exist is kept, as are other paths, such
+  as `/wiki/x/AbCd` short links, `/wiki/display/ENG`,
+  `/wiki/pages/viewpage.action?pageId=123`, `/browse/ENG-1` and attachment
+  download paths.
+
+jiraiya looks nothing up, so it warns of every address in a form that is
+replaced, saying that it will be if the site has that content. Confluence
+rewrites an absolute address on its own site in the same way (dropping
+`/overview` or a page's title), which jiraiya does not report: the link goes
+where it did. To keep a document unchanged by a write, link with the full
+address as Confluence stores it, which is what a read gives.
 
 ### Nodes JFM Cannot Hold
 
@@ -2661,8 +2704,8 @@ Header spanning two columns
 :::
 :::
 :::tr
-:::td{border-color=#091e42 border-size=2}
-Cell with border mark
+:::td{bg=#e6fcff valign=top}
+Cell with attributes
 :::
 :::td
 Simple cell
@@ -2688,6 +2731,23 @@ A pipe table's first row is its header row, and its separator row gives every
 cell of a column the alignment of its header. A table whose first row is not all
 headers, in which some cell differs from its column, or whose rows have
 `localId`s, is written in directive form.
+
+### Cell Borders
+
+Neither product stores a border on a table cell or header cell
+(rust-works/jiraiya#502), although a directive cell takes `border-color` and
+`border-size` and the conversion writes the `border` mark they give:
+
+- Confluence drops the mark from a page, a blog post and a comment, saying the
+  write succeeded, so the cell shows no border and reads back without one. A
+  page write, a create and a comment warn that it will not be stored, and still
+  send it.
+- Jira refuses a description holding one with an HTTP 400 that says only that
+  the document is not valid ADF.
+
+The same goes for a `backgroundColor` mark on a cell, which only ADF input can
+give: set the cell's `background` attribute (`bg=`) instead, which both keep. A
+[border on an image](#border-mark-on-media) is stored by Confluence.
 
 ## Media Nodes
 

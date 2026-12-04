@@ -27,7 +27,7 @@ use crate::atlassian::confluence_api::{
     LABELS_MCP, LONG_TASK_WAIT_INTERVAL, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP,
     RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
 };
-use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
+use crate::atlassian::confluence_links::{body_warnings, check_body, LinkWrite};
 use crate::atlassian::confluence_media::{
     check_comment_unknown_media, check_unknown_media, BodyWrite, CommentWrite, OnUnknownMedia,
 };
@@ -1799,7 +1799,7 @@ pub async fn list_comment_replies_yaml(
 
 /// Converts a comment body that `write` sends, refusing a blank one (see
 /// [`check_comment_body`]) and one Confluence would refuse, and reporting what
-/// it will change in the body's links (see [`check_links`]). Media Confluence
+/// it will drop or change in the body (see [`check_body`]). Media Confluence
 /// cannot find is refused too, or warned of with `unlink_media` (see
 /// [`check_comment_unknown_media`]).
 fn comment_body(
@@ -1809,7 +1809,7 @@ fn comment_body(
 ) -> Result<ValidatedAdfDocument> {
     let adf = body_to_validated_adf(content)?;
     check_comment_body(&adf, "`content`")?;
-    check_links(&adf, LinkWrite::Comment)?;
+    check_body(&adf, LinkWrite::Comment)?;
     for warning in check_comment_unknown_media(&adf, write, on_unknown_media(unlink_media))? {
         warnings::report(warning);
     }
@@ -4968,7 +4968,7 @@ pub(super) async fn create_content(
         ContentFormat::Jfm => body_to_validated_adf(content)?,
         ContentFormat::Adf => ValidatedAdfDocument::try_new(AdfDocument::from_json_str(content)?)?,
     };
-    check_links(&adf, LinkWrite::Create)?;
+    check_body(&adf, LinkWrite::Create)?;
     let media_warnings = check_unknown_media(
         &adf,
         BodyWrite::Create,
@@ -5219,7 +5219,7 @@ pub(super) async fn write_content(
             let mut warnings = vec![format!(
                 "the {content_type} was not read ({err:#}); only the input was checked"
             )];
-            warnings.extend(link_warnings(&content.adf, LinkWrite::Update));
+            warnings.extend(body_warnings(&content.adf, LinkWrite::Update));
             warnings.extend(media_warnings);
             return Ok(prepend_warnings_key(&warnings, preview));
         }

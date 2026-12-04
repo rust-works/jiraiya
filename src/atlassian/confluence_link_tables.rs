@@ -1,4 +1,4 @@
-//! What Confluence Cloud was observed to store for each of some 640 link
+//! What Confluence Cloud was observed to store for each of some 740 link
 //! addresses (`href`s), on each kind of request ([`LinkWrite`]).
 //!
 //! These rows are the evidence behind [`crate::atlassian::confluence_links`]:
@@ -16,7 +16,6 @@
 /// it and a comment. A carriage return, alone or before a line feed, was
 /// stored as a line feed. Bare fragments are in [`FRAGMENTS`].
 pub const KEPT: &[&str] = &[
-    "/wiki/spaces/X/pages/1",
     "relative/path.html",
     "../up.html",
     "?q=1",
@@ -123,8 +122,57 @@ pub const KEPT: &[&str] = &[
     "/wiki/a%3Ab",
     "?q=a%3Ab",
     "a/b%3Ac",
-    "/wiki/spaces/X/pages/1#section",
     "https://example.com/x#section",
+    // rust-works/jiraiya#503: relative addresses kept although what they
+    // name exists, with the placeholder key `NOSPACE` and the ID `1`. Others
+    // that name existing content are in [`SITE_ADDRESSES`].
+    "/wiki/spaces/NOSPACE?x=1",
+    "/wiki/spaces/NOSPACE?",
+    "/wiki/spaces/NOSPACE#section",
+    "/wiki/spaces/NOSPACE#",
+    "/wiki/spaces/NOSPACE/?x=1",
+    "/wiki/spaces/NOSPACE/overview#section",
+    "/wiki/spaces/NOSPACE/overview#",
+    "/wiki/spaces/NOSPACE/overview?#section",
+    "/wiki/spaces/NOSPACE/overview?x=/y",
+    "/wiki/spaces/NOSPACE/overview/?x=1",
+    "/wiki/spaces/NOSPACE/overview/#section",
+    "/wiki/spaces/NOSPACE//overview",
+    "/wiki/spaces/NOSPACE/OVERVIEW",
+    "/wiki/spaces/NOSPACE/overview/extra",
+    "/wiki/spaces/NOSPACE/other",
+    "/wiki/spaces/NOSPACE/pages",
+    "/wiki/spaces/NOSPACE%20/overview",
+    "/wiki/spaces/NOSPACE/Pages/1",
+    "/wiki/Spaces/NOSPACE/overview",
+    "/wiki/spaces/NOSPACE/pages/1?x=1",
+    "/wiki/spaces/NOSPACE/pages/1?x#section",
+    "/wiki/spaces/NOSPACE/pages/1/?x=1",
+    "/wiki/spaces/NOSPACE/pages/1/slug#a?b",
+    "/wiki/spaces/NOSPACE/pages/01",
+    "/wiki/spaces/NOSPACE/pages/1abc",
+    "/wiki/spaces/NOSPACE/pages/%31",
+    "/wiki/spaces/NOSPACE/pages/edit-v2/1",
+    "/wiki/spaces/NOSPACE/blog",
+    "/wiki/spaces/NOSPACE/blog/1?x=1",
+    "/wiki/spaces/NOSPACE/blog/1#section",
+    "/wiki/spaces/NOSPACE/blog/1#",
+    "/wiki/spaces/NOSPACE/blog/1abc",
+    "/wiki/spaces/NOSPACE/blog/2026/01/02/1?x=1",
+    "/wiki/spaces/NOSPACE/blog/2026/01/02/1#section",
+    "/wiki/spaces/NOSPACE/blog/2026/01/1",
+    "/spaces/x/spaces/NOSPACE/overview",
+    "/xspaces/NOSPACE/overview",
+    "spaces/NOSPACE/overview",
+    "?p=/spaces/NOSPACE/overview",
+    "/wiki?x=/spaces/NOSPACE",
+    "/wiki/x/AbCd",
+    "/wiki/display/NOSPACE",
+    "/wiki/pages/viewpage.action?pageId=1",
+    "/wiki/download/attachments/1/a.png",
+    "/wiki/home",
+    "/browse/ABC-1",
+    "https://example.com/wiki/spaces/NOSPACE/overview",
     // rust-works/jiraiya#303: `tel`, `callto`, `cvs` and `irc6` are kept
     // schemes, and what follows a scheme's colon (or `//`, for a host)
     // may start with a letter or a number of any script, or `/`.
@@ -624,6 +672,77 @@ pub enum Stored {
 }
 
 use Stored::{CommentAddress, Dropped, Hash, Kept, PageAddress};
+
+/// Relative `href`s Confluence Cloud replaced, on each kind of request, with
+/// the full address of the space, page or blog post each names, when that
+/// existed on the site (rust-works/jiraiya#503).
+///
+/// They are written here with the placeholder space key `NOSPACE` and the ID
+/// `1`, which name nothing, so Confluence keeps each as sent. jiraiya looks
+/// nothing up, and warns of each that its content may be so replaced.
+pub const SITE_ADDRESSES: &[&str] = &[
+    // A space.
+    "/wiki/spaces/NOSPACE",
+    "/wiki/spaces/NOSPACE/",
+    "/wiki/spaces/NOSPACE//",
+    "/wiki/spaces/NOSPACE/overview",
+    "/wiki/spaces/NOSPACE/overview/",
+    "/wiki/spaces/NOSPACE/overview?",
+    "/wiki/spaces/NOSPACE/overview??",
+    "/wiki/spaces/NOSPACE/overview?x=1",
+    "/wiki/spaces/NOSPACE/overview?x=1#section",
+    "/wiki/spaces/NOSPACE/overview?x#",
+    "/wiki/spaces/NOSPACE/overview?q=a%3Ab",
+    // Whatever comes before `/spaces/` makes no difference.
+    "/spaces/NOSPACE",
+    "/spaces/NOSPACE/overview",
+    "wiki/spaces/NOSPACE/overview",
+    "./spaces/NOSPACE/overview",
+    "./wiki/spaces/NOSPACE/overview",
+    "../spaces/NOSPACE/overview",
+    "../../spaces/NOSPACE/overview",
+    "x/spaces/NOSPACE/overview",
+    "spaces/spaces/NOSPACE/overview",
+    "/jira/spaces/NOSPACE/overview",
+    "/wiki/wiki/spaces/NOSPACE/overview",
+    "/WIKI/spaces/NOSPACE/overview",
+    "//spaces/NOSPACE/overview",
+    "//wiki/spaces/NOSPACE/overview",
+    "//example.com/spaces/NOSPACE/overview",
+    // A page.
+    "/wiki/spaces/NOSPACE/pages/1",
+    "/wiki/spaces/NOSPACE/pages/1/",
+    "/wiki/spaces/NOSPACE/pages/1//",
+    "/wiki/spaces/NOSPACE/pages/1/Title",
+    "/wiki/spaces/NOSPACE/pages/1/a/b",
+    "/wiki/spaces/NOSPACE/pages/1?",
+    "/wiki/spaces/NOSPACE/pages/1/Title?",
+    "/wiki/spaces/NOSPACE/pages/1#",
+    "/wiki/spaces/NOSPACE/pages/1#section",
+    "/wiki/spaces/NOSPACE/pages/1#a?b",
+    "/wiki/spaces/NOSPACE/pages/1?#section",
+    "/wiki/spaces/NOSPACE/pages/1/#section",
+    "/wiki/spaces/NOSPACE/pages/1/Title#section",
+    "/wiki/spaces//pages/1",
+    "wiki/spaces/NOSPACE/pages/1",
+    "/spaces/NOSPACE/pages/1",
+    "//example.com/wiki/spaces/NOSPACE/pages/1",
+    // A blog post.
+    "/wiki/spaces/NOSPACE/blog/1",
+    "/wiki/spaces/NOSPACE/blog/1/",
+    "/wiki/spaces/NOSPACE/blog/1?",
+    "/wiki/spaces/NOSPACE/blog/1/Title",
+    "/wiki/spaces/NOSPACE/blog/1/a/b",
+    "/wiki/spaces/NOSPACE/blog/1/#section",
+    "/wiki/spaces/NOSPACE/blog/1/Title#section",
+    "/wiki/spaces/NOSPACE/blog/2026/01/02/1",
+    "/wiki/spaces/NOSPACE/blog/2026/01/02/1/",
+    "/wiki/spaces/NOSPACE/blog/2026/01/02/1?",
+    "/wiki/spaces/NOSPACE/blog/2026/01/02/1/Title",
+    "/wiki/spaces/NOSPACE/blog/2026/01/02/1/Title#section",
+    "/wiki/spaces/NOSPACE/blog/99/1/1/1",
+    "/wiki/spaces//blog/1",
+];
 
 /// Bare fragments, each with what Confluence Cloud stored for it.
 ///
