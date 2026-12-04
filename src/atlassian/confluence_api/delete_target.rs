@@ -36,9 +36,18 @@ pub struct CommentDeleteTarget {
     pub name: String,
     /// What becomes of its replies, when it has any.
     replies: Option<OrphanedReplies>,
-    /// The `id` of its highlight mark, which a delete leaves in the body
+    /// Its highlight mark, which a delete does not take out of the body
     /// (rust-works/jiraiya#683).
-    mark: Option<String>,
+    mark: Option<Mark>,
+}
+
+/// The highlight mark an inline comment names as its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mark {
+    /// The mark's `id`, its `annotation-id` in JFM.
+    id: String,
+    /// ` on page 456`, as [`holder`] gives it.
+    on: String,
 }
 
 /// What Confluence does with the replies of a comment it deletes. The cases of
@@ -163,29 +172,33 @@ impl CommentDeleteTarget {
     /// What the delete leaves in the body, to say once the comment is deleted,
     /// or `None` when the read named no highlight mark of its own. Cloud takes
     /// no mark out of the body, and makes no new version of it
-    /// (rust-works/jiraiya#683).
+    /// (rust-works/jiraiya#683). The body is not read, and may have lost the
+    /// mark before the delete, so the note does not say it is there.
     pub fn mark_note(&self) -> Option<String> {
-        self.mark.as_ref().map(|id| {
+        self.mark.as_ref().map(|Mark { id, on }| {
             format!(
-                "Confluence keeps its highlight mark, annotation-id {id}, in the body, though \
-                 page view no longer shows it. To remove it, write the content without that \
-                 annotation-id, keeping the text."
+                "Confluence leaves the body{on} as it was, so any highlight mark there with \
+                 annotation-id {id} stays, though page view does not show it. To remove it, \
+                 write the content without that annotation-id, keeping the text."
             )
         })
     }
 }
 
-/// The `id` of the highlight mark of the `kind` comment `read` from Cloud.
-/// Only an inline comment that starts a thread has one, and one anchored to no
-/// text has a marker that is empty or left out.
-fn own_mark(kind: CommentKind, read: &Value) -> Option<String> {
+/// The highlight mark of the `kind` comment `read` from Cloud. Only an inline
+/// comment that starts a thread has one, and one anchored to no text has a
+/// marker that is empty or left out.
+fn own_mark(kind: CommentKind, read: &Value) -> Option<Mark> {
     if kind != CommentKind::Inline || !read["parentCommentId"].is_null() {
         return None;
     }
     read["properties"]["inlineMarkerRef"]
         .as_str()
         .filter(|id| !id.is_empty())
-        .map(terminal::line)
+        .map(|id| Mark {
+            id: terminal::line(id),
+            on: holder(read),
+        })
 }
 
 /// A reply, as far as counting the replies of a comment reads it.
@@ -584,11 +597,21 @@ mod tests {
     #[tokio::test]
     async fn only_a_comment_with_a_mark_of_its_own_leaves_one_behind() {
         let marked = serde_json::json!({"inlineMarkerRef": "m-1"});
-        for (kind, mut read, mark) in [
+        for (kind, mut read, on) in [
             (
                 CommentKind::Inline,
                 serde_json::json!({"properties": marked}),
-                Some("m-1"),
+                Some(""),
+            ),
+            (
+                CommentKind::Inline,
+                serde_json::json!({"pageId": "456", "properties": marked}),
+                Some(" on page 456"),
+            ),
+            (
+                CommentKind::Inline,
+                serde_json::json!({"blogPostId": "789", "properties": marked}),
+                Some(" on blog post 789"),
             ),
             (
                 CommentKind::Inline,
@@ -617,11 +640,11 @@ mod tests {
                 .await
                 .unwrap()
                 .mark_note();
-            let expected = mark.map(|id| {
+            let expected = on.map(|on| {
                 format!(
-                    "Confluence keeps its highlight mark, annotation-id {id}, in the body, \
-                     though page view no longer shows it. To remove it, write the content \
-                     without that annotation-id, keeping the text."
+                    "Confluence leaves the body{on} as it was, so any highlight mark there \
+                     with annotation-id m-1 stays, though page view does not show it. To \
+                     remove it, write the content without that annotation-id, keeping the text."
                 )
             });
             assert_eq!(note, expected, "{kind} {read}");
