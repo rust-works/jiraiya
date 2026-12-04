@@ -1759,8 +1759,8 @@ Open the page in the editor, publish or discard what is there, and try again; a
 write then also needs the page read again if you published.
 `--overwrite-editor-draft` makes the change anyway, with a warning, and
 `--force` does not skip the check. A command that asks before it writes checks
-again after you agree, so changes saved in the editor while the question waited
-refuse it too. `edit` keeps your document, to be written with
+again after you agree, so unpublished changes saved in the editor while the
+question waited refuse it too. `edit` keeps your document, to be written with
 `write --overwrite-editor-draft`. A draft that is only out of date, as one
 keeping the old title after `restore --restore-title`, is refused the same way.
 What the comparison ignores is listed in
