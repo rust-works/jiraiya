@@ -76,6 +76,11 @@ fn field_map_advice(value: &serde_json::Value) -> Option<&'static str> {
              `--fields` or `--all-fields` (MCP: `jira_read` with `fields`), not an ADF document. \
              Only the value of a `description` key is accepted, alone, and this object has none",
         )
+    } else if object.is_empty() {
+        Some(
+            "an empty object is not an ADF document. `jira read --format adf` outputs one with \
+             `--fields` when the issue has none of the fields asked for",
+        )
     } else {
         None
     }
@@ -1642,6 +1647,7 @@ mod tests {
                 r#"{"customfield_10001":{"value":"a"}}"#.to_string(),
                 "and this object has none",
             ),
+            ("{}".to_string(), "an empty object is not an ADF document"),
         ] {
             let error = format!("{:#}", AdfDocument::from_json_str(&input).unwrap_err());
             assert!(

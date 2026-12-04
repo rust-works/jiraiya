@@ -1885,13 +1885,22 @@ fn build_border_marks(attrs: &crate::atlassian::attrs::Attrs) -> Vec<AdfMark> {
     marks
 }
 
-/// Whether `text` has the form `YYYY-MM-DD`, whether or not it names a day.
-fn is_written_as_date(text: &str) -> bool {
-    text.len() == 10
+/// What is wrong with `text`, which [`iso_date_to_epoch_ms`] does not read.
+/// One written as `YYYY-MM-DD` names a day that is not in the calendar
+/// (rust-works/jiraiya#508), or one too late to be a timestamp.
+fn date_fault(text: &str) -> &'static str {
+    let written_as_date = text.len() == 10
         && text.bytes().enumerate().all(|(i, b)| match i {
             4 | 7 => b == b'-',
             _ => b.is_ascii_digit(),
-        })
+        });
+    if !written_as_date {
+        "is not a date: write it as `YYYY-MM-DD`"
+    } else if text.parse::<jiff::civil::Date>().is_err() {
+        "is not a valid date: the calendar has no such day. Give one it has"
+    } else {
+        "is later than the last date jiraiya converts, 9999-12-30. Give an earlier one"
+    }
 }
 
 /// Converts an ISO 8601 date string (e.g., "2026-04-15") to epoch milliseconds string.
@@ -3677,13 +3686,7 @@ fn try_dispatch_inline_directive(
             } else if let Some(timestamp) = iso_date_to_epoch_ms(&plain()) {
                 timestamp
             } else {
-                // One already written that way names a day that is not in the
-                // calendar (rust-works/jiraiya#508).
-                let fault = if is_written_as_date(&plain()) {
-                    "is not a valid date: the calendar has no such day. Give one it has"
-                } else {
-                    "is not a date: write it as `YYYY-MM-DD`"
-                };
+                let fault = date_fault(&plain());
                 report_inline_error(
                     format!(
                         "`:date[{content}]` {fault}, or give its milliseconds since 1970 as \
@@ -29472,6 +29475,21 @@ C
             );
         }
         markdown_to_adf(":date[2028-02-29]").unwrap();
+    }
+
+    /// The day exists, but no timestamp reaches it.
+    #[test]
+    fn a_date_past_the_last_timestamp_is_not_said_to_be_missing() {
+        let message = markdown_to_adf(":date[9999-12-31]")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            message,
+            "line 1: `:date[9999-12-31]` is later than the last date jiraiya converts, \
+             9999-12-30. Give an earlier one, or give its milliseconds since 1970 as \
+             `{timestamp=…}`"
+        );
+        markdown_to_adf(":date[9999-12-30]").unwrap();
     }
 
     #[test]
