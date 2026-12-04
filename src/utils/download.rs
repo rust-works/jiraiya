@@ -173,7 +173,11 @@ pub(crate) fn unwritten_destination(destination: &Path, id: &str, written: &[Pat
     let id = id_component(id);
     let mut candidate = destination.to_path_buf();
     let mut attempt = 0;
-    while written.iter().any(|path| is_same_file(path, &candidate)) {
+    // Most destinations hold nothing yet, which is no file written, so they are
+    // not compared with each one.
+    while std::fs::symlink_metadata(&candidate).is_ok()
+        && written.iter().any(|path| is_same_file(path, &candidate))
+    {
         attempt += 1;
         let suffix = if attempt == 1 {
             id.clone()

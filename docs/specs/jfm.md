@@ -623,9 +623,11 @@ There are two ways to keep the media:
 - Create with `--unlink-media` (`unlink_media: true` over MCP), then upload to
   the new page a file of the same name as each. The media then show, as the new
   page's own attachments. `confluence attachment list` on the page they came
-  from, with `-o yaml`, gives the name for each `file_id`. A page holds one
-  attachment per name, so two files of one name would both show the one
-  uploaded. This works for a draft too.
+  from, with `-o yaml`, gives the name for each `file_id`. A downloaded file
+  can be named otherwise (on Windows, for one), so then give the name with
+  `--filename` (`filename` over MCP). A page holds one attachment per name, so
+  two files of one name would both show the one uploaded. This works for a draft
+  too.
 
 Only a Confluence attachment can be linked or listed so. For another file, such
 as a Jira attachment's media, upload it to the new page once that exists, and
