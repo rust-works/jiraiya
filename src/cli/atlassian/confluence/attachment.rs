@@ -382,6 +382,7 @@ impl DeleteCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         path_segment("attachment ID", &self.attachment_id)?;
+        let mut asked = None;
         if !self.force || self.dry_run {
             // Read the attachment first, so the prompt and the dry run name it
             // and a missing ID fails here (rust-works/jiraiya#490). One the
@@ -398,7 +399,6 @@ impl DeleteCommand {
                             refusal
                         }
                     })?;
-            let trashed = removal == ContentRemoval::Purge;
             let (prompt, dry_run_message) = delete_messages(&name, removal);
 
             let outcome = guard_destructive_with_io(
@@ -414,24 +414,25 @@ impl DeleteCommand {
 
             match outcome {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
-                GuardOutcome::Proceed => {}
-            }
-
-            // The question was about a trashed attachment. One restored while
-            // it waited is not purged (rust-works/jiraiya#494).
-            if trashed {
-                let now = api.attachment_delete_target(&self.attachment_id).await?;
-                if now.status.as_deref() != Some("trashed") {
-                    anyhow::bail!(
-                        "Attachment {} changed while you were asked, so nothing was deleted: it \
-                         is no longer in the trash. Run the command again",
-                        self.attachment_id
-                    );
-                }
+                GuardOutcome::Proceed => asked = Some(removal),
             }
         }
 
-        api.delete_attachment(&self.attachment_id, self.purge)
+        // Read the status again after the question, and send what this read
+        // plans.
+        let removal = api
+            .plan_attachment_removal(&self.attachment_id, self.purge)
+            .await?;
+        // The question was about a trashed attachment. One restored while it
+        // waited is not purged (rust-works/jiraiya#494).
+        if asked == Some(ContentRemoval::Purge) && removal != ContentRemoval::Purge {
+            anyhow::bail!(
+                "Attachment {} changed while you were asked, so nothing was deleted: it is no \
+                 longer in the trash. Run the command again",
+                self.attachment_id
+            );
+        }
+        api.send_attachment_removal(&self.attachment_id, removal)
             .await?;
         safe_writeln!(
             writer,
@@ -1165,6 +1166,39 @@ mod tests {
             "Permanently purge trashed attachment att-1 (a.png on page 12345)? [y/N] "
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// Nothing is read between the check of the answer and the purge, so a
+    /// later restore cannot turn it into a trash and purge.
+    #[tokio::test]
+    async fn delete_with_purge_of_a_trashed_attachment_reads_once_after_the_answer() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_in(&server, "trashed", 2).await;
+        mount_attachment_in(&server, "current", u64::MAX).await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let cmd = delete_att(false, false, true);
+        let (result, _out) = run_delete_with_io(cmd, &delete_test_api(&server), b"y\n").await;
+        assert!(result.is_ok(), "{result:?}");
+        let sent: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.method.to_string(), r.url.query().map(str::to_string)))
+            .collect();
+        let read = ("GET".to_string(), None);
+        assert_eq!(
+            sent,
+            [
+                read.clone(),
+                read,
+                ("DELETE".to_string(), Some("purge=true".to_string()))
+            ]
+        );
     }
 
     /// One that cannot be read again after the answer is not purged either.

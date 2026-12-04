@@ -6058,23 +6058,45 @@ impl ConfluenceApi {
     /// Deletes an attachment by ID: moves it to the trash, or with `purge`
     /// deletes it permanently (requires space admin).
     ///
-    /// It is read first, and deleted as [`ContentRemoval::plan_attachment`]
-    /// decides from its status: one not yet in the trash is moved there and
-    /// then purged, and one already there is refused without `purge`, with no
-    /// `DELETE` sent. A failed purge after the move says the attachment was
+    /// It is read first, and deleted as its status allows: with `purge`, one
+    /// not yet in the trash is moved there and then purged. One already there
+    /// is refused without `purge`, with no `DELETE` sent. A failed purge after the move says the attachment was
     /// left in the trash. A cancelled call ([`interrupt::requested`]) sends no
     /// purge after the move, and fails with [`Cancelled`].
     pub async fn delete_attachment(&self, attachment_id: &str, purge: bool) -> Result<()> {
+        let removal = self.plan_attachment_removal(attachment_id, purge).await?;
+        self.send_attachment_removal(attachment_id, removal).await
+    }
+
+    /// Reads attachment `attachment_id` and plans deleting it from its status
+    /// ([`ContentRemoval::plan_attachment`]), without sending anything.
+    pub(crate) async fn plan_attachment_removal(
+        &self,
+        attachment_id: &str,
+        purge: bool,
+    ) -> Result<ContentRemoval> {
         if self.client.is_confluence_server_dc() {
-            return self.v1_delete_attachment(attachment_id, purge).await;
+            return self.v1_plan_attachment_removal(attachment_id, purge).await;
         }
-        let url = self.attachment_url(attachment_id)?;
         let entry = self
             .get_attachment_entry(attachment_id)
             .await
             .map_err(|err| missing_target(err, &format!("attachment {attachment_id}")))?;
-        let removal =
-            ContentRemoval::plan_attachment(attachment_id, entry.status.as_deref(), purge)?;
+        ContentRemoval::plan_attachment(attachment_id, entry.status.as_deref(), purge)
+    }
+
+    /// Sends the `DELETE` requests of `removal`, planned by
+    /// [`Self::plan_attachment_removal`], in order, reading nothing more: what
+    /// was confirmed is what is sent.
+    pub(crate) async fn send_attachment_removal(
+        &self,
+        attachment_id: &str,
+        removal: ContentRemoval,
+    ) -> Result<()> {
+        if self.client.is_confluence_server_dc() {
+            return self.v1_remove(attachment_id, "Attachment", removal).await;
+        }
+        let url = self.attachment_url(attachment_id)?;
         for (i, query) in removal.queries().iter().enumerate() {
             ensure_removal_not_stopped(removal, i, "Attachment", attachment_id, None)?;
             let url = match query {

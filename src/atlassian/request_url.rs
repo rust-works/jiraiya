@@ -1169,12 +1169,7 @@ mod builder_tests {
             api.delete_attachment(RAW, false),
             format!("GET /wiki/api/v2/attachments/{ENC}")
         );
-        sends!(
-            s,
-            api.delete_attachment(RAW, true),
-            format!("GET /wiki/api/v2/attachments/{ENC}")
-        );
-        // A purge is only ever requested by the flag, not by the ID.
+        // The DELETEs that follow the read of a purge keep the ID encoded.
         s.reset().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .respond_with(
@@ -1183,6 +1178,25 @@ mod builder_tests {
             )
             .mount(&s)
             .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&s)
+            .await;
+        api.delete_attachment(RAW, true).await.unwrap();
+        let deletes: Vec<_> = s
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .map(|r| (r.url.path().to_string(), r.url.query().map(str::to_string)))
+            .collect();
+        let path = format!("/wiki/api/v2/attachments/{ENC}");
+        assert_eq!(
+            deletes,
+            [(path.clone(), None), (path, Some("purge=true".to_string()))]
+        );
+        // A purge is only ever requested by the flag, not by the ID.
         let _ = api.delete_attachment("att1?purge=true", false).await;
         let deleted = s.received_requests().await.unwrap().pop().unwrap();
         assert_eq!(
