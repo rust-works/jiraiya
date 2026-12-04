@@ -1121,6 +1121,15 @@ user named without an account ID, is skipped with a warning, as is a `parent` th
 name that is no field's is an error, as are two values for one field
 ([above](#naming-each-field-once)); an empty `custom_fields` entry is no value
 on a create.
+
+A body section is for the field whose ID its tag gives. When the create screen
+lacks that field but has another of the tag's name, and the two are both fields
+of the whole site or both of one team-managed project, the section is skipped
+with a warning rather than put into the other. The name alone finds the field
+when the tag's ID is no field of the site, when the document's `instance` is
+another site, and between a team-managed project's field and one outside that
+project, as when an issue is copied into another team-managed project.
+
 `--set-field` values (and the `custom_fields` parameter without a document) are
 explicit: they must apply, and take precedence over the document, as on a write.
 Each document value one replaces (a `custom_fields` entry, body section or

@@ -894,12 +894,24 @@ async fn plan_document_custom_fields(
         }
     }
 
+    // A section tagged in a document from another site carries that site's ID.
+    let tags_are_ids = create.site.is_of(client.instance_url());
     for section in &create.custom_sections {
-        let on_screen = screen.fields.contains_key(&section.id)
-            || !matching_ids(screen, &section.name).is_empty();
-        if !on_screen && site_has_field(client, &mut site, &[&section.id, &section.name]).await? {
-            off_screen.push(section.name.clone());
-            continue;
+        if !screen.fields.contains_key(&section.id) {
+            let named = matching_ids(screen, &section.name);
+            if named.is_empty() {
+                if site_has_field(client, &mut site, &[&section.id, &section.name]).await? {
+                    off_screen.push(section.name.clone());
+                    continue;
+                }
+            } else if tags_are_ids
+                && is_namesake(site_fields(client, &mut site).await?, &section.id, &named)
+            {
+                // The ID tells it from the field of its name that the screen
+                // has, whose value it is not (issue #626).
+                off_screen.push(format!("{} ({})", section.name, section.id));
+                continue;
+            }
         }
         // The field is found first: a section that an explicit value replaces
         // is not converted, so its Markdown cannot fail the create.
@@ -937,19 +949,43 @@ async fn plan_document_custom_fields(
     Ok(())
 }
 
+/// Every field of the site, read into `site` the first time.
+async fn site_fields<'a>(
+    client: &AtlassianClient,
+    site: &'a mut Option<Vec<JiraField>>,
+) -> Result<&'a [JiraField]> {
+    Ok(match site {
+        Some(fields) => fields,
+        None => site.insert(client.get_fields().await?),
+    })
+}
+
 /// Whether the site has a field with one of `names` as its ID or name.
 async fn site_has_field(
     client: &AtlassianClient,
     site: &mut Option<Vec<JiraField>>,
     names: &[&str],
 ) -> Result<bool> {
-    let fields = match site {
-        Some(fields) => fields,
-        None => site.insert(client.get_fields().await?),
-    };
-    Ok(fields
+    Ok(site_fields(client, site)
+        .await?
         .iter()
         .any(|field| names.iter().any(|n| field.id == *n || field.name == *n)))
+}
+
+/// Whether `tagged` is a field of the site that is another field than one of
+/// `named`, those of a screen without it that share its name: both are fields
+/// of the whole site, or both of one team-managed project.
+///
+/// A team-managed project's field and a field outside that project are not
+/// told apart: as when an issue is copied into another team-managed project,
+/// the one of the screen stands for the other.
+fn is_namesake(fields: &[JiraField], tagged: &str, named: &[&str]) -> bool {
+    let find = |id: &str| fields.iter().find(|field| field.id == id);
+    find(tagged).is_some_and(|tagged| {
+        named
+            .iter()
+            .any(|id| find(id).and_then(|f| f.project_id.as_ref()) == tagged.project_id.as_ref())
+    })
 }
 
 /// Whether a document value holds nothing to set on a new issue.
@@ -1041,6 +1077,11 @@ pub enum Creates {
 }
 
 impl DocumentSite {
+    /// Whether the document is of the site at `instance_url`, or does not say.
+    pub fn is_of(&self, instance_url: &str) -> bool {
+        self.instance.is_empty() || same_site(&self.instance, instance_url)
+    }
+
     /// Checks the document's site against `instance_url`, the site the create
     /// is made on, before any request.
     ///
@@ -1050,7 +1091,7 @@ impl DocumentSite {
     /// `page_id` or `key` is from another site). Otherwise it is created, and a
     /// warning (see [`crate::atlassian::warnings`]) says so.
     pub fn check(&self, instance_url: &str) -> Result<()> {
-        if self.instance.is_empty() || same_site(&self.instance, instance_url) {
+        if self.is_of(instance_url) {
             return Ok(());
         }
         if let Some(parent) = &self.parent {
@@ -2137,6 +2178,160 @@ mod tests {
                  `Attachment`, `Reporter`",
             ]
         );
+    }
+
+    /// A site whose `PROJ` Task create screen has the rich-text fields
+    /// `Notes`, of the whole site, and `Plan`, of the project, and which also
+    /// has fields of those names that the screen lacks.
+    async fn namesake_site() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        let textarea = "com.atlassian.jira.plugin.system.customfieldtypes:textarea";
+        let schema = serde_json::json!({"type": "string", "custom": textarea});
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "customfield_30": {"name": "Notes", "schema": schema},
+                "customfield_40": {"name": "Plan", "schema": schema},
+            }),
+        )
+        .await;
+        let site: Vec<_> = [
+            ("customfield_30", "Notes", None),
+            ("customfield_31", "Notes", None),
+            ("customfield_32", "Notes", Some("10002")),
+            ("customfield_40", "Plan", Some("10001")),
+            ("customfield_41", "Plan", Some("10001")),
+            ("customfield_42", "Plan", Some("10002")),
+            ("customfield_43", "Plan", None),
+            ("customfield_44", "Former name", None),
+        ]
+        .into_iter()
+        .map(|(id, name, project)| {
+            let mut field = serde_json::json!({"id": id, "name": name, "custom": true});
+            if let Some(project) = project {
+                field["scope"] = serde_json::json!({"type": "PROJECT", "project": {"id": project}});
+            }
+            field
+        })
+        .collect();
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/field"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(site))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The plan of a create from a document of the site `instance` (none when
+    /// empty) with a body section, `text`, under each `(name, id)` tag.
+    async fn plan_sections(
+        instance: &str,
+        sections: &[(&str, &str)],
+        set_fields: &[(&str, &str)],
+    ) -> Result<CreateFields> {
+        let server = namesake_site().await;
+        let instance = if instance == "this" {
+            server.uri()
+        } else {
+            instance.to_string()
+        };
+        let mut document =
+            format!("---\ntype: jira\ninstance: '{instance}'\nproject: PROJ\nsummary: S\n---\n");
+        for (name, id) in sections {
+            document.push_str(&format!(
+                "\n---\n<!-- field: {name} ({id}) -->\n\nFrom {id}\n"
+            ));
+        }
+        let set_fields = set_fields
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).into()))
+            .collect();
+        let create = resolve_jira_create(&document, None, None, None, set_fields)?;
+        plan_create_fields(&client(&server), &create).await
+    }
+
+    /// The text each field of `plan` is sent, as `(field ID, text)`.
+    fn sent_texts(plan: &CreateFields) -> Vec<(&str, &str)> {
+        plan.fields
+            .iter()
+            .map(|(id, value)| {
+                let text = value["content"][0]["content"][0]["text"].as_str().unwrap();
+                (id.as_str(), text)
+            })
+            .collect()
+    }
+
+    fn not_set(names: &str) -> String {
+        format!("not set, as the create screen of PROJ Task does not have them: {names}")
+    }
+
+    #[tokio::test]
+    async fn plan_does_not_put_a_section_of_a_field_off_the_screen_into_its_namesake() {
+        // Issue #626: two fields of the whole site, or of one project.
+        for (instance, name, id) in [
+            ("", "Notes", "customfield_31"),
+            ("this", "Notes", "customfield_31"),
+            ("", "Plan", "customfield_41"),
+        ] {
+            let plan = plan_sections(instance, &[(name, id)], &[]).await.unwrap();
+            assert!(plan.fields.is_empty(), "{id}: {:?}", plan.fields);
+            assert_eq!(plan.warnings, [not_set(&format!("`{name} ({id})`"))]);
+        }
+        // Beside the namesake's own section, which it used to clash with.
+        let plan = plan_sections(
+            "",
+            &[("Notes", "customfield_30"), ("Notes", "customfield_31")],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sent_texts(&plan),
+            [("customfield_30", "From customfield_30")]
+        );
+        assert_eq!(plan.warnings, [not_set("`Notes (customfield_31)`")]);
+        // An explicit value of the namesake is its own.
+        let plan = plan_sections("", &[("Notes", "customfield_31")], &[("Notes", "Mine")])
+            .await
+            .unwrap();
+        assert_eq!(sent_texts(&plan), [("customfield_30", "Mine")]);
+        assert_eq!(plan.warnings, [not_set("`Notes (customfield_31)`")]);
+    }
+
+    #[tokio::test]
+    async fn plan_matches_a_section_by_name_when_its_tag_names_no_namesake() {
+        for (instance, name, id, sent) in [
+            // A field of a team-managed project, into one of the site's or of
+            // another project, and the other way about.
+            ("", "Notes", "customfield_32", "customfield_30"),
+            ("", "Plan", "customfield_42", "customfield_40"),
+            ("", "Plan", "customfield_43", "customfield_40"),
+            // No field of the site.
+            ("", "Notes", "customfield_99", "customfield_30"),
+            // The ID is another site's.
+            (
+                "https://other.atlassian.net",
+                "Notes",
+                "customfield_31",
+                "customfield_30",
+            ),
+        ] {
+            let plan = plan_sections(instance, &[(name, id)], &[]).await.unwrap();
+            assert_eq!(sent_texts(&plan), [(sent, format!("From {id}").as_str())]);
+            assert!(plan.warnings.is_empty(), "{id}: {:?}", plan.warnings);
+        }
+        // No field of the screen has the name: the field the tag names is off
+        // it, and an unknown one is refused.
+        let plan = plan_sections("", &[("Former name", "customfield_44")], &[])
+            .await
+            .unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(plan.warnings, [not_set("`Former name`")]);
+        let err = plan_sections("", &[("Nothing", "customfield_99")], &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Unknown custom field"), "{err}");
     }
 
     /// Invented account IDs of the users in the create tests (issue #374).

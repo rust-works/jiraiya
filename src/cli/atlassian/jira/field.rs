@@ -182,6 +182,7 @@ mod tests {
             custom,
             schema_type: schema_type.map(String::from),
             schema_custom: schema_custom.map(String::from),
+            project_id: None,
         }
     }
 
