@@ -175,6 +175,9 @@ pub(crate) struct Submission {
     /// What it does, as a lower-case verb phrase:
     /// `move 2 issues (PROJ-1, PROJ-2) to DEST as Story`.
     pub summary: String,
+    /// What else it does, a sentence or two a line, shown with the prompt and
+    /// the dry run.
+    pub notes: Vec<String>,
     /// The request body.
     pub body: serde_json::Value,
 }
@@ -207,11 +210,21 @@ pub(crate) async fn submit_with_io(
     let prompt = format!("{}? [y/N] ", capitalise(&summary));
     let body =
         serde_json::to_string_pretty(&submission.body).context("Failed to render the request")?;
+    // A line each: the notes name things as the site has them too.
+    let notes: String = submission
+        .notes
+        .iter()
+        .flat_map(|note| [terminal::line(note), "\n".to_string()])
+        .collect();
     let dry_run_message = format!(
-        "Would {summary}.\n\nPOST {}\n{}",
+        "Would {summary}.\n{notes}\nPOST {}\n{}",
         submission.operation.path(),
         terminal::json(&body)
     );
+    // The prompt is kept to one line, so the notes go before it.
+    if !flags.force && !flags.dry_run {
+        safe_write!(writer, "{notes}")?;
+    }
     let outcome = guard_destructive_with_io(
         &GuardOptions {
             prompt: &prompt,
@@ -382,6 +395,7 @@ impl TransitionCommand {
                 describe_keys(&keys),
                 names.join("\", \"")
             ),
+            notes: Vec::new(),
             body: transition_request_body(&plan, !self.write.no_notify),
         };
         submit_with_io(client, &submission, &self.write, wait, reader, writer).await
@@ -609,6 +623,7 @@ impl EditCommand {
                 issue_count(keys.len()),
                 describe_keys(&keys)
             ),
+            notes: Vec::new(),
             body: edit_request_body(&keys, &edits, &actions, !self.write.no_notify),
         };
         submit_with_io(client, &submission, &self.write, wait, reader, writer).await
@@ -737,6 +752,7 @@ impl DeleteCommand {
         let submission = Submission {
             operation: BulkOperation::Delete,
             summary,
+            notes: Vec::new(),
             body: delete_request_body(&keys, !self.write.no_notify),
         };
         submit_with_io(client, &submission, &self.write, wait, reader, writer).await
@@ -779,6 +795,7 @@ async fn watch_with_io(
             issue_count(keys.len()),
             describe_keys(&keys)
         ),
+        notes: Vec::new(),
         body: watch_request_body(&keys),
     };
     // Nothing to confirm: `force` skips the prompt, so the reader is unused.

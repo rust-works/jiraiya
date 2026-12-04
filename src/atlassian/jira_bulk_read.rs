@@ -1,6 +1,11 @@
 //! Reading several Jira issues, or their changelogs, in a few requests:
 //! `POST /rest/api/3/issue/bulkfetch` and `POST /rest/api/3/changelog/bulkfetch`.
 //!
+//! A bulk move reads the issues it selects the same way
+//! (`AtlassianClient::read_current_issues`), since `issue/bulkfetch` reads the
+//! issues themselves while a JQL search reads an index that lags behind writes
+//! (rust-works/jiraiya#656).
+//!
 //! Both are Jira Cloud endpoints. Under a personal access token (Server or
 //! Data Center) both reads are refused before anything is sent.
 //!
@@ -32,11 +37,13 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::atlassian::client::{changelog_entry, AtlassianClient};
+use crate::atlassian::jira_bulk::is_missing;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{
     FieldSelection, JiraChangelogEntry, JiraChangelogEntryResponse, JiraChangelogItemResponse,
     JiraCommentAuthor, JiraIssue, JiraIssueEnvelope,
 };
+use crate::atlassian::request_url::{path_segment, query_list};
 
 /// The most issue keys or IDs one `issue/bulkfetch` request takes whatever
 /// the fields asked for. (Jira takes up to 1000 only for some field lists.)
@@ -330,7 +337,79 @@ fn plural(n: usize, noun: &str) -> String {
 
 // ── client methods ─────────────────────────────────────────────────────────
 
+/// What [`AtlassianClient::read_current_issues`] found.
+pub(crate) struct CurrentIssues {
+    /// The issues read, each once, under their current keys.
+    pub(crate) issues: Vec<JiraIssueEnvelope>,
+    /// The keys or IDs asked for that name no issue the caller can see.
+    pub(crate) missing: Vec<String>,
+}
+
 impl AtlassianClient {
+    /// Reads `fields` of the issues `keys` names (keys or IDs) as they are
+    /// now, in requests of up to [`BULK_FETCH_ISSUES_MAX`] keys.
+    ///
+    /// `issue/bulkfetch` leaves out a key it cannot return and returns an
+    /// issue that has moved under its new key, so each key it returns no issue
+    /// for is then read on its own.
+    ///
+    /// # Errors
+    ///
+    /// When a request fails; a key that names no issue is not an error.
+    pub(crate) async fn read_current_issues(
+        &self,
+        keys: &[String],
+        fields: &[String],
+    ) -> Result<CurrentIssues> {
+        let mut issues: Vec<JiraIssueEnvelope> = Vec::with_capacity(keys.len());
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut missing = Vec::new();
+        for chunk in keys.chunks(BULK_FETCH_ISSUES_MAX) {
+            let response = self.post_issue_bulkfetch(chunk, fields, false).await?;
+            let found: HashSet<String> = response
+                .issues
+                .iter()
+                .flat_map(|i| [i.key.to_ascii_uppercase(), i.id.clone()])
+                .collect();
+            issues.extend(
+                response
+                    .issues
+                    .into_iter()
+                    .filter(|i| seen.insert(i.id.clone())),
+            );
+            for key in chunk
+                .iter()
+                .filter(|k| !found.contains(&k.to_ascii_uppercase()))
+            {
+                match self.get_issue_envelope(key, fields).await {
+                    Ok(issue) => {
+                        if seen.insert(issue.id.clone()) {
+                            issues.push(issue);
+                        }
+                    }
+                    Err(err) if is_missing(&err) => missing.push(key.clone()),
+                    Err(err) => return Err(err.context(format!("Failed to read issue {key}"))),
+                }
+            }
+        }
+        Ok(CurrentIssues { issues, missing })
+    }
+
+    /// `GET /rest/api/3/issue/{key}` with `fields`, as Jira answers it.
+    async fn get_issue_envelope(&self, key: &str, fields: &[String]) -> Result<JiraIssueEnvelope> {
+        let url = format!(
+            "{}?fields={}",
+            self.jira_api_url(&format!("issue/{}", path_segment("issue key", key)?)),
+            query_list(fields.iter().map(String::as_str))
+        );
+        let response = self.get_json(&url).await?;
+        Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA issue response",
+        )
+        .await
+    }
+
     /// Reads the issues `keys` names (keys or IDs) with the fields of
     /// `selection`, as [`Self::get_issue_with_fields`] reads one, in
     /// requests of up to [`BULK_FETCH_ISSUES_MAX`] keys.

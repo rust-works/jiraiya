@@ -150,7 +150,15 @@ pub enum JiraSubcommands {
     /// project, an issue type the edit screen rejects, or a sub-task into a
     /// standard issue and back. Field values are kept, statuses the destination
     /// workflow lacks go to its initial status, and subtasks follow their
-    /// parent, unless `--status-map` or `--field` say otherwise.
+    /// parent, unless `--status-map` or `--field` say otherwise. An issue
+    /// converted to a subtask type takes its subtasks along, to be under
+    /// `--parent` too.
+    ///
+    /// The prompt and `--dry-run` name the subtasks of the selected issues and
+    /// say what will happen to them: where they end up, and for a move to
+    /// another project, which go to an initial status, what is cleared, and
+    /// which required fields they leave empty, for which Jira refuses the
+    /// move. `--force` without `--dry-run` does not read them.
     Move(move_issue::MoveCommand),
     /// Applies one transition or field edit to many issues, and creates issues in bulk.
     Bulk(bulk::BulkCommand),

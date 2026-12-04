@@ -1176,7 +1176,7 @@ where that call would fail before writing. These read from the site:
 | `jira_edit`                   | the edit screen, to resolve field names and values                                                                                                                   |
 | `jira_write`                  | the issue, for `content`; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type                                    |
 | `jira_assign`                 | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                       |
-| `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen                  |
+| `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen; the sub-tasks     |
 | `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                                    |
 | `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names                      |
 | `jira_link_remove`            | the link, to name it                                                                                                                                                 |
@@ -1271,8 +1271,13 @@ needs Jira's global bulk change permission.
   the destination offers), under `parent` when given; a subtask type needs one.
   It changes what `jira_write` cannot: the project, an issue type the edit
   screen rejects, or a sub-task into a standard issue and back. (`jira_edit`
-  does not set the issue type.) Field values are kept, statuses the destination workflow lacks
-  go to its initial status, and subtasks follow their parent. `status_map`
+  does not set the issue type.) Field values are kept, statuses the destination
+  workflow lacks go to its initial status, and subtasks follow their parent.
+  Converting an issue that has subtasks to a subtask type moves them under
+  `parent` too, and converting one to an epic is not refused and can leave its
+  subtasks with no parent. A subtask that moves to another project gets a new
+  key and a subtask type there, and loses its components, versions and the
+  values of fields that project does not have. `status_map`
   (`{"In Review": "In Progress"}`) maps a status the issues are in to one of the
   destination workflow's, by name or ID; with any mapping, every status the
   destination lacks must be mapped. A status the destination also has cannot be
@@ -1286,6 +1291,40 @@ needs Jira's global bulk change permission.
   require is refused, since Jira ignores it. Issues that have a value keep it,
   and only required fields some issue leaves empty need one. Subtasks keep their
   own values: Jira refuses the move if one leaves a required field empty.
+
+  Its dry run reads the subtasks of the selected issues and returns, beside the
+  request, an `outcome` sentence, `issue_count` (the selected issues, as the
+  confirmed call reports), `subtask_count` (their subtasks, not counting any
+  selected themselves) and, when there are subtasks, `subtask_notes` saying
+  what happens to them: where they end up and, for a move to another project,
+  the type they take, which go to an initial status, what is cleared and which
+  required fields they leave empty. The notes are warnings, read from the
+  destination's workflows and create screens. Jira's task counts the subtasks
+  too, so `progress.total_issue_count` can exceed `issue_count`:
+
+  ```yaml
+  dry_run: true
+  outcome: 1 issue (PROJ-1) and its 1 sub-task (PROJ-2) would be moved to NEW as Task.
+  issue_count: 1
+  subtask_count: 1
+  subtask_notes:
+  - Sub-task PROJ-2 moves to NEW with its parent.
+  - In NEW, PROJ-2 gets a new key and the type "Sub-task".
+  - Sub-task PROJ-2 keeps its status.
+  - Expect Jira to clear the values of sub-task fields that NEW does not have.
+  method: POST
+  path: /rest/api/3/bulk/issues/move
+  body:
+    sendBulkNotification: true
+    targetToSourcesMapping:
+      NEW,3:
+        inferClassificationDefaults: true
+        inferFieldDefaults: true
+        inferStatusDefaults: true
+        inferSubtaskTypeDefault: true
+        issueIdsOrKeys:
+        - PROJ-1
+  ```
 - **`jira_bulk_transition`** resolves `transition` (a name, any case, or ID) in
   each workflow the issues use and transitions them. Only transitions that need
   no field input are offered; `jira_bulk_transition_list` shows them, grouped by
