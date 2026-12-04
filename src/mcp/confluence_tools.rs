@@ -3662,8 +3662,8 @@ impl JiraiyaServer {
                        replies, moving those of a footer comment up a level (to the comment it \
                        replied to, or to the top) and making those of an inline comment \
                        separate inline comments anchored to no text; on Server and Data Center \
-                       they may be deleted too. Cloud keeps the highlight mark of a deleted \
-                       inline comment in the body, though page view no longer shows it. \
+                       they may be deleted too. Cloud takes no highlight mark of a deleted \
+                       inline comment out of the body, though page view no longer shows it. \
                        Irreversible: pass `confirm: true` to authorise — without it the tool \
                        refuses and makes no API call. Returns YAML, whose `message` names such \
                        a mark's `annotation-id`, with a `warnings` key naming any replies left \
@@ -11928,8 +11928,8 @@ mod tests {
         let message = result["message"].as_str().unwrap();
         assert!(
             message.starts_with(
-                "Comment c9 deleted. Confluence keeps its highlight mark, annotation-id m-1, \
-                 in the body"
+                "Comment c9 deleted. Confluence leaves the body as it was, so any highlight \
+                 mark there with annotation-id m-1 stays"
             ),
             "{message}"
         );

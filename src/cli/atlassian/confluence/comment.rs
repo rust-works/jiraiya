@@ -1969,8 +1969,8 @@ mod tests {
             } else {
                 assert!(
                     out.starts_with(
-                        "Deleted comment 555.\nConfluence keeps its highlight mark, \
-                         annotation-id m-1, in the body"
+                        "Deleted comment 555.\nConfluence leaves the body on page 12345 as \
+                         it was, so any highlight mark there with annotation-id m-1 stays"
                     ),
                     "{out}"
                 );
