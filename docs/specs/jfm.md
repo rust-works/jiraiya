@@ -2989,8 +2989,8 @@ file, such as a text file, a PDF or an audio file, it stores as a file card,
 saying the write succeeded, on a page write and in a comment
 (rust-works/jiraiya#724): as a [`mediaGroup`](#nodes-jfm-cannot-hold), without
 its layout, width or caption. If the node has a link, a page stores it instead
-as an inline file with that link, in a paragraph of its own, and a comment drops
-the link. A document does not usually say what kind of file it names, and
+as an inline file with that link, in a paragraph of its own and without its
+`border`, and a comment drops the link. A document does not usually say what kind of file it names, and
 jiraiya does not look it up, so such a node is sent without a warning unless its
 `media` has the `__fileMimeType` that Confluence adds to media it returns (in
 ADF input or an `adf-unsupported` block; JFM does not carry it). Page and blog
@@ -3058,9 +3058,10 @@ mark, such as a `link` or a [`border`](#border-mark-on-media), is written as
 
 #### Inline Files in Comments
 
-A page or blog post keeps a `mediaInline`, and its link, where it is written. A
-comment, footer or inline, added, replied with or edited, keeps one only if it
-is an inline image, of `type` `image` and naming an image file, or if a list,
+This is about a `mediaInline` that names a file, of any `type` but `external`
+(for which see [External Inline Media](#external-inline-media)). A page or blog
+post keeps one, and its link, where it is written. A comment, footer or inline,
+added, replied with or edited, keeps one there only if it is an inline image, of `type` `image` and naming an image file, or if a list,
 task or decision item holds it. Any other, an image file of `type` `file` or of
 no `type` included, Confluence moves out of its text, saying the write
 succeeded (rust-works/jiraiya#724): it splits the paragraph or heading around a
