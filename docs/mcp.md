@@ -1283,8 +1283,8 @@ where that call would fail before writing. These read from the site:
 |---------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `jira_create`                   | the project's issue types and the parent; the create screen, for its fields and the required ones; the user and site fields, for a document                          |
 | `jira_clone`                    | the original (and each sub-task) with every field, and its edit screen; the create screens and issue types; the parent; the user and site fields                     |
-| `jira_edit`                     | the edit screen, to resolve field names and values; for a `parent`, the issue and the new parent                                                                     |
-| `jira_write`                    | the issue, for `content`; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type; the issue and a new parent        |
+| `jira_edit`                     | the edit screen, to resolve field names and values; the issue, for a description; for a `parent`, the issue and the new parent                                       |
+| `jira_write`                    | the issue, for a description; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type; the issue and a new parent    |
 | `jira_assign`                   | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                       |
 | `jira_move`                     | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen; the sub-tasks   |
 | `jira_bulk_transition`          | the issues `jql` matches; the transitions available to the issues                                                                                                    |
@@ -1584,10 +1584,10 @@ block. When the call fails, the same block follows the error text in its
 
 Some tools also give warnings of their own: a create whose frontmatter an
 argument overrides or that leaves part of a document out, a dry run that could
-not read the site, a `jira_write` that could not read the issue to compare its
-`content`, a page or blog post write or version restore that leaves part of a
-document out, detaches inline comments or whose links, table cells,
-[inline file borders](specs/jfm.md#border-mark-on-media) or
+not read the site, a `jira_write` or `jira_edit` that could not read the issue
+to compare its description, a page or blog post write or version restore that
+leaves part of a document out, detaches inline comments or whose links, table
+cells, [inline file borders](specs/jfm.md#border-mark-on-media) or
 [media](specs/jfm.md#mediainline) Confluence will change or drop, a blog post
 create, publish or restore whose title could not be checked, and a
 comment delete that leaves replies behind. A
@@ -1626,7 +1626,10 @@ that leaves nothing to send, it replies `No writable changes for KEY; nothing
 was sent.` with `changes: []` (`nothing would be sent` on a dry run). Raw ADF
 and plain markdown are sent without being compared when the issue cannot be
 read, with a [warning](#warnings). Raw ADF may be `null`, as `jira_read` gives
-it for an issue with no description.
+it for an issue with no description. A description given as a field is compared
+the same way, in `jira_write`'s `fields` and in `jira_edit`'s; `jira_edit`
+lists one it leaves out under `unchanged_fields`, and answers with an empty
+`updated_fields` when there was nothing else to send, on a dry run too.
 
 ### Response size cap
 

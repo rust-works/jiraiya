@@ -965,9 +965,9 @@ from it is sent in the same request as the description.
 | `assignee`                        | A display name or email matching exactly one user who can be assigned it; `''` unassigns |
 | `assignee_account_id`             | When changed, sent as the assignee with no lookup (below)                                |
 | `reporter_account_id`             | When changed, sent as the reporter with no lookup (below)                                |
-| `reporter`                        | Not looked up: a changed name alone produces a warning                                   |
+| `reporter`                        | Not looked up: a changed or emptied name alone produces a warning                        |
 | `custom_fields`, body sections    | Changed values are resolved against the edit screen; `null` clears a field               |
-| `status`, `project`               | Read-only: a changed value produces a warning                                            |
+| `status`, `project`               | Read-only: a changed or emptied value produces a warning                                 |
 | `key`                             | Must name the target issue, or be removed; another issue's key is rejected               |
 | `instance`                        | Must name the target site when the document has a `key`; otherwise a warning             |
 | `type`                            | Must be `jira`                                                                           |
@@ -998,21 +998,30 @@ body (`jira write --format adf`, or `jira_write` with `format: adf`) and
 `jira_write` content with no frontmatter. The issue is read for it, and an
 equal body is not sent; any other fields given with it still are. Should that
 read fail, the body is sent without being compared, with a warning. A
-description given as a field (`--set-field description=...`, or `description`
-in `jira_write`'s `fields`) is sent as it is.
+description given as a field (`--set-field description=...` without a
+document, `description` in `jira_write`'s `fields`, or in `jira_edit`'s) is
+compared likewise, and an ADF document or `null` equal to the description is
+not sent. `jira_edit` lists it under `unchanged_fields`, and when it was the
+only field, `updated_fields` is empty. Other explicit values are sent as given.
+
+A rich-text custom field, given in `custom_fields:` or as a body section, is
+sent only when its value changes the field: not when it converts to what the
+field holds, nor, for Markdown, when it converts to what the field's current
+value, as read, converts to (so that text the conversion drops, added to a
+field, does not rewrite it).
 
 `jira edit` keeps its document while part of the edit is not applied: a value
-reported as skipped, read-only or kept (an emptied `summary`, a changed
-`status`, a field that is not on the edit screen), or text that the conversion
-drops, whether in the body (an image title added, say; a warning that the
-markdown the editor was given does not give) or in a custom field value or
-section (a warning that the field's current value, as read, does not give). A
-warning that only informs, such as of an `assignee` not looked up because
-`assignee_account_id` changed with it, does not count. When there is then
-nothing to send, it reports that nothing was written. When the rest is written,
-it reports the update, ends without returning to the menu and exits with an
-error that says what is missing: run `jira edit` again and copy it from the
-document.
+reported as skipped, read-only or kept (an emptied `summary` or `reporter`, a
+changed or emptied `status`, a field that is not on the edit screen), or text
+that the conversion drops, whether in the body (an image title added, say; a
+warning that the markdown the editor was given does not give) or in a custom
+field value or section (a warning that the field's current value, as read,
+does not give). A warning that only informs, such as of an `assignee` not
+looked up because `assignee_account_id` changed with it, does not count. When
+there is then nothing to send, it reports that nothing was written. When the
+rest is written, it reports the update, ends without returning to the menu and
+exits with an error that says what is missing: run `jira edit` again and copy
+it from the document.
 
 The assignee has two keys. When `assignee_account_id` differs from the issue's
 assignee, it decides: the issue is assigned to that account ID, without looking
@@ -1037,9 +1046,10 @@ from the issue's reporter, the reporter is set to that account ID; a changed
 name with an unchanged, emptied or omitted `reporter_account_id` is not looked
 up either: the reporter need not be a user who can be assigned the issue, so
 there is no search to scope the name to, and a warning says to give the account
-ID instead. An emptied `reporter_account_id` is taken as absent, so a document
-cannot clear the reporter (`jira write --reporter ""` can, where the project
-allows an issue without one). The account ID is checked as the assignee's is.
+ID instead. An emptied `reporter_account_id` is taken as absent, and an emptied
+`reporter` name only produces a warning, so a document cannot clear the
+reporter (`jira write --reporter ""` can, where the project allows an issue
+without one). The account ID is checked as the assignee's is.
 
 Jira lets a user change the reporter only with the **Modify Reporter** project
 permission, and only when the Reporter field is on the issue's screen. A
