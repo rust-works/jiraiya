@@ -6,7 +6,7 @@
 //!
 //! - [`kind_of`] names, for a tool and parameter, what the parameter holds:
 //!   by the parameter's name, and for a Confluence `id` by the tool;
-//!   [`NESTED`] names the fields of the objects in a list parameter that hold
+//!   `NESTED` names the fields of the objects in a list parameter that hold
 //!   one (rust-works/jiraiya#524);
 //! - [`describe_parameters`] says in each such parameter's description that
 //!   it takes a URL, and lets an integer one (`board_id`, `sprint_id`) be a
@@ -22,7 +22,7 @@
 //! knows (`key`, `keys`, `issue_keys`, `before`, `page_id`, `space_key`, `board_id`,
 //! `project`, `filter_id`, ...) takes URLs with no change. One with another
 //! name, or a Confluence `id`, is added to [`kind_of`], and one inside the
-//! objects of a list to [`NESTED`]; a test fails until it is.
+//! objects of a list to `NESTED`; a test fails until it is.
 
 use rmcp::model::JsonObject;
 use serde_json::Value;
@@ -61,7 +61,7 @@ const NESTED: [(&str, &str, &str, RefKind); 7] = [
     ("jira_filter_update", "editors", "project", RefKind::Project),
 ];
 
-/// The [`NESTED`] fields of `tool`: parameter, field and kind.
+/// The `NESTED` fields of `tool`: parameter, field and kind.
 fn nested_of(tool: &str) -> impl Iterator<Item = (&'static str, &'static str, RefKind)> + '_ {
     NESTED
         .iter()
@@ -154,7 +154,7 @@ fn append(property: &mut JsonObject, sentence: &str) {
 }
 
 /// Says in the description of each of `tool`'s key and ID parameters (and
-/// [`NESTED`] fields) that it takes a URL, and adds `string` to an integer
+/// `NESTED` fields) that it takes a URL, and adds `string` to an integer
 /// one's types so a client may send one.
 pub fn describe_parameters(tool: &str, schema: &mut JsonObject) {
     for (param, field, kind) in nested_of(tool) {
@@ -211,7 +211,7 @@ fn resolve_value(
     Ok(())
 }
 
-/// Replaces each URL among `tool`'s key and ID arguments (and [`NESTED`]
+/// Replaces each URL among `tool`'s key and ID arguments (and `NESTED`
 /// fields) with the key or ID it names, and returns the URLs.
 ///
 /// An integer parameter (per `schema`) given a string gets a number. Other
@@ -404,7 +404,7 @@ mod tests {
     }
 
     /// A new tool whose list parameter holds objects with a key or ID fails
-    /// here: name the field in [`NESTED`].
+    /// here: name the field in `NESTED`.
     #[test]
     fn every_key_or_id_field_of_a_definition_takes_a_url() {
         let server = JiraiyaServer::new();
