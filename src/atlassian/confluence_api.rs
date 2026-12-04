@@ -4056,8 +4056,15 @@ impl ConfluenceApi {
     }
 
     /// `restore` with the title and body the page or blog post has now, read
-    /// as its plan reads them, so that its editor draft can be checked again
-    /// (rust-works/jiraiya#555). Fails when it is no longer published.
+    /// as its plan reads them, so that what depends on them can be checked
+    /// again (rust-works/jiraiya#555).
+    ///
+    /// A restore is not conditional on a version, so it is refused here when
+    /// the page or blog post is no longer at the version the plan read
+    /// (rust-works/jiraiya#652). It also fails when it is no longer published,
+    /// and when the title it brings back has been taken since the plan.
+    /// [`VersionRestore::unchecked`] says why that title was not checked this
+    /// time, if it was not.
     pub(crate) async fn reread_version_restore(
         &self,
         restore: &VersionRestore,
@@ -4071,8 +4078,28 @@ impl ConfluenceApi {
             )
             .await?;
         require_restorable_version(content_type, &restore.page_id, &page.status)?;
+        let current_version = page.version.as_ref().map_or(1, |v| v.number);
+        if current_version != restore.current_version {
+            anyhow::bail!(
+                "Refusing to restore version {} of {content_type} {}: it was at version {} when \
+                 the restore was planned, and is at version {current_version} now, so the restore \
+                 would replace a change you have not been shown. Nothing was restored: look at \
+                 the {content_type}, then run the restore again",
+                restore.version,
+                restore.page_id,
+                restore.current_version
+            );
+        }
+        let unchecked = match &restore.restored_title {
+            Some(title) => {
+                self.check_restored_title(content_type, &page, restore.version, title)
+                    .await?
+            }
+            None => None,
+        };
         Ok(VersionRestore {
             title: page.title,
+            unchecked,
             current_body: adf_text(page.body),
             ..restore.clone()
         })
@@ -4161,29 +4188,42 @@ impl ConfluenceApi {
         current: &ConfluencePageResponse,
         version: u32,
     ) -> Result<(String, Option<String>)> {
-        let id = current.id.as_str();
         let old = self
-            .fetch_content(content_type, id, &format!("?version={version}"))
+            .fetch_content(content_type, &current.id, &format!("?version={version}"))
             .await?;
+        let unchecked = self
+            .check_restored_title(content_type, current, version, &old.title)
+            .await?;
+        Ok((old.title, unchecked))
+    }
+
+    /// Fails when `title`, which restoring `version` of `current` brings back,
+    /// is taken, and returns why it was not checked, if it was not.
+    async fn check_restored_title(
+        &self,
+        content_type: ConfluenceContentType,
+        current: &ConfluencePageResponse,
+        version: u32,
+        title: &str,
+    ) -> Result<Option<String>> {
+        let id = current.id.as_str();
         // The item holds its current title, so an unchanged one is free.
-        if old.title == current.title {
-            return Ok((old.title, None));
+        if title == current.title {
+            return Ok(None);
         }
         let (scope, holder) = match content_type {
             ConfluenceContentType::Page => (TitleScope::Pages, "page"),
             ConfluenceContentType::BlogPost => (TitleScope::of_link(current), "blog post"),
         };
-        let unchecked = self
-            .check_title_free_in(
-                scope,
-                id,
-                &current.space_id,
-                &old.title,
-                &format!("Version {version} of {content_type} {id} was not restored"),
-                &format!("Rename that {holder} first, or restore the version without its title"),
-            )
-            .await?;
-        Ok((old.title, unchecked))
+        self.check_title_free_in(
+            scope,
+            id,
+            &current.space_id,
+            title,
+            &format!("Version {version} of {content_type} {id} was not restored"),
+            &format!("Rename that {holder} first, or restore the version without its title"),
+        )
+        .await
     }
 
     /// The body (ADF JSON) of `version` of page or blog post `id` as

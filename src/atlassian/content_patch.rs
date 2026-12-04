@@ -20,9 +20,10 @@ use crate::atlassian::confluence_types::PageStatus;
 use crate::atlassian::confluence_write::PageContent;
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::declares_jfm_frontmatter;
-use crate::atlassian::editor_draft::{check_write_draft, recheck_write_draft, OnEditorDraft};
+use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
+use crate::atlassian::recheck::recheck_write;
 
 /// The product whose content an edit is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,18 +218,28 @@ pub async fn plan_patch(
     })
 }
 
-/// Repeats the editor-draft check of `plan` before it is sent some time after
-/// it was made, as after a confirmation prompt (see [`recheck_write_draft`]).
-/// A Jira issue has no such draft.
-pub async fn recheck_patch_draft(
+/// Repeats the checks of what sending `plan` could lose, some time after it
+/// was made, as after a confirmation prompt: see [`recheck_write`].
+///
+/// A Jira issue has no inline comments or editor draft to check;
+/// [`send_patch`] reads its description again.
+pub async fn recheck_patch(
     api: &dyn AtlassianApi,
     plan: &PatchPlan,
-    on_draft: OnEditorDraft,
+    checks: PatchChecks,
 ) -> Result<Vec<String>> {
     if api.backend_name() == "jira" {
         return Ok(Vec::new());
     }
-    recheck_write_draft(api, &plan.id, plan.base_version, on_draft).await
+    recheck_write(
+        api,
+        &plan.id,
+        plan.base_version,
+        &plan.body,
+        checks.on_detach,
+        checks.on_editor_draft,
+    )
+    .await
 }
 
 /// Sends `plan`, unless it is [`PatchPlan::unchanged`].

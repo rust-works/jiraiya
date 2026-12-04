@@ -8,8 +8,9 @@ use clap::Parser;
 
 use crate::atlassian::confluence_api::{ConfluenceApi, RESTORED_PAGE_PLACE, RESTORE_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
-use crate::atlassian::editor_draft::{check_restore_draft, recheck_restore_draft, OnEditorDraft};
+use crate::atlassian::editor_draft::{check_restore_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_restore_anchors, OnDetach};
+use crate::atlassian::recheck::recheck_restore;
 use crate::cli::atlassian::helpers::{create_client, print_new_warnings, print_write_warnings};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -158,10 +159,14 @@ impl RestoreCommand {
         } else {
             OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"))
         };
-        print_write_warnings(restore.unchecked.as_slice());
-        print_write_warnings(&check_restore_anchors(api, &restore, on_detach).await?);
+        let mut shown: Vec<String> = restore.unchecked.iter().cloned().collect();
+        print_write_warnings(&shown);
+        let anchor_warnings = check_restore_anchors(api, &restore, on_detach).await?;
+        print_write_warnings(&anchor_warnings);
+        shown.extend(anchor_warnings);
         let draft_warnings = check_restore_draft(api, &restore, on_editor_draft).await?;
         print_write_warnings(&draft_warnings);
+        shown.extend(draft_warnings);
         let title = restore
             .restored_title
             .as_ref()
@@ -174,11 +179,11 @@ impl RestoreCommand {
             restore.current_version
         );
         if self.confirm(&what, None, reader, writer)? {
-            // The draft may have been saved while the question waited; with
+            // The content may have changed while the question waited; with
             // `--force` none was asked.
             if !self.force {
-                let warnings = recheck_restore_draft(api, &restore, on_editor_draft).await?;
-                print_new_warnings(&warnings, &draft_warnings);
+                let warnings = recheck_restore(api, &restore, on_detach, on_editor_draft).await?;
+                print_new_warnings(&warnings, &shown);
             }
             let made = api.send_version_restore(&restore).await?;
             safe_writeln!(
@@ -745,11 +750,10 @@ mod tests {
 
     /// Restores version 2 of published page 12345, asking first and answering
     /// `y`, with an unpublished change saved in the editor while it asks when
-    /// `draft_saved`, and version 5 published when `published`. Returns the
-    /// result, the output and the numbers of draft reads and restores.
+    /// `draft_saved`. Returns the result, the output and the numbers of draft
+    /// reads and restores.
     async fn restore_asking(
         draft_saved: bool,
-        published: bool,
         adjust: impl FnOnce(&mut RestoreCommand),
     ) -> (Result<()>, String, usize, usize) {
         let (server, api) = setup("current").await;
@@ -764,9 +768,6 @@ mod tests {
                 &asked,
             )
             .await;
-        }
-        if published {
-            crate::test_support::mount_page_published_once(&server, "1", 5, &asked).await;
         }
         let mut cmd = command(Some(2));
         cmd.force = false;
@@ -787,7 +788,7 @@ mod tests {
     #[tokio::test]
     async fn a_draft_saved_while_the_prompt_waits_is_not_restored_over() {
         // Issue #555: the draft was only read before the question.
-        let (result, out, reads, restores) = restore_asking(true, false, |_| {}).await;
+        let (result, out, reads, restores) = restore_asking(true, |_| {}).await;
         let error = result.unwrap_err().to_string();
         assert!(
             error.starts_with("Refusing to restore version 2 of page 12345: its draft"),
@@ -804,7 +805,7 @@ mod tests {
     #[tokio::test]
     async fn a_confirmed_restore_reads_the_draft_again_before_sending() {
         for (draft_saved, overwrite) in [(false, false), (true, true)] {
-            let (result, out, reads, restores) = restore_asking(draft_saved, false, |cmd| {
+            let (result, out, reads, restores) = restore_asking(draft_saved, |cmd| {
                 cmd.overwrite_editor_draft = overwrite;
             })
             .await;
@@ -812,19 +813,6 @@ mod tests {
             assert!(out.ends_with("as version 5.\n"), "{out}");
             assert_eq!((reads, restores), (2, 1), "draft saved {draft_saved}");
         }
-    }
-
-    #[tokio::test]
-    async fn the_draft_is_compared_with_what_is_published_after_the_prompt() {
-        // The page was published while the prompt waited, with the draft left
-        // as it was first read: it differs from what is published now.
-        let (result, _, reads, restores) = restore_asking(true, true, |_| {}).await;
-        let error = result.unwrap_err().to_string();
-        assert!(
-            error.contains("in its title (\"Plan\") and its body"),
-            "{error}"
-        );
-        assert_eq!((reads, restores), (2, 0));
     }
 
     /// Serves page 12345 as `status` with the body `body`, which need not be
@@ -1087,5 +1075,198 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         command(None).execute().await.unwrap();
         assert_eq!(sent(&server, "PUT").await.len(), 1);
+    }
+
+    /// Restores version 2 of page 12345, or of blog post 777, asking first and
+    /// answering `y`, on a server prepared by `meanwhile` with what happens
+    /// while it asks. Returns the result, the output and the number of
+    /// restores sent.
+    async fn restore_meanwhile<F>(
+        content_type: ConfluenceContentType,
+        meanwhile: F,
+        adjust: impl FnOnce(&mut RestoreCommand),
+    ) -> (Result<()>, String, usize)
+    where
+        F: AsyncFnOnce(&MockServer, &Arc<AtomicBool>),
+    {
+        let (server, api) = match content_type {
+            ConfluenceContentType::Page => setup("current").await,
+            ConfluenceContentType::BlogPost => blog_setup("current", serde_json::json!([])).await,
+        };
+        if content_type == ConfluenceContentType::Page {
+            // Version 2 had another title.
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .and(wiremock::matchers::query_param("version", "2"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Old", "status": "historical", "spaceId": "1",
+                    "version": {"number": 2},
+                    "body": {"atlas_doc_format":
+                        {"value": "{\"type\":\"doc\",\"version\":1,\"content\":[]}"}}
+                })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        let asked = Arc::new(AtomicBool::new(false));
+        meanwhile(&server, &asked).await;
+        let mut cmd = match content_type {
+            ConfluenceContentType::Page => command(Some(2)),
+            ConfluenceContentType::BlogPost => blog_command(Some(2)),
+        };
+        cmd.force = false;
+        adjust(&mut cmd);
+        let mut reader = crate::test_support::Answer::reader("y\n", &asked);
+        let mut output = Vec::<u8>::new();
+        let result = cmd
+            .execute_with_io(content_type, &api, &mut reader, &mut output)
+            .await;
+        (
+            result,
+            String::from_utf8(output).unwrap(),
+            sent(&server, "POST").await.len(),
+        )
+    }
+
+    /// The collection, ID and title of the content [`restore_meanwhile`]
+    /// restores, and how a message names it.
+    fn restored(content_type: ConfluenceContentType) -> [&'static str; 4] {
+        match content_type {
+            ConfluenceContentType::Page => ["pages", "12345", "Plan", "page 12345"],
+            ConfluenceContentType::BlogPost => ["blogposts", "777", "Launch", "blog post 777"],
+        }
+    }
+
+    const BOTH: [ConfluenceContentType; 2] =
+        [ConfluenceContentType::Page, ConfluenceContentType::BlogPost];
+
+    #[tokio::test]
+    async fn a_comment_added_while_the_prompt_waits_is_not_restored_away() {
+        // Issue rust-works/jiraiya#651: the comments were only checked before the question.
+        for content_type in BOTH {
+            let [collection, id, title, target] = restored(content_type);
+            for detach in [false, true] {
+                let (result, _, restores) = restore_meanwhile(
+                    content_type,
+                    async |server, asked| {
+                        let empty = serde_json::json!({"version": 1, "type": "doc", "content": []});
+                        crate::test_support::mount_comment_added_once(
+                            server,
+                            collection,
+                            id,
+                            (title, "1", 4),
+                            &empty,
+                            asked,
+                        )
+                        .await;
+                    },
+                    |cmd| cmd.detach_comments = detach,
+                )
+                .await;
+                if detach {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    assert!(
+                        error.starts_with(&format!(
+                            "Refusing to restore version 2 of {target}: its body lacks the \
+                             highlight of 1 open inline comment (comment 101 on \"rollout plan\")"
+                        )),
+                        "{error}"
+                    );
+                }
+                assert_eq!(restores, usize::from(detach));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn content_published_while_the_prompt_waits_is_not_restored_over() {
+        // Issue rust-works/jiraiya#652: the restore carries no version, and replaced it.
+        for content_type in BOTH {
+            let [collection, id, title, target] = restored(content_type);
+            let (result, out, restores) = restore_meanwhile(
+                content_type,
+                async |server, asked| {
+                    let asked = Arc::clone(asked);
+                    Mock::given(method("GET"))
+                        .and(move |_: &wiremock::Request| asked.load(Ordering::SeqCst))
+                        .and(path(format!("/wiki/api/v2/{collection}/{id}")))
+                        .and(query_param_is_missing("get-draft"))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "id": id, "title": title, "status": "current", "spaceId": "1",
+                            "version": {"number": 5}
+                        })))
+                        .with_priority(1)
+                        .mount(server)
+                        .await;
+                },
+                |cmd| {
+                    cmd.detach_comments = true;
+                    cmd.overwrite_editor_draft = true;
+                },
+            )
+            .await;
+            assert!(out.contains("now at version 4? [y/N]"), "{out}");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!(
+                    "Refusing to restore version 2 of {target}: it was at version 4 when the \
+                     restore was planned, and is at version 5 now, so the restore would replace \
+                     a change you have not been shown. Nothing was restored: look at the {content_type}, \
+                     then run the restore again"
+                )
+            );
+            assert_eq!(restores, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_title_taken_while_the_prompt_waits_is_not_restored() {
+        // Issue rust-works/jiraiya#652: the title was only looked up before the question.
+        for content_type in BOTH {
+            let [collection, ..] = restored(content_type);
+            let (result, out, restores) = restore_meanwhile(
+                content_type,
+                async |server, asked| {
+                    let asked = Arc::clone(asked);
+                    let holder = crate::test_support::dated_blog_post("555", "Old", "2026/11/29");
+                    Mock::given(method("GET"))
+                        .and(move |_: &wiremock::Request| asked.load(Ordering::SeqCst))
+                        .and(path(format!("/wiki/api/v2/spaces/1/{collection}")))
+                        .respond_with(
+                            ResponseTemplate::new(200)
+                                .set_body_json(serde_json::json!({"results": [holder]})),
+                        )
+                        .with_priority(1)
+                        .mount(server)
+                        .await;
+                },
+                |cmd| cmd.restore_title = true,
+            )
+            .await;
+            assert!(out.contains("and its title \"Old\""), "{out}");
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("was not restored: its title \"Old\""),
+                "{error}"
+            );
+            assert!(error.contains("555"), "{error}");
+            assert_eq!(restores, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_restore_with_a_free_title_is_sent() {
+        for content_type in BOTH {
+            let (result, _, restores) = restore_meanwhile(
+                content_type,
+                async |_, _| {},
+                |cmd| cmd.restore_title = true,
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(restores, 1);
+        }
     }
 }

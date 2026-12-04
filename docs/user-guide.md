@@ -1722,7 +1722,9 @@ the page first:
 - A body that drops the `annotation-id` span of an open inline comment is
   refused, naming the comments, since Confluence would keep them open but
   attached to no text. `--detach-comments` writes it anyway. A span kept around
-  reworded text only warns.
+  reworded text only warns. The comments are checked again after you agree, and
+  `edit` checks them when it applies your document, so one added in the meantime
+  is not detached unnoticed.
 - A body holding media whose attachment Confluence cannot find, read as
   `id=UNKNOWN_MEDIA_ID` (an attachment in the trash, say), is refused: Confluence
   would store each as `UNKNOWN_ATTACHMENT`, and restoring the attachment would
@@ -1852,7 +1854,8 @@ jiraiya confluence patch 12345678 install.md --section Install --version 7
   `--version N` also refuses a page that has moved on from the version you read.
 - Dropping the highlight of an open inline comment is refused, as `write`
   refuses it, unless `--detach-comments` is given. Rewording highlighted text
-  only warns.
+  only warns. A comment added while the question waits is checked after your
+  answer; running the patch again keeps it, if it is outside what you replace.
 - A published page with
   [unpublished changes in the editor](#unpublished-changes-in-the-editor) is
   refused, as `write` refuses it, unless `--overwrite-editor-draft` is given.
@@ -2149,7 +2152,12 @@ the comment was there keeps its span and restores without a word (see
 [inline comments](specs/jfm.md#inline-comments)).
 
 Each command reads the page first. `--dry-run` says what it would do, and
-`--force` skips the question.
+`--force` skips the question. After you agree, `restore --version` reads the
+page again, and restores nothing if it was published since the question, if the
+title that `--restore-title` brings back has been taken, or if an inline comment
+or an unpublished change in the editor would now be lost. Run it again to be
+asked about the page as it is (see
+[version conflicts](specs/jfm.md#version-conflicts)).
 
 ### Blog posts
 

@@ -27,13 +27,14 @@ use crate::atlassian::document::{
     content_item_to_document, issue_to_jfm_document, CustomFieldSection, JfmDocument,
     JfmFrontmatter,
 };
-use crate::atlassian::editor_draft::{recheck_write_draft, OnEditorDraft};
-use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
+use crate::atlassian::editor_draft::OnEditorDraft;
+use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
     plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
+use crate::atlassian::recheck::recheck_write;
 use crate::atlassian::warnings;
 use crate::cli::confirm::ask;
 
@@ -818,17 +819,19 @@ async fn apply_page_edit(
         id,
         OnUnknownMedia::Refuse(Some(media_hint)),
     )?;
+    // The content is read now, as a comment may have been added, or the draft
+    // saved, during the edit.
     plan.warnings.extend(
-        check_write_anchors(api, id, original, &validated, OnDetach::Refuse(Some(hint))).await?,
+        recheck_write(
+            api,
+            id,
+            plan.base_version,
+            &validated,
+            OnDetach::Refuse(Some(hint)),
+            OnEditorDraft::Refuse(Some(draft_hint)),
+        )
+        .await?,
     );
-    // The editor's draft is read now, as it may have changed during the edit.
-    recheck_write_draft(
-        api,
-        id,
-        plan.base_version,
-        OnEditorDraft::Refuse(Some(draft_hint)),
-    )
-    .await?;
 
     print_write_warnings(&plan.warnings);
     let kept = api
@@ -3517,6 +3520,47 @@ mod tests {
                 .await
                 .unwrap();
             assert!(api.was_update_called());
+        }
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_refuses_to_detach_a_comment_added_during_the_edit() {
+        // Issue rust-works/jiraiya#651: the comments were compared with the body read before the
+        // editor opened. A comment adds its mark without making a version.
+        const SITE: &str = "https://example.atlassian.net";
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let api = commented(content_type);
+            let mut original = api.content.clone();
+            let mut body = original.body_adf.take().unwrap();
+            strip_marks(&mut body);
+            original.body_adf = Some(body);
+            let shown = content_item_to_document(&original, SITE)
+                .unwrap()
+                .render()
+                .unwrap();
+            assert!(!shown.contains("annotation-id"), "{shown}");
+            // A change of the body, and of the title alone, which sends the
+            // body as it was read.
+            for (from, to) in [("The ", "Then "), ("title: Test Page", "title: Renamed")] {
+                let edited = replaced(&shown, &[(from, to)]);
+                let err = apply_page_edit("12345", &api, SITE, &original, &edited)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("comment 101 on \"rollout plan\""), "{err}");
+                assert!(err.contains("--detach-comments"), "{err}");
+                assert!(!api.was_update_called());
+            }
+        }
+    }
+
+    /// Removes every mark from `node` and what it holds.
+    fn strip_marks(node: &mut serde_json::Value) {
+        if let Some(node) = node.as_object_mut() {
+            node.remove("marks");
+        }
+        if let Some(content) = node.get_mut("content").and_then(|c| c.as_array_mut()) {
+            content.iter_mut().for_each(strip_marks);
         }
     }
 

@@ -356,4 +356,79 @@ mod tests {
             "{err:#}"
         );
     }
+
+    /// Patches page 12345, or blog post 777, asking first and answering `y`,
+    /// with an inline comment added outside the section while it asks. Returns
+    /// the result and the numbers of comment listings and updates.
+    async fn patch_commented_while_asking(
+        content_type: ConfluenceContentType,
+        detach: bool,
+    ) -> (Result<()>, usize, usize) {
+        let id = match content_type {
+            ConfluenceContentType::Page => "12345",
+            ConfluenceContentType::BlogPost => "777",
+        };
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_content(&server, content_type, id).await;
+        let asked = Arc::new(AtomicBool::new(false));
+        crate::test_support::mount_comment_added_once(
+            &server,
+            content_type.collection(),
+            id,
+            ("Plan", "1", 3),
+            &sectioned_body(),
+            &asked,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("section.md");
+        std::fs::write(&file, "Build it.\n").unwrap();
+        let mut cmd = command(id, &file);
+        cmd.args.force = false;
+        cmd.detach_comments = detach;
+        let result = cmd
+            .dispatch_asking(
+                content_type,
+                || {
+                    let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
+                    Ok((client, server.uri()))
+                },
+                || {
+                    asked.store(true, Ordering::SeqCst);
+                    Ok(true)
+                },
+            )
+            .await;
+        (
+            result,
+            crate::test_support::comment_listing_count(&server).await,
+            put_bodies(&server).await.len(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_comment_added_while_the_prompt_waits_is_not_patched_away() {
+        // Issue rust-works/jiraiya#651: the comments were only checked before the question.
+        for (content_type, target) in [
+            (ConfluenceContentType::Page, "page 12345"),
+            (ConfluenceContentType::BlogPost, "blog post 777"),
+        ] {
+            let (result, listings, updates) =
+                patch_commented_while_asking(content_type, false).await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "Refusing to write {target}: the new body drops the highlight of 1 open \
+                     inline comment (comment 101 on \"rollout plan\")"
+                )),
+                "{message}"
+            );
+            assert_eq!((listings, updates), (1, 0));
+
+            let (result, listings, updates) =
+                patch_commented_while_asking(content_type, true).await;
+            result.unwrap();
+            assert_eq!((listings, updates), (1, 1));
+        }
+    }
 }
