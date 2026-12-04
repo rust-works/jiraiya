@@ -61,6 +61,18 @@ fn keep(urls: impl IntoIterator<Item = Url>) {
     PARSED_URLS.with(|parsed| parsed.borrow_mut().extend(urls));
 }
 
+/// Resolves each of `items` as a `kind`, and joins them with commas. The URLs
+/// are kept only once every item resolves.
+fn resolve_list(kind: RefKind, items: &[&str]) -> Result<String, String> {
+    let resolved = items
+        .iter()
+        .map(|item| resolve_one(kind, item))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (values, urls): (Vec<_>, Vec<_>) = resolved.into_iter().unzip();
+    keep(urls.into_iter().flatten());
+    Ok(values.join(","))
+}
+
 /// Resolves `input` as a `kind` whose ID is a number.
 fn parse_number(kind: RefKind, input: &str) -> Result<u64, String> {
     parse(kind, input)?.parse().map_err(|e| format!("{e}"))
@@ -96,14 +108,8 @@ pub fn issue_keys(input: &str) -> Result<String, String> {
     if !input.contains("://") {
         return Ok(input.to_string());
     }
-    // Keep the URLs only once every item resolves.
-    let resolved = input
-        .split(',')
-        .map(|item| resolve_one(RefKind::Issue, item.trim()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let (keys, urls): (Vec<_>, Vec<_>) = resolved.into_iter().unzip();
-    keep(urls.into_iter().flatten());
-    Ok(keys.join(","))
+    let items: Vec<&str> = input.split(',').map(str::trim).collect();
+    resolve_list(RefKind::Issue, &items)
 }
 
 /// A Confluence page (or folder) ID, or a page URL.
@@ -200,32 +206,57 @@ pub fn share_spec(input: &str) -> Result<FilterShareSpec, String> {
     })
 }
 
-/// Splits a project URL from the role after it, at the last `:` past the
-/// URL's host (and port).
+/// Splits a project URL from the role after it, at the `:` past the URL's
+/// host (and port).
 ///
-/// What follows that `:` must read as a role: with a `/`, `?` or `#` in it, it
-/// could be the rest of the URL, and cutting the URL short there would share
-/// with the whole project when a role was named.
+/// The split is made only where it cannot be taken two ways: one `:`, before
+/// any `?` or `#`, with none of `/`, `?` or `#` after it. A wrong split would
+/// share with another role than the one named, or add a role to a URL that
+/// holds a `:` of its own.
 ///
 /// # Errors
 ///
-/// Such a remainder, or an empty one.
+/// A `:` past the host that is not such a separator.
 fn split_role(value: &str) -> Result<(&str, Option<&str>), String> {
     let host = value.find("://").map_or(0, |i| i + 3);
-    let rest = value[host..]
+    let path = value[host..]
         .find(['/', '?', '#'])
         .map_or(value.len(), |i| host + i);
-    let Some(colon) = value[rest..].rfind(':').map(|i| rest + i) else {
+    let Some(colon) = value[path..].find(':').map(|i| path + i) else {
         return Ok((value, None));
     };
-    let role = value[colon + 1..].trim();
-    if role.is_empty() || role.contains(['/', '?', '#']) {
+    let (url, role) = (&value[..colon], value[colon + 1..].trim());
+    if url.contains(['?', '#']) || role.is_empty() || role.contains([':', '/', '?', '#']) {
         return Err(format!(
-            "cannot tell the project URL from a role in {value:?}: give the project's key instead \
-             of its URL"
+            "cannot tell the project URL from a role in {value:?}: leave out the URL's query, \
+             or give the project's key instead of its URL"
         ));
     }
-    Ok((value[..colon].trim_end(), Some(role)))
+    Ok((url.trim_end(), Some(role)))
+}
+
+/// Comma-separated project keys, each of which may be a project URL.
+///
+/// # Errors
+///
+/// A URL that names no project, or one whose query or fragment holds a comma
+/// that cannot be told from the list's.
+pub fn project_keys(input: &str) -> Result<String, String> {
+    if !input.contains("://") {
+        return Ok(input.to_string());
+    }
+    let items: Vec<&str> = input.split(',').map(str::trim).collect();
+    // What follows a URL's query may be the rest of it.
+    if items
+        .windows(2)
+        .any(|pair| is_url(pair[0]) && pair[0].contains(['?', '#']) && !is_url(pair[1]))
+    {
+        return Err(format!(
+            "cannot tell where a URL ends in {input:?}: write a comma in a URL as %2C, or repeat \
+             the option for each project"
+        ));
+    }
+    resolve_list(RefKind::Project, &items)
 }
 
 #[cfg(test)]
@@ -327,6 +358,10 @@ mod tests {
                 project("PROJ", Some("Developers")),
             ),
             (
+                "project:https://example.atlassian.net/browse/PROJ?a=1",
+                project("PROJ", None),
+            ),
+            (
                 "group:https://example",
                 FilterShareSpec::Group("https://example".to_string()),
             ),
@@ -334,13 +369,15 @@ mod tests {
         ] {
             assert_eq!(share_spec(input).unwrap(), expected, "{input}");
         }
-        assert_eq!(take_parsed_urls().len(), 3);
+        assert_eq!(take_parsed_urls().len(), 4);
 
         for input in [
             // The role cannot be told from the rest of the URL.
             "project:https://example.atlassian.net/browse/PROJ:Dev/Ops",
-            "project:https://example.atlassian.net/browse/PROJ?a=1:b#c",
             "project:https://example.atlassian.net/browse/PROJ:",
+            "project:https://example.atlassian.net/browse/PROJ?a=1:b",
+            "project:https://example.atlassian.net/browse/PROJ#a:b",
+            "project:https://example.atlassian.net/projects/PROJ/summary:Team: Admins",
         ] {
             let message = share_spec(input).unwrap_err();
             assert!(message.contains("cannot tell"), "{input}: {message}");
@@ -364,6 +401,40 @@ mod tests {
         assert_eq!(board_id("4").unwrap(), 4);
         assert_eq!(sprint_id("5").unwrap(), 5);
         assert_eq!(issue_keys("PROJ-1,PROJ-2").unwrap(), "PROJ-1,PROJ-2");
+        assert!(take_parsed_urls().is_empty());
+    }
+
+    #[test]
+    fn project_key_lists_resolve_each_url() {
+        take_parsed_urls();
+        assert_eq!(project_keys("ONE,TWO").unwrap(), "ONE,TWO");
+        assert_eq!(
+            project_keys(
+                "ONE,https://example.atlassian.net/browse/TWO, \
+                 https://example.atlassian.net/projects/THREE?a=1"
+            )
+            .unwrap(),
+            "ONE,TWO,THREE"
+        );
+        assert_eq!(
+            project_keys(
+                "https://example.atlassian.net/browse/ONE?a=1,https://example.atlassian.net/browse/TWO"
+            )
+            .unwrap(),
+            "ONE,TWO"
+        );
+        // The URL of `TWO`, given twice, is kept once.
+        assert_eq!(take_parsed_urls().len(), 3);
+        // The comma may be the URL's own.
+        for input in [
+            "https://example.atlassian.net/browse/ONE?assignee=abc,unassigned",
+            "https://example.atlassian.net/browse/ONE#a,10000",
+        ] {
+            let message = project_keys(input).unwrap_err();
+            assert!(message.contains("cannot tell where"), "{input}: {message}");
+        }
+        let message = project_keys("ONE,https://example.atlassian.net/browse/TWO-1").unwrap_err();
+        assert!(message.contains("names no project key"), "{message}");
         assert!(take_parsed_urls().is_empty());
     }
 

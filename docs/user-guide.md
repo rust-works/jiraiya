@@ -208,12 +208,15 @@ only a page refuses a blog post's URL, and the reverse.
 A filter's URL names the saved filter alone: its other parameters, such as a
 `jql=` edited but not saved, are not read, and `?filter=-4` and the other
 negative numbers are Jira's built-in searches, which are refused. An issue's
-URL is not taken for its project. In a share target of `jira filter create` or
-`jira filter update`, the URL stands for the key: `--share project:<URL>`, or
-`--share project:<URL>:ROLE` for one role, where the role follows the last `:`
-and cannot hold `/`, `?` or `#` (give the key for such a role). Keys written in
-an input file, such as a document's frontmatter or a `jira bulk create` file,
-are not read as URLs.
+`/browse/PROJ-123` URL is not taken for its project, while a URL with the
+project in its path (`/projects/PROJ/issues/PROJ-123`) names that project. In a
+share target of `jira filter create` or `jira filter update`, the URL stands
+for the key: `--share project:<URL>`, or `--share project:<URL>:ROLE` for one
+role. With a role, the URL cannot have a query or fragment, and the role cannot
+hold `:`, `/`, `?` or `#`; give the key where one does. A comma after a URL's
+query in a list of projects is refused unless another URL follows it: write it
+as `%2C`, or repeat `--project`. Keys written in an input file, such as a
+document's frontmatter or a `jira bulk create` file, are not read as URLs.
 
 The key or ID is read from the URL on your machine. A tiny link is decoded
 rather than followed, and no request goes to the URL's host. The URL must be
