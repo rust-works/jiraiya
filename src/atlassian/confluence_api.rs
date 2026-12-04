@@ -795,6 +795,36 @@ fn is_current(status: Option<&str>) -> bool {
     status.is_none_or(|status| status == "current")
 }
 
+/// Called before request `index` of `removal` of content `id`, which `what`
+/// names: fails with [`Cancelled`] rather than send it, when `removal` is a
+/// move to the trash and then a purge and a stop is requested
+/// ([`interrupt::requested`]). After the move, the content is left in the
+/// trash, from which it can still be restored (rust-works/jiraiya#625); the
+/// error says so, with the `parent` it had (see [`former_parent_note`]). A
+/// removal of one request is sent, as other changes of one request are.
+fn ensure_removal_not_stopped(
+    removal: ContentRemoval,
+    index: usize,
+    what: &str,
+    id: &str,
+    parent: Option<&ContentParent>,
+) -> Result<()> {
+    if removal != ContentRemoval::TrashThenPurge || !interrupt::requested() {
+        return Ok(());
+    }
+    if index == 0 {
+        return Err(Cancelled(NOTHING_SUBMITTED.to_string()).into());
+    }
+    let note = former_parent_note(ContentRemoval::Trash, parent)
+        .map(|note| format!(". {note}"))
+        .unwrap_or_default();
+    Err(Cancelled(format!(
+        "The request was cancelled, so jiraiya sent no further request: {what} {id} was moved \
+         to the trash and not purged{note}"
+    ))
+    .into())
+}
+
 /// An empty ADF document, as a request body.
 const EMPTY_ADF: &str = r#"{"version":1,"type":"doc","content":[]}"#;
 
@@ -3582,7 +3612,8 @@ impl ConfluenceApi {
     /// [`Self::plan_removal`], in order. Only a purge follows another
     /// request, the move to the trash, so its failure says the item was left
     /// in the trash, and names the `parent` the plan read (see
-    /// [`former_parent_note`]).
+    /// [`former_parent_note`]). A cancelled call sends no purge after the
+    /// move to the trash ([`ensure_removal_not_stopped`]).
     pub async fn send_removal(
         &self,
         content_type: ConfluenceContentType,
@@ -3597,6 +3628,7 @@ impl ConfluenceApi {
                 .await;
         }
         for (i, query) in removal.queries().iter().enumerate() {
+            ensure_removal_not_stopped(removal, i, content_type.capitalized(), id, parent)?;
             let sent = self.send_content_delete(content_type, id, *query).await;
             if i == 0 {
                 sent?;
@@ -9991,6 +10023,64 @@ mod tests {
         let (server, api) = delete_site("12345", "archived").await;
         api.delete_page("12345", false).await.unwrap();
         assert_eq!(deletes(&server).await, [""]);
+    }
+
+    /// rust-works/jiraiya#625: cancelled during the move to the trash, a
+    /// delete with purge leaves the page there, and names its former parent.
+    #[tokio::test]
+    async fn a_delete_with_purge_cancelled_after_the_trash_does_not_purge() {
+        use crate::atlassian::interrupt::test_support::CancelOnRequest;
+        use crate::atlassian::interrupt::{self, Cancelled};
+
+        let server = wiremock::MockServer::start().await;
+        let token = tokio_util::sync::CancellationToken::new();
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(CancelOnRequest {
+                token: token.clone(),
+                response: wiremock::ResponseTemplate::new(204),
+            })
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let parent = ContentParent {
+            id: "456".to_string(),
+            content_type: Some("page".to_string()),
+        };
+        let removal = api.send_removal(
+            ConfluenceContentType::Page,
+            "12345",
+            ContentRemoval::TrashThenPurge,
+            Some(&parent),
+        );
+
+        let error = interrupt::scope(token, removal).await.unwrap_err();
+
+        assert_eq!(
+            error.downcast::<Cancelled>().unwrap().0,
+            "The request was cancelled, so jiraiya sent no further request: Page 12345 was \
+             moved to the trash and not purged. It was under page 456; a restore from the trash \
+             puts it under the space's home page."
+        );
+        assert_eq!(deletes(&server).await, [""]);
+    }
+
+    /// A removal of one request is sent, as other changes of one request are
+    /// (rust-works/jiraiya#625).
+    #[tokio::test]
+    async fn a_cancelled_removal_of_one_request_is_still_sent() {
+        use crate::atlassian::interrupt::{self, test_support::cancelled};
+
+        for (removal, query) in [
+            (ContentRemoval::Trash, ""),
+            (ContentRemoval::Purge, "purge=true"),
+            (ContentRemoval::Discard, "draft=true"),
+        ] {
+            let (server, api) = delete_site("12345", "current").await;
+            let sent = api.send_removal(ConfluenceContentType::Page, "12345", removal, None);
+            interrupt::scope(cancelled(), sent).await.unwrap();
+            assert_eq!(deletes(&server).await, [query]);
+        }
     }
 
     #[tokio::test]

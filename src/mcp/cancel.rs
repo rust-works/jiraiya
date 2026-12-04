@@ -1545,4 +1545,125 @@ mod server_tests {
             "{error}"
         );
     }
+
+    // ── delete with purge (rust-works/jiraiya#625) ─────────────────────────
+
+    /// The delete tools of pages and blog posts, with the endpoint each reads
+    /// and deletes, and what it calls the content.
+    const CONTENT_DELETES: [(&str, &str, &str); 2] = [
+        ("confluence_delete", "/wiki/api/v2/pages/12345", "Page"),
+        (
+            "confluence_blog_delete",
+            "/wiki/api/v2/blogposts/12345",
+            "Blog post",
+        ),
+    ];
+
+    fn purge_arguments() -> Value {
+        json!({"id": "12345", "purge": true, "confirm": true})
+    }
+
+    /// What a delete reads and plans from: content that is current.
+    fn current_content() -> Value {
+        json!({"id": "12345", "title": "t", "status": "current"})
+    }
+
+    /// The query of each `DELETE` `site` has had.
+    async fn delete_queries(site: &MockServer) -> Vec<Option<String>> {
+        site.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .map(|r| r.url.query().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_with_purge_cancelled_while_trashing_does_not_purge() {
+        let guard = EnvGuard::take();
+        for (tool, endpoint, what) in CONTENT_DELETES {
+            let site = MockServer::start().await;
+            let _home = guard.set_credentials(&site.uri());
+            mount(&site, "GET", endpoint, current_content(), Duration::ZERO).await;
+            mount_held_after(&site, "DELETE", endpoint, 0, ResponseTemplate::new(204)).await;
+
+            // The read, then the move to the trash.
+            let error = cancel_while_writing(&site, tool, purge_arguments(), endpoint, 2).await;
+
+            let expected = format!("{what} 12345 was moved to the trash and not purged");
+            assert!(error.contains(&expected), "{tool}: {error}");
+            assert_eq!(delete_queries(&site).await, [None], "{tool}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_with_purge_cancelled_while_reading_deletes_nothing() {
+        let guard = EnvGuard::take();
+        for (tool, endpoint, _) in CONTENT_DELETES {
+            let site = MockServer::start().await;
+            let _home = guard.set_credentials(&site.uri());
+            let read = ResponseTemplate::new(200).set_body_json(current_content());
+            mount_held_after(&site, "GET", endpoint, 0, read).await;
+
+            let error = cancel_while_writing(&site, tool, purge_arguments(), endpoint, 1).await;
+
+            assert!(
+                error.contains("cancelled before anything was submitted"),
+                "{tool}: {error}"
+            );
+            assert!(delete_queries(&site).await.is_empty(), "{tool}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_with_purge_cancelled_while_purging_records_the_delete() {
+        let guard = EnvGuard::take();
+        for (tool, endpoint, what) in CONTENT_DELETES {
+            let site = MockServer::start().await;
+            let _home = guard.set_credentials(&site.uri());
+            mount(&site, "GET", endpoint, current_content(), Duration::ZERO).await;
+            mount_held_after(&site, "DELETE", endpoint, 1, ResponseTemplate::new(204)).await;
+
+            let error = cancel_while_writing(&site, tool, purge_arguments(), endpoint, 3).await;
+
+            let expected = format!("Deleted {} 12345", what.to_lowercase());
+            assert!(error.contains(&expected), "{tool}: {error}");
+        }
+    }
+
+    /// Either request of the two, rate limited and cancelled, is not sent
+    /// again, and the record says where that left the page.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_rate_limited_delete_with_purge_is_not_sent_again() {
+        let guard = EnvGuard::take();
+        let (tool, endpoint, _) = CONTENT_DELETES[0];
+        for (trashed, queries) in [
+            (0, vec![None]),
+            (1, vec![None, Some("purge=true".to_string())]),
+        ] {
+            let site = MockServer::start().await;
+            let _home = guard.set_credentials(&site.uri());
+            mount(&site, "GET", endpoint, current_content(), Duration::ZERO).await;
+            mount_limited_after(
+                &site,
+                "DELETE",
+                endpoint,
+                trashed,
+                ResponseTemplate::new(204),
+            )
+            .await;
+
+            let count = 1 + queries.len();
+            let error = cancel_while_writing(&site, tool, purge_arguments(), endpoint, count).await;
+
+            assert!(error.contains(NOT_SENT_AGAIN), "{error}");
+            assert_eq!(
+                error.contains("Page 12345 was moved to the trash but not purged"),
+                trashed == 1,
+                "{error}"
+            );
+            assert_eq!(delete_queries(&site).await, queries);
+        }
+    }
 }

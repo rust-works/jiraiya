@@ -17,6 +17,7 @@ use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
 
+use super::cancel::tool_error_or_cancelled;
 use super::confluence_tools::{
     change_result, check_restore_params, create_content, delete_or_discard, parse_format,
     parse_read_as, publish_text, read_content, read_result, restore_text, write_content,
@@ -611,7 +612,7 @@ impl JiraiyaServer {
             },
         )
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         Ok(change_result(params.dry_run, text))
     }
 

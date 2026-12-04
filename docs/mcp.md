@@ -710,11 +710,16 @@ which it waits for, so that what it did is known:
 | `jira_sprint_add`, `jira_backlog_add`, `jira_board_add`, `jira_issue_rank` | batches of 50 issues                |
 | `confluence_label_add`                                                     | batches of 20 labels                |
 | `confluence_label_remove`                                                  | labels                              |
+| `confluence_delete`, `confluence_blog_delete` with `purge: true`           | the move to the trash and the purge |
+| `confluence_attachment_delete` with `purge: true`, on Server/Data Center   | the move to the trash and the purge |
 
 Nothing is undone: what was made before the cancel stays, so a cancelled clone
 can lack some of its links, the `Cloners` one among them. Check the request log
 before retrying, or the retry may create issues a second time. A `jira_clone`
-cancelled while it still reads the original creates nothing.
+cancelled while it still reads the original creates nothing. A delete cancelled
+after the move to the trash does not purge: the page, blog post or attachment
+stays in the trash, from which it can be restored, and a call cancelled before
+that move deletes nothing.
 
 Any other change to the site runs to its end, so that it is not left half made,
 with one limit that applies to every change: once the call is cancelled, no
