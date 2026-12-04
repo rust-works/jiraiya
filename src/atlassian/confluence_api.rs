@@ -5940,7 +5940,16 @@ impl ConfluenceApi {
     /// the page has the new name, or the current one, the content can land on it
     /// while the response still describes `attachment_id`. So nothing is
     /// uploaded unless the attachment belongs to `page_id` and shares neither
-    /// name. Returns the updated attachment metadata, after checking that it
+    /// name.
+    ///
+    /// An attachment in the trash is refused too: Confluence leaves it there,
+    /// adds the file as a new attachment, and answers with the trashed one as
+    /// it was (rust-works/jiraiya#726). So that such an answer cannot pass for
+    /// success when the attachment is trashed after it was read, Cloud
+    /// answering with a version no higher than the one read is an error. Server
+    /// and Data Center, where this has not been tried, are not held to it.
+    ///
+    /// Returns the updated attachment metadata, after checking that it
     /// describes `attachment_id`.
     pub async fn update_attachment(
         &self,
@@ -5959,6 +5968,14 @@ impl ConfluenceApi {
         let new_name = filename.map(storable_attachment_name).transpose()?;
 
         let current = self.get_attachment_entry(attachment_id).await?;
+        if current.status.as_deref() == Some("trashed") {
+            anyhow::bail!(
+                "Attachment {attachment_id} is in the trash, and Confluence would add the file \
+                 as a new attachment instead of a version of it. Restore it from the trash in \
+                 Confluence first, or add the file with `confluence attachment upload` (MCP: \
+                 `confluence_attachment_upload`). Nothing was uploaded."
+            );
+        }
         let collection = match current.owner() {
             Some((collection, owner)) if owner == page_id => collection,
             Some((_, owner)) => anyhow::bail!(
@@ -6003,6 +6020,20 @@ impl ConfluenceApi {
                  Check both on page {page_id}.",
                 attachment.id
             );
+        }
+        if let (false, Some(read), Some(answered)) = (
+            self.client.is_confluence_server_dc(),
+            current.version.as_ref().map(|v| v.number),
+            attachment.version,
+        ) {
+            if answered <= read {
+                anyhow::bail!(
+                    "Confluence did not give attachment {attachment_id} a new version: it \
+                     answered with version {answered}, and version {read} was there before the \
+                     upload. If the attachment was moved to the trash meanwhile, the file was \
+                     added as a new attachment: check the attachments on page {page_id}."
+                );
+            }
         }
         check_stored_name(&attachment, &name)?;
         Ok(attachment)
@@ -17145,6 +17176,88 @@ mod tests {
             .filter(|r| r.method.as_str() == "POST")
             .map(|r| String::from_utf8_lossy(&r.body).into_owned())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn update_attachment_refuses_a_trashed_attachment() {
+        let server = wiremock::MockServer::start().await;
+        let mut trashed = a_txt();
+        trashed["status"] = serde_json::json!("trashed");
+        trashed["version"] = serde_json::json!({"number": 1});
+        // Cloud lists no trashed attachment, and would answer the upload with
+        // success.
+        mount_update(
+            &server,
+            trashed.clone(),
+            serde_json::json!([]),
+            serde_json::json!({"id": "att-1", "title": "a.txt", "version": {"number": 1}}),
+        )
+        .await;
+        let (_dir, path) = local_file("a.txt");
+
+        for filename in [None, Some("renamed.txt")] {
+            let error = api_for(&server)
+                .update_attachment("12345", "att-1", &path, filename, None, false)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(error.contains("att-1 is in the trash"), "{error}");
+            assert!(error.contains("Nothing was uploaded"), "{error}");
+        }
+        assert_eq!(
+            requests_of(&server).await,
+            ["GET /wiki/api/v2/attachments/att-1"; 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn update_attachment_requires_the_version_to_go_up() {
+        for (read, answered, succeeds) in [
+            (Some(1), Some(1), false),
+            (Some(3), Some(2), false),
+            (Some(1), Some(2), true),
+            // Nothing to compare where either side gives no version.
+            (None, Some(1), true),
+            (Some(1), None, true),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            let mut current = a_txt();
+            current["status"] = serde_json::json!("current");
+            if let Some(number) = read {
+                current["version"] = serde_json::json!({"number": number});
+            }
+            let mut stored = serde_json::json!({"id": "att-1", "title": "a.txt"});
+            if let Some(number) = answered {
+                stored["version"] = serde_json::json!({"number": number});
+            }
+            mount_update(
+                &server,
+                current.clone(),
+                serde_json::json!([current]),
+                stored,
+            )
+            .await;
+            let (_dir, path) = local_file("a.txt");
+
+            let updated = api_for(&server)
+                .update_attachment("12345", "att-1", &path, None, None, false)
+                .await;
+
+            if succeeds {
+                assert_eq!(updated.unwrap().version, answered);
+            } else {
+                let error = updated.unwrap_err().to_string();
+                assert!(
+                    error.contains("did not give attachment att-1 a new version"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("check the attachments on page 12345"),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

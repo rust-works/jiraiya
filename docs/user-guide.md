@@ -2981,7 +2981,10 @@ jiraiya confluence attachment delete att98765                  # to the trash
   `confluence download --include-attachments`.
 - `update` adds a version and keeps the attachment's name unless `--filename`
   renames it, and its comment (shown as the description) unless `--comment`
-  gives another; `--comment ""` clears it. It also takes `--minor-edit`.
+  gives another; `--comment ""` clears it. It also takes `--minor-edit`. An
+  attachment in the trash is refused, with nothing uploaded: Confluence would
+  leave it there and add the file as a new attachment. Restore it from the
+  trash in Confluence first, or add the file with `upload`.
 - `download` writes to the attachment's name in the current directory, or to
   `--out-file` (a directory keeps the name). The name loses its
   [control and bidirectional characters](#text-from-the-site-in-your-terminal),
