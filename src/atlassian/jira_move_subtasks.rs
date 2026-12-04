@@ -18,22 +18,35 @@
 //!   one of its sub-tasks is in a status the workflow there lacks, even with a
 //!   status mapping of it. Moving it there first, then converting it, works.
 //! - When that project requires a field a sub-task leaves empty, Jira refuses
-//!   the whole move, and field mappings do not reach sub-tasks.
+//!   the whole move, and the field mappings of the selected issues do not reach
+//!   sub-tasks.
+//!
+//! The caller may choose the type the sub-tasks take in another project, and
+//! give values for the fields it requires ([`SubtaskChoices`],
+//! rust-works/jiraiya#658). The sub-tasks are then mapped by name
+//! ([`SubtaskMapping`]), each keeping its parent, and Jira wants the mapping
+//! to cover every sub-task of the issues moved: it refuses one that leaves out
+//! those of an issue already in the destination.
 //!
 //! The sub-tasks come from the `subtasks` field of each selected issue, read
 //! with `AtlassianClient::read_current_subtasks`: a JQL search misses a
 //! sub-task just created.
 //!
-//! All of it is told, not enforced: a create screen does not prove what Jira
-//! will require of a move, and a wrong refusal would block a valid one.
+//! What a move does is told, not enforced: a create screen does not prove what
+//! Jira will require of a move, and a wrong refusal would block a valid one.
+//! Only a choice that cannot be applied is refused.
+
+use std::collections::BTreeMap;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_bulk::{describe_keys, subtask_count, ProjectIssueType};
-use crate::atlassian::jira_bulk_move::StatusRaw;
+use crate::atlassian::jira_bulk::{
+    describe_keys, resolve_issue_type, subtask_count, ProjectIssueType, SubtaskMapping,
+};
+use crate::atlassian::jira_bulk_move::{plan_field_mappings, StatusRaw};
 use crate::atlassian::jira_bulk_read::field_of;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{CreateMetaField, JiraIssueEnvelope, JiraIssueTypeStatuses};
@@ -50,6 +63,27 @@ const PROJECT_FIELDS: [(&str, &str); 3] = [
     ("versions", "affected versions"),
 ];
 
+/// The options that choose for the sub-tasks, as messages name them.
+const CHOICES: &str = "`--subtask-type` and `--subtask-field` (MCP: `subtask_type` and \
+                       `subtask_fields`)";
+
+/// What the caller chooses for the sub-tasks that leave their project.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubtaskChoices<'a> {
+    /// The destination subtask type, by name (any case) or ID.
+    pub issue_type: Option<&'a str>,
+    /// `NAME=VALUE` values for fields that type requires.
+    pub fields: &'a [(String, serde_norway::Value)],
+}
+
+impl SubtaskChoices<'_> {
+    /// Whether nothing is chosen, which leaves the sub-tasks to Jira.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.issue_type.is_none() && self.fields.is_empty()
+    }
+}
+
 /// What a move does to the sub-tasks of the issues it selects.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MoveSubtasks {
@@ -60,6 +94,9 @@ pub struct MoveSubtasks {
     pub moved: Vec<String>,
     /// What happens to them, a sentence or two each.
     pub notes: Vec<String>,
+    /// The mapping of those that leave their project, when the caller chose
+    /// for them.
+    pub mapping: Option<SubtaskMapping>,
 }
 
 impl MoveSubtasks {
@@ -92,6 +129,20 @@ pub struct MoveDestination<'a> {
     pub types: &'a [ProjectIssueType],
     /// The destination parent, when the move names one.
     pub parent: Option<&'a str>,
+}
+
+impl MoveDestination<'_> {
+    /// Whether the issues move above the level of a task, as to an epic, where
+    /// they cannot have sub-tasks.
+    fn above_tasks(&self) -> bool {
+        !self.issue_type.subtask && self.issue_type.hierarchy_level.is_some_and(|l| l > 0)
+    }
+
+    /// Whether the sub-tasks of the issues can stay sub-tasks of them, so that
+    /// the caller may choose for them.
+    fn keeps_subtasks(&self) -> bool {
+        !self.issue_type.subtask && !self.above_tasks()
+    }
 }
 
 /// A project, as a selected issue's `project` field or the project itself
@@ -147,26 +198,45 @@ fn parents_of(subtasks: &[&Subtask]) -> &'static str {
     }
 }
 
-/// Reads the sub-tasks of the issues `selected` (keys or IDs) and works out
-/// what a move to `to` does to them. Nothing more is read when there are
-/// none, or when they stay in their project.
+/// Reads the sub-tasks of the issues `selected` (keys or IDs), maps those that
+/// leave their project as `choices` say, and, when `tell`, works out what a
+/// move to `to` does to them. Nothing more is read when there are none, or
+/// when they stay in their project.
 ///
 /// # Errors
 ///
 /// When a request fails, or one of `selected` names no issue the caller can
-/// see, since its sub-tasks would go unmentioned.
+/// see, since its sub-tasks would go unmentioned. With `choices`, also when
+/// they cannot be applied: the destination type cannot have sub-tasks, not
+/// every sub-task of `selected` leaves its project, or there is none, the
+/// subtask type cannot be told, or a value is not one for a field that type
+/// requires.
 pub async fn plan_move_subtasks(
     client: &AtlassianClient,
     selected: &[String],
     to: MoveDestination<'_>,
+    choices: SubtaskChoices<'_>,
+    tell: bool,
 ) -> Result<MoveSubtasks> {
     client.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
+    if !choices.is_empty() && !to.keeps_subtasks() {
+        bail!(
+            "{CHOICES} are for the sub-tasks that stay sub-tasks of the issues moved, which an \
+             issue of type \"{}\" cannot have",
+            to.issue_type.name
+        );
+    }
     let subtasks = read_subtasks(client, selected, to.project).await?;
+    let mapping = if choices.is_empty() {
+        None
+    } else {
+        Some(map_subtasks(client, &subtasks, &to, choices).await?)
+    };
     if subtasks.is_empty() {
         return Ok(MoveSubtasks::default());
     }
     let converting = to.issue_type.subtask;
-    let above_tasks = !converting && to.issue_type.hierarchy_level.is_some_and(|l| l > 0);
+    let above_tasks = to.above_tasks();
     let all: Vec<String> = subtasks.iter().map(|s| s.key.clone()).collect();
     let changing: Vec<&Subtask> = subtasks.iter().filter(|s| s.changes_project).collect();
     let changing_keys = keys_of(&changing);
@@ -210,8 +280,8 @@ pub async fn plan_move_subtasks(
             ));
         }
     }
-    if !changing.is_empty() {
-        notes.extend(project_change_notes(client, &changing, &to).await?);
+    if tell && !changing.is_empty() {
+        notes.extend(project_change_notes(client, &changing, &to, mapping.as_ref()).await?);
     }
     let moved = if converting {
         all.clone()
@@ -222,7 +292,110 @@ pub async fn plan_move_subtasks(
         keys: all,
         moved,
         notes,
+        mapping,
     })
+}
+
+/// Maps the sub-tasks that leave their project as `choices` say.
+async fn map_subtasks(
+    client: &AtlassianClient,
+    subtasks: &[Subtask],
+    to: &MoveDestination<'_>,
+    choices: SubtaskChoices<'_>,
+) -> Result<SubtaskMapping> {
+    let project = to.project;
+    let (changing, staying): (Vec<&Subtask>, Vec<&Subtask>) =
+        subtasks.iter().partition(|s| s.changes_project);
+    if changing.is_empty() {
+        bail!(
+            "None of the issues has a sub-task that leaves its project for {project}, so \
+             {CHOICES} apply to nothing"
+        );
+    }
+    if !staying.is_empty() {
+        let named = Named::new(&keys_of(&staying));
+        let mut parents: Vec<String> = staying.iter().map(|s| s.parent.clone()).collect();
+        parents.dedup();
+        bail!(
+            "{} {} in {project} with {}, and Jira takes {CHOICES} only when every sub-task of \
+             the issues moved leaves its project: move {} in a move of its own, without them",
+            named.text,
+            named.pick("is already", "are already"),
+            parents_of(&staying),
+            describe_keys(&parents)
+        );
+    }
+    let keys = keys_of(&changing);
+    let issue_type = subtask_type(to, choices.issue_type)?;
+    let name = &issue_type.name;
+    let fields = if choices.fields.is_empty() {
+        BTreeMap::new()
+    } else {
+        let meta = client
+            .get_project_create_meta(project, name)
+            .await
+            .with_context(|| {
+                format!("Failed to read what project {project} requires of a \"{name}\"")
+            })?;
+        let fields = plan_field_mappings(choices.fields, &meta.fields)
+            .with_context(|| format!("Cannot give the sub-tasks, as \"{name}\", their fields"))?;
+        if let Some(id) = ["project", "issuetype", "parent"]
+            .into_iter()
+            .find(|id| fields.contains_key(*id))
+        {
+            bail!(
+                "Cannot give the sub-tasks a value for `{id}`: they go to {project} with their \
+                 parents, which they keep, as the type `--subtask-type` (MCP: `subtask_type`) \
+                 names"
+            );
+        }
+        fields
+    };
+    Ok(SubtaskMapping {
+        issue_type_id: issue_type.id.clone(),
+        keys,
+        fields,
+    })
+}
+
+/// The subtask type of the destination `wanted` names, or its only one.
+fn subtask_type<'a>(
+    to: &MoveDestination<'a>,
+    wanted: Option<&str>,
+) -> Result<&'a ProjectIssueType> {
+    let project = to.project;
+    let types: Vec<&ProjectIssueType> = to.types.iter().filter(|t| t.subtask).collect();
+    if types.is_empty() {
+        bail!("Project {project} has no subtask type for the sub-tasks");
+    }
+    let Some(wanted) = wanted else {
+        let [only] = types.as_slice() else {
+            bail!(
+                "Project {project} has more than one subtask type ({}): name the sub-tasks' with \
+                 `--subtask-type` (MCP: `subtask_type`)",
+                quoted_names(&types)
+            );
+        };
+        return Ok(only);
+    };
+    let found = resolve_issue_type(project, wanted, to.types)?;
+    if !found.subtask {
+        bail!(
+            "\"{}\" is not a subtask type of project {project}, whose subtask types are: {}",
+            found.name,
+            quoted_names(&types)
+        );
+    }
+    Ok(found)
+}
+
+/// `"Sub-task", "Bug task"`.
+fn quoted_names(types: &[&ProjectIssueType]) -> String {
+    types
+        .iter()
+        .map(|t| format!("\"{}\"", t.name))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The keys of `subtasks`.
@@ -296,16 +469,23 @@ async fn project_id(client: &AtlassianClient, project: &str) -> Result<String> {
     Ok(read.id)
 }
 
-/// What becomes of the sub-tasks that leave their project for `to`'s.
+/// What becomes of the sub-tasks that leave their project for `to`'s, as
+/// `mapping` maps them, if it does.
 async fn project_change_notes(
     client: &AtlassianClient,
     changing: &[&Subtask],
     to: &MoveDestination<'_>,
+    mapping: Option<&SubtaskMapping>,
 ) -> Result<Vec<String>> {
     let keys = keys_of(changing);
     let named = Named::new(&keys);
     let project = to.project;
-    let types: Vec<&ProjectIssueType> = to.types.iter().filter(|t| t.subtask).collect();
+    // Of the subtask types, only a chosen one is of interest.
+    let types: Vec<&ProjectIssueType> = to
+        .types
+        .iter()
+        .filter(|t| t.subtask && mapping.is_none_or(|m| m.issue_type_id == t.id))
+        .collect();
     let new_keys = named.pick("gets a new key", "get new keys");
     let mut notes = Vec::new();
     match types.as_slice() {
@@ -322,13 +502,14 @@ async fn project_change_notes(
         )),
         several => notes.push(format!(
             "In {project}, {} {new_keys} and one of its subtask types ({}). Jira does not say \
-             which, so each is described.",
+             which, so each is described{}.",
             describe_keys(&keys),
-            several
-                .iter()
-                .map(|t| format!("\"{}\"", t.name))
-                .collect::<Vec<_>>()
-                .join(", ")
+            quoted_names(several),
+            if to.keeps_subtasks() {
+                "; name one with `--subtask-type` (MCP: `subtask_type`)"
+            } else {
+                ""
+            }
         )),
     }
 
@@ -354,6 +535,7 @@ async fn project_change_notes(
                     f.required
                         && f.default_value.is_none()
                         && !ALWAYS_SET.contains(&f.field_id.as_str())
+                        && !mapping.is_some_and(|m| m.fields.contains_key(&f.field_id))
                 })
                 .collect::<Vec<_>>(),
         );
@@ -394,7 +576,7 @@ async fn project_change_notes(
         if let Some(note) = status_note(changing, &workflows, issue_type, to) {
             notes.push(format!("{prefix}{note}"));
         }
-        if let Some(note) = required_note(&values, required, issue_type, project) {
+        if let Some(note) = required_note(&values, required, issue_type, to) {
             notes.push(format!("{prefix}{note}"));
         }
     }
@@ -490,8 +672,9 @@ fn required_note(
     values: &[JiraIssueEnvelope],
     required: &[CreateMetaField],
     issue_type: &ProjectIssueType,
-    project: &str,
+    to: &MoveDestination<'_>,
 ) -> Option<String> {
+    let project = to.project;
     let empty: Vec<String> = required
         .iter()
         .filter_map(|f| {
@@ -516,10 +699,16 @@ fn required_note(
             })
         })
         .collect();
+    let expect = if to.keeps_subtasks() {
+        "Expect Jira to refuse the whole move unless `--subtask-field` (MCP: `subtask_fields`) \
+         gives each a value; `--field` (MCP: `fields`) values do not reach sub-tasks."
+    } else {
+        "Expect Jira to refuse the whole move; field values given for the move do not reach \
+         sub-tasks."
+    };
     (!empty.is_empty()).then(|| {
         format!(
-            "{project} requires of a \"{}\" what sub-tasks leave empty: {}. Expect Jira to refuse \
-             the whole move; field values given for the move do not reach sub-tasks.",
+            "{project} requires of a \"{}\" what sub-tasks leave empty: {}. {expect}",
             issue_type.name,
             empty.join(", ")
         )
@@ -694,6 +883,8 @@ pub(crate) mod tests {
                 types,
                 parent,
             },
+            SubtaskChoices::default(),
+            true,
         )
         .await
     }
@@ -768,6 +959,8 @@ pub(crate) mod tests {
                 types: &types,
                 parent: None,
             },
+            SubtaskChoices::default(),
+            true,
         )
         .await
         .unwrap();
@@ -912,7 +1105,8 @@ pub(crate) mod tests {
                 "DEST requires of a \"Sub-task\" what sub-tasks leave empty: \"Notes\" \
                  (customfield_3; empty on P-4), \"Target\" (customfield_2; empty on P-4), \
                  \"Team\" (customfield_1; empty on P-2, P-3). Expect Jira to refuse the whole \
-                 move; field values given for the move do not reach sub-tasks.",
+                 move unless `--subtask-field` (MCP: `subtask_fields`) gives each a value; \
+                 `--field` (MCP: `fields`) values do not reach sub-tasks.",
                 "Expect Jira to clear what belongs to the old project: components (P-2, P-4), \
                  fix versions (P-3); and the values of sub-task fields that DEST does not have.",
             ]
@@ -951,13 +1145,15 @@ pub(crate) mod tests {
             [
                 "Sub-task P-2 moves to DEST with its parent.",
                 "In DEST, P-2 gets a new key and one of its subtask types (\"Sub-task\", \
-                 \"Chore\"). Jira does not say which, so each is described.",
+                 \"Chore\"). Jira does not say which, so each is described; name one with \
+                 `--subtask-type` (MCP: `subtask_type`).",
                 "As \"Sub-task\": Sub-task P-2 keeps its status.",
                 "As \"Chore\": The \"Chore\" workflow of DEST lacks \"Review\" (P-2): that \
                  sub-task goes to its initial status, whatever the status mappings say.",
                 "As \"Chore\": DEST requires of a \"Chore\" what sub-tasks leave empty: \
-                 \"Team\" (customfield_1; empty on P-2). Expect Jira to refuse the whole move; \
-                 field values given for the move do not reach sub-tasks.",
+                 \"Team\" (customfield_1; empty on P-2). Expect Jira to refuse the whole move \
+                 unless `--subtask-field` (MCP: `subtask_fields`) gives each a value; `--field` \
+                 (MCP: `fields`) values do not reach sub-tasks.",
                 "Expect Jira to clear the values of sub-task fields that DEST does not have.",
             ]
         );
@@ -1159,8 +1355,9 @@ pub(crate) mod tests {
                 "Sub-tasks P-2, P-3 keep their statuses.",
                 "DEST requires of a \"Sub-task\" what sub-tasks leave empty: \"Components\" \
                  (components; cleared by the move or empty on P-2), \"Time tracking\" \
-                 (timetracking; empty on P-2). Expect Jira to refuse the whole move; field \
-                 values given for the move do not reach sub-tasks.",
+                 (timetracking; empty on P-2). Expect Jira to refuse the whole move unless \
+                 `--subtask-field` (MCP: `subtask_fields`) gives each a value; `--field` (MCP: \
+                 `fields`) values do not reach sub-tasks.",
                 "Expect Jira to clear what belongs to the old project: components (P-2); and \
                  the values of sub-task fields that DEST does not have.",
             ]
@@ -1234,7 +1431,8 @@ pub(crate) mod tests {
             [
                 "Sub-tasks P-2, P-3, Q-2 move to DEST with their parents.",
                 "In DEST, P-2, P-3, Q-2 get new keys and one of its subtask types (\"Sub-task\", \
-                 \"Chore\"). Jira does not say which, so each is described.",
+                 \"Chore\"). Jira does not say which, so each is described; name one with \
+                 `--subtask-type` (MCP: `subtask_type`).",
                 "Could not read the fields of P-3, Q-2, so the required fields left empty and the \
                  components and versions lost are not told for them.",
                 "As \"Sub-task\": Sub-tasks P-2, P-3, Q-2 keep their statuses.",
@@ -1294,5 +1492,327 @@ pub(crate) mod tests {
             format!("{e:#}").contains("what project DEST requires of a \"Sub-task\""),
             "{e:#}"
         );
+    }
+
+    // ── chosen sub-task types and fields (rust-works/jiraiya#658) ───────────
+
+    async fn plan_with(
+        server: &MockServer,
+        selected: &[&str],
+        types: &[ProjectIssueType],
+        target: &str,
+        issue_type: Option<&str>,
+        fields: &[(&str, &str)],
+    ) -> Result<MoveSubtasks> {
+        let destination = types.iter().find(|t| t.name == target).unwrap();
+        let fields: Vec<(String, serde_norway::Value)> = fields
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).into()))
+            .collect();
+        plan_move_subtasks(
+            &mock_client(&server.uri()),
+            &keys(selected),
+            MoveDestination {
+                project: "DEST",
+                issue_type: destination,
+                types,
+                parent: None,
+            },
+            SubtaskChoices {
+                issue_type,
+                fields: &fields,
+            },
+            true,
+        )
+        .await
+    }
+
+    /// Answers the read of the sub-tasks' fields with `issues`. Mounted after
+    /// [`mount_parents`], which answers the read of the selected issues.
+    async fn mount_values(server: &MockServer, issues: Vec<serde_json::Value>) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues": issues})))
+            .mount(server)
+            .await;
+    }
+
+    /// `P-1` with the sub-task `P-2`, and `DEST`'s subtask types `Sub-task`
+    /// and `Bug task`, whose create screens require `Team` and `Size`.
+    async fn mount_choosable(server: &MockServer) {
+        mount_parents(server, vec![parent("P-1", "P", &[("P-2", "3", "Doing")])]).await;
+        let screen = || {
+            json!([
+                field("parent", "Parent", true),
+                field("customfield_1", "Team", true),
+                field("customfield_2", "Size", true),
+                field("customfield_3", "Note", false),
+            ])
+        };
+        mount_destination(
+            server,
+            &[
+                ("5", "Sub-task", &["3"], screen()),
+                ("6", "Bug task", &["3"], screen()),
+            ],
+        )
+        .await;
+        mount_values(server, vec![json!({"id": "1", "key": "P-2", "fields": {}})]).await;
+    }
+
+    #[tokio::test]
+    async fn a_chosen_type_and_fields_map_the_subtasks_and_are_described() {
+        let server = MockServer::start().await;
+        mount_choosable(&server).await;
+        let types = types(&[("5", "Sub-task"), ("6", "Bug task")]);
+
+        let found = plan_with(
+            &server,
+            &["P-1"],
+            &types,
+            "Task",
+            Some("bug task"),
+            &[("team", "Red")],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            found.mapping,
+            Some(SubtaskMapping {
+                issue_type_id: "6".to_string(),
+                keys: keys(&["P-2"]),
+                fields: BTreeMap::from([(
+                    "customfield_1".to_string(),
+                    json!({"retain": true, "type": "raw", "value": ["Red"]}),
+                )]),
+            })
+        );
+        assert_eq!(
+            found.notes,
+            [
+                "Sub-task P-2 moves to DEST with its parent.",
+                "In DEST, P-2 gets a new key and the type \"Bug task\".",
+                "Sub-task P-2 keeps its status.",
+                "DEST requires of a \"Bug task\" what sub-tasks leave empty: \"Size\" \
+                 (customfield_2; empty on P-2). Expect Jira to refuse the whole move unless \
+                 `--subtask-field` (MCP: `subtask_fields`) gives each a value; `--field` (MCP: \
+                 `fields`) values do not reach sub-tasks.",
+                "Expect Jira to clear the values of sub-task fields that DEST does not have.",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn several_subtask_types_are_described_with_how_to_name_one() {
+        let server = MockServer::start().await;
+        mount_choosable(&server).await;
+        let types = types(&[("5", "Sub-task"), ("6", "Bug task")]);
+
+        let found = plan(&server, &["P-1"], &types, "Task", None).await.unwrap();
+
+        assert_eq!(
+            found.notes[1],
+            "In DEST, P-2 gets a new key and one of its subtask types (\"Sub-task\", \"Bug \
+             task\"). Jira does not say which, so each is described; name one with \
+             `--subtask-type` (MCP: `subtask_type`)."
+        );
+        assert_eq!(found.mapping, None);
+    }
+
+    #[tokio::test]
+    async fn the_only_subtask_type_is_taken_for_fields_alone() {
+        let server = MockServer::start().await;
+        mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Doing")])]).await;
+        mount_destination(
+            &server,
+            &[(
+                "5",
+                "Sub-task",
+                &["3"],
+                json!([field("customfield_1", "Team", true)]),
+            )],
+        )
+        .await;
+        mount_values(
+            &server,
+            vec![json!({"id": "1", "key": "P-2", "fields": {}})],
+        )
+        .await;
+        let types = types(&[("5", "Sub-task")]);
+
+        let found = plan_with(&server, &["P-1"], &types, "Task", None, &[("Team", "Red")])
+            .await
+            .unwrap();
+
+        let mapping = found.mapping.unwrap();
+        assert_eq!(mapping.issue_type_id, "5");
+        assert!(mapping.fields.contains_key("customfield_1"));
+        assert!(
+            !found.notes.iter().any(|n| n.contains("requires")),
+            "{:?}",
+            found.notes
+        );
+    }
+
+    #[tokio::test]
+    async fn choices_the_subtasks_cannot_take_are_refused() {
+        let server = MockServer::start().await;
+        mount_choosable(&server).await;
+        let two = types(&[("5", "Sub-task"), ("6", "Bug task")]);
+        for (issue_type, fields, wanted) in [
+            (
+                None,
+                &[("Team", "Red")][..],
+                "Project DEST has more than one subtask type (\"Sub-task\", \"Bug task\"): name \
+                 the sub-tasks' with `--subtask-type` (MCP: `subtask_type`)",
+            ),
+            (
+                Some("Task"),
+                &[][..],
+                "\"Task\" is not a subtask type of project DEST, whose subtask types are: \
+                 \"Sub-task\", \"Bug task\"",
+            ),
+            (
+                Some("Chore"),
+                &[][..],
+                "Project DEST has no issue type \"Chore\"",
+            ),
+            (
+                Some("5"),
+                &[("Note", "x")][..],
+                "Cannot give the sub-tasks, as \"Sub-task\", their fields: Field \"Note\" \
+                 (customfield_3) is not required in the destination",
+            ),
+            (
+                Some("5"),
+                &[("Parent", "DEST-1")][..],
+                "Cannot give the sub-tasks a value for `parent`",
+            ),
+        ] {
+            let err = plan_with(&server, &["P-1"], &two, "Task", issue_type, fields)
+                .await
+                .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(wanted), "{err}");
+        }
+        let none = types(&[]);
+        let err = plan_with(&server, &["P-1"], &none, "Task", Some("Sub-task"), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Project DEST has no subtask type for the sub-tasks"
+        );
+    }
+
+    #[tokio::test]
+    async fn untold_choices_read_only_what_maps_the_subtasks() {
+        let server = MockServer::start().await;
+        mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Doing")])]).await;
+        mount_dest_project(&server).await;
+        let types = types(&[("5", "Sub-task")]);
+
+        let found = plan_move_subtasks(
+            &mock_client(&server.uri()),
+            &keys(&["P-1"]),
+            MoveDestination {
+                project: "DEST",
+                issue_type: &types[0],
+                types: &types,
+                parent: None,
+            },
+            SubtaskChoices {
+                issue_type: Some("5"),
+                fields: &[],
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(found.mapping.unwrap().keys, keys(&["P-2"]));
+        // The selected issue and the destination's ID.
+        assert_eq!(requests(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_unread_create_screen_stops_the_fields() {
+        let server = MockServer::start().await;
+        mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Doing")])]).await;
+        mount_dest_project(&server).await;
+        let types = types(&[("5", "Sub-task")]);
+
+        let err = plan_with(&server, &["P-1"], &types, "Task", None, &[("Team", "Red")])
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with("Failed to read what project DEST requires of a \"Sub-task\""),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn choices_need_a_destination_that_keeps_the_subtasks() {
+        // Refused before anything is read.
+        let server = MockServer::start().await;
+        let types = types(&[("5", "Sub-task")]);
+        for target in ["Epic", "Sub-task"] {
+            let err = plan_with(&server, &["P-1"], &types, target, Some("Sub-task"), &[])
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().ends_with(&format!(
+                    "are for the sub-tasks that stay sub-tasks of the issues moved, which an \
+                     issue of type \"{target}\" cannot have"
+                )),
+                "{err}"
+            );
+        }
+        assert_eq!(requests(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn choices_need_every_subtask_to_leave_its_project() {
+        // Jira refuses a mapping that leaves out the sub-tasks of an issue
+        // already in the destination.
+        let types = types(&[("5", "Sub-task")]);
+        for (selected, parents, wanted) in [
+            (
+                &["P-1"][..],
+                vec![parent("P-1", "P", &[])],
+                "None of the issues has a sub-task that leaves its project for DEST, so",
+            ),
+            (
+                &["DEST-1"][..],
+                vec![parent("DEST-1", "DEST", &[("DEST-2", "3", "Doing")])],
+                "None of the issues has a sub-task that leaves its project for DEST, so",
+            ),
+            (
+                &["P-1", "DEST-1"][..],
+                vec![
+                    parent("P-1", "P", &[("P-2", "3", "Doing")]),
+                    parent(
+                        "DEST-1",
+                        "DEST",
+                        &[("DEST-2", "3", "Doing"), ("DEST-3", "3", "Doing")],
+                    ),
+                ],
+                "Sub-tasks DEST-2, DEST-3 are already in DEST with their parent, and Jira takes \
+                 `--subtask-type` and `--subtask-field` (MCP: `subtask_type` and \
+                 `subtask_fields`) only when every sub-task of the issues moved leaves its \
+                 project: move DEST-1 in a move of its own, without them",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_parents(&server, parents).await;
+            mount_dest_project(&server).await;
+            let err = plan_with(&server, selected, &types, "Task", Some("Sub-task"), &[])
+                .await
+                .unwrap_err();
+            assert!(err.to_string().starts_with(wanted), "{err}");
+        }
     }
 }

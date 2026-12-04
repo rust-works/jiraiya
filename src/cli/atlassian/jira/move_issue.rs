@@ -12,7 +12,9 @@ use crate::atlassian::jira_bulk::{
     check_move_parent, issue_count, move_request_body, resolve_issue_type, BulkOperation,
 };
 use crate::atlassian::jira_bulk_move::{parse_status_map_args, resolve_move_mappings};
-use crate::atlassian::jira_move_subtasks::{plan_move_subtasks, MoveDestination, MoveSubtasks};
+use crate::atlassian::jira_move_subtasks::{
+    plan_move_subtasks, MoveDestination, MoveSubtasks, SubtaskChoices,
+};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 
@@ -59,11 +61,28 @@ pub struct MoveCommand {
     /// as IDs; other values as written. A field the destination does not
     /// require is refused, since Jira ignores it. With it Jira stops
     /// inferring required field values, so give one for each required field
-    /// some issue leaves empty. Subtasks that move with the issues keep their
-    /// own values: Jira refuses the move if one leaves a required field
-    /// empty.
+    /// some issue leaves empty. It does not reach subtasks that move with the
+    /// issues: see --subtask-field.
     #[arg(long = "field", value_name = "NAME=VALUE")]
     pub fields: Vec<String>,
+
+    /// The type the subtasks that move to the destination project with the
+    /// issues take there, by name (any case) or ID: one of its subtask types.
+    /// Without it, and without --subtask-field, Jira picks one. The issues
+    /// must stay able to have subtasks, so not with a --type that is a
+    /// subtask type or above a task, such as an epic.
+    #[arg(long = "subtask-type", value_name = "NAME|ID")]
+    pub subtask_type: Option<String>,
+
+    /// Gives the subtasks that move to the destination project with the
+    /// issues a value for a field their type there requires, as --field gives
+    /// the issues one. Can be used multiple times. Subtasks that have a value
+    /// keep it. With it Jira stops inferring required field values for them,
+    /// so give one for each required field some subtask leaves empty. Where
+    /// the destination has more than one subtask type, name theirs with
+    /// --subtask-type.
+    #[arg(long = "subtask-field", value_name = "NAME=VALUE")]
+    pub subtask_fields: Vec<String>,
 
     /// Notification, wait, confirmation and dry-run flags.
     #[command(flatten)]
@@ -92,16 +111,23 @@ impl MoveCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         let status_map = parse_status_map_args(&self.status_map)?;
-        let fields = self
-            .fields
-            .iter()
-            .map(|f| parse_set_field(f))
-            .collect::<Result<Vec<_>>>()?;
+        let parse = |fields: &[String]| {
+            fields
+                .iter()
+                .map(|f| parse_set_field(f))
+                .collect::<Result<Vec<_>>>()
+        };
+        let fields = parse(&self.fields)?;
+        let subtask_fields = parse(&self.subtask_fields)?;
+        let choices = SubtaskChoices {
+            issue_type: self.subtask_type.as_deref(),
+            fields: &subtask_fields,
+        };
         let keys = self.selection.resolve(client).await?;
         let types = client.get_project_all_issue_types(&self.project).await?;
         let issue_type = resolve_issue_type(&self.project, &self.issue_type, &types)?;
         check_move_parent(issue_type, self.parent.as_deref())?;
-        let mappings = resolve_move_mappings(
+        let mut mappings = resolve_move_mappings(
             client,
             &keys,
             &self.project,
@@ -110,17 +136,10 @@ impl MoveCommand {
             &fields,
         )
         .await?;
-        let body = move_request_body(
-            &keys,
-            &self.project,
-            &issue_type.id,
-            self.parent.as_deref(),
-            &mappings,
-            !self.write.no_notify,
-        )?;
         // Only the prompt and the dry run tell of the sub-tasks, so a forced
-        // move does not look them up.
-        let subtasks = if self.write.force && !self.write.dry_run {
+        // move looks them up only to map them as chosen.
+        let tell = !self.write.force || self.write.dry_run;
+        let subtasks = if !tell && choices.is_empty() {
             MoveSubtasks::default()
         } else {
             let destination = MoveDestination {
@@ -129,8 +148,17 @@ impl MoveCommand {
                 types: &types,
                 parent: self.parent.as_deref(),
             };
-            plan_move_subtasks(client, &keys, destination).await?
+            plan_move_subtasks(client, &keys, destination, choices, tell).await?
         };
+        mappings.subtasks = subtasks.mapping.clone();
+        let body = move_request_body(
+            &keys,
+            &self.project,
+            &issue_type.id,
+            self.parent.as_deref(),
+            &mappings,
+            !self.write.no_notify,
+        )?;
         let under = self
             .parent
             .as_deref()
@@ -160,7 +188,7 @@ pub(crate) mod tests {
         forced, mock_client, mount_task, run_out, selection, FAST,
     };
     use crate::test_support::writes_sent;
-    use wiremock::matchers::{body_json, method, path};
+    use wiremock::matchers::{body_json, body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     async fn mount_project(server: &MockServer) {
@@ -185,6 +213,8 @@ pub(crate) mod tests {
             parent: None,
             status_map: vec![],
             fields: vec![],
+            subtask_type: None,
+            subtask_fields: vec![],
             write,
         }
     }
@@ -509,6 +539,88 @@ pub(crate) mod tests {
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains("sub-tasks"), "{err}");
         assert!(out.is_empty(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_forced_move_maps_the_subtasks_as_chosen() {
+        // rust-works/jiraiya#658.
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_parents(
+            &server,
+            vec![
+                parent("P-1", "P", &[("P-3", "1", "Review")]),
+                parent("P-2", "P", &[]),
+            ],
+        )
+        .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "DEST",
+            "Subtask",
+            serde_json::json!({"labels": {
+                "name": "Labels", "required": true,
+                "schema": {"type": "array", "items": "string", "system": "labels"}
+            }}),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/move"))
+            .and(body_partial_json(serde_json::json!({"targetToSourcesMapping": {
+                "DEST,10115": {"inferSubtaskTypeDefault": false, "issueIdsOrKeys": ["P-1", "P-2"]},
+                "DEST,10113": {
+                    "inferSubtaskTypeDefault": false,
+                    "inferFieldDefaults": false,
+                    "issueIdsOrKeys": ["P-3"],
+                    "targetMandatoryFields": [{"fields": {
+                        "labels": {"retain": true, "type": "raw", "value": ["a", "b"]}
+                    }}],
+                },
+            }})))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "79"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut cmd = move_cmd(forced());
+        cmd.subtask_type = Some("subtask".to_string());
+        cmd.subtask_fields = vec!["Labels=a,b".to_string()];
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        result.unwrap();
+        assert!(out.starts_with("Submitted bulk move task 79."), "{out}");
+
+        // A choice that cannot be applied moves nothing.
+        cmd.subtask_type = Some("Story".to_string());
+        let (result, _) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("is not a subtask type"), "{err}");
+
+        cmd.subtask_fields = vec!["Labels".to_string()];
+        let (result, _) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        assert!(result.unwrap_err().to_string().contains("NAME=VALUE"));
+    }
+
+    #[test]
+    fn move_parses_the_subtask_flags() {
+        let cmd = MoveCommand::try_parse_from([
+            "move",
+            "P-1",
+            "--project",
+            "DEST",
+            "--type",
+            "Task",
+            "--subtask-type",
+            "Sub-task",
+            "--subtask-field",
+            "Team=Red",
+            "--subtask-field",
+            "Size=1",
+        ])
+        .unwrap();
+        assert_eq!(cmd.subtask_type.as_deref(), Some("Sub-task"));
+        assert_eq!(cmd.subtask_fields, ["Team=Red", "Size=1"]);
     }
 
     #[tokio::test]
