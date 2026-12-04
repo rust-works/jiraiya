@@ -974,30 +974,19 @@ mod tests {
         fx.assert_no_secrets_shown();
     }
 
-    /// A standard output nobody reads any more.
-    struct Closed;
-
-    impl Write for Closed {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::BrokenPipe.into())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn the_note_of_a_replaced_login_does_not_depend_on_standard_output() {
         let fx = Fixture::new().await;
         fx.write_settings(&an_earlier_login());
         let env = MapEnv::new();
+        // A standard output that takes nothing, as a closed pipe does.
+        let mut closed: &mut [u8] = &mut [];
         run_login(
             &fx.options(),
             &fx.setup(&env, None),
             &Browser::new(Visit::Approve),
             None,
-            &mut Closed,
+            &mut closed,
             &mut fx.err.clone(),
         )
         .await
