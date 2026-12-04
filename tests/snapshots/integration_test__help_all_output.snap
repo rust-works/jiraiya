@@ -3244,18 +3244,19 @@ Arguments:
   [FILE]  File holding the section's new content: JFM without frontmatter, or the section as `read --section` gives it, frontmatter and all (reads from stdin if omitted or "-"). Not read with `--find`
 
 Options:
-      --section <HEADING>  The heading of the section to edit, as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container (the body, a layout column, an expand, a panel or a table cell). Its body is replaced, and the heading kept; with `--find`, only the section's body is searched
-      --level <LEVEL>      The level of the section's heading (1 to 6), to choose among headings of the same text
-      --occurrence <N>     Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
-      --append             Adds the content at the end of the section, after any subsections, instead of replacing its body
-      --find <TEXT>        Replaces this text instead of a section's body. The match is literal and case-sensitive, in the text of the body (code included, but not link targets or macro parameters), and must lie within one run of formatting. The replacement keeps that formatting
-      --replace <TEXT>     The text that replaces `--find`. An empty one deletes the match
-      --all                Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
-      --nth <N>            Replaces only match N of `--find`, counting from 1 in document order
-      --format <FORMAT>    Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
-      --force              Skips the confirmation prompt
-      --dry-run            Shows the section or matches the edit applies to and the change as a diff, without writing
-  -h, --help               Print help (see more with '--help')
+      --section <HEADING>          The heading of the section to edit, as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container (the body, a layout column, an expand, a panel or a table cell). Its body is replaced, and the heading kept; with `--find`, only the section's body is searched
+      --level <LEVEL>              The level of the section's heading (1 to 6), to choose among headings of the same text
+      --occurrence <N>             Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
+      --append                     Adds the content at the end of the section, after any subsections, instead of replacing its body
+      --find <TEXT>                Replaces this text instead of a section's body. The match is literal and case-sensitive, in the text of the body (code included, but not link targets or macro parameters), and must lie within one run of formatting. The replacement keeps that formatting
+      --replace <TEXT>             The text that replaces `--find`. An empty one deletes the match
+      --all                        Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
+      --nth <N>                    Replaces only match N of `--find`, counting from 1 in document order
+      --format <FORMAT>            Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
+      --force                      Skips the confirmation prompt
+      --dry-run                    Shows the section or matches the edit applies to and the change as a diff, without writing
+      --overwrite-changed-section  Replaces a section with a read of it even though the section has changed since it was read, discarding what was changed. Without it such an edit (and its dry run) is refused
+  -h, --help                       Print help (see more with '--help')
 
 
 ================================================================================

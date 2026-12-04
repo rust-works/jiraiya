@@ -74,7 +74,8 @@ pub enum JiraSubcommands {
     ///
     /// `--section` outputs only the section under one heading of one issue's
     /// description, which `jira patch --section` takes back and `jira write`
-    /// refuses.
+    /// refuses. It records a digest of the section's body, so that putting it
+    /// back is refused if the section has changed since.
     Read(read::ReadCommand),
     /// Opens a JIRA issue in the web browser, or prints its URL.
     ///
@@ -101,6 +102,12 @@ pub enum JiraSubcommands {
     /// read again just before the update, and the edit refused if it has changed
     /// since it was made. A change made between that read and the update is still
     /// overwritten.
+    ///
+    /// A section as `jira read --section` gives it can be put back, edited. A
+    /// replace with it is refused if the section has changed since it was read,
+    /// unless `--overwrite-changed-section` is given. A read with no `digest` in
+    /// its frontmatter cannot be checked: it replaces the section, with a
+    /// warning.
     Patch(patch::PatchCommand),
     /// Interactive fetch-edit-push cycle for a JIRA issue.
     Edit(edit::EditCommand),

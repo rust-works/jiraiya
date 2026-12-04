@@ -16,8 +16,8 @@ use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::confluence_write::no_new_version_message;
 use crate::atlassian::content_patch::{
-    hold_to_read, parse_fragment, plan_patch, send_patch, Fragment, PatchChecks, PatchPlan,
-    PatchProduct,
+    hold_to_read, parse_fragment, plan_patch, send_patch, Fragment, OnChangedSection, PatchChecks,
+    PatchPlan, PatchProduct,
 };
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
@@ -78,6 +78,12 @@ pub struct JiraPatchParams {
     /// The edit to make.
     #[serde(flatten)]
     pub edit: PatchEditParams,
+    /// Replaces a section with a read of it, passed as `content`, even though
+    /// the section has changed since it was read, discarding what was changed.
+    /// Without it such an edit (and its dry run) is refused. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub overwrite_changed_section: bool,
 }
 
 /// Which section a read tool returns, when not the whole body
@@ -345,6 +351,9 @@ pub(super) async fn patch_confluence(
             OnUnknownMedia::Refuse(Some("set `unlink_media: true`"))
         },
         on_editor_draft: on_editor_draft(params.overwrite_editor_draft),
+        // For a section of a Jira description; a page has its version.
+        stale_read: None,
+        on_changed_section: OnChangedSection::Refuse(None),
     };
     let (client, instance_url) = create_client()?;
     let confluence = ConfluenceApi::new(client);
@@ -373,6 +382,12 @@ pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
         on_detach: OnDetach::Allow,
         on_unknown_media: OnUnknownMedia::Refuse(None),
         on_editor_draft: OnEditorDraft::Refuse(None),
+        stale_read: None,
+        on_changed_section: if params.overwrite_changed_section {
+            OnChangedSection::Overwrite
+        } else {
+            OnChangedSection::Refuse(Some("set `overwrite_changed_section: true`"))
+        },
     };
     let checks = hold_to_read(read.as_ref(), &current, &instance_url, &edit, checks)?;
     run(&api, &current, &edit, checks, params.edit.dry_run).await
@@ -472,7 +487,12 @@ impl JiraiyaServer {
                        the matching rules of `confluence_patch`. The rest of the description \
                        is written back exactly as it is in ADF, and only the description is \
                        sent. JIRA has no version lock, so the description is read again just \
-                       before the update and the edit refused if it changed meanwhile. Returns \
+                       before the update and the edit refused if it changed meanwhile. A \
+                       section read by `jira_read` with `section`, edited, can be passed as \
+                       `content`; replacing the section with it is refused if the section has \
+                       changed since it was read, unless `overwrite_changed_section: true` \
+                       (ask the user first), and warns when the read gives no `digest` to \
+                       tell. Returns \
                        YAML: the edit, its `target`, `matches` and a JFM `diff`. An edit that \
                        leaves the description as it is sends nothing, and returns \
                        `updated: false` and `unchanged: true`. Set \
@@ -815,6 +835,7 @@ mod tests {
                 content: Some("Then stop.".to_string()),
                 ..PatchEditParams::default()
             },
+            overwrite_changed_section: false,
         };
         let result = JiraiyaServer::new()
             .jira_patch(Parameters(params))
@@ -876,6 +897,7 @@ mod tests {
         let params = JiraPatchParams {
             key: "PROJ-1".to_string(),
             edit: find("Call", "Call"),
+            overwrite_changed_section: false,
         };
         let reply = patch_jira(&params).await.unwrap();
         let (yaml, _) = parse_with_warnings(&reply);
@@ -1201,5 +1223,34 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(put_bodies(&server).await.len(), 1);
+
+        // As if the section had changed since it was read.
+        let (before, after) = section.split_once("digest: sha256:").unwrap();
+        let stale = format!("{before}digest: sha256:0{after}").replace("Run it.", "Build it.");
+        let edit = |overwrite: bool| {
+            params(serde_json::json!({
+                "key": "PROJ-1",
+                "section": "Install",
+                "content": stale,
+                "overwrite_changed_section": overwrite,
+            }))
+        };
+        let err = tool.jira_patch(Parameters(edit(false))).await.unwrap_err();
+        assert!(
+            err.message.contains("has changed since it was read")
+                && err
+                    .message
+                    .contains("set `overwrite_changed_section: true`"),
+            "{}",
+            err.message
+        );
+        assert_eq!(put_bodies(&server).await.len(), 1);
+        let result = tool.jira_patch(Parameters(edit(true))).await.unwrap();
+        let reply = text(&result);
+        assert!(
+            reply.contains("replacing it discards what was changed"),
+            "{reply}"
+        );
+        assert_eq!(put_bodies(&server).await.len(), 2);
     }
 }

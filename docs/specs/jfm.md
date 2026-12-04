@@ -1279,6 +1279,7 @@ Run the installer.
 | `section`      | The heading, as `--section` (`section`) takes it.                                                           |
 | `occurrence`   | Which of the headings `section` matches this is, for `--occurrence` (`occurrence`); only when more than one. |
 | `occurrences`  | How many headings `section` matched; only with `occurrence`.                                                |
+| `digest`       | A fingerprint of the section's body as read; Jira only, whose descriptions have no version.                 |
 
 A section read is not the document, and writing it as one would delete the rest.
 So everything that takes a whole body (a write, create, comment, description or
@@ -1305,11 +1306,25 @@ edit keeps. With the frontmatter, the edit is also held to the read:
 - A Confluence edit is refused, as a version conflict, unless the page is still
   at `version`. After one edit of a page, read its other sections again, or
   give the version to edit with `--version` (`version`), which takes the place
-  of the document's. A Jira description has no version: the edit replaces the
-  section as it is then.
+  of the document's.
+- A Jira description has no version, so a replace is refused unless the body of
+  the section still has the `digest` read, that is, holds the same content.
+  `--overwrite-changed-section` (`overwrite_changed_section`) replaces it
+  anyway, with a warning; the diff shows what is discarded. Changes elsewhere
+  in the description do not matter, and an edit that would leave the
+  description as it is sends nothing and is not refused. After putting a
+  section back, read it again before editing it further. A read with no
+  `digest`, as made by an earlier version of jiraiya or with the line removed,
+  cannot be checked: it replaces the section as it is then, with a warning.
+
+The `digest` is `sha256:` and 64 hex digits, taken over the ADF of the blocks
+below the heading, compared as for [Unchanged Writes](#unchanged-writes), so
+attributes that carry no content do not change it. It is not meant to be
+written by hand.
 
 Markdown with the marker line but no frontmatter is still refused for an append
-and for a replace of a section with another heading. To use the markdown of a
+and for a replace of a section with another heading. On Jira, a replace with it
+is warned of as one with no `digest`. To use the markdown of a
 section somewhere else, remove the frontmatter and the marker line.
 
 ### Section Edits
@@ -1375,7 +1390,8 @@ decision whose `localId` is null the id `""`. A Confluence edit is sent on
 condition that the page is still at the version it was read at (see
 [Version Conflicts](#version-conflicts)). Jira has no such condition, so the
 description is read again just before the update and the edit refused if it
-has changed. Only the description is sent.
+has changed. Only the description is sent. A change made between an earlier
+[section read](#section-reads) and the edit is told by the read's `digest`.
 
 ## Atlassian Document Format (ADF)
 

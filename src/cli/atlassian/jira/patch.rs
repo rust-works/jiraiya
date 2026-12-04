@@ -6,7 +6,7 @@ use clap::Parser;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_media::OnUnknownMedia;
-use crate::atlassian::content_patch::{hold_to_read, PatchChecks, PatchProduct};
+use crate::atlassian::content_patch::{hold_to_read, OnChangedSection, PatchChecks, PatchProduct};
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_api::JiraApi;
@@ -25,6 +25,12 @@ pub struct PatchCommand {
     /// What to edit.
     #[command(flatten)]
     pub args: PatchArgs,
+
+    /// Replaces a section with a read of it even though the section has
+    /// changed since it was read, discarding what was changed. Without it
+    /// such an edit (and its dry run) is refused.
+    #[arg(long, conflicts_with_all = ["find", "append"])]
+    pub overwrite_changed_section: bool,
 }
 
 impl PatchCommand {
@@ -51,6 +57,12 @@ impl PatchCommand {
             on_detach: OnDetach::Allow,
             on_unknown_media: OnUnknownMedia::Refuse(None),
             on_editor_draft: OnEditorDraft::Refuse(None),
+            stale_read: None,
+            on_changed_section: if self.overwrite_changed_section {
+                OnChangedSection::Overwrite
+            } else {
+                OnChangedSection::Refuse(Some("pass --overwrite-changed-section"))
+            },
         };
         let checks = hold_to_read(read.as_ref(), &current, &instance_url, &edit, checks)?;
         run_patch(
@@ -90,6 +102,7 @@ mod tests {
                 force: true,
                 dry_run: false,
             },
+            overwrite_changed_section: false,
         }
     }
 
@@ -107,6 +120,56 @@ mod tests {
             put_bodies(&server).await,
             [serde_json::json!({"fields": {"description": expected}})]
         );
+    }
+
+    #[tokio::test]
+    async fn a_section_changed_since_its_read_is_replaced_only_with_the_flag() {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_issue(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("section.md");
+        // A read whose digest is not of what the section holds.
+        let document = format!(
+            "---\ntype: jira-section\nkey: PROJ-1\nsection: '## Usage'\ndigest: sha256:{}\n---\n\n\
+             ## Usage\n\nUse it.\n",
+            "0".repeat(64)
+        );
+        std::fs::write(&file, document).unwrap();
+        let replace = |overwrite_changed_section| {
+            let mut cmd = command();
+            cmd.args.file = Some(file.to_str().unwrap().to_string());
+            cmd.args.find = None;
+            cmd.args.replace = None;
+            cmd.overwrite_changed_section = overwrite_changed_section;
+            cmd.dispatch(|| AtlassianClient::new(&server.uri(), "u@t.com", "token"))
+        };
+        let err = replace(false).await.unwrap_err().to_string();
+        assert!(
+            err.contains("has changed since it was read")
+                && err.ends_with("pass --overwrite-changed-section"),
+            "{err}"
+        );
+        assert!(put_bodies(&server).await.is_empty());
+        replace(true).await.unwrap();
+        assert_eq!(put_bodies(&server).await.len(), 1);
+    }
+
+    #[test]
+    fn overwriting_a_changed_section_goes_with_a_replace_only() {
+        let parse = |args: &[&str]| {
+            PatchCommand::try_parse_from(
+                ["patch", "PROJ-1", "--overwrite-changed-section"]
+                    .iter()
+                    .chain(args),
+            )
+        };
+        assert!(
+            parse(&["--section", "S"])
+                .unwrap()
+                .overwrite_changed_section
+        );
+        assert!(parse(&["--section", "S", "--append"]).is_err());
+        assert!(parse(&["--find", "a", "--replace", "b"]).is_err());
     }
 
     #[tokio::test]
@@ -166,6 +229,8 @@ mod tests {
                 on_detach: OnDetach::Allow,
                 on_unknown_media: OnUnknownMedia::Refuse(None),
                 on_editor_draft: OnEditorDraft::Refuse(None),
+                stale_read: None,
+                on_changed_section: OnChangedSection::Refuse(None),
             };
             let edit = args.edit(PatchProduct::Jira).unwrap().0;
             run_patch(&api, &current, &edit, checks, "issue", &args, || Ok(agreed))
