@@ -2608,7 +2608,8 @@ page), and Jira refuses the write with an opaque 400.
 |------------------------------------------------------------|--------------------------------------------------------------------------|---------------------------------|
 | paragraph                                                  | top level, layout column                                                 | `align` or `indent`, `fontSize` |
 | paragraph                                                  | table cell or header                                                     | `align`, `fontSize`             |
-| paragraph                                                  | list item, quote, panel, expand, bodied macro                            | `fontSize`                      |
+| paragraph                                                  | list item, panel, expand, nested expand, bodied macro                    | `fontSize`                      |
+| paragraph                                                  | quote                                                                    | none                            |
 | heading                                                    | top level, layout column, table cell or header                           | `align` or `indent`             |
 | heading                                                    | panel, expand, bodied macro                                              | none                            |
 | code block                                                 | top level, quote, panel                                                  | `breakout`                      |
@@ -2652,7 +2653,8 @@ such a description creates nothing.
 Jira keeps `breakout` on a code block, an expand and a layout section at the
 top level, and `fontSize` on a paragraph elsewhere, in a list in a quote or
 panel included. A cell's `bg=` is its `background` attribute, not a mark, and
-is kept. Confluence writes are not affected.
+is kept. These refusals are for Jira writes only. A paragraph directly in a
+quote takes no `fontSize` in a Confluence write either, as the table above says.
 
 **An attrs line ends a list.** A list runs until a line that is not one of
 its own items, and a trailing `{…}` line is such a line — so the attrs

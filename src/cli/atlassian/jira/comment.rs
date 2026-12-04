@@ -455,11 +455,15 @@ mod tests {
     fn a_comment_with_a_mark_jira_refuses_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("comment.md");
-        std::fs::write(&file, "> Small.\n> {fontSize=small}\n").unwrap();
+        std::fs::write(
+            &file,
+            ":::panel{type=info}\nSmall.\n{fontSize=small}\n:::\n",
+        )
+        .unwrap();
         let err = parse_comment_input(file.to_str(), ContentFormat::Jfm).unwrap_err();
         assert!(
             err.to_string()
-                .contains("`fontSize` on a `paragraph` in a `blockquote`"),
+                .contains("`fontSize` on a `paragraph` in a `panel`"),
             "{err}"
         );
     }
