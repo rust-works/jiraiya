@@ -5,7 +5,10 @@
 //! `src/cli/atlassian/confluence/`, so the MCP surface and the CLI share a
 //! single implementation.
 
-use super::truncate::{build_record_result, build_truncated_result, whole_document_result};
+use super::truncate::{
+    build_record_result, build_truncated_result, warned_write_result, whole_document_result,
+    write_result,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -2367,12 +2370,13 @@ async fn run_confluence_copy(
     struct HierarchyCopyResult {
         /// The long-running task, for `confluence_long_task_status`.
         task_id: String,
-        /// The finished task, when the copy was waited for.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        task: Option<ConfluenceLongTask>,
         /// Why the task failed, or why waiting for it did.
         #[serde(skip_serializing_if = "Option::is_none")]
         failure: Option<String>,
+        /// The finished task, when the copy was waited for. Last, so that the
+        /// response cap cuts it alone (see [`copy_tool_result`]).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task: Option<ConfluenceLongTask>,
     }
 
     let options = params
@@ -2465,9 +2469,17 @@ async fn run_confluence_copy(
     };
     to_yaml(&HierarchyCopyResult {
         task_id,
-        task,
         failure,
+        task,
     })
+}
+
+/// The answer of `confluence_copy`, which the response cap never cuts but for
+/// the `task` of a finished tree copy, whose messages grow with the tree: the
+/// new page, or the `task_id` and any `failure`.
+fn copy_tool_result(yaml: String) -> CallToolResult {
+    let record = yaml.find("\ntask:\n").map_or(yaml.len(), |at| at + 1);
+    build_record_result(yaml, 0..record)
 }
 
 /// Builds the YAML output for the `confluence_user_search` tool.
@@ -3337,7 +3349,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceMoveParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = run_confluence_move(&params).await.map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: copy a Confluence page under a destination parent.
@@ -3379,7 +3391,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        Ok(build_truncated_result(yaml))
+        Ok(copy_tool_result(yaml))
     }
 
     /// Tool: show a Confluence long-running task.
@@ -3471,7 +3483,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: remove a watcher from a Confluence page, space or label.
@@ -3510,7 +3522,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Tool: show a Confluence page's restrictions.
@@ -3577,7 +3589,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: revoke a user/group restriction for an operation.
@@ -3623,7 +3635,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Tool: recursively download a Confluence page tree.
@@ -3831,7 +3843,7 @@ impl JiraiyaServer {
         .await
         .map_err(|err| name_blank_comment_file(err, params.content_path.as_deref(), "content"))
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Posts an inline (anchored) comment to a Confluence page or blog post.
@@ -3884,7 +3896,7 @@ impl JiraiyaServer {
         .await
         .map_err(|err| name_blank_comment_file(err, params.content_path.as_deref(), "content"))
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Edits an existing Confluence comment's body.
@@ -3934,7 +3946,7 @@ impl JiraiyaServer {
         .await
         .map_err(|err| name_blank_comment_file(err, params.content_path.as_deref(), "content"))
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Deletes a Confluence comment.
@@ -3980,7 +3992,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error_or_cancelled)?;
-        Ok(build_truncated_result(yaml))
+        Ok(warned_write_result(params.dry_run, yaml))
     }
 
     /// Resolves an inline Confluence comment.
@@ -4006,7 +4018,7 @@ impl JiraiyaServer {
         let yaml = set_comment_resolved_result(&api, &params.comment_id, true)
             .await
             .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Reopens a resolved inline Confluence comment.
@@ -4032,7 +4044,7 @@ impl JiraiyaServer {
         let yaml = set_comment_resolved_result(&api, &params.comment_id, false)
             .await
             .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Replies to a Confluence footer or inline comment.
@@ -4083,7 +4095,7 @@ impl JiraiyaServer {
         .await
         .map_err(|err| name_blank_comment_file(err, params.content_path.as_deref(), "content"))
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Lists the replies of a Confluence comment.
@@ -4215,7 +4227,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Lists labels on a Confluence page or blog post.
@@ -4277,7 +4289,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error_or_cancelled)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Removes labels from a Confluence page.
@@ -4318,7 +4330,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error_or_cancelled)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Searches Confluence users by display name.
@@ -4447,7 +4459,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Uploads a new binary version of an existing attachment.
@@ -4489,7 +4501,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Lists attachments on a Confluence page (paginated).
@@ -4764,7 +4776,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Deletes an attachment by ID.
@@ -4801,7 +4813,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error_or_cancelled)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Diffs two versions of a Confluence page.
@@ -4905,7 +4917,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Tool: show a Confluence folder.
@@ -4967,7 +4979,7 @@ impl JiraiyaServer {
         let text = run_confluence_folder_delete(&params)
             .await
             .map_err(tool_error)?;
-        Ok(build_truncated_result(text))
+        Ok(write_result(params.dry_run, text))
     }
 
     /// Tool: restore a Confluence folder from the trash.
@@ -5008,7 +5020,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 }
 
@@ -12181,7 +12193,9 @@ mod tests {
             ),
             "{yaml}"
         );
-        assert!(yaml.contains("ok: true"), "{yaml}");
+        // The warnings and the result are one YAML document (issue #340).
+        let (result, _) = parse_with_warnings(&yaml);
+        assert_eq!(result["ok"], true, "{yaml}");
     }
 
     /// rust-works/jiraiya#683: the result names the mark the delete leaves.
@@ -18589,5 +18603,100 @@ mod tests {
             }
         }
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Issue rust-works/jiraiya#636: the replies a delete leaves are listed
+    /// before what was deleted, and the cap cuts that list, not the record.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_capped_comment_delete_keeps_what_was_deleted() {
+        use crate::mcp::truncate::capping::{cap_responses_at, cut_answer};
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mount_thread(&srv, "footer", "555", &["556"]).await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/555"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let _cap = cap_responses_at(20);
+        let result = make_server()
+            .confluence_comment_delete(Parameters(ConfluenceCommentDeleteParams {
+                dry_run: false,
+                comment_id: "555".to_string(),
+                kind: "footer".to_string(),
+                orphan_replies: true,
+                confirm: true,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            cut_answer(&result),
+            "\n\n[output truncated]\nok: true\nmessage: Comment 555 deleted.\nid: \"555\""
+        );
+    }
+
+    /// Issue rust-works/jiraiya#636: the cap cuts only the finished task of a
+    /// tree copy, whose ID and failure come first.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_capped_tree_copy_keeps_the_task_id_and_the_failure() {
+        use crate::mcp::truncate::capping::{cap_responses_at, cut_answer};
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mount_tree_copy(
+            &srv,
+            serde_json::json!({"prefix": "Copy ", "search": "Draft", "replace": ""}),
+            Some(serde_json::json!({
+                "id": "777", "finished": true, "successful": false, "percentageComplete": 50,
+                "errors": [{"translation": "Permission denied"}]
+            })),
+        )
+        .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let _cap = cap_responses_at(20);
+        let result = make_server()
+            .confluence_copy(Parameters(tree_params()))
+            .await
+            .unwrap();
+        let answer = cut_answer(&result);
+        assert_eq!(
+            answer,
+            "---\ntask_id: \"777\"\nfailure: \"Confluence task 777 failed: Permission denied\"\n\n\n\
+             [output truncated]"
+        );
+    }
+
+    /// Issue rust-works/jiraiya#636: the answers of the writes that were capped
+    /// as reads are whole.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_capped_confluence_confirmation_is_whole() {
+        use crate::mcp::truncate::capping::{cap_responses_at, texts};
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/copy",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "999", "title": "Copy"})),
+            )
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let _cap = cap_responses_at(1);
+        let result = make_server()
+            .confluence_copy(Parameters(ConfluenceCopyParams {
+                page_id: "12345".to_string(),
+                parent_id: Some("67890".to_string()),
+                title: Some("Copy".to_string()),
+                ..ConfluenceCopyParams::default()
+            }))
+            .await
+            .unwrap();
+        let answer = texts(&result);
+        assert_eq!(answer.len(), 1, "{answer:?}");
+        assert!(answer[0].contains("id: \"999\""), "{answer:?}");
     }
 }

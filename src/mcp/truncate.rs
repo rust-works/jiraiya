@@ -11,6 +11,8 @@ use std::ops::Range;
 use rmcp::model::{CallToolResult, ContentBlock as Content};
 use serde_json::json;
 
+use super::warnings_yaml::warnings_key_len;
+
 /// Default maximum response size in bytes (100 KB).
 ///
 /// Chosen as a practical balance: large enough to hold most commit-range
@@ -56,8 +58,10 @@ pub fn truncate_response(text: String, limit: usize) -> (String, bool) {
 /// Shared by every tool that can produce large output so the truncation
 /// contract is consistent across the MCP surface. The cap is
 /// `settings.mcp.max_response_bytes` when set, else
-/// [`DEFAULT_MAX_RESPONSE_BYTES`] (issue #620). Where the cap could cut what a
-/// write says it did, use [`build_record_result`] instead.
+/// [`DEFAULT_MAX_RESPONSE_BYTES`] (issue #620). It is for reads and dry runs:
+/// a tool that writes answers through [`write_result`],
+/// [`warned_write_result`], [`opening_record_result`] or
+/// [`build_record_result`], so that the cap cannot cut what it did.
 pub(crate) fn build_truncated_result(text: String) -> CallToolResult {
     build_record_result(text, 0..0)
 }
@@ -95,6 +99,41 @@ fn response_cap() -> usize {
 pub(crate) fn confirmation_result(text: String) -> CallToolResult {
     let end = text.len();
     build_record_result(text, 0..end)
+}
+
+/// Wraps the answer of a tool that writes, when its size is bounded by what the
+/// call gave: a `dry_run`'s preview, which wrote nothing, is capped as any
+/// answer is ([`build_truncated_result`]); otherwise all of it is the record
+/// (see [`confirmation_result`]). A call that only read, such as a listing by a
+/// tool that also writes, counts as a dry run.
+pub(crate) fn write_result(dry_run: bool, text: String) -> CallToolResult {
+    if dry_run {
+        build_truncated_result(text)
+    } else {
+        confirmation_result(text)
+    }
+}
+
+/// [`write_result`] for YAML that may open with the `warnings` key of
+/// [`prepend_warnings_key`](super::warnings_yaml::prepend_warnings_key): the cap
+/// cuts only that list, and what follows it is the record.
+pub(crate) fn warned_write_result(dry_run: bool, yaml: String) -> CallToolResult {
+    if dry_run {
+        return build_truncated_result(yaml);
+    }
+    let record = warnings_key_len(&yaml)..yaml.len();
+    build_record_result(yaml, record)
+}
+
+/// [`write_result`] for an answer that says what was written in its first
+/// `lines` lines, and then echoes content (a comment's body, a description):
+/// the cap never cuts those lines, and cuts the rest.
+pub(crate) fn opening_record_result(dry_run: bool, lines: usize, text: String) -> CallToolResult {
+    if dry_run {
+        return build_truncated_result(text);
+    }
+    let record = text.split_inclusive('\n').take(lines).map(str::len).sum();
+    build_record_result(text, 0..record)
 }
 
 /// Wraps a document that the caller may edit and write back — the output of
@@ -213,6 +252,7 @@ pub(crate) mod capping {
 mod tests {
     use super::capping::texts;
     use super::*;
+    use crate::mcp::server::JiraiyaServer;
     use crate::utils::secret_env::tests::{production_sources, Source};
 
     /// Where `code`, the production source of a file of `src/mcp`, may answer
@@ -287,9 +327,9 @@ mod tests {
 
     /// Issues #88 and #568: tool answers bypassed `max_response_bytes`. Every
     /// answer is built here, by [`build_truncated_result`], by
-    /// [`build_record_result`] or [`confirmation_result`] for the record of a
-    /// write, or by [`whole_document_result`] for a document the caller may
-    /// write back.
+    /// [`build_record_result`] or one of the functions over it for the record
+    /// of a write, or by [`whole_document_result`] for a document the caller
+    /// may write back.
     #[test]
     fn every_tool_answer_is_capped() {
         for source in mcp_sources() {
@@ -344,6 +384,277 @@ mod tests {
                 format!("#[tool(description = \"x\")]\nasync fn a(&self) -> {returns} {{\n}}\n");
             assert_eq!(uncapped_answers(&code).len(), 1, "{code}");
         }
+    }
+
+    /// The functions of this file that keep the record of a write.
+    const RECORD_BUILDERS: [&str; 5] = [
+        "build_record_result",
+        "confirmation_result",
+        "write_result",
+        "warned_write_result",
+        "opening_record_result",
+    ];
+
+    /// Functions of other files of `src/mcp` that answer a write through one of
+    /// [`RECORD_BUILDERS`], each with its file.
+    const RECORD_WRAPPERS: [(&str, &str); 6] = [
+        ("mcp/confluence_tools.rs", "change_result"),
+        ("mcp/confluence_tools.rs", "copy_tool_result"),
+        ("mcp/jira_bulk_tools.rs", "submitted_result"),
+        ("mcp/jira_filter_share_tools.rs", "share_added_result"),
+        ("mcp/jira_filter_tools.rs", "filter_change_result"),
+        ("mcp/patch_tools.rs", "patch_result"),
+    ];
+
+    /// The tools that are not annotated read-only because they write local
+    /// files, and that write nothing to the site: their answers are capped as a
+    /// read's are. No tool that writes to the site belongs here.
+    const LOCAL_FILE_TOOLS: [&str; 7] = [
+        "confluence_attachment_download",
+        "confluence_blog_read_to_file",
+        "confluence_download",
+        "confluence_read_to_file",
+        "jira_attachment_download",
+        "jira_attachment_images",
+        "jira_read_to_file",
+    ];
+
+    /// A `#[tool]` handler, as the source declares it.
+    struct Handler {
+        name: String,
+        read_only: bool,
+        /// From its `fn` line to the brace that closes it.
+        body: String,
+    }
+
+    /// The `#[tool]` handlers in `code`, formatted by rustfmt: the brace that
+    /// closes a function is on a line of its own, indented as its attribute is.
+    fn tool_handlers(code: &str) -> Vec<Handler> {
+        let mut handlers = Vec::new();
+        let mut lines = code.lines();
+        while let Some(line) = lines.next() {
+            let attribute = line.trim_start();
+            if !attribute.starts_with("#[tool(") && attribute != "#[tool]" {
+                continue;
+            }
+            let indent = &line[..line.len() - attribute.len()];
+            let closing = format!("{indent}}}");
+            let mut read_only = false;
+            let mut body = String::new();
+            let mut name = None;
+            for line in std::iter::once(line).chain(lines.by_ref()) {
+                if name.is_none() {
+                    read_only |= line.trim_start().starts_with("read_only_hint = true");
+                    let declared = line.trim_start().trim_start_matches("pub ");
+                    let declared = declared.trim_start_matches("async ");
+                    name = declared
+                        .strip_prefix("fn ")
+                        .and_then(|rest| rest.split_once('('))
+                        .map(|(name, _)| name.to_string());
+                    if name.is_none() {
+                        continue;
+                    }
+                }
+                body.push_str(line);
+                body.push('\n');
+                if line == closing {
+                    break;
+                }
+            }
+            handlers.push(Handler {
+                name: name.unwrap_or_default(),
+                read_only,
+                body,
+            });
+        }
+        handlers
+    }
+
+    /// Whether `code` calls the function `name`.
+    fn calls(code: &str, name: &str) -> bool {
+        let call = format!("{name}(");
+        code.match_indices(&call).any(|(at, _)| {
+            !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                && !code[..at].ends_with("fn ")
+        })
+    }
+
+    /// Whether `handler` answers through a function that keeps the record of a
+    /// write.
+    fn keeps_a_record(handler: &Handler) -> bool {
+        RECORD_BUILDERS
+            .into_iter()
+            .chain(RECORD_WRAPPERS.map(|(_, name)| name))
+            .any(|name| calls(&handler.body, name))
+    }
+
+    /// Issue #636: the cap could cut the new key or version a write reported,
+    /// and a caller that lost it might write again. Every tool not annotated
+    /// read-only answers through a function that keeps that record.
+    #[test]
+    fn every_write_tool_keeps_its_record() {
+        let handlers: Vec<Handler> = mcp_sources()
+            .iter()
+            .flat_map(|source| tool_handlers(&source.code))
+            .collect();
+        let mut writes: Vec<&str> = handlers
+            .iter()
+            .filter(|handler| !handler.read_only)
+            .map(|handler| handler.name.as_str())
+            .collect();
+        writes.sort_unstable();
+
+        // The scan sees every tool the server registers as a write.
+        let mut registered: Vec<String> = JiraiyaServer::new()
+            .tool_router
+            .list_all()
+            .into_iter()
+            .filter(|tool| {
+                tool.annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.read_only_hint)
+                    != Some(true)
+            })
+            .map(|tool| tool.name.into_owned())
+            .collect();
+        registered.sort_unstable();
+        assert_eq!(writes, registered);
+
+        let capped_as_reads: Vec<&str> = handlers
+            .iter()
+            .filter(|handler| !handler.read_only && !keeps_a_record(handler))
+            .map(|handler| handler.name.as_str())
+            .collect();
+        let mut unexpected = capped_as_reads.clone();
+        unexpected.retain(|name| !LOCAL_FILE_TOOLS.contains(name));
+        assert!(
+            unexpected.is_empty(),
+            "the response cap can cut what these tools wrote; answer them with a function of \
+             mcp/truncate.rs that keeps the record of a write, such as `write_result`: \
+             {unexpected:?}"
+        );
+        for name in LOCAL_FILE_TOOLS {
+            assert!(
+                capped_as_reads.contains(&name),
+                "{name} is listed as writing only local files, but is no tool that is capped as a \
+                 read"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_wrapper_keeps_the_record() {
+        let sources = mcp_sources();
+        for (file, name) in RECORD_WRAPPERS {
+            let source = sources.iter().find(|source| source.rel == file).unwrap();
+            let start = source.code.find(&format!("fn {name}(")).unwrap();
+            let body = &source.code[start..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(
+                RECORD_BUILDERS
+                    .into_iter()
+                    .any(|builder| calls(body, builder)),
+                "{file}: `{name}` does not keep the record of a write"
+            );
+        }
+    }
+
+    #[test]
+    fn the_guard_tells_a_write_that_loses_its_record() {
+        let code = [
+            "impl S {",
+            "    #[tool(",
+            "        annotations(",
+            "            read_only_hint = true,",
+            "        )",
+            "    )]",
+            "    pub async fn read(&self) -> Result<CallToolResult, McpError> {",
+            "        Ok(build_truncated_result(text))",
+            "    }",
+            "    #[tool(description = \"x\")]",
+            "    async fn lost(&self) -> Result<CallToolResult, McpError> {",
+            "        if x {",
+            "        }",
+            "        Ok(overwrite_result(build_truncated_result(text)))",
+            "    }",
+            "    #[tool(",
+            "        annotations(",
+            "            read_only_hint = false,",
+            "        )",
+            "    )]",
+            "    pub async fn kept(&self) -> Result<CallToolResult, McpError> {",
+            "        Ok(write_result(false, text))",
+            "    }",
+            "    fn write_result() {}",
+            "}",
+        ]
+        .join("\n");
+        let found: Vec<(String, bool, bool)> = tool_handlers(&code)
+            .iter()
+            .map(|handler| {
+                (
+                    handler.name.clone(),
+                    handler.read_only,
+                    keeps_a_record(handler),
+                )
+            })
+            .collect();
+        let expected = [
+            ("read", true, false),
+            ("lost", false, false),
+            ("kept", false, true),
+        ]
+        .map(|(name, read_only, kept)| (name.to_string(), read_only, kept));
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_write_is_whole_and_its_dry_run_capped() {
+        let _cap = capping::cap_responses_at(4);
+        assert_eq!(
+            texts(&write_result(false, "status: ok\n".into())),
+            ["status: ok\n"]
+        );
+        assert_eq!(
+            capping::cut_answer(&write_result(true, "dry_run: true\n".into())),
+            format!("dry_{TRUNCATION_MARKER}")
+        );
+    }
+
+    #[test]
+    fn the_warnings_a_write_opens_with_are_cut_to_keep_the_rest() {
+        let _cap = capping::cap_responses_at(30);
+        let yaml =
+            "warnings:\n- \"a long warning about the write\"\n- \"b\"\nkey: PROJ-7\nid: '7'\n";
+        let answer = capping::cut_answer(&warned_write_result(false, yaml.into()));
+        assert!(
+            answer.ends_with(&format!("{TRUNCATION_MARKER}\nkey: PROJ-7\nid: '7'\n")),
+            "{answer}"
+        );
+        assert!(answer.starts_with("warnings:\n"), "{answer}");
+
+        let preview = capping::cut_answer(&warned_write_result(true, yaml.into()));
+        assert!(!preview.contains("PROJ-7"), "{preview}");
+        // Without warnings, all of it is the record.
+        let plain = "key: PROJ-7\nself_url: https://example.atlassian.net/7\n";
+        assert_eq!(texts(&warned_write_result(false, plain.into())), [plain]);
+    }
+
+    #[test]
+    fn the_opening_lines_of_a_write_are_whole_and_the_rest_capped() {
+        let _cap = capping::cap_responses_at(4);
+        let yaml = "status: ok\nid: '10'\ncomment: a long comment\n";
+        assert_eq!(
+            capping::cut_answer(&opening_record_result(false, 2, yaml.into())),
+            format!("status: ok\nid: '10'\n{TRUNCATION_MARKER}")
+        );
+        let preview = capping::cut_answer(&opening_record_result(true, 2, yaml.into()));
+        assert_eq!(preview, format!("stat{TRUNCATION_MARKER}"));
+        // An answer of fewer lines is all record.
+        assert_eq!(
+            texts(&opening_record_result(false, 2, "Updated PROJ-1.".into())),
+            ["Updated PROJ-1."]
+        );
     }
 
     #[test]

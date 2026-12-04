@@ -10,7 +10,7 @@
 //! filesystem; the `*_yaml` helpers accept an [`AtlassianClient`] directly so
 //! tests can wire one to a `wiremock::MockServer`.
 
-use super::truncate::build_truncated_result;
+use super::truncate::{build_truncated_result, opening_record_result, write_result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -2815,7 +2815,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: delete a JIRA attachment by ID. **Irreversible** — caller must
@@ -2861,7 +2861,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     // ── boards ─────────────────────────────────────────────────────
@@ -3063,7 +3063,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     // ── backlog and rank ───────────────────────────────────────────
@@ -3101,7 +3101,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: rank issues.
@@ -3129,7 +3129,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     // ── sprints ────────────────────────────────────────────────────
@@ -3252,7 +3252,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: create a sprint.
@@ -3285,7 +3285,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(opening_record_result(false, 1, yaml))
     }
 
     /// Tool: update sprint metadata or state.
@@ -3322,7 +3322,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: delete a sprint.
@@ -3351,7 +3351,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     // ── project versions ───────────────────────────────────────────
@@ -3415,7 +3415,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(opening_record_result(false, 1, yaml))
     }
 
     /// Tool: mark a project version as released.
@@ -3450,7 +3450,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: archive a project version.
@@ -3476,7 +3476,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: rename a project version.
@@ -3508,7 +3508,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: show one project version with its issue counts.
@@ -3571,7 +3571,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: mark a released project version as unreleased.
@@ -3597,7 +3597,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: restore an archived project version.
@@ -3623,7 +3623,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: delete a project version.
@@ -3666,7 +3666,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     // ── components ─────────────────────────────────────────────────
@@ -3725,7 +3725,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(opening_record_result(false, 1, yaml))
     }
 
     /// Tool: update a component's name/description.
@@ -3757,7 +3757,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: delete a component.
@@ -3795,7 +3795,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     // ── votes ──────────────────────────────────────────────────────
@@ -3851,7 +3851,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: withdraw your vote from an issue.
@@ -3882,7 +3882,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     // ── assignee ───────────────────────────────────────────────────
@@ -3918,7 +3918,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     // ── notifications ──────────────────────────────────────────────
@@ -3953,7 +3953,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     // ── watchers ───────────────────────────────────────────────────
@@ -4009,7 +4009,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: remove a watcher from an issue.
@@ -4050,7 +4050,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     // ── links ──────────────────────────────────────────────────────
@@ -4137,7 +4137,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Tool: list remote (external URL) links on an issue.
@@ -4206,7 +4206,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Tool: delete a remote (external URL) link from an issue.
@@ -4243,7 +4243,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Tool: create a typed link between two issues.
@@ -4281,7 +4281,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Tool: set an issue's parent (hierarchy link).
@@ -4322,7 +4322,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     // ── worklogs ───────────────────────────────────────────────────
@@ -4404,7 +4404,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(opening_record_result(false, 2, yaml))
     }
 
     /// Tool: edit a worklog entry on an issue.
@@ -4452,7 +4452,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(opening_record_result(false, 2, yaml))
     }
 
     /// Tool: delete a worklog entry from an issue.
@@ -4495,7 +4495,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     // ── labels ─────────────────────────────────────────────────────
@@ -4525,7 +4525,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(false, yaml))
     }
 
     /// Tool: remove labels from an issue incrementally.
@@ -4564,7 +4564,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     // ── fields ─────────────────────────────────────────────────────
@@ -4936,7 +4936,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 }
 
@@ -11031,5 +11031,100 @@ mod tests {
     #[test]
     fn default_limit_is_50() {
         assert_eq!(default_limit_50(), 50);
+    }
+
+    /// Issue rust-works/jiraiya#636: a write keeps what it did under the cap,
+    /// whole where it only confirms, and up to the new ID where it goes on to
+    /// echo what the call gave. A dry run is capped as any answer is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_capped_jira_write_keeps_its_record() {
+        use crate::mcp::truncate::capping::{cap_responses_at, cut_answer, texts};
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let server = MockServer::start().await;
+        for (route, answer) in [
+            (
+                "/rest/agile/1.0/sprint",
+                serde_json::json!({"id": 99, "name": "S", "state": "future", "goal": "Win"}),
+            ),
+            (
+                "/rest/api/3/version",
+                serde_json::json!({"id": "98", "name": "1.0", "description": "Long"}),
+            ),
+            (
+                "/rest/api/3/component",
+                serde_json::json!({"id": "97", "name": "C", "description": "Long"}),
+            ),
+            (
+                "/rest/api/3/issue/PROJ-1/worklog",
+                serde_json::json!({"id": "96", "timeSpent": "1h", "timeSpentSeconds": 3600}),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(201).set_body_json(answer))
+                .mount(&server)
+                .await;
+        }
+        let _home = guard.set_credentials(&server.uri());
+        let _cap = cap_responses_at(1);
+        let tools = JiraiyaServer::new();
+        fn given<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Parameters<T> {
+            Parameters(serde_json::from_value(value).unwrap())
+        }
+
+        let sprint = tools
+            .jira_sprint_create(given(serde_json::json!({"board_id": 1, "name": "S"})))
+            .await
+            .unwrap();
+        let version = tools
+            .jira_version_create(given(serde_json::json!({"project": "PROJ", "name": "1.0"})))
+            .await
+            .unwrap();
+        let component = tools
+            .jira_component_create(given(serde_json::json!({"project": "PROJ", "name": "C"})))
+            .await
+            .unwrap();
+        for (result, record) in [
+            (sprint, "id: 99\n"),
+            (version, "id: '98'\n"),
+            (component, "id: '97'\n"),
+        ] {
+            assert_eq!(
+                cut_answer(&result),
+                format!("{record}\n\n[output truncated]")
+            );
+        }
+
+        let worklog = tools
+            .jira_worklog_add(given(
+                serde_json::json!({"key": "PROJ-1", "time_spent": "1h"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            cut_answer(&worklog),
+            "status: ok\nid: '96'\n\n\n[output truncated]"
+        );
+
+        let preview = tools
+            .jira_link_create(given(serde_json::json!({
+                "link_type": "Blocks", "inward": "PROJ-1", "outward": "PROJ-2", "dry_run": true
+            })))
+            .await
+            .unwrap();
+        assert!(cut_answer(&preview).ends_with("[output truncated]"));
+
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issueLink"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        let link = tools
+            .jira_link_create(given(serde_json::json!({
+                "link_type": "Blocks", "inward": "PROJ-1", "outward": "PROJ-2"
+            })))
+            .await
+            .unwrap();
+        assert_eq!(texts(&link), ["status: ok\n"]);
     }
 }

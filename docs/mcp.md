@@ -1667,19 +1667,30 @@ L}`, tells the caller what happened so it can narrow the query. The cap
 defaults to 100 KB and is set by `mcp.max_response_bytes` in `settings.json`;
 `0` disables it. It applies to results, not to error messages.
 
-The cap never cuts the record of what some writes did, so an answer can be
-longer than the cap by that much:
+The cap never cuts the record of what a write did, so an answer can be longer
+than the cap by that much:
 
-| Tool                                                                                                              | Always whole                                                                                     |
-|-------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------|
-| `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`          | what was done, such as the new ID or `Updated …`; the `warning:` lines before it can be cut      |
-| the same five `confluence_blog_*` tools                                                                           | as above                                                                                         |
-| `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch` | the report up to `progress.failed_issues`: `task_id`, any `failure` and `processed_issue_ids`    |
-| `jira_filter_create`, `jira_filter_update`, `jira_filter_favourite`                                               | the filter's `id`                                                                                |
-| `jira_filter_share_add`                                                                                           | a first line, a YAML comment saying the share was added; the permission list after it can be cut |
-| `jira_filter_delete`, `jira_filter_share_remove`, `jira_filter_share_default` (`scope`)                           | the whole answer                                                                                 |
+| Tool                                                                                                              | Always whole                                                                                              |
+|-------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
+| `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`          | what was done, such as the new ID or `Updated …`; the `warning:` lines before it can be cut               |
+| the same five `confluence_blog_*` tools                                                                           | as above                                                                                                  |
+| `confluence_patch`, `confluence_blog_patch`, `jira_patch`                                                         | `id` to `version`; the `warnings` before and `edit`, `target`, `matches` and `diff` after can be cut      |
+| `jira_create`, `jira_clone`, `confluence_comment_delete`                                                          | all but the `warnings` list the answer opens with: a new key, a clone's `failed` and `clones`, the delete |
+| `jira_write`                                                                                                      | the first line, such as `Updated PROJ-1.`; the changes listed after it can be cut                         |
+| `jira_comment_edit`, `jira_sprint_create`, `jira_version_create`, `jira_component_create`                         | the first line, the `id`; the content echoed after it can be cut                                          |
+| `jira_worklog_add`, `jira_worklog_update`                                                                         | `status` and the worklog's `id`                                                                           |
+| `confluence_copy`                                                                                                 | all but the finished `task` of a tree copy: the new page, or `task_id` and `failure`                      |
+| `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch` | the report up to `progress.failed_issues`: `task_id`, any `failure` and `processed_issue_ids`             |
+| `jira_filter_create`, `jira_filter_update`, `jira_filter_favourite`                                               | the filter's `id`                                                                                         |
+| `jira_filter_share_add`                                                                                           | a first line, a YAML comment saying the share was added; the permission list after it can be cut          |
+| every other tool that writes to the site, such as `jira_bulk_create`, `jira_transition` or `jira_delete`          | the whole answer                                                                                          |
 
-A dry run writes nothing, so its preview is capped like any other result.
+A dry run writes nothing, so its preview is capped like any other result, and so
+are the listings of `jira_comment` and `jira_transition`. The tools that only
+write local files (`jira_read_to_file`, `confluence_read_to_file`,
+`confluence_blog_read_to_file`, `jira_attachment_download`,
+`jira_attachment_images`, `confluence_attachment_download` and
+`confluence_download`) are capped like reads.
 
 `jira_read`, `jira_read_many`, `confluence_read`, `confluence_blog_read`,
 `confluence_template_read` and `atlassian_convert` return a document whole,

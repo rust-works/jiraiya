@@ -21,18 +21,37 @@ pub(super) fn warnings_block(warnings: &[String]) -> String {
 /// string: a tool's own warnings are as many as the `warning:` lines of the
 /// call it previews, so none is cut. They come first so they are seen first,
 /// and so the response size cap, which cuts the end of a long result, leaves
-/// them. Without warnings, `yaml` is returned as it is.
+/// them. Without warnings, `yaml` is returned as it is; with them, a `---`
+/// line that opens it goes, so that the two stay one document.
 pub(super) fn prepend_warnings_key(warnings: &[String], yaml: String) -> String {
     if warnings.is_empty() {
         return yaml;
     }
-    listed(warnings, usize::MAX) + &yaml
+    listed(warnings, usize::MAX) + yaml.strip_prefix("---\n").unwrap_or(&yaml)
 }
+
+/// The bytes of the `warnings` key that [`prepend_warnings_key`] put at the
+/// start of `yaml`, its entries included; 0 when `yaml` opens with none.
+pub(super) fn warnings_key_len(yaml: &str) -> usize {
+    let Some(entries) = yaml.strip_prefix(WARNINGS_KEY) else {
+        return 0;
+    };
+    // Each entry is one line, as `yaml_quoted` escapes every line break.
+    let entries: usize = entries
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with("- "))
+        .map(str::len)
+        .sum();
+    WARNINGS_KEY.len() + entries
+}
+
+/// The line that opens a `warnings:` key.
+const WARNINGS_KEY: &str = "warnings:\n";
 
 /// A `warnings:` key listing at most `max` of `warnings`, and a last entry
 /// counting the rest.
 fn listed(warnings: &[String], max: usize) -> String {
-    let mut block = String::from("warnings:\n");
+    let mut block = String::from(WARNINGS_KEY);
     for warning in warnings.iter().take(max) {
         block.push_str(&format!("- {}\n", yaml_quoted(warning)));
     }
@@ -160,5 +179,22 @@ mod tests {
         assert_eq!(parsed["dry_run"].as_bool(), Some(true), "{text}");
         assert_eq!(parsed["method"].as_str(), Some("PUT"), "{text}");
         assert_eq!(parsed["body"]["title"].as_str(), Some("T: #1"), "{text}");
+    }
+
+    #[test]
+    fn a_document_marker_gives_way_to_the_warnings() {
+        let text = prepend_warnings_key(&["w".to_string()], "---\nok: true".to_string());
+        assert_eq!(text, "warnings:\n- \"w\"\nok: true");
+    }
+
+    #[test]
+    fn the_length_of_the_warnings_key_ends_where_the_document_goes_on() {
+        let yaml = "key: PROJ-1\n";
+        for warnings in [vec![], vec!["- a\nline".to_string(), "b".to_string()]] {
+            let text = prepend_warnings_key(&warnings, yaml.to_string());
+            assert_eq!(&text[warnings_key_len(&text)..], yaml, "{text}");
+        }
+        // A list under another key is not warnings.
+        assert_eq!(warnings_key_len("clones:\n- a\n"), 0);
     }
 }
