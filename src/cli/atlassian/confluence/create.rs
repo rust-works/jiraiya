@@ -1949,16 +1949,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_draft_document_with_another_pages_media_is_offered_no_upload() {
+    #[test]
+    fn a_draft_document_with_another_pages_media_is_offered_no_upload() {
         let document =
             format!("---\ntype: confluence\nstatus: draft\n---\n\n{BORROWED_MEDIA_MARKDOWN}");
         let (_dir, cmd) = media_create(&document, ContentFormat::Jfm);
-        let err = cmd
-            .dispatch(|| anyhow::bail!("not reached"))
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = cmd.resolve_params().unwrap_err().to_string();
         assert!(err.contains("A draft takes no uploads"), "{err}");
     }
 
