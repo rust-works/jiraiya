@@ -310,6 +310,17 @@ impl FieldPlan {
     fn overridden(&mut self, name: &str) {
         self.decline(overridden_warning(name));
     }
+
+    /// Notes that a document value given only by `id`, a custom field ID of
+    /// another site, is not written, unless an `explicit` value of the field
+    /// here replaces it.
+    fn other_sites_id(&mut self, id: &str, explicit: &BTreeMap<String, serde_json::Value>) {
+        if explicit.contains_key(id) {
+            self.overridden(id);
+        } else {
+            self.decline(other_sites_id_warning(id));
+        }
+    }
 }
 
 /// The warning that the document's `name` lost to an explicit flag or
@@ -1215,11 +1226,7 @@ async fn plan_custom_fields(
     let mut scalars = Vec::new();
     for (name, value) in &document.frontmatter.custom_fields {
         if is_other_sites_id(name, of_this_site) {
-            if explicit.contains_key(name) {
-                plan.overridden(name);
-            } else {
-                plan.decline(other_sites_id_warning(name));
-            }
+            plan.other_sites_id(name, explicit);
             continue;
         }
         let existing = current_values(current, name);
@@ -1230,7 +1237,7 @@ async fn plan_custom_fields(
     let mut sections = Vec::new();
     for (index, section) in document.sections.iter().enumerate() {
         if is_other_sites_id(&section.name, of_this_site) {
-            plan.decline(other_sites_id_warning(&section.name));
+            plan.other_sites_id(&section.name, explicit);
             continue;
         }
         let existing = section_values(current, section, of_this_site);
@@ -1250,7 +1257,7 @@ async fn plan_custom_fields(
         None => editmeta.insert(client.get_editmeta(key).await?),
     };
     let places = place_sections(client, document, current, editmeta, of_this_site).await?;
-    check_named_once(document, current, explicit, editmeta, &places)?;
+    check_named_once(document, current, explicit, editmeta, of_this_site, &places)?;
     for (name, value, existing) in scalars {
         let ids = matching_ids(editmeta, name);
         if ids.is_empty() && !existing.is_empty() {
@@ -1258,7 +1265,11 @@ async fn plan_custom_fields(
             continue;
         }
         if let Some((held, screen)) = read_from_another(current, editmeta, name) {
-            plan.decline(read_from_another_warning(name, held, screen));
+            if explicit.contains_key(screen) {
+                plan.overridden(name);
+            } else {
+                plan.decline(read_from_another_warning(name, held, screen));
+            }
             continue;
         }
         if let [id] = ids.as_slice() {
@@ -1583,12 +1594,14 @@ fn check_named_once(
     current: &JiraIssue,
     explicit: &BTreeMap<String, serde_json::Value>,
     editmeta: &EditMeta,
+    of_this_site: bool,
     places: &[SectionPlace<'_>],
 ) -> Result<()> {
     let entries = document
         .frontmatter
         .custom_fields
         .keys()
+        .filter(|name| !is_other_sites_id(name, of_this_site))
         .filter(|name| read_from_another(current, editmeta, name).is_none())
         .map(|name| (matching_ids(editmeta, name), FieldSource::Entry(name)));
     let sections = places.iter().filter_map(|place| {
@@ -5607,6 +5620,24 @@ mod tests {
                 "customfield_1"
             )]
         );
+        // An explicit value of the screen's field replaces the entry.
+        let explicit = BTreeMap::from([("customfield_1".to_string(), serde_json::json!(5))]);
+        let doc = document(
+            "summary: Old summary\ncustom_fields:\n  Points: 13\n",
+            "Body\n",
+        );
+        let planned = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &current,
+            &explicit,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(planned.fields, explicit);
+        assert_eq!(planned.not_applied, [overridden_warning("Points")]);
         // The screen's field is set by its ID, beside the other's entry.
         let planned =
             plan_of("summary: Old summary\ncustom_fields:\n  Points: 8\n  customfield_1: 13\n")
@@ -5647,17 +5678,39 @@ mod tests {
         );
         // An explicit value of the field is its own.
         let explicit = BTreeMap::from([("customfield_2".to_string(), serde_json::json!(null))]);
-        let planned = plan_document_fields(
-            &client(&server.uri()),
-            "PROJ-1",
-            &other("custom_fields:\n  customfield_2: High\n", ""),
-            &issue(),
-            &explicit,
-            &mut None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(planned.not_applied, [overridden_warning("customfield_2")]);
+        for doc in [
+            other("custom_fields:\n  customfield_2: High\n", ""),
+            other("", &section("customfield_2 (customfield_2)", "Theirs")),
+        ] {
+            let planned = plan_document_fields(
+                &client(&server.uri()),
+                "PROJ-1",
+                &doc,
+                &issue(),
+                &explicit,
+                &mut None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(planned.not_applied, [overridden_warning("customfield_2")]);
+        }
+        // An entry given by an ID is no second value of the screen's field of
+        // that ID, beside one that names it.
+        let doc = other(
+            "custom_fields:\n  customfield_1: 8\n  Points: 13\n",
+            &section("customfield_3 (customfield_3)", "Theirs").replace(
+                "Theirs",
+                "Theirs\n\n---\n<!-- field: Notes (customfield_3) -->\n\nMine",
+            ),
+        );
+        let planned = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            planned.fields,
+            BTreeMap::from([
+                ("customfield_1".to_string(), serde_json::json!(13)),
+                ("customfield_3".to_string(), adf("Mine")),
+            ])
+        );
 
         // A section tagged with the ID of an unrelated field here is found by
         // its name. This one's text is what `Severity`'s ID would compare.
