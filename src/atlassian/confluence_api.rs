@@ -216,6 +216,7 @@ pub struct ResolvedRestriction {
 
 impl ResolvedRestriction {
     /// The URL that grants or revokes it.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub(crate) fn url(&self) -> &str {
         &self.url
     }
@@ -6283,6 +6284,7 @@ impl ConfluenceApi {
     /// `attachment_id`, read in `status`, and the path of each `DELETE` it
     /// sends, in order, for a dry run. Fails as the delete does for one
     /// already in the trash without `purge`.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub(crate) fn attachment_removal(
         &self,
         attachment_id: &str,
