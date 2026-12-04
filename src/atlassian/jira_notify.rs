@@ -6,8 +6,8 @@
 //! so there is no delivery result, and it skips recipients who may not see
 //! the issue.
 //!
-//! The body is JFM. It is sent twice: as the text body, as written, and as
-//! an HTML body rendered from the ADF that JFM converts to
+//! The body is JFM. It is sent twice, both rendered from the ADF that JFM
+//! converts to: as a plain-text body ([`adf_to_text`]) and as an HTML body
 //! ([`adf_to_html`]), so a body that would not convert is refused before
 //! anything is sent.
 //!
@@ -163,7 +163,7 @@ fn distinct(values: &[String]) -> Vec<String> {
 pub struct JiraNotification {
     /// The email's subject.
     pub subject: String,
-    /// The body as text: the JFM as written, without frontmatter.
+    /// The body as plain text, rendered from the JFM.
     pub text_body: Option<String>,
     /// The body as HTML, rendered from the JFM.
     pub html_body: Option<String>,
@@ -197,7 +197,11 @@ impl JiraNotification {
             (None, None)
         } else {
             let adf = markdown_to_validated_adf(body)?;
-            (Some(body.to_string()), Some(adf_to_html(&adf)))
+            let text = adf_to_text(&adf);
+            (
+                Some(text).filter(|text| !text.is_empty()),
+                Some(adf_to_html(&adf)),
+            )
         };
         Ok(Self {
             subject: subject.to_string(),
@@ -332,6 +336,223 @@ pub fn adf_to_html(doc: &AdfDocument) -> String {
     out
 }
 
+/// Renders an ADF document as plain text for an email body.
+///
+/// Blocks are separated by blank lines. Lists keep their bullets, numbers and
+/// task boxes, quotes their `>`, and table cells are separated by `|`. A
+/// mention, emoji, status, date or card is its text or URL, and a link to an
+/// `http`, `https` or `mailto` URL is followed by it. Other formatting is
+/// left out, and so is media, which an email cannot show.
+#[must_use]
+pub fn adf_to_text(doc: &AdfDocument) -> String {
+    blocks_text(&doc.content, "\n\n")
+}
+
+/// The blocks among `nodes` that have text, joined by `separator`.
+fn blocks_text(nodes: &[AdfNode], separator: &str) -> String {
+    nodes
+        .iter()
+        .map(block_text)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+/// The text of one block.
+fn block_text(node: &AdfNode) -> String {
+    let children = node.content.as_deref().unwrap_or_default();
+    match node.node_type.as_str() {
+        "paragraph" | "heading" | "caption" => inline_text(children),
+        "bulletList" | "decisionList" => list_text(children, |_| "- ".to_string()),
+        "orderedList" => {
+            let first = node
+                .attrs
+                .as_ref()
+                .and_then(|a| a.get("order"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
+            list_text(children, |index| {
+                format!("{}. ", first.saturating_add(index))
+            })
+        }
+        "taskList" => children
+            .iter()
+            .map(|item| {
+                let marker = if attr(item, "state") == Some("DONE") {
+                    "[x] "
+                } else {
+                    "[ ] "
+                };
+                match item.node_type.as_str() {
+                    "taskItem" => hang(
+                        marker,
+                        &inline_text(item.content.as_deref().unwrap_or_default()),
+                    ),
+                    "blockTaskItem" => hang(
+                        marker,
+                        &blocks_text(item.content.as_deref().unwrap_or_default(), "\n"),
+                    ),
+                    // A list nested under the item before it.
+                    _ => hang("  ", &block_text(item)),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "blockquote" => blocks_text(children, "\n\n")
+            .split('\n')
+            .map(|line| format!("> {line}").trim_end().to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "codeBlock" => children
+            .iter()
+            .filter_map(|child| child.text.as_deref())
+            .collect(),
+        "rule" => "---".to_string(),
+        "table" => children
+            .iter()
+            .map(|row| {
+                row.content
+                    .iter()
+                    .flatten()
+                    .map(|cell| {
+                        blocks_text(cell.content.as_deref().unwrap_or_default(), " ")
+                            .replace('\n', " ")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "blockCard" | "embedCard" => card_url(node).unwrap_or_default().to_string(),
+        _ if is_inline(node) => inline_text(std::slice::from_ref(node)),
+        _ => {
+            let title = attr(node, "title").unwrap_or_default();
+            let body = if children.iter().all(is_inline) {
+                let own = node.text.as_deref().unwrap_or_default();
+                format!("{own}{}", inline_text(children))
+            } else {
+                blocks_text(children, "\n\n")
+            };
+            [title, body.as_str()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+    }
+}
+
+/// The items of a list, each after the marker `marker` gives for its place.
+fn list_text(items: &[AdfNode], marker: impl Fn(u64) -> String) -> String {
+    (0..)
+        .zip(items)
+        .map(|(index, item)| {
+            let children = item.content.as_deref().unwrap_or_default();
+            let body = if children.iter().all(is_inline) {
+                inline_text(children)
+            } else {
+                blocks_text(children, "\n")
+            };
+            hang(&marker(index), &body)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `body` after `marker`, its further lines indented to match.
+fn hang(marker: &str, body: &str) -> String {
+    let indent = " ".repeat(marker.len());
+    let mut lines = body.split('\n');
+    let mut out = format!("{marker}{}", lines.next().unwrap_or_default());
+    for line in lines {
+        out.push('\n');
+        if !line.is_empty() {
+            out.push_str(&indent);
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Whether `node` is part of a line of text.
+fn is_inline(node: &AdfNode) -> bool {
+    matches!(
+        node.node_type.as_str(),
+        "text"
+            | "hardBreak"
+            | "mention"
+            | "emoji"
+            | "status"
+            | "placeholder"
+            | "date"
+            | "inlineCard"
+            | "inlineExtension"
+            | "mediaInline"
+    )
+}
+
+/// The text of a line made of the inline `nodes`. The target of a link follows
+/// the last of the text nodes that share it, unless they are the target.
+fn inline_text(nodes: &[AdfNode]) -> String {
+    let mut out = String::new();
+    let mut linked_from = 0;
+    for (index, node) in nodes.iter().enumerate() {
+        let href = link_href(node);
+        if href.is_none() || index == 0 || link_href(&nodes[index - 1]) != href {
+            linked_from = out.len();
+        }
+        match node.node_type.as_str() {
+            "hardBreak" => out.push('\n'),
+            "mention" => out.push_str(
+                attr(node, "text")
+                    .or_else(|| attr(node, "id"))
+                    .unwrap_or_default(),
+            ),
+            "emoji" => out.push_str(
+                attr(node, "text")
+                    .or_else(|| attr(node, "shortName"))
+                    .unwrap_or_default(),
+            ),
+            "status" | "placeholder" => out.push_str(attr(node, "text").unwrap_or_default()),
+            "date" => out.push_str(&epoch_ms_to_iso_date(
+                attr(node, "timestamp").unwrap_or_default(),
+            )),
+            "inlineCard" => out.push_str(card_url(node).unwrap_or_default()),
+            _ => out.push_str(node.text.as_deref().unwrap_or_default()),
+        }
+        let ends = nodes.get(index + 1).and_then(link_href) != href;
+        if let Some(href) = href.filter(|href| ends && is_sendable_link(href)) {
+            let shown = &out[linked_from..];
+            if shown != href && Some(shown) != href.strip_prefix("mailto:") {
+                out.push_str(&format!(" ({href})"));
+            }
+        }
+    }
+    out
+}
+
+/// The target of `node`'s link mark.
+fn link_href(node: &AdfNode) -> Option<&str> {
+    node.marks
+        .iter()
+        .flatten()
+        .find(|mark| mark.mark_type == "link")?
+        .attrs
+        .as_ref()?
+        .get("href")?
+        .as_str()
+}
+
+/// The URL of a card, given as such or in its `data`.
+fn card_url(node: &AdfNode) -> Option<&str> {
+    let data_url = || {
+        node.attrs
+            .as_ref()
+            .and_then(|a| a.get("data")?.get("url")?.as_str())
+    };
+    attr(node, "url").or_else(data_url)
+}
+
 /// A string attribute of `node`.
 fn attr<'a>(node: &'a AdfNode, name: &str) -> Option<&'a str> {
     node.attrs.as_ref()?.get(name)?.as_str()
@@ -432,11 +653,7 @@ fn render_node(node: &AdfNode, out: &mut String) {
             out.push_str(&escape(&epoch_ms_to_iso_date(timestamp)));
         }
         "inlineCard" | "blockCard" | "embedCard" => {
-            let data_url = node
-                .attrs
-                .as_ref()
-                .and_then(|a| a.get("data")?.get("url")?.as_str());
-            if let Some(url) = attr(node, "url").or(data_url) {
+            if let Some(url) = card_url(node) {
                 push_link(url, &escape(url), out);
             }
         }
@@ -483,13 +700,19 @@ fn apply_mark(mark: &AdfMark, html: String) -> String {
     format!("<{tag}>{html}</{tag}>")
 }
 
-/// Renders a link to `href` around `html`, or `html` alone when `href` is
-/// not an `http`, `https` or `mailto` URL.
-fn push_link(href: &str, html: &str, out: &mut String) {
+/// Whether an email keeps a link to `href`: an `http`, `https` or `mailto`
+/// URL.
+fn is_sendable_link(href: &str) -> bool {
     let scheme = href
         .split_once(':')
         .map(|(scheme, _)| scheme.to_ascii_lowercase());
-    if matches!(scheme.as_deref(), Some("http" | "https" | "mailto")) {
+    matches!(scheme.as_deref(), Some("http" | "https" | "mailto"))
+}
+
+/// Renders a link to `href` around `html`, or `html` alone when `href` is
+/// not a link an email keeps.
+fn push_link(href: &str, html: &str, out: &mut String) {
+    if is_sendable_link(href) {
         out.push_str(&format!("<a href=\"{}\">{html}</a>", escape(href)));
     } else {
         out.push_str(html);
@@ -612,7 +835,7 @@ mod tests {
             n.body(),
             serde_json::json!({
                 "subject": "Release 1.2",
-                "textBody": "Ready for **review**.",
+                "textBody": "Ready for review.",
                 "htmlBody": "<p>Ready for <strong>review</strong>.</p>",
                 "to": {
                     "reporter": true,
@@ -694,6 +917,58 @@ mod tests {
         );
     }
 
+    fn text(jfm: &str) -> String {
+        JiraNotification::from_jfm("s", jfm, to_reporter())
+            .unwrap()
+            .text_body
+            .unwrap()
+    }
+
+    #[test]
+    fn directives_are_sent_as_plain_text() {
+        assert_eq!(
+            text("Build :status[OK]{color=green} on :date[2026-03-01]"),
+            "Build OK on 2026-03-01"
+        );
+        assert_eq!(
+            text(":::panel{type=info}\nHeads **up**\n:::\n\n:::expand{title=\"More\"}\nbody\n:::"),
+            "Heads up\n\nMore\n\nbody"
+        );
+    }
+
+    #[test]
+    fn blocks_render_as_plain_text() {
+        assert_eq!(
+            text("# Title\n\nOne *two*\nthree"),
+            "Title\n\nOne two\nthree"
+        );
+        assert_eq!(text("- one\n- two\n  - nested"), "- one\n- two\n  - nested");
+        assert_eq!(text("3. c\n4. d"), "3. c\n4. d");
+        assert_eq!(text("- [x] done\n- [ ] todo"), "[x] done\n[ ] todo");
+        assert_eq!(text("> a\n>\n> b"), "> a\n>\n> b");
+        assert_eq!(
+            text("```rust\nlet a = 1 < 2;\n  b();\n```"),
+            "let a = 1 < 2;\n  b();"
+        );
+        assert_eq!(text("a\n\n---\n\nb"), "a\n\n---\n\nb");
+        assert_eq!(text("a  \nb"), "a\nb");
+        assert_eq!(text("| h | i |\n|---|---|\n| c | d |"), "h | i\nc | d");
+    }
+
+    #[test]
+    fn links_are_followed_by_their_targets() {
+        assert_eq!(
+            text("[the **site**](https://example.com/a) now"),
+            "the site (https://example.com/a) now"
+        );
+        assert_eq!(text("<https://example.com/a>"), "https://example.com/a");
+        assert_eq!(
+            text("[a@example.com](mailto:a@example.com)"),
+            "a@example.com"
+        );
+        assert_eq!(text("[here](#there)"), "here");
+    }
+
     #[test]
     fn marks_render_as_html() {
         assert_eq!(
@@ -741,6 +1016,59 @@ mod tests {
             "<p>@Ann &lt;A&gt;b2😄:x:DONE2023-11-14\
              <a href=\"https://example.com/a\">https://example.com/a</a>\
              <a href=\"https://example.com/b\">https://example.com/b</a>Type here</p>"
+        );
+    }
+
+    /// The plain text of an ADF document from JSON.
+    fn plain(content: serde_json::Value) -> String {
+        let doc: AdfDocument = serde_json::from_value(
+            serde_json::json!({"version": 1, "type": "doc", "content": content}),
+        )
+        .unwrap();
+        adf_to_text(&doc)
+    }
+
+    #[test]
+    fn nodes_render_as_plain_text() {
+        assert_eq!(
+            plain(serde_json::json!([
+                {"type": "paragraph", "content": [
+                    {"type": "mention", "attrs": {"id": "a1", "text": "@Ann"}},
+                    {"type": "mention", "attrs": {"id": "b2"}},
+                    {"type": "emoji", "attrs": {"shortName": ":smile:", "text": "😄"}},
+                    {"type": "emoji", "attrs": {"shortName": ":x:"}},
+                    {"type": "placeholder", "attrs": {"text": "Type"}},
+                    {"type": "inlineCard", "attrs": {"url": "https://example.com/a"}},
+                    {"type": "mediaInline", "attrs": {"id": "m"}},
+                ]},
+                {"type": "blockCard", "attrs": {"data": {"url": "https://example.com/b"}}},
+                {"type": "embedCard", "attrs": {}},
+                {"type": "mediaSingle", "content": [
+                    {"type": "media", "attrs": {"id": "m", "type": "file"}},
+                    {"type": "caption", "content": [{"type": "text", "text": "A chart"}]}]},
+                {"type": "decisionList", "attrs": {"localId": ""}, "content": [
+                    {"type": "decisionItem", "attrs": {"localId": ""},
+                     "content": [{"type": "text", "text": "d"}]}]},
+                {"type": "taskList", "attrs": {"localId": ""}, "content": [
+                    {"type": "blockTaskItem", "attrs": {"localId": "", "state": "DONE"},
+                     "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "one"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "two"}]}]},
+                    {"type": "taskList", "attrs": {"localId": ""}, "content": [
+                        {"type": "taskItem", "attrs": {"localId": "", "state": "TODO"},
+                         "content": [{"type": "text", "text": "sub"}]}]}]},
+                {"type": "unknownBlock", "text": "raw", "content": [
+                    {"type": "text", "text": "!"}]},
+                {"type": "text", "text": "loose"},
+                {"type": "paragraph"},
+            ])),
+            "@Annb2😄:x:Typehttps://example.com/a\n\n\
+             https://example.com/b\n\n\
+             A chart\n\n\
+             - d\n\n\
+             [x] one\n    two\n  [ ] sub\n\n\
+             raw!\n\n\
+             loose"
         );
     }
 

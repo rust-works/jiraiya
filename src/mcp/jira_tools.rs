@@ -1408,8 +1408,8 @@ pub struct NotifyParams {
     pub key: String,
     /// The email's subject.
     pub subject: String,
-    /// The body as JFM markdown, sent as text and as HTML. Omit it to send
-    /// only the subject.
+    /// The body as JFM markdown, sent as plain text and as HTML, both
+    /// rendered from it. Omit it to send only the subject.
     #[serde(default)]
     pub body: Option<String>,
     /// The issue's people to notify: any of `reporter`, `assignee`,
@@ -3928,7 +3928,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Email people about a JIRA issue without adding a comment (Jira's \
                        \"share\" notification). `subject` is required; `body` is JFM markdown, \
-                       sent as text and as HTML. Name at least one recipient: `to` (any of \
+                       sent as plain text and as HTML, both rendered from it. Name at least \
+                       one recipient: `to` (any of \
                        `reporter`, `assignee`, `watchers`, `voters`), `users` (account IDs; \
                        resolve one with `jira_user_search`) or `groups` (names). Jira queues \
                        the email and reports no delivery result, and it skips recipients who \
@@ -7448,7 +7449,7 @@ mod tests {
             .and(path("/rest/api/3/issue/PROJ-1/notify"))
             .and(body_json(serde_json::json!({
                 "subject": "Heads up",
-                "textBody": "See **this**.",
+                "textBody": "See this.",
                 "htmlBody": "<p>See <strong>this</strong>.</p>",
                 "to": {
                     "reporter": true,
