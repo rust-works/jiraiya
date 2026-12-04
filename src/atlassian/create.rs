@@ -667,7 +667,8 @@ pub async fn plan_create_fields(
                 assignee,
                 &AssignableScope::Projects(vec![create.project.clone()]),
                 "Give their account ID instead, in `assignee_account_id:` (`jira user search`, \
-                 MCP `jira_user_search`, finds it)",
+                 MCP `jira_user_search`, finds it), or create the issue without `assignee:` and \
+                 assign it with `jira assign`",
             )
             .await?;
             plan.fields.insert(
@@ -1195,6 +1196,7 @@ fn reject_adf_json(body: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::atlassian::account_id::ACCOUNT_ID_FORMS;
+    use crate::atlassian::jira_write::MATCH_RULE;
 
     const JIRA_DOC: &str =
         "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-123\nsummary: Title\n---\n\nBody\n";
@@ -2649,12 +2651,14 @@ mod tests {
             .to_string();
         assert_eq!(
             error,
-            "assignee `alice@example.com` matches 0 active users who can be assigned issues \
-             in PROJ, so it cannot be applied; `jira user assignable --project PROJ` \
-             (`jira_user_assignable`) lists them. Give their account ID instead, in \
-             `assignee_account_id:` (`jira user search`, MCP `jira_user_search`, finds it): \
-             a display name or email must match in full, and an email only matches where Jira \
-             shows it to you"
+            format!(
+                "assignee `alice@example.com` matches 0 active users who can be assigned \
+                 issues in PROJ, so it cannot be applied; `jira user assignable --project PROJ` \
+                 (`jira_user_assignable`) lists them. Give their account ID instead, in \
+                 `assignee_account_id:` (`jira user search`, MCP `jira_user_search`, finds it), \
+                 or create the issue without `assignee:` and assign it with `jira assign`: \
+                 {MATCH_RULE}"
+            )
         );
     }
 
