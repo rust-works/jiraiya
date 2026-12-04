@@ -24,6 +24,9 @@
 //! (rust-works/jiraiya#582). No change sends a request that changes the site
 //! again after the cancel (rust-works/jiraiya#624), and a purge, a draft
 //! discard or a comment delete is not sent at all (rust-works/jiraiya#661).
+//! Those, and the submit of a bulk delete, are not sent either when the cancel
+//! arrives while an OAuth token is refreshed for them
+//! (rust-works/jiraiya#710).
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};

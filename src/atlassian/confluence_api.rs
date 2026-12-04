@@ -842,9 +842,9 @@ fn is_current(status: Option<&str>) -> bool {
 
 /// Called before request `index` of `removal` of content `id`, which `what`
 /// names, and again as that request is handed on to be sent
-/// ([`AtlassianClient::delete_checked`]): fails with [`Cancelled`] rather than send it, when a stop is
-/// requested ([`interrupt::requested`]) and `removal` ends in deleting the
-/// content permanently.
+/// ([`AtlassianClient::delete_checked`]): fails with [`Cancelled`] rather
+/// than send it, when a stop is requested ([`interrupt::requested`]) and
+/// `removal` ends in deleting the content permanently.
 ///
 /// A move to the trash and then a purge sends neither request once the stop is
 /// requested. After the move, the content is left in the trash, from which it
