@@ -94,9 +94,30 @@ fn tuple_variant(line: &str) -> Option<(String, String, Option<String>)> {
     Some((name.to_string(), wraps, module))
 }
 
-/// Reads one file's structs with long help and its documented tuple variants.
-/// Everything from the file's `#[cfg(test)]` on is skipped: it holds samples,
-/// not commands.
+/// Whether the derive list in `attrs` names `name`, as `derive(Parser)` or
+/// `derive(Debug, clap::Subcommand)` do, and not an attribute that only
+/// mentions it.
+fn derives_trait(attrs: &str, name: &str) -> bool {
+    attrs.split("derive(").skip(1).any(|rest| {
+        rest.split(')')
+            .next()
+            .unwrap_or_default()
+            .split(',')
+            .any(|derived| derived.trim().rsplit("::").next() == Some(name))
+    })
+}
+
+/// How many more `(` than `)` the line has.
+fn paren_balance(line: &str) -> i32 {
+    let opens = line.matches('(').count();
+    let closes = line.matches(')').count();
+    i32::try_from(opens).unwrap_or(0) - i32::try_from(closes).unwrap_or(0)
+}
+
+/// Reads one file's structs and its documented tuple variants. The file's
+/// `mod tests` is skipped: it holds samples, not commands. Another item
+/// marked `#[cfg(test)]`, such as a test-only `mod`, is not that, and what
+/// follows it is read.
 fn scan(
     file: &str,
     source: &str,
@@ -107,9 +128,17 @@ fn scan(
     let mut attrs = String::new();
     let mut depth = 0_i32;
     let mut in_subcommand_enum = false;
-    for (index, raw) in source.lines().enumerate() {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let raw = lines[index];
+        let at = index;
+        index += 1;
         if raw.starts_with("#[cfg(test)]") {
-            break;
+            let item = lines[at..].iter().find(|next| !next.starts_with("#["));
+            if item.is_some_and(|item| item.starts_with("mod tests")) {
+                break;
+            }
         }
         let line = raw.trim();
         if depth > 0 {
@@ -129,12 +158,12 @@ fn scan(
             depth = bracket_balance(line);
             continue;
         }
-        let derives = |name: &str| attrs.contains("derive(") && attrs.contains(name);
+        let derives = |name: &str| derives_trait(&attrs, name);
         if let Some(name) = item_name(line, "struct") {
             if derives("Parser") || derives("Args") {
                 structs.entry(name).or_default().push(ClapStruct {
                     file: file.to_string(),
-                    line: index + 1,
+                    line: at + 1,
                     long_help: has_long_help(&doc),
                 });
             }
@@ -143,10 +172,18 @@ fn scan(
         } else if raw.starts_with('}') {
             in_subcommand_enum = false;
         } else if in_subcommand_enum && !doc.is_empty() {
-            if let Some((name, wraps, module)) = tuple_variant(line) {
+            // A variant rustfmt has wrapped over several lines is read whole.
+            let mut whole = line.to_string();
+            let mut open = paren_balance(line);
+            while open > 0 && index < lines.len() {
+                whole.push_str(lines[index].trim());
+                open += paren_balance(lines[index]);
+                index += 1;
+            }
+            if let Some((name, wraps, module)) = tuple_variant(&whole) {
                 variants.push(DocumentedVariant {
                     file: file.to_string(),
-                    line: index + 1,
+                    line: at + 1,
                     name,
                     wraps,
                     module,
@@ -407,6 +444,59 @@ pub enum Sub {
     }
 
     #[test]
+    fn a_test_only_item_does_not_end_the_scan() {
+        let en = "\
+#[cfg(test)]
+mod helper;
+
+#[derive(Subcommand)]
+pub enum Sub {
+    /// Restores a thing.
+    Restore(RestoreCommand),
+}
+";
+        assert_eq!(check(&[LONG_STRUCT, en]).1.len(), 1);
+    }
+
+    #[test]
+    fn a_variant_wrapped_over_several_lines_is_read() {
+        let en = "\
+#[derive(Subcommand)]
+pub enum Sub {
+    /// Restores a thing.
+    Restore(
+        restore::RestoreCommand,
+    ),
+}
+";
+        assert_eq!(check(&[LONG_STRUCT, en]).1.len(), 1);
+    }
+
+    #[test]
+    fn only_a_derive_makes_a_clap_command() {
+        let mentions = "\
+/// Restores a thing.
+///
+/// A longer paragraph.
+#[derive(Debug)]
+#[command(about = \"Parser\")]
+pub struct RestoreCommand {
+    pub id: String,
+}
+";
+        let en = "\
+#[derive(clap::Subcommand)]
+pub enum Sub {
+    /// Restores a thing.
+    Restore(RestoreCommand),
+}
+";
+        assert!(check(&[mentions, en]).1.is_empty());
+        let (variants, problems) = check(&[LONG_STRUCT, en]);
+        assert_eq!((variants, problems.len()), (1, 1), "{problems:?}");
+    }
+
+    #[test]
     fn samples_in_a_test_module_are_not_read() {
         let en = "\
 #[cfg(test)]
@@ -445,6 +535,17 @@ mod tests {
         let (variants, problems) = shadowed_long_help(&sources);
         // Fewer would mean the scan stopped seeing the commands.
         assert!(variants >= 150, "only {variants} documented variants");
+        // The top-level commands, `login` and `log` among them, are in
+        // `src/cli.rs`, which has a test-only `mod` before them.
+        let mut top = Vec::new();
+        let mut unused = HashMap::new();
+        scan(
+            "cli.rs",
+            &std::fs::read_to_string(&cli).unwrap(),
+            &mut unused,
+            &mut top,
+        );
+        assert!(top.len() >= 8, "only {} top-level commands", top.len());
         assert!(
             problems.is_empty(),
             "a subcommand variant's doc comment replaces its struct's, so long \
