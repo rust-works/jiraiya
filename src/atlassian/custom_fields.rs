@@ -204,6 +204,63 @@ pub struct UnknownFieldError {
     pub screen: String,
 }
 
+/// Jira's system fields, each by its ID and English names. A screen without
+/// one does not list it, so only this tells it from an unknown custom field.
+const SYSTEM_FIELDS: &[(&str, &[&str])] = &[
+    ("assignee", &["Assignee"]),
+    ("attachment", &["Attachment"]),
+    ("comment", &["Comment"]),
+    ("components", &["Components", "Component/s"]),
+    ("created", &["Created"]),
+    ("creator", &["Creator"]),
+    ("description", &["Description"]),
+    ("duedate", &["Due date"]),
+    ("environment", &["Environment"]),
+    ("fixVersions", &["Fix versions", "Fix Version/s"]),
+    ("issuelinks", &["Linked Issues"]),
+    ("issuetype", &["Issue Type"]),
+    ("labels", &["Labels"]),
+    ("parent", &["Parent"]),
+    ("priority", &["Priority"]),
+    ("project", &["Project"]),
+    ("reporter", &["Reporter"]),
+    ("resolution", &["Resolution"]),
+    ("security", &["Security Level"]),
+    ("status", &["Status"]),
+    ("summary", &["Summary"]),
+    ("timetracking", &["Time tracking"]),
+    ("updated", &["Updated"]),
+    ("versions", &["Affects versions", "Affects Version/s"]),
+    ("worklog", &["Log Work"]),
+];
+
+/// The ID of the system field `key` names, by its ID or an English name, in
+/// any case.
+fn system_field_id(key: &str) -> Option<&'static str> {
+    SYSTEM_FIELDS
+        .iter()
+        .find(|(id, names)| {
+            std::iter::once(id)
+                .chain(*names)
+                .any(|one| one.eq_ignore_ascii_case(key))
+        })
+        .map(|(id, _)| *id)
+}
+
+impl UnknownFieldError {
+    /// The ID of the system field the key names, when the screen does not
+    /// have it. A key that differs from one of the screen's fields only in
+    /// case is not such a name.
+    fn absent_system_field(&self) -> Option<&'static str> {
+        let id = system_field_id(&self.key)?;
+        let on_screen = self
+            .candidates
+            .iter()
+            .any(|(candidate, name)| candidate == id || name.eq_ignore_ascii_case(&self.key));
+        (!on_screen).then_some(id)
+    }
+}
+
 impl std::fmt::Display for UnknownFieldError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
@@ -211,13 +268,14 @@ impl std::fmt::Display for UnknownFieldError {
             candidates,
             screen,
         } = self;
+        let subject = match self.absent_system_field() {
+            Some(id) => format!("The system field '{key}' (`{id}`) is not on {screen}."),
+            None => format!("Unknown custom field '{key}'."),
+        };
         if candidates.is_empty() {
-            return write!(
-                f,
-                "Unknown custom field '{key}'. There are no fields on {screen}."
-            );
+            return write!(f, "{subject} There are no fields on {screen}.");
         }
-        write!(f, "Unknown custom field '{key}'. Fields on {screen}:")?;
+        write!(f, "{subject} Fields on {screen}:")?;
         for (id, name) in candidates {
             write!(f, "\n  {id}  {name}")?;
         }
@@ -2636,6 +2694,51 @@ content:
             on_edit_screen(err).to_string(),
             "Unknown custom field 'Gamma'. There are no fields on the edit screen."
         );
+    }
+
+    #[test]
+    fn a_system_field_the_screen_lacks_is_not_called_unknown() {
+        let editmeta = meta(&[("customfield_1", "Alpha", "string", None)]);
+        for (key, id) in [
+            ("Fix versions", "fixVersions"),
+            ("fix version/s", "fixVersions"),
+            ("fixVersions", "fixVersions"),
+            ("Affects versions", "versions"),
+            ("Due date", "duedate"),
+        ] {
+            let scalars = BTreeMap::from([(key.to_string(), serde_norway::Value::from("x"))]);
+            let err = resolve_custom_fields(&scalars, &[], &editmeta).unwrap_err();
+            assert_eq!(
+                on_edit_screen(err).to_string(),
+                format!(
+                    "The system field '{key}' (`{id}`) is not on the edit screen. Fields on \
+                     the edit screen:\n  customfield_1  Alpha"
+                )
+            );
+        }
+        let scalars = BTreeMap::from([("Priority".to_string(), serde_norway::Value::from("x"))]);
+        let err = resolve_custom_fields(&scalars, &[], &EditMeta::default()).unwrap_err();
+        assert_eq!(
+            on_create_screen(err).to_string(),
+            "The system field 'Priority' (`priority`) is not on the create screen. There are no \
+             fields on the create screen."
+        );
+    }
+
+    /// A screen that has the field under that name in another case is a
+    /// matter of spelling, not of the screen.
+    #[test]
+    fn a_system_field_name_in_the_wrong_case_is_still_unknown() {
+        let editmeta = meta(&[("fixVersions", "Fix versions", "array", None)]);
+        for key in ["fix versions", "FIXVERSIONS"] {
+            let scalars = BTreeMap::from([(key.to_string(), serde_norway::Value::from("x"))]);
+            let err = resolve_custom_fields(&scalars, &[], &editmeta).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.starts_with(&format!("Unknown custom field '{key}'.")),
+                "{message}"
+            );
+        }
     }
 
     #[test]

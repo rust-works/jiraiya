@@ -1,5 +1,6 @@
 //! CLI commands for JIRA issue attachments.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -265,7 +266,11 @@ async fn run_download(
 
     download_files(client, &filtered, output_dir, overwrite).await?;
 
-    safe_println!("Downloaded {} file(s) to {output_dir}.", filtered.len());
+    safe_println!(
+        "Downloaded {} file(s) to {}.",
+        filtered.len(),
+        named_directory(output_dir)
+    );
     Ok(())
 }
 
@@ -312,8 +317,22 @@ async fn run_images(
 
     download_files(client, &images, output_dir, overwrite).await?;
 
-    safe_println!("Downloaded {} image(s) to {output_dir}.", images.len());
+    safe_println!(
+        "Downloaded {} image(s) to {}.",
+        images.len(),
+        named_directory(output_dir)
+    );
     Ok(())
+}
+
+/// `dir`, as a sentence that ends with it names it: a bare `.` would read
+/// `to ..`, the parent directory (rust-works/jiraiya#508).
+fn named_directory(dir: &str) -> Cow<'_, str> {
+    match dir.trim_end_matches(std::path::is_separator) {
+        "." => Cow::Borrowed("the current directory"),
+        trimmed if trimmed.ends_with('.') => Cow::Owned(format!("`{dir}`")),
+        _ => Cow::Borrowed(dir),
+    }
 }
 
 /// Filters attachments by a case-insensitive substring match on filename.
@@ -724,6 +743,21 @@ mod tests {
                 .unwrap();
         let result = run_images(&client, "PROJ-1", ".", false).await;
         assert!(result.is_ok());
+    }
+
+    /// rust-works/jiraiya#508: a download into `.` no longer ends `to ..`.
+    #[test]
+    fn a_directory_of_dots_is_named_so_a_sentence_can_end_with_it() {
+        for (dir, named) in [
+            (".", "the current directory"),
+            ("./", "the current directory"),
+            ("..", "`..`"),
+            ("out/..", "`out/..`"),
+            ("../files", "../files"),
+            ("/tmp/out", "/tmp/out"),
+        ] {
+            assert_eq!(named_directory(dir), named, "{dir}");
+        }
     }
 
     // ── dispatch ───────────────────────────────────────────────────
