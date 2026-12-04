@@ -2473,9 +2473,15 @@ fn is_table_separator(line: &str) -> bool {
 fn parse_table_row(line: &str) -> Vec<String> {
     let line = line.trim_start();
     let line = line.strip_prefix('|').unwrap_or(line);
-    // With no closing `|`, the end of the line is that of the last cell, to be
-    // trimmed as one: it may hold an escaped space, or a no-break space.
-    let trimmed = line.trim_end().strip_suffix('|').unwrap_or(line);
+    // A `|` after an odd number of backslashes closes nothing, as the last of
+    // them escapes it.  With no closing `|`, the end of the line is that of the
+    // last cell, to be trimmed as one: it may hold an escaped space, or a
+    // no-break space.
+    let trimmed = line
+        .trim_end()
+        .strip_suffix('|')
+        .filter(|row| !ends_in_lone_backslash(row))
+        .unwrap_or(line);
 
     let mut cells: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -3823,7 +3829,8 @@ fn is_scheme_byte(b: u8) -> bool {
 
 /// Tries to parse a bare URL (`http://` or `https://`) starting at position `i`.
 /// Scans forward until whitespace, `)`, `]`, `>`, or end of string, and leaves
-/// out a `\` that makes a hardBreak at the end of a line.
+/// off punctuation at the end.  A lone `\` before what is left over belongs to
+/// that: it escapes it, or makes a hardBreak at the end of a line.
 fn try_parse_bare_url(text: &str, i: usize) -> Option<(usize, &str)> {
     let rest = &text[i..];
     if !rest.starts_with("http://") && !rest.starts_with("https://") {
@@ -3833,12 +3840,16 @@ fn try_parse_bare_url(text: &str, i: usize) -> Option<(usize, &str)> {
     let end = rest
         .find(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == '>')
         .unwrap_or(rest.len());
-    let mut scanned = &rest[..end];
-    if rest[end..].starts_with('\n') && ends_in_lone_backslash(scanned) {
-        scanned = &scanned[..scanned.len() - 1];
+    let mut url = &rest[..end];
+    loop {
+        // Strip trailing punctuation that's likely not part of the URL
+        url = url.trim_end_matches(['.', ',', ';', '!', '?']);
+        // At the end of the text a `\` has nothing to escape.
+        if url.len() == rest.len() || !ends_in_lone_backslash(url) {
+            break;
+        }
+        url = &url[..url.len() - 1];
     }
-    // Strip trailing punctuation that's likely not part of the URL
-    let url = scanned.trim_end_matches(['.', ',', ';', '!', '?']);
     if url.len() <= "https://".len() {
         return None; // too short to be a real URL
     }
@@ -20307,6 +20318,108 @@ x
         assert_eq!(pipe_cell_texts(md), [["a", "b"], ["c", "d"]]);
     }
 
+    // ── A `\|` ending a pipe row (rust-works/jiraiya#731) ──────────
+
+    #[test]
+    fn a_pipe_row_ending_in_an_escaped_pipe_has_no_closing_pipe() {
+        for (row, cells) in [
+            (r"| x | a\|", vec!["x", "a|"]),
+            (r"|x|a\|", vec!["x", "a|"]),
+            (r"| x | a \|  ", vec!["x", "a |"]),
+            (r"| x | \|", vec!["x", "|"]),
+            (r"|x\|", vec!["x|"]),
+            (r"|\|", vec!["|"]),
+            (r"| x | C:\|", vec!["x", "C:|"]),
+            (r"x | a\|", vec!["x", "a|"]),
+            // Of three backslashes the last escapes the pipe, and the other
+            // two are a backslash of text.
+            (r"| x | a\\\|", vec!["x", r"a\|"]),
+            // What follows the escaped pipe is the end of the last cell.
+            (r"| x | a\| \ ", vec!["x", r"a| \"]),
+            (r"| x | a\|\    ", vec!["x", "a| "]),
+            ("| x | a\\|\u{a0}", vec!["x", "a|\u{a0}"]),
+            // After an even number of backslashes the pipe closes the row.
+            (r"| x | a\\|", vec!["x", r"a\"]),
+            (r"|x|C:\\|  ", vec!["x", r"C:\"]),
+            (r"| x | a\\\\|", vec!["x", r"a\\"]),
+            // As it does after a space.
+            (r"| x | C:\ |", vec!["x", r"C:\"]),
+            (r"| x | a\| |", vec!["x", "a|"]),
+            (r"|x|a\||", vec!["x", "a|"]),
+        ] {
+            let header = vec!["h"; cells.len()].join(" | ");
+            let separator = vec!["---"; cells.len()].join(" | ");
+            let body = format!("| {header} |\n| {separator} |\n{row}\n");
+            assert_eq!(pipe_cell_texts(&body)[1], cells, "body row {row:?}");
+            // A header row starts with a `|`.
+            if row.starts_with('|') {
+                let head = format!("{row}\n| {separator} |\n");
+                assert_eq!(pipe_cell_texts(&head), [cells], "header row {row:?}");
+            }
+        }
+    }
+
+    /// A pipe table gives back cells whose text ends in pipes and backslashes,
+    /// also with the closing pipe of every row removed, or the padding of each.
+    #[test]
+    fn pipe_cells_ending_in_pipes_and_backslashes_round_trip() {
+        for text in [
+            "|",
+            "||",
+            "a|",
+            "a |",
+            r"\",
+            r"\\",
+            r"C:\",
+            r"a\|",
+            r"a\\|",
+            r"a\\\|",
+            r"a|\",
+            r"a|\|",
+            "https://example.com|",
+            r"https://example.com\",
+            r"https://example.com\|",
+        ] {
+            for marks in [vec![], vec![AdfMark::strong()], vec![AdfMark::code()]] {
+                let node = || {
+                    let mut node = AdfNode::text(text);
+                    node.marks = (!marks.is_empty()).then(|| marks.clone());
+                    AdfNode::paragraph(vec![node])
+                };
+                let doc = AdfDocument {
+                    version: 1,
+                    doc_type: "doc".to_string(),
+                    content: vec![AdfNode::table(vec![
+                        AdfNode::table_row(vec![AdfNode::table_header(vec![node()])]),
+                        AdfNode::table_row(vec![AdfNode::table_cell(vec![node()])]),
+                    ])],
+                };
+                let md = adf_to_markdown(&doc).unwrap();
+                assert_eq!(markdown_to_adf(&md).unwrap(), doc, "{md:?}");
+
+                // The separator row aside, each line is `| cell |`.
+                let edited = |edit: &dyn Fn(&str) -> String| -> String {
+                    md.lines()
+                        .map(|line| {
+                            if line == "| --- |" {
+                                format!("{line}\n")
+                            } else {
+                                format!("{}\n", edit(line))
+                            }
+                        })
+                        .collect()
+                };
+                let open = edited(&|line| line.strip_suffix(" |").unwrap().to_string());
+                let compact = edited(&|line| {
+                    let cell = line.strip_prefix("| ").unwrap();
+                    format!("|{}|", cell.strip_suffix(" |").unwrap())
+                });
+                assert_eq!(markdown_to_adf(&open).unwrap(), doc, "{open:?}");
+                assert_eq!(markdown_to_adf(&compact).unwrap(), doc, "{compact:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_separator_row_padded_with_tabs_gives_each_column_its_alignment() {
         let md = "|\ta\t|\tb\t|\tc\t|\n|\t:--\t|\t:-:\t|\t--:\t|\n|\td\t|\te\t|\tf\t|\n";
@@ -29781,6 +29894,143 @@ C
         ];
         for (md, expected) in cases {
             assert_eq!(inlines(md, 0), expected, "{md:?}");
+        }
+    }
+
+    // ── A `\` that ends a bare URL (rust-works/jiraiya#731) ────────
+
+    #[test]
+    fn a_bare_url_ends_before_a_backslash_that_escapes_what_follows() {
+        let url = "https://example.com";
+        let card = || AdfNode::inline_card(url);
+        let text = AdfNode::text;
+        for (after, rest) in [
+            (r"\ now", " now"),
+            ("\\\tnow", "\tnow"),
+            ("\\\u{a0}now", "\u{a0}now"),
+            ("\\\u{3000}now", "\u{3000}now"),
+            (r"\ ", " "),
+            (r"\) now", ") now"),
+            (r"\] now", "] now"),
+            (r"\> now", "> now"),
+            // Punctuation at the end of a URL is not part of it, and neither
+            // is a backslash before that.
+            (r"\. Now", ". Now"),
+            (r"\, now", ", now"),
+            (r"\; now", "; now"),
+            (r"\! now", "! now"),
+            (r"\? now", "? now"),
+            (r"\.", "."),
+            (r".\ now", ". now"),
+            (r"\.\ now", ". now"),
+            (r".\.\) now", "..) now"),
+        ] {
+            let md = format!("See {url}{after}\n");
+            let doc = markdown_to_adf(&md).unwrap();
+            let expected = vec![AdfNode::paragraph(vec![text("See "), card(), text(rest)])];
+            assert_eq!(doc.content, expected, "{md:?}");
+            let written = adf_to_markdown(&doc).unwrap();
+            assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_url_keeps_a_backslash_that_escapes_nothing_after_it() {
+        let text = AdfNode::text;
+        for (md, url, rest) in [
+            // At the end of a block.
+            (r"https://example.com\", r"https://example.com\", ""),
+            (r"https://example.com/.\", r"https://example.com/.\", ""),
+            // Inside the URL.
+            (
+                r"https://example.com/a\b c",
+                r"https://example.com/a\b",
+                " c",
+            ),
+            (
+                r"https://example.com/\.a c",
+                r"https://example.com/\.a",
+                " c",
+            ),
+            // Backslashes in pairs escape nothing.
+            (r"https://example.com\\ c", r"https://example.com\\", " c"),
+            (r"https://example.com\\. c", r"https://example.com\\", ". c"),
+            // Of three, the last escapes the space.
+            (r"https://example.com\\\ c", r"https://example.com\\", " c"),
+        ] {
+            let doc = markdown_to_adf(md).unwrap();
+            let mut inlines = vec![AdfNode::inline_card(url)];
+            if !rest.is_empty() {
+                inlines.push(text(rest));
+            }
+            assert_eq!(doc.content, vec![AdfNode::paragraph(inlines)], "{md:?}");
+            let written = adf_to_markdown(&doc).unwrap();
+            assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written:?}");
+        }
+        // What is left before the backslash is too short for a card.
+        for (md, expected) in [
+            (r"https://\ x", "https:// x"),
+            (r"http://a\ x", "http://a x"),
+        ] {
+            let doc = markdown_to_adf(md).unwrap();
+            assert_eq!(doc.content, vec![AdfNode::paragraph(vec![text(expected)])]);
+        }
+    }
+
+    #[test]
+    fn a_bare_url_ends_before_an_escaped_space_in_any_block() {
+        let url = "https://example.com";
+        for (md, depth) in [
+            ("# https://example.com\\ now\n", 0),
+            ("- https://example.com\\ now\n", 2),
+            ("1. https://example.com\\ now\n", 2),
+            ("- [ ] https://example.com\\ now\n", 1),
+            (":::decisions\n- <> https://example.com\\ now\n:::\n", 1),
+            ("| https://example.com\\ now |\n|---|\n", 3),
+        ] {
+            let mut node = markdown_to_adf(md).unwrap().content.remove(0);
+            for _ in 0..depth {
+                node = node.content.unwrap().remove(0);
+            }
+            let expected = vec![AdfNode::inline_card(url), AdfNode::text(" now")];
+            assert_eq!(node.content.unwrap(), expected, "{md:?}");
+        }
+        // An escaped space ending a cell, which aligning the table has padded.
+        let doc = markdown_to_adf("| https://example.com\\    |\n|---|\n").unwrap();
+        let written = adf_to_markdown(&doc).unwrap();
+        assert_eq!(written, "| :card[https://example.com]\\  |\n| --- |\n");
+        assert_eq!(markdown_to_adf(&written).unwrap(), doc);
+        // The space lets a delimiter after it close.
+        let doc = markdown_to_adf("**https://example.com\\ **now\n").unwrap();
+        let expected = vec![
+            AdfNode::text_with_marks("https://example.com ", vec![AdfMark::strong()]),
+            AdfNode::text("now"),
+        ];
+        assert_eq!(doc.content, vec![AdfNode::paragraph(expected)]);
+    }
+
+    /// A card keeps its URL whatever backslashes end it or follow it.
+    #[test]
+    fn cards_beside_backslashes_round_trip() {
+        for url in [
+            "https://example.com",
+            r"https://example.com\",
+            r"https://example.com\\",
+            r"https://example.com/a\ b",
+        ] {
+            for after in [" now", r"\ now", ". now", r"\", ")", " "] {
+                let doc = AdfDocument {
+                    version: 1,
+                    doc_type: "doc".to_string(),
+                    content: vec![AdfNode::paragraph(vec![
+                        AdfNode::text("See "),
+                        AdfNode::inline_card(url),
+                        AdfNode::text(after),
+                    ])],
+                };
+                let md = adf_to_markdown(&doc).unwrap();
+                assert_eq!(markdown_to_adf(&md).unwrap(), doc, "{md:?}");
+            }
         }
     }
 }
