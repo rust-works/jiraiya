@@ -2712,3 +2712,39 @@ fn an_editor_made_panel_writes_back() {
     let adf = ValidatedAdfDocument::try_new(stored.clone()).unwrap();
     assert_eq!(adf.content, stored.content);
 }
+
+/// A divider inserted in the Confluence editor carries a `breakout` mark too,
+/// kept at the top level, in a panel and in a bodied macro
+/// (issue rust-works/jiraiya#678).
+#[test]
+fn an_editor_made_divider_writes_back() {
+    let rule = json!({
+        "type": "rule",
+        "marks": [{"type": "breakout", "attrs": {"mode": "wide", "width": 760}}]
+    });
+    let stored: AdfDocument = serde_json::from_value(json!({
+        "type": "doc", "version": 1, "content": [
+            rule,
+            {"type": "panel", "attrs": {"panelType": "info"}, "content": [rule]},
+            {
+                "type": "bodiedExtension",
+                "attrs": {"extensionType": "com.atlassian.confluence.macro.core",
+                          "extensionKey": "details"},
+                "content": [rule]
+            }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(validate_document(&stored), vec![]);
+    assert_eq!(round_trip_difference(&stored), None);
+
+    let jfm = adf_to_markdown(&stored).unwrap();
+    // A rule that starts a document is written `***`.
+    assert!(
+        jfm.starts_with("***\n{breakout=wide breakoutWidth=760}\n"),
+        "{jfm}"
+    );
+    assert_eq!(body_to_validated_adf(&jfm).unwrap().content, stored.content);
+    let adf = ValidatedAdfDocument::try_new(stored.clone()).unwrap();
+    assert_eq!(adf.content, stored.content);
+}

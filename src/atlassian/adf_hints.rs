@@ -177,8 +177,9 @@ fn disallowed_mark_hint(mark_type: &str, parent_type: &str) -> Option<&'static s
              layout column or in a table cell (and a cell paragraph takes no indentation)",
         ),
         ("breakout", _) => Some(
-            "breakout is kept on a code block, an expand, a layout section or a panel at the top \
-             level (and on a code block in a quote or panel)",
+            "breakout is kept on a code block, an expand, a layout section, a panel or a divider \
+             at the top level (and on a code block in a quote or panel, and a divider in a panel \
+             or bodied macro)",
         ),
         ("alignment" | "indentation", _)
             if parent_type != "paragraph" && parent_type != "heading" =>
@@ -624,7 +625,10 @@ mod tests {
             .contains("breakout is kept"));
         assert!(hint_for(&dm("breakout", "panel inside expand"))
             .unwrap()
-            .contains("a panel at the top level"));
+            .contains("a panel or a divider at the top level"));
+        assert!(hint_for(&dm("breakout", "rule inside tableCell"))
+            .unwrap()
+            .contains("a divider in a panel or bodied macro"));
     }
 
     #[test]
