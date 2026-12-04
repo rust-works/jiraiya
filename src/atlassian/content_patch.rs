@@ -20,7 +20,7 @@ use crate::atlassian::confluence_types::PageStatus;
 use crate::atlassian::confluence_write::PageContent;
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::declares_jfm_frontmatter;
-use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
+use crate::atlassian::editor_draft::{check_write_draft, recheck_write_draft, OnEditorDraft};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 
@@ -215,6 +215,20 @@ pub async fn plan_patch(
         warnings,
         diff,
     })
+}
+
+/// Repeats the editor-draft check of `plan` before it is sent some time after
+/// it was made, as after a confirmation prompt (see [`recheck_write_draft`]).
+/// A Jira issue has no such draft.
+pub async fn recheck_patch_draft(
+    api: &dyn AtlassianApi,
+    plan: &PatchPlan,
+    on_draft: OnEditorDraft,
+) -> Result<Vec<String>> {
+    if api.backend_name() == "jira" {
+        return Ok(Vec::new());
+    }
+    recheck_write_draft(api, &plan.id, plan.base_version, on_draft).await
 }
 
 /// Sends `plan`, unless it is [`PatchPlan::unchanged`].

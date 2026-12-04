@@ -27,8 +27,7 @@ use crate::atlassian::document::{
     content_item_to_document, issue_to_jfm_document, CustomFieldSection, JfmDocument,
     JfmFrontmatter,
 };
-use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
-use crate::atlassian::error::AtlassianError;
+use crate::atlassian::editor_draft::{recheck_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
@@ -534,6 +533,14 @@ pub fn print_write_warnings(warnings: &[String]) {
     }
 }
 
+/// [`print_write_warnings`] of those of `warnings` not among `shown`, which
+/// have been printed already.
+pub fn print_new_warnings(warnings: &[String], shown: &[String]) {
+    for warning in warnings.iter().filter(|warning| !shown.contains(warning)) {
+        safe_eprintln!("warning: {warning}");
+    }
+}
+
 /// Prints the dry run of a JIRA document write: the planned field changes,
 /// what happens to the description, and the converted description and its
 /// validation result, which are shown even when it is not sent.
@@ -814,24 +821,14 @@ async fn apply_page_edit(
     plan.warnings.extend(
         check_write_anchors(api, id, original, &validated, OnDetach::Refuse(Some(hint))).await?,
     );
-    // The editor's draft is read now, as it may have changed during the edit,
-    // and compared with the content as it is now: content published since the
-    // edit began is a version conflict, not an unpublished change.
-    let current = api.get_content(id).await?;
-    if let (Some(based_on), ContentMetadata::Confluence { version, .. }) =
-        (plan.base_version, &current.metadata)
-    {
-        if let Some(version) = version.filter(|version| *version != based_on) {
-            return Err(AtlassianError::VersionConflict {
-                content_type,
-                page_id: id.to_string(),
-                based_on,
-                current: Some(version),
-            }
-            .into());
-        }
-    }
-    check_write_draft(api, id, &current, OnEditorDraft::Refuse(Some(draft_hint))).await?;
+    // The editor's draft is read now, as it may have changed during the edit.
+    recheck_write_draft(
+        api,
+        id,
+        plan.base_version,
+        OnEditorDraft::Refuse(Some(draft_hint)),
+    )
+    .await?;
 
     print_write_warnings(&plan.warnings);
     let kept = api
@@ -1071,6 +1068,7 @@ mod tests {
     use crate::atlassian::api::{ContentItem, ContentMetadata};
     use crate::atlassian::confluence_types::{CommentKind, ConfluenceComment};
     use crate::atlassian::editor_draft::EditorDraft;
+    use crate::atlassian::error::AtlassianError;
 
     // ── Mock AtlassianApi ──────────────────────────────────────────
 

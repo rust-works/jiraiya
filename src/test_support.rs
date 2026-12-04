@@ -568,7 +568,23 @@ pub(crate) async fn mount_editor_draft(
     title: &str,
     body: &serde_json::Value,
 ) {
+    let always = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    mount_editor_draft_once(server, collection, id, title, body, &always).await;
+}
+
+/// [`mount_editor_draft`] for a draft saved while a command runs: it is served
+/// once `saved` is set (issue rust-works/jiraiya#555).
+pub(crate) async fn mount_editor_draft_once(
+    server: &wiremock::MockServer,
+    collection: &str,
+    id: &str,
+    title: &str,
+    body: &serde_json::Value,
+    saved: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let saved = std::sync::Arc::clone(saved);
     wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(move |_: &wiremock::Request| saved.load(std::sync::atomic::Ordering::SeqCst))
         .and(wiremock::matchers::path(format!(
             "/wiki/api/v2/{collection}/{id}"
         )))
@@ -587,6 +603,83 @@ pub(crate) async fn mount_editor_draft(
         .with_priority(1)
         .mount(server)
         .await;
+}
+
+/// Serves page `12345` at `version`, once `published` is set, in place of the
+/// page already mocked: as published while a command runs. The editor's draft
+/// is left as mocked.
+pub(crate) async fn mount_page_published_once(
+    server: &wiremock::MockServer,
+    space_id: &str,
+    version: u32,
+    published: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let published = std::sync::Arc::clone(published);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(move |_: &wiremock::Request| published.load(std::sync::atomic::Ordering::SeqCst))
+        .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+        .and(wiremock::matchers::query_param_is_missing("get-draft"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Published since", "status": "current",
+                "spaceId": space_id,
+                "version": {"number": version},
+                "body": {"atlas_doc_format": {"value": paragraph_body("Later.").to_string()}}
+            })),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+/// The number of times `server` was asked for an editor draft.
+pub(crate) async fn draft_reads(server: &wiremock::MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("get-draft=true"))
+        })
+        .count()
+}
+
+/// Standard input holding an answer to a prompt, setting `asked` once it is
+/// read: what happens in between happens while the prompt waits.
+pub(crate) struct Answer {
+    input: std::io::Cursor<Vec<u8>>,
+    asked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Answer {
+    pub(crate) fn new(line: &str, asked: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            input: std::io::Cursor::new(line.as_bytes().to_vec()),
+            asked: std::sync::Arc::clone(asked),
+        }
+    }
+}
+
+impl std::io::Read for Answer {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::io::Read::read(&mut self.input, buf)
+    }
+}
+
+impl std::io::BufRead for Answer {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::io::BufRead::fill_buf(&mut self.input)
+    }
+
+    fn consume(&mut self, amount: usize) {
+        std::io::BufRead::consume(&mut self.input, amount);
+    }
 }
 
 /// Serves issue PROJ-1 with [`sectioned_body`] as its description, and
