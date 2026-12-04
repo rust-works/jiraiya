@@ -464,15 +464,15 @@ pub fn file_media_single_warning(doc: &AdfDocument, write: LinkWrite) -> Option<
     let mut found = Vec::new();
     collect(&doc.content, &mut found);
     let counted = counted(&found, "`mediaSingle` node", "file ID", "id")?;
-    let link = if write == LinkWrite::Comment {
-        " or link"
+    let lost = if write == LinkWrite::Comment {
+        "layout, width, caption or link"
     } else {
-        ""
+        "layout, width or caption"
     };
     Some(format!(
         "Confluence keeps a `mediaSingle` only for an image or a video, so {counted} holding \
-         another file will not be stored as written: the file is shown as a card, without a \
-         layout, width, caption{link}; write such a file as a `mediaGroup`"
+         another file will not be stored as written: the file is shown as a card, with no \
+         {lost}; write such a file as a `mediaGroup`"
     ))
 }
 
@@ -1795,20 +1795,24 @@ mod tests {
             serde_json::json!({"type": "file", "id": "f-2", "collection": "c",
                 "__fileMimeType": "application/pdf"}),
         ]);
-        let warning = |link: &str| {
+        let warning = |lost: &str| {
             format!(
                 "Confluence keeps a `mediaSingle` only for an image or a video, so 2 \
                  `mediaSingle` nodes (the first with file ID \"f-1\") holding another file will \
-                 not be stored as written: the file is shown as a card, without a layout, width, \
-                 caption{link}; write such a file as a `mediaGroup`"
+                 not be stored as written: the file is shown as a card, with no {lost}; write \
+                 such a file as a `mediaGroup`"
             )
         };
         for write in [LinkWrite::Create, LinkWrite::Update] {
-            assert_eq!(body_warnings(&doc, write), [warning("")], "{write:?}");
+            assert_eq!(
+                body_warnings(&doc, write),
+                [warning("layout, width or caption")],
+                "{write:?}"
+            );
         }
         assert_eq!(
             body_warnings(&doc, LinkWrite::Comment),
-            [warning(" or link")]
+            [warning("layout, width, caption or link")]
         );
     }
 
