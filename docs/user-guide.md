@@ -204,10 +204,11 @@ A comma-separated list of issue keys (`--issues`, `jira read`,
 `jira changelog`), of projects (`jira user assignable --project`) or of spaces
 (`confluence space list --keys`) may mix keys and URLs. In one, a comma after a
 URL's query or fragment is refused unless another URL follows it, since it may
-be the URL's own: write a comma in a URL as `%2C`, and where it separates two
-items, leave out the query and fragment or give the key. A command that takes a
-page or a blog post ID with `--blog` takes either kind of URL; one that takes
-only a page refuses a blog post's URL, and the reverse.
+be the URL's own: write a comma in a URL as `%2C` (one in its path splits the
+list as any other does), and where it separates two items, leave out the query
+and fragment or give the key. A command that takes a page or a blog post ID
+with `--blog` takes either kind of URL; one that takes only a page refuses a
+blog post's URL, and the reverse.
 
 A filter's URL names the saved filter alone: its other parameters, such as a
 `jql=` edited but not saved, are not read, and `?filter=-4` and the other
