@@ -18952,6 +18952,7 @@ mod tests {
                 version: 2,
                 based_on: 1,
                 unchecked: None,
+                from_trash: false,
                 request: status_update("1", "T".to_string(), adf("x"), 2),
             };
             let json = update.request_json();
