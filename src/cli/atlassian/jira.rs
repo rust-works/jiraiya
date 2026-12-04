@@ -147,10 +147,10 @@ pub enum JiraSubcommands {
     /// Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool).
     ///
     /// Runs as a Jira bulk move, which changes what a field edit cannot: the
-    /// project, or an issue type the edit screen rejects. Field values are kept,
-    /// statuses the destination workflow lacks go to its initial status, and
-    /// subtasks follow their parent, unless `--status-map` or `--field` say
-    /// otherwise.
+    /// project, an issue type the edit screen rejects, or a sub-task into a
+    /// standard issue and back. Field values are kept, statuses the destination
+    /// workflow lacks go to its initial status, and subtasks follow their
+    /// parent, unless `--status-map` or `--field` say otherwise.
     Move(move_issue::MoveCommand),
     /// Applies one transition or field edit to many issues, and creates issues in bulk.
     Bulk(bulk::BulkCommand),

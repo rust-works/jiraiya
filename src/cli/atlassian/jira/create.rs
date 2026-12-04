@@ -15,6 +15,7 @@ use crate::atlassian::create::{
 };
 use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_hierarchy::check_create;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     create_client, print_create_dry_run, read_input, FieldPreview,
@@ -105,8 +106,9 @@ pub struct CreateCommand {
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
 
-    /// Shows what would be sent without creating. Reads the site to check an
-    /// assignee, a parent or custom fields; otherwise no API calls are made.
+    /// Shows what would be sent without creating. Reads the site to check the
+    /// issue type and the parent, and an assignee, a priority or custom fields;
+    /// without credentials only the input is checked.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -230,42 +232,48 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
-/// Shows the issue that would be created. What depends on the site is resolved
-/// against it, as the create would resolve it; otherwise nothing is read.
+/// Shows the issue that would be created. With credentials, what depends on
+/// the site is resolved against it, as the create would resolve it, and the
+/// issue type and parent are checked ([`check_create`]); without them only the
+/// input is checked.
 async fn dry_run<F>(params: &ResolvedJiraCreate, make_client: F) -> Result<()>
 where
     F: FnOnce() -> Result<AtlassianClient>,
 {
-    // A client is built to check the document's site too, which reads
-    // nothing. Without credentials the site is not known, so it is not checked.
     let lookup = params.needs_lookup();
-    let names_site = !params.site.instance.is_empty();
-    let client = match (lookup || names_site).then(make_client) {
-        Some(Ok(client)) => {
+    let client = match make_client() {
+        Ok(client) => {
             client.require_jira_cloud("Creating a Jira issue", ServerDcGap::RichText)?;
             params.site.check(client.instance_url())?;
             Some(client)
         }
         // The rest of the input can still be checked offline.
-        Some(Err(err)) => {
-            let unchecked = match (lookup, names_site) {
-                (true, false) => "the priority, assignee, reporter and custom fields were",
-                (true, true) => {
-                    "the priority, assignee, reporter, custom fields and the document's \
-                     `instance` were"
-                }
-                (false, _) => "the document's `instance` was",
-            };
-            safe_eprintln!("warning: the site was not read ({err:#}); {unchecked} not validated");
+        Err(err) => {
+            let mut unchecked = vec!["the issue type", "the parent"];
+            if lookup {
+                unchecked.extend(["the priority", "assignee", "reporter", "custom fields"]);
+            }
+            if !params.site.instance.is_empty() {
+                unchecked.push("the document's `instance`");
+            }
+            safe_eprintln!(
+                "warning: the site was not read ({err:#}); not validated: {}",
+                unchecked.join(", ")
+            );
             None
         }
-        None => None,
     };
-    let resolved = match client.filter(|_| lookup) {
+    let resolved = match &client {
         Some(client) => {
-            let plan = plan_create_fields(&client, params).await?;
-            print_warnings(&plan.warnings);
-            Some(plan.fields)
+            let fields = if lookup {
+                let plan = plan_create_fields(client, params).await?;
+                print_warnings(&plan.warnings);
+                plan.fields
+            } else {
+                offline_create_fields(params)
+            };
+            check_create(client, &params.project, &params.issue_type, &fields).await?;
+            Some(fields)
         }
         None if lookup => None,
         None => Some(offline_create_fields(params)),
@@ -605,8 +613,9 @@ mod tests {
     async fn dry_run_checks_set_fields_against_the_create_screen() {
         let (result, requests) = dry_run_with_field("Flagged=Impediment").await;
         result.unwrap();
-        // The create screen's two reads (issue types, then fields), no POST.
-        assert_eq!(requests.len(), 2);
+        // The create screen's two reads (issue types, then fields) and the
+        // issue types for the type check, no POST.
+        assert_eq!(requests.len(), 3);
         assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
     }
 
@@ -623,8 +632,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn dry_run_without_custom_fields_needs_no_client() {
+    /// `jira create --dry-run` of a body with `r#type` and `set_fields`,
+    /// against a site with [`crate::test_support::HIERARCHY_TYPES`], where
+    /// `PROJ-1` is a task and `PROJ-2` a sub-task.
+    async fn dry_run_of_type(r#type: &str, set_fields: &[&str]) -> Result<()> {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_issue_types(&server, "PROJ").await;
+        crate::test_support::mount_issue_place(&server, "PROJ-1", "Task").await;
+        crate::test_support::mount_issue_place(&server, "PROJ-2", "Sub-task").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes/4",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "startAt": 0, "maxResults": 100, "total": 1, "fields": [{
+                        "fieldId": "parent", "name": "Parent",
+                        "schema": {"type": "issuelink", "system": "parent"}
+                    }]
+                })),
+            )
+            .mount(&server)
+            .await;
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("issue.md");
         fs::write(&file_path, "Body\n").unwrap();
@@ -632,12 +661,60 @@ mod tests {
             file: Some(file_path.to_str().unwrap().to_string()),
             format: ContentFormat::Jfm,
             project: Some("PROJ".to_string()),
-            r#type: None,
+            r#type: Some(r#type.to_string()),
+            summary: Some("S".to_string()),
+            set_fields: set_fields.iter().map(ToString::to_string).collect(),
+            dry_run: true,
+        };
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = cmd.dispatch(move || Ok(client)).await;
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        result
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_refuses_a_type_or_parent_the_create_would_be_refused_for() {
+        // Issue #657.
+        dry_run_of_type("Task", &[]).await.unwrap();
+        dry_run_of_type("Sub-task", &["parent=PROJ-1"])
+            .await
+            .unwrap();
+        for (r#type, set_fields, wanted) in [
+            ("Subtask", &[][..], "Issue type \"Subtask\" not found"),
+            ("Sub-task", &[], "a new Sub-task needs a parent"),
+            (
+                "Sub-task",
+                &["parent=PROJ-2"],
+                "PROJ-2 is a sub-task (Sub-task), and a sub-task cannot be a parent",
+            ),
+            (
+                "Sub-task",
+                &["parent=https://example.atlassian.net/browse/PROJ-1"],
+                "`parent` takes an issue key, not a URL",
+            ),
+        ] {
+            let err = dry_run_of_type(r#type, set_fields).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(wanted), "{set_fields:?}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_without_custom_fields_works_without_credentials() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(&file_path, "Body\n").unwrap();
+        let cmd = CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            project: Some("PROJ".to_string()),
+            r#type: Some("Sub-task".to_string()),
             summary: Some("S".to_string()),
             set_fields: vec![],
             dry_run: true,
         };
-        cmd.dispatch(|| panic!("a dry run without custom fields reads nothing"))
+        cmd.dispatch(|| anyhow::bail!("no credentials configured"))
             .await
             .unwrap();
     }
@@ -2139,6 +2216,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        crate::test_support::mount_issue_types(&server, "PROJ").await;
         for dry_run in [true, false] {
             let client = mock_client(&server.uri());
             let (result, warnings) = crate::atlassian::warnings::collect(
@@ -2155,8 +2233,8 @@ mod tests {
                 "{warnings:?}"
             );
         }
-        // The dry run read nothing: the one request is the create.
-        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        // The dry run read the issue types; the other request is the create.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
     #[tokio::test]

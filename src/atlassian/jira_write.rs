@@ -35,9 +35,10 @@ use crate::atlassian::document::{
     CustomFieldSection, JfmDocument, JfmFrontmatter, JiraFrontmatter, NamedItem,
 };
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_hierarchy::{check_parent_text, TypeChange};
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_types::{
-    AssignableScope, EditMeta, FieldSelection, JiraIssue, JiraUserSearchResult,
+    AssignableScope, EditMeta, EditMetaField, FieldSelection, JiraIssue, JiraUserSearchResult,
 };
 use crate::atlassian::warnings;
 
@@ -591,6 +592,7 @@ async fn plan_parent(
         plan.overridden("parent");
         return Ok(());
     }
+    check_parent_text(requested)?;
     let editmeta = match editmeta {
         Some(meta) => meta,
         None => editmeta.insert(client.get_editmeta(key).await?),
@@ -631,7 +633,9 @@ async fn plan_parent(
 /// are checked here. A priority is one of the project's priorities (it can be
 /// set even when the edit screen does not list it); an issue type is one the
 /// edit screen allows, and when the screen has no issue type the change is
-/// reported and not sent. A value an explicit one overrides is not checked.
+/// reported and not sent. A change between a sub-task type and a standard one
+/// is refused ([`TypeChange`]). A value an explicit one overrides is not
+/// checked.
 async fn check_named_fields(
     client: &AtlassianClient,
     key: &str,
@@ -669,21 +673,56 @@ async fn check_named_fields(
                 plan.changes.remove("issuetype");
                 plan.decline(read_only_warning("issue_type"));
             }
-            // Nothing to check against.
-            Some(field) if field.allowed_values.is_empty() => {}
             Some(field) => {
-                let found = site_spelling(&requested, &field.allowed_values).ok_or_else(|| {
-                    anyhow!(
-                        "`issue_type: {requested}` is not an issue type {key} can be changed to; \
-                         use one of: {}",
-                        field.allowed_values.join(", ")
-                    )
-                })?;
-                plan.rename("issuetype", found);
+                // The edit screen may offer a sub-task the standard types,
+                // all of which Jira then refuses.
+                let change = match current.issue_type.as_deref() {
+                    Some(held) => TypeChange::read(client, &current.key, held).await?,
+                    None => None,
+                };
+                if let Some(change) = &change {
+                    change.check(&serde_json::json!(requested))?;
+                }
+                // With none listed there is nothing to check against.
+                if !field.allowed_values.is_empty() {
+                    let found = site_spelling(&requested, &field.allowed_values)
+                        .ok_or_else(|| unknown_type(key, &requested, field, change.as_ref()))?;
+                    plan.rename("issuetype", found);
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Why `requested` is not an issue type `key` can be changed to, offering
+/// those of `field`, the edit screen's issue type, that an edit can make it.
+fn unknown_type(
+    key: &str,
+    requested: &str,
+    field: &EditMetaField,
+    change: Option<&TypeChange>,
+) -> anyhow::Error {
+    let offered: Vec<&str> = field
+        .allowed_values
+        .iter()
+        .map(String::as_str)
+        .filter(|name| change.is_none_or(|change| change.keeps_kind(name)))
+        .collect();
+    let subtask = if change.is_some_and(TypeChange::is_subtask) {
+        ". It is a sub-task, which an edit cannot make a standard issue: convert it with `jira \
+         move` (MCP: `jira_move`)"
+    } else {
+        ""
+    };
+    let use_one = if offered.is_empty() {
+        String::new()
+    } else {
+        format!("; use one of: {}", offered.join(", "))
+    };
+    anyhow!(
+        "`issue_type: {requested}` is not an issue type {key} can be changed to{use_one}{subtask}"
+    )
 }
 
 /// The `{"name": …}` the plan sends for field `id` from the document, unless an
@@ -2808,6 +2847,8 @@ mod tests {
             [
                 "/rest/api/3/issue/PROJ-1/editmeta",
                 "/rest/api/3/priority/search",
+                // For the project's ID, and for its issue types.
+                "/rest/api/3/project/PROJ",
                 "/rest/api/3/project/PROJ"
             ]
         );
@@ -2870,11 +2911,99 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(editmeta))
             .mount(&server)
             .await;
+        crate::test_support::mount_project_types(&server, "PROJ").await;
         let doc = document("summary: Old summary\nissue_type: Bug\n", "Body\n");
         let plan = plan(&server, &doc).await.unwrap();
         assert_eq!(
             serde_json::to_value(&plan.fields).unwrap(),
             serde_json::json!({"issuetype": {"name": "Bug"}})
+        );
+    }
+
+    /// Plans `doc` against `PROJ-1` held as an issue of type `held`, in a
+    /// project whose types are those of `HIERARCHY_TYPES`.
+    async fn plan_as(server: &MockServer, held: &str, doc: &JiraDocument) -> Result<FieldPlan> {
+        crate::test_support::mount_project_types(server, "PROJ").await;
+        let mut current = issue();
+        current.issue_type = Some(held.to_string());
+        plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(doc, server),
+            &current,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_edit_between_a_subtask_and_a_standard_issue_is_refused() {
+        // Issue #654.
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        for (held, requested, command) in [
+            (
+                "Sub-task",
+                "task",
+                "jira move PROJ-1 --project PROJ --type Task`",
+            ),
+            (
+                "Task",
+                "Sub-task",
+                "jira move PROJ-1 --project PROJ --type Sub-task --parent <KEY>`",
+            ),
+        ] {
+            let doc = document(
+                &format!("summary: Old summary\nissue_type: {requested}\n"),
+                "Body\n",
+            );
+            let err = plan_as(&server, held, &doc).await.unwrap_err().to_string();
+            assert!(err.contains(command), "{held} to {requested}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_type_for_a_subtask_offers_only_what_an_edit_can_make_it() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document("summary: Old summary\nissue_type: Nonexistent\n", "Body\n");
+        // The screen offers Task, Bug and Story; the project says Task and
+        // Story are standard types, and nothing of Bug.
+        let err = plan_as(&server, "Sub-task", &doc)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "`issue_type: Nonexistent` is not an issue type PROJ-1 can be changed to; use one \
+             of: Bug. It is a sub-task, which an edit cannot make a standard issue: convert it \
+             with `jira move` (MCP: `jira_move`)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_subtask_offered_nothing_it_can_become_is_told_to_move() {
+        let server = MockServer::start().await;
+        let mut editmeta = editmeta_body();
+        editmeta["fields"]["issuetype"]["allowedValues"] =
+            serde_json::json!([{"name": "Task"}, {"name": "Story"}]);
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(editmeta))
+            .mount(&server)
+            .await;
+        let doc = document("summary: Old summary\nissue_type: Nonexistent\n", "Body\n");
+        let err = plan_as(&server, "Sub-task", &doc)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(
+                "`issue_type: Nonexistent` is not an issue type PROJ-1 can be changed to. It is \
+                 a sub-task"
+            ),
+            "{err}"
         );
     }
 
@@ -3840,6 +3969,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        crate::test_support::mount_project_types(&server, "PROJ").await;
         let doc = document(
             "summary: Old summary\nissue_type: story\ncustom_fields:\n  Points: 13\n",
             "Body\n",
@@ -4065,6 +4195,25 @@ mod tests {
             orphan.changes["parent"].to_string(),
             r#"parent: (none) -> "PROJ-38""#
         );
+    }
+
+    #[tokio::test]
+    async fn a_parent_url_is_refused_before_the_edit_screen_is_read() {
+        // Issue #654.
+        let server = MockServer::start().await;
+        let doc = document(
+            "summary: Old summary\nparent: https://example.atlassian.net/browse/PROJ-38\n",
+            "Body\n",
+        );
+        let err = plan_under_parent(&server, &doc, &BTreeMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("`parent` takes an issue key, not a URL"),
+            "{err}"
+        );
+        assert!(request_paths(&server).await.is_empty());
     }
 
     #[tokio::test]

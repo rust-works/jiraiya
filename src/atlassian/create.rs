@@ -25,6 +25,7 @@ use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, ConfluenceFrontmatter, CustomFieldSection,
     JfmFrontmatter, JiraCreateFrontmatter,
 };
+use crate::atlassian::jira_hierarchy::check_parent_text;
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_types::{AssignableScope, EditMeta, JiraCreatedIssue, JiraField};
 use crate::atlassian::jira_write::{
@@ -482,6 +483,17 @@ pub fn resolve_jira_create(
     let (sets_description, sets_summary, sets_parent) =
         (sets("description"), sets("summary"), sets("parent"));
     let parent = non_blank(fm.parent);
+    // Refused before anything is read, so a dry run without credentials
+    // refuses it too. An explicit parent replaces the document's.
+    if let Some(parent) = parent.as_deref().filter(|_| !sets_parent) {
+        check_parent_text(parent)?;
+    }
+    if let Some((_, serde_norway::Value::String(text))) = set_fields
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("parent"))
+    {
+        check_parent_text(text.trim())?;
+    }
     let site = DocumentSite {
         creates: Creates::Issue,
         instance: fm.instance.trim().to_string(),
@@ -1204,6 +1216,26 @@ mod tests {
     use super::*;
     use crate::atlassian::account_id::ACCOUNT_ID_FORMS;
     use crate::atlassian::jira_write::MATCH_RULE;
+
+    #[test]
+    fn a_parent_url_is_refused_before_anything_is_read() {
+        // Issue #657.
+        let url = "https://example.atlassian.net/browse/PROJ-1";
+        let doc = format!("---\nproject: PROJ\nsummary: S\nparent: {url}\n---\n");
+        let set = |value: &str| vec![("Parent".to_string(), value.into())];
+        for (document, set_fields) in [
+            (doc.as_str(), Vec::new()),
+            ("---\nproject: PROJ\nsummary: S\n---\n", set(url)),
+        ] {
+            let err = resolve_jira_create(document, None, None, None, set_fields).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("`parent` takes an issue key, not a URL ({url}): give PROJ-1")
+            );
+        }
+        // An explicit key replaces the document's URL.
+        resolve_jira_create(&doc, None, None, None, set("PROJ-2")).unwrap();
+    }
 
     const JIRA_DOC: &str =
         "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-123\nsummary: Title\n---\n\nBody\n";

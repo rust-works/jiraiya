@@ -48,11 +48,11 @@ use crate::atlassian::jira_types::{
     JiraDevRepository, JiraDevStatus, JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField,
     JiraEditMetaResponse, JiraExpandedChangelogIssue, JiraField, JiraFieldContextEntry,
     JiraFieldEntry, JiraFieldOption, JiraFieldOptionEntry, JiraIssue, JiraIssueCount,
-    JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse,
-    JiraIssueSubtasks, JiraIssueSubtasksResponse, JiraIssueType, JiraIssueTypeEntry,
-    JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListPage, JiraListValueEntry,
-    JiraListValuesPage, JiraOffsetPage, JiraOffsetSearchResponse, JiraPriority, JiraProject,
-    JiraProjectDetails, JiraProjectDetailsEntry, JiraProjectEntry, JiraProjectList,
+    JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse, JiraIssuePlace,
+    JiraIssuePlaceResponse, JiraIssueSubtasks, JiraIssueSubtasksResponse, JiraIssueType,
+    JiraIssueTypeEntry, JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListPage,
+    JiraListValueEntry, JiraListValuesPage, JiraOffsetPage, JiraOffsetSearchResponse, JiraPriority,
+    JiraProject, JiraProjectDetails, JiraProjectDetailsEntry, JiraProjectEntry, JiraProjectList,
     JiraProjectSearchResponse, JiraProjectStatusesEntry, JiraProjectVersion,
     JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink, JiraRemoteIssueLinkEntry,
     JiraRemoteIssueLinkIcon, JiraRemoteIssueLinkObject, JiraRemoteLinkCreateResponse,
@@ -18587,6 +18587,21 @@ impl AtlassianClient {
         )
         .await?;
         Ok(resp.id)
+    }
+
+    /// Reads where an issue stands in the hierarchy: its project, and its
+    /// issue type with whether it is a sub-task type and its level.
+    ///
+    /// `GET /rest/api/3/issue/{key}?fields=issuetype,project`.
+    pub async fn get_issue_place(&self, key: &str) -> Result<JiraIssuePlace> {
+        let url = format!("{}?fields=issuetype,project", self.issue_url(key)?);
+        let response = self.get_json(&url).await?;
+        let resp: JiraIssuePlaceResponse = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA issue type response",
+        )
+        .await?;
+        Ok(resp.into())
     }
 
     /// Reads an issue's summary and sub-tasks, so a delete can name what it
