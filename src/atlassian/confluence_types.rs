@@ -1737,7 +1737,9 @@ pub(crate) struct ConfluenceUpdateResponse {
 /// Made by [`ConfluenceApi::plan_publish_of`] or
 /// [`ConfluenceApi::plan_trash_restore_of`] and sent by
 /// [`ConfluenceApi::send_page_update`], so a dry run or a confirmation prompt
-/// can show what will be sent without reading the page twice.
+/// shows what will be sent. A command that asks plans it again after a yes, to
+/// check it against the content as it is then (see
+/// [`crate::atlassian::recheck`]).
 ///
 /// [`ConfluenceApi::plan_publish_of`]: crate::atlassian::confluence_api::ConfluenceApi::plan_publish_of
 /// [`ConfluenceApi::plan_trash_restore_of`]: crate::atlassian::confluence_api::ConfluenceApi::plan_trash_restore_of
