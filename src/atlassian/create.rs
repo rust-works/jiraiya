@@ -18,7 +18,8 @@ use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HIST
 use crate::atlassian::confluence_write::{check_frontmatter_keys, same_site};
 use crate::atlassian::custom_fields::{
     accepts_document_value, merge_set_field_overrides, on_create_screen, resolve_custom_fields,
-    user_without_account_id_warning, FieldClaims, FieldSource, UserWithoutAccountId,
+    resolve_section_field, user_without_account_id_warning, FieldClaims, FieldSource,
+    UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, ConfluenceFrontmatter, CustomFieldSection,
@@ -852,16 +853,21 @@ async fn plan_document_custom_fields(
             off_screen.push(section.name.clone());
             continue;
         }
+        // The field is found first: a section that an explicit value replaces
+        // is not converted, so its Markdown cannot fail the create.
+        let (id, _) = resolve_section_field(screen, section).map_err(on_create_screen)?;
+        if explicit.contains_key(&id) {
+            if !section.body.trim().is_empty() {
+                plan.overridden(create, &section.name);
+            }
+            continue;
+        }
         let one = std::slice::from_ref(section);
         for (id, payload) in
             resolve_custom_fields(&BTreeMap::new(), one, screen).map_err(on_create_screen)?
         {
-            if !explicit.contains_key(&id) {
-                claims.claim(screen, &id, FieldSource::Section(&section.name))?;
-                plan.add(create, &section.name, id, payload)?;
-            } else if !section.body.trim().is_empty() {
-                plan.overridden(create, &section.name);
-            }
+            claims.claim(screen, &id, FieldSource::Section(&section.name))?;
+            plan.add(create, &section.name, id, payload)?;
         }
     }
 
@@ -2478,6 +2484,65 @@ mod tests {
             let unchecked = create.unchecked();
             assert!(unchecked.warnings.is_empty(), "{flag}");
             assert!(unchecked.sections.is_empty(), "{flag}");
+        }
+    }
+
+    /// A create replacing a body section that could not be sent: invalid
+    /// nesting, or a tag for a field that does not take rich text (issue #600).
+    #[tokio::test]
+    async fn a_replaced_body_section_is_not_converted() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "customfield_30": {"name": "Criteria", "schema": {"type": "string",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textarea"}},
+                "customfield_31": {"name": "Points", "schema": {"type": "number"}},
+            }),
+        )
+        .await;
+        let invalid = ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
+        for (name, id, body, value, error) in [
+            (
+                "Criteria",
+                "customfield_30",
+                invalid,
+                "Mine",
+                "failed ADF nesting validation",
+            ),
+            (
+                "Points",
+                "customfield_31",
+                "Theirs",
+                "5",
+                "is not a rich-text field",
+            ),
+        ] {
+            let doc = format!(
+                "---\nproject: PROJ\nsummary: S\n---\n\nB\n\n---\n\
+                 <!-- field: {name} ({id}) -->\n\n{body}\n"
+            );
+            let kept = resolve_jira_create(&doc, None, None, None, Vec::new()).unwrap();
+            let err = plan_create_fields(&client(&server), &kept)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(error), "{err:#}");
+
+            for flag in [name, id] {
+                let create = resolve_jira_create(
+                    &doc,
+                    None,
+                    None,
+                    None,
+                    vec![(flag.to_string(), value.into())],
+                )
+                .unwrap();
+                let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+                assert!(plan.fields.contains_key(id), "{flag}");
+                assert_eq!(plan.warnings, replaced(&[name]), "{flag}");
+            }
         }
     }
 
