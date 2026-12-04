@@ -1279,18 +1279,18 @@ ADF v1.
 
 ### Supported Inline Nodes
 
-| ADF Type          | Markdown Equivalent                                  |
-|-------------------|------------------------------------------------------|
-| `text`            | Plain text (with marks applied)                      |
-| `hardBreak`       | `\` + newline                                        |
-| `emoji`           | `:name:{shortName=... id=... text=...}`              |
-| `status`          | `:status[text]{color=... style=... localId=...}`     |
-| `date`            | `:date[YYYY-MM-DD]{timestamp=EPOCHMS}`               |
-| `mention`         | `:mention[Name]{id=... userType=... accessLevel=...}`|
-| `inlineCard`      | `:card[url]{localId=...}`                            |
-| `placeholder`     | `:placeholder[text]{localId=...}`                    |
-| `mediaInline`     | `:media-inline[]{type=... id=... collection=...}`    |
-| `inlineExtension` | `:extension[text]{type=... key=... params=...}`      |
+| ADF Type          | Markdown Equivalent                                   |
+|-------------------|-------------------------------------------------------|
+| `text`            | Plain text (with marks applied)                       |
+| `hardBreak`       | `\` + newline (see [Hard breaks](#hard-breaks))       |
+| `emoji`           | `:name:{shortName=... id=... text=...}`               |
+| `status`          | `:status[text]{color=... style=... localId=...}`      |
+| `date`            | `:date[YYYY-MM-DD]{timestamp=EPOCHMS}`                |
+| `mention`         | `:mention[Name]{id=... userType=... accessLevel=...}` |
+| `inlineCard`      | `:card[url]{localId=...}`                             |
+| `placeholder`     | `:placeholder[text]{localId=...}`                     |
+| `mediaInline`     | `:media-inline[]{type=... id=... collection=...}`     |
+| `inlineExtension` | `:extension[text]{type=... key=... params=...}`       |
 
 ### Supported Marks
 
@@ -1472,6 +1472,47 @@ that what it writes reads back as it was, it also:
   stretch of formatting that changes every character or two, writes the text
   beside those that would not as [`:adf-unsupported[]`](#nodes-jfm-cannot-hold),
   which holds it exactly.
+
+### Hard breaks
+
+A `\` at the end of a line is a `hardBreak` when more of the same block follows
+it; two trailing spaces before a further line make one too. In a heading, list
+item or paragraph the lines after it are indented two spaces:
+
+```markdown
+Roses are red,\
+  violets are blue.
+```
+
+As in CommonMark, a `\` that ends a block is text, so a path such as `C:\` at
+the end of a paragraph, heading, list item or table cell is kept as written.
+
+A `hardBreak` that ends a block therefore needs something after it. ADF to JFM
+conversion writes a line holding the empty span `[]{underline}`, which adds
+nothing:
+
+```markdown
+This paragraph ends in a line break.\
+  []{underline}
+```
+
+A line holding only the two-space indent does the same, but an editor that
+trims trailing spaces removes it.
+
+Earlier versions wrote such a `hardBreak` as the `\` alone. Two of their forms
+differ from anything else, and are still read as a `hardBreak`, with a
+[warning](#conversion-warnings):
+
+- in a paragraph, heading or caption, the `\` followed by an empty line and
+  then by a second empty line, by a block attributes line such as
+  `{align=center}`, or by the end of the text or of the enclosing block; and
+- in a list, task or decision item, the `\` followed by a space and the item's
+  `{localId=…}` block.
+
+So to keep the backslash in one of these forms, write `\\`. Other text saved by
+an earlier version with a `hardBreak` at the end of a block, such as a list item
+without a `localId`, now reads as ending in a backslash: read the page or issue
+again rather than writing such a file.
 
 ### Links
 
@@ -2146,6 +2187,8 @@ look meant as formatting:
 - the address of an image inside a link, which keeps only its alt text;
 - a link on an inline node that cannot carry one, such as a mention;
 - a `:::tr` row with no cells, which Confluence refuses;
+- a `\` ending a block that is read as a `hardBreak` because it is in a form
+  earlier versions wrote (see [Hard breaks](#hard-breaks));
 - an attribute that a span or a pipe-table cell's `{…}` prefix does not read,
   such as the `color` of `[x]{underline color=#ff0000}` or the `foo` of
   `| {foo=1} x |`, or a second value of a key it reads once
@@ -2476,7 +2519,8 @@ comment system. JFM preserves these marks for round-trip fidelity:
 ```
 
 Each item is one `- <>` line holding inline content. The text after a hard break
-goes on the next line, indented two spaces. A `{...}` block that the item's text
+goes on the next line, indented two spaces (see [Hard breaks](#hard-breaks) for
+one that ends the item). A `{...}` block that the item's text
 ends with holds its `localId` and its `state`, which is `DECIDED` when absent.
 Braces that are text there are written `\{...}` when they could be taken for it.
 Any other line inside `:::decisions` is an error.
@@ -2765,15 +2809,16 @@ In text, including that of a link or a `:span`, what a backslash means depends
 on what follows it. (Link text that starts with a bare `http://` or `https://`
 is the exception: all of it is taken as written, backslashes included.)
 
-| After the backslash                  | Read as                                     |
-|--------------------------------------|---------------------------------------------|
-| ASCII punctuation                    | That character, as in CommonMark: `\*`      |
-| White space                          | That character: `**Note:\ **`               |
-| Punctuation or a symbol beyond ASCII | That character: `**注意\：**`                  |
-| `n`                                  | A line break inside the text node           |
-| `http://` or `https://`              | The URL as text, without the backslash      |
-| The end of a line or of the text     | A `hardBreak`                               |
-| Anything else, as a letter or digit  | The backslash is text: `C:\dir\file`, `\d+` |
+| After the backslash                  | Read as                                         |
+|--------------------------------------|-------------------------------------------------|
+| ASCII punctuation                    | That character, as in CommonMark: `\*`          |
+| White space                          | That character: `**Note:\ **`                   |
+| Punctuation or a symbol beyond ASCII | That character: `**注意\：**`                      |
+| `n`                                  | A line break inside the text node               |
+| `http://` or `https://`              | The URL as text, without the backslash          |
+| The end of a line within a block     | A `hardBreak` (see [Hard breaks](#hard-breaks)) |
+| The end of a block                   | The backslash is text: `C:\`                    |
+| Anything else, as a letter or digit  | The backslash is text: `C:\dir\file`, `\d+`     |
 
 As in CommonMark, a backslash before a letter or digit is therefore kept, except
 for the `n` and the URL above. So write the backslashes of a path such as
