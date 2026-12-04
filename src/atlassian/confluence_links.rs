@@ -486,7 +486,8 @@ pub fn file_media_single_warning(doc: &AdfDocument, write: LinkWrite) -> Option<
     Some(format!(
         "Confluence keeps a `mediaSingle` only for an image or a video, so {counted} holding \
          another file will not be stored as written: the file is shown as a card, with no \
-         {lost}; write such a file as a `mediaGroup`"
+         {lost}; write such a file as a `mediaGroup`, which keeps no link, so put any link in \
+         the text"
     ))
 }
 
@@ -515,7 +516,7 @@ pub fn media_group_link_warning(doc: &AdfDocument) -> Option<String> {
     Some(format!(
         "Confluence keeps no link on media in a `mediaGroup`, so the `link` mark of {counted} will \
          not be stored; put a link in the text instead, or put an image in a `mediaSingle`, which \
-         keeps its link (`![alt](){{type=file id=… link=…}}`)"
+         keeps its link (`link=` in the `{{…}}` after an image in JFM)"
     ))
 }
 
@@ -1854,7 +1855,7 @@ mod tests {
                 "Confluence keeps a `mediaSingle` only for an image or a video, so 2 \
                  `mediaSingle` nodes (the first with file ID \"f-1\") holding another file will \
                  not be stored as written: the file is shown as a card, with no {lost}; write \
-                 such a file as a `mediaGroup`"
+                 such a file as a `mediaGroup`, which keeps no link, so put any link in the text"
             )
         };
         for write in [LinkWrite::Create, LinkWrite::Update] {
@@ -1917,8 +1918,8 @@ mod tests {
             let expected = [format!(
                 "Confluence keeps no link on media in a `mediaGroup`, so the `link` mark of 1 \
                  `media` node (with file ID \"{id}\") will not be stored; put a link in the text \
-                 instead, or put an image in a `mediaSingle`, which keeps its link \
-                 (`![alt](){{type=file id=… link=…}}`)"
+                 instead, or put an image in a `mediaSingle`, which keeps its link (`link=` in \
+                 the `{{…}}` after an image in JFM)"
             )];
             for write in WRITES {
                 assert_eq!(body_warnings(&doc, write), expected, "{media} {write:?}");
