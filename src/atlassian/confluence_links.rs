@@ -1,5 +1,5 @@
-//! What Confluence changes in a body's links when it stores them, and what in
-//! a body's attributes it refuses.
+//! What Confluence changes in a body's links and table cells when it stores
+//! them, and what in a body's attributes it refuses.
 //!
 //! The ADF schema types a link's `href` as any string and gives it a `title`,
 //! and jiraiya sends both as written. Confluence keeps neither as sent:
@@ -11,11 +11,18 @@
 //!   request ([`LinkWrite`]): on a create it treats one like any relative
 //!   address, on an update it keeps one but drops U+FFFE and U+FFFF from it,
 //!   and in a comment it replaces one with the comment's own address
-//!   (rust-works/jiraiya#292).
+//!   (rust-works/jiraiya#292);
+//! - it replaces a relative `href` that names a space, page or blog post on
+//!   the site, if that exists, with its full address
+//!   (rust-works/jiraiya#503).
+//!
+//! It also drops the `border` and `backgroundColor` marks of a table cell or
+//! header cell, which [`cell_mark_warnings`] reports (rust-works/jiraiya#502).
 //!
 //! None of this is refused, because a page as Confluence stored it must still
-//! write back. Instead [`link_warnings`] says what will be lost, for page
-//! writes (through their plan), creates and comments.
+//! write back, and a body that loses a border is otherwise stored. Instead
+//! [`body_warnings`] says what will be lost or changed, for page writes
+//! (through their plan), creates and comments.
 //!
 //! `href_change` encodes what Confluence Cloud was observed to do with some
 //! 200 forms of `href` written to a test page and read back
@@ -24,10 +31,13 @@
 //! (rust-works/jiraiya#278), with some 400 bare fragments sent through every
 //! kind of request (rust-works/jiraiya#292), with some 330 schemes and every
 //! ASCII character right after a scheme or as the first of a host
-//! (rust-works/jiraiya#303), and with whitespace and control characters at
-//! either end of an address (rust-works/jiraiya#314). An `href` it does not
-//! recognise is taken to be kept, so a form it misses goes unreported rather
-//! than being reported wrongly.
+//! (rust-works/jiraiya#303), with whitespace and control characters at
+//! either end of an address (rust-works/jiraiya#314), and with some 150
+//! relative addresses of existing and missing content (rust-works/jiraiya#503).
+//! An `href` it does not recognise is taken to be kept, so a form it misses
+//! goes unreported rather than being reported wrongly. Whether the content a
+//! relative address names exists is not looked up, so that warning says what
+//! happens if it does.
 //!
 //! Examples of each form probed are rows of the tables in
 //! `confluence_link_tables`, and the unit tests check this module against
@@ -84,12 +94,36 @@ pub enum LinkWrite {
     Comment,
 }
 
+/// The warnings for what Confluence will drop or change in `doc` when it is
+/// sent with `write`: [`link_warnings`], then [`cell_mark_warnings`].
+pub fn body_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
+    let mut warnings = link_warnings(doc, write);
+    warnings.extend(cell_mark_warnings(doc));
+    warnings
+}
+
+/// The [`body_warnings`] for what will not be in the content as `doc` asks:
+/// all but those of a relative address Confluence stores as a full one, whose
+/// link still goes where it did.
+pub fn body_losses(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
+    let mut warnings = find_link_warnings(doc, write, false);
+    warnings.extend(cell_mark_warnings(doc));
+    warnings
+}
+
 /// The warnings for what Confluence will change in `doc`'s links when it is
 /// sent with `write`: one for link titles, if any link has one, then one for
 /// each link whose `href` it changes, in document order.
 pub fn link_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
+    find_link_warnings(doc, write, true)
+}
+
+/// [`link_warnings`], with those of relative addresses Confluence stores as
+/// full ones only if `site_addresses`.
+fn find_link_warnings(doc: &AdfDocument, write: LinkWrite, site_addresses: bool) -> Vec<String> {
     let mut found = Found {
         write,
+        site_addresses,
         titled: false,
         changed: Vec::new(),
     };
@@ -108,13 +142,108 @@ pub fn link_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
 
 /// Checks a body sent to Confluence with `write` without a write plan (a
 /// create or a comment): refuses one [`check_attributes`] refuses, then
-/// reports [`link_warnings`] through [`warnings::report`].
-pub fn check_links(doc: &AdfDocument, write: LinkWrite) -> Result<()> {
+/// reports [`body_warnings`] through [`warnings::report`].
+pub fn check_body(doc: &AdfDocument, write: LinkWrite) -> Result<()> {
     check_attributes(doc)?;
-    for warning in link_warnings(doc, write) {
+    for warning in body_warnings(doc, write) {
         warnings::report(warning);
     }
     Ok(())
+}
+
+/// A block mark Confluence drops from a table cell or header cell.
+struct DroppedCellMark {
+    /// The mark's type.
+    mark: &'static str,
+    /// What is lost, as the start of a warning.
+    lost: &'static str,
+    /// What to do instead.
+    advice: &'static str,
+}
+
+/// The marks Confluence drops from a table cell and a header cell, on every
+/// request, saying the write succeeded (rust-works/jiraiya#502). They are
+/// the only marks the shared ADF validator lets a cell carry, and Jira refuses
+/// a document holding either with an HTTP 400.
+const DROPPED_CELL_MARKS: [DroppedCellMark; 2] = [
+    DroppedCellMark {
+        mark: "border",
+        lost: "Confluence keeps no border on a table cell, so the `border` mark \
+               (`border-color`, `border-size`)",
+        advice: "; remove it",
+    },
+    DroppedCellMark {
+        mark: "backgroundColor",
+        lost: "Confluence keeps no `backgroundColor` mark on a table cell, so that mark",
+        advice: "; set the cell's `background` attribute instead (`bg=` in JFM)",
+    },
+];
+
+/// The warnings for the marks Confluence will drop from `doc`'s table cells
+/// ([`DROPPED_CELL_MARKS`]): one for each type of mark, saying how many cells
+/// carry it and quoting the first of them that has text.
+pub fn cell_mark_warnings(doc: &AdfDocument) -> Vec<String> {
+    DROPPED_CELL_MARKS
+        .iter()
+        .filter_map(|dropped| {
+            let mut cells = Vec::new();
+            marked_cells(&doc.content, dropped.mark, &mut cells);
+            if cells.is_empty() {
+                return None;
+            }
+            let count = match cells.len() {
+                1 => "1 table cell".to_string(),
+                n => format!("{n} table cells"),
+            };
+            let first = cells
+                .iter()
+                .map(|cell| cell_text(cell))
+                .find(|text| !text.is_empty())
+                .map(|text| {
+                    let which = if cells.len() == 1 { "" } else { "the first " };
+                    format!(" ({which}holding {text:?})")
+                })
+                .unwrap_or_default();
+            Some(format!(
+                "{} of {count}{first} will not be stored{}",
+                dropped.lost, dropped.advice
+            ))
+        })
+        .collect()
+}
+
+/// Adds to `found` each table cell and header cell in `nodes`, at any depth,
+/// that carries a mark of type `mark`, in document order.
+fn marked_cells<'a>(nodes: &'a [AdfNode], mark: &str, found: &mut Vec<&'a AdfNode>) {
+    for node in nodes {
+        if matches!(node.node_type.as_str(), "tableCell" | "tableHeader")
+            && node.marks.iter().flatten().any(|m| m.mark_type == mark)
+        {
+            found.push(node);
+        }
+        if let Some(content) = &node.content {
+            marked_cells(content, mark, found);
+        }
+    }
+}
+
+/// The start of the text of `cell`, trimmed, or nothing when it has none.
+fn cell_text(cell: &AdfNode) -> String {
+    fn collect(node: &AdfNode, out: &mut String) {
+        if let Some(text) = &node.text {
+            out.push_str(text);
+        }
+        for child in node.content.iter().flatten() {
+            collect(child, out);
+        }
+    }
+    let mut text = String::new();
+    collect(cell, &mut text);
+    let text = text.trim();
+    match text.char_indices().nth(CONTEXT_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
 }
 
 /// Refuses a body whose attributes Confluence refuses: one that
@@ -366,6 +495,20 @@ enum HrefChange {
     /// In a comment, it replaces a bare fragment with the comment's own
     /// address.
     CommentAddress,
+    /// It replaces a relative address with the full address of the content
+    /// it names, if that exists on the site.
+    SiteAddress(SiteTarget),
+}
+
+/// Content on the site that a relative address can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SiteTarget {
+    /// A space, by its key.
+    Space,
+    /// A page, by its ID.
+    Page,
+    /// A blog post, by its ID.
+    BlogPost,
 }
 
 /// What Confluence does to `href` in a body sent with `write`, or `None` when
@@ -394,6 +537,90 @@ fn href_change(href: &str, write: LinkWrite) -> Option<HrefChange> {
     known_reason(href)
         .or_else(|| unkept_character(href))
         .map(HrefChange::Hash)
+        .or_else(|| site_target(href).map(HrefChange::SiteAddress))
+}
+
+/// The content that a relative `href` Confluence otherwise keeps names, when
+/// it is in a form Confluence replaces with that content's full address if it
+/// exists on the site (rust-works/jiraiya#503), or `None`.
+///
+/// Whatever comes before the first `/spaces/` in the path makes no difference
+/// (`/wiki`, `wiki`, `..`, even `//example.com`), though an address must have
+/// a `/` there: `spaces/KEY` is kept. After it:
+///
+/// - a space is `KEY`, `KEY/` or `KEY/overview/` with no query or fragment, or
+///   `KEY/overview` with either no query and no fragment, an empty query and no
+///   fragment, or a query without a `/`;
+/// - a page is `ANY/pages/ID`, followed by anything, with no query or an
+///   empty one;
+/// - a blog post is `ANY/blog/ID` or `ANY/blog/Y/M/D/ID`, with no query or an
+///   empty one, and with a fragment only when a `/` follows the ID.
+///
+/// The space key of a page or blog post's address makes no difference, since
+/// Confluence writes the one it is in. The forms with a query or fragment
+/// that it keeps are rows of the `KEPT` link table.
+fn site_target(href: &str) -> Option<SiteTarget> {
+    if split_scheme(href).is_some() {
+        return None;
+    }
+    let (address, fragment) = match href.split_once('#') {
+        Some((address, fragment)) => (address, Some(fragment)),
+        None => (href, None),
+    };
+    let (path, query) = match address.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (address, None),
+    };
+    let (_, after) = path.split_once("/spaces/")?;
+    let no_query = query.is_none_or(str::is_empty);
+    // A `?` in a fragment keeps an address that goes on past the ID.
+    let plain_fragment = !fragment.is_some_and(|f| f.contains('?'));
+    match after.split('/').collect::<Vec<_>>().as_slice() {
+        [_, "pages", id, tail @ ..] => {
+            (is_content_id(id) && no_query && (tail.is_empty() || plain_fragment))
+                .then_some(SiteTarget::Page)
+        }
+        [_, "blog", rest @ ..] => {
+            let (id, tail) = match rest {
+                [year, month, day, id, tail @ ..]
+                    if [year, month, day].iter().all(|part| is_number(part)) =>
+                {
+                    (id, tail)
+                }
+                // Part of a date, not an ID and what follows it.
+                [first, second, ..] if is_number(first) && is_number(second) => return None,
+                [id, tail @ ..] => (id, tail),
+                [] => return None,
+            };
+            let kept_fragment = fragment.is_some() && tail.is_empty();
+            (is_content_id(id) && no_query && !kept_fragment && plain_fragment)
+                .then_some(SiteTarget::BlogPost)
+        }
+        [key, rest @ ..] if !key.is_empty() && !key.contains('%') => {
+            let bare = query.is_none() && fragment.is_none();
+            let named = match rest {
+                ["overview"] => match query {
+                    Some(query) if !query.is_empty() => !query.contains('/'),
+                    _ => fragment.is_none(),
+                },
+                ["overview", ""] => bare,
+                _ => bare && rest.iter().all(|part| part.is_empty()),
+            };
+            named.then_some(SiteTarget::Space)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `text` is a number: one or more ASCII digits.
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether `text` is an ID as Confluence reads one in an address: a number
+/// with no leading zero.
+fn is_content_id(text: &str) -> bool {
+    is_number(text) && !text.starts_with('0')
 }
 
 /// Whether Confluence trims `c` from a fragment: Java's
@@ -682,6 +909,8 @@ fn split_scheme(href: &str) -> Option<(&str, &str)> {
 struct Found {
     /// The request the document is sent with.
     write: LinkWrite,
+    /// Whether to warn of a relative address stored as a full one.
+    site_addresses: bool,
     /// Whether any link has a title.
     titled: bool,
     /// A warning for each link whose `href` Confluence changes.
@@ -721,6 +950,9 @@ impl Found {
     fn close(&mut self, run: Option<(&str, String)>) {
         let Some((href, text)) = run else { return };
         if let Some(change) = href_change(href, self.write) {
+            if !self.site_addresses && matches!(change, HrefChange::SiteAddress(_)) {
+                return;
+            }
             let text = if text.trim().is_empty() {
                 "a link".to_string()
             } else {
@@ -763,6 +995,24 @@ fn change_warning(change: &HrefChange, text: &str, href: &str) -> String {
              `/wiki/spaces/SPACE/pages/123{}` ({href:?})",
             href.escape_debug()
         ),
+        HrefChange::SiteAddress(target) => {
+            let (named, stored) = match target {
+                SiteTarget::Space => ("space", "without `/overview` or a query"),
+                SiteTarget::Page => (
+                    "page",
+                    "under the key of its own space, with nothing after the ID but a fragment",
+                ),
+                SiteTarget::BlogPost => (
+                    "blog post",
+                    "under its own space key and date, with nothing after the ID but a fragment",
+                ),
+            };
+            format!(
+                "Confluence will store the address of {text} as the full address of the \
+                 {named} it names, {stored}, if the site has that {named}, so it will not read \
+                 back as written ({href:?})"
+            )
+        }
     }
 }
 
@@ -784,7 +1034,9 @@ mod tests {
     use crate::atlassian::confluence_link_tables::Stored::{
         CommentAddress, Dropped, Hash, Kept, PageAddress,
     };
-    use crate::atlassian::confluence_link_tables::{Stored, FRAGMENTS, KEPT, REWRITTEN};
+    use crate::atlassian::confluence_link_tables::{
+        Stored, FRAGMENTS, KEPT, REWRITTEN, SITE_ADDRESSES,
+    };
     use crate::atlassian::convert::markdown_to_adf;
 
     /// The kinds of request, each of which Confluence Cloud was probed with.
@@ -852,6 +1104,151 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn relative_addresses_of_site_content_are_reported_on_every_request() {
+        for write in WRITES {
+            for href in SITE_ADDRESSES {
+                let change = href_change(href, write);
+                assert!(
+                    matches!(change, Some(HrefChange::SiteAddress(_))),
+                    "{write:?} {href:?}: {change:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_relative_address_names_a_space_a_page_or_a_blog_post() {
+        for (href, target) in [
+            ("/wiki/spaces/ENG/overview", Some(SiteTarget::Space)),
+            ("/wiki/spaces/~abc", Some(SiteTarget::Space)),
+            ("/wiki/spaces/ENG/pages/123/Title", Some(SiteTarget::Page)),
+            ("/wiki/spaces/ENG/blog/123", Some(SiteTarget::BlogPost)),
+            (
+                "/wiki/spaces/ENG/blog/2026/01/02/123",
+                Some(SiteTarget::BlogPost),
+            ),
+            // An absolute address goes unreported.
+            ("https://example.com/wiki/spaces/ENG/overview", None),
+            ("/wiki/spaces/", None),
+            ("/wiki/spaces//overview", None),
+            ("/wiki/spaces/ENG/pages/0", None),
+            ("/wiki/spaces/ENG/pages/x", None),
+            ("/wiki/spaces/ENG/blog/x", None),
+        ] {
+            assert_eq!(site_target(href), target, "{href:?}");
+        }
+    }
+
+    #[test]
+    fn a_site_address_warning_says_what_is_stored_if_the_content_exists() {
+        for (href, expected) in [
+            (
+                "/wiki/spaces/ENG/overview",
+                "Confluence will store the address of the link \"docs\" as the full address of \
+                 the space it names, without `/overview` or a query, if the site has that space, \
+                 so it will not read back as written (\"/wiki/spaces/ENG/overview\")",
+            ),
+            (
+                "/wiki/spaces/ENG/pages/123",
+                "Confluence will store the address of the link \"docs\" as the full address of \
+                 the page it names, under the key of its own space, with nothing after the ID \
+                 but a fragment, if the site has that page, so it will not read back as written \
+                 (\"/wiki/spaces/ENG/pages/123\")",
+            ),
+            (
+                "/wiki/spaces/ENG/blog/123",
+                "Confluence will store the address of the link \"docs\" as the full address of \
+                 the blog post it names, under its own space key and date, with nothing after \
+                 the ID but a fragment, if the site has that blog post, so it will not read back \
+                 as written (\"/wiki/spaces/ENG/blog/123\")",
+            ),
+        ] {
+            for write in WRITES {
+                assert_eq!(link_warnings(&linked(href), write), [expected], "{write:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_losses_of_a_body_leave_out_only_site_addresses() {
+        let doc = markdown_to_adf(
+            "[a](/wiki/spaces/ENG/overview) [b](javascript:x) [c](#d \"t\")\n\n\
+             ::::table\n:::tr\n:::td{border-size=2}\ncell\n:::\n:::\n::::\n",
+        )
+        .unwrap();
+        let all = body_warnings(&doc, LinkWrite::Update);
+        assert_eq!(all.len(), 4, "{all:?}");
+        assert!(all[0].contains("titles"), "{all:?}");
+        assert!(all[1].contains("the space it names"), "{all:?}");
+        assert!(all[2].contains("as `#`"), "{all:?}");
+        assert!(all[3].contains("no border on a table cell"), "{all:?}");
+        assert_eq!(
+            body_losses(&doc, LinkWrite::Update),
+            [all[0].clone(), all[2].clone(), all[3].clone()]
+        );
+    }
+
+    #[test]
+    fn a_table_cell_border_is_reported_as_dropped() {
+        let doc = markdown_to_adf(
+            "::::table\n:::tr\n:::th{border-color=#091e42}\n:::\n:::\n:::tr\n\
+             :::td{border-size=2}\nsecond **cell**\n:::\n:::\n::::\n",
+        )
+        .unwrap();
+        for write in WRITES {
+            assert_eq!(
+                body_warnings(&doc, write),
+                [
+                    "Confluence keeps no border on a table cell, so the `border` mark \
+                  (`border-color`, `border-size`) of 2 table cells (the first holding \
+                  \"second cell\") will not be stored; remove it"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn each_dropped_cell_mark_is_reported_apart_at_any_depth() {
+        let border =
+            serde_json::json!({"type": "border", "attrs": {"color": "#000000", "size": 1}});
+        let colour = serde_json::json!({"type": "backgroundColor", "attrs": {"color": "#ffeecc"}});
+        let long = "x".repeat(CONTEXT_CHARS + 1);
+        let table = |marks: serde_json::Value, text: &str| {
+            serde_json::json!({"type": "table", "content": [{"type": "tableRow", "content": [{
+                "type": "tableCell",
+                "marks": marks,
+                "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}],
+            }]}]})
+        };
+        let doc = doc_of(serde_json::json!([
+            {"type": "expand", "content": [table(serde_json::json!([border, colour]), &long)]},
+        ]));
+        let warnings = cell_mark_warnings(&doc);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let cut = format!(
+            "of 1 table cell (holding \"{}…\") will not be stored",
+            &long[1..]
+        );
+        assert!(warnings[0].contains("`border` mark"), "{warnings:?}");
+        assert!(warnings[0].contains(&cut), "{warnings:?}");
+        assert!(
+            warnings[1].starts_with("Confluence keeps no `backgroundColor` mark on a table cell"),
+            "{warnings:?}"
+        );
+        assert!(warnings[1].ends_with("(`bg=` in JFM)"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_border_on_an_image_and_a_cell_background_are_not_reported() {
+        let doc = markdown_to_adf(
+            "![a](){type=file id=abc collection=c border-size=2}\n\n\
+             ::::table\n:::tr\n:::td{bg=#ff0000}\ncell\n:::\n:::\n::::\n",
+        )
+        .unwrap();
+        assert_eq!(cell_mark_warnings(&doc), Vec::<String>::new());
     }
 
     #[test]
@@ -1234,18 +1631,18 @@ mod tests {
     }
 
     #[test]
-    fn check_links_reports_each_warning() {
+    fn check_body_reports_each_warning() {
         let doc = markdown_to_adf("[a](https://example.com \"t\") [b](tel:+1)").unwrap();
-        let (checked, reported) = warnings::collect_sync(|| check_links(&doc, LinkWrite::Update));
+        let (checked, reported) = warnings::collect_sync(|| check_body(&doc, LinkWrite::Update));
         checked.unwrap();
         assert_eq!(reported, link_warnings(&doc, LinkWrite::Update));
         assert_eq!(reported.len(), 2);
     }
 
     #[test]
-    fn check_links_refuses_before_reporting() {
+    fn check_body_refuses_before_reporting() {
         let doc = linked("tel:+1\u{1}");
-        let (checked, reported) = warnings::collect_sync(|| check_links(&doc, LinkWrite::Update));
+        let (checked, reported) = warnings::collect_sync(|| check_body(&doc, LinkWrite::Update));
         assert!(checked.is_err());
         assert!(reported.is_empty(), "{reported:?}");
     }
@@ -1507,7 +1904,7 @@ mod tests {
              since 1970: \"2026-01-15\", \" 1\", \"1.5\", \"99999999999999999999\". Write the \
              date as `:date[YYYY-MM-DD]`, or give its milliseconds as `{timestamp=…}`"
         );
-        let (checked, _) = warnings::collect_sync(|| check_links(&doc, LinkWrite::Update));
+        let (checked, _) = warnings::collect_sync(|| check_body(&doc, LinkWrite::Update));
         assert!(checked.is_err());
     }
 

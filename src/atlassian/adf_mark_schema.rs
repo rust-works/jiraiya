@@ -414,10 +414,10 @@ const MARK_ATTR_ENTRIES: &[MarkAttrEntry] = &[
     //
     // `href` is a plain string in `full.json` (`link_mark`), with no URI
     // format, and is checked as one. Confluence stores fragments
-    // (`#Top-heading`), relative references (`/wiki/spaces/ENG/overview`)
-    // and even hrefs with spaces (`https://example.com/a b`) as sent, and
-    // Jira stores any string, so an absolute-URL check rejects pages they
-    // return (issue #118). Card URLs keep `AttrType::Url`.
+    // (`#Top-heading`), relative references (`../up.html`) and even hrefs
+    // with spaces (`https://example.com/a b`) as sent, and Jira stores any
+    // string, so an absolute-URL check rejects pages they return (issue
+    // #118). Card URLs keep `AttrType::Url`.
     (
         "link",
         AttrSchema {

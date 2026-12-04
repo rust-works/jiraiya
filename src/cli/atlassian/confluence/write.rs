@@ -7,7 +7,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, WRITE_CLI};
-use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
+use crate::atlassian::confluence_links::{body_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
@@ -290,7 +290,7 @@ impl WriteCommand {
                 safe_eprintln!(
                     "warning: the {content_type} was not read ({err:#}); checking the input alone"
                 );
-                print_write_warnings(&link_warnings(&content.adf, LinkWrite::Update));
+                print_write_warnings(&body_warnings(&content.adf, LinkWrite::Update));
                 print_write_warnings(&media_warnings);
                 let title = content
                     .title()

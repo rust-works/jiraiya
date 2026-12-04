@@ -9,7 +9,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, TemplatePage};
-use crate::atlassian::confluence_links::{check_links, LinkWrite};
+use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_template::parse_variables;
@@ -238,7 +238,7 @@ impl CreateCommand {
         let adf: AdfDocument =
             serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
         let adf = ValidatedAdfDocument::try_new(adf)?;
-        check_links(&adf, LinkWrite::Create)?;
+        check_body(&adf, LinkWrite::Create)?;
 
         let space = self
             .space

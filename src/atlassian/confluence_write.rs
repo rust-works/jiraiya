@@ -19,7 +19,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::same_body;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::{ConfluenceApi, ContentTypeHint};
-use crate::atlassian::confluence_links::{check_attributes, link_warnings, LinkWrite};
+use crate::atlassian::confluence_links::{body_warnings, check_attributes, LinkWrite};
 use crate::atlassian::confluence_types::{
     check_page_title, ConfluenceContentType, PageStatus, HISTORICAL_STATUS,
 };
@@ -273,7 +273,7 @@ pub struct PageWritePlan {
     /// Those of [`Self::warnings`] that decline something the document asks
     /// for, rather than inform. `confluence edit` keeps its document when
     /// there are any (issue rust-works/jiraiya#616). What Confluence will
-    /// change in a link is for [`link_warnings`] to say.
+    /// change in a link or a table cell is for [`body_warnings`] to say.
     pub not_applied: Vec<String>,
 
     /// Whether the write would leave the title and body as they are, so that
@@ -433,7 +433,7 @@ pub fn plan_page_write(
         unchanged: false,
     };
     plan.warnings
-        .extend(link_warnings(&content.adf, LinkWrite::Update));
+        .extend(body_warnings(&content.adf, LinkWrite::Update));
     let Some(frontmatter) = &content.frontmatter else {
         plan.unchanged = unchanged(&plan, content, current);
         return Ok(plan);
@@ -817,6 +817,29 @@ mod tests {
         plan(&content(from, to), OnMismatch::Refuse(Some("pass --x")))
             .unwrap_err()
             .to_string()
+    }
+
+    #[test]
+    fn a_cell_border_and_a_relative_site_address_are_reported() {
+        // Issues #502 and #503: Confluence drops the one and rewrites the
+        // other, and the write said nothing.
+        let written = content(
+            "Body",
+            "[a](/wiki/spaces/ENG/overview)\n\n\
+             ::::table\n:::tr\n:::td{border-size=2}\ncell\n:::\n:::\n::::\n",
+        );
+        let plan = plan(&written, OnMismatch::Refuse(None)).unwrap();
+        assert_eq!(plan.warnings.len(), 2, "{:?}", plan.warnings);
+        assert!(
+            plan.warnings[0].contains("full address of the space"),
+            "{:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings[1].contains("no border on a table cell"),
+            "{:?}",
+            plan.warnings
+        );
     }
 
     #[test]

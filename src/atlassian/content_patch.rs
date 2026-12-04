@@ -13,7 +13,7 @@ use crate::atlassian::adf_compare;
 use crate::atlassian::adf_patch::{apply_patch, jfm_diff, PatchEdit};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
-use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
+use crate::atlassian::confluence_links::{body_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::PageStatus;
@@ -196,7 +196,7 @@ pub async fn plan_patch(
                     content: content.clone(),
                     ..AdfDocument::new()
                 };
-                warnings.extend(link_warnings(&inserted, LinkWrite::Update));
+                warnings.extend(body_warnings(&inserted, LinkWrite::Update));
             }
             warnings.extend(check_write_anchors(api, &id, current, &body, checks.on_detach).await?);
             warnings.extend(check_write_draft(api, &id, current, checks.on_editor_draft).await?);
@@ -848,7 +848,7 @@ mod tests {
             content: inserted.clone(),
             ..AdfDocument::new()
         };
-        assert_eq!(link_warnings(&doc, LinkWrite::Update).len(), 1);
+        assert_eq!(body_warnings(&doc, LinkWrite::Update).len(), 1);
         let mut page_body = body();
         page_body["content"][2] = serde_json::to_value(&inserted[0]).unwrap();
         let server = mock_page_with(3, "current", &page_body).await;
