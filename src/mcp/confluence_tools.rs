@@ -3499,6 +3499,8 @@ impl JiraiyaServer {
                        `UNKNOWN_ATTACHMENT`, a broken reference. \
                        Supply the body as `content` (inline) OR `content_path` (a filesystem \
                        path the server reads) — not both. \
+                       A blank body (no content, or only empty \
+                       paragraphs and whitespace) is refused before anything is sent. \
                        For inline (anchored) comments, use \
                        `confluence_comment_add_inline`. Returns YAML with the content's `id` \
                        and the new comment's `comment_id`. Mirrors \
@@ -3544,6 +3546,8 @@ impl JiraiyaServer {
                        to any text, use `confluence_comment_add` instead. \
                        Supply the body as `content` (inline) OR `content_path` (a filesystem \
                        path the server reads) — not both. \
+                       A blank body (no content, or only empty \
+                       paragraphs and whitespace) is refused before anything is sent. \
                        `anchor_text` must match the on-page text \
                        exactly; if it appears multiple times, pass `match_index` \
                        (1-based) to pick which occurrence. Errors if the anchor \
@@ -3593,7 +3597,9 @@ impl JiraiyaServer {
                        `confluence_comment_list`). `kind` must be \"footer\" or \"inline\"; a \
                        comment of the other kind is refused. The \
                        new body replaces the current text; supply it as `content` (inline) OR \
-                       `content_path` (a filesystem path the server reads) — not both. Pass \
+                       `content_path` (a filesystem path the server reads) — not both. A blank \
+                       body (no content, or only empty paragraphs and whitespace) is refused \
+                       before anything is sent. Pass \
                        the comment's `version` as `expected_version` to fail instead of \
                        overwriting a change made since you read it. A body holding media \
                        whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as \
@@ -3733,7 +3739,9 @@ impl JiraiyaServer {
                        be \"footer\" or \"inline\", the kind of the comment replied to; a wrong \
                        `kind` is refused before anything is posted. Supply the body as \
                        `content` (inline) OR `content_path` (a filesystem path the server \
-                       reads) — not both. A footer reply to a reply nests under it; an inline \
+                       reads) — not both. A blank body (no content, or only empty \
+                       paragraphs and whitespace) is refused before anything is sent. \
+                       A footer reply to a reply nests under it; an inline \
                        reply to a reply joins the thread's first comment. A reply to a resolved \
                        inline thread leaves it resolved. Media whose attachment Confluence cannot find \
                        (`id=UNKNOWN_MEDIA_ID`) is refused unless `unlink_media: true`. \
