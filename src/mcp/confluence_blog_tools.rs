@@ -1997,10 +1997,7 @@ mod tests {
             preview.contains("path: /wiki/rest/api/content/777/version"),
             "{preview}"
         );
-        assert!(
-            preview.ends_with("restored_title: \"Kickoff\"\n"),
-            "{preview}"
-        );
+        assert!(preview.ends_with("restored_title: Kickoff\n"), "{preview}");
         assert!(changes(&server).await.is_empty());
 
         let mut params = restore(Some(1), false);
