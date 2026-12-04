@@ -14,6 +14,9 @@
 //!   lacks its status, and loses its components, fix versions, affected
 //!   versions and the values of fields that project does not have. Labels, due
 //!   date and priority are kept.
+//! - An issue converted to a subtask type in another project is refused when
+//!   one of its sub-tasks is in a status the workflow there lacks, even with a
+//!   status mapping of it. Moving it there first, then converting it, works.
 //! - When that project requires a field a sub-task leaves empty, Jira refuses
 //!   the whole move, and field mappings do not reach sub-tasks.
 //!
@@ -119,6 +122,7 @@ struct SubtaskFieldsRaw {
 /// A sub-task of a selected issue.
 struct Subtask {
     key: String,
+    parent: String,
     status: Option<StatusRaw>,
     /// Whether its parent leaves its project, taking it along.
     changes_project: bool,
@@ -149,6 +153,15 @@ impl Named {
     }
 }
 
+/// `its parent`, `their parent` or `their parents`, as `subtasks` have them.
+fn parents_of(subtasks: &[&Subtask]) -> &'static str {
+    match subtasks {
+        [_] => "its parent",
+        [first, rest @ ..] if rest.iter().all(|s| s.parent == first.parent) => "their parent",
+        _ => "their parents",
+    }
+}
+
 /// Reads the sub-tasks of the issues `selected` (keys or IDs) and works out
 /// what a move to `to` does to them. Nothing more is read when there are
 /// none, or when they stay in their project.
@@ -171,7 +184,7 @@ pub async fn plan_move_subtasks(
     let above_tasks = !converting && to.issue_type.hierarchy_level.is_some_and(|l| l > 0);
     let all: Vec<String> = subtasks.iter().map(|s| s.key.clone()).collect();
     let changing: Vec<&Subtask> = subtasks.iter().filter(|s| s.changes_project).collect();
-    let changing_keys: Vec<String> = changing.iter().map(|s| s.key.clone()).collect();
+    let changing_keys = keys_of(&changing);
 
     let mut notes = Vec::new();
     if let (true, Some(parent)) = (converting, to.parent) {
@@ -191,18 +204,14 @@ pub async fn plan_move_subtasks(
             named.pick("it", "them")
         ));
     } else {
-        let staying: Vec<String> = subtasks
-            .iter()
-            .filter(|s| !s.changes_project)
-            .map(|s| s.key.clone())
-            .collect();
+        let staying: Vec<&Subtask> = subtasks.iter().filter(|s| !s.changes_project).collect();
         if !staying.is_empty() {
-            let named = Named::new(&staying);
+            let named = Named::new(&keys_of(&staying));
             notes.push(format!(
                 "{} {} under {}.",
                 named.text,
                 named.pick("stays", "stay"),
-                named.pick("its parent", "their parents")
+                parents_of(&staying)
             ));
         }
         if !changing.is_empty() {
@@ -212,7 +221,7 @@ pub async fn plan_move_subtasks(
                 named.text,
                 named.pick("moves", "move"),
                 to.project,
-                named.pick("its parent", "their parents")
+                parents_of(&changing)
             ));
         }
     }
@@ -229,6 +238,11 @@ pub async fn plan_move_subtasks(
         moved,
         notes,
     })
+}
+
+/// The keys of `subtasks`.
+fn keys_of(subtasks: &[&Subtask]) -> Vec<String> {
+    subtasks.iter().map(|s| s.key.clone()).collect()
 }
 
 /// The sub-tasks of `selected` that are not selected themselves, each marked
@@ -274,6 +288,7 @@ async fn read_subtasks(
                 .filter(|s| !named.contains(&s.key.to_ascii_uppercase()) && !named.contains(&s.id))
                 .map(|s| Subtask {
                     key: s.key,
+                    parent: issue.key.clone(),
                     status: s.fields.status,
                     changes_project,
                 }),
@@ -300,7 +315,7 @@ async fn project_change_notes(
     changing: &[&Subtask],
     to: &MoveDestination<'_>,
 ) -> Result<Vec<String>> {
-    let keys: Vec<String> = changing.iter().map(|s| s.key.clone()).collect();
+    let keys = keys_of(changing);
     let named = Named::new(&keys);
     let project = to.project;
     let types: Vec<&ProjectIssueType> = to.types.iter().filter(|t| t.subtask).collect();
@@ -377,7 +392,7 @@ async fn project_change_notes(
         } else {
             String::new()
         };
-        if let Some(note) = status_note(changing, &workflows, issue_type, project) {
+        if let Some(note) = status_note(changing, &workflows, issue_type, to) {
             notes.push(format!("{prefix}{note}"));
         }
         if let Some(note) = required_note(&values, required, issue_type, project) {
@@ -394,8 +409,9 @@ fn status_note(
     changing: &[&Subtask],
     workflows: &[JiraIssueTypeStatuses],
     issue_type: &ProjectIssueType,
-    project: &str,
+    to: &MoveDestination<'_>,
 ) -> Option<String> {
+    let project = to.project;
     let workflow = workflows
         .iter()
         .find(|w| w.issue_type_id == issue_type.id)?;
@@ -414,8 +430,7 @@ fn status_note(
         }
     }
     if lacking.is_empty() {
-        let keys: Vec<String> = changing.iter().map(|s| s.key.clone()).collect();
-        let named = Named::new(&keys);
+        let named = Named::new(&keys_of(changing));
         return Some(format!(
             "{} {}.",
             named.text,
@@ -428,10 +443,19 @@ fn status_note(
         .collect::<Vec<_>>()
         .join(", ");
     let count: usize = lacking.iter().map(|(.., keys)| keys.len()).sum();
+    let lacks = format!(
+        "The \"{}\" workflow of {project} lacks {listed}",
+        issue_type.name
+    );
+    if to.issue_type.subtask {
+        return Some(format!(
+            "{lacks}. Expect Jira to refuse the whole move: converting to a subtask type in \
+             another project, it takes no sub-task in such a status, and a status mapping does not \
+             help. Move to {project} as another type first, then convert there."
+        ));
+    }
     Some(format!(
-        "The \"{}\" workflow of {project} lacks {listed}: {} to its initial status, whatever the \
-         status mappings say.",
-        issue_type.name,
+        "{lacks}: {} to its initial status, whatever the status mappings say.",
         if count == 1 {
             "that sub-task goes"
         } else {
@@ -919,10 +943,12 @@ pub(crate) mod tests {
     async fn a_conversion_in_another_project_says_both() {
         let server = MockServer::start().await;
         mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Review")])]).await;
-        // No workflow is listed for the type, so nothing is said of statuses.
         Mock::given(method("GET"))
             .and(path("/rest/api/3/project/DEST/statuses"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id": "5", "name": "Sub-task", "subtask": true,
+                 "statuses": [{"id": "4", "name": "Done"}]},
+            ])))
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -959,6 +985,10 @@ pub(crate) mod tests {
                 "Sub-task P-2 moves under DEST-9 as well, since a sub-task cannot have sub-tasks \
                  of its own.",
                 "In DEST, P-2 gets a new key and the type \"Sub-task\".",
+                "The \"Sub-task\" workflow of DEST lacks \"Review\" (P-2). Expect Jira to \
+                 refuse the whole move: converting to a subtask type in another project, it \
+                 takes no sub-task in such a status, and a status mapping does not help. Move \
+                 to DEST as another type first, then convert there.",
                 "Expect Jira to clear the values of sub-task fields that DEST does not have.",
             ]
         );
@@ -985,6 +1015,8 @@ pub(crate) mod tests {
     async fn a_selected_subtask_moves_as_selected() {
         let server = MockServer::start().await;
         // P-2 is selected by key in another case, P-3 by its ID.
+        let mut third = parent("P-3", "P", &[]);
+        third["id"] = json!("9P-3");
         mount_parents(
             &server,
             vec![
@@ -994,7 +1026,7 @@ pub(crate) mod tests {
                     &[("P-2", "3", "Review"), ("P-3", "3", "Review")],
                 ),
                 parent("P-2", "P", &[]),
-                parent("P-3", "P", &[]),
+                third,
             ],
         )
         .await;
