@@ -1128,8 +1128,16 @@ These behave as the CLI does:
   or whitespace such as a tab), or longer than the 255 characters Confluence
   allows (it counts a character outside the Basic Multilingual Plane, such as
   an emoji, as two), and names every such label.
-- `confluence_label_remove` tries every label. If any cannot be removed, the
-  error says which were removed and which were not.
+- `confluence_label_remove` reads the content's labels first and removes only
+  the names that are on it, ignoring case, as `confluence label remove` does
+  without `--force`. It returns the names removed as `labels` and the others as
+  `not_present` (an empty list is left out), and succeeds, sending nothing, when
+  none of them is there. It tries every label that is there; if any cannot be
+  removed, the error says which were removed and which were not.
+- `confluence_restriction_revoke` reads whether the restriction is in place
+  first. When it is not, nothing is sent, and the result adds `changed: false`
+  and a `message` to `status: ok`. A user is not looked up, so an account ID
+  that names nobody is answered the same way.
 - `confluence_copy` returns the title of the new page. Confluence renames a
   copy whose title is taken, and `requested_title` then gives the one asked for.
   It takes `parent_id` (a page or folder) or `space_key` (the top of a space).
@@ -1238,21 +1246,18 @@ body:
 
 `confluence_attachment_delete` and `confluence_label_remove` can send more than
 one request, so their dry runs return a list of `requests`. The former fails
-for an attachment already in the trash unless `purge` is set. The latter sends
-one request for every name given, and its `outcome` says which of them are on
-the content.
+for an attachment already in the trash unless `purge` is set. The latter lists
+one request for each name that is on the content, and its `outcome` names the
+others.
 
 On Server and Data Center, the paths in the dry runs of Confluence deletes and
 removals include any context path the instance URL has.
 
 When there is nothing to remove, the dry runs of `jira_label_remove` (the issue
-has none of the labels) and `confluence_watcher_remove` (no such watch) return
-`changed: false` with an `outcome` that says so instead of a request.
-Confluence answers the removal of a label or a restriction that is not there
-with an error, so the dry run of `confluence_restriction_revoke` fails for a
-restriction that is not in place, and that of `confluence_label_remove` fails
-when the content has none of the labels. When it has only some, the `outcome`
-says that the call would remove those and report a failure for the rest.
+has none of the labels), `confluence_label_remove` (nor has the content),
+`confluence_restriction_revoke` (the restriction is not in place) and
+`confluence_watcher_remove` (no such watch) return `changed: false` with an
+`outcome` that says so instead of a request.
 
 The dry runs of `jira_link_remove` and `jira_link_remote_delete` read the link
 and add an `outcome` that names it
