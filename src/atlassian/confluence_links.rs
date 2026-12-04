@@ -27,6 +27,9 @@
 //! replaces an `external` inline node with a macro
 //! ([`external_inline_media_warning`]), and stores a `mediaSingle` of a file
 //! that is not an image or video as a file card ([`file_media_single_warning`]).
+//! It drops the `link` of media in a `mediaGroup`, which
+//! [`media_group_link_warning`] reports (rust-works/jiraiya#738), so nothing is
+//! said of what it would do to such a link.
 //!
 //! None of this is refused, because a page as Confluence stored it must still
 //! write back, and a body that is changed so is otherwise stored. Instead
@@ -109,7 +112,8 @@ pub enum LinkWrite {
 ///
 /// These are [`link_warnings`], then [`cell_mark_warnings`],
 /// [`inline_file_border_warning`], [`moved_inline_file_warning`],
-/// [`external_inline_media_warning`] and [`file_media_single_warning`].
+/// [`external_inline_media_warning`], [`file_media_single_warning`] and
+/// [`media_group_link_warning`].
 pub fn body_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     let mut warnings = link_warnings(doc, write);
     warnings.extend(cell_and_media_warnings(doc, write));
@@ -135,12 +139,14 @@ fn cell_and_media_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     warnings.extend(moved_inline_file_warning(doc, write));
     warnings.extend(external_inline_media_warning(doc));
     warnings.extend(file_media_single_warning(doc, write));
+    warnings.extend(media_group_link_warning(doc));
     warnings
 }
 
 /// The warnings for what Confluence will change in `doc`'s links when it is
 /// sent with `write`: one for link titles, if any link has one, then one for
-/// each link whose `href` it changes, in document order.
+/// each link whose `href` it changes, in document order. A link it drops whole,
+/// from media in a `mediaGroup`, is left to [`media_group_link_warning`].
 pub fn link_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     find_link_warnings(doc, write, true)
 }
@@ -154,7 +160,7 @@ fn find_link_warnings(doc: &AdfDocument, write: LinkWrite, site_addresses: bool)
         titled: false,
         changed: Vec::new(),
     };
-    found.visit(&doc.content);
+    found.visit(&doc.content, "doc");
     let mut warnings = Vec::new();
     if found.titled {
         warnings.push(LINK_TITLE_WARNING.to_string());
@@ -446,9 +452,12 @@ pub fn external_inline_media_warning(doc: &AdfDocument) -> Option<String> {
 /// other file it stores as a file card, saying the write succeeded: a
 /// `mediaGroup`, without its layout, width or caption, or, on a page whose
 /// node has a link, a `mediaInline` with that link and no border; a comment
-/// drops the link (rust-works/jiraiya#724). Only a `__fileMimeType`, which Confluence adds to
-/// the ADF of media it returns and JFM does not carry, says what a file is, so
-/// one without it is not reported.
+/// drops the link (rust-works/jiraiya#724). Only a `__fileMimeType`, which
+/// Confluence adds to the ADF of some of the media it returns and JFM does not
+/// carry, says what a file is, so one without it is not reported. The file is
+/// not looked up: that would list the attachments of each content a
+/// `collection` names, on nearly every write that shows an uploaded image, for
+/// a node that is still stored, as a card (rust-works/jiraiya#738).
 pub fn file_media_single_warning(doc: &AdfDocument, write: LinkWrite) -> Option<String> {
     fn is_other_file(media: &AdfNode) -> bool {
         media.node_type == "media"
@@ -479,6 +488,40 @@ pub fn file_media_single_warning(doc: &AdfDocument, write: LinkWrite) -> Option<
          another file will not be stored as written: the file is shown as a card, with no \
          {lost}; write such a file as a `mediaGroup`"
     ))
+}
+
+/// The warning for the `link` marks Confluence will drop from the media of
+/// `doc`'s `mediaGroup` nodes, saying how many carry one and giving the file ID
+/// of the first.
+///
+/// Confluence drops each on every request, page, blog post and comment, of an
+/// image, any other file and external media alike, saying the write succeeded
+/// (rust-works/jiraiya#738). It keeps the media's `border`, and the link of an
+/// image in a `mediaSingle`.
+pub fn media_group_link_warning(doc: &AdfDocument) -> Option<String> {
+    fn collect<'a>(nodes: &'a [AdfNode], parent: &str, found: &mut Vec<&'a AdfNode>) {
+        for node in nodes {
+            if is_grouped_media(parent, node) && has_mark(node, "link") {
+                found.push(node);
+            }
+            if let Some(content) = &node.content {
+                collect(content, &node.node_type, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    collect(&doc.content, "doc", &mut found);
+    let counted = counted(&found, "`media` node", "file ID", "id")?;
+    Some(format!(
+        "Confluence keeps no link on media in a `mediaGroup`, so the `link` mark of {counted} will \
+         not be stored; put a link in the text instead, or put an image in a `mediaSingle`, which \
+         keeps its link (`![alt](){{type=file id=… link=…}}`)"
+    ))
+}
+
+/// Whether `node`, held by a node of type `parent`, is media in a `mediaGroup`.
+fn is_grouped_media(parent: &str, node: &AdfNode) -> bool {
+    parent == "mediaGroup" && node.node_type == "media"
 }
 
 /// The string attribute `name` of the media node `node`.
@@ -1170,12 +1213,18 @@ struct Found {
 }
 
 impl Found {
-    /// Walks `nodes` and everything under them. Neighbouring nodes that carry
-    /// the same link, such as `[**a** b](x)`, are one link.
-    fn visit(&mut self, nodes: &[AdfNode]) {
+    /// Walks `nodes`, held by a node of type `parent`, and everything under
+    /// them. Neighbouring nodes that carry the same link, such as
+    /// `[**a** b](x)`, are one link. The link of media in a `mediaGroup`,
+    /// which is not stored at all ([`media_group_link_warning`]), is skipped.
+    fn visit(&mut self, nodes: &[AdfNode], parent: &str) {
         let mut run: Option<(&str, String)> = None;
         for node in nodes {
-            let link = node.marks.iter().flatten().find(|m| m.mark_type == "link");
+            let link = node
+                .marks
+                .iter()
+                .flatten()
+                .find(|m| m.mark_type == "link" && !is_grouped_media(parent, node));
             if let Some(mark) = link {
                 self.titled |= mark_attr(mark, "title").is_some_and(|t| !t.is_null());
             }
@@ -1192,7 +1241,7 @@ impl Found {
                 }
             }
             if let Some(children) = &node.content {
-                self.visit(children);
+                self.visit(children, &node.node_type);
             }
         }
         self.close(run);
@@ -1842,6 +1891,121 @@ mod tests {
         let group = doc_of(serde_json::json!([{"type": "mediaGroup", "content": [
             {"type": "media", "attrs": file("text/plain")}]}]));
         assert_eq!(file_media_single_warning(&group, LinkWrite::Update), None);
+    }
+
+    /// A `media` node of `attrs` with a link to `href`.
+    fn linked_media(attrs: &serde_json::Value, href: &str) -> serde_json::Value {
+        serde_json::json!({"type": "media", "attrs": attrs,
+            "marks": [{"type": "link", "attrs": {"href": href}}]})
+    }
+
+    fn group_of(media: &[serde_json::Value]) -> serde_json::Value {
+        serde_json::json!({"type": "mediaGroup", "content": media})
+    }
+
+    #[test]
+    fn a_link_on_media_in_a_group_is_reported_as_dropped_on_every_request() {
+        let image = serde_json::json!({"type": "file", "id": "f-1", "collection": "c",
+            "__fileMimeType": "image/png"});
+        let text = serde_json::json!({"type": "file", "id": "f-2", "collection": "c"});
+        for media in [&image, &text] {
+            let doc = doc_of(serde_json::json!([group_of(&[linked_media(
+                media,
+                "https://example.com"
+            )])]));
+            let id = media["id"].as_str().unwrap();
+            let expected = [format!(
+                "Confluence keeps no link on media in a `mediaGroup`, so the `link` mark of 1 \
+                 `media` node (with file ID \"{id}\") will not be stored; put a link in the text \
+                 instead, or put an image in a `mediaSingle`, which keeps its link \
+                 (`![alt](){{type=file id=… link=…}}`)"
+            )];
+            for write in WRITES {
+                assert_eq!(body_warnings(&doc, write), expected, "{media} {write:?}");
+                assert_eq!(body_losses(&doc, write), expected, "{media} {write:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn linked_media_in_groups_are_counted_at_any_depth() {
+        let external = serde_json::json!({"type": "external", "url": "https://example.com/a.png"});
+        let file = |id: &str| serde_json::json!({"type": "file", "id": id, "collection": "c"});
+        let doc = doc_of(serde_json::json!([
+            {"type": "expand", "content": [group_of(&[
+                linked_media(&file("f-1"), "https://example.com/1"),
+                serde_json::json!({"type": "media", "attrs": file("unlinked")}),
+            ])]},
+            {"type": "table", "content": [{"type": "tableRow", "content": [{"type": "tableCell",
+                "content": [group_of(&[linked_media(&external, "https://example.com/2")])]}]}]},
+        ]));
+        let warning = media_group_link_warning(&doc).unwrap();
+        assert!(
+            warning.contains("the `link` mark of 2 `media` nodes (the first with file ID \"f-1\")"),
+            "{warning}"
+        );
+        // External media has no file ID to give.
+        let unnamed = doc_of(serde_json::json!([group_of(&[linked_media(
+            &external,
+            "https://example.com"
+        )])]));
+        let warning = media_group_link_warning(&unnamed).unwrap();
+        assert!(warning.contains("of 1 `media` node will not"), "{warning}");
+    }
+
+    #[test]
+    fn nothing_is_said_of_the_address_or_title_of_a_dropped_media_link() {
+        let media = serde_json::json!({"type": "media",
+            "attrs": {"type": "file", "id": "f-1", "collection": "c"},
+            "marks": [{"type": "link",
+                "attrs": {"href": "/wiki/spaces/SPACE", "title": "t"}}]});
+        let grouped = doc_of(serde_json::json!([group_of(std::slice::from_ref(&media))]));
+        let single = doc_of(serde_json::json!([
+            {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [media]},
+        ]));
+        for write in WRITES {
+            assert_eq!(
+                link_warnings(&grouped, write),
+                Vec::<String>::new(),
+                "{write:?}"
+            );
+            assert_eq!(body_warnings(&grouped, write).len(), 1, "{write:?}");
+            // The same link on a `mediaSingle` is sent, and checked.
+            let warnings = body_warnings(&single, write);
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert_eq!(warnings[0], LINK_TITLE_WARNING);
+            assert!(
+                warnings[1].contains("full address of the space"),
+                "{warnings:?}"
+            );
+            assert_eq!(media_group_link_warning(&single), None);
+        }
+    }
+
+    #[test]
+    fn a_media_group_without_a_link_is_not_reported() {
+        let doc = doc_of(serde_json::json!([group_of(&[serde_json::json!(
+            {"type": "media", "attrs": {"type": "file", "id": "f-1", "collection": "c"},
+             "marks": [{"type": "border", "attrs": {"color": "#ff0000", "size": 2}}]}
+        )])]));
+        for write in WRITES {
+            assert_eq!(
+                body_warnings(&doc, write),
+                Vec::<String>::new(),
+                "{write:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_media_group_in_jfm_json_with_a_link_is_reported() {
+        let doc = markdown_to_adf(
+            "```adf-unsupported\n{\"type\":\"mediaGroup\",\"content\":[{\"type\":\"media\",\
+             \"attrs\":{\"type\":\"file\",\"id\":\"f-1\",\"collection\":\"c\"},\
+             \"marks\":[{\"type\":\"link\",\"attrs\":{\"href\":\"https://example.com\"}}]}]}\n```\n",
+        )
+        .unwrap();
+        assert!(media_group_link_warning(&doc).is_some(), "{doc:?}");
     }
 
     #[test]

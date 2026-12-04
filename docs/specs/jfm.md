@@ -3074,11 +3074,13 @@ saying the write succeeded, on a page write and in a comment
 its layout, width or caption. If the node has a link, a page stores it instead
 as an inline file with that link, in a paragraph of its own and without its
 `border`, and a comment drops the link. A document does not usually say what
-kind of file it names, and jiraiya does not look it up, so such a node is sent
-without a warning unless its `media` has the `__fileMimeType` that Confluence
-adds to media it returns (in ADF input or an `adf-unsupported` block; JFM does
-not carry it). Page and blog post writes, creates and patches, and comments,
-warn of one whose type is neither `image/…` nor `video/…`.
+kind of file it names, and jiraiya does not look it up, which would take
+listing the attachments of the content its `collection` names, so such a node
+is sent without a warning unless its `media` has the `__fileMimeType` that
+Confluence adds to some of the media it returns, as in a comment (in ADF input
+or an `adf-unsupported` block; JFM does not carry it). Page and blog post
+writes, creates and patches, and comments, warn of one whose type is neither
+`image/…` nor `video/…`.
 
 In both forms `layout`, `widthType` and `mode` belong to the `mediaSingle`. Its
 `width` is `mediaWidth` for a file and `width` for an external image; the size
@@ -3105,6 +3107,15 @@ repeated for each comment. Marks keep the order their keys are written in.
 ```markdown
 ![alt](){type=file id=UUID collection=NAME link=https://example.com annotation-id="abc123" annotation-type=inlineComment}
 ```
+
+Confluence keeps the link of an image in a `mediaSingle`, but not that of
+`media` in a [`mediaGroup`](#nodes-jfm-cannot-hold), the row of file cards
+written as `adf-unsupported` JSON: it drops it on every page, blog post and
+comment write, whether the media is an image, another file or external, saying
+the write succeeded (rust-works/jiraiya#738). It keeps a `border` there. Such a
+write warns of these links, saying how many there are, and still sends them; it
+says nothing else of their addresses or titles, as none of it is stored. To keep
+a link, put it in the text, or put an image in a `mediaSingle` with `link=`.
 
 In the alt text, as in directive content, a backslash before `\`, `[`, `]` or a
 backtick stands for that character and `\n` for a line break. Brackets that

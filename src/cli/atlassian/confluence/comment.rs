@@ -1569,6 +1569,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_input_reports_a_link_a_comment_drops_from_a_media_group() {
+        // Issue #738.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("comment.json");
+        fs::write(
+            &file_path,
+            r#"{"version":1,"type":"doc","content":[{"type":"mediaGroup","content":[
+                {"type":"media","attrs":{"type":"file","id":"f-1","collection":"c"},
+                 "marks":[{"type":"link","attrs":{"href":"https://example.com"}}]}]}]}"#,
+        )
+        .unwrap();
+        let (adf, warnings) = crate::atlassian::warnings::collect_sync(|| {
+            parse_as_add(Some(file_path.to_str().unwrap()), ContentFormat::Adf)
+        });
+        adf.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("the `link` mark of 1 `media` node (with file ID \"f-1\")"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
     fn parse_input_refuses_a_control_character_confluence_refuses() {
         // Issue #253, for either format.
         let temp_dir = tempfile::tempdir().unwrap();
