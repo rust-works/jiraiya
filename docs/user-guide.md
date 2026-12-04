@@ -1897,8 +1897,8 @@ Then read it again before you write: those edits were seen to leave the version
 number as it was, so a document read earlier would replace them without a
 version conflict. That goes for the document `edit` keeps too: run `edit` again
 and copy your changes into it. For the same reason, avoid changing a live doc
-that someone is editing. See [live docs](specs/jfm.md#live-docs), including what is not known
-about edits still on their way.
+that someone is editing. See [live docs](specs/jfm.md#live-docs), including what
+is not known about edits still on their way.
 
 ### Reading a page as it shows
 
@@ -2325,8 +2325,7 @@ restored, dry run included, unless `--overwrite-editor-draft` is given. After
 publishing from the editor would put it back, and the next write is refused
 until the draft is published or discarded there, or `--overwrite-editor-draft`
 is given. A [live doc](specs/jfm.md#live-docs) has no control for either, and
-its draft kept the title however long it was left, so only the flag gets past
-it.
+its draft was seen to keep that title minutes later, so use the flag there.
 
 A version whose body lacks the `annotation-id` span of an open inline comment
 that the page has now would detach the comment, as a write that drops the span
