@@ -56,9 +56,8 @@ pub fn truncate_response(text: String, limit: usize) -> (String, bool) {
 /// Shared by every tool that can produce large output so the truncation
 /// contract is consistent across the MCP surface. The cap is
 /// `settings.mcp.max_response_bytes` when set, else
-/// [`DEFAULT_MAX_RESPONSE_BYTES`] (issue #620). The answer of a call that
-/// wrote to the site goes through [`build_record_result`] instead, which
-/// keeps the record of what was written.
+/// [`DEFAULT_MAX_RESPONSE_BYTES`] (issue #620). Where the cap could cut what a
+/// write says it did, use [`build_record_result`] instead.
 pub(crate) fn build_truncated_result(text: String) -> CallToolResult {
     build_record_result(text, 0..0)
 }
@@ -99,11 +98,11 @@ pub(crate) fn confirmation_result(text: String) -> CallToolResult {
 }
 
 /// Wraps a document that the caller may edit and write back — the output of
-/// `jira_read`, `confluence_read` and `atlassian_convert` — in a
-/// `CallToolResult` without the response cap: a document cut short would, once
-/// written back, delete the rest of the issue or page. The `*_to_file` sibling
-/// of each read tool (`jira_read_to_file`, `confluence_read_to_file`) keeps a
-/// large one out of the caller's context instead.
+/// `jira_read`, `jira_read_many`, `confluence_read`, `confluence_blog_read`,
+/// `confluence_template_read` and `atlassian_convert` — in a `CallToolResult`
+/// without the response cap: a document cut short would, once written back,
+/// delete the rest of the issue or page. A read's `*_to_file` sibling, such as
+/// `jira_read_to_file`, keeps a large one out of the caller's context instead.
 pub(crate) fn whole_document_result(text: String) -> CallToolResult {
     CallToolResult::success(vec![Content::text(text)])
 }

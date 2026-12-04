@@ -467,9 +467,9 @@ the top-level `mcp` section, in a profile for example, or a miscased `mcp`; see
 [A selection in the wrong place](mcp.md#a-selection-in-the-wrong-place).
 
 `log_level` and the tool selection are read once at start-up, so a change needs
-a server restart. `max_response_bytes` is read per tool call; documents and the
-record of what a write did are not cut. See
-[mcp.md](mcp.md#response-size-cap) and [Tool selection](mcp.md#tool-selection).
+a server restart. `max_response_bytes` is read per tool call; documents, and
+what some writes say they did, are not cut (see
+[mcp.md](mcp.md#response-size-cap)). See [Tool selection](mcp.md#tool-selection).
 
 ## Tracing
 

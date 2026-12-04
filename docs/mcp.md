@@ -1394,13 +1394,14 @@ defaults to 100 KB and is set by `mcp.max_response_bytes` in `settings.json`;
 The cap never cuts the record of what some writes did, so an answer can be
 longer than the cap by that much:
 
-| Tool                                                                                                              | Always whole                                                                                  |
-|-------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------|
-| `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`          | what was done, such as the new ID or `Updated …`; the `warning:` lines before it can be cut   |
-| the same five `confluence_blog_*` tools                                                                           | as above                                                                                      |
-| `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch` | the report up to `progress.failed_issues`: `task_id`, any `failure` and `processed_issue_ids` |
-| `jira_filter_create`, `jira_filter_update`, `jira_filter_favourite`                                               | the filter's `id`                                                                             |
-| `jira_filter_delete`, `jira_filter_share_add`, `jira_filter_share_remove`, `jira_filter_share_default` (`scope`)  | the whole answer                                                                              |
+| Tool                                                                                                              | Always whole                                                                                     |
+|-------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------|
+| `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`          | what was done, such as the new ID or `Updated …`; the `warning:` lines before it can be cut      |
+| the same five `confluence_blog_*` tools                                                                           | as above                                                                                         |
+| `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch` | the report up to `progress.failed_issues`: `task_id`, any `failure` and `processed_issue_ids`    |
+| `jira_filter_create`, `jira_filter_update`, `jira_filter_favourite`                                               | the filter's `id`                                                                                |
+| `jira_filter_share_add`                                                                                           | a first line, a YAML comment saying the share was added; the permission list after it can be cut |
+| `jira_filter_delete`, `jira_filter_share_remove`, `jira_filter_share_default` (`scope`)                           | the whole answer                                                                                 |
 
 A dry run writes nothing, so its preview is capped like any other result.
 
