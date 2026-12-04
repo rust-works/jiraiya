@@ -144,9 +144,11 @@ fn cell_and_media_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
 }
 
 /// The warnings for what Confluence will change in `doc`'s links when it is
-/// sent with `write`: one for link titles, if any link has one, then one for
-/// each link whose `href` it changes, in document order. A link it drops whole,
-/// from media in a `mediaGroup`, is left to [`media_group_link_warning`].
+/// sent with `write`.
+///
+/// There is one for link titles, if any link has one, then one for each link
+/// whose `href` it changes, in document order. A link it drops whole, from
+/// media in a `mediaGroup`, is left to [`media_group_link_warning`].
 pub fn link_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
     find_link_warnings(doc, write, true)
 }
