@@ -2731,10 +2731,31 @@ eng/
   platform, so a download started on Windows resumes on macOS or Linux, and the
   reverse.
 - `--concurrency` (default 8) limits parallel requests. `--max-depth 0`, the
-  default, is unlimited.
+  default, is unlimited. Pages download side by side, so each `Attachment:` line
+  names the page it is of.
 - The command downloads all it can, then fails if any page or requested
   attachment could not be fetched, or any children could not be listed.
   `download.log` names each failure.
+
+A page renamed or moved since an earlier download into the same directory, with
+or without `--resume`, is written to its new directory. Once the new copy and
+`manifest.json` are written, the old files are moved under
+`.backups/<time>/<old path>`, so nothing is deleted. Moved are `index.md` or
+`index.json`, `meta.json`, and the files in `attachments/` that the new
+directory now has too; directories left empty are removed. Anything else stays
+where it is and is listed: other files of yours, attachments that were not
+downloaded again, and pages below that this run did not fetch. The whole old
+copy is left, with the reason, when
+
+- `--on-conflict` is `skip`;
+- the page was not renamed or moved on the site, as when one download of a tree
+  and another of a part of it share a directory;
+- the `meta.json` beside it does not name the page, the content file is
+  read-only, or there is a symbolic link on the way to it.
+
+These lines, and the `[old-moved]` and `[old-left]` entries in `download.log`,
+appear only in the run that wrote the new copy: `manifest.json` then records
+the new path.
 
 ### Attachments
 

@@ -251,7 +251,9 @@ Other `confluence` subcommands: `edit`, `delete`, `publish`, `restore`, `move`,
 
 `confluence download` backs a file up under `.backups/` before replacing it
 (`--on-conflict skip` or `overwrite` change that), and `--resume` fetches only
-the pages and attachments that are not there. `jira attachment download`,
+the pages and attachments that are not there. The old files of a page renamed or
+moved since the last download are moved under `.backups/` too, unless
+`--on-conflict skip` is given. `jira attachment download`,
 `jira attachment images` and `confluence attachment download` never replace a
 file unless `--overwrite` is passed.
 
