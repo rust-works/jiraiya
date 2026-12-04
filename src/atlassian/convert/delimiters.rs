@@ -483,7 +483,7 @@ fn written_pairs(delimiters: &[Delimiter]) -> Vec<(usize, usize)> {
 
 /// An empty span, which reads as nothing.  Between a letter and a delimiter
 /// run, it lets the run open or close, as a letter cannot be escaped.
-const SEPARATOR: &str = "[]{underline}";
+pub(super) const SEPARATOR: &str = "[]{underline}";
 
 /// How many choices of delimiters [`settle_emphasis`] tries for a text, before
 /// those it allows for each pair that reads wrongly.

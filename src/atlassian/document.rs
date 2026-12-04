@@ -21,7 +21,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::ConfluenceContentType;
-use crate::atlassian::convert::adf_to_markdown;
+use crate::atlassian::convert::{adf_to_markdown, ends_in_lone_backslash};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::fence::{classify_lines, FenceLine};
 use crate::atlassian::jira_types::{JiraCustomField, JiraIssue};
@@ -1023,26 +1023,44 @@ pub(crate) fn split_custom_sections(body: &str) -> (String, Vec<CustomFieldSecti
     }
 
     let first_marker = markers[0].0;
-    // Line endings are trimmed whole: a `\r` left on its own would end up in the
-    // text.
-    let main_body = body[..first_marker]
-        .trim_end_matches(['\r', '\n'])
-        .to_string();
+    let main_body = trim_section_end(&body[..first_marker], true);
 
     let mut sections = Vec::with_capacity(markers.len());
     for i in 0..markers.len() {
         let (_marker, content_start, name, id) = &markers[i];
-        let content_end = markers.get(i + 1).map_or(body.len(), |next| next.0);
-        let raw = &body[*content_start..content_end];
-        let trimmed = raw.trim_matches(['\r', '\n']).to_string();
+        let next = markers.get(i + 1);
+        let content_end = next.map_or(body.len(), |next| next.0);
+        let raw = body[*content_start..content_end].trim_start_matches(['\r', '\n']);
         sections.push(CustomFieldSection {
             name: name.clone(),
             id: id.clone(),
-            body: trimmed,
+            body: trim_section_end(raw, next.is_some()),
         });
     }
 
     (main_body, sections)
+}
+
+/// The text of the main body or of a section, without the line breaks that end
+/// it.
+///
+/// Where it ends in a `\` with the empty lines after it by which an earlier
+/// version's hardBreak is still told from a `\` of text (see the JFM
+/// specification, "Hard breaks"), those lines are kept.
+fn trim_section_end(chunk: &str, before_marker: bool) -> String {
+    // Line endings are trimmed whole: a `\r` left on its own would end up in
+    // the text.
+    let trimmed = chunk.trim_end_matches(['\r', '\n']);
+    // The blank line ahead of a marker belongs to the marker.
+    let breaks = chunk[trimmed.len()..]
+        .matches('\n')
+        .count()
+        .saturating_sub(usize::from(before_marker));
+    if breaks >= 2 && ends_in_lone_backslash(trimmed) {
+        format!("{trimmed}\n\n")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Classifies the lines of a body, or of the rest of one, by whether they are
@@ -1622,6 +1640,43 @@ mod tests {
             assert_eq!(markdown_body(input).unwrap(), input);
         }
         assert_eq!(markdown_body("\u{feff}Text").unwrap(), "Text");
+    }
+
+    /// The line breaks that end the main body and a section are trimmed, but
+    /// not those by which an earlier version's final hardBreak is told from a
+    /// `\` of text (rust-works/jiraiya#622).
+    #[test]
+    fn splitting_sections_keeps_an_earlier_versions_final_hard_break() {
+        const TAG: &str = "<!-- field: AC (customfield_1) -->";
+        for (body, main, section) in [
+            // As earlier versions wrote a body and a section ending in one.
+            (
+                format!("a\\\n\n\n---\n{TAG}\n\nb\\\n\n\n---\n{TAG}\n\nc\\\n\n"),
+                "a\\\n\n",
+                ["b\\\n\n", "c\\\n\n"],
+            ),
+            // A `\` of text, with the usual blank lines.
+            (
+                format!("C:\\\n\n---\n{TAG}\n\nD:\\\n\n---\n{TAG}\n\nE:\\\n"),
+                "C:\\",
+                ["D:\\", "E:\\"],
+            ),
+            (
+                format!("C:\\\r\n\r\n---\r\n{TAG}\r\n\r\nD:\\\r\n\r\n---\r\n{TAG}\r\n\r\nE:\\"),
+                "C:\\",
+                ["D:\\", "E:\\"],
+            ),
+            (
+                format!("a\n\n\n\n---\n{TAG}\n\nb\n\n\n---\n{TAG}\n\nc\n\n\n"),
+                "a",
+                ["b", "c"],
+            ),
+        ] {
+            let (found, sections) = split_custom_sections(&body);
+            assert_eq!(found, main, "{body:?}");
+            let bodies: Vec<&str> = sections.iter().map(|s| s.body.as_str()).collect();
+            assert_eq!(bodies, section, "{body:?}");
+        }
     }
 
     #[test]

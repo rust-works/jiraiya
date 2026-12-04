@@ -174,12 +174,12 @@ fn split_leading_item_ids(text: &str) -> Option<(Attrs, &str)> {
 
 /// Splits the text of a bullet or ordered item's marker line from the item's
 /// own `localId` and `paraLocalId`.
-fn split_item_ids(text: &str) -> (&str, Option<String>, Option<String>) {
+fn split_item_ids(text: &str) -> (Cow<'_, str>, Option<String>, Option<String>) {
     if let Some((attrs, rest)) = split_leading_item_ids(text) {
         let get = |key| attrs.get(key).map(str::to_string);
-        (rest, get("localId"), get("paraLocalId"))
+        (Cow::Borrowed(rest), get("localId"), get("paraLocalId"))
     } else if starts_nested_list(text) {
-        (text, None, None)
+        (Cow::Borrowed(text), None, None)
     } else {
         extract_trailing_local_id(text)
     }
@@ -292,6 +292,15 @@ fn stray_line(container: &str, holds: &str, line: &str) -> anyhow::Error {
     )
 }
 
+/// The text of the lines inside a block, for parsing them in turn.  Each line
+/// is ended, so that an empty last one is still a line.
+fn join_block_lines(lines: &[impl AsRef<str>]) -> String {
+    lines
+        .iter()
+        .flat_map(|line| [line.as_ref(), "\n"])
+        .collect()
+}
+
 /// Line-oriented state machine for parsing markdown into ADF block nodes.
 struct MarkdownParser<'a> {
     lines: Vec<&'a str>,
@@ -382,6 +391,28 @@ impl<'a> MarkdownParser<'a> {
             if !self.try_append_hardbreak_continuation(full_text, content_indent) {
                 break;
             }
+        }
+    }
+
+    /// Whether the parser is at the empty line that earlier versions wrote
+    /// after a hardBreak that ends a block: it is followed by the blank line
+    /// between blocks, a block attributes line or nothing.
+    fn at_old_final_break_line(&self) -> bool {
+        !self.at_end()
+            && self.current_line().trim().is_empty()
+            && self
+                .lines
+                .get(self.pos + 1)
+                .is_none_or(|next| next.trim().is_empty() || is_block_attrs_line(next))
+    }
+
+    /// Takes the line [`Self::at_old_final_break_line`] finds, if the text of a
+    /// block ends in a `\`, so that the `\` is read as a hardBreak.
+    fn take_old_final_break_line(&mut self, full_text: &mut String) {
+        if ends_in_lone_backslash(full_text) && self.at_old_final_break_line() {
+            report_old_final_hard_break(full_text);
+            full_text.push('\n');
+            self.advance();
         }
     }
 
@@ -604,6 +635,7 @@ impl<'a> MarkdownParser<'a> {
         self.advance();
         // Collect indented continuation lines produced by hardBreaks (issue #433).
         self.collect_hardbreak_continuations(&mut full_text);
+        self.take_old_final_break_line(&mut full_text);
         let inline_nodes = parse_inline(&full_text);
 
         #[allow(clippy::cast_possible_truncation)]
@@ -688,7 +720,7 @@ impl<'a> MarkdownParser<'a> {
             }
         }
 
-        let quote_text = quote_lines.join("\n");
+        let quote_text = join_block_lines(&quote_lines);
         let mut inner_parser = MarkdownParser::with_depth(&quote_text, self.depth + 1);
         let inner_blocks = inner_parser.parse_blocks()?;
 
@@ -833,7 +865,7 @@ impl<'a> MarkdownParser<'a> {
                 let mut full_text = text.to_string();
                 self.collect_item_hardbreak_continuations(&mut full_text, leading_spaces(line));
                 let (item_text, local_id, para_local_id) = extract_trailing_local_id(&full_text);
-                let inline_nodes = parse_inline(item_text);
+                let inline_nodes = parse_inline(&item_text);
                 // If a paraLocalId marker is present the original ADF had a
                 // paragraph wrapper around the inline content — restore it
                 // so the round-trip is lossless (issue #478).
@@ -858,7 +890,7 @@ impl<'a> MarkdownParser<'a> {
                 // children directly — issue #489).
                 let sub_lines = self.collect_item_sub_lines(leading_spaces(line), "");
                 if !sub_lines.is_empty() {
-                    let sub_text = sub_lines.join("\n");
+                    let sub_text = join_block_lines(&sub_lines);
                     let mut nested =
                         MarkdownParser::with_depth(&sub_text, self.depth + 1).parse_blocks()?;
                     // When the task item has no inline text and its
@@ -915,9 +947,9 @@ impl<'a> MarkdownParser<'a> {
                 // Collect indented sub-content lines (2-space prefix).
                 // This captures both nested lists and continuation
                 // paragraphs that belong to the same list item.
-                let sub_lines = self.collect_item_sub_lines(leading_spaces(line), item_text);
+                let sub_lines = self.collect_item_sub_lines(leading_spaces(line), &item_text);
                 let item_content = parse_list_item_first_line(
-                    item_text,
+                    &item_text,
                     sub_lines,
                     local_id,
                     para_local_id,
@@ -971,9 +1003,9 @@ impl<'a> MarkdownParser<'a> {
                 self.collect_block_item_continuations(&mut full_text, leading_spaces(line));
                 let (item_text, local_id, para_local_id) = split_item_ids(&full_text);
                 // Collect indented sub-content lines (2-space prefix).
-                let sub_lines = self.collect_item_sub_lines(leading_spaces(line), item_text);
+                let sub_lines = self.collect_item_sub_lines(leading_spaces(line), &item_text);
                 let item_content = parse_list_item_first_line(
-                    item_text,
+                    &item_text,
                     sub_lines,
                     local_id,
                     para_local_id,
@@ -1077,7 +1109,7 @@ impl<'a> MarkdownParser<'a> {
         let close = find_container_end(&self.lines, self.pos, colon_count);
         let closed = close.is_some();
         let end = close.unwrap_or(self.lines.len());
-        let inner_text = self.lines[self.pos..end].join("\n");
+        let inner_text = join_block_lines(&self.lines[self.pos..end]);
         // Move past the closing fence, if there is one.
         self.pos = end + usize::from(closed);
 
@@ -1233,7 +1265,7 @@ impl<'a> MarkdownParser<'a> {
                     report_ignored_directive_attrs(&col_d, line.trim(), colons, &COLUMN_READS);
                     // Flush previous column
                     if in_column {
-                        let col_text = current_column_lines.join("\n");
+                        let col_text = join_block_lines(&current_column_lines);
                         let blocks =
                             MarkdownParser::with_depth(&col_text, self.depth + 1).parse_blocks()?;
                         let mut col = AdfNode::layout_column(current_width.clone(), blocks);
@@ -1264,7 +1296,7 @@ impl<'a> MarkdownParser<'a> {
                     continue;
                 }
                 // End of column
-                let col_text = current_column_lines.join("\n");
+                let col_text = join_block_lines(&current_column_lines);
                 let blocks =
                     MarkdownParser::with_depth(&col_text, self.depth + 1).parse_blocks()?;
                 let mut col = AdfNode::layout_column(current_width.clone(), blocks);
@@ -1286,7 +1318,7 @@ impl<'a> MarkdownParser<'a> {
 
         // Flush last column if no closing fence
         if in_column {
-            let col_text = current_column_lines.join("\n");
+            let col_text = join_block_lines(&current_column_lines);
             let blocks = MarkdownParser::with_depth(&col_text, self.depth + 1).parse_blocks()?;
             let mut col = AdfNode::layout_column(current_width, blocks);
             pass_through_column_attrs(&current_dir_attrs, &mut col);
@@ -1408,7 +1440,7 @@ impl<'a> MarkdownParser<'a> {
         // The index of the first line after the cell's closing fence.
         let i = end + usize::from(close.is_some());
 
-        let cell_text = lines[start..end].join("\n");
+        let cell_text = join_block_lines(&lines[start..end]);
         let blocks = MarkdownParser::with_depth(&cell_text, self.depth + 1).parse_blocks()?;
 
         let adf_attrs = cell_attrs.as_ref().map(build_cell_attrs);
@@ -1640,11 +1672,24 @@ impl<'a> MarkdownParser<'a> {
                 && lines
                     .last()
                     .is_some_and(|prev| has_trailing_hard_break(prev));
-            if (line.trim().is_empty()
-                && !lines
-                    .last()
-                    .is_some_and(|prev| has_trailing_hard_break(prev)))
-                || (!is_hardbreak_cont && CodeFence::open(line).is_some())
+            if line.trim().is_empty() && !is_hardbreak_cont {
+                match lines.last() {
+                    // A blank line ends the block, so a `\` before it is text,
+                    // except in the form earlier versions wrote.
+                    Some(prev) if ends_in_lone_backslash(prev) => {
+                        if self.at_old_final_break_line() {
+                            report_old_final_hard_break(prev);
+                            lines.push("");
+                            self.advance();
+                        }
+                        break;
+                    }
+                    // After two trailing spaces it is part of the paragraph.
+                    Some(prev) if has_trailing_hard_break(prev) => {}
+                    _ => break,
+                }
+            }
+            if (!is_hardbreak_cont && CodeFence::open(line).is_some())
                 || (is_horizontal_rule(line) && !lines.is_empty())
             {
                 break;
@@ -1687,6 +1732,12 @@ impl<'a> MarkdownParser<'a> {
 
 /// The caption whose text is between the fences of a `:::caption`.
 fn parse_caption(text: &str, dir_attrs: &Option<Attrs>) -> AdfNode {
+    // The empty line earlier versions wrote after a hardBreak that ends it.
+    if let Some(before) = text.strip_suffix('\n') {
+        if ends_in_lone_backslash(before) {
+            report_old_final_hard_break(before);
+        }
+    }
     let mut caption = AdfNode::caption(parse_inline(text));
     if caption.content.as_ref().is_some_and(Vec::is_empty) {
         caption.content = None;
@@ -1963,7 +2014,7 @@ fn parse_decision_items(text: &str) -> Result<Vec<AdfNode>> {
         }
         let (text, attrs) = split_trailing_attrs(&full_text, &DECISION_ITEM_KEYS);
         let get = |key| attrs.as_ref().and_then(|a| a.get(key));
-        let mut item = AdfNode::decision_item(get("state").unwrap_or(DECIDED), parse_inline(text));
+        let mut item = AdfNode::decision_item(get("state").unwrap_or(DECIDED), parse_inline(&text));
         if let (Some(id), Some(item_attrs)) = (get("localId"), item.attrs.as_mut()) {
             item_attrs["localId"] = serde_json::Value::String(id.to_string());
         }
@@ -2036,14 +2087,42 @@ fn parse_ordered_list_marker(line: &str) -> Option<(u32, &str)> {
     Some((num, after_marker))
 }
 
-/// Returns true if a line ends with a hardBreak marker
-/// (trailing backslash or two trailing spaces).
+/// Returns true if a line ends with a hardBreak marker (trailing backslash or
+/// two trailing spaces), which makes a hardBreak when a line of the same block
+/// follows it.
+fn has_trailing_hard_break(line: &str) -> bool {
+    ends_in_lone_backslash(line) || line.ends_with("  ")
+}
+
+/// Returns true if `text` ends in a backslash that no other one escapes.
 ///
 /// Backslashes pair up from the left, each pair standing for one backslash of
-/// text, so only an odd number of them ends in a hardBreak.
-fn has_trailing_hard_break(line: &str) -> bool {
-    let backslashes = line.len() - line.trim_end_matches('\\').len();
-    backslashes % 2 == 1 || line.ends_with("  ")
+/// text, so only an odd number of them leaves one over.
+pub(super) fn ends_in_lone_backslash(text: &str) -> bool {
+    let backslashes = text.len() - text.trim_end_matches('\\').len();
+    backslashes % 2 == 1
+}
+
+/// Warns that the `\` ending `text` is read as a hardBreak, although a block
+/// ends there.  Earlier versions wrote a hardBreak that ends a block that way;
+/// anywhere else such a `\` is text, as in CommonMark.
+fn report_old_final_hard_break(text: &str) {
+    /// How much of the text before the `\` is quoted.
+    const QUOTED: usize = 20;
+    let line = text.rsplit('\n').next().unwrap_or(text);
+    let from = line
+        .char_indices()
+        .rev()
+        .nth(QUOTED - 1)
+        .map_or(0, |(i, _)| i);
+    let cut = if from > 0 { "…" } else { "" };
+    // A control character would split or garble the warning.
+    let quoted = line[from..].replace(char::is_control, " ");
+    warnings::report(format!(
+        "Read the `\\` ending `{cut}{quoted}` as a hard break, as earlier versions wrote one \
+         at the end of a block; read the page again if an earlier version saved this file, or, \
+         if the `\\` is meant as text, write `\\\\`"
+    ));
 }
 
 /// Returns true if the already-trimmed continuation line starts with a
@@ -2768,13 +2847,6 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                     chars.next();
                 }
                 plain_start = chars.peek().map_or(text.len(), |&(idx, _)| idx);
-            }
-            '\\' if i + 1 == text.len() => {
-                // Trailing backslash at end of paragraph text → hardBreak node.
-                flush_plain(text, plain_start, i, &mut nodes);
-                nodes.push(AdfNode::hard_break());
-                chars.next(); // consume the '\'
-                plain_start = text.len();
             }
             _ => {
                 chars.next();
@@ -4222,21 +4294,31 @@ fn pass_through_expand_params(
 /// Extracts trailing `{localId=... paraLocalId=...}` from list item text.
 /// Returns the text without the trailing attrs, the listItem localId, and
 /// the paragraph localId if found.
-fn extract_trailing_local_id(text: &str) -> (&str, Option<String>, Option<String>) {
+fn extract_trailing_local_id(text: &str) -> (Cow<'_, str>, Option<String>, Option<String>) {
     let (before, attrs) = split_trailing_attrs(text, &ITEM_ID_KEYS);
     let get = |key| attrs.as_ref().and_then(|a| a.get(key)).map(str::to_string);
     (before, get("localId"), get("paraLocalId"))
 }
 
 /// Splits an item's text from the `{…}` block with one of `keys` that ends it.
-fn split_trailing_attrs<'a>(text: &'a str, keys: &[&str]) -> (&'a str, Option<Attrs>) {
+///
+/// Earlier versions wrote a hardBreak that ends an item's text as a `\` ahead of
+/// the space before that block, so the text is then given the line break the
+/// `\` stands before.
+fn split_trailing_attrs<'a>(text: &'a str, keys: &[&str]) -> (Cow<'a, str>, Option<Attrs>) {
     let trimmed = text.trim_end();
     let Some((brace_pos, attrs)) = trailing_attrs(trimmed, keys) else {
-        return (text, None);
+        return (Cow::Borrowed(text), None);
     };
-    let before = trimmed[..brace_pos]
-        .strip_suffix(' ')
-        .unwrap_or(&trimmed[..brace_pos]);
+    let head = &trimmed[..brace_pos];
+    let before = match head.strip_suffix(' ') {
+        Some(before) if ends_in_lone_backslash(before) => {
+            report_old_final_hard_break(before);
+            Cow::Owned(format!("{before}\n"))
+        }
+        Some(before) => Cow::Borrowed(before),
+        None => Cow::Borrowed(head),
+    };
     (before, Some(attrs))
 }
 
@@ -4286,12 +4368,12 @@ fn parse_list_item_first_line(
         // those lines.
         let mut all_lines = vec![item_text.to_string()];
         all_lines.extend(sub_lines);
-        let combined = all_lines.join("\n");
+        let combined = join_block_lines(&all_lines);
         let nested = MarkdownParser::with_depth(&combined, depth).parse_blocks()?;
         Ok(list_item_with_local_id(nested, local_id, para_local_id))
     } else {
         let mut first_node = AdfNode::paragraph(parse_inline(item_text));
-        let sub_text = sub_lines.join("\n");
+        let sub_text = join_block_lines(&sub_lines);
         let mut parser = MarkdownParser::with_depth(&sub_text, depth);
         // An attributes line under the text gives the first paragraph its marks.
         if sub_lines.first().is_some_and(|line| has_block_marks(line)) {
@@ -5063,25 +5145,13 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
     if first.node_type == "paragraph" && first.marks.iter().flatten().all(is_attrs_line_mark) {
         let mut buf = String::new();
         render_inline_content(first, &mut buf, opts);
-        let ends_in_break = buf.ends_with('\n');
-        // A trailing hardBreak produces a trailing `\\\n` in the buffer.
-        // Strip the final newline so it doesn't create a blank line after
-        // the list item marker, which would split the list on re-parse
-        // (issue #472).  The `\` is kept so round-trip preserves the
-        // hardBreak, and `output.push('\n')` below supplies the terminator.
-        let buf = buf.trim_end_matches('\n');
         // Indent continuation lines produced by hardBreaks so they stay
         // within the list item when re-parsed (issue #402).
         // The listItem and paragraph localIds trail the text as inline attrs.
         let ids = list_item_local_ids(item, first, opts);
-        let line = append_item_attrs(guard_lines(buf, Place::ListItem), &ids, &ITEM_ID_KEYS);
+        let line = append_item_attrs(guard_lines(&buf, Place::ListItem), &ids, &ITEM_ID_KEYS);
         push_with_continuations(&line, output);
         output.push('\n');
-        // A list marker under a line that ends in a hardBreak is more of that
-        // line's text, so an empty line comes between them.
-        let list_follows = content
-            .get(1)
-            .is_some_and(|next| is_list_node_type(&next.node_type));
         // The paragraph's marks go on a line under its text.  (A task item
         // holds no paragraph with marks in valid ADF.)
         let marks = if item.node_type == "listItem" {
@@ -5089,9 +5159,6 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         } else {
             Vec::new()
         };
-        if ends_in_break && (list_follows || !marks.is_empty()) && ids.is_empty() {
-            output.push_str("  \n");
-        }
         if !marks.is_empty() {
             output.push_str(&format!("  {{{}}}\n", marks.join(" ")));
         }
@@ -5105,11 +5172,10 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         let buf = render_inline(&content[..rest_start], false, opts);
         // Indent continuation lines produced by hardBreaks so they stay
         // within the list item when re-parsed (issue #521).
-        let buf = buf.trim_end_matches('\n');
         // No paragraph wrapper — pass a bare node so paraLocalId is omitted.
         let bare = AdfNode::text("");
         let ids = list_item_local_ids(item, &bare, opts);
-        let line = append_item_attrs(guard_lines(buf, Place::ListItem), &ids, &ITEM_ID_KEYS);
+        let line = append_item_attrs(guard_lines(&buf, Place::ListItem), &ids, &ITEM_ID_KEYS);
         push_with_continuations(&line, output);
         output.push('\n');
         // Any remaining children are block nodes — fall through to the
@@ -5222,7 +5288,7 @@ fn render_decision_item(item: &AdfNode, output: &mut String, opts: &RenderOption
         }
     }
     let buf = render_inline(content, false, opts);
-    let buf = guard_lines(buf.trim_end_matches('\n'), Place::Decision);
+    let buf = guard_lines(&buf, Place::Decision);
     let mut parts = Vec::new();
     if let Some(ref attrs) = item.attrs {
         maybe_push_local_id(attrs, &mut parts, opts);
@@ -5796,8 +5862,14 @@ fn render_inline<'a>(
             InlineBuf::default()
         };
         render_emphasis_level(&inlines, 0, None, &mut buf, opts);
-        let (written, misread) = buf.finish();
+        let (mut written, misread) = buf.finish();
         if misread.is_empty() {
+            // A `\` that ends a block is text, so a hardBreak there gets a line
+            // after it that holds nothing.  Only a hardBreak ends in a line
+            // break, and content between brackets ends no block.
+            if !bracketed && written.ends_with("\\\n") {
+                written.push_str(delimiters::SEPARATOR);
+            }
             return written;
         }
         round += 1;
@@ -26874,8 +26946,9 @@ C
         let doc: AdfDocument = serde_json::from_str(adf_json).unwrap();
         let md = adf_to_markdown(&doc).unwrap();
 
-        // Should produce "- Hello\\n- World\n" (no blank line between items).
-        assert_eq!(md, "- Hello\\\n- World\n");
+        // No blank line between the items, and a line after the `\\` that holds
+        // nothing, since a `\\` that ends a block is text.
+        assert_eq!(md, "- Hello\\\n  []{underline}\n- World\n");
     }
 
     #[test]
@@ -29081,5 +29154,208 @@ C
         // The colour goes back as Confluence stores it.
         let json = serde_json::to_string(&*back).unwrap();
         assert!(json.contains("#ff0000"), "{json}");
+    }
+
+    // ── Issue rust-works/jiraiya#622: a `\` that ends a block ────
+
+    /// The blocks `md` makes, as JSON, and the warnings given.
+    fn blocks_and_warnings(md: &str) -> (serde_json::Value, Vec<String>) {
+        let (doc, warned) = warnings::collect_sync(|| markdown_to_adf(md));
+        (serde_json::to_value(doc.unwrap().content).unwrap(), warned)
+    }
+
+    /// The text of each `text` node and `<br>` for each `hardBreak` of `md`, in
+    /// order, with `|` where a node that holds them starts.
+    fn inline_outline(md: &str) -> (String, usize) {
+        fn walk(node: &AdfNode, out: &mut String) {
+            match node.node_type.as_str() {
+                "text" => out.push_str(node.text.as_deref().unwrap_or_default()),
+                "hardBreak" => out.push_str("<br>"),
+                _ => {
+                    if matches!(
+                        node.node_type.as_str(),
+                        "paragraph" | "heading" | "taskItem" | "decisionItem" | "caption"
+                    ) {
+                        out.push('|');
+                    }
+                    for child in node.content.iter().flatten() {
+                        walk(child, out);
+                    }
+                }
+            }
+        }
+        let (doc, warned) = warnings::collect_sync(|| markdown_to_adf(md));
+        let mut out = String::new();
+        for node in &doc.unwrap().content {
+            walk(node, &mut out);
+        }
+        (out, warned.len())
+    }
+
+    #[test]
+    fn a_backslash_that_ends_a_block_is_text() {
+        for (md, outline) in [
+            (r"It is in C:\", r"|It is in C:\"),
+            ("It is in C:\\\n", r"|It is in C:\"),
+            ("It is in C:\\\r\n", r"|It is in C:\"),
+            ("# Drive C:\\\n", r"|Drive C:\"),
+            ("C:\\\n\nnext\n", r"|C:\|next"),
+            ("# C:\\\n\nnext\n", r"|C:\|next"),
+            ("# C:\\\nnext\n", r"|C:\|next"),
+            ("C:\\\n\n# next\n", r"|C:\|next"),
+            ("C:\\\n- item\n", r"|C:\|item"),
+            ("C:\\\n{align=center}\n", r"|C:\"),
+            ("- C:\\\n- D:\\\n", r"|C:\|D:\"),
+            ("1. C:\\\n\nnext\n", r"|C:\|next"),
+            ("- [ ] C:\\\n- [ ] D:\\\n", r"|C:\|D:\"),
+            ("- C:\\\n  ```\n  x\n  ```\n", r"|C:\x"),
+            ("- a\n\n  C:\\\n", r"|a|C:\"),
+            ("> C:\\\n>\n> next\n", r"|C:\|next"),
+            (":::panel\nC:\\\n:::\n", r"|C:\"),
+            (":::decisions\n- <> C:\\\n- <> D:\\\n:::\n", r"|C:\|D:\"),
+            ("| C:\\ |\n|---|\n| D:\\ |\n", r"|C:\|D:\"),
+            ("::paragraph[C:\\]\n", r"|C:\"),
+            (
+                "![a](https://example.com/a.png)\n:::caption\nC:\\\n:::\n",
+                r"|C:\",
+            ),
+            // Two are one of text, wherever they are.
+            ("C:\\\\\n\n\nnext\n", r"|C:\|next"),
+        ] {
+            assert_eq!(inline_outline(md), (outline.to_string(), 0), "{md:?}");
+        }
+    }
+
+    #[test]
+    fn a_backslash_with_more_of_its_block_after_it_is_a_hard_break() {
+        for (md, outline) in [
+            ("a\\\nb\n", "|a<br>b"),
+            ("a\\\n  b\n", "|a<br>b"),
+            ("# a\\\n  b\n", "|a<br>b"),
+            ("- a\\\n  b\n", "|a<br>b"),
+            ("a\\\n  []{underline}\n\nb\n", "|a<br>|b"),
+            ("# a\\\n  []{underline}\n", "|a<br>"),
+            ("- a\\\n  []{underline}\n- b\n", "|a<br>|b"),
+            ("a\\\n  \n\nb\n", "|a<br>|b"),
+            ("- a\\\n  \n  - b\n", "|a<br>|b"),
+        ] {
+            assert_eq!(inline_outline(md), (outline.to_string(), 0), "{md:?}");
+        }
+    }
+
+    /// The forms in which an earlier version wrote a hardBreak that ends a
+    /// block, and which are nothing else, are still read as one.
+    #[test]
+    fn an_earlier_versions_final_hard_break_is_read_with_a_warning() {
+        for (md, outline) in [
+            ("a\\\n\n", "|a<br>"),
+            ("a\\\n\n\nb\n", "|a<br>|b"),
+            ("a\\\n\n{align=center}\n", "|a<br>"),
+            ("a\\\\\\\n\n", r"|a\<br>"),
+            ("# a\\\n\n", "|a<br>"),
+            ("# a\\\n\n\nb\n", "|a<br>|b"),
+            ("# a\\\n\n{align=center}\n", "|a<br>"),
+            ("a\\\n  \\\n\n", "|a<br><br>"),
+            (":::panel\na\\\n\n:::\n", "|a<br>"),
+            (":::expand\na\\\n\n:::\n", "|a<br>"),
+            ("> a\\\n> \n", "|a<br>"),
+            ("> a\\\n> \n>\n> b\n", "|a<br>|b"),
+            ("- x\n  \n  a\\\n  \n", "|x|a<br>"),
+            (
+                ":::layout\n:::column{width=50}\na\\\n\n:::\n:::column{width=50}\nb\n:::\n:::\n",
+                "|a<br>|b",
+            ),
+            (":::table\n:::tr\n:::td\na\\\n\n:::\n:::\n:::\n", "|a<br>"),
+            (
+                "![a](https://example.com/a.png)\n:::caption\na\\\n\n:::\n",
+                "|a<br>",
+            ),
+            ("- a\\ {localId=x}\n", "|a<br>"),
+            ("1. a\\ {localId=x}\n", "|a<br>"),
+            ("- [ ] a\\ {localId=x}\n", "|a<br>"),
+            (":::decisions\n- <> a\\ {localId=x}\n:::\n", "|a<br>"),
+        ] {
+            assert_eq!(inline_outline(md), (outline.to_string(), 1), "{md:?}");
+        }
+    }
+
+    #[test]
+    fn the_final_hard_break_warning_quotes_the_text_and_gives_the_escape() {
+        let (_, warned) = blocks_and_warnings("The files are all in the folder C:\\\n\n");
+        assert_eq!(
+            warned,
+            [
+                "Read the `\\` ending `…ll in the folder C:\\` as a hard break, as earlier \
+              versions wrote one at the end of a block; read the page again if an earlier \
+              version saved this file, or, if the `\\` is meant as text, write `\\\\`"
+            ]
+        );
+        // The escape it gives keeps the backslash, and ends the warning.
+        let escaped = inline_outline("C:\\\\\n\n");
+        assert_eq!(escaped, (r"|C:\".to_string(), 0));
+    }
+
+    /// A hardBreak that ends a block is written with a line after it which holds
+    /// nothing, so that its `\` is not read as text.
+    #[test]
+    fn a_final_hard_break_is_written_so_that_it_reads_back() {
+        let text = |text: &str| AdfNode::text(text);
+        let broken = || vec![text("a"), AdfNode::hard_break()];
+        let mut caption_image = markdown_to_adf("![a](https://example.com/a.png)\n").unwrap();
+        caption_image.content[0]
+            .content
+            .as_mut()
+            .unwrap()
+            .push(AdfNode::caption(broken()));
+        let mut task = AdfNode::task_item("TODO", broken());
+        task.attrs = Some(serde_json::json!({"localId": "t", "state": "TODO"}));
+        let mut tasks = AdfNode::task_list(vec![task]);
+        tasks.attrs = Some(serde_json::json!({"localId": "l"}));
+        let cases = [
+            (AdfNode::paragraph(broken()), "a\\\n  []{underline}\n"),
+            (
+                AdfNode::paragraph(vec![AdfNode::hard_break()]),
+                "\\\n  []{underline}\n",
+            ),
+            (
+                AdfNode::paragraph(vec![
+                    text("a"),
+                    AdfNode::hard_break(),
+                    AdfNode::hard_break(),
+                ]),
+                "a\\\n  \\\n  []{underline}\n",
+            ),
+            (AdfNode::heading(1, broken()), "# a\\\n  []{underline}\n"),
+            (
+                AdfNode::bullet_list(vec![AdfNode::list_item(vec![
+                    AdfNode::paragraph(broken()),
+                    AdfNode::bullet_list(vec![AdfNode::list_item(vec![AdfNode::paragraph(vec![
+                        text("b"),
+                    ])])]),
+                ])]),
+                "- a\\\n  []{underline}\n  - b\n",
+            ),
+            (
+                tasks,
+                "- [ ] a\\\n  []{underline} {localId=t}\n{localId=l}\n",
+            ),
+            (
+                caption_image.content.remove(0),
+                "![a](https://example.com/a.png)\n:::caption\na\\\n[]{underline}\n:::\n",
+            ),
+            // A backslash of text there is written twice, as anywhere.
+            (AdfNode::paragraph(vec![text(r"C:\")]), "C:\\\\\n"),
+        ];
+        for (node, written) in cases {
+            let mut doc = AdfDocument::new();
+            doc.content = vec![node];
+            let md = adf_to_markdown(&doc).unwrap();
+            assert_eq!(md, written);
+            let (back, warned) = warnings::collect_sync(|| markdown_to_adf(&md));
+            assert_eq!(back.unwrap(), doc, "{md:?}");
+            assert_eq!(warned, Vec::<String>::new(), "{md:?}");
+            // Trimming the end of the text, as editors and agents do, keeps it.
+            assert_eq!(markdown_to_adf(md.trim_end()).unwrap(), doc, "{md:?}");
+        }
     }
 }
