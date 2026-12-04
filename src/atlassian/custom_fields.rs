@@ -1366,6 +1366,7 @@ mod tests {
                     allowed_values: Vec::new(),
                     allowed_options: Vec::new(),
                     required: false,
+                    has_default: false,
                 },
             );
         }
@@ -1384,6 +1385,7 @@ mod tests {
                 allowed_values: Vec::new(),
                 allowed_options: Vec::new(),
                 required: false,
+                has_default: false,
             },
         );
         EditMeta { fields }
@@ -1404,6 +1406,7 @@ mod tests {
                 allowed_values: allowed.iter().map(|v| (*v).to_string()).collect(),
                 allowed_options: Vec::new(),
                 required: false,
+                has_default: false,
             },
         );
         EditMeta { fields }
@@ -3211,6 +3214,7 @@ content:
                 allowed_values: Vec::new(),
                 allowed_options: Vec::new(),
                 required: false,
+                has_default: false,
             },
         );
         editmeta

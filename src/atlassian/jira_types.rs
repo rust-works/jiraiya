@@ -149,6 +149,19 @@ pub struct EditMetaField {
     /// Whether the screen marks the field required, so it cannot be emptied:
     /// a sub-task's `parent`, for one. `false` when the meta leaves it out.
     pub required: bool,
+
+    /// Whether Jira gives the field a value when a create leaves it out, as it
+    /// does the priority. Only a create screen says so.
+    pub has_default: bool,
+}
+
+/// The create screen of a project and issue type, with the type it is of.
+#[derive(Debug, Clone)]
+pub struct CreateScreen {
+    /// The issue type's name, as the site spells it.
+    pub issue_type: String,
+    /// The screen's fields.
+    pub meta: EditMeta,
 }
 
 /// Schema type information for an editable field.
@@ -2155,6 +2168,10 @@ pub(crate) struct JiraEditMetaField {
     pub(crate) allowed_values: Vec<JiraAllowedValueRaw>,
     #[serde(default)]
     pub(crate) required: bool,
+    #[serde(rename = "hasDefaultValue", default)]
+    pub(crate) has_default_value: bool,
+    #[serde(rename = "defaultValue", default)]
+    pub(crate) default_value: Option<serde_json::Value>,
 }
 
 impl JiraEditMetaField {

@@ -1373,8 +1373,20 @@ pub(crate) const HIERARCHY_TYPES: [(&str, bool, i32); 4] = [
 ];
 
 /// Mocks the issue types that can be created in `project`:
-/// [`HIERARCHY_TYPES`].
+/// [`HIERARCHY_TYPES`], each with a create screen that requires nothing unless
+/// a test mounts another.
 pub(crate) async fn mount_issue_types(server: &wiremock::MockServer, project: &str) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(format!(
+            "^/rest/api/3/issue/createmeta/{project}/issuetypes/[0-9]+$"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"total": 0, "fields": []})),
+        )
+        .with_priority(250)
+        .mount(server)
+        .await;
     let types = issue_types_json(&HIERARCHY_TYPES);
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path(format!(

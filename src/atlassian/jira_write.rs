@@ -3411,6 +3411,7 @@ mod tests {
             allowed_values: Vec::new(),
             allowed_options: Vec::new(),
             required: false,
+            has_default: false,
         };
         let mut editmeta = Some(EditMeta {
             fields: BTreeMap::from([("reporter".to_string(), reporter)]),

@@ -25,9 +25,12 @@ use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, ConfluenceFrontmatter, CustomFieldSection,
     JfmFrontmatter, JiraCreateFrontmatter,
 };
+use crate::atlassian::jira_create_check::NewIssue;
 use crate::atlassian::jira_hierarchy::check_parent_input;
 use crate::atlassian::jira_label::check_labels;
-use crate::atlassian::jira_types::{AssignableScope, EditMeta, JiraCreatedIssue, JiraField};
+use crate::atlassian::jira_types::{
+    AssignableScope, CreateScreen, EditMeta, JiraCreatedIssue, JiraField,
+};
 use crate::atlassian::jira_write::{
     check_account_id, matching_ids, overridden_warning, resolve_assignee, site_spelling,
     FRONTMATTER_KEYS,
@@ -192,6 +195,25 @@ impl ResolvedJiraCreate {
             &[]
         } else {
             &self.labels
+        }
+    }
+
+    /// The issue as it would be created with `fields`, the fields
+    /// [`plan_create_fields`] resolved, and `screen`, the create screen if it
+    /// read it.
+    pub fn new_issue<'a>(
+        &'a self,
+        fields: &'a BTreeMap<String, serde_json::Value>,
+        screen: Option<&'a CreateScreen>,
+    ) -> NewIssue<'a> {
+        NewIssue {
+            project: &self.project,
+            issue_type: &self.issue_type,
+            fields,
+            summary: self.summary_for(fields).is_some(),
+            description: self.has_body(),
+            labels: !self.labels_for(fields).is_empty(),
+            screen,
         }
     }
 
@@ -540,12 +562,18 @@ pub async fn resolve_create_custom_fields(
     issue_type: &str,
     custom_scalars: &BTreeMap<String, serde_norway::Value>,
     custom_sections: &[CustomFieldSection],
-) -> Result<BTreeMap<String, serde_json::Value>> {
+) -> Result<CreateFields> {
     if custom_scalars.is_empty() && custom_sections.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(CreateFields::default());
     }
-    let createmeta = read_create_screen(client, project, issue_type).await?;
-    resolve_custom_fields(custom_scalars, custom_sections, &createmeta).map_err(on_create_screen)
+    let screen = read_create_screen(client, project, issue_type).await?;
+    let fields = resolve_custom_fields(custom_scalars, custom_sections, &screen.meta)
+        .map_err(on_create_screen)?;
+    Ok(CreateFields {
+        fields,
+        warnings: Vec::new(),
+        screen: Some(screen),
+    })
 }
 
 /// The create screen of a project and issue type, which must have fields.
@@ -553,15 +581,15 @@ async fn read_create_screen(
     client: &AtlassianClient,
     project: &str,
     issue_type: &str,
-) -> Result<EditMeta> {
-    let createmeta = client.get_createmeta(project, issue_type).await?;
-    if createmeta.fields.is_empty() {
+) -> Result<CreateScreen> {
+    let screen = client.get_create_screen(project, issue_type).await?;
+    if screen.meta.fields.is_empty() {
         anyhow::bail!(
             "No create screen found for project {project:?} and issue type {issue_type:?}: check \
              that both exist and that you may create issues in the project"
         );
     }
-    Ok(createmeta)
+    Ok(screen)
 }
 
 /// What a create from a document sends beyond its project, issue type, summary,
@@ -573,6 +601,18 @@ pub struct CreateFields {
     /// Parts of the document that will not be applied, one warning each,
     /// without a `warning: ` prefix.
     pub warnings: Vec<String>,
+    /// The create screen, when the fields were resolved against it.
+    pub screen: Option<CreateScreen>,
+}
+
+impl CreateFields {
+    /// The issue type to send for `requested`: as the site spells it, when the
+    /// create screen was read.
+    pub fn issue_type<'a>(&'a self, requested: &'a str) -> &'a str {
+        self.screen
+            .as_ref()
+            .map_or(requested, |screen| &screen.issue_type)
+    }
 }
 
 /// The fields of a create that need nothing read from the site.
@@ -616,9 +656,8 @@ pub async fn plan_create_fields(
         None
     };
     let explicit = match &screen {
-        Some(screen) => {
-            resolve_custom_fields(&create.set_fields, &[], screen).map_err(on_create_screen)?
-        }
+        Some(screen) => resolve_custom_fields(&create.set_fields, &[], &screen.meta)
+            .map_err(on_create_screen)?,
         None => BTreeMap::new(),
     };
     // Issue #200: one of the two would be silently lost.
@@ -636,7 +675,7 @@ pub async fn plan_create_fields(
 
     let mut plan = CreateFields {
         fields: offline_create_fields(create),
-        warnings: Vec::new(),
+        ..CreateFields::default()
     };
     if create.summary.is_some() && field_summary {
         plan.overridden(create, "summary");
@@ -652,7 +691,7 @@ pub async fn plan_create_fields(
             plan.overridden(create, "parent");
         } else if screen
             .as_ref()
-            .is_some_and(|s| s.fields.contains_key("parent"))
+            .is_some_and(|s| s.meta.fields.contains_key("parent"))
         {
             plan.fields
                 .insert("parent".to_string(), serde_json::json!({ "key": parent }));
@@ -688,7 +727,7 @@ pub async fn plan_create_fields(
         // reporter, which a caller without the permission cannot set.
         if screen
             .as_ref()
-            .is_some_and(|s| s.fields.contains_key("reporter"))
+            .is_some_and(|s| s.meta.fields.contains_key("reporter"))
         {
             plan.fields.insert(
                 "reporter".to_string(),
@@ -711,8 +750,9 @@ pub async fn plan_create_fields(
     check_priority(client, create, &mut plan).await?;
 
     if let Some(screen) = &screen {
-        plan_document_custom_fields(client, create, screen, &explicit, &mut plan).await?;
+        plan_document_custom_fields(client, create, &screen.meta, &explicit, &mut plan).await?;
     }
+    plan.screen = screen;
     plan.fields.extend(explicit);
     Ok(plan)
 }
@@ -925,17 +965,19 @@ fn quoted(names: &[String]) -> String {
     quoted.join(", ")
 }
 
-/// Creates the issue `create` describes, with the fields
-/// [`plan_create_fields`] resolved for it.
+/// Creates the issue `create` describes as an `issue_type`
+/// ([`CreateFields::issue_type`]), with the fields [`plan_create_fields`]
+/// resolved for it.
 pub async fn create_planned_jira_issue(
     client: &AtlassianClient,
     create: &ResolvedJiraCreate,
+    issue_type: &str,
     fields: &BTreeMap<String, serde_json::Value>,
 ) -> Result<JiraCreatedIssue> {
     client
         .create_issue_with_custom_fields(
             &create.project,
-            &create.issue_type,
+            issue_type,
             create.summary_for(fields),
             create.description_adf(fields),
             &create.labels,

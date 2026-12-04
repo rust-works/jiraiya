@@ -2365,13 +2365,15 @@ WHAT IS COPIED:
   Comments, worklogs, history, watchers, votes and remote links are never
   copied.
 
-  Everything is checked before anything is created, each issue's type and
-  parent too: a clone that would be a sub-task or an epic cannot take
-  --with-subtasks; a sub-task cloned as a standard issue must drop the parent
-  it keeps (--set-field parent=); and a sub-task cloned into another project
-  needs a parent there (--set-field parent=<KEY>). A failure after the clone is
-  created (a link, an attachment, a sub-task) does not stop the rest: it is
-  listed under `failed:` and the command exits non-zero.
+  Everything is checked before anything is created, each issue's type, parent
+  and required fields too: a clone that would be a sub-task or an epic cannot
+  take --with-subtasks; a sub-task cloned as a standard issue must drop the
+  parent it keeps (--set-field parent=); a sub-task cloned into another project
+  needs a parent there (--set-field parent=<KEY>); and a required field a clone
+  would leave empty stops it (--set-field gives it to the clone, but not to the
+  sub-tasks' clones). A failure after the clone is created (a link, an
+  attachment, a sub-task) does not stop the rest: it is listed under `failed:`
+  and the command exits non-zero.
 
 
 ================================================================================
@@ -2585,7 +2587,7 @@ Options:
       --type <TYPE>             Issue type (e.g., "Task", "Bug", "Story"). Overrides frontmatter
       --summary <SUMMARY>       Issue summary/title. Overrides frontmatter
       --set-field <NAME=VALUE>  Set a custom field inline, e.g. `--set-field "Story Points=5"`. Repeatable
-      --dry-run                 Shows what would be sent without creating. Reads the site to check the issue type and the parent, and an assignee, a priority or custom fields; without credentials only the input is checked
+      --dry-run                 Shows what would be sent without creating. Reads the site to check the issue type, the parent and the fields the create screen requires, and an assignee, a priority or custom fields; without credentials only the input is checked
   -h, --help                    Print help (see more with '--help')
 
 JFM FRONTMATTER (--format jfm):

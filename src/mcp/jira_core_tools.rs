@@ -35,9 +35,10 @@ use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_bulk::run_bulk_create;
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
+use crate::atlassian::jira_create_check::{check_create, NewIssue};
 use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
 use crate::atlassian::jira_hierarchy::{
-    check_create, check_explicit_parent, check_explicit_type, removes_parent,
+    check_explicit_parent, check_explicit_type, removes_parent,
 };
 use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
@@ -941,15 +942,12 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         // the create would and nothing is sent.
         client.require_jira_cloud("Creating a Jira issue", ServerDcGap::RichText)?;
         let plan = plan_create_fields(client, &resolved).await?;
-        if params.dry_run {
-            check_create(
-                client,
-                &resolved.project,
-                &resolved.issue_type,
-                &plan.fields,
-            )
-            .await?;
-        }
+        let issue_type = if params.dry_run {
+            let issue = resolved.new_issue(&plan.fields, plan.screen.as_ref());
+            check_create(client, &issue).await?
+        } else {
+            plan.issue_type(&resolved.issue_type).to_string()
+        };
         let mut warnings = resolved.warnings();
         warnings.extend(plan.warnings);
         for warning in &warnings {
@@ -959,14 +957,16 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         let body = if params.dry_run {
             jira_create_dry_run_preview(
                 &resolved.project,
-                &resolved.issue_type,
+                &issue_type,
                 resolved.summary_for(&plan.fields),
                 resolved.description_adf(&plan.fields),
                 &resolved.labels,
                 &plan.fields,
             )?
         } else {
-            yaml_result(&create_planned_jira_issue(client, &resolved, &plan.fields).await?)?
+            let created =
+                create_planned_jira_issue(client, &resolved, &issue_type, &plan.fields).await?;
+            yaml_result(&created)?
         };
         return Ok(prepend_warnings_key(&warnings, body));
     }
@@ -1022,26 +1022,37 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
     }
 
     client.require_jira_cloud("Creating a Jira issue", ServerDcGap::RichText)?;
-    let resolved =
+    let plan =
         resolve_create_custom_fields(client, project, issue_type, &custom_scalars, &[]).await?;
+    let resolved = &plan.fields;
     description_twice(resolved.keys().collect())?;
     summary_once(resolved.contains_key("summary"))?;
-    summary_field(&resolved)?;
+    summary_field(resolved)?;
 
     if params.dry_run {
-        check_create(client, project, issue_type, &resolved).await?;
-        return jira_create_dry_run_preview(
+        let issue = NewIssue {
             project,
             issue_type,
+            fields: resolved,
+            summary: summary.is_some(),
+            description: adf.as_ref().is_some_and(|adf| !adf.content.is_empty()),
+            labels: false,
+            screen: plan.screen.as_ref(),
+        };
+        let issue_type = check_create(client, &issue).await?;
+        return jira_create_dry_run_preview(
+            project,
+            &issue_type,
             summary,
             adf.as_ref(),
             &[],
-            &resolved,
+            resolved,
         );
     }
 
+    let issue_type = plan.issue_type(issue_type);
     let created = client
-        .create_issue_with_custom_fields(project, issue_type, summary, adf.as_ref(), &[], &resolved)
+        .create_issue_with_custom_fields(project, issue_type, summary, adf.as_ref(), &[], resolved)
         .await?;
     yaml_result(&created)
 }
@@ -1903,7 +1914,8 @@ impl JiraiyaServer {
                        resolves the input and returns the request that would be sent (method, path, \
                        body) without creating the issue (mirrors the CLI's \
                        `jiraiya jira create --dry-run`); it fails for a type the project does not \
-                       have, a sub-task without a parent, or a parent Jira would refuse. A parent \
+                       have, a sub-task without a parent, a parent Jira would refuse, or a field \
+                       the create screen requires that is left empty. A parent \
                        is an issue key, not a URL. Returns the new issue key and \
                        self URL as YAML. Creates a single issue; to create several issues at once \
                        (and optionally link them, e.g. epic decomposition) use `jira_bulk_create`.",
@@ -4423,6 +4435,13 @@ mod tests {
             .and(path("/rest/api/3/issue/createmeta/PROJ/issuetypes"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issueTypes": [{"id": "1", "name": "10001"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/PROJ/issuetypes/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total": 0, "fields": []
             })))
             .mount(&server)
             .await;
@@ -9379,6 +9398,80 @@ mod tests {
         assert!(yaml.contains("path: /rest/api/3/issue"));
         assert!(yaml.contains("summary: A task"));
         assert!(yaml.contains("PROJ"));
+    }
+
+    /// Mocks a `Sub-task` create screen that requires `Team`, and the create.
+    async fn mount_team_screen(server: &MockServer) {
+        crate::test_support::mount_create_screen(
+            server,
+            "PROJ",
+            "Sub-task",
+            serde_json::json!({
+                "parent": {"name": "Parent", "schema": {"type": "issuelink", "system": "parent"}},
+                "customfield_1": {"name": "Team", "required": true, "schema": {"type": "string"}}
+            }),
+        )
+        .await;
+        crate::test_support::mount_issue_place(server, "PROJ-1", "Task").await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_partial_json(
+                serde_json::json!({"fields": {"issuetype": {"name": "Sub-task"}}}),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100", "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_checks_required_fields_and_sends_the_sites_type_name() {
+        // Issues rust-works/jiraiya#673 and #675.
+        let server = MockServer::start().await;
+        mount_team_screen(&server).await;
+        let client = mock_client(&server.uri());
+        let params = |custom_fields: serde_json::Value, dry_run| JiraCreateParams {
+            description_path: None,
+            document_path: None,
+            document: None,
+            project: Some("PROJ".to_string()),
+            summary: Some("S".to_string()),
+            description: None,
+            issue_type: Some("sub-task".to_string()),
+            custom_fields: Some(serde_json::from_value(custom_fields).unwrap()),
+            dry_run,
+        };
+        let parent = serde_json::json!({"parent": "PROJ-1"});
+        let both = serde_json::json!({"parent": "PROJ-1", "Team": "Red"});
+
+        let err = run_jira_create(&client, &params(parent.clone(), true))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("leaves empty: \"Team\" (customfield_1)"),
+            "{err}"
+        );
+        let preview = run_jira_create(&client, &params(both.clone(), true))
+            .await
+            .unwrap();
+        assert!(preview.contains("name: Sub-task"), "{preview}");
+        let created = run_jira_create(&client, &params(both, false))
+            .await
+            .unwrap();
+        assert!(created.contains("PROJ-100"), "{created}");
+
+        let doc = "---\ntype: jira\nproject: PROJ\nsummary: S\nissue_type: SUB-TASK\n\
+                   parent: PROJ-1\ncustom_fields:\n  Team: Red\n---\n";
+        let mut document = jira_create_doc_params(doc, None);
+        document.dry_run = true;
+        let preview = run_jira_create(&client, &document).await.unwrap();
+        assert!(preview.contains("name: Sub-task"), "{preview}");
+        document.dry_run = false;
+        let created = run_jira_create(&client, &document).await.unwrap();
+        assert!(created.contains("PROJ-100"), "{created}");
     }
 
     #[tokio::test]

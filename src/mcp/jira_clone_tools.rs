@@ -122,7 +122,9 @@ impl JiraiyaServer {
                        again with the clone in the original's place (a link between two issues \
                        being cloned joins their clones), `with_attachments` copies each \
                        attachment. Comments, worklogs, history, watchers, votes and remote links \
-                       are never copied. Everything is checked first, types and parents too: a \
+                       are never copied. Everything is checked first, types, parents and required fields too (an \
+                       empty required field stops the clone; `custom_fields` does not reach \
+                       the sub-tasks' clones): a \
                        clone that would be a sub-task or an epic cannot take `with_subtasks`, \
                        and a sub-task needs a standard parent in its project (set or remove the \
                        copied one with `custom_fields` `parent`). A failure after the clone \
