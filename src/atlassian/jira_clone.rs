@@ -3364,6 +3364,29 @@ mod tests {
     }
 
     #[test]
+    fn a_subtask_without_a_type_is_given_none() {
+        let issue = JiraIssue {
+            key: "PROJ-2".to_string(),
+            summary: String::new(),
+            description_adf: None,
+            status: None,
+            issue_type: None,
+            assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
+            priority: None,
+            labels: Vec::new(),
+            parent: None,
+            custom_fields: Vec::new(),
+        };
+        let mut warnings = Vec::new();
+        let chosen = subtask_clone_type(&[], "PROJ", &issue, &mut warnings).unwrap();
+        assert_eq!(chosen, None);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
     fn links_with_no_issue_at_the_other_end_are_skipped() {
         let issue = JiraIssue {
             key: "PROJ-1".to_string(),
