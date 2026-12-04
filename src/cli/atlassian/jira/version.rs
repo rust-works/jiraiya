@@ -293,7 +293,8 @@ pub struct ReleaseCommand {
     /// Version ID (from `version list`).
     pub version_id: String,
 
-    /// Release date (ISO 8601, "YYYY-MM-DD"). Defaults to leaving it unset.
+    /// Release date (ISO 8601, "YYYY-MM-DD"). Without it the version keeps the
+    /// release date it has, if any.
     #[arg(long)]
     pub release_date: Option<String>,
 

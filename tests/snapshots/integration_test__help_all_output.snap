@@ -3883,7 +3883,7 @@ Arguments:
   <VERSION_ID>  Version ID (from `version list`)
 
 Options:
-      --release-date <RELEASE_DATE>  Release date (ISO 8601, "YYYY-MM-DD"). Defaults to leaving it unset
+      --release-date <RELEASE_DATE>  Release date (ISO 8601, "YYYY-MM-DD"). Without it the version keeps the release date it has, if any
       --require-resolved             Refuse to release, changing nothing, while any of the version's issues are unresolved (or when they cannot be counted)
   -h, --help                         Print help (see more with '--help')
 

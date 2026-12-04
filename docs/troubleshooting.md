@@ -205,6 +205,7 @@ Center. See also
 | `Unknown Confluence frontmatter key(s): ...`    | Remove the key.                                                                                                     |
 | `Unknown JIRA frontmatter key(s): ...`          | Remove the key, or put a custom field under `custom_fields:`.                                                       |
 | `Unknown custom field '...'`                    | The field is not on that screen, or the name differs in case. The error lists the fields that are.                  |
+| `The system field '...' is not on ...`          | A Jira system field, such as `Fix versions`, that screen does not have. The error lists the fields it does.         |
 
 The rules are in the [JFM specification](specs/jfm.md#writing-a-confluence-document-back).
 

@@ -927,7 +927,8 @@ pub(crate) async fn version_create_yaml(
 pub struct VersionReleaseParams {
     /// Version ID (from `jira_version_list`).
     pub version_id: String,
-    /// Release date (ISO 8601, `YYYY-MM-DD`). Validated client-side.
+    /// Release date (ISO 8601, `YYYY-MM-DD`). Validated client-side. Without
+    /// it the version keeps the release date it has, if any.
     #[serde(default)]
     pub release_date: Option<String>,
     /// When `true`, refuse to release (changing nothing) while any of the
