@@ -2335,16 +2335,18 @@ Arguments:
   <KEY>  Key of the issue to clone (e.g., PROJ-123)
 
 Options:
-      --summary <SUMMARY>       The clone's summary, in place of the original's
-      --summary-prefix <TEXT>   What the original's summary is prefixed with (default: "CLONE - "); "" keeps it as it is
-      --project <PROJECT>       The project to clone into (default: the original's). The original's parent is not copied into another project. Also takes the project's URL
-      --type <TYPE>             The clone's issue type (default: the original's)
-      --set-field <NAME=VALUE>  Set a field on the clone, over the copied value, as `jira create --set-field` does. Repeatable. An empty VALUE clears the field, which leaves a copied value the target rejects out of the clone (and out of the sub-tasks' clones)
-      --with-subtasks           Clone each sub-task under the clone
-      --with-links              Copy each issue link to the clone
-      --with-attachments        Copy each attachment to the clone
-      --dry-run                 Shows the issues that would be created, the links and the attachments, and creates nothing. Reads the original, the create screens, the issue types and the parent
-  -h, --help                    Print help (see more with '--help')
+      --summary <SUMMARY>           The clone's summary, in place of the original's
+      --summary-prefix <TEXT>       What the original's summary is prefixed with (default: "CLONE - "); "" keeps it as it is
+      --project <PROJECT>           The project to clone into (default: the original's). The original's parent is not copied into another project. Also takes the project's URL
+      --type <TYPE>                 The clone's issue type (default: the original's)
+      --set-field <NAME=VALUE>      Set a field on the clone, over the copied value, as `jira create --set-field` does. Repeatable. An empty VALUE clears the field, which leaves a copied value the target rejects out of the clone (and out of the sub-tasks' clones)
+      --with-subtasks               Clone each sub-task under the clone
+      --subtask-type <TYPE>         The type of the sub-tasks' clones: a sub-task type of the project the clone goes to (default: each original's, or the project's only sub-task type where it has none of that name)
+      --subtask-field <NAME=VALUE>  Set a field on each sub-task's clone, over the copied value, as --set-field does on the clone. Repeatable. An empty VALUE clears the field. The parent, project and type cannot be set this way
+      --with-links                  Copy each issue link to the clone
+      --with-attachments            Copy each attachment to the clone
+      --dry-run                     Shows the issues that would be created, the links and the attachments, and creates nothing. Reads the original, the create screens, the issue types and the parent
+  -h, --help                        Print help (see more with '--help')
 
 WHAT IS COPIED:
   The fields the target's create screen accepts, as `jira read --all-fields`
@@ -2359,8 +2361,14 @@ WHAT IS COPIED:
   place (but for the original's own Cloners links), and --with-attachments
   copies each attachment. They apply to the
   sub-tasks' clones too. --set-field applies to the clone only, but a field it
-  clears is left out of the sub-tasks' clones too. A link between two issues
-  being cloned joins their clones.
+  clears is left out of the sub-tasks' clones too; --subtask-field sets a field
+  on each sub-task's clone. A link between two issues being cloned joins their
+  clones.
+
+  A sub-task's clone keeps its type where the project has a sub-task type of
+  that name; otherwise it takes the project's only sub-task type, with a
+  warning, and with more than one the clone is refused until --subtask-type
+  names one.
 
   Comments, worklogs, history, watchers, votes and remote links are never
   copied.
@@ -2370,8 +2378,8 @@ WHAT IS COPIED:
   take --with-subtasks; a sub-task cloned as a standard issue must drop the
   parent it keeps (--set-field parent=); a sub-task cloned into another project
   needs a parent there (--set-field parent=<KEY>); and a required field a clone
-  would leave empty stops it (--set-field gives it to the clone, but not to the
-  sub-tasks' clones). A failure after the clone is created (a link, an
+  would leave empty stops it (--set-field gives it to the clone, --subtask-field
+  to the sub-tasks' clones). A failure after the clone is created (a link, an
   attachment, a sub-task) does not stop the rest: it is listed under `failed:`
   and the command exits non-zero.
 
@@ -3181,17 +3189,19 @@ Arguments:
   [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`. Also takes the issue's URL
 
 Options:
-      --jql <JQL>             Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
-      --project <KEY>         Destination project key. Also takes the project's URL
-      --type <NAME|ID>        Destination issue type, by name (any case) or ID, as the destination project offers it
-      --parent <KEY>          Destination parent issue (key or ID). Required when the type is a subtask type; makes the issues children of an epic otherwise. Also takes the issue's URL
-      --status-map <FROM=TO>  Moves the issues in status FROM to the destination's status TO, each a name (any case) or ID: `--status-map "In Review=In Progress"`. Can be used multiple times. FROM is a status the issues are in and the destination workflow lacks (Jira keeps a status it has), TO one of the destination workflow's. With it Jira stops sending statuses the destination lacks to its initial status, so each such status must be mapped. Subtasks that move with the issues are not mapped: one in a status the destination lacks goes to its initial status
-      --field <NAME=VALUE>    Gives a value for a field the destination requires, by name (any case) or ID on its create screen: `--field "Fix versions=1.0"`. Can be used multiple times. Issues that have a value keep it. VALUE is text: JFM for a rich-text field; for a list field, comma-separated values or `[a, b]`. Select options, versions, components and other values the screen lists are named (any case) or given by ID, and sent as IDs; other values as written. A field the destination does not require is refused, since Jira ignores it. With it Jira stops inferring required field values, so give one for each required field some issue leaves empty. Subtasks that move with the issues keep their own values: Jira refuses the move if one leaves a required field empty
-      --no-notify             Sends no bulk change notification email. Jira sends one by default
-      --wait                  Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
-      --force                 Skips the confirmation prompt
-      --dry-run               Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
-  -h, --help                  Print help (see more with '--help')
+      --jql <JQL>                   Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
+      --project <KEY>               Destination project key. Also takes the project's URL
+      --type <NAME|ID>              Destination issue type, by name (any case) or ID, as the destination project offers it
+      --parent <KEY>                Destination parent issue (key or ID). Required when the type is a subtask type; makes the issues children of an epic otherwise. Also takes the issue's URL
+      --status-map <FROM=TO>        Moves the issues in status FROM to the destination's status TO, each a name (any case) or ID: `--status-map "In Review=In Progress"`. Can be used multiple times. FROM is a status the issues are in and the destination workflow lacks (Jira keeps a status it has), TO one of the destination workflow's. With it Jira stops sending statuses the destination lacks to its initial status, so each such status must be mapped. Subtasks that move with the issues are not mapped: one in a status the destination lacks goes to its initial status
+      --field <NAME=VALUE>          Gives a value for a field the destination requires, by name (any case) or ID on its create screen: `--field "Fix versions=1.0"`. Can be used multiple times. Issues that have a value keep it. VALUE is text: JFM for a rich-text field; for a list field, comma-separated values or `[a, b]`. Select options, versions, components and other values the screen lists are named (any case) or given by ID, and sent as IDs; other values as written. A field the destination does not require is refused, since Jira ignores it. With it Jira stops inferring required field values, so give one for each required field some issue leaves empty. It does not reach subtasks that move with the issues: see --subtask-field
+      --subtask-type <NAME|ID>      The type the subtasks that move to the destination project with the issues take there, by name (any case) or ID: one of its subtask types. Without it, and without --subtask-field, Jira picks one. The issues must stay able to have subtasks, so not with a --type that is a subtask type or above a task, such as an epic
+      --subtask-field <NAME=VALUE>  Gives the subtasks that move to the destination project with the issues a value for a field their type there requires, as --field gives the issues one. Can be used multiple times. Subtasks that have a value keep it. With it Jira stops inferring required field values for them, so give one for each required field some subtask leaves empty. Where the destination has more than one subtask type, name theirs with --subtask-type
+      --no-notify                   Sends no bulk change notification email. Jira sends one by default
+      --wait                        Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
+      --force                       Skips the confirmation prompt
+      --dry-run                     Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
+  -h, --help                        Print help (see more with '--help')
 
 
 ================================================================================
