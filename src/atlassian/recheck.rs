@@ -339,9 +339,11 @@ pub async fn read_asked_removal(
     })
 }
 
-/// Checks `asked`, a delete of a page or blog post that a question was asked
-/// about, again after the answer. Returns the page or folder the content
-/// sits under now, which is not read on Server and Data Center.
+/// Checks `asked`, a delete that a question was asked about, again after the
+/// answer.
+///
+/// Returns the page or folder the content sits under now, which is not read on
+/// Server and Data Center.
 ///
 /// The delete is planned again from the content's status, and refused when it
 /// would now do something else. A permanent one is also refused when what it
