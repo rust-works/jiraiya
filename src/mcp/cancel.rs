@@ -22,7 +22,8 @@
 //! (rust-works/jiraiya#417), and a change of several requests stops between
 //! two of them ([`interrupt`]), recording what it did
 //! (rust-works/jiraiya#582). No change sends a request that changes the site
-//! again after the cancel (rust-works/jiraiya#624).
+//! again after the cancel (rust-works/jiraiya#624), and a purge, a draft
+//! discard or a comment delete is not sent at all (rust-works/jiraiya#661).
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1662,6 +1663,40 @@ mod server_tests {
                 assert!(delete_queries(&site).await.is_empty(), "{tool}");
             }
         }
+    }
+
+    /// rust-works/jiraiya#661: a comment has no trash, so a delete cancelled
+    /// while it reads the comment does not delete it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_comment_delete_cancelled_while_reading_deletes_nothing() {
+        let guard = EnvGuard::take();
+        let site = MockServer::start().await;
+        let _home = guard.set_credentials(&site.uri());
+        let endpoint = "/wiki/api/v2/footer-comments/5";
+        let read = ResponseTemplate::new(200).set_body_json(json!({"id": "5", "pageId": "456"}));
+        mount_held_after(&site, "GET", endpoint, 0, read).await;
+        let replies = "/wiki/api/v2/footer-comments/5/children";
+        mount(
+            &site,
+            "GET",
+            replies,
+            json!({"results": []}),
+            Duration::ZERO,
+        )
+        .await;
+
+        let arguments = json!({"comment_id": "5", "kind": "footer", "confirm": true});
+        let error =
+            cancel_while_writing(&site, "confluence_comment_delete", arguments, endpoint, 1).await;
+
+        assert!(
+            error.contains(
+                "cancelled before anything was submitted: Footer comment 5 on page 456 was not \
+                 deleted"
+            ),
+            "{error}"
+        );
+        assert!(delete_queries(&site).await.is_empty());
     }
 
     /// Either request of the two, rate limited and cancelled, is not sent

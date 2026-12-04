@@ -2008,6 +2008,8 @@ pub async fn delete_comment_result(
     let deleted = api
         .delete_page_comment(comment_id, kind, on_replies)
         .await?;
+    // For a call cancelled during the delete.
+    TaskCall::current().record(format!("Deleted comment {comment_id}"));
     let mut message = format!("Comment {comment_id} deleted.");
     if let Some(note) = deleted.mark_note() {
         message = format!("{message} {note}");
@@ -3730,7 +3732,7 @@ impl JiraiyaServer {
             params.confirm,
         )
         .await
-        .map_err(tool_error)?;
+        .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(yaml))
     }
 
