@@ -455,7 +455,7 @@ field is optional.
 | Field                | Effect                                                              | Fallback                                        |
 |----------------------|---------------------------------------------------------------------|-------------------------------------------------|
 | `log_level`          | Tracing filter for the server, e.g. `info` or `jiraiya::mcp=debug`  | `warn`; `RUST_LOG` overrides it                 |
-| `max_response_bytes` | Cap on a tool response, documents excepted; `0` disables truncation | 100 KB                                          |
+| `max_response_bytes` | Cap on a tool result (exceptions below); `0` disables truncation    | 100 KB                                          |
 | `read_only`          | `true` exposes only the read-only tools                             | `false`; `JIRAIYA_MCP_READ_ONLY` overrides it   |
 | `toolsets`           | Toolsets to expose, e.g. `["jira-core", "confluence-pages"]`        | every tool; `JIRAIYA_MCP_TOOLSETS` overrides it |
 | `enabled_tools`      | Tools to expose by name, in addition to `toolsets`                  | none; `JIRAIYA_MCP_ENABLED_TOOLS` overrides it  |
@@ -465,7 +465,8 @@ The tool selection is not read from the `env` maps: a `JIRAIYA_MCP_*` variable
 set in one stops the server.
 
 `log_level` and the tool selection are read once at start-up, so a change needs
-a server restart. `max_response_bytes` is read per tool call. See
+a server restart. `max_response_bytes` is read per tool call; documents and the
+record of what a write did are not cut. See
 [mcp.md](mcp.md#response-size-cap) and [Tool selection](mcp.md#tool-selection).
 
 ## Tracing
