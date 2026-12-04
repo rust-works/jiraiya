@@ -352,9 +352,8 @@ impl DescriptionEffect {
     /// leaving it out by mistake would lose a change.
     pub async fn read(client: &AtlassianClient, key: &str, wanted: &AdfDocument) -> Option<Self> {
         let current = read_for_description(client, key).await?;
-        Self::of(&current, wanted)
-            .map_err(|err| report_not_compared(key, &err))
-            .ok()
+        // Fails only if `wanted` does not serialize.
+        Self::of(&current, wanted).ok()
     }
 
     /// The effect to report for `wanted` when there is no description to
@@ -416,14 +415,13 @@ async fn read_for_description(client: &AtlassianClient, key: &str) -> Option<Jir
     client
         .get_issue(key)
         .await
-        .map_err(|err| report_not_compared(key, &err))
+        .map_err(|err| {
+            warnings::report(format!(
+                "{key} was not read, so the description was not compared with its current \
+                 one: {err:#}"
+            ));
+        })
         .ok()
-}
-
-fn report_not_compared(key: &str, err: &anyhow::Error) {
-    warnings::report(format!(
-        "{key} was not read, so the description was not compared with its current one: {err:#}"
-    ));
 }
 
 /// Takes out of `fields` a description that says what that of `key` does.
@@ -1399,14 +1397,8 @@ fn says_what_is_held(
     id: &str,
     warned: &[String],
 ) -> bool {
-    if !is_rich_text_value(payload) {
-        return false;
-    }
     let held = current_values(current, id);
     let held = held.first();
-    if !held.is_none_or(is_rich_text_value) {
-        return false;
-    }
     if same_document(held, Some(payload)) {
         return true;
     }
