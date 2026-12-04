@@ -362,7 +362,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_read_many`       | Fetch several issues by key or ID in one call (Jira Cloud's bulk read): `{key, content}` each, `content` as `jira_read` returns it, or `{key, error}` for a key not found or not visible. Takes `jira_read`'s `format`, `fields` and `all_fields`.             |
 | `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both, or a saved filter's `filter_id` on its own. `has_more` says the limit cut the results. `fields` adds fields to each issue; `count: true` returns a count.     |
 | `jira_create`          | Create an issue. `custom_fields` takes a `{name-or-id: value}` map resolved against the create screen.                                                                                                                                                         |
-| `jira_clone`           | Clone an issue: the fields its create screen accepts (each one not copied is named under `warnings`) and a `Cloners` link; `with_subtasks`, `with_links`, `with_attachments` copy those too.                                                                   |
+| `jira_clone`           | Clone an issue: the fields its create screen accepts (each one not copied is warned of), a `Cloners` link and, if asked, sub-tasks (`subtask_type`, `subtask_custom_fields`), links, attachments.                                                              |
 | `jira_bulk_create`     | Create many issues and link them in one call. See [Bulk create](#bulk-create-jira_bulk_create).                                                                                                                                                                |
 | `jira_write`           | Update an issue's description, `assignee`, `reporter`, or raw-id `fields`; a JFM document also applies edited frontmatter.                                                                                                                                     |
 | `jira_patch`           | Edit one part of the description in place: replace the body under a heading (`section`), append to it, or replace text (`find`/`replace`), keeping the rest identical in ADF. See [Section edits](#section-edits-_patch-tools).                                |
@@ -1284,7 +1284,7 @@ where that call would fail before writing. These read from the site:
 | `jira_edit`                     | the edit screen, to resolve field names and values; for a `parent`, the issue and the new parent                                                                     |
 | `jira_write`                    | the issue, for `content`; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type; the issue and a new parent        |
 | `jira_assign`                   | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                       |
-| `jira_move`                     | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen; the sub-tasks   |
+| `jira_move`                     | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screens; the sub-tasks  |
 | `jira_bulk_transition`          | the issues `jql` matches; the transitions available to the issues                                                                                                    |
 | `jira_bulk_edit`                | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names                      |
 | `jira_link_parent`              | the issue and the new parent; with `remove`, the issue alone                                                                                                         |
@@ -1419,8 +1419,17 @@ needs Jira's global bulk change permission.
   components and other values the screen lists are named or given by ID, and
   sent as IDs; other values as written. A field the destination does not
   require is refused, since Jira ignores it. Issues that have a value keep it,
-  and only required fields some issue leaves empty need one. Subtasks keep their
-  own values: Jira refuses the move if one leaves a required field empty.
+  and only required fields some issue leaves empty need one. They do not reach
+  subtasks: Jira refuses the move if one leaves a required field empty. For the
+  subtasks that move to another project with the issues, `subtask_type` names
+  their type there (a name or ID; without it Jira picks one) and
+  `subtask_fields` gives values for the fields that type requires, as `fields`
+  does for the issues; without `subtask_type` they take the destination's only
+  subtask type, and are refused where it has several. Both are refused when no
+  subtask leaves its project, when `issue_type` is a subtask type or above a
+  task, and when some subtask of the selected issues is already in the
+  destination, since Jira takes this mapping only for every subtask of the
+  issues moved.
 
   Its dry run reads the subtasks of the selected issues and returns, beside the
   request, an `outcome` sentence, `issue_count` (the selected issues, as the

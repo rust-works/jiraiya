@@ -873,6 +873,10 @@ jiraiya jira clone PROJ-123
 # With the sub-tasks, the issue links and the attachments
 jiraiya jira clone PROJ-123 --with-subtasks --with-links --with-attachments
 
+# Into a project that wants another sub-task type and a field on each sub-task
+jiraiya jira clone PROJ-123 --project OTHER --with-subtasks \
+  --subtask-type "Sub-task" --set-field "Team=Platform" --subtask-field "Team=Platform"
+
 # Into another project and type, keeping the summary, with a field changed
 jiraiya jira clone PROJ-123 --project OTHER --type Bug --summary-prefix "" \
   --set-field "Story Points=3"
@@ -916,9 +920,17 @@ the like) are not copied and not reported.
   temporary directory and uploads them to the clone. One that cannot be
   downloaded is listed under `failed:`; the others are still copied.
 - **Sub-tasks.** `--with-subtasks` clones each sub-task under the clone,
-  keeping its summary and type. `--with-links` and `--with-attachments` apply
-  to them too; `--summary`, `--type` and `--set-field` do not, but a field
-  `--set-field` clears is left out of them too.
+  keeping its summary and, where the project has a sub-task type of that name,
+  its type. Where it has none (a `Subtask` cloned into a project that calls it
+  `Sub-task`), the clone takes the project's only sub-task type, and a warning
+  says so; where there are several, the clone is refused until
+  `--subtask-type` names one, which then applies to every sub-task's clone.
+  `--subtask-field NAME=VALUE` sets a field on each sub-task's clone, over the
+  copied value, as `--set-field` does on the clone; it cannot set the parent,
+  project or type. `--with-links` and `--with-attachments` apply to the
+  sub-tasks too; `--summary`, `--type` and `--set-field` do not, but a field
+  `--set-field` clears is left out of them too (unless `--subtask-field` gives
+  it).
 
 Comments, worklogs, history, watchers, votes and remote (web) links are never
 copied, and the clone starts in its workflow's first status.
@@ -929,8 +941,7 @@ take `--with-subtasks`; a sub-task cloned as a standard issue must drop the
 parent it keeps (`--set-field parent=`); and a sub-task cloned into another
 project needs a parent there (`--set-field parent=<KEY>`). A field a create
 screen requires that a clone would leave empty stops the clone too: give it with
-`--set-field`. That gives a sub-task's clone no value, so set it on the sub-task
-first, or clone without `--with-subtasks`.
+`--set-field` for the clone, or `--subtask-field` for the sub-tasks' clones.
 
 Prints a YAML report: each clone's `original`, `key`, `self_url`, the `links`
 made and the `attachments` copied. Jira has no transactions, so a failure
@@ -1107,6 +1118,9 @@ jiraiya jira move PROJ-7 --project NEW --type Subtask --parent NEW-3
 jiraiya jira move --jql "project = PROJ AND labels = migrate" --project NEW --type Story --wait
 jiraiya jira move PROJ-1 --project NEW --type Task --status-map "In Review=In Progress" \
   --field "Fix versions=1.0" --field "Team=Platform"
+# Choosing the type of the subtasks that go along, and their required fields
+jiraiya jira move PROJ-1 --project NEW --type Task --field "Team=Platform" \
+  --subtask-type "Sub-task" --subtask-field "Team=Platform"
 
 # Transition many issues; the name is resolved in each workflow
 jiraiya jira bulk transitions --jql "sprint in openSprints()"
@@ -1160,13 +1174,13 @@ jiraiya jira bulk create batch.yaml
   Sub-tasks PROJ-2, PROJ-3 move to NEW with their parent.
   In NEW, PROJ-2, PROJ-3 get new keys and the type "Sub-task".
   The "Sub-task" workflow of NEW lacks "In Review" (PROJ-3): that sub-task goes to its initial status, whatever the status mappings say.
-  NEW requires of a "Sub-task" what sub-tasks leave empty: "Team" (customfield_10001; empty on PROJ-2, PROJ-3). Expect Jira to refuse the whole move; field values given for the move do not reach sub-tasks.
+  NEW requires of a "Sub-task" what sub-tasks leave empty: "Team" (customfield_10001; empty on PROJ-2, PROJ-3). Expect Jira to refuse the whole move unless `--subtask-field` (MCP: `subtask_fields`) gives each a value; `--field` (MCP: `fields`) values do not reach sub-tasks.
   Expect Jira to clear what belongs to the old project: components (PROJ-2); and the values of sub-task fields that NEW does not have.
   ```
 
   These are warnings read from the destination's workflows and create screens,
-  so the move is still yours to confirm. `--force` without `--dry-run` does not
-  read the subtasks.
+  so the move is still yours to confirm. `--force` without `--dry-run` reads the
+  subtasks only for `--subtask-type` or `--subtask-field`.
 - `jira move --status-map FROM=TO` chooses where the issues in status FROM go:
   FROM is a status the issues are in and TO one of the destination workflow's,
   each a name (any case) or ID. With any mapping Jira no longer sends the
@@ -1180,7 +1194,20 @@ jiraiya jira bulk create batch.yaml
   when a mapping names that status. A subtask keeps its own field values, and
   `--field` does not reach it: if one leaves a field the destination requires
   empty, Jira refuses the whole move (HTTP 400, before anything changes),
-  naming the subtask and the field.
+  naming the subtask and the field. `--subtask-field` gives it a value.
+- `jira move --subtask-type NAME|ID` chooses the type the subtasks that move to
+  another project with the selected issues take there (without it Jira picks
+  one of the project's subtask types), and `--subtask-field NAME=VALUE` gives
+  them a value for a field that type requires, resolved and sent as `--field`
+  is: subtasks that have a value keep it, a field the type does not require is
+  refused, and with any, give one for each required field that some subtask
+  leaves empty. Without `--subtask-type`, `--subtask-field` takes the
+  destination's only subtask type, and is refused where there are several. Each
+  subtask keeps its parent. Both are refused when the move names no subtask
+  that leaves its project, when `--type` is a subtask type or above a task
+  (an epic), and when some subtask of the selected issues is already in the
+  destination: Jira takes this mapping only for every subtask of the issues
+  moved, so move the issues already there on their own.
 - `jira move --field NAME=VALUE` gives a value for a field the destination
   requires, named (any case) or by ID as its create screen lists it. Issues
   that have a value keep it. VALUE is JFM for a rich-text field and `a,b` or
