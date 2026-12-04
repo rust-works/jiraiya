@@ -946,7 +946,7 @@ pub(crate) mod tests {
             found.notes,
             [
                 "Sub-task DEST-2 stays under its parent.",
-                "Sub-tasks P-2, P-3, P-4 move to DEST with their parents.",
+                "Sub-tasks P-2, P-3, P-4 move to DEST with their parent.",
                 "In DEST, P-2, P-3, P-4 get new keys and the type \"Sub-task\".",
                 "The \"Sub-task\" workflow of DEST lacks \"Review\" (P-2, P-4): those sub-tasks \
                  go to its initial status, whatever the status mappings say.",
