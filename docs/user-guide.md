@@ -1096,6 +1096,10 @@ jiraiya jira bulk create batch.yaml
   workflow there lacks its status, and Jira clears its components, fix
   versions, affected versions and the values of fields that project does not
   have (labels, due date and priority were kept in a live move).
+- Jira refuses to convert an issue to a subtask type in another project when
+  one of its subtasks is in a status the workflow there lacks, and
+  `--status-map` does not help. Move it to that project as another type first,
+  then convert it there, naming it by its new key.
 - The prompt and `--dry-run` name the subtasks of the selected issues and say
   which of the above applies, including the required fields they leave empty,
   for which Jira refuses the whole move:
