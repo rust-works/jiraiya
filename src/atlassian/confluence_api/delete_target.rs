@@ -396,7 +396,7 @@ impl ConfluenceApi {
     }
 
     /// Whether `restriction` is in place on page `page_id`, failing when the
-    /// page does not exist.
+    /// page does not exist, or when that cannot be read.
     ///
     /// `GET` of the restriction's own URL answers 200 when the user or group
     /// holds it, and 404 when it does not or when the page is missing, so a
@@ -410,7 +410,13 @@ impl ConfluenceApi {
             "Reading Confluence page restrictions",
             super::Gap::CloudOnly,
         )?;
-        let response = self.client.get_json(&restriction.url).await?;
+        let unread =
+            || format!("Could not read the restriction on page {page_id}, so nothing was revoked");
+        let response = self
+            .client
+            .get_json(&restriction.url)
+            .await
+            .with_context(unread)?;
         match AtlassianClient::ensure_success(response).await {
             Ok(_) => Ok(true),
             Err(err) if is_not_found(&err) => {
@@ -426,10 +432,16 @@ impl ConfluenceApi {
                         .map_err(|other| if is_not_found(&other) { err } else { other }),
                     read => read,
                 }
-                .map_err(|err| missing_target_of(err, &format!("page {page_id}"), "revoked"))?;
+                .map_err(|err| {
+                    if is_not_found(&err) {
+                        missing_target_of(err, &format!("page {page_id}"), "revoked")
+                    } else {
+                        err.context(unread())
+                    }
+                })?;
                 Ok(false)
             }
-            Err(err) => Err(err),
+            Err(err) => Err(err.context(unread())),
         }
     }
 }
@@ -1151,6 +1163,36 @@ mod tests {
             .restriction_in_place("456", &restriction)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("400"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Could not read the restriction on page 456, so nothing was revoked"
+        );
+        assert!(format!("{err:#}").contains("400"), "{err:#}");
+    }
+
+    /// After the restriction's 404, a page read that fails otherwise does not
+    /// call the page missing.
+    #[tokio::test]
+    async fn a_page_read_that_fails_after_the_restriction_is_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/456"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let api = api(&server.uri());
+        let restriction = api
+            .resolve_restriction("456", "read", Some("0123456789abcdef01234567"), None)
+            .await
+            .unwrap();
+        let err = api
+            .restriction_in_place("456", &restriction)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Could not read the restriction on page 456, so nothing was revoked"
+        );
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
     }
 }

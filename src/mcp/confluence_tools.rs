@@ -2198,7 +2198,20 @@ pub async fn remove_labels_result(
     }
 
     let (content_type, present, absent) = plan_label_removal(api, content_type, id, labels).await?;
-    let removed = api.remove_labels_from(content_type, id, &present).await?;
+    let removed = api
+        .remove_labels_from(content_type, id, &present)
+        .await
+        .map_err(|error| {
+            if absent.is_empty() {
+                return error;
+            }
+            // The failure counts only the names sent, so name the others too.
+            error.context(format!(
+                "Removing label(s) {} from {content_type} {id} failed. {}",
+                present.join(", "),
+                not_on_content(content_type, id, &absent)
+            ))
+        })?;
     let mut message = if removed.is_empty() {
         format!("Removed no labels from {content_type} {id}.")
     } else {
@@ -13378,6 +13391,36 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    /// A failed removal still says which of the names given were not there,
+    /// and so were not sent.
+    #[tokio::test]
+    async fn remove_labels_result_names_the_absent_labels_when_a_removal_fails() {
+        let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft"]).await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let labels = ["stale".to_string(), "draft".to_string()];
+        let err = remove_labels_result(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            &labels,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Removing label(s) draft from page 12345 failed. Not on page 12345: stale."
+        );
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
     }
 
     #[tokio::test]
