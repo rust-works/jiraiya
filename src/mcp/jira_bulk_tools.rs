@@ -2171,11 +2171,11 @@ mod tests {
         let client = mock_client(&server.uri());
         let mut params = delete_params(false, true);
         params.keys = keys(&["OLD-1", "P-1"]);
-        let (yaml, warnings) = crate::atlassian::warnings::collect(bulk_delete_yaml(
+        let (yaml, warnings) = Box::pin(crate::atlassian::warnings::collect(bulk_delete_yaml(
             &client,
             &params,
             Wait::default(),
-        ))
+        )))
         .await;
         let yaml = yaml.unwrap();
         assert!(
