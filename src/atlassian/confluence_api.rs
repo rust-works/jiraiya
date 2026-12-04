@@ -285,6 +285,21 @@ fn held_by(space_key: &str, holder: &PageSummary) -> String {
     )
 }
 
+/// What a parent of content type `kind` is called when Confluence is known to
+/// refuse a page or folder under it, answering HTTP 500: a blog post, comment
+/// or attachment has no children of that kind. `None` for every other type,
+/// which is left to the create.
+fn childless_kind(kind: &str) -> Option<&'static str> {
+    [
+        ("blogpost", "a blog post"),
+        ("comment", "a comment"),
+        ("attachment", "an attachment"),
+    ]
+    .into_iter()
+    .find(|(name, _)| kind.eq_ignore_ascii_case(name))
+    .map(|(_, noun)| noun)
+}
+
 /// The error for `title`, which `holder` already has in space `space_key`.
 fn title_taken(title: &str, space_key: &str, holder: &PageSummary) -> anyhow::Error {
     anyhow::anyhow!(
@@ -2325,8 +2340,9 @@ impl ConfluenceApi {
 
     /// Fails when a page or folder (`what`) could not be created under
     /// `parent_id` in space `space_key` (ID `space_id`): the parent is missing,
-    /// trashed or archived, or in another space. Reads it with the v1 content
-    /// resource, which serves folders as well as pages.
+    /// trashed or archived, in another space, or of a kind that has no
+    /// children (a blog post, comment or attachment). Reads it with the v1
+    /// content resource, which serves folders as well as pages.
     async fn check_parent(
         &self,
         what: &str,
@@ -2359,6 +2375,14 @@ impl ConfluenceApi {
 
         // Only what Confluence is known to refuse is refused here; anything
         // else is left to the create.
+        let parent_kind = parent.content_type.as_deref().unwrap_or_default().trim();
+        if let Some(kind) = childless_kind(parent_kind) {
+            anyhow::bail!(
+                "Parent {parent_id} is {kind}, which cannot have a {what} under it (Confluence \
+                 answers HTTP 500). Name a page or folder as the parent, or create the {what} \
+                 without one"
+            );
+        }
         let parent_status = parent.status.as_deref().unwrap_or_default().trim();
         if ["trashed", "archived", "deleted"]
             .iter()
@@ -11408,6 +11432,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn check_new_content_refuses_a_parent_that_cannot_have_children() {
+        for (kind, noun) in [
+            ("blogpost", "a blog post"),
+            ("comment", "a comment"),
+            ("attachment", "an attachment"),
+        ] {
+            let (server, api) = mock_api().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            crate::test_support::mount_parent_of_type(
+                &server, "11111", kind, "current", 98765, "ENG",
+            )
+            .await;
+
+            let error = api
+                .check_new_content(
+                    ConfluenceContentType::Page,
+                    "ENG",
+                    "Child",
+                    Some("11111"),
+                    PageStatus::Current,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Parent 11111 is {noun}, which cannot have a page under it (Confluence \
+                     answers HTTP 500). Name a page or folder as the parent, or create the page \
+                     without one"
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn check_new_content_leaves_a_parent_of_another_type_to_the_create() {
+        for kind in ["page", "folder", "whiteboard", "database", ""] {
+            let (server, api) = mock_api().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            crate::test_support::mount_parent_of_type(
+                &server, "11111", kind, "current", 98765, "ENG",
+            )
+            .await;
+            api.check_new_content(
+                ConfluenceContentType::Page,
+                "ENG",
+                "Child",
+                Some("11111"),
+                PageStatus::Current,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn check_new_content_refuses_a_missing_parent() {
         let (server, api) = mock_api().await;
         crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
@@ -20177,6 +20257,25 @@ mod tests {
                     .unwrap_err();
                 assert!(err.to_string().contains(expected), "{err}");
             }
+        }
+
+        #[tokio::test]
+        async fn a_folder_is_not_created_under_a_blog_post() {
+            let server = MockServer::start().await;
+            mount_folder_space(&server).await;
+            crate::test_support::mount_parent_of_type(
+                &server, "100", "blogpost", "current", 11111, "ENG",
+            )
+            .await;
+            let err = folder_api(&server)
+                .check_new_folder("ENG", "Plans", Some("100"))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Parent 100 is a blog post, which cannot have a folder under it"),
+                "{err}"
+            );
         }
 
         #[tokio::test]

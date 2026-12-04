@@ -8075,6 +8075,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_refuses_a_blog_post_parent_in_a_dry_run_and_a_real_create() {
+        let _lock = env_lock();
+        let doc = "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: Doc Title\nspace_key: ENG\n---\n\nBody\n";
+        for dry_run in [true, false] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            crate::test_support::mount_parent_of_type(
+                &server, "11111", "blogpost", "current", 98765, "ENG",
+            )
+            .await;
+            let _env = EnvGuard::set(&server.uri());
+
+            let mut params = confluence_create_doc_params(doc, None);
+            params.dry_run = dry_run;
+            params.parent_id = Some("11111".to_string());
+            let error = run_confluence_create(&params)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Parent 11111 is a blog post, which cannot have a page under it"),
+                "{error}"
+            );
+            assert!(server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.method == wiremock::http::Method::GET));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn run_confluence_create_refuses_a_title_too_long_before_a_client_is_made() {
         // Both modes fail before `create_client()`, so no site is needed.
         let long = "x".repeat(256);

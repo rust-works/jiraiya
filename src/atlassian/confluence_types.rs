@@ -2020,9 +2020,13 @@ pub fn check_page_title(title: &str) -> Result<()> {
 }
 
 /// `GET /wiki/rest/api/content/{id}?expand=space&status=any`, read for the
-/// parent of a new page: its status and space. A trashed item has no space.
+/// parent of a new page: its type, status and space. A trashed item has no
+/// space.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceParentResponse {
+    /// `page`, `blogpost`, `folder`, `comment`, `attachment` and so on.
+    #[serde(rename = "type", default)]
+    pub(crate) content_type: Option<String>,
     #[serde(default)]
     pub(crate) status: Option<String>,
     #[serde(default)]
