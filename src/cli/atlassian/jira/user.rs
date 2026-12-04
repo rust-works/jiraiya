@@ -133,7 +133,8 @@ pub struct UserAssignableCommand {
     /// The project of a new issue, by key (case-sensitive). Several
     /// comma-separated keys list the users who can be assigned issues in
     /// those projects.
-    #[arg(long, value_name = "KEY", value_delimiter = ',')]
+    /// Each may be a project URL.
+    #[arg(long, value_name = "KEY", value_delimiter = ',', value_parser = pasted_url::project_key)]
     pub project: Vec<String>,
 
     /// Search text, matched like `jira user search`'s. Without it, every

@@ -7,6 +7,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraPriority;
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 
 /// Lists JIRA issue priorities.
 #[derive(Parser)]
@@ -37,7 +38,8 @@ impl PriorityCommand {
 pub struct ListCommand {
     /// Only the priorities of this project (e.g., "PROJ"). On Server and Data
     /// Center this needs Data Center 9 or later.
-    #[arg(long)]
+    /// Also takes the project's URL.
+    #[arg(long, value_parser = pasted_url::project_key)]
     pub project: Option<String>,
 
     /// Output format.

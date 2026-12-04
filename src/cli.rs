@@ -965,6 +965,116 @@ mod tests {
         drop(guard);
     }
 
+    /// Filter and project URLs, in a positional argument, a flag, a
+    /// comma-separated list and a share target, send exactly the requests the
+    /// bare values do, and one for another site sends nothing
+    /// (rust-works/jiraiya#524).
+    #[tokio::test]
+    async fn filter_and_project_urls_send_the_bare_values_requests() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let site = MockServer::start().await;
+        // Every request is answered alike; what is compared is what was sent.
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&site)
+            .await;
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&site.uri());
+        let filter = format!("{}/issues/?filter=10000&jql=text", site.uri());
+        let project = format!("{}/jira/software/projects/PROJ/boards/4", site.uri());
+        let share = format!("project:{}/browse/PROJ", site.uri());
+
+        let commands: [(&[&str], &[&str]); 5] = [
+            (
+                &["jira", "filter", "show", &filter],
+                &["jira", "filter", "show", "10000"],
+            ),
+            (
+                &["jira", "search", "--filter", &filter],
+                &["jira", "search", "--filter", "10000"],
+            ),
+            (
+                &["jira", "project", "statuses", &project],
+                &["jira", "project", "statuses", "PROJ"],
+            ),
+            (
+                &["jira", "user", "assignable", "--project", &project],
+                &["jira", "user", "assignable", "--project", "PROJ"],
+            ),
+            (
+                &[
+                    "jira", "filter", "create", "--name", "n", "--jql", "q", "--share", &share,
+                ],
+                &[
+                    "jira",
+                    "filter",
+                    "create",
+                    "--name",
+                    "n",
+                    "--jql",
+                    "q",
+                    "--share",
+                    "project:PROJ",
+                ],
+            ),
+        ];
+        let mut seen = 0;
+        for (with_url, bare) in commands {
+            let mut sent = Vec::new();
+            for args in [with_url, bare] {
+                let args: Vec<&str> = std::iter::once("jiraiya")
+                    .chain(args.iter().copied())
+                    .collect();
+                run(&args).await.unwrap_err();
+                let requests = site.received_requests().await.unwrap();
+                let new: Vec<_> = requests[seen..]
+                    .iter()
+                    .map(|r| (r.method.to_string(), r.url.to_string(), r.body.clone()))
+                    .collect();
+                seen = requests.len();
+                assert!(!new.is_empty(), "{args:?}");
+                sent.push(new);
+            }
+            assert_eq!(sent[0], sent[1], "{bare:?}");
+        }
+
+        for foreign in [
+            [
+                "jira",
+                "filter",
+                "show",
+                "https://other.atlassian.net/issues/?filter=10000",
+            ]
+            .as_slice(),
+            &[
+                "jira",
+                "project",
+                "read",
+                "https://other.atlassian.net/browse/PROJ",
+            ],
+            &[
+                "jira",
+                "filter",
+                "create",
+                "--name",
+                "n",
+                "--jql",
+                "q",
+                "--share",
+                "project:https://other.atlassian.net/browse/PROJ",
+            ],
+        ] {
+            let args: Vec<&str> = std::iter::once("jiraiya")
+                .chain(foreign.iter().copied())
+                .collect();
+            let msg = format!("{:#}", run(&args).await.unwrap_err());
+            assert!(msg.contains("nothing was sent"), "{msg}");
+        }
+        assert_eq!(site.received_requests().await.unwrap().len(), seen);
+        drop(guard);
+    }
+
     /// `JIRAIYA_PROFILE` selects a profile exactly as `--profile` does
     /// (rust-works/jiraiya#415): site A is the process environment's, site B
     /// profile `work`'s.

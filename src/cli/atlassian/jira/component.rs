@@ -8,6 +8,7 @@ use crate::atlassian::jira_types::JiraComponent;
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_println, safe_writeln};
 
@@ -48,7 +49,8 @@ impl ComponentCommand {
 #[derive(Parser)]
 pub struct ListCommand {
     /// Project key (e.g., "PROJ").
-    #[arg(long)]
+    /// Also takes the project's URL.
+    #[arg(long, value_parser = pasted_url::project_key)]
     pub project: String,
 
     /// Output format.
@@ -71,7 +73,8 @@ impl ListCommand {
 #[derive(Parser)]
 pub struct CreateCommand {
     /// Project key (e.g., "PROJ").
-    #[arg(long)]
+    /// Also takes the project's URL.
+    #[arg(long, value_parser = pasted_url::project_key)]
     pub project: String,
 
     /// Component name.

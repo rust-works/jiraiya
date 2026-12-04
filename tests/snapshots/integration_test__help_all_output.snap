@@ -2105,7 +2105,7 @@ Lists agile boards (mirrors the `jira_board_list` MCP tool)
 Usage: list [OPTIONS]
 
 Options:
-      --project <PROJECT>  Filter by project key or ID
+      --project <PROJECT>  Filter by project key or ID. Also takes the project's URL
       --type <TYPE>        Filter by board type: `scrum`, `kanban` or `simple`, or a comma-separated list (e.g. `scrum,kanban`)
       --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
@@ -2337,7 +2337,7 @@ Arguments:
 Options:
       --summary <SUMMARY>       The clone's summary, in place of the original's
       --summary-prefix <TEXT>   What the original's summary is prefixed with (default: "CLONE - "); "" keeps it as it is
-      --project <PROJECT>       The project to clone into (default: the original's). The original's parent is not copied into another project
+      --project <PROJECT>       The project to clone into (default: the original's). The original's parent is not copied into another project. Also takes the project's URL
       --type <TYPE>             The clone's issue type (default: the original's)
       --set-field <NAME=VALUE>  Set a field on the clone, over the copied value, as `jira create --set-field` does. Repeatable. An empty VALUE clears the field, which leaves a copied value the target rejects out of the clone (and out of the sub-tasks' clones)
       --with-subtasks           Clone each sub-task under the clone
@@ -2511,7 +2511,7 @@ Creates a new project component (mirrors the `jira_component_create` MCP tool)
 Usage: create [OPTIONS] --project <PROJECT> --name <NAME>
 
 Options:
-      --project <PROJECT>          Project key (e.g., "PROJ")
+      --project <PROJECT>          Project key (e.g., "PROJ"). Also takes the project's URL
       --name <NAME>                Component name
       --description <DESCRIPTION>  Component description
   -h, --help                       Print help
@@ -2548,7 +2548,7 @@ Lists components for a project (mirrors the `jira_component_list` MCP tool)
 Usage: list [OPTIONS] --project <PROJECT>
 
 Options:
-      --project <PROJECT>  Project key (e.g., "PROJ")
+      --project <PROJECT>  Project key (e.g., "PROJ"). Also takes the project's URL
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
 
@@ -2583,7 +2583,7 @@ Arguments:
 
 Options:
       --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
-      --project <PROJECT>       Project key (e.g., "PROJ"). Overrides frontmatter
+      --project <PROJECT>       Project key (e.g., "PROJ"). Overrides frontmatter. Also takes the project's URL
       --type <TYPE>             Issue type (e.g., "Task", "Bug", "Story"). Overrides frontmatter
       --summary <SUMMARY>       Issue summary/title. Overrides frontmatter
       --set-field <NAME=VALUE>  Set a custom field inline, e.g. `--set-field "Story Points=5"`. Repeatable
@@ -2750,8 +2750,8 @@ Options:
       --jql <JQL>                  The filter's JQL query
       --description <DESCRIPTION>  Filter description
       --favourite                  Also adds the filter to your favourites
-      --share <SPEC>               Shares the filter with SPEC: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. Repeat for more
-      --editor <SPEC>              Lets SPEC edit the filter: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more
+      --share <SPEC>               Shares the filter with SPEC: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. Repeat for more. KEY may be the project's URL
+      --editor <SPEC>              Lets SPEC edit the filter: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more. KEY may be the project's URL
   -h, --help                       Print help
 
 
@@ -2764,7 +2764,7 @@ Deletes a filter (mirrors the `jira_filter_delete` MCP tool)
 Usage: delete [OPTIONS] <FILTER_ID>
 
 Arguments:
-  <FILTER_ID>  Filter ID (from `filter list`)
+  <FILTER_ID>  Filter ID (from `filter list`). Also takes the filter's URL
 
 Options:
       --force    Skips the confirmation prompt
@@ -2781,7 +2781,7 @@ Adds a filter to your favourites (mirrors the `jira_filter_favourite` MCP tool)
 Usage: favourite <FILTER_ID>
 
 Arguments:
-  <FILTER_ID>  Filter ID (from `filter list`)
+  <FILTER_ID>  Filter ID (from `filter list`). Also takes the filter's URL
 
 Options:
   -h, --help  Print help
@@ -2833,10 +2833,10 @@ Shares a filter with a project, project role, group, user, every logged-in user 
 Usage: add [OPTIONS] <--project <KEY>|--group <NAME>|--group-id <ID>|--user <USER>|--authenticated|--global> <FILTER_ID>
 
 Arguments:
-  <FILTER_ID>  Filter ID (from `filter list`)
+  <FILTER_ID>  Filter ID (from `filter list`). Also takes the filter's URL
 
 Options:
-      --project <KEY>    Shares with this project (key or ID), or with one role in it with `--role`
+      --project <KEY>    Shares with this project (key or ID), or with one role in it with `--role`. Also takes the project's URL
       --role <ROLE>      Shares with this role (name or ID) of `--project` instead of the whole project
       --group <NAME>     Shares with this group, by name
       --group-id <ID>    Shares with this group, by ID
@@ -2871,7 +2871,7 @@ Lists who a filter is shared with, or with `--edit` who else can edit it (mirror
 Usage: list [OPTIONS] <FILTER_ID>
 
 Arguments:
-  <FILTER_ID>  Filter ID (from `filter list`)
+  <FILTER_ID>  Filter ID (from `filter list`). Also takes the filter's URL
 
 Options:
       --edit             Lists who besides the owner can edit the filter instead
@@ -2888,7 +2888,7 @@ Removes one of a filter's share or edit permissions; on Server/Data Center a sha
 Usage: remove [OPTIONS] <FILTER_ID> <PERMISSION_ID>
 
 Arguments:
-  <FILTER_ID>      Filter ID (from `filter list`)
+  <FILTER_ID>      Filter ID (from `filter list`). Also takes the filter's URL
   <PERMISSION_ID>  Share permission ID (from `filter share list`), or edit permission ID with `--edit` (from `filter share list --edit`). Jira renumbers a filter's permissions whenever they change
 
 Options:
@@ -2907,7 +2907,7 @@ Shows one filter with its JQL (mirrors the `jira_filter_get` MCP tool)
 Usage: show [OPTIONS] <FILTER_ID>
 
 Arguments:
-  <FILTER_ID>  Filter ID (from `filter list`)
+  <FILTER_ID>  Filter ID (from `filter list`). Also takes the filter's URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
@@ -2923,7 +2923,7 @@ Removes a filter from your favourites (mirrors the `jira_filter_favourite` MCP t
 Usage: unfavourite <FILTER_ID>
 
 Arguments:
-  <FILTER_ID>  Filter ID (from `filter list`)
+  <FILTER_ID>  Filter ID (from `filter list`). Also takes the filter's URL
 
 Options:
   -h, --help  Print help
@@ -2938,15 +2938,15 @@ Changes a filter's name, JQL, description, shares or editors (mirrors the `jira_
 Usage: update [OPTIONS] <FILTER_ID>
 
 Arguments:
-  <FILTER_ID>  Filter ID (from `filter list`)
+  <FILTER_ID>  Filter ID (from `filter list`). Also takes the filter's URL
 
 Options:
       --name <NAME>                New filter name
       --jql <JQL>                  New JQL query
       --description <DESCRIPTION>  New description; an empty string clears it
-      --share <SPEC>               Shares the filter with SPEC, replacing every current share: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. Repeat for more
+      --share <SPEC>               Shares the filter with SPEC, replacing every current share: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. Repeat for more. KEY may be the project's URL
       --private                    Removes every share, so only the owner and editors can see the filter
-      --editor <SPEC>              Lets SPEC edit the filter, replacing every current editor: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more
+      --editor <SPEC>              Lets SPEC edit the filter, replacing every current editor: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more. KEY may be the project's URL
       --no-editors                 Removes every editor, so only the owner can edit the filter
   -h, --help                       Print help
 
@@ -3182,7 +3182,7 @@ Arguments:
 
 Options:
       --jql <JQL>             Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
-      --project <KEY>         Destination project key
+      --project <KEY>         Destination project key. Also takes the project's URL
       --type <NAME|ID>        Destination issue type, by name (any case) or ID, as the destination project offers it
       --parent <KEY>          Destination parent issue (key or ID). Required when the type is a subtask type; makes the issues children of an epic otherwise. Also takes the issue's URL
       --status-map <FROM=TO>  Moves the issues in status FROM to the destination's status TO, each a name (any case) or ID: `--status-map "In Review=In Progress"`. Can be used multiple times. FROM is a status the issues are in and the destination workflow lacks (Jira keeps a status it has), TO one of the destination workflow's. With it Jira stops sending statuses the destination lacks to its initial status, so each such status must be mapped. Subtasks that move with the issues are not mapped: one in a status the destination lacks goes to its initial status
@@ -3283,7 +3283,7 @@ Lists priorities, or those of one project (mirrors the `jira_priority_list` MCP 
 Usage: list [OPTIONS]
 
 Options:
-      --project <PROJECT>  Only the priorities of this project (e.g., "PROJ"). On Server and Data Center this needs Data Center 9 or later
+      --project <PROJECT>  Only the priorities of this project (e.g., "PROJ"). On Server and Data Center this needs Data Center 9 or later. Also takes the project's URL
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
 
@@ -3317,7 +3317,7 @@ Shows the create-screen fields for a project + issue type (mirrors the `jira_pro
 Usage: create-meta [OPTIONS] --project <PROJECT> --issue-type <ISSUE_TYPE>
 
 Options:
-      --project <PROJECT>        Project key (e.g., "PROJ")
+      --project <PROJECT>        Project key (e.g., "PROJ"). Also takes the project's URL
       --issue-type <ISSUE_TYPE>  Issue type name (e.g., "Task", "Bug")
   -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                     Print help (see more with '--help')
@@ -3332,7 +3332,7 @@ Lists the issue types you may create in a project (mirrors the `jira_project_iss
 Usage: issue-types [OPTIONS] <PROJECT>
 
 Arguments:
-  <PROJECT>  Project key (e.g., "PROJ")
+  <PROJECT>  Project key (e.g., "PROJ"). Also takes the project's URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
@@ -3362,7 +3362,7 @@ Shows a project's details: description, type, lead and issue types (mirrors the 
 Usage: read [OPTIONS] <PROJECT>
 
 Arguments:
-  <PROJECT>  Project key (e.g., "PROJ")
+  <PROJECT>  Project key (e.g., "PROJ"). Also takes the project's URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
@@ -3378,7 +3378,7 @@ Lists a project's statuses by issue type (mirrors the `jira_project_statuses` MC
 Usage: statuses [OPTIONS] <PROJECT>
 
 Arguments:
-  <PROJECT>  Project key (e.g., "PROJ")
+  <PROJECT>  Project key (e.g., "PROJ"). Also takes the project's URL
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
@@ -3464,10 +3464,10 @@ Usage: search [OPTIONS]
 
 Options:
       --jql <JQL>            Raw JQL query string (e.g., "project = PROJ AND status = Open"). Cannot be combined with the filter flags
-      --project <PROJECT>    Filter by project key
+      --project <PROJECT>    Filter by project key. Also takes the project's URL
       --assignee <ASSIGNEE>  Filter by assignee (display name or email)
       --status <STATUS>      Filter by status name
-      --filter <ID>          Runs the JQL of this saved filter (from `jira filter list`)
+      --filter <ID>          Runs the JQL of this saved filter (from `jira filter list`). Also takes the filter's URL
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
       --fields <FIELDS>      Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
       --count                Prints how many issues match instead of listing them: an estimate on Jira Cloud, which refuses a query with no restriction here, and the exact count on Server and Data Center
@@ -3701,7 +3701,7 @@ Usage: assignable [OPTIONS] <--issue <KEY>|--project <KEY>>
 
 Options:
       --issue <KEY>      The issue to assign (e.g. `PROJ-123`). Also takes the issue's URL
-      --project <KEY>    The project of a new issue, by key (case-sensitive). Several comma-separated keys list the users who can be assigned issues in those projects
+      --project <KEY>    The project of a new issue, by key (case-sensitive). Several comma-separated keys list the users who can be assigned issues in those projects. Each may be a project URL
       --query <QUERY>    Search text, matched like `jira user search`'s. Without it, every assignable user is listed
       --account-id <ID>  Checks one account: it is listed only if it can be assigned. This is how to check an app account, which Jira leaves out of the list. On Server/Data Center, give a user name
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
@@ -3787,7 +3787,7 @@ Creates a new project version (mirrors the `jira_version_create` MCP tool)
 Usage: create [OPTIONS] --project <PROJECT> --name <NAME>
 
 Options:
-      --project <PROJECT>            Project key (e.g., "PROJ")
+      --project <PROJECT>            Project key (e.g., "PROJ"). Also takes the project's URL
       --name <NAME>                  Version name (e.g., "1.0.0")
       --description <DESCRIPTION>    Version description
       --release-date <RELEASE_DATE>  Release date (ISO 8601, "YYYY-MM-DD")
@@ -3851,7 +3851,7 @@ Lists versions for a project (mirrors the `jira_version_list` MCP tool)
 Usage: list [OPTIONS] --project <PROJECT>
 
 Options:
-      --project <PROJECT>  Project key (e.g., "PROJ")
+      --project <PROJECT>  Project key (e.g., "PROJ"). Also takes the project's URL
       --released           Show only released versions
       --unreleased         Show only unreleased versions
       --archived           Show only archived versions

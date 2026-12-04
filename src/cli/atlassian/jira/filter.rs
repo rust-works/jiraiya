@@ -14,6 +14,7 @@ use crate::cli::atlassian::format::{
     OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_println, safe_writeln};
 
@@ -147,6 +148,8 @@ fn list_scope(
 #[derive(Parser)]
 pub struct ShowCommand {
     /// Filter ID (from `filter list`).
+    /// Also takes the filter's URL.
+    #[arg(value_parser = pasted_url::filter_id)]
     pub filter_id: String,
 
     /// Output format.
@@ -190,11 +193,13 @@ pub struct CreateCommand {
     pub favourite: bool,
 
     /// Shares the filter with SPEC: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. Repeat for more.
-    #[arg(long, value_name = "SPEC")]
+    /// KEY may be the project's URL.
+    #[arg(long, value_name = "SPEC", value_parser = pasted_url::share_spec)]
     pub share: Vec<FilterShareSpec>,
 
     /// Lets SPEC edit the filter: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more.
-    #[arg(long, value_name = "SPEC")]
+    /// KEY may be the project's URL.
+    #[arg(long, value_name = "SPEC", value_parser = pasted_url::share_spec)]
     pub editor: Vec<FilterShareSpec>,
 }
 
@@ -231,6 +236,8 @@ impl CreateCommand {
 #[derive(Parser)]
 pub struct UpdateCommand {
     /// Filter ID (from `filter list`).
+    /// Also takes the filter's URL.
+    #[arg(value_parser = pasted_url::filter_id)]
     pub filter_id: String,
 
     /// New filter name.
@@ -246,7 +253,8 @@ pub struct UpdateCommand {
     pub description: Option<String>,
 
     /// Shares the filter with SPEC, replacing every current share: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. Repeat for more.
-    #[arg(long, value_name = "SPEC", conflicts_with = "private")]
+    /// KEY may be the project's URL.
+    #[arg(long, value_name = "SPEC", conflicts_with = "private", value_parser = pasted_url::share_spec)]
     pub share: Vec<FilterShareSpec>,
 
     /// Removes every share, so only the owner and editors can see the filter.
@@ -254,7 +262,8 @@ pub struct UpdateCommand {
     pub private: bool,
 
     /// Lets SPEC edit the filter, replacing every current editor: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more.
-    #[arg(long, value_name = "SPEC", conflicts_with = "no_editors")]
+    /// KEY may be the project's URL.
+    #[arg(long, value_name = "SPEC", conflicts_with = "no_editors", value_parser = pasted_url::share_spec)]
     pub editor: Vec<FilterShareSpec>,
 
     /// Removes every editor, so only the owner can edit the filter.
@@ -306,6 +315,8 @@ impl UpdateCommand {
 #[derive(Parser)]
 pub struct DeleteCommand {
     /// Filter ID (from `filter list`).
+    /// Also takes the filter's URL.
+    #[arg(value_parser = pasted_url::filter_id)]
     pub filter_id: String,
 
     /// Skips the confirmation prompt.
@@ -374,6 +385,8 @@ impl DeleteCommand {
 #[derive(Parser)]
 pub struct FavouriteCommand {
     /// Filter ID (from `filter list`).
+    /// Also takes the filter's URL.
+    #[arg(value_parser = pasted_url::filter_id)]
     pub filter_id: String,
 }
 
@@ -400,6 +413,8 @@ impl FavouriteCommand {
 #[derive(Parser)]
 pub struct UnfavouriteCommand {
     /// Filter ID (from `filter list`).
+    /// Also takes the filter's URL.
+    #[arg(value_parser = pasted_url::filter_id)]
     pub filter_id: String,
 }
 

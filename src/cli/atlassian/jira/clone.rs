@@ -60,7 +60,8 @@ pub struct CloneCommand {
 
     /// The project to clone into (default: the original's). The original's
     /// parent is not copied into another project.
-    #[arg(long)]
+    /// Also takes the project's URL.
+    #[arg(long, value_parser = pasted_url::project_key)]
     pub project: Option<String>,
 
     /// The clone's issue type (default: the original's).

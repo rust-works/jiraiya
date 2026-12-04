@@ -10,6 +10,7 @@ use crate::atlassian::jira_types::{
 };
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal;
 
 /// Manages JIRA projects.
@@ -107,6 +108,8 @@ fn projects_listing(result: &JiraProjectList) -> Listing {
 #[derive(Parser)]
 pub struct ReadCommand {
     /// Project key (e.g., "PROJ").
+    /// Also takes the project's URL.
+    #[arg(value_parser = pasted_url::project_key)]
     pub project: String,
 
     /// Output format.
@@ -182,6 +185,8 @@ fn issue_types_table_text(types: &[JiraIssueType]) -> String {
 #[derive(Parser)]
 pub struct IssueTypesCommand {
     /// Project key (e.g., "PROJ").
+    /// Also takes the project's URL.
+    #[arg(value_parser = pasted_url::project_key)]
     pub project: String,
 
     /// Output format.
@@ -234,6 +239,8 @@ fn issue_types_listing(types: &[JiraIssueType]) -> Listing {
 #[derive(Parser)]
 pub struct StatusesCommand {
     /// Project key (e.g., "PROJ").
+    /// Also takes the project's URL.
+    #[arg(value_parser = pasted_url::project_key)]
     pub project: String,
 
     /// Output format.
@@ -281,7 +288,8 @@ fn statuses_listing(by_type: &[JiraIssueTypeStatuses]) -> Listing {
 #[derive(Parser)]
 pub struct CreateMetaCommand {
     /// Project key (e.g., "PROJ").
-    #[arg(long)]
+    /// Also takes the project's URL.
+    #[arg(long, value_parser = pasted_url::project_key)]
     pub project: String,
 
     /// Issue type name (e.g., "Task", "Bug").

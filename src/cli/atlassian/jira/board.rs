@@ -61,7 +61,8 @@ impl BoardCommand {
 #[derive(Parser)]
 pub struct ListCommand {
     /// Filter by project key or ID.
-    #[arg(long)]
+    /// Also takes the project's URL.
+    #[arg(long, value_parser = pasted_url::project_key)]
     pub project: Option<String>,
 
     /// Filter by board type: `scrum`, `kanban` or `simple`, or a
