@@ -1,6 +1,6 @@
 //! CLI command for cloning a JIRA issue.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 
 use crate::atlassian::client::AtlassianClient;
@@ -8,7 +8,7 @@ use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::jira_clone::{plan_clone, run_clone, CloneOptions};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
-use crate::utils::terminal::safe_eprintln;
+use crate::utils::terminal::{self, safe_eprintln};
 
 /// `--help` epilogue saying what a clone copies and what it does not.
 const CLONE_AFTER_HELP: &str = "\
@@ -143,10 +143,12 @@ async fn run_clone_command(
         safe_eprintln!("warning: {warning}");
     }
     if dry_run {
-        return plan.dry_run_yaml();
+        return terminal::stdout_yaml(&plan.preview()?)
+            .context("Failed to serialize the clone preview as YAML");
     }
     let report = run_clone(client, plan).await?;
-    let yaml = report.to_yaml()?;
+    let yaml =
+        terminal::stdout_yaml(&report).context("Failed to serialize the clone report as YAML")?;
     if report.failed.is_empty() {
         return Ok(yaml);
     }

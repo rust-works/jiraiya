@@ -1007,7 +1007,7 @@ impl CreateCommand {
         write!(
             writer,
             "{}",
-            serde_norway::to_string(&report).context("Failed to serialize the report")?
+            terminal::stdout_yaml(&report).context("Failed to serialize the report")?
         )?;
         if report.has_failures() {
             bail!(

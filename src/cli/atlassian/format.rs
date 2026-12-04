@@ -16,7 +16,8 @@
 //! three passes a control character to a terminal
 //! ([`crate::utils::terminal`]). `table` and `plain` also leave out the
 //! bidirectional controls. `csv`, which is data for another program, keeps
-//! them, and keeps tab, CR and LF inside a field.
+//! them, and keeps tab, CR and LF inside a field. The serialized formats are
+//! for the shared module to make safe on a terminal.
 
 use std::io::Write;
 
@@ -550,14 +551,15 @@ impl Listing {
 
 /// Writes a command's output to `out` in `format`: `data` serialized, or the
 /// `listing` of it as a table, CSV or tab-separated rows (whose footnotes go
-/// to stderr).
+/// to stderr). `out` is a command's standard output, so the serialized formats
+/// are written for a terminal when that is one.
 pub fn write_listing<T: Serialize + JsonlSerialize>(
     data: &T,
     format: &OutputFormat,
     out: &mut dyn Write,
     listing: impl FnOnce() -> Listing,
 ) -> Result<()> {
-    write_output(data, format, out, |columns, out| {
+    write_output(data, format, terminal::shows_data(), out, |columns, out| {
         listing().write(columns, out, &mut std::io::stderr())
     })
 }

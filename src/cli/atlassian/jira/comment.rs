@@ -343,7 +343,7 @@ async fn run_edit_comment(
     check_comment_edited(key, &updated, visibility, Caller::Cli)?;
     safe_println!("Comment {comment_id} updated on {key}.");
     let yaml =
-        serde_norway::to_string(&updated).context("Failed to serialize updated comment as YAML")?;
+        terminal::stdout_yaml(&updated).context("Failed to serialize updated comment as YAML")?;
     print!("{yaml}");
     Ok(())
 }

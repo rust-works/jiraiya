@@ -1,5 +1,7 @@
-//! A document (JFM, ADF) printed by the binary: byte for byte into a pipe, and
-//! without what a terminal acts on to a terminal (rust-works/jiraiya#586).
+//! What the binary prints of text from the site: byte for byte into a pipe, and
+//! without what a terminal acts on to a terminal. That covers a document (JFM,
+//! ADF; rust-works/jiraiya#586) and serialized output (JSON, YAML;
+//! rust-works/jiraiya#618).
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -45,6 +47,11 @@ fn piped(home: &Path, args: &[&str]) -> String {
 /// The standard output and standard error of a successful run whose standard
 /// output is a terminal.
 fn on_a_terminal(home: &Path, args: &[&str]) -> (String, String) {
+    shown_on_a_terminal(home, jiraiya(home, args))
+}
+
+/// [`on_a_terminal`] of `command`, whose standard error is kept in `home`.
+fn shown_on_a_terminal(home: &Path, mut command: Command) -> (String, String) {
     // Written to the terminal after the command ends, to mark the end of what
     // the command wrote.
     const END: &[u8] = b"@end@";
@@ -52,7 +59,7 @@ fn on_a_terminal(home: &Path, args: &[&str]) -> (String, String) {
     let pty = openpty(None, None).unwrap();
     let mut held = std::fs::File::from(pty.slave);
     let stderr_path = home.join("stderr");
-    let mut child = jiraiya(home, args)
+    let mut child = command
         .stdout(Stdio::from(held.try_clone().unwrap()))
         .stderr(Stdio::from(std::fs::File::create(&stderr_path).unwrap()))
         .spawn()
@@ -137,4 +144,94 @@ fn adf_is_the_same_json_on_a_terminal_and_in_a_pipe() {
         serde_json::from_str::<Value>(&shown).unwrap(),
         serde_json::from_str::<Value>(&output).unwrap()
     );
+}
+
+/// A name that tries to reorder what is shown and to start a control sequence.
+const HOSTILE_NAME: &str = "a\u{7f}\u{9b}2J\u{202e}b";
+
+/// Serialized output of a listing, from a site whose names hold what a
+/// terminal acts on.
+#[tokio::test(flavor = "multi_thread")]
+async fn serialized_output_is_the_same_data_on_a_terminal_and_in_a_pipe() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/resolution/search"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"isLast": true, "values": [
+                {"id": "1", "name": HOSTILE_NAME}
+            ]})),
+        )
+        .mount(&server)
+        .await;
+
+    let home = tempfile::TempDir::new().unwrap();
+    for format in ["json", "jsonl", "yaml", "yamls"] {
+        let args = ["jira", "resolution", "list", "-o", format];
+        let command = || {
+            let mut command = jiraiya(home.path(), &args);
+            command
+                .env("ATLASSIAN_EMAIL", "user@test.com")
+                .env("ATLASSIAN_API_TOKEN", "token")
+                .env("ATLASSIAN_INSTANCE_URL", server.uri());
+            command
+        };
+        let (shown, _) = shown_on_a_terminal(home.path(), command());
+        assert!(
+            !shown.chars().any(acts_on_a_terminal),
+            "{format}: {shown:?}"
+        );
+
+        let output = command().output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let output = String::from_utf8(output.stdout).unwrap();
+        assert!(output.contains('\u{202e}'), "{format}: {output:?}");
+        // YAML's reader refuses the control characters JSON may hold.
+        let read = |text: &str| -> Value {
+            if format.starts_with("json") {
+                serde_json::from_str(text).unwrap()
+            } else {
+                serde_norway::from_str(text).unwrap()
+            }
+        };
+        assert_eq!(read(&shown), read(&output), "{format}");
+    }
+}
+
+/// A record of the request log holds what the site sent, such as a name in a
+/// URL.
+#[test]
+fn the_log_is_the_same_json_on_a_terminal_and_in_a_pipe() {
+    let home = tempfile::TempDir::new().unwrap();
+    let log = home.path().join("log.jsonl");
+    let line = format!(
+        "{}\n",
+        json!({"id": "1", "kind": "http", "url": format!("/x/{HOSTILE_NAME}")})
+    );
+    std::fs::write(&log, &line).unwrap();
+    for format in ["json", "full"] {
+        let args = ["log", "--output", format];
+        let command = || {
+            let mut command = jiraiya(home.path(), &args);
+            command.env("JIRAIYA_LOG_FILE", &log);
+            command
+        };
+        let (shown, _) = shown_on_a_terminal(home.path(), command());
+        assert!(
+            !shown.chars().any(acts_on_a_terminal),
+            "{format}: {shown:?}"
+        );
+        let shown: Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(shown["url"], format!("/x/{HOSTILE_NAME}"), "{format}");
+
+        let output = command().output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let output = String::from_utf8(output.stdout).unwrap();
+        assert!(output.contains('\u{202e}'), "{format}: {output:?}");
+        if format == "json" {
+            assert_eq!(output, line);
+        }
+    }
 }

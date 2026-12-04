@@ -12,13 +12,16 @@
 //!   in another order than it has. Right-to-left letters keep their own
 //!   direction without them.
 //!
-//! Data is not text to read, so it is left as it is: `json`, `yaml` and
-//! `jsonl` output, the content of downloaded files and MCP results (but for the
-//! wording they share with the CLI). `csv`, which is data too, has the listing
-//! renderer's own rule. A document (JFM, ADF, a template's storage format) is
-//! data into a pipe or a file and text to read on a terminal, so
-//! [`print_document`] keeps it byte for byte only where standard output is not
-//! a terminal (rust-works/jiraiya#586).
+//! Data is not text to read, so it is left as it is: the content of downloaded
+//! files and MCP results (but for the wording they share with the CLI). `csv`,
+//! which is data too, has the listing renderer's own rule. A document (JFM,
+//! ADF, a template's storage format) and serialized output (`json`, `jsonl`,
+//! `yaml`) are data into a pipe or a file and text to read on a terminal, so
+//! they are kept byte for byte only where standard output is not a terminal
+//! (rust-works/jiraiya#586, rust-works/jiraiya#618). On a terminal JSON and
+//! YAML have what [`block`] removes written as escapes ([`json`], [`yaml`]),
+//! so they say the same, and a document of text has it removed
+//! ([`print_document`]).
 //!
 //! The name of a downloaded file and a line of `download.log` are read too, so
 //! they go through [`line()`] (rust-works/jiraiya#587).
@@ -32,6 +35,8 @@ use std::borrow::Cow;
 use std::fmt;
 use std::io::{IsTerminal as _, Write as _};
 
+use serde::Serialize;
+use serde_norway::Value;
 use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::fmt::format::{DefaultFields, FormatFields, Writer};
 
@@ -89,9 +94,9 @@ pub(crate) fn indented(text: &str, indent: usize) -> String {
     block(text).replace('\n', &format!("\n{:indent$}", ""))
 }
 
-/// Serialized `json` as a preview shows it: what [`block`] would remove is
-/// written as a `\u` escape instead, so the preview is both safe to print and
-/// the same JSON.
+/// Serialized `json` as a terminal is shown it, in a preview or as output:
+/// what [`block`] would remove is written as a `\u` escape instead, so it is
+/// both safe to print and the same JSON.
 ///
 /// JSON escapes the C0 controls itself, which leaves DEL, C1 and the
 /// bidirectional controls, and those are only ever found inside a string.
@@ -106,6 +111,107 @@ pub(crate) fn json(json: &str) -> String {
         }
     }
     escaped
+}
+
+/// Whether the data a command serializes is shown on a terminal: whether
+/// standard output, where every command writes it, is one.
+///
+/// A unit test reads what a command writes from a buffer, whatever its own
+/// standard output is, so there it never is. `structured_terminal_test` runs
+/// the binary against a terminal.
+pub(crate) fn shows_data() -> bool {
+    !cfg!(test) && std::io::stdout().is_terminal()
+}
+
+/// `data` as YAML for standard output: as `serde_norway` writes it into a pipe
+/// or a file, and through [`yaml`] onto a terminal.
+pub(crate) fn stdout_yaml<T: Serialize + ?Sized>(data: &T) -> serde_norway::Result<String> {
+    yaml(data, shows_data())
+}
+
+/// `data` as YAML. For a terminal (rust-works/jiraiya#618), what [`block`]
+/// would remove is written as a `\u` escape, so it is the same YAML document.
+///
+/// YAML escapes the control characters itself, but writes the bidirectional
+/// controls as they are, and reads an escape only between double quotes. So
+/// each string that holds one of them is written as a double-quoted scalar,
+/// and the rest as `serde_norway` writes it.
+pub(crate) fn yaml<T: Serialize + ?Sized>(
+    data: &T,
+    for_terminal: bool,
+) -> serde_norway::Result<String> {
+    let plain = serde_norway::to_string(data)?;
+    if !for_terminal || !plain.chars().any(is_removed_from_block) {
+        return Ok(plain);
+    }
+    // A word the data does not hold, to stand in for each of those strings
+    // while the rest is written.
+    let mut mark = String::from("jiraiyaEscaped");
+    while plain.contains(&mark) {
+        mark.push('x');
+    }
+    let mut value = serde_norway::to_value(data)?;
+    let mut scalars = Vec::new();
+    stand_in(&mut value, &mark, &mut scalars);
+    let written = serde_norway::to_string(&value)?;
+    // They are written in the order they were met in.
+    let mut rest = written.as_str();
+    let mut shown = String::with_capacity(written.len());
+    for (word, scalar) in &scalars {
+        if let Some((before, after)) = rest.split_once(word.as_str()) {
+            shown.push_str(before);
+            shown.push_str(scalar);
+            rest = after;
+        }
+    }
+    shown.push_str(rest);
+    Ok(shown)
+}
+
+/// Puts a word starting with `mark` in place of each string of `value`, keys
+/// included, that holds what [`block`] removes, and adds the word to `scalars`
+/// with the double-quoted scalar to write where it ends up.
+fn stand_in(value: &mut Value, mark: &str, scalars: &mut Vec<(String, String)>) {
+    match value {
+        Value::String(text) if text.chars().any(is_removed_from_block) => {
+            let scalar = double_quoted(text);
+            // YAML reads a key that has no `? ` before it only up to 1024
+            // characters, and `serde_norway` writes the `? ` for a long one.
+            let padding = if scalar.len() > 1000 { 128 } else { 0 };
+            let word = format!("{mark}{}q{}", scalars.len(), "q".repeat(padding));
+            text.clone_from(&word);
+            scalars.push((word, scalar));
+        }
+        Value::Sequence(items) => {
+            for item in items {
+                stand_in(item, mark, scalars);
+            }
+        }
+        Value::Mapping(mapping) => {
+            *mapping = std::mem::take(mapping)
+                .into_iter()
+                .map(|(mut key, mut value)| {
+                    stand_in(&mut key, mark, scalars);
+                    stand_in(&mut value, mark, scalars);
+                    (key, value)
+                })
+                .collect();
+        }
+        Value::Tagged(tagged) => stand_in(&mut tagged.value, mark, scalars),
+        _ => {}
+    }
+}
+
+/// `text` as a double-quoted YAML scalar that holds nothing [`block`] removes.
+/// It is the JSON string, which YAML reads alike, with escapes too for what
+/// JSON leaves as it is and YAML does not: its other line breaks, the byte
+/// order mark and two characters it does not allow.
+fn double_quoted(text: &str) -> String {
+    let mut scalar = json(&serde_json::Value::from(text).to_string());
+    for c in ['\u{2028}', '\u{2029}', '\u{feff}', '\u{fffe}', '\u{ffff}'] {
+        scalar = scalar.replace(c, &format!("\\u{:04x}", u32::from(c)));
+    }
+    scalar
 }
 
 /// How the `tracing` subscribers of both binaries write the fields of an event
@@ -429,6 +535,123 @@ mod tests {
         safe_eprintln!("{name}");
     }
 
+    // ── YAML (rust-works/jiraiya#618) ──
+
+    /// `data` as a terminal is shown it, having checked that it holds nothing
+    /// a terminal acts on and reads back as `data`.
+    fn shown_yaml<T: Serialize + ?Sized>(data: &T) -> String {
+        let shown = yaml(data, true).unwrap();
+        assert!(
+            !shown.chars().any(is_removed_from_block),
+            "{shown:?} of {:?}",
+            serde_norway::to_string(data).unwrap()
+        );
+        let read: Value = serde_norway::from_str(&shown).unwrap();
+        assert_eq!(read, serde_norway::to_value(data).unwrap(), "{shown:?}");
+        shown
+    }
+
+    #[test]
+    fn yaml_for_a_terminal_is_the_same_document_without_what_one_acts_on() {
+        for c in unsafe_characters() {
+            // Alone, within and at the ends of text; where YAML would write a
+            // plain, a quoted or a block scalar; and in a key.
+            for text in [
+                format!("{c}"),
+                format!("a{c}b"),
+                format!("1{c}"),
+                format!("'a' \"b\" \\c {c}"),
+                format!("- a: {c} # b"),
+                format!("first {c}\nsecond\n"),
+                format!("  indented\n\n{c}\ttabbed"),
+            ] {
+                shown_yaml(&text);
+                shown_yaml(&vec![text.clone(), "after".to_string()]);
+                let map = std::collections::BTreeMap::from([(text.clone(), vec![text.clone()])]);
+                shown_yaml(&map);
+            }
+        }
+    }
+
+    #[test]
+    fn yaml_for_a_terminal_writes_only_the_strings_that_need_it_differently() {
+        let data = serde_json::json!({
+            "id": "10",
+            "name": "a\u{202e}b",
+            "body": "one\ntwo\n",
+            "count": 3,
+        });
+        assert_eq!(
+            shown_yaml(&data),
+            "body: |\n  one\n  two\ncount: 3\nid: '10'\nname: \"a\\u202eb\"\n"
+        );
+        assert_eq!(
+            yaml(&data, false).unwrap(),
+            serde_norway::to_string(&data).unwrap()
+        );
+    }
+
+    #[test]
+    fn yaml_for_a_terminal_escapes_what_json_leaves_and_yaml_does_not() {
+        // Beside a mark that has to be escaped: YAML's other line breaks, the
+        // byte order mark and two characters it does not allow.
+        let text = "\u{200f}a\u{2028}b\u{2029}c\u{85}d\u{feff}e\u{fffe}f\u{ffff}g \u{1f600}";
+        let shown = shown_yaml(text);
+        assert_eq!(
+            shown,
+            "\"\\u200fa\\u2028b\\u2029c\\u0085d\\ufeffe\\ufffef\\uffffg \u{1f600}\"\n"
+        );
+    }
+
+    #[test]
+    fn yaml_for_a_terminal_keeps_long_keys_and_text_like_its_own_stand_ins() {
+        // A key this long needs the `? ` that a short one goes without.
+        for length in [1, 100, 160, 170, 600] {
+            let key = "\u{202e}".repeat(length);
+            shown_yaml(&std::collections::BTreeMap::from([(key, 1)]));
+        }
+        shown_yaml(&[
+            "jiraiyaEscaped0q",
+            "jiraiyaEscapedx0q",
+            "\u{202e}",
+            "jiraiyaEscaped1q",
+        ]);
+        let many: Vec<String> = (0..30).map(|n| format!("{n}\u{200e}")).collect();
+        shown_yaml(&many);
+    }
+
+    #[test]
+    fn yaml_for_a_terminal_keeps_the_tag_of_an_enum() {
+        #[derive(Serialize)]
+        enum Kind {
+            Named(String),
+        }
+        #[derive(Serialize)]
+        struct Item {
+            kind: Kind,
+        }
+        let shown = shown_yaml(&Item {
+            kind: Kind::Named("a\u{2066}".to_string()),
+        });
+        assert_eq!(shown, "kind: !Named \"a\\u2066\"\n");
+    }
+
+    #[test]
+    fn yaml_that_holds_nothing_to_escape_is_unchanged_on_a_terminal() {
+        let data = serde_json::json!({"a": "Zoë שלום", "b": "\u{1b}\u{9b}", "c": [1.5, null]});
+        assert_eq!(shown_yaml(&data), serde_norway::to_string(&data).unwrap());
+    }
+
+    #[test]
+    fn a_unit_test_never_takes_its_buffer_for_a_terminal() {
+        assert!(!shows_data());
+        let data = ["a\u{202e}"];
+        assert_eq!(
+            stdout_yaml(&data).unwrap(),
+            serde_norway::to_string(&data).unwrap()
+        );
+    }
+
     // ── Guard (rust-works/jiraiya#561) ──
 
     /// Prints that interpolate without a `safe_*!` macro, and why each may:
@@ -460,7 +683,7 @@ mod tests {
         ("cli/atlassian/jira/clone.rs", "\"{out}\"", "YAML data"),
         (
             "cli/atlassian/jira/bulk.rs",
-            "serde_norway::to_string(&report)",
+            "terminal::stdout_yaml(&report)",
             "YAML data",
         ),
         (

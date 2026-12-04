@@ -129,25 +129,27 @@ emoji, and letters that look like other letters are left as they are.
 This covers `-o table` and the other views read on screen, `-o plain`,
 confirmation questions, dry runs, progress, warning and error messages, logs on
 stderr, `download.log`, the names of downloaded attachments and
-`jiraiya log --format oneline`.
+`jiraiya log --output oneline`.
 
-Data is left as it is, so that what you save or pipe is what the site holds. By
-output:
+Data is left as it is, so that what you save or pipe is what the site holds.
+Serialized output and documents printed on a terminal are written so that the
+terminal does not act on them. By output:
 
-| Output                                                    | Control characters                                                    |
-|-----------------------------------------------------------|-----------------------------------------------------------------------|
-| `-o json` and `jsonl`                                     | C0 escaped as JSON requires; DEL, C1 and bidirectional controls as-is |
-| `-o yaml` and `yamls`, and the YAML that writes report    | Escaped by YAML, except the bidirectional controls                    |
-| `-o csv`                                                  | Removed, except tab, CR and LF; bidirectional controls kept           |
-| JFM, ADF and storage format into a pipe or `--out-file`   | As-is                                                                 |
-| JFM and storage format printed on a terminal              | Removed, as in text read on screen, with a warning on stderr          |
-| ADF printed on a terminal                                 | As in a dry run: `\u` escapes, so it is the same JSON                 |
-| Content of downloaded files, `manifest.json`, `meta.json` | As-is                                                                 |
-| Names jiraiya gives downloaded attachments                | Removed, with the bidirectional controls; tab and line breaks spaced  |
-| `download.log`                                            | Removed, with the bidirectional controls; each entry on one line      |
-| The request log file                                      | As-is                                                                 |
-| `jiraiya log --format json` and `full`                    | As `-o json`                                                          |
-| MCP tool results and resources                            | As-is: they go to a program, not a terminal                           |
+| Output                                                                        | Control characters                                                          |
+|-------------------------------------------------------------------------------|-----------------------------------------------------------------------------|
+| `-o json` and `jsonl`, into a pipe or a file                                  | C0 escaped as JSON requires; DEL, C1 and bidirectional controls as-is       |
+| `-o yaml` and `yamls`, and the YAML that writes report, into a pipe or a file | Escaped by YAML, except the bidirectional controls                          |
+| `-o json`, `jsonl`, `yaml`, `yamls` and that YAML, printed on a terminal      | All escaped, DEL, C1 and bidirectional controls too, so it is the same data |
+| `-o csv`                                                                      | Removed, except tab, CR and LF; bidirectional controls kept                 |
+| JFM, ADF and storage format into a pipe or `--out-file`                       | As-is                                                                       |
+| JFM and storage format printed on a terminal                                  | Removed, as in text read on screen, with a warning on stderr                |
+| ADF printed on a terminal                                                     | As in a dry run: `\u` escapes, so it is the same JSON                       |
+| Content of downloaded files, `manifest.json`, `meta.json`                     | As-is                                                                       |
+| Names jiraiya gives downloaded attachments                                    | Removed, with the bidirectional controls; tab and line breaks spaced        |
+| `download.log`                                                                | Removed, with the bidirectional controls; each entry on one line            |
+| The request log file                                                          | As-is                                                                       |
+| `jiraiya log --output json` and `full`                                        | As `-o json`, into a pipe or a file and on a terminal                       |
+| MCP tool results and resources                                                | As-is: they go to a program, not a terminal                                 |
 
 Two MCP results share their wording with the command line, so they are sanitised
 too: the short name a dry run gives the target of a delete or removal, such as
@@ -157,6 +159,11 @@ In a dry run, the JSON of a request or document shows DEL, C1 and bidirectional
 characters as `\u` escapes rather than leaving them out, so it is still the JSON
 that would be sent. In a view of labelled lines, such as `jira version show`, the
 later lines of a long value are indented under it.
+
+On a terminal, serialized output keeps its format: JSON writes each of the
+characters as a `\u` escape, and YAML writes a string that holds a
+bidirectional control between double quotes, with the same escape. A copy taken
+from the screen therefore reads back as the same data.
 
 A document, from `jira read`, `confluence read`, `blog read`, `template read` or
 `convert`, is data into a pipe or a file and text to read on a terminal. Saved
