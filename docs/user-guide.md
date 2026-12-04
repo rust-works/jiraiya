@@ -487,7 +487,8 @@ jiraiya jira read PROJ-123 --all-fields             # every field with a value
 jiraiya jira read PROJ-1 PROJ-2 PROJ-3              # several issues (or PROJ-1,PROJ-2)
 ```
 
-`--fields` takes field IDs or names. See
+`--fields` takes field IDs or names. A document keys a custom field by its ID
+rather than its name when the site has another field of that name. See
 [reading custom fields](specs/jfm.md#reading-custom-fields).
 
 Given several keys, `jira read` fetches them together with Jira Cloud's bulk
@@ -885,8 +886,10 @@ skipped with a warning. So
 a sub-task read with `jira read` is created again under its parent, and a
 document from `jira read --all-fields` can be created again: its custom fields
 that the create screen lacks, or that a document cannot express, are skipped with
-a warning. See [creating from frontmatter](specs/jfm.md#creating-from-frontmatter),
-and [projects](#projects) to find out which fields a project requires.
+a warning. A value is not put into another field that shares its name, and on
+another site a value given only by a custom field ID is skipped. See
+[creating from frontmatter](specs/jfm.md#creating-from-frontmatter), and
+[projects](#projects) to find out which fields a project requires.
 
 With credentials, `--dry-run` also refuses a type the project does not have, a
 sub-task without a parent, a parent Jira would not take, and a field the create
