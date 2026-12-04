@@ -998,6 +998,10 @@ pub struct JiraField {
     /// for system fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema_custom: Option<String>,
+    /// The ID of the one project a team-managed project's field belongs to;
+    /// `None` for a field of the whole site. Not part of `jira field list`.
+    #[serde(skip)]
+    pub project_id: Option<String>,
 }
 
 /// An option value for a select, multi-select or cascading-select JIRA
@@ -2924,6 +2928,18 @@ pub(crate) struct JiraFieldEntry {
     #[serde(default)]
     pub(crate) custom: bool,
     pub(crate) schema: Option<JiraFieldSchema>,
+    pub(crate) scope: Option<JiraFieldScope>,
+}
+
+/// Where a field applies: given for a team-managed project's own fields.
+#[derive(Deserialize)]
+pub(crate) struct JiraFieldScope {
+    pub(crate) project: Option<JiraFieldScopeProject>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct JiraFieldScopeProject {
+    pub(crate) id: Option<String>,
 }
 
 #[derive(Deserialize)]

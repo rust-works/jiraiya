@@ -11147,8 +11147,9 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
                 serde_json::json!([
                     {"id": "summary", "name": "Summary", "custom": false, "schema": {"type": "string"}},
-                    {"id": "customfield_10001", "name": "Story Points", "custom": true, "schema": {"type": "number"}},
-                    {"id": "labels", "name": "Labels", "custom": false},
+                    {"id": "customfield_10001", "name": "Story Points", "custom": true, "schema": {"type": "number"},
+                        "scope": {"type": "PROJECT", "project": {"id": "10000"}}},
+                    {"id": "labels", "name": "Labels", "custom": false, "scope": {"type": "TEMPLATE"}},
                     {
                         "id": "customfield_10088",
                         "name": "Acceptance Criteria",
@@ -11179,6 +11180,8 @@ mod tests {
         assert!(fields[1].schema_custom.is_none());
         assert!(fields[2].schema_type.is_none());
         assert!(fields[2].schema_custom.is_none());
+        let projects: Vec<_> = fields.iter().map(|f| f.project_id.as_deref()).collect();
+        assert_eq!(projects, [None, Some("10000"), None, None]);
         assert_eq!(fields[3].id, "customfield_10088");
         assert!(fields[3].custom);
         assert_eq!(fields[3].schema_type.as_deref(), Some("richtext"));
@@ -19082,6 +19085,7 @@ impl AtlassianClient {
                     custom: f.custom,
                     schema_type: map_schema_type(raw_type, raw_custom.as_deref()),
                     schema_custom: raw_custom,
+                    project_id: f.scope.and_then(|scope| scope.project?.id),
                 }
             })
             .collect())
