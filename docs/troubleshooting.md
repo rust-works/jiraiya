@@ -198,7 +198,7 @@ Center. See also
 | `Refusing to create the page under parent ...`  | A Confluence document read from another site. Create it there, pass the parent, or fix its `instance:` line.        |
 | `Refusing to create the issue under parent ...` | A Jira document read from another site. Create it there, pass the parent, or fix its `instance:` line.              |
 | `Page ... is trashed` (or `archived`)           | Restore a trashed page with `confluence restore`, then read it again.                                               |
-| `... is already published`                      | `publish` takes only a never-published draft. Check the pending changes in the editor, then publish there.          |
+| `... is already published`                      | `publish` takes only a never-published draft. Publish pending changes in the editor; a live doc does so by itself.  |
 | `... its draft in the Confluence editor ...`    | Publish or discard the changes in the editor (a live doc: wait, and read it again), or `--overwrite-editor-draft`.  |
 | `Unknown Confluence frontmatter key(s): ...`    | Remove the key.                                                                                                     |
 | `Unknown JIRA frontmatter key(s): ...`          | Remove the key, or put a custom field under `custom_fields:`.                                                       |

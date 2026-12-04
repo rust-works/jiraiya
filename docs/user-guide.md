@@ -1895,8 +1895,9 @@ A live doc has no Publish or Update button: Confluence publishes what is typed
 in it by itself, about half a minute after an edit, and the refusal says to wait.
 Then read it again before you write: those edits were seen to leave the version
 number as it was, so a document read earlier would replace them without a
-version conflict. For the same reason, avoid changing a live doc that someone is
-editing. See [live docs](specs/jfm.md#live-docs), including what is not known
+version conflict. That goes for the document `edit` keeps too: run `edit` again
+and copy your changes into it. For the same reason, avoid changing a live doc
+that someone is editing. See [live docs](specs/jfm.md#live-docs), including what is not known
 about edits still on their way.
 
 ### Reading a page as it shows
@@ -2323,7 +2324,9 @@ restored, dry run included, unless `--overwrite-editor-draft` is given. After
 `--restore-title`, the draft keeps the title the restore replaced, so
 publishing from the editor would put it back, and the next write is refused
 until the draft is published or discarded there, or `--overwrite-editor-draft`
-is given.
+is given. A [live doc](specs/jfm.md#live-docs) has no control for either, and
+its draft kept the title however long it was left, so only the flag gets past
+it.
 
 A version whose body lacks the `annotation-id` span of an open inline comment
 that the page has now would detach the comment, as a write that drops the span
