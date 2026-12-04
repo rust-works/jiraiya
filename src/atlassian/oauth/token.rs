@@ -5,7 +5,8 @@
 //! - `POST {auth}/oauth/token` with `grant_type=authorization_code`
 //!   ([`AuthServer::exchange_code`]) and with `grant_type=refresh_token`
 //!   ([`AuthServer::refresh`]);
-//! - `POST {auth}/oauth/revoke`, which is not documented ([`AuthServer::revoke`]);
+//! - `POST {auth}/oauth/revoke`, which Atlassian's 3LO guide does not describe
+//!   ([`AuthServer::revoke`]);
 //! - `GET {api}/oauth/token/accessible-resources`
 //!   ([`AuthServer::accessible_resources`]).
 //!
@@ -282,8 +283,10 @@ impl AuthServer {
         })
     }
 
-    /// Asks the server to revoke a token. Atlassian does not document this
-    /// endpoint, so the answer decides nothing: the caller only reports it.
+    /// Asks the server to revoke a token. Atlassian's discovery document names
+    /// this endpoint, but its 3LO guide does not say that an app can revoke
+    /// anything or how far a revocation reaches, so the answer decides nothing:
+    /// the caller only reports it.
     pub(crate) async fn revoke(
         &self,
         app: &AppCredentials,

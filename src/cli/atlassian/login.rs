@@ -26,6 +26,7 @@ use crate::atlassian::oauth::{
     format_expiry, now_unix, scopes, store, Endpoints, CLOUD_ID_VAR, DEFAULT_REDIRECT_PORT,
     REDIRECT_PORT_VAR,
 };
+use crate::cli::atlassian::auth::{report_replaced_login, Replacement};
 use crate::cli::atlassian::web::{self, Opener, Os, SystemOpener};
 use crate::utils::env::{EnvSource, SystemEnv};
 use crate::utils::secret_env::secret_vars_set;
@@ -167,6 +168,8 @@ pub(crate) struct Signed {
     pub(crate) scopes: Vec<String>,
     /// Whether a refresh token was issued.
     pub(crate) refreshable: bool,
+    /// Whether the login was saved over an earlier OAuth login.
+    pub(crate) replaced: bool,
 }
 
 /// Runs the login: browser, redirect, token exchange, site, save.
@@ -252,6 +255,9 @@ pub(crate) async fn run_login(
         }
     };
     report(&signed, &site, &grant, setup.profile, out)?;
+    if signed.replaced {
+        report_replaced_login(Replacement::OAuthLogin, err)?;
+    }
     if !store::app_is_in_settings(&settings, setup.profile) {
         safe_writeln!(
             err,
@@ -285,12 +291,13 @@ async fn finish(
     }
     warn_of_missing_scopes(requested, grant, err)?;
 
-    save(setup, grant, &site_url, &site.id)?;
+    let replaced = save(setup, grant, &site_url, &site.id)?;
     let signed = Signed {
         site_url,
         cloud_id: site.id.clone(),
         scopes: grant.scopes.clone().unwrap_or_default(),
         refreshable: grant.refresh_token.is_some(),
+        replaced,
     };
     Ok((signed, site))
 }
@@ -554,9 +561,10 @@ fn warn_of_missing_scopes(
 }
 
 /// Saves the login to `settings.json` under its lock: the site, the cloud ID
-/// and the tokens, replacing an API token or a PAT. The OAuth app's client ID
-/// and secret are the user's own and are neither written nor removed.
-fn save(setup: &Setup<'_>, grant: &TokenGrant, site_url: &str, cloud_id: &str) -> Result<()> {
+/// and the tokens, replacing an API token, a PAT or an earlier OAuth login, and
+/// says whether it replaced the last. The OAuth app's client ID and secret are
+/// the user's own and are neither written nor removed.
+fn save(setup: &Setup<'_>, grant: &TokenGrant, site_url: &str, cloud_id: &str) -> Result<bool> {
     let mut vars: Vec<(String, String)> = vec![
         (
             auth::ATLASSIAN_INSTANCE_URL.to_string(),
@@ -576,14 +584,7 @@ fn save(setup: &Setup<'_>, grant: &TokenGrant, site_url: &str, cloud_id: &str) -
     ];
     remove.extend(store::LOGIN_KEYS);
     let borrowed: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let lock = Settings::lock(setup.settings_path)?;
-    Settings::replace_env_vars_locked(
-        &lock,
-        setup.settings_path,
-        setup.profile,
-        &borrowed,
-        &remove,
-    )
+    store::replace_login(setup.settings_path, setup.profile, &borrowed, &remove)
 }
 
 /// Tells the user what was saved.
@@ -919,7 +920,106 @@ mod tests {
         assert!(out.contains("Signed in to Example (https://example.atlassian.net)"));
         assert!(out.contains("Scopes: read:jira-work offline_access"));
         assert!(out.contains("refreshed automatically"));
+        // An API token was replaced, not an OAuth login.
+        assert!(!signed.replaced);
+        assert!(!fx.err.text().contains("revoked"), "{}", fx.err.text());
         fx.assert_no_secrets_shown();
+    }
+
+    /// Settings whose base `env` map holds the app and an earlier OAuth login.
+    fn an_earlier_login() -> serde_json::Value {
+        serde_json::json!({"env": {
+            "JIRAIYA_OAUTH_CLIENT_ID": "client-1",
+            "JIRAIYA_OAUTH_CLIENT_SECRET": SECRET,
+            "ATLASSIAN_INSTANCE_URL": "https://example.atlassian.net",
+            "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1",
+            "ATLASSIAN_OAUTH_ACCESS_TOKEN": "earlier-access-token",
+            "ATLASSIAN_OAUTH_REFRESH_TOKEN": "earlier-refresh-token",
+        }})
+    }
+
+    #[tokio::test]
+    async fn a_login_over_an_earlier_one_says_it_was_not_revoked_and_asks_nothing_of_it() {
+        let fx = Fixture::new().await;
+        fx.write_settings(&an_earlier_login());
+        let signed = fx
+            .login(
+                &fx.options(),
+                &MapEnv::new(),
+                None,
+                &Browser::new(Visit::Approve),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(signed.replaced);
+        assert_eq!(fx.stored()["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"], REFRESH);
+        let err = fx.err.text();
+        for expected in [
+            "has not been revoked at Atlassian",
+            "https://id.atlassian.com/manage-profile/apps",
+            "every login that account made with that app",
+            "if the new login is one of them, run `jiraiya login` again",
+        ] {
+            assert!(err.contains(expected), "{err}");
+        }
+        // Revoking the earlier tokens might end the new login with them.
+        assert!(requests_to(&fx, "/oauth/revoke").await.is_empty());
+        let shown = format!("{}{err}", fx.out.text());
+        assert!(!shown.contains("earlier-"), "{shown}");
+        fx.assert_no_secrets_shown();
+    }
+
+    #[tokio::test]
+    async fn a_login_in_a_profile_does_not_replace_the_base_maps_login() {
+        let fx = Fixture::new().await;
+        let mut settings = an_earlier_login();
+        settings["profiles"] = serde_json::json!({"work": {"env": {
+            "JIRAIYA_OAUTH_CLIENT_ID": "client-1",
+            "JIRAIYA_OAUTH_CLIENT_SECRET": SECRET,
+        }}});
+        fx.write_settings(&settings);
+        let signed = fx
+            .login(
+                &fx.options(),
+                &MapEnv::new(),
+                Some("work"),
+                &Browser::new(Visit::Approve),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(!signed.replaced);
+        assert!(!fx.err.text().contains("revoked"), "{}", fx.err.text());
+        assert_eq!(
+            fx.stored()["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"],
+            "earlier-refresh-token"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_login_that_is_not_saved_replaces_none() {
+        let fx = Fixture::new().await;
+        fx.write_settings(&an_earlier_login());
+        let options = Options {
+            site: Some("elsewhere".to_string()),
+            ..fx.options()
+        };
+        fx.login(
+            &options,
+            &MapEnv::new(),
+            None,
+            &Browser::new(Visit::Approve),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(fx.stored(), an_earlier_login());
+        let err = fx.err.text();
+        assert!(!err.contains("that was replaced"), "{err}");
     }
 
     #[tokio::test]

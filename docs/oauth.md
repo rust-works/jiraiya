@@ -106,8 +106,9 @@ What happens:
    terminal the login stops and names the sites.
 5. The login is saved: `ATLASSIAN_INSTANCE_URL` (the site), the cloud ID, the
    tokens, when the access token expires and the scopes granted. It replaces an
-   API token or a PAT saved in the same map. The app's client ID and secret are
-   not written.
+   API token, a PAT or an earlier OAuth login saved in the same map (an earlier
+   login is [not revoked](#replacing-a-login)). The app's client ID and secret
+   are not written.
 
 It stops before the browser opens if a token of another kind is exported in the
 shell (that would outrank the file), if a token is fetched by a `_COMMAND`, if the
@@ -157,6 +158,44 @@ needs somewhere to write the rotated refresh token, so one that comes from the
 environment, or from a `_FILE`, `_COMMAND` or `_ENV` form, is never refreshed:
 `auth status` says so, and when the access token expires the error says to set
 a new one or to log in.
+
+### Replacing a login
+
+`jiraiya login` or `jiraiya auth login` over a saved OAuth login removes it from
+that `env` map but **does not revoke it** at Atlassian. A copy of its tokens (in
+an old backup of `settings.json`, say) can be used until they expire. Both
+commands say so on standard error.
+
+To end it, remove the app's access at
+<https://id.atlassian.com/manage-profile/apps>, signed in to the account of the
+login that was replaced. Atlassian keeps [one grant per app and
+account](#revoking-a-login), and the app stops working wherever that account used
+it: in other profiles and on other machines, and for the login just made if it is
+of the same account and app. Run `jiraiya login` again then.
+
+To have jiraiya ask Atlassian for the revocation first, run `jiraiya logout`
+before logging in again. How far that revocation reaches is [not
+verified](#what-is-not-verified).
+
+### Revoking a login
+
+What Atlassian published, as read on 2026-12-05:
+
+- The [3LO guide](https://developer.atlassian.com/cloud/jira/platform/oauth-2-3lo-apps/)
+  describes no way for an app to revoke a token or a grant, only the user doing
+  it: "The user revokes the grant. The app cannot work anywhere after a user has
+  revoked their consent to the app." It also says "Only one grant exists per app
+  for a given Atlassian account", and that further sites are added to that grant.
+- The authorization server's [discovery
+  document](https://auth.atlassian.com/.well-known/openid-configuration) does
+  name `https://auth.atlassian.com/oauth/revoke` as its `revocation_endpoint`.
+- On the developer community, the answer in October 2023 to whether an app can
+  revoke a user's access was ["Atlassian has not implemented that capability for
+  apps"](https://community.developer.atlassian.com/t/revoke-access-refresh-token-from-3lo-app-on-behalf-of-user/73838).
+
+So `jiraiya logout` asks the endpoint the discovery document names and reports a
+refusal, and replacing a login asks for nothing: revoking the old token might end
+the new login, or others of the same grant, along with it.
 
 ## How requests are sent
 
@@ -348,10 +387,13 @@ Not settled:
   and appends the rest to the site, which the client maps to the gateway again as
   it sends the request.
 - How Atlassian treats `[::1]`; the listener serves both `127.0.0.1` and `[::1]`.
-- The **revocation endpoint**: `jiraiya logout` posts to
-  `https://auth.atlassian.com/oauth/revoke`, which Atlassian does not document.
-  A refusal is reported and the login is removed from the machine anyway.
-  Revoke it at <https://id.atlassian.com/manage-profile/apps> to be sure.
+- **[Revocation](#revoking-a-login)**: whether
+  `https://auth.atlassian.com/oauth/revoke`, which `jiraiya logout` posts to,
+  revokes anything, and whether revoking one token ends the whole grant. If it
+  does, a `logout`, or a login that [could not be saved](#3-log-in) and revokes
+  its tokens, may also end other logins of the same account and app. A refusal is
+  reported and the login is removed from the machine anyway. Remove the app at
+  <https://id.atlassian.com/manage-profile/apps> to be sure.
 - Whether an app that is not shared may be authorized by accounts other than its
   owner (the console's **Distribution** page).
 - **PKCE** is not used. Atlassian does not document it for 3LO, and the app is a

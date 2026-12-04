@@ -266,7 +266,9 @@ profile), creating the file if needed, and does not contact the site.
   four forms, is set in the process environment.
 
 Either login also removes an OAuth login's keys from the map, and `jiraiya login`
-removes the API token's and the PAT's (see [oauth.md](oauth.md)).
+removes the API token's and the PAT's (see [oauth.md](oauth.md)). Neither revokes
+the OAuth login it replaces: both say so, and
+[how to end it](oauth.md#replacing-a-login).
 
 `auth logout` (also `jiraiya logout`) removes `ATLASSIAN_INSTANCE_URL`,
 `ATLASSIAN_EMAIL`, `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`,
