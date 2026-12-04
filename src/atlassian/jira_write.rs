@@ -5521,6 +5521,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_section_named_after_a_field_held_only_off_the_screen_is_not_written() {
+        // As above, but the issue holds a `Background` that the edit screen
+        // lacks, and the screen has no field of the name.
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let mut current = issue();
+        current
+            .custom_fields
+            .push(custom("customfield_7", "Background", adf("Held")));
+        let doc = document(
+            "summary: Old summary\n",
+            "Body\n\n---\n<!-- field: Background (customfield_99) -->\n\nNew\n",
+        );
+        let planned = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &current,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert!(planned.fields.is_empty(), "{:?}", planned.fields);
+        assert_eq!(planned.not_applied, [read_only_warning("Background")]);
+    }
+
     /// Mounts the site's field list: [`editmeta_body`]'s fields, and others
     /// that share a name with one of them.
     async fn mount_namesake_fields(server: &MockServer) {
