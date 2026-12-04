@@ -959,51 +959,48 @@ mod tests {
 
         let cases = [
             (
-                client.version_delete_target("99999").await.map(|t| t.name),
+                client.version_delete_target("99999").await.map(drop),
                 "Version 99999 does not exist",
             ),
             (
-                client
-                    .component_delete_target("99999")
-                    .await
-                    .map(|t| t.name),
+                client.component_delete_target("99999").await.map(drop),
                 "Component 99999 does not exist",
             ),
             (
                 client
                     .comment_delete_target("PROJ-1", "99999")
                     .await
-                    .map(|t| t.name),
+                    .map(drop),
                 "Comment 99999 on PROJ-1 does not exist",
             ),
             (
                 client
                     .worklog_delete_target("PROJ-1", "99999")
                     .await
-                    .map(|t| t.name),
+                    .map(drop),
                 "Worklog 99999 on PROJ-1 does not exist",
             ),
             (
-                client.attachment_delete_target("99999").await,
+                client.attachment_delete_target("99999").await.map(drop),
                 "Attachment 99999 does not exist",
             ),
             (
                 client
                     .remote_link_delete_target("PROJ-1", "99999")
                     .await
-                    .map(|t| t.name),
+                    .map(drop),
                 "Remote link 99999 on PROJ-1 does not exist",
             ),
             (
-                client.issue_link_delete_target("99999").await,
+                client.issue_link_delete_target("99999").await.map(drop),
                 "Link 99999 does not exist",
             ),
             (
-                client.filter_delete_target("99999").await.map(|t| t.name),
+                client.filter_delete_target("99999").await.map(drop),
                 "Filter 99999 does not exist",
             ),
             (
-                client.sprint_delete_target(99999).await.map(|t| t.name),
+                client.sprint_delete_target(99999).await.map(drop),
                 "Sprint 99999 does not exist",
             ),
         ];
@@ -1236,8 +1233,7 @@ mod tests {
             "worklog" => "/rest/api/3/issue/PROJ-1/worklog/1",
             "remote link" => "/rest/api/3/issue/PROJ-1/remotelink/1",
             "filter" => "/rest/api/3/filter/1",
-            "sprint" => "/rest/agile/1.0/sprint/1",
-            other => panic!("no {other}"),
+            _ => "/rest/agile/1.0/sprint/1",
         };
         crate::test_support::mount_changed_target(&server, route, before, after).await;
         let client = mock_client(&server.uri());
