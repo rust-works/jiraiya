@@ -570,7 +570,8 @@ fn stored_finding(
         .iter()
         .any(|m| m.name.is_none() && m.content.is_some())
     {
-        " (listing the attachments of the content named gives the name for a file ID)"
+        " (listing the attachments of the content named, as YAML or JSON, gives each file ID's \
+         name)"
     } else {
         ""
     };
@@ -1134,8 +1135,8 @@ mod tests {
              the new page, so a read gives `id=UNKNOWN_MEDIA_ID`. Either remove them from the \
              body and add them with a write once the page is created, which keeps a link to \
              the attachments where they are, or create the page anyway and then upload files \
-             of the same names to it (listing the attachments of the content named gives the \
-             name for a file ID). To create the page anyway, pass --unlink-media"
+             of the same names to it (listing the attachments of the content named, as YAML or \
+             JSON, gives each file ID's name). To create the page anyway, pass --unlink-media"
         );
     }
 
@@ -1272,7 +1273,7 @@ mod tests {
                  111 and an image with file ID \"bbb\" from content 111) on the new page by \
                  file name alone, as an attachment it does not have, so they do not show until \
                  files of the same names are uploaded to it (listing the attachments of the \
-                 content named gives the name for a file ID)"
+                 content named, as YAML or JSON, gives each file ID's name)"
             ]
         );
     }
