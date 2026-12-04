@@ -1011,7 +1011,16 @@ lists it as `parent: "PROJ-37" -> (none)`. A sub-task must keep its
 parent: when the edit screen marks the field required, the removal is reported
 and the parent kept. An explicit removal (`--set-field parent=`, or a `null`
 parent in `jira_write`'s `fields` or `jira_edit`) is refused instead. A parent
-is given as an issue key: a URL, in a document or a field value, is refused.
+is given as an issue key: a URL or an issue ID, in a document or a field value,
+is refused. In `jira_write`'s `fields` the parent is an object,
+`{"key": "PROJ-1"}` (or `{"id": "..."}`); plain text is refused, as Jira refuses
+it. A dry run with credentials also reads a new parent, and refuses one that does
+not exist or cannot hold the issue: the issue itself; a sub-task; for a
+sub-task, anything but a standard issue of its own project; and for another
+type, an issue that is not one level above it in the hierarchy (the type being
+the one the same request changes it to, if it does). A parent the issue already
+has is not checked. The write itself leaves this to Jira, which refuses it
+without changing anything.
 `instance` is compared as for a
 [Confluence write](#writing-a-confluence-document-back). A changed
 `custom_fields` value for a field that is not on the edit screen, or whose type a
@@ -1124,9 +1133,9 @@ refuses what Jira would refuse for the issue's type or parent: a type the
 project does not have; a sub-task without a parent; a parent that does not exist
 or is a sub-task; a sub-task under anything but a standard issue of its own
 project; and another type under an issue that is not one level above it in the
-hierarchy (a task or story goes under an epic). A parent given as a URL is
-refused by the dry run and the create alike, without credentials too for a
-`parent:` or a `--set-field parent=`.
+hierarchy (a task or story goes under an epic). A parent given as a URL or an
+issue ID is refused by the dry run and the create alike, without credentials too
+for a `parent:` or a `--set-field parent=`.
 Such a dry run also refuses a create that leaves empty a field the create screen
 requires, naming each one. A field Jira gives a value of its own when none is
 sent (as it does the priority) is not counted, nor are the project, the type,

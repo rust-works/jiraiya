@@ -1459,8 +1459,19 @@ pub(crate) async fn mount_project_types(server: &wiremock::MockServer, project: 
 }
 
 /// Mocks the read of where issue `key` stands in the hierarchy: its type is
-/// the one of [`HIERARCHY_TYPES`] named `issue_type`.
+/// the one of [`HIERARCHY_TYPES`] named `issue_type`, and it has no parent.
 pub(crate) async fn mount_issue_place(server: &wiremock::MockServer, key: &str, issue_type: &str) {
+    mount_issue_place_under(server, key, issue_type, None).await;
+}
+
+/// As [`mount_issue_place`], for an issue whose parent, if any, is `parent`,
+/// its key and ID.
+pub(crate) async fn mount_issue_place_under(
+    server: &wiremock::MockServer,
+    key: &str,
+    issue_type: &str,
+    parent: Option<(&str, &str)>,
+) {
     let (name, subtask, level) = HIERARCHY_TYPES
         .iter()
         .find(|(name, ..)| *name == issue_type)
@@ -1470,14 +1481,15 @@ pub(crate) async fn mount_issue_place(server: &wiremock::MockServer, key: &str, 
         .and(wiremock::matchers::path(format!("/rest/api/3/issue/{key}")))
         .and(wiremock::matchers::query_param(
             "fields",
-            "issuetype,project",
+            "issuetype,project,parent",
         ))
         .respond_with(
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "key": key,
                 "fields": {
                     "issuetype": {"name": name, "subtask": subtask, "hierarchyLevel": level},
-                    "project": {"key": project}
+                    "project": {"key": project},
+                    "parent": parent.map(|(key, id)| serde_json::json!({"key": key, "id": id}))
                 }
             })),
         )

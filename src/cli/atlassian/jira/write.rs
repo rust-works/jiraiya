@@ -12,7 +12,9 @@ use crate::atlassian::custom_fields::{
     parse_set_field, resolve_custom_fields,
 };
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::jira_hierarchy::{check_explicit_parent, check_parent_input};
+use crate::atlassian::jira_hierarchy::{
+    check_changed_parent, check_explicit_parent, check_parent_input,
+};
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
 use crate::atlassian::jira_write::{plan_document_fields, DescriptionEffect, JiraDocument};
 use crate::cli::atlassian::format::ContentFormat;
@@ -92,7 +94,9 @@ pub struct WriteCommand {
 
     /// Shows what would change without writing. With a document or a raw ADF
     /// body, reads the issue to compare it; with `--set-field`, reads its edit
-    /// screen to check the values. Otherwise no API calls are made.
+    /// screen to check the values, and a new parent is read and refused when
+    /// it does not exist or cannot hold the issue. Otherwise no API calls are
+    /// made.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -266,7 +270,11 @@ impl WriteCommand {
             std::collections::BTreeMap::new()
         } else {
             match make_client() {
-                Ok(client) => self.explicit_fields(&client, scalars, &mut None).await?,
+                Ok(client) => {
+                    let fields = self.explicit_fields(&client, scalars, &mut None).await?;
+                    check_new_parent(&client, &self.key, &fields).await?;
+                    fields
+                }
                 // The rest of the input can still be checked offline.
                 Err(err) => {
                     check_parent_input(None, scalars)?;
@@ -364,6 +372,7 @@ impl WriteCommand {
         plan.set_description(DescriptionEffect::of(&current, &adf)?, &current);
 
         if self.dry_run {
+            check_new_parent(&client, &current.key, &plan.fields).await?;
             return print_jira_document_dry_run(&self.key, &plan, &adf, &document.body);
         }
 
@@ -402,6 +411,19 @@ impl WriteCommand {
     #[cfg(test)]
     async fn execute_with_client(self, client: AtlassianClient) -> Result<()> {
         self.dispatch(move || Ok(client)).await
+    }
+}
+
+/// Checks a new parent among `fields`, those a write of `key` would send, as a
+/// dry run does: the write itself leaves it to Jira.
+async fn check_new_parent(
+    client: &AtlassianClient,
+    key: &str,
+    fields: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    match fields.get("parent") {
+        Some(parent) => check_changed_parent(client, key, parent, fields.get("issuetype")).await,
+        None => Ok(()),
     }
 }
 
@@ -656,6 +678,92 @@ mod tests {
             let err = format!("{err:#}");
             assert!(err.contains(wanted), "{field}: {err}");
         }
+    }
+
+    /// `jira write PROJ-1 --no-content --set-field parent=PROJ-9`, where
+    /// `PROJ-9` does not exist.
+    async fn write_missing_parent(dry_run: bool) -> (Result<()>, Vec<wiremock::Request>) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "fields": {"parent": {
+                    "name": "Parent", "schema": {"type": "issuelink", "system": "parent"}
+                }}}),
+            ))
+            .mount(&server)
+            .await;
+        crate::test_support::mount_issue_place(&server, "PROJ-1", "Task").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-9"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let mut c = cmd("PROJ-1");
+        c.no_content = true;
+        c.set_fields = vec!["parent=PROJ-9".to_string()];
+        c.dry_run = dry_run;
+        c.force = true;
+        let result = c.execute_with_client(mock_client(&server.uri())).await;
+        (result, server.received_requests().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_reads_a_new_parent_and_the_write_leaves_it_to_jira() {
+        // Issue rust-works/jiraiya#674.
+        let (result, requests) = write_missing_parent(true).await;
+        let err = result.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "the parent PROJ-9 does not exist, or you cannot see it"
+        );
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+
+        let (result, requests) = write_missing_parent(false).await;
+        result.unwrap();
+        let sent: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(sent, ["GET", "PUT"]);
+    }
+
+    #[tokio::test]
+    async fn a_document_dry_run_refuses_a_parent_that_cannot_hold_the_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_document(&dir, "key: PROJ-1\nsummary: Old\nparent: PROJ-2\n");
+        let server = wiremock::MockServer::start().await;
+        mount_issue(&server, "Old").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "fields": {"parent": {
+                    "name": "Parent", "schema": {"type": "issuelink", "system": "parent"}
+                }}}),
+            ))
+            .mount(&server)
+            .await;
+        crate::test_support::mount_issue_place(&server, "PROJ-1", "Task").await;
+        crate::test_support::mount_issue_place(&server, "PROJ-2", "Story").await;
+
+        let mut c = cmd("PROJ-1");
+        c.file = Some(path);
+        c.dry_run = true;
+        let err = c
+            .execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.starts_with("PROJ-2 cannot be the parent of a Task: it is a Story"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
