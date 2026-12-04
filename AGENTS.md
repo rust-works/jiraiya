@@ -18,7 +18,8 @@ Use Rust 1.92 or newer. From the repository root:
 - `cargo run -- --help` runs the CLI locally.
 - `cargo test --all-features` runs the unit and integration tests, including the MCP ones.
 - `cargo fmt --all -- --check` checks formatting;
-  `cargo clippy --all-features --all-targets -- -D warnings` checks lint warnings.
+  `cargo clippy --all-features --all-targets -- -D warnings` and, for default features,
+  `cargo clippy --all-targets -- -D warnings` check lint warnings.
 - `./scripts/build.sh` runs the build, formatting, Clippy and test checks together.
 
 ## Coding Style & Naming Conventions

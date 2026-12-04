@@ -74,6 +74,7 @@ cargo test --all-features
 
 # Code quality checks
 cargo clippy --all-features --all-targets -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 
 # Build validation

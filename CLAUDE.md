@@ -62,7 +62,9 @@ not jiraiya ones.
   ([changelog.d/README.md](changelog.d/README.md)); `scripts/changelog.py` validates and
   assembles them.
 - Before a commit run `cargo fmt --all -- --check`,
-  `cargo clippy --all-features --all-targets -- -D warnings`, `cargo test --all-features` and
+  `cargo clippy --all-features --all-targets -- -D warnings`,
+  `cargo clippy --all-targets -- -D warnings` (default features, without `mcp`),
+  `cargo test --all-features` and
   `cargo doc --no-deps --document-private-items --all-features`. `./scripts/build.sh` runs
   them together.
 
