@@ -1414,7 +1414,13 @@ mod server_tests {
         let site = MockServer::start().await;
         let _home = guard.set_credentials(&site.uri());
         let endpoint = "/wiki/rest/api/content/12345/label";
-        mount_page_labels(&site).await;
+        // Only a label that is on the page is removed.
+        let on = ["a", "b", "c"].map(|name| json!({"name": name, "id": name, "prefix": "global"}));
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345/labels"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": on})))
+            .mount(&site)
+            .await;
         mount_held_after(&site, "DELETE", endpoint, 1, ResponseTemplate::new(204)).await;
 
         let arguments = json!({"id": "12345", "labels": ["a", "b", "c"], "confirm": true});
