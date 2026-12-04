@@ -1654,6 +1654,49 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn several_subtask_types_are_not_offered_a_choice_that_would_be_refused() {
+        // DEST-1 is there already, so `--subtask-type` cannot be given.
+        let server = MockServer::start().await;
+        mount_parents(
+            &server,
+            vec![
+                parent("P-1", "P", &[("P-2", "3", "Doing")]),
+                parent("DEST-1", "DEST", &[("DEST-2", "3", "Doing")]),
+            ],
+        )
+        .await;
+        mount_dest_project(&server).await;
+        mount_destination(
+            &server,
+            &[
+                ("5", "Sub-task", &["3"], json!([])),
+                ("6", "Bug task", &["3"], json!([])),
+            ],
+        )
+        .await;
+        mount_values(
+            &server,
+            vec![json!({"id": "1", "key": "P-2", "fields": {}})],
+        )
+        .await;
+        let types = types(&[("5", "Sub-task"), ("6", "Bug task")]);
+
+        let found = plan(&server, &["P-1", "DEST-1"], &types, "Task", None)
+            .await
+            .unwrap();
+
+        assert!(
+            found.notes.contains(
+                &"In DEST, P-2 gets a new key and one of its subtask types (\"Sub-task\", \"Bug \
+                  task\"). Jira does not say which, so each is described."
+                    .to_string()
+            ),
+            "{:?}",
+            found.notes
+        );
+    }
+
+    #[tokio::test]
     async fn the_only_subtask_type_is_taken_for_fields_alone() {
         let server = MockServer::start().await;
         mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Doing")])]).await;
