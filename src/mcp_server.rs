@@ -25,19 +25,14 @@ async fn main() {
     // MCP defaults from `settings.json` (issue #620): the log level seeds the
     // tracing filter's fallback, but `RUST_LOG` still wins when set.
     // A settings.json whose tool selection cannot be known, because it cannot
-    // be read (rust-works/jiraiya#588) or is broken and configures it
-    // (rust-works/jiraiya#441), is an error, reported below.
+    // be read (rust-works/jiraiya#588) or does not parse
+    // (rust-works/jiraiya#602), is an error, reported below.
     let mcp_settings = Settings::load_mcp_checked();
     let log_level = mcp_settings
         .as_ref()
         .ok()
-        .and_then(|(settings, _)| settings.log_level.clone());
+        .and_then(|settings| settings.log_level.clone());
     let _ = mcp::try_init_tracing(log_level.as_deref());
-    // A settings.json that is being ignored is reported now that there is
-    // somewhere to log it, on stderr (rust-works/jiraiya#522).
-    if let Ok((_, Some(failure))) = &mcp_settings {
-        Settings::warn_bootstrap_failure(failure);
-    }
     mcp::log_startup_event();
     // A refused `JIRAIYA_PROFILE` or `JIRAIYA_INSTANCE` is named now, not
     // only by each call it refuses (rust-works/jiraiya#415). Not when the
@@ -49,7 +44,7 @@ async fn main() {
     // The tools the `JIRAIYA_MCP_*` variables and settings select
     // (rust-works/jiraiya#441). An invalid selection, or one the server cannot
     // be sure of (rust-works/jiraiya#588), stops it here.
-    let server = mcp_settings.and_then(|(settings, _)| {
+    let server = mcp_settings.and_then(|settings| {
         mcp::check_selection_variables(std::env::vars_os())?;
         mcp::build_server(&SystemEnv, &settings)
     });

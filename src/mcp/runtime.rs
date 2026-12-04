@@ -57,6 +57,8 @@ Settings:
   ~/.jiraiya/settings.json holds the saved credentials and profiles (see
   `jiraiya auth login`) and, in its `mcp` section, log_level,
   max_response_bytes, read_only, toolsets, enabled_tools and disabled_tools.
+  The server does not start over a file that does not load, an empty one
+  included, even one that holds only credentials; a missing file is fine.
 
 Set the variables in the `env` block of the MCP client configuration.";
 

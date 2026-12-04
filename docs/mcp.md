@@ -145,9 +145,12 @@ dropped. That is so when:
   does not exist, such as a dotfiles checkout or a volume that is not there;
 - no home directory can be determined (`HOME` is unset or empty and the system
   has no entry for the user), so there is nowhere to look;
-- the file does not parse and may configure the tool selection: it mentions
-  `read_only`, `toolsets`, `enabled_tools`, `disabled_tools`, a likely
-  misspelling of one or a `JIRAIYA_MCP_*` variable, however it is quoted;
+- the file does not parse, whatever it holds: bad JSON such as a trailing
+  comma, a value of the wrong type, a file that is empty, blank or cut off, or
+  one that starts with a byte order mark;
+- the file loads but cannot be searched for a [misplaced
+  selection](#a-selection-in-the-wrong-place), because a key the server does
+  not know holds a number too large to represent (`1e999`);
 - the file sets a `JIRAIYA_MCP_*` variable in an `env` map, where the server
   does not read it.
 
@@ -156,34 +159,31 @@ The server then exits with status 1 and says why on stderr, even if the
 do:
 
 ```text
-Error: settings.json cannot be read, so the MCP tool selection it may configure is unknown and the server does not start
-  Caused by: Failed to read settings file: /home/me/.jiraiya/settings.json
-  Caused by: Permission denied (os error 13)
+Error: settings.json cannot be loaded, so the MCP tool selection it may configure is unknown and the server does not start; fix the file, or remove it
+  Caused by: Failed to parse settings file: /home/me/.jiraiya/settings.json
+  Caused by: trailing comma at line 4 column 3
 ```
 
-Any other file that does not parse is ignored: its profiles, credentials and
-`mcp` settings have no effect. That includes an empty file and one cut off
-before it names a selection key, so check the warning if tools you meant to
-hide are listed. The server starts, and says so:
+The error names the file, the kind of mistake and its line and column, and
+never quotes the file, which holds credentials.
 
-- at start-up it logs a warning on stderr (the filter is `RUST_LOG`, otherwise
-  `warn`);
+This holds for a file that configures no tools at all: a typo in a
+`settings.json` that holds only credentials or profiles stops the server too,
+where the CLI warns and carries on without the file. An empty file is not a
+missing one. To have no settings, remove the file or write `{}` in it.
+
+The tool selection is read once, at start-up. A file that stops loading while
+the server runs does not stop it: the selection stays as it was, and the file's
+profiles, credentials and other `mcp` settings have no effect until it loads
+again. The server says so:
+
+- it logs a warning on stderr when it next reads the file (the filter is
+  `RUST_LOG`, otherwise `warn`);
 - `atlassian_auth_status` reports it as `settings_error`, which is absent when
   the file loads or there is none;
 - a call that then fails for want of a profile, instance or credentials, the
   status tool with `profile` or `instance` included, says in its error that
   `settings.json` is ignored.
-
-Each names the file, the kind of mistake and its line and column, and never
-quotes the file, which holds credentials:
-
-```text
-Failed to parse settings file: /home/me/.jiraiya/settings.json: invalid type at line 3 column 24
-```
-
-The tool selection is read once, at start-up. A file that stops loading while
-the server runs leaves the selection as it was, and is ignored and reported in
-the same ways until it loads again.
 
 ## Tool selection
 
@@ -247,8 +247,8 @@ tool exposed that was meant to be hidden:
 - a selection anywhere else in `settings.json` than directly in its `mcp`
   section; see [A selection in the wrong place](#a-selection-in-the-wrong-place);
 - a `settings.json` that cannot be read, or one that does not parse (a
-  `"read_only": "true"` string, for example) and may configure the selection;
-  see [A settings file that cannot be
+  `"read_only": "true"` string, a trailing comma or an empty file, for
+  example); see [A settings file that cannot be
   loaded](#a-settings-file-that-cannot-be-loaded).
 
 A variable that is set but blank counts as unset. The variables go in the
@@ -305,8 +305,8 @@ Error: settings.json has profiles.work.mcp.read_only where the server does not r
 
 A file can load and still be impossible to search, when a key the server does
 not know holds a number too large to represent (`1e999`). The server does not
-start over such a file if it mentions a selection key anywhere: the error says
-that it `cannot be searched for a misplaced one`.
+start over such a file either: the error says that it `cannot be searched for a
+misplaced MCP tool selection`.
 
 ### Toolsets
 
@@ -1490,13 +1490,19 @@ listings for fewer results with `limit`.
   `cannot be read`, set `HOME` in the client's `env` block to a directory.
   See [A settings file that cannot be
   loaded](#a-settings-file-that-cannot-be-loaded).
+- **The server exits at once with `settings.json cannot be loaded` (or `cannot
+  be searched`).** The lines under it name the file, the kind of mistake and
+  its line and column. Correct it, or remove the file; an empty file is not a
+  missing one. A mistake anywhere in the file does this, in credentials too.
+  See [A settings file that cannot be
+  loaded](#a-settings-file-that-cannot-be-loaded).
 - **The server exits at once with `where the server does not read it` (or `the
   section is named mcp`).** `settings.json` puts a tool selection where it has
   no effect. Move it into the top-level `mcp` section, or remove it. See
   [A selection in the wrong place](#a-selection-in-the-wrong-place).
-- **Profiles or settings have no effect.** `settings.json` may not load.
-  Look for the warning on stderr, or for `settings_error` in
-  `atlassian_auth_status`; see
+- **Profiles or settings have no effect.** `settings.json` may have stopped
+  loading since the server started. Look for the warning on stderr, or for
+  `settings_error` in `atlassian_auth_status`; see
   [A settings file that cannot be loaded](#a-settings-file-that-cannot-be-loaded).
 - **Authentication errors.** Call `atlassian_auth_status` to see which
   credentials the server process can see, without resolving secrets. Its
