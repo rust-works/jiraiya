@@ -824,6 +824,9 @@ pub struct BlogPostSummary {
     /// ID of the space the blog post is in, when reported by the API.
     #[serde(rename = "spaceId", skip_serializing_if = "Option::is_none")]
     pub space_id: Option<String>,
+    /// Key of that space, when it could be read.
+    #[serde(rename = "spaceKey", skip_serializing_if = "Option::is_none")]
+    pub space_key: Option<String>,
     /// Author account ID, when reported by the API.
     #[serde(rename = "authorId", skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
@@ -901,6 +904,7 @@ impl From<ConfluenceBlogPostEntry> for BlogPostSummary {
             title: entry.title,
             status: entry.status.unwrap_or_default(),
             space_id: entry.space_id,
+            space_key: None,
             author_id: entry.author_id,
             created_at: entry.created_at,
         }

@@ -1638,7 +1638,10 @@ mod server_tests {
 
             let error = cancel_while_writing(&site, tool, purge_arguments(), endpoint, 3).await;
 
-            let expected = format!("Deleted {} 12345", what.to_lowercase());
+            let expected = format!(
+                "Moved {} 12345 to the trash, then purged it",
+                what.to_lowercase()
+            );
             assert!(error.contains(&expected), "{tool}: {error}");
         }
     }

@@ -167,7 +167,16 @@ struct V1Content {
     #[serde(default)]
     ancestors: Option<Vec<V1Ref>>,
     #[serde(default)]
-    space: Option<V1Ref>,
+    space: Option<V1SpaceRef>,
+}
+
+/// The space of v1 content, as its `space` expansion gives it.
+#[derive(Deserialize)]
+struct V1SpaceRef {
+    #[serde(deserialize_with = "id_string")]
+    id: String,
+    #[serde(default)]
+    key: Option<String>,
 }
 
 impl V1Content {
@@ -199,11 +208,15 @@ impl V1Content {
 impl From<V1Content> for BlogPostSummary {
     fn from(mut content: V1Content) -> Self {
         let (author_id, created_at) = content.created();
+        let (space_id, space_key) = content
+            .space
+            .map_or((None, None), |space| (Some(space.id), space.key));
         Self {
             id: content.id,
             title: content.title,
             status: content.status.unwrap_or_else(|| "current".to_string()),
-            space_id: content.space.map(|space| space.id),
+            space_id,
+            space_key,
             author_id,
             created_at,
         }
@@ -1336,7 +1349,9 @@ mod tests {
                 Some("2024-01-02T03:04:05.000+10:00")
             )
         );
+        assert_eq!(post.space_key.as_deref(), Some("SPACE"));
         let old = &page.results[1];
+        assert_eq!(old.space_key, None);
         assert_eq!(
             (
                 old.status.as_str(),

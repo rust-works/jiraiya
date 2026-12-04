@@ -1387,6 +1387,17 @@ struct MutationResult<'a> {
     labels: &'a [String],
 }
 
+/// YAML response of the `confluence_label_add` tool, whose `labels` are the
+/// ones it added.
+#[derive(Debug, Serialize)]
+struct LabelAddResult<'a> {
+    #[serde(flatten)]
+    result: MutationResult<'a>,
+    /// Labels the content already had, so were not added.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    already_present: &'a [String],
+}
+
 /// YAML response of the `confluence_comment_add` and
 /// `confluence_comment_add_inline` tools.
 #[derive(Debug, Serialize)]
@@ -2159,17 +2170,33 @@ pub async fn add_labels_result(
         anyhow::bail!("`labels` must contain at least one label");
     }
 
-    let (content_type, added) = api
+    let (content_type, labels) = api
         .add_labels_to(content_type, id, labels, LABELS_MCP)
         .await?;
-    TaskCall::current().record(format!("Added {} to {content_type} {id}", added.join(", ")));
-    let result = MutationResult {
-        ok: true,
-        message: format!("Added {} label(s) to {content_type} {id}.", added.len()),
-        id,
-        labels: &added,
+    let (added, present) = (&labels.added, &labels.already_present);
+    let mut message = if added.is_empty() {
+        format!("Added no labels to {content_type} {id}.")
+    } else {
+        format!("Added {} label(s) to {content_type} {id}.", added.len())
     };
-    to_yaml(&result)
+    // For a call cancelled during the last request (rust-works/jiraiya#625).
+    TaskCall::current().record(if added.is_empty() {
+        format!("Added no labels to {content_type} {id}")
+    } else {
+        format!("Added {} to {content_type} {id}", added.join(", "))
+    });
+    if !present.is_empty() {
+        message.push_str(&format!(" Already on it: {}.", present.join(", ")));
+    }
+    to_yaml(&LabelAddResult {
+        result: MutationResult {
+            ok: true,
+            message,
+            id,
+            labels: added,
+        },
+        already_present: present,
+    })
 }
 
 /// Removes labels from a Confluence page or blog post and returns a YAML
@@ -4271,7 +4298,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Add one or more labels to a Confluence page or blog post; \
                        `blog: true` says the `id` is a blog post's. A folder or other \
-                       content is refused. The result names what the `id` is. Mirrors \
+                       content is refused. The result names what the `id` is, gives the \
+                       added `labels`, and `already_present` those it had. Mirrors \
                        `jiraiya confluence label add`.",
         annotations(
             title = "Add Confluence labels",
@@ -5807,7 +5835,8 @@ async fn delete_or_discard_with(
         let note = former_parent_note(removal, parent.as_ref())
             .map(|note| format!(". {note}"))
             .unwrap_or_default();
-        format!("Deleted {content_type} {id}{note}")
+        let done = removal.done(&format!("{content_type} {id}"), "");
+        format!("{done}{note}")
     };
     // For a call cancelled during the last request (rust-works/jiraiya#625).
     TaskCall::current().record(done.clone());
@@ -16694,12 +16723,15 @@ mod tests {
         let text = run_confluence_delete(&params(None)).await.unwrap();
         assert_eq!(
             text,
-            "Deleted page 12345. It was under folder 456; a restore from the trash puts it \
-             under the space's home page."
+            "Moved page 12345 to the trash. It was under folder 456; a restore from the trash \
+             puts it under the space's home page."
         );
         // Purged, it cannot be restored.
         let text = run_confluence_delete(&params(Some(true))).await.unwrap();
-        assert_eq!(text, "Deleted page 12345");
+        assert_eq!(
+            text,
+            "Moved page 12345 to the trash, then purged it (deleted permanently)"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -17867,7 +17899,7 @@ mod tests {
         assert!(yaml.contains("news"), "{yaml}");
         let yaml = add_labels_result(&api, page, "777", &labels).await.unwrap();
         assert!(
-            yaml.contains("Added 1 label(s) to blog post 777."),
+            yaml.contains("Added no labels to blog post 777. Already on it: news."),
             "{yaml}"
         );
         let yaml = remove_labels_result(&api, page, "777", &labels, true, false)

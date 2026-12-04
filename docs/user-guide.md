@@ -2319,7 +2319,7 @@ keep that parent, so the result names the page or folder the deleted page was
 under:
 
 ```text
-Deleted page 12345678 from https://example.atlassian.net. It was under page 23456789; a restore from the trash puts it under the space's home page.
+Moved page 12345678 to the trash on https://example.atlassian.net. It was under page 23456789; a restore from the trash puts it under the space's home page.
 ```
 
 `--purge` deletes permanently, cannot be undone and needs space administrator
@@ -2916,7 +2916,9 @@ three, with or without `--blog`, naming what it is. To tell them apart each read
 the content's labels before it changes anything, `label remove --force` too, and
 `label add` after checking its names.
 
-`label add` prints the labels as Confluence stores them. Before sending anything
+`label add` prints the labels as Confluence stores them, and names those the
+content already had apart from those it added (`Added no labels to page
+12345678.` then `Already on page 12345678: draft.`). Before sending anything
 it refuses a name containing a space, which Confluence would split into several
 labels, a name with a character Confluence does not allow in a label
 (`! # & ( ) * . : ; < > ? @ [ ] ^`, NUL, or whitespace such as a tab), and a

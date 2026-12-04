@@ -245,7 +245,7 @@ fn posts_listing(posts: &BlogPostSummaryPage) -> Listing {
         vec![
             Cell::new(&post.id),
             Cell::new(&post.status),
-            Cell::optional(post.space_id.as_deref()),
+            Cell::optional(post.space_key.as_deref().or(post.space_id.as_deref())),
             Cell::optional(post.created_at.as_deref()),
             Cell::new(&post.title),
         ]
@@ -824,6 +824,7 @@ mod tests {
                 title: "Bare".to_string(),
                 status: String::new(),
                 space_id: None,
+                space_key: None,
                 author_id: None,
                 created_at: None,
             }],
@@ -837,6 +838,27 @@ mod tests {
              \nNext page: --cursor NEXT\n"
         );
         assert_eq!(continued.plain_view(), "1\t\t\t\tBare\n");
+    }
+
+    #[test]
+    fn the_space_column_shows_the_key_and_falls_back_to_the_id() {
+        let post = |id: &str, key: Option<&str>| BlogPostSummary {
+            id: id.to_string(),
+            title: "T".to_string(),
+            status: "current".to_string(),
+            space_id: Some("98765".to_string()),
+            space_key: key.map(String::from),
+            author_id: None,
+            created_at: None,
+        };
+        let listing = posts_listing(&BlogPostSummaryPage {
+            results: vec![post("1", Some("ENG")), post("2", None)],
+            next_cursor: None,
+        });
+        assert_eq!(
+            listing.plain_view(),
+            "1\tcurrent\tENG\t\tT\n2\tcurrent\t98765\t\tT\n"
+        );
     }
 
     #[tokio::test]

@@ -1690,6 +1690,7 @@ mod tests {
             title: format!("Post {id}"),
             status: "current".to_string(),
             space_id: Some("98765".to_string()),
+            space_key: None,
             author_id: None,
             created_at: None,
         };

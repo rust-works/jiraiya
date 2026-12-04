@@ -161,12 +161,11 @@ impl DeleteCommand {
             let note = former_parent_note(removal, parent.as_ref())
                 .map(|note| format!(" {note}"))
                 .unwrap_or_default();
-            safe_writeln!(
-                writer,
-                "Deleted {content_type} {} from {}.{note}",
-                self.id,
-                instance_url
-            )?;
+            let done = removal.done(
+                &format!("{content_type} {}", self.id),
+                &format!(" on {instance_url}"),
+            );
+            safe_writeln!(writer, "{done}.{note}")?;
         }
 
         Ok(())
@@ -419,7 +418,7 @@ mod tests {
         .await
         .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Deleted page 12345"));
+        assert!(out.contains("Moved page 12345 to the trash on https://example.atlassian.net."));
     }
 
     #[tokio::test]
@@ -451,7 +450,7 @@ mod tests {
              under it would move up to the top level of the space, not be deleted, and a restore \
              would not move them back.\n"
         );
-        assert!(!out.contains("Deleted page 12345"));
+        assert!(!out.contains("Moved page 12345 to the trash on"));
     }
 
     #[tokio::test]
@@ -519,7 +518,7 @@ mod tests {
              are not deleted: they move up to the top level of the space, and a restore does not \
              move them back. [y/N] "
         ));
-        assert!(out.contains("Deleted page 12345"));
+        assert!(out.contains("Moved page 12345 to the trash on https://example.atlassian.net."));
     }
 
     #[tokio::test]
@@ -546,7 +545,7 @@ mod tests {
         .unwrap();
         let out = String::from_utf8(output).unwrap();
         assert!(out.contains("Cancelled."));
-        assert!(!out.contains("Deleted page 12345"));
+        assert!(!out.contains("Moved page 12345 to the trash on"));
     }
 
     /// Page 12345, `current` under `parent` of `kind`, which a `DELETE`
@@ -684,7 +683,11 @@ mod tests {
         };
         let (result, out) = run_with(&api, cmd, b"").await;
         result.unwrap();
-        assert!(out.starts_with("Deleted page 12345 from "), "{out}");
+        assert!(
+            out.starts_with("Moved page 12345 to the trash on ")
+                && out.ends_with(", then purged it (deleted permanently).\n"),
+            "{out}"
+        );
         assert!(!out.contains("456"), "{out}");
     }
 
@@ -1817,7 +1820,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("Deleted blog post 777 from https://example.atlassian.net."),
+            out.contains("Moved blog post 777 to the trash on https://example.atlassian.net."),
             "{out}"
         );
     }
