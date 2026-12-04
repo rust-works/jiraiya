@@ -155,30 +155,40 @@ impl ConfluenceApi {
         &self,
         id: &str,
     ) -> Result<ConfluenceAttachmentEntry> {
-        self.v1_attachment_with(id, "").await
+        self.v1_attachment_with(id, "")
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("No Confluence attachment has ID {id}"))
     }
 
     /// [`Self::v1_attachment`] that also finds one in the trash
-    /// (`?status=any`), as [`Self::v1_plan_attachment_removal`] reads it: what a
-    /// delete's dry run reads, since a trashed attachment can be purged
-    /// (rust-works/jiraiya#490).
+    /// (`?status=any`), since a trashed attachment can be purged: what a
+    /// delete's dry run and question read (rust-works/jiraiya#490), and what is
+    /// read again after the answer, to hold a purge to the version, name and
+    /// content it was asked about (rust-works/jiraiya#714).
     pub(in crate::atlassian::confluence_api) async fn v1_attachment_any(
         &self,
         id: &str,
     ) -> Result<ConfluenceAttachmentEntry> {
-        self.v1_attachment_with(id, "&status=any").await
+        self.v1_attachment_with(id, "&status=any")
+            .await?
+            .ok_or_else(|| missing_attachment(id))
     }
 
-    /// Reads attachment `id` with `extra` appended to the query.
-    async fn v1_attachment_with(&self, id: &str, extra: &str) -> Result<ConfluenceAttachmentEntry> {
+    /// Reads attachment `id` with `extra` appended to the query: `None` when
+    /// Confluence answers 404.
+    async fn v1_attachment_with(
+        &self,
+        id: &str,
+        extra: &str,
+    ) -> Result<Option<ConfluenceAttachmentEntry>> {
         let Some(found) = self
             .v1_content::<V1Attachment>(id, &format!("?{EXPAND}{extra}"))
             .await?
         else {
-            anyhow::bail!("No Confluence attachment has ID {id}");
+            return Ok(None);
         };
         ensure_attachment(id, found.content_type.as_deref())?;
-        Ok(found.into())
+        Ok(Some(found.into()))
     }
 
     /// [`Self::plan_attachment_removal`] on Server and Data Center. The
@@ -196,14 +206,20 @@ impl ConfluenceApi {
             .v1_content::<super::V1Content>(id, "?status=any")
             .await?
         else {
-            anyhow::bail!(
-                "Attachment {id} not found or insufficient permissions. Confluence returns 404 \
-                 when the API user cannot see the attachment."
-            );
+            return Err(missing_attachment(id));
         };
         ensure_attachment(id, found.content_type.as_deref())?;
         ContentRemoval::plan_attachment(id, found.status.as_deref(), purge)
     }
+}
+
+/// The error of a delete's read of attachment `id` that Confluence answers
+/// with a 404.
+fn missing_attachment(id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Attachment {id} not found or insufficient permissions. Confluence returns 404 when the \
+         API user cannot see the attachment."
+    )
 }
 
 /// `entry` as the CLI and MCP report it.
@@ -402,6 +418,14 @@ mod tests {
         assert!(error.contains("is a page, not an attachment"), "{error}");
         let error = api.get_attachment("404").await.unwrap_err().to_string();
         assert_eq!(error, "No Confluence attachment has ID 404");
+        // A delete's read, before its question and after the answer, says the
+        // attachment may only be out of sight.
+        let error = api.attachment_delete_target("404").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Attachment 404 not found or insufficient permissions. Confluence returns 404 when \
+             the API user cannot see the attachment."
+        );
     }
 
     #[tokio::test]
