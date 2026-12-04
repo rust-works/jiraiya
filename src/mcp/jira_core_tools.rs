@@ -2812,7 +2812,7 @@ mod tests {
                     format: None,
                     fields: None,
                     all_fields: None,
-                    section: Default::default(),
+                    section: SectionReadParams::default(),
                 },
                 output_file: out_path.to_str().unwrap().to_string(),
                 overwrite: None,
@@ -2843,7 +2843,7 @@ mod tests {
             format: None,
             fields: None,
             all_fields: None,
-            section: Default::default(),
+            section: SectionReadParams::default(),
         };
 
         let result = JiraiyaServer::new()
@@ -8129,7 +8129,7 @@ mod tests {
                 format: None,
                 fields: None,
                 all_fields: None,
-                section: Default::default(),
+                section: SectionReadParams::default(),
             }))
             .await
             .unwrap_err();
