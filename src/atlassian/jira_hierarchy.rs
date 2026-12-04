@@ -1151,6 +1151,12 @@ mod tests {
                 None,
                 Some("takes an object, not text: give {\"key\": \"PROJ-3\"}"),
             ),
+            (
+                "PROJ-1",
+                json!(""),
+                None,
+                Some("takes an object, not text: give null to remove the parent"),
+            ),
             // The type sent with the parent is the one checked.
             (
                 "PROJ-1",
