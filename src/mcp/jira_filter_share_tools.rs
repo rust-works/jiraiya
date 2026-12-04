@@ -239,10 +239,12 @@ pub(crate) async fn filter_share_list_yaml(
     serde_norway::to_string(&shares).context("Failed to serialize share permissions as YAML")
 }
 
+/// Adds the share (or edit permission) and returns the filter's permissions
+/// as YAML, with the reason when nothing was added.
 pub(crate) async fn filter_share_add_yaml(
     client: &AtlassianClient,
     params: &FilterShareAddParams,
-) -> Result<String> {
+) -> Result<(Option<String>, String)> {
     let spec = share_spec(&params.target())?;
     let shares = if params.edit {
         client
@@ -253,7 +255,9 @@ pub(crate) async fn filter_share_add_yaml(
             .add_filter_share_permission(&params.filter_id, &spec)
             .await?
     };
-    serde_norway::to_string(&shares).context("Failed to serialize share permissions as YAML")
+    let yaml = serde_norway::to_string(&shares)
+        .context("Failed to serialize share permissions as YAML")?;
+    Ok((shares.note, yaml))
 }
 
 /// Refuses an unconfirmed removal. The handler checks this before reading
@@ -381,10 +385,17 @@ pub(crate) async fn filter_share_default_yaml(
 
 /// The answer of `jira_filter_share_add`: the filter's share (or `edit`)
 /// permissions after the add, `yaml`, which grow with the filter and so are
-/// capped, under a YAML comment saying the add was made, which is not.
-fn share_added_result(edit: bool, yaml: String) -> CallToolResult {
+/// capped, under a YAML comment saying the add was made, or the `nothing`
+/// added and why, which is not.
+fn share_added_result(edit: bool, nothing: Option<&str>, yaml: String) -> CallToolResult {
     let kind = if edit { "edit" } else { "share" };
-    let record = format!("# Added. The filter's {kind} permissions are now:\n");
+    let record = match nothing {
+        Some(note) => format!(
+            "# Nothing added. {}\n# The filter's {kind} permissions are:\n",
+            note.replace(['\r', '\n'], " ")
+        ),
+        None => format!("# Added. The filter's {kind} permissions are now:\n"),
+    };
     let end = record.len();
     build_record_result(record + &yaml, 0..end)
 }
@@ -430,7 +441,10 @@ impl JiraiyaServer {
                        `authenticated: true` (every logged-in user) or `global: true` \
                        (everyone; most sites refuse it). `edit: true` lets the target edit the \
                        filter instead (not `authenticated` or `global`). Only the owner can. Returns YAML for all of the filter's share (or edit) \
-                       permissions, renumbered. Mirrors `jiraiya jira filter share add`.",
+                       permissions, renumbered, with a `note` when nothing was added: Jira adds \
+                       no share for a target an edit permission already lets see the filter, \
+                       and on Cloud nothing is sent for one that can already edit it. Mirrors \
+                       `jiraiya jira filter share add`.",
         annotations(
             title = "Share Jira filter",
             read_only_hint = false,
@@ -443,13 +457,13 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<FilterShareAddParams>,
     ) -> Result<CallToolResult, McpError> {
-        let yaml = (async {
+        let (nothing, yaml) = (async {
             let (client, _) = create_client()?;
             filter_share_add_yaml(&client, &params).await
         })
         .await
         .map_err(tool_error)?;
-        Ok(share_added_result(params.edit, yaml))
+        Ok(share_added_result(params.edit, nothing.as_deref(), yaml))
     }
 
     /// Tool: remove one of a filter's share permissions.
@@ -680,7 +694,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let yaml = filter_share_add_yaml(
+        let (nothing, yaml) = filter_share_add_yaml(
             &mock_client(&server),
             &add_params(
                 serde_json::json!({"filter_id": "10000", "account_id": "0000000000000000000acc01"}),
@@ -688,7 +702,40 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(nothing, None);
         assert!(yaml.contains("user_display_name: Alice"), "{yaml}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn share_add_handler_says_when_jira_added_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter/10000/permission"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (_guard, _home) = handler_env(&server);
+        let result = JiraiyaServer::new()
+            .jira_filter_share_add(Parameters(add_params(
+                serde_json::json!({"filter_id": "10000", "authenticated": true}),
+            )))
+            .await
+            .unwrap();
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert!(
+            text.starts_with(
+                "# Nothing added. Jira added no share with all logged-in users, as when an edit \
+                 permission already lets that target see the filter.\n\
+                 # The filter's share permissions are:\n"
+            ),
+            "{text}"
+        );
+        let parsed: serde_norway::Value = serde_norway::from_str(&text).unwrap();
+        assert!(parsed["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("Jira added no share"));
     }
 
     #[tokio::test]
@@ -1053,7 +1100,7 @@ mod tests {
             serde_json::json!([{"type": "user", "user": {"accountId": "0000000000000000000acc01"}}]),
         )
         .await;
-        let yaml = filter_share_add_yaml(
+        let (_, yaml) = filter_share_add_yaml(
             &mock_client(&server),
             &add_params(
                 serde_json::json!({"filter_id": "10000", "account_id": "0000000000000000000acc01", "edit": true}),
@@ -1177,10 +1224,10 @@ mod tests {
         mount_list(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/filter/10000/permission"))
-            .respond_with(
-                ResponseTemplate::new(201)
-                    .set_body_json(serde_json::json!([project_share_json(7)])),
-            )
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!([
+                project_share_json(7),
+                {"id": 8, "type": "loggedin"}
+            ])))
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
