@@ -11,7 +11,8 @@
 //! too ([`check_changed_parent`], [`check_parent_removal`]).
 //!
 //! Each rule rests on what Jira itself says of the types: whether one is a
-//! sub-task type, and, on Cloud, its level in the hierarchy. Where it does not
+//! sub-task type, and, on Cloud, its level in the hierarchy. One more rests on
+//! the styles of two projects (`check_epic_project`). Where Jira does not
 //! say, nothing is refused.
 
 use std::collections::BTreeMap;
@@ -23,11 +24,17 @@ use serde_json::Value;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::jira_types::{EditMeta, JiraIssuePlace, JiraIssueType};
+use crate::atlassian::jira_types::{EditMeta, JiraIssuePlace, JiraIssueType, JiraProjectDetails};
 use crate::atlassian::pasted_url::{is_url, resolve, RefKind};
 
 /// The hierarchy level of a standard issue type, such as a task or a story.
 const STANDARD_LEVEL: i32 = 0;
+
+/// The `style` Jira gives a team-managed project.
+const TEAM_MANAGED: &str = "next-gen";
+
+/// The `style` Jira gives a company-managed project.
+const COMPANY_MANAGED: &str = "classic";
 
 /// Refuses a parent given as a URL or as an issue ID. The parent of a document
 /// or a field is sent to Jira as an issue key, as it is written, and Jira looks
@@ -297,6 +304,66 @@ pub fn check_under(child: &JiraIssueType, project: &str, parent: &ParentIssue) -
     Ok(())
 }
 
+/// Refuses a standard issue of a company-managed project under an epic of
+/// another project that is team-managed, as Jira does: "Issues with this Issue
+/// Type must be created in the same project as the parent"
+/// (rust-works/jiraiya#705).
+///
+/// Run after [`check_under`], which this adds to for the one case it cannot
+/// tell from the types. Reads the two projects only for a standard issue under
+/// an epic of another project, and refuses only what was seen refused: an
+/// issue of a team-managed project, and an epic of a company-managed one, are
+/// left to Jira.
+///
+/// # Errors
+///
+/// As above, or when a project cannot be read.
+async fn check_epic_project(
+    client: &AtlassianClient,
+    child: &JiraIssueType,
+    project: &str,
+    parent: &ParentIssue,
+) -> Result<()> {
+    if child.hierarchy_level != Some(STANDARD_LEVEL)
+        || parent.level != Some(STANDARD_LEVEL + 1)
+        || parent.project.eq_ignore_ascii_case(project)
+    {
+        return Ok(());
+    }
+    let theirs = read_parents_project(client, &parent.project, &parent.name).await?;
+    if theirs.style.as_deref() != Some(TEAM_MANAGED) {
+        return Ok(());
+    }
+    // A project key is upper case, and Jira finds no project by another.
+    let own = read_parents_project(client, &project.to_ascii_uppercase(), &parent.name).await?;
+    // One project named two ways, as by its ID or a former key.
+    if own.id == theirs.id || own.style.as_deref() != Some(COMPANY_MANAGED) {
+        return Ok(());
+    }
+    bail!(
+        "{} cannot be the parent of a {} in project {}: it is an epic of the team-managed \
+         project {}, and Jira refuses such a parent to an issue of a company-managed project, \
+         which it says must be in the parent's project",
+        parent.name,
+        child.name,
+        own.key,
+        theirs.key
+    )
+}
+
+/// Reads `project`, to tell whether the parent `parent` can be given to an
+/// issue; a failure says nothing against the parent ([`ParentUnread`]).
+async fn read_parents_project(
+    client: &AtlassianClient,
+    project: &str,
+    parent: &str,
+) -> Result<JiraProjectDetails> {
+    client.get_project(project).await.map_err(|err| {
+        err.context(format!("Failed to read project {project}, to check it"))
+            .context(ParentUnread(parent.to_string()))
+    })
+}
+
 /// Refuses a new `child` without a parent when it is a sub-task.
 ///
 /// # Errors
@@ -319,7 +386,8 @@ pub fn check_without_parent(child: &JiraIssueType) -> Result<()> {
 ///
 /// `issue_type` must be among `types`, those that can be created in `project`,
 /// and `parent`, the `parent` field as it is to be sent, must be one an issue
-/// of that type can be created under. A sub-task needs one. Reads the parent.
+/// of that type can be created under there. A sub-task needs one. Reads the
+/// parent, and the two projects for a standard issue under an epic of another.
 ///
 /// # Errors
 ///
@@ -341,14 +409,16 @@ pub async fn check_new_issue(
         return Ok(());
     };
     let parent = ParentIssue::read(client, reference).await?;
-    check_under(child, project, &parent)
+    check_under(child, project, &parent)?;
+    check_epic_project(client, child, project, &parent).await
 }
 
 /// Refuses a new parent for the existing issue `key` where Jira would.
 ///
 /// For the dry run of an edit: refused are a parent that does not exist or
-/// cannot be read, the issue itself, and one its type cannot be put under
-/// ([`check_under`]).
+/// cannot be read, the issue itself, one its type cannot be put under
+/// ([`check_under`]), and an epic of a team-managed project for a standard
+/// issue of a company-managed one.
 ///
 /// `parent` is the `parent` field value to be sent, in API shape, and
 /// `new_type` the `issuetype` value sent with it, if any, whose type is then the
@@ -389,7 +459,8 @@ pub async fn check_changed_parent(
     }
     let project = project_of(place.project.as_deref(), key);
     let child = edited_type(client, &project, &place, new_type).await?;
-    check_under(&child, &project, &parent)
+    check_under(&child, &project, &parent)?;
+    check_epic_project(client, &child, &project, &parent).await
 }
 
 /// Refuses removing the parent of `key` when it is a sub-task, which must have
@@ -1187,6 +1258,139 @@ mod tests {
                     assert!(err.contains(why), "{child} {parent}: {err}");
                 }
             }
+        }
+    }
+
+    /// `GET /rest/api/3/project/{key}`, a project of style `style`.
+    async fn mount_styled_project(server: &MockServer, key: &str, id: &str, style: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/project/{key}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": id, "key": key, "name": key, "style": style, "issueTypes": [],
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Jira refuses a standard issue of a company-managed project an epic of
+    /// a team-managed one; the other pairings were not seen, and are left to
+    /// it (rust-works/jiraiya#705).
+    #[tokio::test]
+    async fn a_team_managed_epic_is_refused_to_a_company_managed_projects_issue() {
+        let server = MockServer::start().await;
+        mount_styled_project(&server, "TEAM", "1", "next-gen").await;
+        mount_styled_project(&server, "COMP", "2", "classic").await;
+        mount_styled_project(&server, "ALSO", "3", "classic").await;
+        mount_styled_project(&server, "SOLO", "4", "next-gen").await;
+        // `TEAM` by a former key of it.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/WAS"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "1", "key": "TEAM", "name": "TEAM", "style": "next-gen", "issueTypes": [],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/GONE"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let task = issue_type("Task", false, Some(0));
+        for (child_project, parent_project, refused) in [
+            ("COMP", "TEAM", true),
+            ("comp", "TEAM", true),
+            ("TEAM", "TEAM", false),
+            ("WAS", "TEAM", false),
+            ("SOLO", "TEAM", false),
+            ("COMP", "ALSO", false),
+            ("TEAM", "COMP", false),
+        ] {
+            let epic = parent(parent_project, "Epic", false, Some(1));
+            let result = check_epic_project(&client, &task, child_project, &epic).await;
+            if refused {
+                let err = result.unwrap_err().to_string();
+                assert_eq!(
+                    err,
+                    "TEAM-1 cannot be the parent of a Task in project COMP: it is an epic of \
+                     the team-managed project TEAM, and Jira refuses such a parent to an issue \
+                     of a company-managed project, which it says must be in the parent's project"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+
+        // A project that cannot be read says nothing against the parent.
+        for (child_project, parent_project) in [("COMP", "GONE"), ("GONE", "TEAM")] {
+            let epic = parent(parent_project, "Epic", false, Some(1));
+            let err = check_epic_project(&client, &task, child_project, &epic)
+                .await
+                .unwrap_err();
+            assert!(err.downcast_ref::<ParentUnread>().is_some(), "{err:#}");
+            assert!(
+                format!("{err:#}").contains("Failed to read project GONE"),
+                "{err:#}"
+            );
+        }
+    }
+
+    /// Only a standard issue under an epic of another project reads the
+    /// projects: an issue or a parent of no known level, as on Server and
+    /// Data Center, does not.
+    #[tokio::test]
+    async fn projects_are_read_only_for_an_epic_of_another_project() {
+        let server = MockServer::start().await;
+        let client = client(&server);
+        for (child, parent) in [
+            (
+                issue_type("Task", false, None),
+                parent("TEAM", "Epic", false, Some(1)),
+            ),
+            (
+                issue_type("Task", false, Some(0)),
+                parent("TEAM", "Epic", false, None),
+            ),
+            (
+                issue_type("Epic", false, Some(1)),
+                parent("TEAM", "Plan", false, Some(2)),
+            ),
+            (
+                issue_type("Task", false, Some(0)),
+                parent("comp", "Epic", false, Some(1)),
+            ),
+        ] {
+            check_epic_project(&client, &child, "COMP", &parent)
+                .await
+                .unwrap();
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The create and edit dry runs both make the check.
+    #[tokio::test]
+    async fn a_new_and_a_changed_parent_are_checked_for_their_project() {
+        let server = MockServer::start().await;
+        mount_styled_project(&server, "COMP", "2", "classic").await;
+        mount_styled_project(&server, "TEAM", "1", "next-gen").await;
+        mount_issue_place(&server, "TEAM-3", "Epic").await;
+        mount_issue_place(&server, "COMP-1", "Task").await;
+        let client = client(&server);
+        let types = [issue_type("Task", false, Some(0))];
+        let epic = json!({"key": "TEAM-3"});
+
+        let new = check_new_issue(&client, &types, "COMP", "Task", Some(&epic))
+            .await
+            .unwrap_err();
+        let changed = check_changed_parent(&client, "COMP-1", &epic, None)
+            .await
+            .unwrap_err();
+        for err in [new, changed] {
+            assert!(
+                err.to_string()
+                    .starts_with("TEAM-3 cannot be the parent of a Task in project COMP"),
+                "{err:#}"
+            );
         }
     }
 
