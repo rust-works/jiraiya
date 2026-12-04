@@ -2294,8 +2294,9 @@ and a later one left over that
 - stands between punctuation ending a phrase, other than `.`, and a word:
   `*Note:*text`.
 
-So does a `*` or `_` with a space just inside it and a word beyond, followed by
-one that ends a word or a phrase: `a * note* b`.
+A run that comes before a digit closes nothing, as in the footnote marks
+`*1 *2`. A warning is also given for a `*` or `_` with a space just inside it,
+followed by one that ends the single word beyond that space: `a * note* b`.
 
 No warning is given for a single stray run (`**kwargs`, `2**10`, `~~5`, `*args`),
 for runs between spaces outside bold, italic and strikethrough (`a ** b ** c`,
