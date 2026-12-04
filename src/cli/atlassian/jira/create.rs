@@ -8,7 +8,6 @@ use clap::Parser;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::create::{
     create_planned_jira_issue, offline_create_fields, plan_create_fields, resolve_jira_create,
     DocumentSite, ResolvedJiraCreate,
@@ -16,6 +15,7 @@ use crate::atlassian::create::{
 use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_hierarchy::check_create;
+use crate::atlassian::section_view::refuse_view;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     create_client, print_create_dry_run, read_input, FieldPreview,
@@ -185,7 +185,7 @@ impl CreateCommand {
     /// Resolves parameters from ADF input — all metadata must come from CLI flags.
     fn resolve_from_adf(&self) -> Result<ResolvedJiraCreate> {
         let input = read_input(self.file.as_deref())?;
-        refuse_rendered(&input)?;
+        refuse_view(&input)?;
         let adf: AdfDocument =
             serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
         let adf = ValidatedAdfDocument::try_new(adf)?;

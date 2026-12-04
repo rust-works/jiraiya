@@ -9,9 +9,11 @@ use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::confluence_write::no_new_version_message;
 use crate::atlassian::content_patch::{
-    parse_fragment, plan_patch, recheck_patch, send_patch, PatchChecks, PatchPlan, PatchProduct,
+    parse_fragment, plan_patch, recheck_patch, send_patch, Fragment, PatchChecks, PatchPlan,
+    PatchProduct,
 };
 use crate::atlassian::inline_comment::OnDetach;
+use crate::atlassian::section_view::SectionSource;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{print_new_warnings, print_write_warnings, read_input};
 use crate::utils::terminal::{self, safe_print, safe_println};
@@ -19,7 +21,8 @@ use crate::utils::terminal::{self, safe_print, safe_println};
 /// What to edit, and how.
 #[derive(Args, Debug, Clone)]
 pub struct PatchArgs {
-    /// File holding the section's new content, JFM without frontmatter (reads
+    /// File holding the section's new content: JFM without frontmatter, or
+    /// the section as `read --section` gives it, frontmatter and all (reads
     /// from stdin if omitted or "-"). Not read with `--find`.
     pub file: Option<String>,
 
@@ -88,8 +91,9 @@ pub struct PatchArgs {
 }
 
 impl PatchArgs {
-    /// The edit asked for, reading the new content when there is one.
-    pub(crate) fn edit(&self, product: PatchProduct) -> Result<PatchEdit> {
+    /// The edit asked for, reading the new content when there is one, and
+    /// where that content was read from when it is a section read.
+    pub(crate) fn edit(&self, product: PatchProduct) -> Result<(PatchEdit, Option<SectionSource>)> {
         let section = self.section.as_ref().map(|heading| SectionSelector {
             heading: heading.clone(),
             level: self.level,
@@ -101,23 +105,26 @@ impl PatchArgs {
                 (false, Some(n)) => Matches::Nth(n),
                 (false, None) => Matches::Only,
             };
-            return Ok(PatchEdit::FindReplace {
+            let edit = PatchEdit::FindReplace {
                 section,
                 find: find.clone(),
                 replace: self.replace.clone().unwrap_or_default(),
                 matches,
-            });
+            };
+            return Ok((edit, None));
         }
         let Some(section) = section else {
             bail!("Name the section to edit with --section, or the text to replace with --find");
         };
         let input = read_input(self.file.as_deref())?;
-        let content = parse_fragment(&input, matches!(self.format, ContentFormat::Adf), product)?;
-        Ok(if self.append {
+        let Fragment { content, source } =
+            parse_fragment(&input, matches!(self.format, ContentFormat::Adf), product)?;
+        let edit = if self.append {
             PatchEdit::AppendToSection { section, content }
         } else {
             PatchEdit::ReplaceSection { section, content }
-        })
+        };
+        Ok((edit, source))
     }
 }
 
@@ -237,7 +244,7 @@ mod tests {
     fn a_find_needs_no_section_and_no_file() {
         let args = parse(&["--find", "a", "--replace", "b", "--nth", "2"]).unwrap();
         assert_eq!(
-            args.edit(PatchProduct::Confluence).unwrap(),
+            args.edit(PatchProduct::Confluence).unwrap().0,
             PatchEdit::FindReplace {
                 section: None,
                 find: "a".to_string(),
@@ -247,7 +254,7 @@ mod tests {
         );
         let args = parse(&["--find", "a", "--replace", "", "--all", "--section", "S"]).unwrap();
         assert!(matches!(
-            args.edit(PatchProduct::Jira).unwrap(),
+            args.edit(PatchProduct::Jira).unwrap().0,
             PatchEdit::FindReplace {
                 section: Some(_),
                 matches: Matches::All,
@@ -256,7 +263,7 @@ mod tests {
         ));
         let args = parse(&["--find", "a", "--replace", "b"]).unwrap();
         assert!(matches!(
-            args.edit(PatchProduct::Jira).unwrap(),
+            args.edit(PatchProduct::Jira).unwrap().0,
             PatchEdit::FindReplace {
                 matches: Matches::Only,
                 ..
@@ -296,7 +303,7 @@ mod tests {
         std::fs::write(&file, "New text.\n").unwrap();
         let file = file.to_str().unwrap();
         let args = parse(&["--section", "## S", "--occurrence", "2", file]).unwrap();
-        let edit = args.edit(PatchProduct::Confluence).unwrap();
+        let edit = args.edit(PatchProduct::Confluence).unwrap().0;
         assert!(
             matches!(&edit, PatchEdit::ReplaceSection { section, content }
                 if section.heading == "## S"
@@ -307,7 +314,7 @@ mod tests {
 
         let args = parse(&["--section", "S", "--append", file]).unwrap();
         assert!(matches!(
-            args.edit(PatchProduct::Jira).unwrap(),
+            args.edit(PatchProduct::Jira).unwrap().0,
             PatchEdit::AppendToSection { .. }
         ));
 
@@ -319,7 +326,7 @@ mod tests {
         let json = dir.path().join("section.json");
         let args = parse(&["--section", "S", "--format", "adf", json.to_str().unwrap()]).unwrap();
         assert!(matches!(
-            args.edit(PatchProduct::Confluence).unwrap(),
+            args.edit(PatchProduct::Confluence).unwrap().0,
             PatchEdit::ReplaceSection { content, .. } if content.is_empty()
         ));
     }

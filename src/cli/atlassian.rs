@@ -10,6 +10,7 @@ pub mod jira;
 pub mod login;
 pub(crate) mod pasted_url;
 pub(crate) mod patch;
+pub(crate) mod section;
 pub(crate) mod web;
 
 use clap::Args;

@@ -19,12 +19,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
-use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::convert::{adf_to_markdown, ends_in_lone_backslash};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::fence::{classify_lines, FenceLine};
 use crate::atlassian::jira_types::{JiraCustomField, JiraIssue};
+use crate::atlassian::section_view::refuse_view;
 
 /// A JFM document consisting of YAML frontmatter and a markdown body.
 #[derive(Debug, Clone)]
@@ -756,7 +756,9 @@ impl serde::de::Visitor<'_> for IdVisitor {
 }
 
 /// Deserializes `page_id`: a string or an integer, empty when null.
-fn deserialize_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+pub(crate) fn deserialize_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
     Ok(deserializer.deserialize_any(IdVisitor)?.unwrap_or_default())
 }
 
@@ -811,7 +813,7 @@ impl serde::de::Visitor<'_> for VersionVisitor {
 }
 
 /// Deserializes `version`: an integer or a numeric string, `None` when null.
-fn deserialize_version<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn deserialize_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u32>, D::Error> {
     deserializer.deserialize_any(VersionVisitor)
@@ -1432,8 +1434,8 @@ pub(crate) fn markdown_body(input: &str) -> Result<String> {
 }
 
 /// Splits a JFM document into its raw frontmatter YAML (if present) and its
-/// markdown body. A rendered view is refused (see
-/// [`crate::atlassian::confluence_rendered`]).
+/// markdown body. A rendered view and a read of one section are refused (see
+/// [`crate::atlassian::section_view`]).
 ///
 /// The frontmatter opens with a `---` line, which may follow a byte-order mark
 /// and blank lines, and closes with the next `---` line. Lines may end in LF or
@@ -1449,8 +1451,14 @@ pub(crate) fn markdown_body(input: &str) -> Result<String> {
 /// frontmatter: the strict round-trip via [`JfmDocument::parse`], or the
 /// lenient flag-fallback on the `jira create` path.
 pub(crate) fn split_frontmatter(input: &str) -> Result<(Option<&str>, String)> {
-    // A rendered view is for reading only, whatever it is given to.
-    refuse_rendered(input)?;
+    // Neither view is a body, whatever it is given to.
+    refuse_view(input)?;
+    split_delimited(input)
+}
+
+/// [`split_frontmatter`] without its refusal of views, for the one place that
+/// takes a section read.
+pub(crate) fn split_delimited(input: &str) -> Result<(Option<&str>, String)> {
     let Some(rest) = after_opening_delimiter(input) else {
         return Ok((None, strip_bom(input).to_string()));
     };

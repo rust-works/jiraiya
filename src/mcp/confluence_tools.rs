@@ -17,6 +17,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
@@ -31,7 +32,6 @@ use crate::atlassian::confluence_links::{body_warnings, check_body, LinkWrite};
 use crate::atlassian::confluence_media::{
     check_comment_unknown_media, check_unknown_media, BodyWrite, CommentWrite, OnUnknownMedia,
 };
-use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
@@ -55,6 +55,7 @@ use crate::atlassian::inline_comment::{
     OnDetach,
 };
 use crate::atlassian::request_url::path_segment;
+use crate::atlassian::section_view::{refuse_view, section_document};
 use crate::atlassian::warnings;
 use crate::cli::atlassian::confluence::comment::{
     describe_added_comment, describe_added_inline_comment, fetch_comments, limit_comments,
@@ -76,6 +77,7 @@ use super::dry_run::{dry_run_outcome_yaml, dry_run_request_yaml};
 use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::output_file::{prepare_output_file, OutputFile};
+use super::patch_tools::{SectionReadParams, SECTION_NOT_ADF};
 use super::server::JiraiyaServer;
 use super::warnings_yaml::prepend_warnings_key;
 
@@ -100,9 +102,12 @@ pub struct ConfluenceReadParams {
     /// excerpts, the table of contents, Jira issues and so on) are expanded by
     /// Confluence and the result is readable markdown. Read-only: no tool
     /// writes it back, so read without it to edit. Cannot be combined with
-    /// `format`. Defaults to false.
+    /// `format` or `section`. Defaults to false.
     #[serde(default)]
     pub rendered: Option<bool>,
+    /// `section`, `level` and `occurrence`: return one section.
+    #[serde(flatten)]
+    pub section: SectionReadParams,
 }
 
 /// Parameters for the `confluence_read_to_file` tool: those of
@@ -1397,6 +1402,8 @@ pub(super) fn parse_format(raw: Option<&str>) -> Result<ContentFormat> {
 pub(super) enum ReadAs {
     /// Its source, which a write takes back.
     Source(ContentFormat),
+    /// One section of its source, which only a section edit takes back.
+    Section(SectionSelector),
     /// It as it shows, with its macros expanded: read-only.
     Rendered,
 }
@@ -1419,12 +1426,33 @@ pub(super) fn parse_read_as(format: Option<&str>, rendered: Option<bool>) -> Res
     Ok(ReadAs::Rendered)
 }
 
+/// What a read tool returns for its `format`, `rendered` and `section`
+/// params: `section` excludes `rendered` and the ADF format.
+pub(super) fn read_as_of(
+    format: Option<&str>,
+    rendered: Option<bool>,
+    section: &SectionReadParams,
+) -> Result<ReadAs> {
+    let read_as = parse_read_as(format, rendered)?;
+    let Some(selector) = section.selector()? else {
+        return Ok(read_as);
+    };
+    match read_as {
+        ReadAs::Rendered => anyhow::bail!(
+            "`section` cannot be combined with `rendered`: it returns the source of a section"
+        ),
+        ReadAs::Source(ContentFormat::Adf) => anyhow::bail!(SECTION_NOT_ADF),
+        ReadAs::Source(ContentFormat::Jfm) | ReadAs::Section(_) => Ok(ReadAs::Section(selector)),
+    }
+}
+
 /// The answer of an inline read. A source document goes back whole, since a
-/// write of part of it would delete the rest. A rendered view is never written
+/// write of part of it would delete the rest, as does a section, since an edit
+/// of it would delete the rest of the section. A rendered view is never written
 /// back, so it takes the usual response cap.
 pub(super) fn read_result(read_as: &ReadAs, text: String) -> CallToolResult {
     match read_as {
-        ReadAs::Source(_) => whole_document_result(text),
+        ReadAs::Source(_) | ReadAs::Section(_) => whole_document_result(text),
         ReadAs::Rendered => build_truncated_result(text),
     }
 }
@@ -2625,7 +2653,11 @@ impl JiraiyaServer {
                        named as not rendered. \
                        Pass `version` to read a specific historical version (an immutable snapshot) instead \
                        of the current head — useful for seeing what a reviewer was reading when they \
-                       commented. The whole document is returned inline; for a page too large for \
+                       commented. Pass `section` (a heading, with `level`/`occurrence` to choose among \
+                       headings of the same text) to read only that section, which costs far fewer \
+                       tokens: edit it and give it back as the `content` of `confluence_patch` with \
+                       the same `section`; `confluence_write` refuses it, since it is not the whole \
+                       page. The whole document is returned inline; for a page too large for \
                        that, `confluence_read_to_file` writes it to a file instead. This \
                        reads a single page; to fetch a whole page tree or an entire space to disk, use \
                        `confluence_download` instead. \
@@ -2646,8 +2678,8 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceReadParams>,
     ) -> Result<CallToolResult, McpError> {
-        let read_as =
-            parse_read_as(params.format.as_deref(), params.rendered).map_err(tool_error)?;
+        let read_as = read_as_of(params.format.as_deref(), params.rendered, &params.section)
+            .map_err(tool_error)?;
         let text = run_confluence_read(&params.id, read_as.clone(), None, params.version)
             .await
             .map_err(tool_error)?;
@@ -2657,8 +2689,8 @@ impl JiraiyaServer {
     /// Tool: fetch a Confluence page into a local file.
     #[tool(
         description = "Fetch a Confluence page as `confluence_read` does (same `id`, `format`, \
-                       `version` and `rendered`) and write it to the local file `output_file` \
-                       instead of returning it, for a page too large to return inline. Returns a short \
+                       `version`, `rendered`, `section`, `level` and `occurrence`) \
+                       and write it to the local file `output_file` instead of returning it, for a page too large to return inline. Returns a short \
                        YAML summary (path/bytes/format, with the absolute path written); the \
                        assistant can then read the file with offset/limit, and send it back \
                        with `confluence_write`'s `content_path`. A leading `~` in \
@@ -2678,8 +2710,12 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceReadToFileParams>,
     ) -> Result<CallToolResult, McpError> {
-        let read_as = parse_read_as(params.read.format.as_deref(), params.read.rendered)
-            .map_err(tool_error)?;
+        let read_as = read_as_of(
+            params.read.format.as_deref(),
+            params.read.rendered,
+            &params.read.section,
+        )
+        .map_err(tool_error)?;
         let output_file =
             prepare_output_file(&params.output_file, params.overwrite).map_err(tool_error)?;
         let summary = run_confluence_read(
@@ -4821,16 +4857,23 @@ pub(super) async fn read_content(
     } else {
         READ_MCP
     };
+    let source = || async {
+        let item = match version {
+            Some(v) => api.get_content_at_version(content_type, id, v).await,
+            None => api.content(content_type).get_content(id).await,
+        };
+        api.hint_content_type(item, content_type, id, hint).await
+    };
     let (text, label) = match read_as.into() {
         ReadAs::Source(format) => {
-            let item = match version {
-                Some(v) => api.get_content_at_version(content_type, id, v).await,
-                None => api.content(content_type).get_content(id).await,
-            };
-            let item = api.hint_content_type(item, content_type, id, hint).await?;
+            let item = source().await?;
             let label = format_label(&format);
             (render_content_item(&item, format, &instance_url)?, label)
         }
+        ReadAs::Section(selector) => (
+            section_document(&source().await?, &instance_url, &selector)?,
+            format_label(&ContentFormat::Jfm),
+        ),
         ReadAs::Rendered => {
             let content = api.get_rendered_content(content_type, id, version).await;
             let content = api
@@ -5023,7 +5066,7 @@ pub(super) async fn create_content(
 /// without a word (issue #277). A `document` is resolved from its frontmatter.
 fn refuse_frontmatter_in_content(content: &str) -> Result<()> {
     // Not to be sent as `document` either.
-    refuse_rendered(content)?;
+    refuse_view(content)?;
     if declares_jfm_frontmatter(content) {
         anyhow::bail!(
             "`content` opens with a JFM frontmatter block, which `content` does not read: pass \
@@ -8245,6 +8288,7 @@ mod tests {
             format: Some("xml".to_string()),
             version: None,
             rendered: None,
+            section: Default::default(),
         };
         let result = server.confluence_read(Parameters(params)).await;
         let err = result.unwrap_err();
@@ -8269,6 +8313,7 @@ mod tests {
                 format: Some("jfm".to_string()),
                 version: None,
                 rendered: None,
+                section: Default::default(),
             }))
             .await
             .unwrap();
@@ -8290,6 +8335,7 @@ mod tests {
             format: None,
             version: None,
             rendered: None,
+            section: Default::default(),
         };
 
         let result = make_server()
@@ -8322,6 +8368,7 @@ mod tests {
                     format: Some("xml".to_string()),
                     version: None,
                     rendered: None,
+                    section: Default::default(),
                 },
                 output_file: tmp.path().join("page.md").to_str().unwrap().to_string(),
                 overwrite: None,
@@ -8352,6 +8399,7 @@ mod tests {
                     format: None,
                     version: None,
                     rendered: None,
+                    section: Default::default(),
                 },
                 output_file: out_path.to_str().unwrap().to_string(),
                 overwrite: None,

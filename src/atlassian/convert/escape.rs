@@ -19,10 +19,11 @@ use super::{
     try_parse_emoji_shortcode, try_parse_inline_image, try_parse_link, MAX_NESTING_DEPTH,
 };
 use crate::atlassian::attrs::parse_attrs;
-use crate::atlassian::confluence_rendered::MARKER_START;
+use crate::atlassian::confluence_rendered::MARKER_START as RENDERED_MARKER;
 use crate::atlassian::directive::{
     find_closing_bracket, is_container_close, try_parse_container_open, try_parse_leaf_directive,
 };
+use crate::atlassian::section_view::MARKER_START as SECTION_MARKER;
 use crate::atlassian::warnings;
 
 /// The attribute keys that make a `{…}` line apply to the block above it.
@@ -335,10 +336,13 @@ pub(super) fn guard_lines(content: &str, place: Place) -> String {
         });
     }
     for line in &mut guarded {
-        // A line of text that starts as a rendered view's marker would make a
-        // write refuse the whole document.
+        // A line of text that starts as the marker of a rendered view or of a
+        // section read would make a write refuse the whole document.
         let indent = line.len() - line.trim_start().len();
-        if line[indent..].starts_with(MARKER_START) {
+        if [RENDERED_MARKER, SECTION_MARKER]
+            .iter()
+            .any(|marker| line[indent..].starts_with(marker))
+        {
             *line = insert_escape(line, indent);
         }
     }

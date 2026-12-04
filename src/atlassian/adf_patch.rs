@@ -1,4 +1,5 @@
-//! Edits one part of an ADF document in place, leaving the rest as it was.
+//! Reads one section of an ADF document, and edits one part of it in place,
+//! leaving the rest as it was.
 //!
 //! A section is a heading and the blocks that follow it in the same container
 //! (the document, a layout column, an expand, a panel, a table cell), up to
@@ -141,6 +142,70 @@ impl HeadingAt {
             .collect();
         format!("the document > {}", steps.join(" > "))
     }
+}
+
+/// One section of a document, as [`read_section`] finds it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section {
+    /// The section's blocks: its heading, then its body, which is what
+    /// [`PatchEdit::ReplaceSection`] replaces.
+    pub blocks: Vec<AdfNode>,
+    /// The heading as a JFM heading line (`## Install`) that names it in a
+    /// [`SectionSelector`].
+    pub heading: String,
+    /// Which of the headings that `heading` matches this is, counting from 1;
+    /// `None` when it matches no other.
+    pub occurrence: Option<usize>,
+}
+
+/// The one section of `doc` that `selector` names: the same one an edit of it
+/// would change.
+///
+/// Fails when no heading matches, or more than one, listing the candidates.
+pub fn read_section(doc: &AdfDocument, selector: &SectionSelector) -> Result<Section> {
+    let heading = find_section(doc, selector)?;
+    let blocks = container(&doc.content, &heading.container);
+    let end = section_end(blocks, heading.index, heading.level);
+    let blocks = blocks[heading.index..end].to_vec();
+
+    // The plain text is the shorter name; a heading without any (only a node
+    // that has no plain text) is named as `read` renders it.
+    let text = if heading.plain.is_empty() {
+        &heading.jfm
+    } else {
+        &heading.plain
+    };
+    let line = format!("{} {text}", "#".repeat(usize::from(heading.level)));
+    let wanted = parse_heading(&SectionSelector {
+        heading: line.clone(),
+        level: None,
+        occurrence: None,
+    })?;
+    let headings = all_headings(doc);
+    let matching = matching_headings(&headings, &wanted);
+    let occurrence = matching
+        .iter()
+        .position(|other| other.container == heading.container && other.index == heading.index)
+        .filter(|_| matching.len() > 1)
+        .map(|position| position + 1);
+    Ok(Section {
+        blocks,
+        heading: line,
+        occurrence,
+    })
+}
+
+/// Whether `content` starts with a copy of the heading of the section
+/// `selector` names in `doc`, which an edit of the section drops.
+pub(crate) fn starts_with_heading(
+    doc: &AdfDocument,
+    selector: &SectionSelector,
+    content: &[AdfNode],
+) -> Result<bool> {
+    let heading = find_section(doc, selector)?;
+    Ok(content
+        .first()
+        .is_some_and(|first| same_heading(first, &heading)))
 }
 
 /// Applies `edit` to `doc`, returning the edited copy.
@@ -317,9 +382,8 @@ fn same_heading(node: &AdfNode, heading: &HeadingAt) -> bool {
     }
 }
 
-/// The one heading `selector` names, or an error listing the candidates.
-fn find_section(doc: &AdfDocument, selector: &SectionSelector) -> Result<HeadingAt> {
-    let wanted = parse_heading(selector)?;
+/// Every heading of `doc`, in document order.
+fn all_headings(doc: &AdfDocument) -> Vec<HeadingAt> {
     let mut headings = Vec::new();
     collect_headings(
         &doc.content,
@@ -327,8 +391,15 @@ fn find_section(doc: &AdfDocument, selector: &SectionSelector) -> Result<Heading
         &mut Vec::new(),
         &mut headings,
     );
+    headings
+}
 
-    let matching: Vec<&HeadingAt> = headings
+/// The headings that any of the texts and levels of `wanted` names.
+fn matching_headings<'a>(
+    headings: &'a [HeadingAt],
+    wanted: &[(String, Option<u8>)],
+) -> Vec<&'a HeadingAt> {
+    headings
         .iter()
         .filter(|heading| {
             wanted.iter().any(|(text, level)| {
@@ -336,7 +407,14 @@ fn find_section(doc: &AdfDocument, selector: &SectionSelector) -> Result<Heading
                     && level.is_none_or(|level| heading.level == level)
             })
         })
-        .collect();
+        .collect()
+}
+
+/// The one heading `selector` names, or an error listing the candidates.
+fn find_section(doc: &AdfDocument, selector: &SectionSelector) -> Result<HeadingAt> {
+    let wanted = parse_heading(selector)?;
+    let headings = all_headings(doc);
+    let matching = matching_headings(&headings, &wanted);
     let named = match &wanted[0] {
         (text, Some(level)) => format!("\"{text}\" (h{level})"),
         (text, None) => format!("\"{text}\""),
@@ -1685,5 +1763,128 @@ mod tests {
         let mut nodes = vec![AdfNode::text("x")];
         assert!(container_mut(&mut nodes, &[0]).is_err());
         assert!(container(&nodes, &[3]).is_empty());
+    }
+
+    // ── Reading a section ───────────────────────────────────────────
+
+    /// The `occurrence`th section named `heading` of [`page`].
+    fn nth_section(heading: &str, occurrence: usize) -> SectionSelector {
+        SectionSelector {
+            occurrence: Some(occurrence),
+            ..section(heading)
+        }
+    }
+
+    #[test]
+    fn a_read_section_is_its_heading_and_what_a_replace_would_replace() {
+        let doc = page();
+        for selector in [
+            section("Overview"),
+            nth_section("Install", 1),
+            nth_section("Install", 2),
+            section("Linux"),
+            section("Usage"),
+            section("In column"),
+        ] {
+            let read = read_section(&doc, &selector).unwrap();
+            assert_eq!(read.blocks[0].node_type, "heading", "{selector:?}");
+            // Putting the body read back where a replace puts new content
+            // leaves the document as it was, so it is what a replace removes.
+            // (Overview has no equal heading after it.)
+            let replaced = apply_patch(
+                &doc,
+                &PatchEdit::ReplaceSection {
+                    section: selector.clone(),
+                    content: read.blocks.clone(),
+                },
+            )
+            .unwrap();
+            assert_eq!(replaced.doc, doc, "{selector:?}");
+            // The name it gives finds the same section again.
+            let again = read_section(
+                &doc,
+                &SectionSelector {
+                    heading: read.heading.clone(),
+                    level: None,
+                    occurrence: read.occurrence,
+                },
+            )
+            .unwrap();
+            assert_eq!(again, read, "{selector:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_section_keeps_its_subsections_and_stops_at_its_container() {
+        let doc = page();
+        let types = |selector: &SectionSelector| -> Vec<String> {
+            read_section(&doc, selector)
+                .unwrap()
+                .blocks
+                .iter()
+                .map(|node| node.node_type.clone())
+                .collect()
+        };
+        assert_eq!(
+            types(&nth_section("Install", 1)),
+            ["heading", "paragraph", "heading", "paragraph"]
+        );
+        assert_eq!(types(&section("In column")), ["heading", "paragraph"]);
+        assert_eq!(types(&nth_section("Install", 2)), ["heading", "paragraph"]);
+    }
+
+    #[test]
+    fn a_read_section_says_which_of_equal_headings_it_is() {
+        let doc = page();
+        let first = read_section(&doc, &nth_section("Install", 1)).unwrap();
+        assert_eq!(first.heading, "## Install");
+        assert_eq!(first.occurrence, Some(1));
+        let second = read_section(&doc, &nth_section("Install", 2)).unwrap();
+        assert_eq!(second.occurrence, Some(2));
+        let only = read_section(&doc, &section("### Linux")).unwrap();
+        assert_eq!(only.heading, "### Linux");
+        assert_eq!(only.occurrence, None);
+    }
+
+    #[test]
+    fn a_heading_without_plain_text_is_named_as_it_renders() {
+        let mut doc = AdfDocument::new();
+        doc.content = vec![serde_json::from_value(json!(
+            {"type": "heading", "attrs": {"level": 2}, "content": [
+                {"type": "inlineExtension", "attrs": {
+                    "extensionType": "com.atlassian.confluence.macro.core",
+                    "extensionKey": "anchor"
+                }}
+            ]}
+        ))
+        .unwrap()];
+        let jfm = heading_texts(&doc.content[0]).1;
+        let read = read_section(&doc, &section(&jfm)).unwrap();
+        assert_eq!(read.heading, format!("## {jfm}"));
+        assert_eq!(read.blocks, doc.content);
+    }
+
+    #[test]
+    fn a_missing_or_ambiguous_section_is_not_read() {
+        let doc = page();
+        let err = read_section(&doc, &section("Install"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 headings match \"Install\""), "{err}");
+        let err = read_section(&doc, &section("Nope"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("The headings are: \"Overview\" (h1)"), "{err}");
+    }
+
+    #[test]
+    fn content_starts_with_the_heading_only_when_it_is_that_heading() {
+        let doc = page();
+        let usage = read_section(&doc, &section("Usage")).unwrap().blocks;
+        assert!(starts_with_heading(&doc, &section("Usage"), &usage).unwrap());
+        assert!(!starts_with_heading(&doc, &section("Linux"), &usage).unwrap());
+        assert!(!starts_with_heading(&doc, &section("Usage"), &usage[1..]).unwrap());
+        assert!(!starts_with_heading(&doc, &section("Usage"), &[]).unwrap());
+        assert!(starts_with_heading(&doc, &section("Nope"), &usage).is_err());
     }
 }

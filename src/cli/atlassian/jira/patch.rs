@@ -6,7 +6,7 @@ use clap::Parser;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_media::OnUnknownMedia;
-use crate::atlassian::content_patch::{PatchChecks, PatchProduct};
+use crate::atlassian::content_patch::{hold_to_source, PatchChecks, PatchProduct};
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_api::JiraApi;
@@ -40,9 +40,10 @@ impl PatchCommand {
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
-        let edit = self.args.edit(PatchProduct::Jira)?;
+        let (edit, source) = self.args.edit(PatchProduct::Jira)?;
         let client = make_client()?;
         client.require_jira_cloud("Editing a Jira issue's description", ServerDcGap::RichText)?;
+        let instance_url = client.instance_url().to_string();
         let api = JiraApi::new(client);
         let current = api.get_content(&self.key).await?;
         let checks = PatchChecks {
@@ -51,6 +52,7 @@ impl PatchCommand {
             on_unknown_media: OnUnknownMedia::Refuse(None),
             on_editor_draft: OnEditorDraft::Refuse(None),
         };
+        let checks = hold_to_source(source.as_ref(), &current, &instance_url, &edit, checks)?;
         run_patch(
             &api,
             &current,
@@ -165,7 +167,7 @@ mod tests {
                 on_unknown_media: OnUnknownMedia::Refuse(None),
                 on_editor_draft: OnEditorDraft::Refuse(None),
             };
-            let edit = args.edit(PatchProduct::Jira).unwrap();
+            let edit = args.edit(PatchProduct::Jira).unwrap().0;
             run_patch(&api, &current, &edit, checks, "issue", &args, || Ok(agreed))
                 .await
                 .unwrap();

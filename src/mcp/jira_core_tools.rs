@@ -15,9 +15,11 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::adf_validated::{
     body_to_validated_adf, markdown_to_validated_adf, ValidatedAdfDocument,
 };
+use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::create::{
@@ -29,6 +31,7 @@ use crate::atlassian::custom_fields::{
     names_user_field, on_edit_screen, resolve_custom_fields,
 };
 use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
+use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_bulk::run_bulk_create;
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
@@ -44,6 +47,7 @@ use crate::atlassian::jira_write::{
     plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
 use crate::atlassian::request_url::path_segment;
+use crate::atlassian::section_view::section_document;
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
 use crate::cli::atlassian::jira::comment::{check_comment_edited, comment_added_message};
@@ -57,6 +61,7 @@ use super::content_input::{name_blank_comment_file, require_content_input, resol
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::output_file::{prepare_output_file, OutputFile};
+use super::patch_tools::{SectionReadParams, SECTION_NOT_ADF};
 use super::server::JiraiyaServer;
 use super::warnings_yaml::prepend_warnings_key;
 
@@ -83,6 +88,10 @@ pub struct JiraReadParams {
     /// with `fields`. Mirrors `jiraiya jira read --all-fields`.
     #[serde(default)]
     pub all_fields: Option<bool>,
+    /// `section`, `level` and `occurrence`: return one section of the
+    /// description. Not with `fields` or `all_fields`.
+    #[serde(flatten)]
+    pub section: SectionReadParams,
 }
 
 /// Parameters for the `jira_read_many` tool.
@@ -675,6 +684,28 @@ async fn run_jira_read(
     };
     match output_file {
         Some(output) => output.write_yaml(&rendered, format.label()),
+        None => Ok(rendered),
+    }
+}
+
+/// Fetches a JIRA issue and returns the section `selector` names of its
+/// description, or, when `output_file` is set, writes it there and returns a
+/// YAML summary.
+async fn run_jira_read_section(
+    client: AtlassianClient,
+    instance_url: &str,
+    key: &str,
+    selector: &SectionSelector,
+    output_file: Option<&OutputFile>,
+) -> Result<String> {
+    client.require_jira_cloud(
+        "Reading one section of a Jira issue's description",
+        ServerDcGap::RichText,
+    )?;
+    let item = JiraApi::new(client).get_content(key).await?;
+    let rendered = section_document(&item, instance_url, selector)?;
+    match output_file {
+        Some(output) => output.write_yaml(&rendered, ReadFormat::Jfm.label()),
         None => Ok(rendered),
     }
 }
@@ -1667,7 +1698,23 @@ async fn run_jira_user_get(client: &AtlassianClient, account_ids: &[String]) -> 
 async fn read_issue(params: &JiraReadParams, output_file: Option<&OutputFile>) -> Result<String> {
     let format = ReadFormat::parse(params.format.as_deref())?;
     let selection = read_selection(params.fields.as_deref(), params.all_fields.unwrap_or(false))?;
+    let section = params.section.selector()?;
+    if section.is_some() {
+        if matches!(format, ReadFormat::Adf) {
+            anyhow::bail!(SECTION_NOT_ADF);
+        }
+        if !matches!(selection, FieldSelection::Standard) {
+            anyhow::bail!(
+                "`section` reads one section of the description: it cannot be combined with \
+                 `fields` or `all_fields`"
+            );
+        }
+    }
     let (client, instance_url) = create_client()?;
+    if let Some(selector) = section {
+        return run_jira_read_section(client, &instance_url, &params.key, &selector, output_file)
+            .await;
+    }
     run_jira_read(
         &client,
         &instance_url,
@@ -1702,6 +1749,11 @@ impl JiraiyaServer {
                        `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
                        adds every field with a value; with `format = \"adf\"` either returns a \
                        JSON object of the description and each field, keyed by field ID. \
+                       Pass `section` (a heading of the description, with `level`/`occurrence` \
+                       to choose among headings of the same text) to read only that section, \
+                       which costs far fewer tokens: `jira_patch` with the same `section` takes \
+                       it back, edited, as `content`, and `jira_write` refuses it, since it is \
+                       not the whole description. \
                        To read several issues in one call, use `jira_read_many`. \
                        Mirrors `jiraiya jira read`.",
         annotations(
@@ -1760,9 +1812,9 @@ impl JiraiyaServer {
 
     /// Tool: fetch a JIRA issue into a local file.
     #[tool(
-        description = "Fetch a JIRA issue as `jira_read` does (same `key`, `format`, `fields` \
-                       and `all_fields`) and write it to the local file `output_file` instead \
-                       of returning it, for an issue too large to return inline. Returns a \
+        description = "Fetch a JIRA issue as `jira_read` does (same `key`, `format`, `fields`, \
+                       `all_fields`, `section`, `level` and `occurrence`) and write \
+                       it to the local file `output_file` instead of returning it, for an issue too large to return inline. Returns a \
                        short YAML summary (path/bytes/format, with the absolute path written); \
                        the assistant can then read the file with offset/limit. A leading `~` \
                        in `output_file` names the home directory and a relative path resolves \
@@ -2760,6 +2812,7 @@ mod tests {
                     format: None,
                     fields: None,
                     all_fields: None,
+                    section: Default::default(),
                 },
                 output_file: out_path.to_str().unwrap().to_string(),
                 overwrite: None,
@@ -2790,6 +2843,7 @@ mod tests {
             format: None,
             fields: None,
             all_fields: None,
+            section: Default::default(),
         };
 
         let result = JiraiyaServer::new()
@@ -8075,6 +8129,7 @@ mod tests {
                 format: None,
                 fields: None,
                 all_fields: None,
+                section: Default::default(),
             }))
             .await
             .unwrap_err();

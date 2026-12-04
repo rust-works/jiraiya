@@ -21,10 +21,11 @@ use super::create::CreateCommand;
 use super::delete::DeleteCommand;
 use super::patch::PatchCommand;
 use super::publish::PublishCommand;
-use super::read::{run_read_content, run_read_rendered_content};
+use super::read::{run_read_content, run_read_rendered_content, run_read_section_content};
 use super::restore::RestoreCommand;
 use super::write::WriteCommand;
 use crate::cli::atlassian::pasted_url;
+use crate::cli::atlassian::section::SectionArgs;
 use crate::cli::atlassian::web::{self, WebArgs};
 
 /// Confluence blog post operations.
@@ -253,7 +254,7 @@ fn posts_listing(posts: &BlogPostSummaryPage) -> Listing {
 }
 
 /// Fetches a blog post and outputs it as JFM markdown, ADF JSON or, with
-/// `--rendered`, as it shows.
+/// `--rendered`, as it shows. `--section` outputs one section of it.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
@@ -278,17 +279,23 @@ pub struct ReadCommand {
     #[command(flatten)]
     pub web: WebArgs,
 
+    /// `--section`, `--level` and `--occurrence`: reads one section.
+    #[command(flatten)]
+    pub section: SectionArgs,
+
     /// Output the blog post as it shows, with its macros (includes, excerpts,
     /// the table of contents, Jira issues and so on) expanded by Confluence,
     /// as readable markdown. The output is read-only: no command writes it
     /// back.
-    #[arg(long, conflicts_with_all = ["format", "web", "print"])]
+    #[arg(long, conflicts_with_all = ["format", "section", "web", "print"])]
     pub rendered: bool,
 }
 
 impl ReadCommand {
     /// Fetches the blog post and outputs it.
     pub async fn execute(self) -> Result<()> {
+        // Refused before any credential is needed.
+        self.section.selector(&self.format)?;
         let (client, instance_url) = create_client()?;
         if self.web.web {
             let url = web::content_url(&instance_url, client.auth_mode(), &self.id)?;
@@ -305,6 +312,18 @@ async fn run_read_blog_post(
     cmd: &ReadCommand,
     instance_url: &str,
 ) -> Result<()> {
+    if let Some(selector) = cmd.section.selector(&cmd.format)? {
+        return run_read_section_content(
+            api,
+            ConfluenceContentType::BlogPost,
+            &cmd.id,
+            cmd.version,
+            &selector,
+            cmd.out_file.as_deref(),
+            instance_url,
+        )
+        .await;
+    }
     if cmd.rendered {
         return run_read_rendered_content(
             api,
@@ -937,6 +956,7 @@ mod tests {
             version: Some(1),
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         run_read_blog_post(&api, &cmd, &server.uri()).await.unwrap();
         let written = std::fs::read_to_string(&out).unwrap();
@@ -1016,6 +1036,7 @@ mod tests {
                 version: None,
                 web: crate::cli::atlassian::web::WebArgs::default(),
                 rendered: false,
+                section: crate::cli::atlassian::section::SectionArgs::default(),
             }),
         }
         .execute()
@@ -1202,6 +1223,7 @@ mod tests {
                 version: Some(1),
                 web: crate::cli::atlassian::web::WebArgs::default(),
                 rendered: false,
+                section: crate::cli::atlassian::section::SectionArgs::default(),
             }),
             BlogSubcommands::Edit(EditBlogCommand {
                 id: "777".to_string(),

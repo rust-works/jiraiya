@@ -315,6 +315,7 @@ mod tests {
                 version: None,
                 web: crate::cli::atlassian::web::WebArgs::default(),
                 rendered: false,
+                section: crate::cli::atlassian::section::SectionArgs::default(),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
@@ -597,6 +598,7 @@ mod tests {
                 version: None,
                 web: crate::cli::atlassian::web::WebArgs::default(),
                 rendered: false,
+                section: crate::cli::atlassian::section::SectionArgs::default(),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
