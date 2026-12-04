@@ -1781,7 +1781,8 @@ impl JiraiyaServer {
                        frontmatter has the `key`, or with `format = \"adf\"` the ADF JSON), and \
                        `{key, error}` for a key that does not exist or that you cannot see, \
                        which does not fail the others. A key in another case, an issue ID or \
-                       a moved issue's old key comes back under the issue's current key. \
+                       a moved issue's old key comes back under the issue's current key, \
+                       and two such keys for one issue each get an entry. \
                        `format`, `fields` and `all_fields` are as for `jira_read` and apply \
                        to every issue. The whole result is returned inline. Not available \
                        on Jira Server or Data Center: call `jira_read` per issue there. \

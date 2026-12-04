@@ -4659,7 +4659,8 @@ impl JiraiyaServer {
     /// Tool: get the change history of several issues.
     #[tool(
         description = "Get the change history of several JIRA issues in one call. Returns a \
-                       YAML list in the order asked: `{key, entries}` per issue, each entry \
+                       YAML list in the order asked: `{key, entries}` per key (two keys for \
+                       one issue, such as its old and current one, each get it), each entry \
                        a change as `jira_changelog` gives it (author, author_account_id, \
                        timestamp, items), oldest first and at most `limit` per issue \
                        (default 50, `0` for all), and `{key, error}` for a key that does not \

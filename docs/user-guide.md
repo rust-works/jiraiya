@@ -448,8 +448,9 @@ issue once however many of the keys name it. When that leaves it unclear, furthe
 requests are made. With two or more moved issues, say, each old key is asked for
 in a request of its own. Where a key was left out and nothing else came back for
 it, as for a missing key or an old key beside the current one, the keys left out
-are first asked for together, in one more request per 100 keys, and one at a time
-only if that returns something.
+are first asked for together, in one more request for each 100 keys that have any,
+and one at a time only if that returns something. Nothing more is asked where
+none of the 100 returned an issue.
 Several keys need Jira Cloud; with a personal access token, read one issue at a
 time. The `jira_read_many` MCP tool reads several issues in one call.
 
