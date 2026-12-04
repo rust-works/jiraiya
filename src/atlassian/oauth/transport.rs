@@ -101,6 +101,13 @@ impl OAuthTransport {
         let mut refreshed = false;
         loop {
             let token = self.session.token().await?;
+            // A write is not sent again after the refresh a 401 led to once
+            // its call is cancelled, as the retry loop does not send it again
+            // either. Asked here, past every wait before the resend.
+            if refreshed && !method.is_safe() && interrupt::requested() {
+                let status = StatusCode::UNAUTHORIZED.as_u16();
+                return Err(NotResent { status }.into());
+            }
             let followed = self.follow(method, url, &token, &hop).await?;
             if !followed.on_gateway || followed.response.status() != StatusCode::UNAUTHORIZED {
                 return Ok(followed.response);
@@ -117,12 +124,6 @@ impl OAuthTransport {
                     .refresh_after_unauthorized(token.generation)
                     .await?
             {
-                // A write is not sent again once its call is cancelled, as
-                // the retry loop does not send it again either.
-                if !method.is_safe() && interrupt::requested() {
-                    let status = response.status().as_u16();
-                    return Err(NotResent { status }.into());
-                }
                 refreshed = true;
                 continue;
             }

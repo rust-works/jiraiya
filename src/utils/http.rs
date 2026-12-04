@@ -378,6 +378,8 @@ where
     P: Fn(&Method, u16, &HeaderMap, &[u8]) -> bool + Send + Sync,
 {
     let mut attempt = 0;
+    // The status of the answer this attempt is a retry after.
+    let mut retried_after = None;
     loop {
         let building = Instant::now();
         let builder = match build().await {
@@ -399,6 +401,12 @@ where
             .as_ref()
             .map(|request| SentParts::of(request, capture))
             .unwrap_or_default();
+        // A stop can also be requested while a request is built again, as a
+        // multipart form is, which reads its file.
+        if let Some(status) = retried_after.filter(|_| !method.is_safe() && interrupt::requested())
+        {
+            return Err(RetryError::NotResent(NotResent { status }));
+        }
         let started = Instant::now();
         let result = match request {
             Ok(request) => RequestBuilder::from_parts(client, request).send().await,
@@ -473,6 +481,7 @@ where
                         .await
                         .map_err(RetryError::NotResent)?;
                     attempt += 1;
+                    retried_after = Some(status.as_u16());
                     continue;
                 }
                 // A rate limit is reported with the wait it asks for. A 5xx is
@@ -495,10 +504,11 @@ where
 /// Prints `notice` and waits `delay` before a `method` request answered
 /// `status` is sent again.
 ///
-/// A read is waited for whatever happens: a change that runs to its end may
-/// need it, and a call that changes nothing is dropped whole once cancelled.
-/// Any other request is given up as soon as a stop is requested
-/// ([`interrupt`]), with no wait if it already has been.
+/// A GET (any safe method) is waited for whatever happens: a change that runs
+/// to its end may need it, and a call that changes nothing is dropped whole
+/// once cancelled. Any other request, a search sent as a POST among them, is
+/// given up as soon as a stop is requested ([`interrupt`]), with no wait if it
+/// already has been.
 async fn wait_to_resend(
     method: &Method,
     status: u16,
@@ -834,6 +844,35 @@ mod tests {
         let wanted = RetryError::NotResent(NotResent { status: 429 });
         assert_eq!(format!("{:?}", result.unwrap_err()), format!("{wanted:?}"));
         assert!(started.elapsed() < Duration::from_secs(45));
+        assert_eq!(requests(&server).await, 1);
+    }
+
+    /// rust-works/jiraiya#624: a cancel that arrives while the request is
+    /// built for its retry, after the wait, still stops it.
+    #[tokio::test]
+    async fn a_write_cancelled_while_it_is_built_again_is_not_sent() {
+        let server = once_then_ok(
+            "POST",
+            ResponseTemplate::new(429).append_header("Retry-After", "0"),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let url = format!("{}/x", server.uri());
+        let token = CancellationToken::new();
+        let built = AtomicUsize::new(0);
+        let sending = send_with_retry_rebuilt(
+            || {
+                if built.fetch_add(1, Ordering::SeqCst) == 1 {
+                    token.cancel();
+                }
+                std::future::ready(Ok(client.post(&url)))
+            },
+            Capture::default(),
+            |_a| {},
+        );
+        let error = interrupt::scope(token.clone(), sending).await.unwrap_err();
+        let wanted = RetryError::NotResent(NotResent { status: 429 });
+        assert_eq!(format!("{error:?}"), format!("{wanted:?}"));
         assert_eq!(requests(&server).await, 1);
     }
 
