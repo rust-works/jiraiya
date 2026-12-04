@@ -1658,7 +1658,8 @@ Roses are red,\
 As in CommonMark, a `\` that ends a block is text, so a path such as `C:\` at
 the end of a paragraph, heading, list item or table cell is kept as written.
 Two trailing spaces that end a block make no `hardBreak` either, and are kept
-as text: a blank line after them ends the paragraph. A [bare
+as text: a blank line after them ends the paragraph. (Spaces at the end of a
+[pipe-table cell](#pipe-tables-gfm) are padding.) A [bare
 URL](#smart-link-cards) ends before a `\` that makes a `hardBreak`, so
 `https://example.com/\` with a further line after it is a card and a break.
 
@@ -2847,6 +2848,25 @@ row gives), and the table has no caption and no row `localId`:
 | cell | cell |
 ```
 
+As in GFM, the spaces and tabs around a cell's text are padding, so a table can
+be aligned: `| a    |` holds `a`. They are padding in the separator row too. A
+no-break space, or other white space, is text.
+
+Text that starts or ends with a space or tab has it escaped, as ADF to JFM
+conversion writes it:
+
+```markdown
+| \ indented | trailing\  |
+| --- | --- |
+```
+
+The space before the closing `|` is padding even after a backslash, so in
+`| C:\ |` the backslash is text. With more white space than that, the backslash
+escapes the first of it: `| trailing\    |` is `trailing` and one space. A
+table formatter that cuts that escaped space and pads with only one leaves the
+backslash as text. In a cell, write a backslash that is text as `\\`, which no
+padding changes.
+
 A pipe-table cell can still carry attributes. They go in braces at the start of
 the cell, and are the same as a directive cell's (`colspan`, `rowspan`, `bg`,
 `colwidth`, `valign`, `localId`):
@@ -3166,6 +3186,7 @@ Most escapes are added only where the text would otherwise be read as markup:
 | `http://` `https://`              | `\http://`            | Auto-link / inlineCard detection  |
 | `<` before `scheme:`              | `\<mailto:`           | Autolink                          |
 | Trailing double-spaces            | `\ ` (last space)     | `hardBreak` misinterpretation     |
+| A space or tab ending a cell      | `\ ` (the last one)   | Taken for pipe-table padding      |
 | `\` in text                       | `\\`                  | Silent backslash consumption      |
 | Literal newline in text           | `\n` (two characters) | Paragraph splitting               |
 

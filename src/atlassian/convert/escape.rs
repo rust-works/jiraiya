@@ -59,6 +59,8 @@ pub(super) struct InlineBuf {
     open_scopes: Vec<usize>,
     /// Whether the content is itself written between brackets.
     in_brackets: bool,
+    /// Whether the content is that of a pipe table cell.
+    in_cell: bool,
 }
 
 impl InlineBuf {
@@ -67,6 +69,15 @@ impl InlineBuf {
     pub(super) fn bracketed() -> Self {
         Self {
             in_brackets: true,
+            ..Self::default()
+        }
+    }
+
+    /// A buffer for the content of a pipe table cell, whose white space at the
+    /// end would be read as padding.
+    pub(super) fn table_cell() -> Self {
+        Self {
+            in_cell: true,
             ..Self::default()
         }
     }
@@ -143,7 +154,7 @@ impl InlineBuf {
     /// emphasis delimiters which would still be misread: none, unless no
     /// choice of delimiters could be found.
     pub(super) fn finish(self) -> (String, Vec<usize>) {
-        let in_brackets = self.in_brackets;
+        let (in_brackets, in_cell) = (self.in_brackets, self.in_cell);
         let mut literal = vec![false; self.text.len()];
         for range in self.literals {
             literal[range].fill(true);
@@ -207,10 +218,13 @@ impl InlineBuf {
             }
             closer_follows |= closes;
         }
-        // Two spaces at the end of a line are a hardBreak.
+        // Two spaces at the end of a line are a hardBreak, and any space or
+        // tab at the end of a table cell is padding.
         let ends_in_text = rendered.literal().last() == Some(&true);
-        if ends_in_text && rendered.text().ends_with("  ") {
-            rendered.escape_at(rendered.text().len() - 1);
+        let text = rendered.text();
+        let lost = text.ends_with("  ") || (in_cell && text.ends_with([' ', '\t']));
+        if ends_in_text && lost && !is_escaped(text, text.len() - 1) {
+            rendered.escape_at(text.len() - 1);
         }
         // Last, as whether a delimiter opens or closes emphasis depends on
         // the escapes beside it.
@@ -318,8 +332,8 @@ pub(super) fn guard_lines(content: &str, place: Place) -> String {
                     || (first && split_leading_item_ids(body).is_some())
                     || (!first && (body.starts_with(":::") || is_leaf_block(body)))
             }
-            // Leading space is dropped after the cell's own attributes, and
-            // braces where those go are taken for them.
+            // Leading white space is padding, and braces where the cell's own
+            // attributes go are taken for them.
             Place::TableCell if indent > 0 => {
                 guarded.push(insert_escape(line, 0));
                 continue;
