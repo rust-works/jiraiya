@@ -942,7 +942,11 @@ async fn plan_document_custom_fields(
         // A tag with no name but the ID leaves nothing to find the field by.
         if is_other_sites_id(&section.name, of_this_site) {
             if !section.body.trim().is_empty() {
-                other_ids.push(section.name.clone());
+                if explicit.contains_key(&section.name) {
+                    plan.overridden(create, &section.name);
+                } else {
+                    other_ids.push(section.name.clone());
+                }
             }
             continue;
         }
@@ -2406,6 +2410,12 @@ mod tests {
         let plan = plan_sections(other, &tag, &[]).await.unwrap();
         assert!(plan.fields.is_empty(), "{:?}", plan.fields);
         assert_eq!(plan.warnings, [other_site_ids("`customfield_30`")]);
+        // An explicit value of that ID is meant for this site.
+        let plan = plan_sections(other, &tag, &[("customfield_30", "Mine")])
+            .await
+            .unwrap();
+        assert_eq!(sent_texts(&plan), [("customfield_30", "Mine")]);
+        assert_eq!(plan.warnings, [overridden_warning("customfield_30")]);
         // On this site it is the field.
         let plan = plan_sections("this", &tag, &[]).await.unwrap();
         assert_eq!(
