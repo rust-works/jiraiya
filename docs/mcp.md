@@ -1275,7 +1275,10 @@ needs Jira's global bulk change permission.
   `parent` too, and converting one to an epic is not refused and can leave its
   subtasks with no parent. A subtask that moves to another project gets a new
   key and a subtask type there, and loses its components, versions and the
-  values of fields that project does not have. `status_map`
+  values of fields that project does not have. Jira refuses to convert an issue
+  to a subtask type in another project when a subtask is in a status the
+  workflow there lacks, whatever `status_map` says: move it there as another
+  type first. `status_map`
   (`{"In Review": "In Progress"}`) maps a status the issues are in to one of the
   destination workflow's, by name or ID; with any mapping, every status the
   destination lacks must be mapped. A status the destination also has cannot be
