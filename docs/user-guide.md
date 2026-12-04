@@ -1612,7 +1612,23 @@ given. They never replace a file: if any destination exists, nothing is
 downloaded, unless `--overwrite` is passed. Attachments that share a name are
 each saved, with the attachment ID in the file name. A name is the final path
 component of the attachment's name, without
-[control and bidirectional characters](#text-from-the-site-in-your-terminal).
+[control and bidirectional characters](#text-from-the-site-in-your-terminal),
+and on Windows it is [changed to one a file can have](#attachment-file-names-on-windows).
+
+#### Attachment file names on Windows
+
+On Windows, every command and MCP tool that names a downloaded file after an
+attachment changes a name that Windows would refuse, or store as something else:
+
+- `<`, `>`, `:`, `"`, `|`, `?` and `*` become `_`;
+- spaces and dots at the end are dropped;
+- a name whose part before the first dot is a device's, such as `NUL`, `CON.txt`
+  or `COM1`, gets `_` in front.
+
+Attachments of one download whose names then match are told apart by their IDs,
+as other shared names are. A path you give yourself, such as `--out-file`, is
+used as it is, and `jira clone --with-attachments` gives the copy the name the
+site holds. Names on other systems are not changed in these ways.
 
 ### Users
 
@@ -2915,7 +2931,8 @@ jiraiya confluence attachment delete att98765                  # to the trash
   gives another; `--comment ""` clears it. It also takes `--minor-edit`.
 - `download` writes to the attachment's name in the current directory, or to
   `--out-file` (a directory keeps the name). The name loses its
-  [control and bidirectional characters](#text-from-the-site-in-your-terminal).
+  [control and bidirectional characters](#text-from-the-site-in-your-terminal),
+  and may [change on Windows](#attachment-file-names-on-windows).
   It replaces a file only with `--overwrite`.
 - `delete` moves an attachment to the trash. One that is already there is
   refused, with nothing deleted, by `--dry-run`, the question and `--force`

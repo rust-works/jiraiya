@@ -148,23 +148,41 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Elsewhere the case-insensitive comparison of the names is all that is needed.
+/// Elsewhere (Windows), the paths are compared as the filesystem spells them,
+/// which also sees through case and short (8.3) names. A symbolic link is not
+/// followed, as on Unix.
 #[cfg(not(unix))]
-fn is_same_file(_: &Path, _: &Path) -> bool {
-    false
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    let stored = |path: &Path| {
+        if std::fs::symlink_metadata(path).ok()?.is_symlink() {
+            return None;
+        }
+        std::fs::canonicalize(path).ok()
+    };
+    matches!((stored(a), stored(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// `destination`, or the same name with the attachment's ID added if it is one
-/// of the files this download has already `written`.
+/// of the files this download has already `written`, and a number too if that
+/// is one of them as well.
 pub(crate) fn unwritten_destination(destination: &Path, id: &str, written: &[PathBuf]) -> PathBuf {
-    if !written.iter().any(|path| is_same_file(path, destination)) {
-        return destination.to_path_buf();
-    }
     let name = destination
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    destination.with_file_name(filename_with_suffix(&name, &id_component(id)))
+    let id = id_component(id);
+    let mut candidate = destination.to_path_buf();
+    let mut attempt = 0;
+    while written.iter().any(|path| is_same_file(path, &candidate)) {
+        attempt += 1;
+        let suffix = if attempt == 1 {
+            id.clone()
+        } else {
+            format!("{id}-{attempt}")
+        };
+        candidate = destination.with_file_name(filename_with_suffix(&name, &suffix));
+    }
+    candidate
 }
 
 #[cfg(test)]
@@ -314,6 +332,52 @@ mod tests {
             unwritten_destination(&alias, "7", &written),
             dir.path().join("alias-7.txt")
         );
+        let other = dir.path().join("other.txt");
+        assert_eq!(unwritten_destination(&other, "7", &written), other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_name_is_not_one_this_download_wrote_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.txt");
+        std::fs::write(&first, "").unwrap();
+        let [alias, with_id] = ["alias.txt", "alias-7.txt"].map(|name| dir.path().join(name));
+        for link in [&alias, &with_id] {
+            std::fs::hard_link(&first, link).unwrap();
+        }
+
+        assert_eq!(
+            unwritten_destination(&alias, "7", &[first]),
+            dir.path().join("alias-7-2.txt")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn another_spelling_of_a_name_this_download_wrote_gets_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.txt");
+        std::fs::write(&first, "").unwrap();
+        let written = [first];
+
+        for (spelling, renamed) in [("a.txt", "a-7.txt"), ("A.TXT", "A-7.TXT")] {
+            let destination = dir.path().join(spelling);
+            assert_eq!(
+                unwritten_destination(&destination, "7", &written),
+                dir.path().join(renamed),
+                "{spelling:?}"
+            );
+        }
+        // No attachment's name ends so, but the file is the same one.
+        for spelling in ["a.txt.", "a.txt "] {
+            let destination = dir.path().join(spelling);
+            assert_ne!(
+                unwritten_destination(&destination, "7", &written),
+                destination,
+                "{spelling:?}"
+            );
+        }
         let other = dir.path().join("other.txt");
         assert_eq!(unwritten_destination(&other, "7", &written), other);
     }
