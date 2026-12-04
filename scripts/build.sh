@@ -20,6 +20,9 @@ echo "✅ Code formatting check passed!"
 
 echo "🔍 Running clippy checks..."
 cargo clippy --all-targets --all-features -- -D warnings
+# Default features too, as CI does: without `mcp`, code that only the MCP
+# server uses is dead, which the all-features run cannot see.
+cargo clippy --all-targets -- -D warnings
 
 echo "✅ Clippy checks passed!"
 

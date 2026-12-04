@@ -51,12 +51,17 @@ Thank you for your interest in contributing to jiraiya.
    ```bash
    cargo fmt
    cargo clippy --all-features --all-targets -- -D warnings
+   cargo clippy --all-targets -- -D warnings
    cargo test --all-features
    cargo doc --no-deps --document-private-items --all-features
    ```
 
-   `./scripts/build.sh` runs the build, format check, clippy, tests and
-   documentation build in one go.
+   Clippy runs twice because CI does: without `--all-features` it finds code,
+   such as a field only the MCP server reads, that is dead when the `mcp`
+   feature is off.
+
+   `./scripts/build.sh` runs the build, format check, both clippy runs, tests
+   and documentation build in one go.
 
    The tests that put a time limit on a spawned binary or a server use
    `common::deadline()` (`tests/common/mod.rs`), which gives up after 60
