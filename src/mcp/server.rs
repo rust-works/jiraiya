@@ -775,7 +775,8 @@ mod tests {
     /// one that began mid-sentence ("return the would-be request ...") reached
     /// the agent without its opening words. Every tool description and every
     /// description in a tool's input schema starts with a capital letter, a
-    /// digit or a backtick (a quoted name or value).
+    /// digit or a backtick (a quoted name or value). Resource and prompt
+    /// descriptions are not tool schemas and are not walked here.
     #[test]
     fn every_description_starts_a_sentence() {
         let server = JiraiyaServer::new();
@@ -789,8 +790,14 @@ mod tests {
             let schema = serde_json::Value::Object((*tool.input_schema).clone());
             collect_descriptions(name, &schema, &mut descriptions);
         }
-        // Guard against the walk silently finding nothing.
-        assert!(descriptions.len() > 500, "found {}", descriptions.len());
+        // Guard against the walk silently finding nothing: every tool has a
+        // description, and its parameters have more.
+        assert!(
+            descriptions.len() > 2 * tools.len(),
+            "found {} descriptions for {} tools",
+            descriptions.len(),
+            tools.len()
+        );
 
         let bad: Vec<_> = descriptions
             .iter()
@@ -798,13 +805,13 @@ mod tests {
                 !text
                     .chars()
                     .next()
-                    .is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '`')
+                    .is_some_and(|c| c.is_uppercase() || c.is_ascii_digit() || c == '`')
             })
             .collect();
         assert!(
             bad.is_empty(),
-            "descriptions that do not start with a capital letter (a doc comment that \
-             begins mid-sentence): {bad:#?}"
+            "descriptions that do not start with a capital letter, a digit or a backtick \
+             (a doc comment that begins mid-sentence loses its opening words): {bad:#?}"
         );
     }
 
