@@ -34,8 +34,10 @@ pub(crate) enum Applied {
 }
 
 impl Applied {
-    /// A change that was written without `missing`.
-    pub(crate) fn without(missing: Vec<String>) -> Self {
+    /// A change that was written without `missing`, each part named once.
+    pub(crate) fn without(mut missing: Vec<String>) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        missing.retain(|part| seen.insert(part.clone()));
         if missing.is_empty() {
             Self::Whole
         } else {
@@ -173,8 +175,8 @@ impl EditSession {
     /// without `missing`, keeping the file, which alone holds that.
     fn applied_in_part(&self, missing: &[String]) -> anyhow::Error {
         anyhow!(
-            "Only part of the edit was applied: {}. The edited document is kept in {}: to add \
-             what is missing, run `edit` again and copy it from there",
+            "Only part of the edit was applied: {}. The rest was written. The edited document is \
+             kept in {}: to add what is missing, run `edit` again and copy it from there",
             missing.join("; "),
             self.file.display()
         )
@@ -369,8 +371,9 @@ mod tests {
             assert_eq!(
                 message,
                 format!(
-                    "Only part of the edit was applied: a; b. The edited document is kept in {}: \
-                     to add what is missing, run `edit` again and copy it from there",
+                    "Only part of the edit was applied: a; b. The rest was written. The edited \
+                     document is kept in {}: to add what is missing, run `edit` again and copy it \
+                     from there",
                     run.file.display()
                 )
             );
@@ -385,6 +388,12 @@ mod tests {
         assert_eq!(
             Applied::without(vec!["a".to_string()]),
             Applied::InPart(vec!["a".to_string()])
+        );
+        // A loss that two checks both found is said once.
+        let twice = ["b", "a", "b"].map(str::to_string).to_vec();
+        assert_eq!(
+            Applied::without(twice),
+            Applied::InPart(vec!["b".to_string(), "a".to_string()])
         );
     }
 
