@@ -13,6 +13,10 @@
 //! nor are the attributes it adds for its own use, named `__...`, which it
 //! puts in the body of a stored version.
 //!
+//! A block's text is that of its text nodes and what its status, date, emoji,
+//! mention and smart link nodes show, which they keep in attributes
+//! ([`shown_text`]).
+//!
 //! Node identity uses a three-tier matcher:
 //!
 //! 1. **Natural-key**: `attrs.localId` for `table` / `tableRow` / `tableCell`,
@@ -30,6 +34,7 @@ use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
 
 use crate::atlassian::adf::{is_editor_attr, AdfDocument, AdfNode};
+use crate::atlassian::convert::epoch_ms_to_iso_date;
 
 // ── Public IR ────────────────────────────────────────────────────────
 
@@ -459,8 +464,12 @@ fn build_section(
         .map(|n| extract_text(n, opts))
         .unwrap_or_default();
     let heading_text = heading_text.trim().to_string();
-    let (title, path) = if heading_node.is_some() {
-        let title = (level, slugify(&heading_text));
+    let (title, path) = if let Some(heading) = &heading_node {
+        // The title is that of the text nodes alone, so that a heading whose
+        // status or date changes is still the same section, at the same path.
+        let mut written = String::new();
+        collect_text_nodes(heading, &mut written);
+        let title = (level, slugify(&written));
         let path = claim_path(&title, taken);
         (title, path)
     } else {
@@ -541,11 +550,61 @@ fn extract_text(node: &AdfNode, opts: &DiffOptions) -> String {
 fn collect_text(node: &AdfNode, out: &mut String) {
     if let Some(t) = &node.text {
         out.push_str(t);
+    } else if let Some(shown) = shown_text(node) {
+        out.push_str(&shown);
     }
     if let Some(children) = &node.content {
         for child in children {
             collect_text(child, out);
         }
+    }
+}
+
+/// Appends the text of the text nodes of `node`, and of nothing else.
+fn collect_text_nodes(node: &AdfNode, out: &mut String) {
+    if let Some(t) = &node.text {
+        out.push_str(t);
+    }
+    for child in node.content.iter().flatten() {
+        collect_text_nodes(child, out);
+    }
+}
+
+/// The attributes that say what an inline node of type `node_type` shows, for
+/// those that show text without holding a text node.
+fn text_attrs(node_type: &str) -> &'static [&'static str] {
+    match node_type {
+        "status" => &["text"],
+        "date" => &["timestamp"],
+        "emoji" => &["shortName", "id", "text"],
+        "mention" => &["text", "id"],
+        "inlineCard" => &["url"],
+        _ => &[],
+    }
+}
+
+/// What a status, date, emoji, mention or smart link node shows, which it
+/// keeps in its attributes: a status its text, a date its day in UTC, an emoji
+/// its short name (which it always has, unlike its character), a mention its
+/// text or else its ID, and a smart link its URL.
+fn shown_text(node: &AdfNode) -> Option<String> {
+    let attr = |name: &str| {
+        node.attrs
+            .as_ref()
+            .and_then(|attrs| attrs.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
+    match node.node_type.as_str() {
+        "status" => attr("text").map(str::to_string),
+        "date" => attr("timestamp").map(epoch_ms_to_iso_date),
+        "emoji" => attr("shortName")
+            .or_else(|| attr("text"))
+            .map(str::to_string),
+        "mention" => attr("text")
+            .map(str::to_string)
+            .or_else(|| attr("id").map(|id| format!("@{id}"))),
+        "inlineCard" => attr("url").map(str::to_string),
+        _ => None,
     }
 }
 
@@ -581,6 +640,8 @@ const MAX_CHANGES: usize = 10;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Shape {
     node_type: String,
+    /// What the node shows from its attributes (see [`shown_text`]).
+    shown: Option<String>,
     /// Attribute values as JSON, keyed by dotted path.
     attrs: BTreeMap<String, String>,
     /// Marks on the node itself.
@@ -655,6 +716,7 @@ fn shape_of(node: &AdfNode, opts: &DiffOptions) -> Shape {
 
     Shape {
         node_type: node.node_type.clone(),
+        shown: shown_text(node),
         attrs,
         marks: mark_signatures(node),
         children,
@@ -835,32 +897,70 @@ fn child_nodes(shape: &Shape) -> Vec<&Shape> {
 
 /// Describes the marks and attributes that appeared or disappeared anywhere
 /// in a block whose text changed too. Text moving under an unchanged mark is
-/// part of the text delta.
+/// part of the text delta, and so is an attribute that says what a node shows
+/// ([`text_attrs`]) when the other side has no node that shows the same.
 fn feature_changes(from: &Shape, to: &Shape) -> Vec<String> {
-    let (mut before, mut after) = (BTreeSet::new(), BTreeSet::new());
-    collect_features(from, &mut before);
-    collect_features(to, &mut after);
+    let (mut before, mut after) = (Features::default(), Features::default());
+    before.collect(from);
+    after.collect(to);
     let removed = before
-        .difference(&after)
+        .not_in(&after)
         .map(|feature| format!("{} removed", quote_limit(feature)));
     let added = after
-        .difference(&before)
+        .not_in(&before)
         .map(|feature| format!("{} added", quote_limit(feature)));
     limit_changes(removed.chain(added).collect())
 }
 
-fn collect_features(shape: &Shape, out: &mut BTreeSet<String>) {
-    for (key, value) in &shape.attrs {
-        out.insert(format!("{} {key}={value}", shape.node_type));
-    }
-    for mark in &shape.marks {
-        out.insert(format!("{} mark {mark}", shape.node_type));
-    }
-    for part in &shape.children {
-        match part {
-            Part::Text { marks, .. } => out.extend(marks.iter().cloned()),
-            Part::Node(node) => collect_features(node, out),
+/// A node's type and what it shows from its attributes.
+type Shown<'a> = (&'a str, &'a str);
+
+/// The marks and attributes found anywhere in a block.
+#[derive(Default)]
+struct Features<'a> {
+    /// Each one described, with what its node shows if it says that.
+    found: BTreeMap<String, Option<Shown<'a>>>,
+    /// What the block's nodes show from their attributes.
+    shown: BTreeSet<Shown<'a>>,
+}
+
+impl<'a> Features<'a> {
+    /// Adds the marks and attributes of `shape` and everything under it.
+    fn collect(&mut self, shape: &'a Shape) {
+        let shown = shape
+            .shown
+            .as_deref()
+            .map(|shown| (shape.node_type.as_str(), shown));
+        self.shown.extend(shown);
+        for (key, value) in &shape.attrs {
+            let says = shown.filter(|_| text_attrs(&shape.node_type).contains(&key.as_str()));
+            self.found
+                .insert(format!("{} {key}={value}", shape.node_type), says);
         }
+        for mark in &shape.marks {
+            self.found
+                .insert(format!("{} mark {mark}", shape.node_type), None);
+        }
+        for part in &shape.children {
+            match part {
+                Part::Text { marks, .. } => self
+                    .found
+                    .extend(marks.iter().map(|mark| (mark.clone(), None))),
+                Part::Node(node) => self.collect(node),
+            }
+        }
+    }
+
+    /// The features found here and not in `other`, leaving out those the text
+    /// delta shows.
+    fn not_in<'b>(&'b self, other: &'b Self) -> impl Iterator<Item = &'b String> {
+        self.found
+            .iter()
+            .filter(|(feature, says)| {
+                !other.found.contains_key(*feature)
+                    && says.is_none_or(|shown| other.shown.contains(&shown))
+            })
+            .map(|(feature, _)| feature)
     }
 }
 
@@ -1119,7 +1219,7 @@ fn content_hash(node: &AdfNode) -> u64 {
     hasher.finish()
 }
 
-/// Hash of a block's node types and text only.
+/// Hash of a block's node types and what it shows only.
 fn text_hash(node: &AdfNode) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hash_node(node, &mut hasher);
@@ -1131,6 +1231,7 @@ fn hash_node(node: &AdfNode, hasher: &mut impl Hasher) {
     if let Some(t) = &node.text {
         t.hash(hasher);
     }
+    shown_text(node).hash(hasher);
     if let Some(children) = &node.content {
         for c in children {
             hash_node(c, hasher);
@@ -2803,5 +2904,216 @@ mod tests {
             parameters: None,
         };
         assert!(heading_level(&n).is_none());
+    }
+
+    // ── Inline nodes that show text (rust-works/jiraiya#504) ──────
+
+    /// A paragraph of `text` followed by `node`.
+    fn with_inline(text: &str, node: serde_json::Value) -> AdfDocument {
+        adf(serde_json::json!({"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": text}, node]}
+        ]}))
+    }
+
+    /// The only deltas between two documents of one section, as JSON.
+    fn deltas_between(from: &AdfDocument, to: &AdfDocument) -> serde_json::Value {
+        let diff = diff_documents(from, to, &DiffOptions::default());
+        assert_eq!(diff.sections.len(), 1, "{:?}", diff.sections);
+        serde_json::to_value(&diff.sections[0].deltas).unwrap()
+    }
+
+    #[test]
+    fn a_change_to_what_an_inline_node_shows_is_a_text_change() {
+        use serde_json::json;
+        let status =
+            |text: &str| json!({"type": "status", "attrs": {"text": text, "color": "blue"}});
+        let date = |ms: &str| json!({"type": "date", "attrs": {"timestamp": ms}});
+        let emoji = |name: &str, id: &str| json!({"type": "emoji", "attrs": {"shortName": name, "id": id, "text": id}});
+        let mention =
+            |id: &str, text: &str| json!({"type": "mention", "attrs": {"id": id, "text": text}});
+        let unnamed = |id: &str| json!({"type": "mention", "attrs": {"id": id}});
+        let card = |url: &str| json!({"type": "inlineCard", "attrs": {"url": url}});
+        for (before, after, shown_before, shown_after) in [
+            (status("Open"), status("Done"), "Open", "Done"),
+            (
+                date("1796083200000"),
+                date("1796774400000"),
+                "2026-12-01",
+                "2026-12-09",
+            ),
+            (emoji(":smile:", "a"), emoji(":x:", "b"), ":smile:", ":x:"),
+            (mention("1", "@Ann"), mention("2", "@Bob"), "@Ann", "@Bob"),
+            (unnamed("1"), unnamed("2"), "@1", "@2"),
+            (
+                card("https://example.com/a"),
+                card("https://example.com/b"),
+                "https://example.com/a",
+                "https://example.com/b",
+            ),
+        ] {
+            let (from, to) = (with_inline("Now: ", before), with_inline("Now: ", after));
+            assert_eq!(
+                deltas_between(&from, &to),
+                json!([{
+                    "kind": "paragraph",
+                    "from_text": format!("Now: {shown_before}"),
+                    "to_text": format!("Now: {shown_after}"),
+                    "words_added": word_counts(shown_before, shown_after).0,
+                    "words_removed": word_counts(shown_before, shown_after).1,
+                }])
+            );
+            let stats = diff_documents(&from, &to, &DiffOptions::default()).stats;
+            assert_eq!(stats.paragraphs_modified, 1);
+            assert_eq!(stats.blocks_reformatted, 0);
+            assert!(
+                stats.words_added > 0 && stats.words_removed > 0,
+                "{stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_the_text_of_an_inline_node_does_not_show_is_still_formatting() {
+        use serde_json::json;
+        let status = |text: &str, color: &str| json!({"type": "status", "attrs": {"text": text, "color": color}});
+        // The colour changes with the text.
+        let deltas = deltas_between(
+            &with_inline("a ", status("Open", "blue")),
+            &with_inline("a ", status("Done", "green")),
+        );
+        assert_eq!(deltas[0]["kind"], "paragraph");
+        assert_eq!(
+            deltas[1]["changes"],
+            json!([
+                r#"status color="blue" removed"#,
+                r#"status color="green" added"#
+            ])
+        );
+
+        // Another person of the same name, beside a reworded sentence.
+        let mention = |id: &str| json!({"type": "mention", "attrs": {"id": id, "text": "@Ann"}});
+        let deltas = deltas_between(
+            &with_inline("Ask ", mention("1")),
+            &with_inline("Tell ", mention("2")),
+        );
+        assert_eq!(deltas[0]["kind"], "paragraph");
+        assert_eq!(
+            deltas[1]["changes"],
+            json!([r#"mention id="1" removed"#, r#"mention id="2" added"#])
+        );
+
+        // Another time on the same day changes no text.
+        let date = |ms: &str| json!({"type": "date", "attrs": {"timestamp": ms}});
+        let deltas = deltas_between(
+            &with_inline("On ", date("1796083200000")),
+            &with_inline("On ", date("1796086800000")),
+        );
+        assert_eq!(
+            deltas,
+            json!([{
+                "kind": "formatting",
+                "node_type": "paragraph",
+                "text": "On 2026-12-01",
+                "changes": [r#"date timestamp: "1796083200000" → "1796086800000""#],
+            }])
+        );
+    }
+
+    #[test]
+    fn an_added_inline_node_is_not_also_reported_as_new_attributes() {
+        use serde_json::json;
+        let deltas = deltas_between(
+            &with_inline("Due ", json!({"type": "text", "text": "soon"})),
+            &with_inline(
+                "Due ",
+                json!({"type": "date", "attrs": {"timestamp": "1796083200000"}}),
+            ),
+        );
+        assert_eq!(deltas.as_array().unwrap().len(), 1, "{deltas}");
+        assert_eq!(deltas[0]["to_text"], "Due 2026-12-01");
+    }
+
+    #[test]
+    fn a_heading_whose_status_changes_stays_one_section_at_its_path() {
+        use serde_json::json;
+        let release = |state: &str| {
+            adf(json!({"type": "doc", "version": 1, "content": [
+                {"type": "heading", "attrs": {"level": 2}, "content": [
+                    {"type": "text", "text": "Release "},
+                    {"type": "status", "attrs": {"text": state, "color": "blue"}}
+                ]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "body"}]}
+            ]}))
+        };
+        let diff = diff_documents(&release("Open"), &release("Done"), &DiffOptions::default());
+        assert_eq!(diff.sections.len(), 1);
+        let section = &diff.sections[0];
+        assert_eq!(section.change, ChangeKind::Modified);
+        assert_eq!(section.path, "/h2#release");
+        assert_eq!(section.heading, "Release Done");
+        assert_eq!(
+            serde_json::to_value(&section.deltas).unwrap(),
+            json!([{
+                "kind": "opaque",
+                "node_type": "heading",
+                "from_summary": "Release Open",
+                "to_summary": "Release Done",
+            }])
+        );
+    }
+
+    #[test]
+    fn table_cells_and_list_items_show_their_inline_nodes() {
+        use serde_json::json;
+        let both = |state: &str| {
+            let status = json!({"type": "status", "attrs": {"text": state, "color": "blue"}});
+            let paragraph = json!({"type": "paragraph", "content": [status]});
+            adf(json!({"type": "doc", "version": 1, "content": [
+                {"type": "table", "content": [{"type": "tableRow", "content": [
+                    {"type": "tableCell", "content": [paragraph]}
+                ]}]},
+                {"type": "bulletList", "content": [{"type": "listItem", "content": [paragraph]}]}
+            ]}))
+        };
+        assert_eq!(
+            deltas_between(&both("Open"), &both("Done")),
+            json!([
+                {"kind": "table", "cells": [
+                    {"row": 0, "col": 0, "from_text": "Open", "to_text": "Done"}
+                ]},
+                {"kind": "list", "items_modified": [["Open", "Done"]]},
+            ])
+        );
+    }
+
+    #[test]
+    fn paragraphs_are_paired_by_what_their_inline_nodes_show() {
+        use serde_json::json;
+        let dated = |entries: &[(&str, &str)]| {
+            let content: Vec<_> = entries
+                .iter()
+                .map(|(name, color)| {
+                    json!({"type": "paragraph", "content": [
+                        {"type": "status", "attrs": {"text": name, "color": color}}
+                    ]})
+                })
+                .collect();
+            adf(json!({"type": "doc", "version": 1, "content": content}))
+        };
+        // Reordered, and one of them recoloured: that one is paired with its
+        // own old self, not with whatever stands in its place.
+        let deltas = deltas_between(
+            &dated(&[("A", "blue"), ("B", "blue")]),
+            &dated(&[("B", "green"), ("A", "blue")]),
+        );
+        assert_eq!(
+            deltas,
+            json!([{
+                "kind": "formatting",
+                "node_type": "paragraph",
+                "text": "B",
+                "changes": [r#"status color: "blue" → "green""#],
+            }])
+        );
     }
 }

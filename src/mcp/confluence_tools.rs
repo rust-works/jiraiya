@@ -4502,7 +4502,9 @@ impl JiraiyaServer {
                        `blog: true`. Returns a structurally-aware \
                        diff: walks the ADF tree, splits the document into heading-delimited \
                        sections, and reports per-block changes rather than character-level \
-                       deltas over a serialization. Changes that leave the text alone (a \
+                       deltas over a serialization. A block's text includes what its status, \
+                       date, emoji, mention and smart link nodes show, so changing one is a \
+                       text change. Changes that leave the text alone (a \
                        link URL, bold, a panel type, a status colour, a task state, macro \
                        parameters, the order of blocks or list items) are reported as \
                        `formatting` deltas. The attributes Confluence adds for its own use \

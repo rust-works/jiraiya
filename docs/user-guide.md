@@ -2476,8 +2476,14 @@ title and current version) for a blog post too; a blog post's record also says
 `confluence compare` compares two versions section by section (headings divide
 the page), so it reports which sections changed and how. `--blog` compares two
 versions of a blog post; its `page` record then says `content_type: blogpost`.
-A change that leaves the text alone, such as a link's URL, an image's size or
-a macro's parameters, is reported as formatting. The attributes Confluence adds
+The text of a block includes what its inline nodes show: a status's text, a
+date (as `YYYY-MM-DD`, in UTC), an emoji's short name (`:smile:`), a mention's
+name and a smart link's URL, so changing one is a text change, counted in
+words and characters. A section's path is made from its heading's other text,
+so it stays the same when a status or date in the heading changes. A change
+that leaves the text alone, such as a link's URL, a status's colour, an
+image's size or a macro's parameters, is reported as formatting. The
+attributes Confluence adds
 for its own use are not changes: those named `__...`, which JFM does not carry
 either and which Confluence adds to the links, images and other media of an
 older version's body, and the identifiers it assigns (`localId`, a macro's ID and
