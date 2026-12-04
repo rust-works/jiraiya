@@ -784,9 +784,11 @@ mod tests {
         let mut descriptions = Vec::new();
         for tool in &tools {
             let name = tool.name.as_ref();
-            if let Some(text) = tool.description.as_deref() {
-                descriptions.push((name.to_string(), text.to_string()));
-            }
+            descriptions.extend(
+                tool.description
+                    .as_deref()
+                    .map(|text| (name.to_string(), text.to_string())),
+            );
             let schema = serde_json::Value::Object((*tool.input_schema).clone());
             collect_descriptions(name, &schema, &mut descriptions);
         }
