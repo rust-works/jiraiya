@@ -350,33 +350,44 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn what_cannot_be_read_refuses_nothing() {
+    #[test]
+    fn what_cannot_be_read_refuses_nothing_and_is_warned_of() {
         let value = || json!({"components": [{"id": "99"}], "fixVersions": [{"id": "99"}]});
 
-        // The issue's project.
-        let server = MockServer::start().await;
-        mount(
-            &server,
-            "/rest/api/3/issue/P-1",
-            ResponseTemplate::new(404),
-            1,
-        )
-        .await;
-        check(&server, WriteTarget::Issue("P-1"), value())
-            .await
-            .unwrap();
+        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                // The issue's project.
+                let server = MockServer::start().await;
+                let gone = ResponseTemplate::new(404);
+                mount(&server, "/rest/api/3/issue/P-1", gone, 1).await;
+                check(&server, WriteTarget::Issue("P-1"), value())
+                    .await
+                    .unwrap();
 
-        // The project's lists.
-        let server = MockServer::start().await;
-        for route in [
-            "/rest/api/3/project/P/components",
-            "/rest/api/3/project/P/versions",
+                // The project's lists.
+                let server = MockServer::start().await;
+                for route in [
+                    "/rest/api/3/project/P/components",
+                    "/rest/api/3/project/P/versions",
+                ] {
+                    mount(&server, route, ResponseTemplate::new(403), 1).await;
+                }
+                check(&server, WriteTarget::Project("P"), value())
+                    .await
+                    .unwrap();
+            });
+        });
+
+        for unread in [
+            "the project of P-1",
+            "the components of P",
+            "the versions of P",
         ] {
-            mount(&server, route, ResponseTemplate::new(403), 1).await;
+            assert!(logs.contains(unread), "{logs}");
         }
-        check(&server, WriteTarget::Project("P"), value())
-            .await
-            .unwrap();
     }
 }
