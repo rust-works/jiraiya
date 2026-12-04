@@ -2985,7 +2985,13 @@ jiraiya confluence attachment delete att98765                  # to the trash
   that is not there yet is moved there and then purged, as the question and
   `--dry-run` say; if the purge fails, it is left in the trash, and the error
   says so. If a trashed attachment is restored while the question waits,
-  nothing is deleted.
+  nothing is deleted. Nor is anything after a `y` to a purge, of a trashed
+  attachment or of one still to be moved there, if the attachment's version or
+  name has changed, or it has moved to other content: a version uploaded
+  meanwhile would be purged unseen. A move to the trash is not refused for that.
+  With `--force` nothing is asked, and there is nothing to compare. Confluence
+  has no conditional delete, so a version uploaded between that last read and
+  the delete is still not seen.
 
 A dry run of a trashed attachment:
 
