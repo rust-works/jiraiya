@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::atlassian::confluence_api::{
-    AttachmentDeleteTarget, ConfluenceApi, ContentRemoval, ATTACHMENTS_CLI,
-};
+use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval, ATTACHMENTS_CLI};
 use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceAttachmentPage};
+use crate::atlassian::recheck::recheck_attachment_removal;
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
@@ -382,24 +381,27 @@ impl DeleteCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         path_segment("attachment ID", &self.attachment_id)?;
+        // What the question was asked about, when one was asked.
         let mut asked = None;
         if !self.force || self.dry_run {
             // Read the attachment first, so the prompt and the dry run name it
             // and a missing ID fails here (rust-works/jiraiya#490). One the
             // delete would refuse is refused before the question
             // (rust-works/jiraiya#494).
-            let AttachmentDeleteTarget { name, status } =
-                api.attachment_delete_target(&self.attachment_id).await?;
-            let removal =
-                ContentRemoval::plan_attachment(&self.attachment_id, status.as_deref(), self.purge)
-                    .map_err(|refusal| {
-                        if self.dry_run {
-                            refusal.context(format!("Deleting {name} would be refused"))
-                        } else {
-                            refusal
-                        }
-                    })?;
-            let (prompt, dry_run_message) = delete_messages(&name, removal);
+            let target = api.attachment_delete_target(&self.attachment_id).await?;
+            let removal = ContentRemoval::plan_attachment(
+                &self.attachment_id,
+                target.status.as_deref(),
+                self.purge,
+            )
+            .map_err(|refusal| {
+                if self.dry_run {
+                    refusal.context(format!("Deleting {} would be refused", target.name))
+                } else {
+                    refusal
+                }
+            })?;
+            let (prompt, dry_run_message) = delete_messages(&target.name, removal);
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -414,24 +416,22 @@ impl DeleteCommand {
 
             match outcome {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
-                GuardOutcome::Proceed => asked = Some(removal),
+                GuardOutcome::Proceed => asked = Some((removal, target)),
             }
         }
 
-        // Read the status again after the question, and send what this read
-        // plans.
-        let removal = api
-            .plan_attachment_removal(&self.attachment_id, self.purge)
-            .await?;
-        // The question was about a trashed attachment. One restored while it
-        // waited is not purged (rust-works/jiraiya#494).
-        if asked == Some(ContentRemoval::Purge) && removal != ContentRemoval::Purge {
-            anyhow::bail!(
-                "Attachment {} changed while you were asked, so nothing was deleted: it is no \
-                 longer in the trash. Run the command again",
-                self.attachment_id
-            );
-        }
+        // The attachment is read again, so a change while the question waited
+        // is caught, and what this read plans is sent. Under `--force` it is
+        // the first read.
+        let removal = match &asked {
+            Some((removal, target)) => {
+                recheck_attachment_removal(api, &self.attachment_id, *removal, target).await?
+            }
+            None => {
+                api.plan_attachment_removal(&self.attachment_id, self.purge)
+                    .await?
+            }
+        };
         api.send_attachment_removal(&self.attachment_id, removal)
             .await?;
         safe_writeln!(
@@ -1213,6 +1213,177 @@ mod tests {
         assert!(
             err.to_string()
                 .starts_with("Attachment att-1 does not exist"),
+            "{err}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// Attachment att-1 in `status` at `version`, called `title`, on the
+    /// content `holder` names by its v2 field and ID.
+    fn att_read(
+        status: &str,
+        version: u32,
+        title: &str,
+        (holder, id): (&str, &str),
+    ) -> serde_json::Value {
+        let mut read = serde_json::json!({
+            "id": "att-1", "title": title, "status": status, "version": {"number": version}
+        });
+        read[holder] = id.into();
+        read
+    }
+
+    const ON_PAGE: (&str, &str) = ("pageId", "12345");
+
+    /// Deletes att-1, with `purge`, answering `y`: it is read as
+    /// `asked_about` before the question and as `then` after it. Returns the
+    /// result and the queries of the `DELETE` requests sent.
+    async fn delete_att_changed_while_asked(
+        purge: bool,
+        asked_about: serde_json::Value,
+        then: serde_json::Value,
+    ) -> (Result<()>, Vec<Option<String>>) {
+        let server = wiremock::MockServer::start().await;
+        for (read, times) in [(asked_about, 1), (then, u64::MAX)] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(read))
+                .up_to_n_times(times)
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let cmd = delete_att(false, false, purge);
+        let (result, _out) = run_delete_with_io(cmd, &delete_test_api(&server), b"y\n").await;
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .map(|r| r.url.query().map(str::to_string))
+            .collect();
+        (result, sent)
+    }
+
+    /// rust-works/jiraiya#714: a purge, with or without a move to the trash
+    /// first, does not delete what the question was not asked about.
+    #[tokio::test]
+    async fn delete_with_purge_of_an_attachment_changed_while_asked_is_refused() {
+        for status in ["current", "trashed"] {
+            for (then, changed) in [
+                (
+                    att_read(status, 2, "a.png", ON_PAGE),
+                    "its version (now 2, not 1)",
+                ),
+                (
+                    att_read(status, 2, "b.png", ON_PAGE),
+                    "its version (now 2, not 1) and its name (now \"b.png\")",
+                ),
+                (
+                    att_read(status, 1, "b.png", ON_PAGE),
+                    "its name (now \"b.png\")",
+                ),
+                (
+                    att_read(status, 1, "a.png", ("blogPostId", "777")),
+                    "what holds it (now blog post 777, not page 12345)",
+                ),
+                (
+                    att_read(status, 1, "a.png", ("unknown", "1")),
+                    "what holds it (now not given, not page 12345)",
+                ),
+                (
+                    serde_json::json!({
+                        "id": "att-1", "title": "a.png", "status": status, "pageId": "12345"
+                    }),
+                    "its version (now not given, not 1)",
+                ),
+            ] {
+                let asked_about = att_read(status, 1, "a.png", ON_PAGE);
+                let (result, sent) = delete_att_changed_while_asked(true, asked_about, then).await;
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!(
+                        "Attachment att-1 was not deleted: {changed} changed while you were \
+                         asked, and a purge cannot be undone. Nothing was deleted: look at the \
+                         attachment, then run the command again"
+                    ),
+                    "{status}"
+                );
+                assert!(sent.is_empty(), "{sent:?}");
+            }
+        }
+    }
+
+    /// An attachment read the same after the answer is deleted as asked, as
+    /// is a current one that someone else has moved to the trash meanwhile.
+    #[tokio::test]
+    async fn delete_with_purge_of_an_unchanged_attachment_goes_ahead() {
+        let both = vec![None, Some("purge=true".to_string())];
+        let purge = vec![Some("purge=true".to_string())];
+        for (asked_in, then_in, expected) in [
+            ("current", "current", &both),
+            ("current", "trashed", &purge),
+            ("trashed", "trashed", &purge),
+        ] {
+            let (result, sent) = delete_att_changed_while_asked(
+                true,
+                att_read(asked_in, 3, "a.png", ON_PAGE),
+                att_read(then_in, 3, "a.png", ON_PAGE),
+            )
+            .await;
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(&sent, expected, "{asked_in} then {then_in}");
+        }
+    }
+
+    /// A move to the trash can be undone, so a change does not stop it.
+    #[tokio::test]
+    async fn delete_to_the_trash_of_an_attachment_changed_while_asked_goes_ahead() {
+        let (result, sent) = delete_att_changed_while_asked(
+            false,
+            att_read("current", 1, "a.png", ON_PAGE),
+            att_read("current", 2, "b.png", ("pageId", "999")),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(sent, [None]);
+    }
+
+    /// Server and Data Center give the version, name and content holding an
+    /// attachment in the read made again after the answer.
+    #[tokio::test]
+    async fn delete_with_purge_on_server_dc_of_an_attachment_changed_while_asked_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        for (version, times) in [(1, 1), (2, u64::MAX)] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/rest/api/content/att1"))
+                .and(wiremock::matchers::query_param("status", "any"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": "att1", "type": "attachment", "status": "trashed",
+                        "title": "a.png", "version": {"number": version},
+                        "container": {"id": "456", "type": "page"}
+                    }),
+                ))
+                .up_to_n_times(times)
+                .mount(&server)
+                .await;
+        }
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+        let cmd = DeleteCommand {
+            attachment_id: "att1".to_string(),
+            force: false,
+            dry_run: false,
+            purge: true,
+        };
+        let (result, _out) = run_delete_with_io(cmd, &api, b"y\n").await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.starts_with("Attachment att1 was not deleted: its version (now 2, not 1) changed"),
             "{err}"
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());

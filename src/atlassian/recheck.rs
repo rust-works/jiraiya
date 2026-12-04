@@ -13,7 +13,8 @@
 //! version conflict shows either.
 //!
 //! A permanent delete is checked the same way, as it cannot be undone: what it
-//! was asked about must still be what it deletes (rust-works/jiraiya#700).
+//! was asked about must still be what it deletes (rust-works/jiraiya#700). So
+//! is a purge of an attachment (rust-works/jiraiya#714).
 //!
 //! Confluence offers no update conditional on a draft or on inline comments,
 //! and no restore or delete conditional on a version, so a change made between
@@ -26,7 +27,8 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::{same_document, same_draft_body};
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::{
-    ensure_discardable, ConfluenceApi, ContentRemoval, HeldContent, RemovalSubject,
+    ensure_discardable, AttachmentDeleteTarget, ConfluenceApi, ContentRemoval, HeldContent,
+    RemovalSubject,
 };
 use crate::atlassian::confluence_types::{
     ConfluenceContentType, ContentParent, PageStatus, PageUpdate, VersionRestore,
@@ -412,27 +414,79 @@ fn check_purge_as_asked(
     asked: &AskedRemoval,
     now: &RemovalSubject,
 ) -> Result<()> {
-    let number =
-        |version: Option<u32>| version.map_or_else(|| "not given".to_string(), |v| v.to_string());
-    let mut changed = Vec::new();
-    if now.version != asked.version {
-        changed.push(format!(
-            "its version (now {}, not {})",
-            number(now.version),
-            number(asked.version)
-        ));
-    }
+    let mut changed = Vec::from_iter(version_change(asked.version, now.version));
     if now.title != asked.title {
         changed.push(format!("its title (now {:?})", now.title));
     }
+    ensure_purge_unchanged(
+        content_type.capitalized(),
+        content_type.noun(),
+        &asked.id,
+        &changed,
+    )
+}
+
+/// Checks `removal`, a delete of attachment `id` that a question was asked
+/// about when the attachment was read as `asked`, again after the answer.
+///
+/// The attachment is read once, and the delete planned again from its status
+/// ([`ContentRemoval::plan_attachment`]); what is returned is what to send. A
+/// purge asked about a trashed attachment is refused once it is no longer in
+/// the trash (rust-works/jiraiya#494). A purge, with or without a move to the
+/// trash first, is also refused when the attachment's version, name or holding
+/// content differs (rust-works/jiraiya#714). A move to the trash alone can be
+/// undone, so no such change stops it.
+pub(crate) async fn recheck_attachment_removal(
+    api: &ConfluenceApi,
+    id: &str,
+    removal: ContentRemoval,
+    asked: &AttachmentDeleteTarget,
+) -> Result<ContentRemoval> {
+    let purge = matches!(
+        removal,
+        ContentRemoval::TrashThenPurge | ContentRemoval::Purge
+    );
+    let now = api.attachment_delete_target(id).await?;
+    let planned = ContentRemoval::plan_attachment(id, now.status.as_deref(), purge)?;
+    if removal == ContentRemoval::Purge && planned != ContentRemoval::Purge {
+        anyhow::bail!(
+            "Attachment {id} changed while you were asked, so nothing was deleted: it is no \
+             longer in the trash. Run the command again"
+        );
+    }
+    if purge {
+        let mut changed = Vec::from_iter(version_change(asked.version, now.version));
+        if now.title != asked.title {
+            changed.push(format!("its name (now {:?})", now.title));
+        }
+        if now.holder != asked.holder {
+            changed.push(format!(
+                "what holds it (now {}, not {})",
+                now.holder.as_deref().unwrap_or("not given"),
+                asked.holder.as_deref().unwrap_or("not given")
+            ));
+        }
+        ensure_purge_unchanged("Attachment", "attachment", id, &changed)?;
+    }
+    Ok(planned)
+}
+
+/// How a version that was `asked` about differs from the version there is
+/// `now`, if it does.
+fn version_change(asked: Option<u32>, now: Option<u32>) -> Option<String> {
+    let number =
+        |version: Option<u32>| version.map_or_else(|| "not given".to_string(), |v| v.to_string());
+    (now != asked).then(|| format!("its version (now {}, not {})", number(now), number(asked)))
+}
+
+/// Fails, naming what `changed`, unless nothing did: the refusal of a purge of
+/// `what` (as it starts a sentence) `id`, a `noun`.
+fn ensure_purge_unchanged(what: &str, noun: &str, id: &str, changed: &[String]) -> Result<()> {
     if !changed.is_empty() {
         anyhow::bail!(
-            "{} {} was not deleted: {} changed while you were asked, and a purge cannot be \
-             undone. Nothing was deleted: look at the {}, then run the command again",
-            content_type.capitalized(),
-            asked.id,
-            changed.join(" and "),
-            content_type.noun()
+            "{what} {id} was not deleted: {} changed while you were asked, and a purge cannot be \
+             undone. Nothing was deleted: look at the {noun}, then run the command again",
+            changed.join(" and ")
         );
     }
     Ok(())
