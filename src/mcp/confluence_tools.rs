@@ -5530,6 +5530,12 @@ pub(super) fn check_restore_params(
     Ok(())
 }
 
+/// The title a version restore would bring back, as a dry run says it.
+#[derive(Serialize)]
+struct RestoredTitle<'a> {
+    restored_title: &'a str,
+}
+
 /// Restores a page or blog post from the trash, or an earlier version of
 /// it, or on a dry run returns the request that would.
 pub(super) async fn restore_text(
@@ -5598,13 +5604,15 @@ pub(super) async fn restore_text(
     let on_draft = on_editor_draft(params.overwrite_editor_draft);
     warnings.extend(check_restore_draft(api, &restore, on_draft).await?);
     if params.dry_run {
-        // The request names only the version, not the title it brings back.
-        // A JSON string is a YAML double-quoted scalar.
-        let note = restore
-            .restored_title
-            .as_deref()
-            .map(|title| format!("restored_title: {}\n", serde_json::Value::from(title)))
-            .unwrap_or_default();
+        // The request names only the version, not the title it brings back. A
+        // key of the preview's mapping, written by the YAML serializer: JSON
+        // quoting is not always YAML (a title with U+007F or U+FFFF fails to
+        // parse, U+0085 reads back as a space).
+        let note = match restore.restored_title.as_deref() {
+            Some(restored_title) => serde_norway::to_string(&RestoredTitle { restored_title })
+                .context("Failed to serialize the restored title as YAML")?,
+            None => String::new(),
+        };
         return dry_run_request_yaml(
             "POST",
             version_restore_path(id)?,
@@ -15235,10 +15243,7 @@ mod tests {
             "{preview}"
         );
         assert!(preview.contains("versionNumber: 2"), "{preview}");
-        assert!(
-            preview.ends_with("\nrestored_title: \"Plan\"\n"),
-            "{preview}"
-        );
+        assert!(preview.ends_with("\nrestored_title: Plan\n"), "{preview}");
         let parsed: serde_json::Value = serde_norway::from_str(&preview).unwrap();
         assert_eq!(parsed["restored_title"], "Plan");
         assert!(received_with(&server, "POST").await.is_empty());
@@ -15259,6 +15264,39 @@ mod tests {
                 "params": {"versionNumber": 2, "message": "Back", "restoreTitle": true}
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_version_restore_dry_run_is_yaml_whatever_the_title_holds() {
+        // Characters a YAML parser rejects or reads back as another character
+        // when JSON-quoted: U+007F, U+0085, U+0096 and U+FFFF.
+        let title = "Plan \"A\": \u{7f}\u{85}\u{96}\u{2028}\u{feff}\u{ffff}\u{1}\n# b";
+        let server = lifecycle_server("current").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("version", "2"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": title, "status": "current", "spaceId": "1",
+                    "version": {"number": 2}
+                })),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let mut params = restore_params(Some(2), true);
+        params.restore_title = true;
+        let preview = restore_text(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            &params,
+        )
+        .await
+        .unwrap();
+        let (parsed, _) = parse_with_warnings(&preview);
+        assert_eq!(parsed["restored_title"].as_str(), Some(title), "{preview}");
+        assert_eq!(parsed["method"].as_str(), Some("POST"), "{preview}");
+        assert!(received_with(&server, "POST").await.is_empty());
     }
 
     #[tokio::test]
