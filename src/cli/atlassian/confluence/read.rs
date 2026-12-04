@@ -3,17 +3,19 @@
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::adf_patch::SectionSelector;
+use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::confluence_api::{ConfluenceApi, READ_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, output_text, render_content_item};
 use crate::cli::atlassian::pasted_url;
+use crate::cli::atlassian::section::{output_section, SectionArgs};
 use crate::cli::atlassian::web::{self, WebArgs};
 use crate::utils::terminal::{safe_eprintln, Document};
 
 /// Fetches a Confluence page and outputs it as JFM markdown, ADF JSON or, with
-/// `--rendered`, as it shows.
+/// `--rendered`, as it shows. `--section` outputs one section of it.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.
@@ -42,10 +44,14 @@ pub struct ReadCommand {
     #[command(flatten)]
     pub web: WebArgs,
 
+    /// `--section`, `--level` and `--occurrence`: reads one section.
+    #[command(flatten)]
+    pub section: SectionArgs,
+
     /// Output the page as it shows, with its macros (includes, excerpts, the
     /// table of contents, Jira issues and so on) expanded by Confluence, as
     /// readable markdown. The output is read-only: no command writes it back.
-    #[arg(long, conflicts_with_all = ["format", "web", "print"])]
+    #[arg(long, conflicts_with_all = ["format", "section", "web", "print"])]
     pub rendered: bool,
 }
 
@@ -57,12 +63,25 @@ impl ReadCommand {
             self.out_file = Some(output);
         }
 
+        let section = self.section.selector(&self.format)?;
         let (client, instance_url) = create_client()?;
         if self.web.web {
             let url = web::content_url(&instance_url, client.auth_mode(), &self.id)?;
             return web::open_url(&url, self.web.print);
         }
         let api = ConfluenceApi::new(client);
+        if let Some(selector) = section {
+            return run_read_section_content(
+                &api,
+                ConfluenceContentType::Page,
+                &self.id,
+                self.version,
+                &selector,
+                self.out_file.as_deref(),
+                &instance_url,
+            )
+            .await;
+        }
         if self.rendered {
             return run_read_rendered_content(
                 &api,
@@ -115,6 +134,39 @@ pub(super) async fn run_read_rendered_content(
 }
 
 /// Fetches `content_type` content `id`, at historical `version` if one is
+/// given, and outputs the section `selector` names to `out_file` (or stdout).
+/// When the ID is the other type's, the error names the command that reads it.
+pub(super) async fn run_read_section_content(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    version: Option<u32>,
+    selector: &SectionSelector,
+    out_file: Option<&str>,
+    instance_url: &str,
+) -> Result<()> {
+    let item = fetch_content(api, content_type, id, version).await?;
+    output_section(&item, selector, out_file, instance_url)
+}
+
+/// Fetches `content_type` content `id`, at historical `version` if one is
+/// given. When the ID is the other type's, the error names the command that
+/// reads it.
+async fn fetch_content(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    version: Option<u32>,
+) -> Result<ContentItem> {
+    let item = match version {
+        Some(version) => api.get_content_at_version(content_type, id, version).await,
+        None => api.content(content_type).get_content(id).await,
+    };
+    api.hint_content_type(item, content_type, id, READ_CLI)
+        .await
+}
+
+/// Fetches `content_type` content `id`, at historical `version` if one is
 /// given, and outputs it to `out_file` (or stdout) in `format`. When the ID
 /// is the other type's, the error names the command that reads it.
 pub(super) async fn run_read_content(
@@ -126,13 +178,7 @@ pub(super) async fn run_read_content(
     format: &ContentFormat,
     instance_url: &str,
 ) -> Result<()> {
-    let item = match version {
-        Some(version) => api.get_content_at_version(content_type, id, version).await,
-        None => api.content(content_type).get_content(id).await,
-    };
-    let item = api
-        .hint_content_type(item, content_type, id, READ_CLI)
-        .await?;
+    let item = fetch_content(api, content_type, id, version).await?;
     render_content_item(&item, out_file, format, instance_url)
 }
 
@@ -152,6 +198,7 @@ mod tests {
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         assert_eq!(cmd.id, "12345");
         assert_eq!(cmd.out_file.as_deref(), Some("page.md"));
@@ -169,6 +216,7 @@ mod tests {
             version: Some(3),
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         assert_eq!(cmd.id, "99999");
         assert!(cmd.out_file.is_none());
@@ -239,6 +287,7 @@ mod tests {
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -258,6 +307,7 @@ mod tests {
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -283,6 +333,7 @@ mod tests {
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         let result = cmd.execute().await;
         clear_atlassian_env();
@@ -313,6 +364,7 @@ mod tests {
             version: Some(3),
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         let result = cmd.execute().await;
         clear_atlassian_env();
@@ -380,6 +432,7 @@ mod tests {
                 version,
                 web: crate::cli::atlassian::web::WebArgs::default(),
                 rendered: true,
+                section: crate::cli::atlassian::section::SectionArgs::default(),
             };
             let result = cmd.execute().await;
             clear_atlassian_env();

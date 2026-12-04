@@ -20,12 +20,13 @@ use crate::data::yaml::to_yaml;
 use super::cancel::tool_error_or_cancelled;
 use super::confluence_tools::{
     change_result, check_restore_params, create_content, delete_or_discard, parse_format,
-    parse_read_as, publish_text, read_content, read_result, restore_text, write_content,
+    publish_text, read_as_of, read_content, read_result, restore_text, write_content,
     ConfluenceCreateParams, ConfluenceRestoreParams, DeleteOptions, WriteOptions,
 };
 use super::content_input::require_content_input;
 use super::error::tool_error;
 use super::output_file::prepare_output_file;
+use super::patch_tools::SectionReadParams;
 use super::server::JiraiyaServer;
 use super::truncate::build_truncated_result;
 
@@ -76,9 +77,12 @@ pub struct ConfluenceBlogReadParams {
     /// (includes, excerpts, the table of contents, Jira issues and so on) are
     /// expanded by Confluence and the result is readable markdown. Read-only:
     /// no tool writes it back, so read without it to edit. Cannot be combined
-    /// with `format`. Defaults to false.
+    /// with `format` or `section`. Defaults to false.
     #[serde(default)]
     pub rendered: Option<bool>,
+    /// `section`, `level` and `occurrence`: return one section.
+    #[serde(flatten)]
+    pub section: SectionReadParams,
 }
 
 /// Parameters for the `confluence_blog_read_to_file` tool: those of
@@ -395,6 +399,9 @@ impl JiraiyaServer {
                        written to a page by mistake. Preserve its `annotation-id` spans and \
                        `localId` attributes when editing: the spans anchor inline comments. Pass format=\"adf\" for the raw ADF \
                        JSON. Pass `version` to read that historical version instead of the latest. \
+                       Pass `section` (with `level`/`occurrence`) to read only the section under \
+                       a heading, which `confluence_blog_patch` takes back, edited, as `content`, \
+                       and `confluence_blog_write` refuses. \
                        Pass `rendered: true` to see what the blog post shows, with macros \
                        expanded by Confluence into readable markdown: a read-only document that \
                        no write accepts, cut off at the response size limit. \
@@ -414,8 +421,8 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceBlogReadParams>,
     ) -> Result<CallToolResult, McpError> {
-        let read_as =
-            parse_read_as(params.format.as_deref(), params.rendered).map_err(tool_error)?;
+        let read_as = read_as_of(params.format.as_deref(), params.rendered, &params.section)
+            .map_err(tool_error)?;
         let text = read_content(
             ConfluenceContentType::BlogPost,
             &params.id,
@@ -431,7 +438,8 @@ impl JiraiyaServer {
     /// Tool: fetch a blog post into a local file.
     #[tool(
         description = "Fetch a Confluence blog post as `confluence_blog_read` does (same `id`, \
-                       `format`, `version` and `rendered`) and write it to the local file `output_file` \
+                       `format`, `version`, `rendered`, `section`, `level` and \
+                       `occurrence`) and write it to the local file `output_file` \
                        instead of returning it, for a blog post too large to return inline. \
                        Returns a short YAML summary (path/bytes/format, with the absolute path \
                        written). A leading `~` in `output_file` names the home directory and a \
@@ -451,8 +459,12 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceBlogReadToFileParams>,
     ) -> Result<CallToolResult, McpError> {
-        let read_as = parse_read_as(params.read.format.as_deref(), params.read.rendered)
-            .map_err(tool_error)?;
+        let read_as = read_as_of(
+            params.read.format.as_deref(),
+            params.read.rendered,
+            &params.read.section,
+        )
+        .map_err(tool_error)?;
         let output_file =
             prepare_output_file(&params.output_file, params.overwrite).map_err(tool_error)?;
         let summary = read_content(
@@ -963,6 +975,7 @@ mod tests {
                 format: None,
                 version: None,
                 rendered: None,
+                section: Default::default(),
             }))
             .await
             .unwrap();
@@ -987,6 +1000,7 @@ mod tests {
             format: None,
             version: None,
             rendered: None,
+            section: Default::default(),
         };
 
         let result = JiraiyaServer::new()
@@ -1023,6 +1037,7 @@ mod tests {
                     format: None,
                     version: None,
                     rendered: None,
+                    section: Default::default(),
                 },
                 output_file: out_path.to_str().unwrap().to_string(),
                 overwrite: None,
@@ -1044,6 +1059,7 @@ mod tests {
                     format: Some("xml".to_string()),
                     version: None,
                     rendered: None,
+                    section: Default::default(),
                 },
                 output_file: tmp.path().join("post.md").to_str().unwrap().to_string(),
                 overwrite: None,
@@ -1062,6 +1078,7 @@ mod tests {
                 format: Some("adf".to_string()),
                 version: Some(1),
                 rendered: None,
+                section: Default::default(),
             }))
             .await
             .unwrap();
@@ -2139,6 +2156,7 @@ mod tests {
             format: None,
             version: None,
             rendered: None,
+            section: Default::default(),
         };
 
         let listed = tools

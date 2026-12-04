@@ -269,6 +269,7 @@ mod tests {
                 fields: vec![],
                 all_fields: false,
                 web: crate::cli::atlassian::web::WebArgs::default(),
+                section: crate::cli::atlassian::section::SectionArgs::default(),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };

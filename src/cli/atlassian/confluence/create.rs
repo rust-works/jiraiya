@@ -11,10 +11,10 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, TemplatePage};
 use crate::atlassian::confluence_links::{check_links, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
-use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_template::parse_variables;
 use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
 use crate::atlassian::create::{resolve_confluence_create, DocumentSite};
+use crate::atlassian::section_view::refuse_view;
 use crate::atlassian::warnings;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, read_input};
@@ -234,7 +234,7 @@ impl CreateCommand {
     /// Resolves parameters from ADF input — all metadata must come from CLI flags.
     fn resolve_from_adf(&self, content_type: ConfluenceContentType) -> Result<CreateParams> {
         let input = read_input(self.file.as_deref())?;
-        refuse_rendered(&input)?;
+        refuse_view(&input)?;
         let adf: AdfDocument =
             serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
         let adf = ValidatedAdfDocument::try_new(adf)?;

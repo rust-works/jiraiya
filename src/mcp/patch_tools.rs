@@ -16,12 +16,14 @@ use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::confluence_write::no_new_version_message;
 use crate::atlassian::content_patch::{
-    parse_fragment, plan_patch, send_patch, PatchChecks, PatchPlan, PatchProduct,
+    hold_to_source, parse_fragment, plan_patch, send_patch, Fragment, PatchChecks, PatchPlan,
+    PatchProduct,
 };
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::section_view::SectionSource;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
 
@@ -78,6 +80,53 @@ pub struct JiraPatchParams {
     pub edit: PatchEditParams,
 }
 
+/// Which section a read tool returns, when not the whole body
+/// (rust-works/jiraiya#533).
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+pub struct SectionReadParams {
+    /// Return only the section under this heading, given as a read shows it or
+    /// as plain text (a leading `##` gives its level): the heading and what
+    /// follows it, up to the next heading of its level or higher in the same
+    /// container, as the `*_patch` tools take a section. A missing or
+    /// ambiguous heading is refused, listing the candidates. The result is a
+    /// JFM document marked as one section: a write refuses it, and a `*_patch`
+    /// tool of the same heading takes it back, edited, as `content`. Not with
+    /// `format: "adf"`.
+    #[serde(default)]
+    pub section: Option<String>,
+    /// The level of the section's heading, 1 to 6, to choose among headings
+    /// of the same text.
+    #[serde(default)]
+    pub level: Option<u8>,
+    /// Which of the headings that match to take, counting from 1 in document
+    /// order. Without it, more than one match is refused.
+    #[serde(default)]
+    pub occurrence: Option<usize>,
+}
+
+impl SectionReadParams {
+    /// The section asked for, if one is.
+    pub(super) fn selector(&self) -> Result<Option<SectionSelector>> {
+        let Some(heading) = &self.section else {
+            if self.level.is_some() || self.occurrence.is_some() {
+                anyhow::bail!(
+                    "`level` and `occurrence` choose among headings: they go with `section`"
+                );
+            }
+            return Ok(None);
+        };
+        Ok(Some(SectionSelector {
+            heading: heading.clone(),
+            level: self.level,
+            occurrence: self.occurrence,
+        }))
+    }
+}
+
+/// The refusal of `format: "adf"` with `section`.
+pub(super) const SECTION_NOT_ADF: &str = "`section` returns JFM only: the ADF of one section \
+     would be taken by a write as the whole body. Leave out `format`";
+
 /// The edit a patch tool makes.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct PatchEditParams {
@@ -102,8 +151,9 @@ pub struct PatchEditParams {
     #[serde(default)]
     pub append: bool,
     /// The section's new body (or the blocks to append), supplied inline:
-    /// JFM markdown without frontmatter, or with `format: "adf"` an ADF
-    /// document whose blocks are the content. A copy of the section's heading
+    /// JFM markdown without frontmatter, the section as a read with
+    /// `section` returns it (frontmatter and all, edited), or with
+    /// `format: "adf"` an ADF document whose blocks are the content. A copy of the section's heading
     /// at its top is dropped, and empty content is refused. Mutually exclusive
     /// with `content_path`; one of the two is required with `section` unless
     /// `find` is given.
@@ -142,8 +192,9 @@ pub struct PatchEditParams {
 }
 
 impl PatchEditParams {
-    /// The edit asked for, reading `content_path` when given.
-    fn edit(&self, product: PatchProduct) -> Result<PatchEdit> {
+    /// The edit asked for, reading `content_path` when given, and where its
+    /// content was read from when that is a section read.
+    fn edit(&self, product: PatchProduct) -> Result<(PatchEdit, Option<SectionSource>)> {
         let section = self.section.as_ref().map(|heading| SectionSelector {
             heading: heading.clone(),
             level: self.level,
@@ -178,12 +229,13 @@ impl PatchEditParams {
                 (false, Some(n)) => Matches::Nth(n),
                 (false, None) => Matches::Only,
             };
-            return Ok(PatchEdit::FindReplace {
+            let edit = PatchEdit::FindReplace {
                 section,
                 find: find.clone(),
                 replace: replace.clone(),
                 matches,
-            });
+            };
+            return Ok((edit, None));
         }
         if self.replace.is_some() || self.all || self.nth.is_some() {
             anyhow::bail!("`replace`, `all` and `nth` go with `find`");
@@ -198,12 +250,13 @@ impl PatchEditParams {
             anyhow::bail!("Provide the section's new body as `content` or `content_path`");
         };
         let adf = matches!(parse_format(self.format.as_deref())?, ContentFormat::Adf);
-        let content = parse_fragment(&content, adf, product)?;
-        Ok(if self.append {
+        let Fragment { content, source } = parse_fragment(&content, adf, product)?;
+        let edit = if self.append {
             PatchEdit::AppendToSection { section, content }
         } else {
             PatchEdit::ReplaceSection { section, content }
-        })
+        };
+        Ok((edit, source))
     }
 }
 
@@ -278,7 +331,7 @@ pub(super) async fn patch_confluence(
     content_type: ConfluenceContentType,
     params: &ConfluencePatchParams,
 ) -> Result<String> {
-    let edit = params.edit.edit(PatchProduct::Confluence)?;
+    let (edit, source) = params.edit.edit(PatchProduct::Confluence)?;
     let checks = PatchChecks {
         expected_version: params.version,
         on_detach: if params.detach_comments {
@@ -293,7 +346,7 @@ pub(super) async fn patch_confluence(
         },
         on_editor_draft: on_editor_draft(params.overwrite_editor_draft),
     };
-    let (client, _) = create_client()?;
+    let (client, instance_url) = create_client()?;
     let confluence = ConfluenceApi::new(client);
     let api = confluence.content(content_type);
     let current = confluence
@@ -304,13 +357,14 @@ pub(super) async fn patch_confluence(
             PATCH_MCP,
         )
         .await?;
+    let checks = hold_to_source(source.as_ref(), &current, &instance_url, &edit, checks)?;
     run(&api, &current, &edit, checks, params.edit.dry_run).await
 }
 
 /// Edits the description of the issue `params.key`.
 pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
-    let edit = params.edit.edit(PatchProduct::Jira)?;
-    let (client, _) = create_client()?;
+    let (edit, source) = params.edit.edit(PatchProduct::Jira)?;
+    let (client, instance_url) = create_client()?;
     client.require_jira_cloud("Editing a Jira issue's description", ServerDcGap::RichText)?;
     let api = JiraApi::new(client);
     let current = api.get_content(&params.key).await?;
@@ -320,6 +374,7 @@ pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
         on_unknown_media: OnUnknownMedia::Refuse(None),
         on_editor_draft: OnEditorDraft::Refuse(None),
     };
+    let checks = hold_to_source(source.as_ref(), &current, &instance_url, &edit, checks)?;
     run(&api, &current, &edit, checks, params.edit.dry_run).await
 }
 
@@ -354,7 +409,10 @@ impl JiraiyaServer {
                        `updated: false`, `unchanged: true` and the current `version`. When \
                        Confluence accepts an edit but makes no new version, the reply has \
                        `updated: false`, the `version` it is still at and a warning. \
-                       Set `dry_run: true` to see that without writing. Use \
+                       Set `dry_run: true` to see that without writing. To see a section \
+                       first, `confluence_read` with `section`; its result, edited, can be \
+                       passed as `content`, and then `version` defaults to the version \
+                       read. Use \
                        `confluence_blog_patch` for a blog post and `confluence_write` to \
                        replace a whole body. Mirrors `jiraiya confluence patch --force` (and \
                        `--dry-run`).",
@@ -555,7 +613,8 @@ mod tests {
             ..section_edit("More.")
         }
         .edit(PatchProduct::Jira)
-        .unwrap();
+        .unwrap()
+        .0;
         let wanted = SectionSelector {
             heading: "Install".to_string(),
             level: Some(2),
@@ -577,7 +636,8 @@ mod tests {
                 ..find("a", "b")
             }
             .edit(PatchProduct::Jira)
-            .unwrap();
+            .unwrap()
+            .0;
             assert!(
                 matches!(edit, PatchEdit::FindReplace { matches: m, .. } if m == matches),
                 "{matches:?}"
@@ -588,7 +648,8 @@ mod tests {
             ..section_edit("{\"version\":1,\"type\":\"doc\",\"content\":[]}")
         }
         .edit(PatchProduct::Confluence)
-        .unwrap();
+        .unwrap()
+        .0;
         assert!(matches!(edit, PatchEdit::ReplaceSection { content, .. } if content.is_empty()));
     }
 
@@ -892,5 +953,253 @@ mod tests {
                 confluence
             );
         }
+    }
+
+    // ── Reading a section (rust-works/jiraiya#533) ──────────────────
+
+    fn params<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn the_section_parameters_go_together() {
+        for value in [
+            serde_json::json!({"level": 2}),
+            serde_json::json!({"occurrence": 1}),
+        ] {
+            let err = params::<SectionReadParams>(value)
+                .selector()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("they go with `section`"), "{err}");
+        }
+        let selector = params::<SectionReadParams>(
+            serde_json::json!({"section": "S", "level": 2, "occurrence": 1}),
+        )
+        .selector()
+        .unwrap();
+        assert_eq!(
+            selector,
+            Some(SectionSelector {
+                heading: "S".to_string(),
+                level: Some(2),
+                occurrence: Some(1),
+            })
+        );
+        assert_eq!(SectionReadParams::default().selector().unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_section_is_read_refused_by_write_and_taken_back_by_patch() {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_content(&server, ConfluenceContentType::Page, "12345").await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let tool = JiraiyaServer::new();
+
+        let read = serde_json::json!({"id": "12345", "section": "Install"});
+        let result = tool
+            .confluence_read(Parameters(params(read.clone())))
+            .await
+            .unwrap();
+        let section = text(&result);
+        assert!(
+            section.starts_with("---\ntype: confluence-section\n"),
+            "{section}"
+        );
+        assert!(section.ends_with("## Install\n\nRun it.\n"), "{section}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("section.md");
+        let mut to_file = read;
+        to_file["output_file"] = serde_json::json!(out.to_str().unwrap());
+        let result = tool
+            .confluence_read_to_file(Parameters(params(to_file)))
+            .await
+            .unwrap();
+        assert!(text(&result).contains("format: jfm"), "{}", text(&result));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), section);
+
+        for (read, wanted) in [
+            (
+                serde_json::json!({"id": "12345", "section": "S", "format": "adf"}),
+                "`section` returns JFM only",
+            ),
+            (
+                serde_json::json!({"id": "12345", "section": "S", "rendered": true}),
+                "cannot be combined with `rendered`",
+            ),
+            (
+                serde_json::json!({"id": "12345", "level": 2}),
+                "they go with `section`",
+            ),
+        ] {
+            let err = tool
+                .confluence_read(Parameters(params(read.clone())))
+                .await
+                .unwrap_err();
+            assert!(err.message.contains(wanted), "{}", err.message);
+            let mut to_file = read;
+            to_file["output_file"] =
+                serde_json::json!(dir.path().join("other.md").to_str().unwrap());
+            assert!(tool
+                .confluence_read_to_file(Parameters(params(to_file)))
+                .await
+                .is_err());
+        }
+
+        // Neither as the body nor as a document is it written.
+        for write in [
+            serde_json::json!({"id": "12345", "content": section}),
+            serde_json::json!({"id": "12345", "content": section, "format": "adf"}),
+        ] {
+            let err = tool
+                .confluence_write(Parameters(params(write)))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message
+                    .contains("a read of one section, not a whole body"),
+                "{}",
+                err.message
+            );
+        }
+        assert!(put_bodies(&server).await.is_empty());
+
+        let patch = serde_json::json!({
+            "id": "12345",
+            "section": "Install",
+            "content": section.replace("Run it.", "Build it."),
+        });
+        tool.confluence_patch(Parameters(params(patch)))
+            .await
+            .unwrap();
+        let sent = put_bodies(&server).await;
+        assert_eq!(sent.len(), 1);
+        let written: serde_json::Value =
+            serde_json::from_str(sent[0]["body"]["value"].as_str().unwrap()).unwrap();
+        let mut expected = sectioned_body();
+        expected["content"][1]["content"][0]["text"] = serde_json::json!("Build it.");
+        assert_eq!(written, expected);
+
+        let stale = serde_json::json!({
+            "id": "12345",
+            "section": "Install",
+            "content": section.replace("version: 3", "version: 2"),
+        });
+        let err = tool
+            .confluence_patch(Parameters(params(stale)))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("changed after version 2"),
+            "{}",
+            err.message
+        );
+        let other = serde_json::json!({
+            "id": "12345",
+            "section": "Usage",
+            "content": section,
+        });
+        assert!(tool
+            .confluence_patch(Parameters(params(other)))
+            .await
+            .is_err());
+        assert_eq!(put_bodies(&server).await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_blog_post_section_is_read() {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_content(&server, ConfluenceContentType::BlogPost, "777").await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let tool = JiraiyaServer::new();
+        let result = tool
+            .confluence_blog_read(Parameters(params(
+                serde_json::json!({"id": "777", "section": "Usage"}),
+            )))
+            .await
+            .unwrap();
+        let section = text(&result);
+        assert!(section.contains("content_type: blogpost\n"), "{section}");
+        assert!(section.ends_with("## Usage\n\nCall it.\n"), "{section}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("section.md");
+        tool.confluence_blog_read_to_file(Parameters(params(serde_json::json!(
+            {"id": "777", "section": "Usage", "output_file": out.to_str().unwrap()}
+        ))))
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), section);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_issue_section_is_read_refused_by_write_and_taken_back_by_patch() {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_issue(&server).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let tool = JiraiyaServer::new();
+
+        let result = tool
+            .jira_read(Parameters(params(
+                serde_json::json!({"key": "PROJ-1", "section": "Install"}),
+            )))
+            .await
+            .unwrap();
+        let section = text(&result);
+        assert!(
+            section.starts_with("---\ntype: jira-section\n"),
+            "{section}"
+        );
+        assert!(section.ends_with("## Install\n\nRun it.\n"), "{section}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("section.md");
+        tool.jira_read_to_file(Parameters(params(serde_json::json!(
+            {"key": "PROJ-1", "section": "Install", "output_file": out.to_str().unwrap()}
+        ))))
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), section);
+
+        for (read, wanted) in [
+            (
+                serde_json::json!({"key": "PROJ-1", "section": "S", "format": "adf"}),
+                "`section` returns JFM only",
+            ),
+            (
+                serde_json::json!({"key": "PROJ-1", "section": "S", "all_fields": true}),
+                "cannot be combined with `fields` or `all_fields`",
+            ),
+            (
+                serde_json::json!({"key": "PROJ-1", "occurrence": 2}),
+                "they go with `section`",
+            ),
+        ] {
+            let err = tool.jira_read(Parameters(params(read))).await.unwrap_err();
+            assert!(err.message.contains(wanted), "{}", err.message);
+        }
+
+        let err = tool
+            .jira_write(Parameters(params(
+                serde_json::json!({"key": "PROJ-1", "content": section}),
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("a read of one section, not a whole body"),
+            "{}",
+            err.message
+        );
+
+        tool.jira_patch(Parameters(params(serde_json::json!({
+            "key": "PROJ-1",
+            "section": "Install",
+            "content": section.replace("Run it.", "Build it."),
+        }))))
+        .await
+        .unwrap();
+        assert_eq!(put_bodies(&server).await.len(), 1);
     }
 }

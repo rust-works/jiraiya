@@ -40,7 +40,7 @@ impl AdfDocument {
         use anyhow::Context;
 
         // Said plainly, rather than as a JSON syntax error.
-        crate::atlassian::confluence_rendered::refuse_rendered(input)?;
+        crate::atlassian::section_view::refuse_view(input)?;
         let value: serde_json::Value =
             serde_json::from_str(input).context("Failed to parse ADF JSON input")?;
         if value.is_null() {

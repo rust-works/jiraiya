@@ -4,21 +4,25 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use serde::Serialize;
 
+use crate::atlassian::adf_patch::SectionSelector;
+use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::document::issue_to_jfm_document;
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     create_client, issue_fields_value, output_text, run_read, run_read_jira_with_fields,
 };
 use crate::cli::atlassian::pasted_url;
+use crate::cli::atlassian::section::{output_section, SectionArgs};
 use crate::cli::atlassian::web::{self, WebArgs};
 use crate::utils::terminal::{safe_eprintln, Document};
 
 /// Fetches one or more JIRA issues and outputs them as JFM markdown or ADF
-/// JSON.
+/// JSON. `--section` outputs one section of an issue's description.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// JIRA issue keys (e.g., PROJ-123), one or more, separated by spaces or
@@ -46,16 +50,21 @@ pub struct ReadCommand {
     /// Custom fields to include (comma-separated). Each entry may be a
     /// field ID (e.g. `customfield_10088`) or a human name (e.g.
     /// `"Acceptance Criteria"`).
-    #[arg(long, value_delimiter = ',', conflicts_with_all = ["web", "print"])]
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["section", "web", "print"])]
     pub fields: Vec<String>,
 
     /// Include every custom field populated on the issue.
-    #[arg(long, conflicts_with_all = ["fields", "web", "print"])]
+    #[arg(long, conflicts_with_all = ["fields", "section", "web", "print"])]
     pub all_fields: bool,
 
     /// `--web` and `--print`. Several keys open as one issue search.
     #[command(flatten)]
     pub web: WebArgs,
+
+    /// `--section`, `--level` and `--occurrence`: reads one section of the
+    /// description of one issue.
+    #[command(flatten)]
+    pub section: SectionArgs,
 }
 
 impl ReadCommand {
@@ -70,10 +79,24 @@ impl ReadCommand {
         if keys.is_empty() {
             anyhow::bail!("No issue keys provided. Pass one or more keys, e.g. PROJ-1 PROJ-2");
         }
+        let section = self.section.selector(&self.format)?;
+        if section.is_some() && keys.len() > 1 {
+            anyhow::bail!("--section reads one issue: give one key");
+        }
 
         let (client, instance_url) = create_client()?;
         if self.web.web {
             return web::open_url(&web::issues_url(&instance_url, &keys)?, self.web.print);
+        }
+        if let Some(selector) = section {
+            return run_read_section(
+                client,
+                &keys[0],
+                &selector,
+                self.out_file.as_deref(),
+                &instance_url,
+            )
+            .await;
         }
 
         let selection = if self.all_fields {
@@ -118,6 +141,23 @@ impl ReadCommand {
             .await
         }
     }
+}
+
+/// Fetches issue `key` and outputs the section `selector` names of its
+/// description, to `out_file` or standard output.
+async fn run_read_section(
+    client: AtlassianClient,
+    key: &str,
+    selector: &SectionSelector,
+    out_file: Option<&str>,
+    instance_url: &str,
+) -> Result<()> {
+    client.require_jira_cloud(
+        "Reading one section of a Jira issue's description",
+        ServerDcGap::RichText,
+    )?;
+    let item = JiraApi::new(client).get_content(key).await?;
+    output_section(&item, selector, out_file, instance_url)
 }
 
 /// The keys given, trimmed, without blanks or repeats (the first occurrence
@@ -289,6 +329,7 @@ mod tests {
             fields: vec![],
             all_fields: false,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         assert_eq!(cmd.keys, ["PROJ-42"]);
         assert_eq!(cmd.out_file.as_deref(), Some("out.md"));
@@ -305,6 +346,7 @@ mod tests {
             fields: vec![],
             all_fields: false,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         assert!(matches!(cmd.format, ContentFormat::Jfm));
         assert!(cmd.out_file.is_none());
@@ -322,6 +364,7 @@ mod tests {
             fields: vec!["customfield_10088".to_string(), "Sprint".to_string()],
             all_fields: false,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         assert_eq!(cmd.fields.len(), 2);
     }
@@ -336,6 +379,7 @@ mod tests {
             fields: vec![],
             all_fields: true,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         assert!(cmd.all_fields);
     }
@@ -355,6 +399,7 @@ mod tests {
             fields: vec![],
             all_fields: false,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -578,6 +623,7 @@ mod tests {
             fields: vec![],
             all_fields: false,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         let err = cmd.execute().await.unwrap_err();
         assert!(
@@ -603,6 +649,7 @@ mod tests {
             fields: vec![],
             all_fields: true,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         cmd.execute().await.unwrap();
 
@@ -664,6 +711,7 @@ mod tests {
             fields: strings(&["customfield_10001"]),
             all_fields: false,
             web: crate::cli::atlassian::web::WebArgs::default(),
+            section: crate::cli::atlassian::section::SectionArgs::default(),
         };
         cmd.execute().await.unwrap();
         let text = std::fs::read_to_string(&out).unwrap();

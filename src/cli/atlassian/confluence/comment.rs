@@ -13,7 +13,6 @@ use crate::atlassian::confluence_links::{check_links, LinkWrite};
 use crate::atlassian::confluence_media::{
     check_comment_unknown_media, CommentWrite, OnUnknownMedia,
 };
-use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::{
     CommentKind, CommentReply, ConfluenceComment, ConfluenceContentType, InlineAnchor,
 };
@@ -23,6 +22,7 @@ use crate::atlassian::inline_comment::{
     audit_inline_comments, reanchor_inline_comment, CommentDrift, DriftStatus, ReanchorOutcome,
 };
 use crate::atlassian::request_url::path_segment;
+use crate::atlassian::section_view::refuse_view;
 use crate::atlassian::warnings;
 use crate::cli::atlassian::format::{
     print_listing, write_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
@@ -894,7 +894,7 @@ fn parse_comment_input(
     let validated: ValidatedAdfDocument = match format {
         ContentFormat::Jfm => body_to_validated_adf(&input)?,
         ContentFormat::Adf => {
-            refuse_rendered(&input)?;
+            refuse_view(&input)?;
             let adf: AdfDocument =
                 serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
             ValidatedAdfDocument::try_new(adf)?

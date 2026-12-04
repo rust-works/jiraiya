@@ -8,7 +8,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_CLI};
 use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
-use crate::atlassian::content_patch::{PatchChecks, PatchProduct};
+use crate::atlassian::content_patch::{hold_to_source, PatchChecks, PatchProduct};
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::cli::atlassian::helpers::{confirm_apply, create_client};
@@ -82,7 +82,7 @@ impl PatchCommand {
         F: FnOnce() -> Result<(AtlassianClient, String)>,
         C: FnOnce() -> Result<bool>,
     {
-        let edit = self.args.edit(PatchProduct::Confluence)?;
+        let (edit, source) = self.args.edit(PatchProduct::Confluence)?;
         let checks = PatchChecks {
             expected_version: self.version,
             on_detach: if self.detach_comments {
@@ -101,7 +101,7 @@ impl PatchCommand {
                 OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"))
             },
         };
-        let (client, _) = make_client()?;
+        let (client, instance_url) = make_client()?;
         let confluence = ConfluenceApi::new(client);
         let api = confluence.content(content_type);
         let current = confluence
@@ -112,6 +112,7 @@ impl PatchCommand {
                 PATCH_CLI,
             )
             .await?;
+        let checks = hold_to_source(source.as_ref(), &current, &instance_url, &edit, checks)?;
         run_patch(
             &api,
             &current,

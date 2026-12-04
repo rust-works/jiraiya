@@ -11,12 +11,12 @@ use tracing::debug;
 
 use crate::atlassian::adf::{is_editor_attr, AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, format_single_quoted, parse_attrs, Attrs};
-use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::directive::{
     find_closing_bracket, is_container_close, try_parse_container_open, try_parse_inline_directive,
     try_parse_leaf_directive, ParsedDirective,
 };
 use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner};
+use crate::atlassian::section_view::refuse_view;
 use crate::atlassian::warnings;
 
 mod cards;
@@ -190,10 +190,10 @@ fn split_item_ids(text: &str) -> (Cow<'_, str>, Option<String>, Option<String>) 
 /// # Errors
 ///
 /// Fails when the markdown cannot be converted, and when it is a rendered,
-/// read-only view of Confluence content (see
-/// [`crate::atlassian::confluence_rendered`]).
+/// read-only view of Confluence content or a read of one section (see
+/// [`crate::atlassian::section_view`]).
 pub fn markdown_to_adf(markdown: &str) -> Result<AdfDocument> {
-    refuse_rendered(markdown)?;
+    refuse_view(markdown)?;
     debug!(
         "markdown_to_adf: input {} bytes, {} lines",
         markdown.len(),

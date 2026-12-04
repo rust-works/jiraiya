@@ -7,10 +7,10 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::check_comment_body;
-use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityChange};
 use crate::atlassian::request_url::path_segment;
+use crate::atlassian::section_view::refuse_view;
 use crate::cli::atlassian::format::{
     print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
@@ -243,7 +243,7 @@ fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<Vali
     let validated: ValidatedAdfDocument = match format {
         ContentFormat::Jfm => body_to_validated_adf(&input)?,
         ContentFormat::Adf => {
-            refuse_rendered(&input)?;
+            refuse_view(&input)?;
             let adf: AdfDocument =
                 serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
             ValidatedAdfDocument::try_new(adf)?
