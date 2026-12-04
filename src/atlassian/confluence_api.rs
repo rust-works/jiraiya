@@ -496,6 +496,21 @@ fn is_not_found(error: &anyhow::Error) -> bool {
     )
 }
 
+/// Whether `error` is a request Confluence would not answer for this caller:
+/// one for something not found or not to be viewed, or beyond the scopes of
+/// an OAuth token.
+fn is_refusal(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<AtlassianError>(),
+        Some(
+            AtlassianError::ApiRequestFailed {
+                status: 401 | 403 | 404,
+                ..
+            } | AtlassianError::OAuthScopeMismatch(_)
+        )
+    )
+}
+
 /// What a caller says to do with an ID that is not the content it asked for.
 ///
 /// The advice is in the caller's own spelling (a CLI flag or command, or an
@@ -936,6 +951,15 @@ pub struct RemovalSubject {
     /// The page or folder it sits under, which is not read on Server and Data
     /// Center.
     pub parent: Option<ContentParent>,
+}
+
+/// What [`ConfluenceApi::held_content`] reads of a page or blog post.
+#[derive(Debug, Clone)]
+pub(crate) struct HeldContent {
+    pub(crate) title: String,
+    pub(crate) status: String,
+    /// The ADF body, as a string of JSON.
+    pub(crate) body: Option<String>,
 }
 
 /// An update that makes page `id` current, carrying `title`, the ADF `body`
@@ -3757,6 +3781,27 @@ impl ConfluenceApi {
     ) -> Result<()> {
         let (removal, _) = self.plan_removal(content_type, id, false, true).await?;
         self.send_removal(content_type, id, removal, None).await
+    }
+
+    /// The title, status and body of page or blog post `id`, the body as
+    /// Confluence holds it. Neither the space is read nor the body parsed, so
+    /// that nothing a discard does not need can stop it.
+    pub(crate) async fn held_content(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<HeldContent> {
+        let page = self
+            .fetch_content(content_type, id, "?body-format=atlas_doc_format")
+            .await?;
+        Ok(HeldContent {
+            title: page.title,
+            status: page.status,
+            body: page
+                .body
+                .and_then(|body| body.atlas_doc_format)
+                .map(|adf| adf.value),
+        })
     }
 
     /// Fetches page or blog post `id` as the v2 API reports it, with `query`
@@ -6999,8 +7044,10 @@ impl ConfluenceApi {
     /// The listing does not come from the search index, so it shows a folder
     /// just created or restored. Under a space's home page are the folders
     /// created without a parent and those restored from the trash; one deeper
-    /// in the space is not seen here. A page that is not found, or may not be
-    /// viewed, holds nothing.
+    /// in the space is not seen here. A listing that is refused (the page is
+    /// not found or may not be viewed, or the token lacks the scope for it)
+    /// names no holder, with a warning in the log: the search's answer
+    /// stands.
     async fn folder_title_holder_under(
         &self,
         page_id: &str,
@@ -7012,13 +7059,20 @@ impl ConfluenceApi {
             return Ok(None);
         }
         let children = match self.list_direct_children("pages", page_id).await {
-            Err(error) if is_not_found(&error) => return Ok(None),
+            Err(error) if is_refusal(&error) => {
+                tracing::warn!(
+                    "The folders under page {page_id} were not listed, so a folder too new for \
+                     the search could hold the title unseen: {error:#}"
+                );
+                return Ok(None);
+            }
             children => children?,
         };
         for child in children {
+            // The listing is of current content, and the folder is read again.
             if child.content_type != FOLDER_CONTENT_TYPE
                 || child.id == except
-                || !holds_folder_title(Some(&child.status), &child.title, title)
+                || !holds_folder_title(None, &child.title, title)
             {
                 continue;
             }
@@ -22073,9 +22127,10 @@ mod tests {
             // The search lists nothing (rust-works/jiraiya#699).
             let server = MockServer::start().await;
             crate::test_support::mount_folder_restore(&server, "555", 1).await;
+            // The listing need not say the status of what it lists.
             crate::test_support::mount_home_page(
                 &server,
-                serde_json::json!([title_holder("777", " PLANS ", "current")]),
+                serde_json::json!([{"id": "777", "type": "folder", "title": " PLANS "}]),
             )
             .await;
             mount_folder_read(&server, "777", " PLANS ", "current").await;
@@ -22125,8 +22180,8 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_home_page_that_is_not_found_holds_no_title_but_a_failed_listing_stops() {
-            for status in [404, 500] {
+        async fn a_refused_home_page_listing_names_no_holder_but_a_failed_one_stops() {
+            for (status, restored) in [(401, true), (403, true), (404, true), (500, false)] {
                 let server = MockServer::start().await;
                 crate::test_support::mount_folder_restore(&server, "555", 1).await;
                 crate::test_support::mount_home_page(&server, serde_json::json!([])).await;
@@ -22139,10 +22194,10 @@ mod tests {
 
                 let result = folder_api(&server).restore_folder("555").await;
 
-                assert_eq!(result.is_ok(), status == 404, "{status}: {result:?}");
+                assert_eq!(result.is_ok(), restored, "{status}: {result:?}");
                 assert_eq!(
                     crate::test_support::put_bodies(&server).await.len(),
-                    usize::from(status == 404),
+                    usize::from(restored),
                     "{status}"
                 );
             }

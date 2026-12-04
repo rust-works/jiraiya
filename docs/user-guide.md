@@ -2526,7 +2526,9 @@ search as `create`, which misses a folder created or restored in the last
 half-minute or so, so `restore` also lists the folders directly under the
 space's home page, which shows them at once: that is where a folder created
 without `--parent` goes, and every restored one. A folder that new and deeper in
-the space can still be missed.
+the space can still be missed, and so can one under the home page when
+Confluence refuses that listing: the page may not be viewed, or an OAuth token
+lacks `read:hierarchical-content:confluence`.
 
 ### Version history and comparison
 
