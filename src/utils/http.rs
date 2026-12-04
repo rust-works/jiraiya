@@ -6,6 +6,9 @@
 //! retryable response waits per `Retry-After`, then
 //! `X-RateLimit-Reset`, then jittered exponential backoff, never longer than
 //! [`max_retry_wait`]: a `Retry-After` asking for more is not waited for.
+//! Once a stop is requested ([`interrupt`]), a request that changes the site
+//! is not sent again, and the wait before it ends there
+//! (rust-works/jiraiya#624).
 //! Consolidating the previously per-verb loops also unified the
 //! `X-RateLimit-Reset` awareness (#1152).
 
@@ -15,6 +18,7 @@ use std::time::{Duration, Instant};
 use reqwest::header::HeaderMap;
 use reqwest::{Method, RequestBuilder, Response, ResponseBuilderExt as _};
 
+use crate::atlassian::interrupt;
 use crate::utils::terminal::safe_eprintln;
 
 /// Default timeout for just the connect phase (TCP + TLS handshake) of a
@@ -132,6 +136,9 @@ pub(crate) enum RetryError {
     Send(reqwest::Error),
     /// The server asked to wait longer than the limit before retrying.
     WaitTooLong(WaitTooLong),
+    /// A stop was requested before a request that changes the site could be
+    /// sent again.
+    NotResent(NotResent),
 }
 
 impl From<reqwest::Error> for RetryError {
@@ -155,6 +162,16 @@ pub(crate) struct WaitTooLong {
     pub(crate) requested: Duration,
     /// The limit it exceeded.
     pub(crate) limit: Duration,
+}
+
+/// A request that changes the site, answered with a status worth retrying,
+/// and not sent again because a stop was requested ([`interrupt`]): it could
+/// otherwise reach the site long after its caller cancelled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("HTTP {status}: the request was cancelled, so jiraiya did not send it again")]
+pub(crate) struct NotResent {
+    /// The status of the response that would have been retried.
+    pub(crate) status: u16,
 }
 
 /// Whether the log callback is shown each attempt's bodies. Capturing them
@@ -342,7 +359,9 @@ impl SentParts {
 /// method, status, headers and body go to `is_retryable`, and a `true`
 /// verdict below the retry ceiling waits per [`retry_wait`] and retries,
 /// unless the server asks for too long a wait (then a 429 fails with
-/// [`RetryError::WaitTooLong`]). A buffered response is reconstructed from
+/// [`RetryError::WaitTooLong`]). A request other than a read is not sent
+/// again once a stop is requested ([`wait_to_resend`]): it fails with
+/// [`RetryError::NotResent`]. A buffered response is reconstructed from
 /// its captured status, version, headers, URL, and body and returned —
 /// callers see an ordinary [`Response`] whose body reads exactly as it would
 /// have unbuffered.
@@ -449,8 +468,10 @@ where
             );
             match wait {
                 Ok(delay) => {
-                    safe_eprintln!("{}", retry_notice(status, delay, attempt));
-                    tokio::time::sleep(delay).await;
+                    let notice = retry_notice(status, delay, attempt);
+                    wait_to_resend(&method, status.as_u16(), delay, &notice)
+                        .await
+                        .map_err(RetryError::NotResent)?;
                     attempt += 1;
                     continue;
                 }
@@ -468,6 +489,36 @@ where
         }
 
         return Ok(rebuild_response(status, version, url, &headers, body));
+    }
+}
+
+/// Prints `notice` and waits `delay` before a `method` request answered
+/// `status` is sent again.
+///
+/// A read is waited for whatever happens: a change that runs to its end may
+/// need it, and a call that changes nothing is dropped whole once cancelled.
+/// Any other request is given up as soon as a stop is requested
+/// ([`interrupt`]), with no wait if it already has been.
+async fn wait_to_resend(
+    method: &Method,
+    status: u16,
+    delay: Duration,
+    notice: &str,
+) -> Result<(), NotResent> {
+    if method.is_safe() {
+        safe_eprintln!("{notice}");
+        tokio::time::sleep(delay).await;
+        return Ok(());
+    }
+    if interrupt::requested() {
+        return Err(NotResent { status });
+    }
+    safe_eprintln!("{notice}");
+    // `biased`, so that a stop requested as the wait ends still wins.
+    tokio::select! {
+        biased;
+        () = interrupt::until_requested() => Err(NotResent { status }),
+        () = tokio::time::sleep(delay) => Ok(()),
     }
 }
 
@@ -581,7 +632,9 @@ fn header_str<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::interrupt::test_support::cancelled;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_util::sync::CancellationToken;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -713,6 +766,104 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
         assert_eq!(requests(&server).await, 2);
+    }
+
+    /// rust-works/jiraiya#624: once its call is cancelled, a write is not
+    /// sent again, and no wait is started for it.
+    #[tokio::test]
+    async fn a_write_already_cancelled_is_not_sent_again() {
+        for (verb, status) in [
+            ("POST", 429),
+            ("PUT", 429),
+            ("PATCH", 429),
+            ("DELETE", 429),
+            ("PUT", 503),
+        ] {
+            let server = once_then_ok(
+                verb,
+                ResponseTemplate::new(status).append_header("Retry-After", "45"),
+            )
+            .await;
+            let client = reqwest::Client::new();
+            let url = format!("{}/x", server.uri());
+            let method = Method::from_bytes(verb.as_bytes()).unwrap();
+            let error = interrupt::scope(
+                cancelled(),
+                send_with_retry(
+                    || client.request(method.clone(), &url),
+                    Capture::default(),
+                    |_a| {},
+                ),
+            )
+            .await
+            .unwrap_err();
+            let wanted = RetryError::NotResent(NotResent { status });
+            assert_eq!(format!("{error:?}"), format!("{wanted:?}"), "{verb}");
+            assert_eq!(requests(&server).await, 1, "{verb}");
+        }
+    }
+
+    /// rust-works/jiraiya#624: a cancel during the wait ends it, and the
+    /// write is not sent again.
+    #[tokio::test]
+    async fn a_write_cancelled_during_the_wait_gives_it_up() {
+        let server = once_then_ok(
+            "POST",
+            ResponseTemplate::new(429).append_header("Retry-After", "45"),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let url = format!("{}/x", server.uri());
+        let token = CancellationToken::new();
+        let answered = tokio::sync::Notify::new();
+        // With bodies captured, the attempt is logged once its body is read,
+        // and the wait starts with nothing awaited in between.
+        let sending = interrupt::scope(
+            token.clone(),
+            send_with_retry(
+                || client.post(&url),
+                Capture { bodies: true },
+                |_a| answered.notify_one(),
+            ),
+        );
+        let started = Instant::now();
+        let (result, ()) = tokio::join!(sending, async {
+            answered.notified().await;
+            token.cancel();
+        });
+        let wanted = RetryError::NotResent(NotResent { status: 429 });
+        assert_eq!(format!("{:?}", result.unwrap_err()), format!("{wanted:?}"));
+        assert!(started.elapsed() < Duration::from_secs(45));
+        assert_eq!(requests(&server).await, 1);
+    }
+
+    /// A change that runs to its end may still need a read, so a cancel
+    /// leaves a read's retries as they are (rust-works/jiraiya#624).
+    #[tokio::test]
+    async fn a_cancelled_read_is_still_retried() {
+        let server = once_then_ok(
+            "GET",
+            ResponseTemplate::new(429).append_header("Retry-After", "0"),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let url = format!("{}/x", server.uri());
+        let response = interrupt::scope(
+            cancelled(),
+            send_with_retry(|| client.get(&url), Capture::default(), |_a| {}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(requests(&server).await, 2);
+    }
+
+    #[test]
+    fn a_request_not_sent_again_names_the_status_and_why() {
+        assert_eq!(
+            NotResent { status: 429 }.to_string(),
+            "HTTP 429: the request was cancelled, so jiraiya did not send it again"
+        );
     }
 
     /// The paused clock jumps over the wait, so the test checks the virtual

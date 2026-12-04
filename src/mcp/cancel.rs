@@ -21,7 +21,8 @@
 //! token through [`TaskCall`], which `call_tool` scopes around each call
 //! (rust-works/jiraiya#417), and a change of several requests stops between
 //! two of them ([`interrupt`]), recording what it did
-//! (rust-works/jiraiya#582).
+//! (rust-works/jiraiya#582). No change sends a request that changes the site
+//! again after the cancel (rust-works/jiraiya#624).
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1451,5 +1452,97 @@ mod server_tests {
 
             assert!(error.contains(expected), "{tool}: {error}");
         }
+    }
+
+    // ── writes not sent again (rust-works/jiraiya#624) ─────────────────────
+
+    /// A rate limit asking for a wait longer than [`until`] would wait for
+    /// the call's record, were the wait not given up.
+    fn rate_limited() -> ResponseTemplate {
+        ResponseTemplate::new(429).insert_header("Retry-After", "45")
+    }
+
+    /// Answers `verb endpoint` with `first` `quick` times, and then with
+    /// [`rate_limited`].
+    async fn mount_limited_after(
+        site: &MockServer,
+        verb: &str,
+        endpoint: &str,
+        quick: u64,
+        first: ResponseTemplate,
+    ) {
+        if quick > 0 {
+            Mock::given(method(verb))
+                .and(path(endpoint))
+                .respond_with(first)
+                .up_to_n_times(quick)
+                .mount(site)
+                .await;
+        }
+        Mock::given(method(verb))
+            .and(path(endpoint))
+            .respond_with(rate_limited())
+            .mount(site)
+            .await;
+    }
+
+    const NOT_SENT_AGAIN: &str =
+        "HTTP 429: the request was cancelled, so jiraiya did not send it again";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_rate_limited_write_is_not_sent_again() {
+        let guard = EnvGuard::take();
+        let site = MockServer::start().await;
+        let _home = guard.set_credentials(&site.uri());
+        let endpoint = "/rest/agile/1.0/backlog/issue";
+        mount_limited_after(&site, "POST", endpoint, 0, rate_limited()).await;
+
+        let arguments = json!({"issue_keys": ["PROJ-1"]});
+        let error = cancel_while_writing(&site, "jira_backlog_add", arguments, endpoint, 1).await;
+
+        assert!(error.contains(NOT_SENT_AGAIN), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_rate_limited_batch_is_not_sent_again() {
+        let guard = EnvGuard::take();
+        let site = MockServer::start().await;
+        let _home = guard.set_credentials(&site.uri());
+        let endpoint = "/rest/agile/1.0/sprint/10/issue";
+        mount_limited_after(&site, "POST", endpoint, 1, ResponseTemplate::new(204)).await;
+
+        let keys: Vec<String> = (1..=120).map(|n| format!("PROJ-{n}")).collect();
+        let arguments = json!({"sprint_id": 10, "issue_keys": keys});
+        let error = cancel_while_writing(&site, "jira_sprint_add", arguments, endpoint, 2).await;
+
+        assert!(
+            error.contains("50 of 120 issues were already added to sprint 10"),
+            "{error}"
+        );
+        assert!(error.contains(NOT_SENT_AGAIN), "{error}");
+    }
+
+    /// A report that goes on past a failure records the request that was not
+    /// sent again beside what was made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_bulk_create_records_the_issue_not_sent_again() {
+        let guard = EnvGuard::take();
+        let site = MockServer::start().await;
+        let _home = guard.set_credentials(&site.uri());
+        let endpoint = "/rest/api/3/issue";
+        mount_limited_after(&site, "POST", endpoint, 1, created_issue("PROJ-1")).await;
+
+        let spec = |alias: &str| json!({"alias": alias, "project": "PROJ", "summary": alias});
+        let arguments = json!({"issues": [spec("a"), spec("b"), spec("c")]});
+        let error = cancel_while_writing(&site, "jira_bulk_create", arguments, endpoint, 2).await;
+
+        assert!(
+            error.contains("Issues: 1 of 3 created (a=PROJ-1), 1 failed, 1 not sent."),
+            "{error}"
+        );
+        assert!(
+            error.contains("Failures: issue 2: ") && error.contains(NOT_SENT_AGAIN),
+            "{error}"
+        );
     }
 }

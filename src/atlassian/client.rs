@@ -174,6 +174,7 @@ fn transport_error(error: RetryError, what: &str) -> anyhow::Error {
         RetryError::Send(error) => anyhow::Error::new(error)
             .context(format!("Failed to send {what} request to Atlassian API")),
         RetryError::WaitTooLong(wait) => anyhow::Error::new(wait),
+        RetryError::NotResent(not_resent) => anyhow::Error::new(not_resent),
     }
 }
 

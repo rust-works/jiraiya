@@ -13,7 +13,9 @@
 //! - only a `GET` follows a redirect, and only a few times;
 //! - a 401 first refreshes the token and sends the request once more
 //!   ([`Session::refresh_after_unauthorized`]), and one that says the token's
-//!   scopes do not match becomes an error naming the scopes the operation needs.
+//!   scopes do not match becomes an error naming the scopes the operation needs;
+//! - once a stop is requested ([`interrupt`]), a request that changes the site
+//!   is not sent again after that refresh.
 //!
 //! What goes over the wire, retries and the request log stay with the client:
 //! this module is handed a function that sends one hop.
@@ -25,10 +27,12 @@ use reqwest::header::{HeaderValue, LOCATION};
 use reqwest::{Method, Response, StatusCode, Url};
 
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::interrupt;
 use crate::atlassian::oauth::gateway::Gateway;
 use crate::atlassian::oauth::scopes;
 use crate::atlassian::oauth::session::{Session, Token};
 use crate::atlassian::oauth::OAuthCredentials;
+use crate::utils::http::NotResent;
 
 /// Marks a response that was sent with an OAuth login, in its extensions, so
 /// that an error made from it can say how an OAuth login is renewed.
@@ -113,6 +117,12 @@ impl OAuthTransport {
                     .refresh_after_unauthorized(token.generation)
                     .await?
             {
+                // A write is not sent again once its call is cancelled, as
+                // the retry loop does not send it again either.
+                if !method.is_safe() && interrupt::requested() {
+                    let status = response.status().as_u16();
+                    return Err(NotResent { status }.into());
+                }
                 refreshed = true;
                 continue;
             }
@@ -224,6 +234,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::atlassian::interrupt::test_support::cancelled;
     use crate::atlassian::oauth::{now_unix, Endpoints, OAuthRuntime, TokenHome};
     use crate::test_support::env::MapEnv;
     use crate::utils::secret::Secret;
@@ -637,6 +648,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stored["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"], "r2");
+    }
+
+    /// rust-works/jiraiya#624: once its call is cancelled, a write is not
+    /// sent again after the refresh a 401 leads to.
+    #[tokio::test]
+    async fn a_cancelled_write_is_not_sent_again_after_a_refresh() {
+        let fx = Fixture::new().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "a2",
+                "refresh_token": "r2",
+                "expires_in": 3600,
+            })))
+            .expect(1)
+            .mount(&fx.gateway)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/ex/jira/{CLOUD}/rest/api/3/issue")))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&fx.gateway)
+            .await;
+        let url = format!("{}/rest/api/3/issue", fx.site());
+        let error = interrupt::scope(
+            cancelled(),
+            fx.transport(&[], 3600).send(&Method::POST, &url, post_hop),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "HTTP 401: the request was cancelled, so jiraiya did not send it again"
+        );
     }
 
     #[tokio::test]

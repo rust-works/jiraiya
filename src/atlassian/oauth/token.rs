@@ -363,6 +363,7 @@ fn failed(what: &'static str, error: &RetryError) -> TokenError {
         RetryError::Send(error) if error.is_connect() => "the connection failed".to_string(),
         RetryError::Send(_) => "the request failed".to_string(),
         RetryError::WaitTooLong(wait) => wait.to_string(),
+        RetryError::NotResent(not_resent) => not_resent.to_string(),
     };
     TokenError::Failed { what, detail }
 }
@@ -422,6 +423,7 @@ fn reason_text(code: Option<&str>, description: Option<&str>) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::interrupt::{self, test_support::cancelled};
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -750,6 +752,30 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(error, TokenError::Refused { status: 404, .. }),
+            "{error}"
+        );
+    }
+
+    /// rust-works/jiraiya#624: a token request is a POST like any other, so
+    /// within cancelled work it is not sent again, and the failure says so.
+    /// (A refresh runs in a task of its own, which no cancel reaches.)
+    #[tokio::test]
+    async fn a_cancelled_token_request_is_not_sent_again() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/revoke"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "45"))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let server = server_for(&mock).await;
+        let token = Secret::new("refresh-1");
+        let app = app();
+        let error = interrupt::scope(cancelled(), server.revoke(&app, &token))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("did not send it again"),
             "{error}"
         );
     }
