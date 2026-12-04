@@ -28,7 +28,7 @@ use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use crate::atlassian::custom_fields::{
     accepts_document_value, flow_collection, list_items, mapping_text, name_or_id_text,
-    number_from_text, on_edit_screen, resolve_custom_fields, resolve_section_field,
+    number_from_text, on_edit_screen, raw_adf_text, resolve_custom_fields, resolve_section_field,
     user_list_elements, user_without_account_id_warning, FieldClaims, FieldSource,
     UserWithoutAccountId,
 };
@@ -595,26 +595,42 @@ async fn plan_standard_fields(
         }
     }
 
-    if let Some(status) = wanted.status.as_deref().filter(|s| !s.trim().is_empty()) {
+    // An emptied line asks for something too, which is not done either (issue
+    // rust-works/jiraiya#639).
+    if document.has("status") {
+        let status = wanted.status.as_deref().unwrap_or_default();
         let existing = current.status.as_deref().unwrap_or_default();
         if !status.trim().eq_ignore_ascii_case(existing.trim()) {
+            let to = if status.trim().is_empty() {
+                "another status".to_string()
+            } else {
+                preview_str(status)
+            };
             plan.decline(format!(
                 "`status` is read-only here and stays {}; use `jira transition` (MCP: \
-                 `jira_transition`) to move the issue to {}",
+                 `jira_transition`) to move the issue to {to}",
                 preview_optional(existing),
-                preview_str(status)
             ));
         }
     }
 
-    if let Some(project) = wanted.project.as_deref().filter(|p| !p.trim().is_empty()) {
+    if document.has("project") {
+        let project = wanted.project.as_deref().unwrap_or_default();
         let existing = current.key.rsplit_once('-').map_or("", |(p, _)| p);
         if !project.trim().eq_ignore_ascii_case(existing) {
-            plan.decline(format!(
-                "`project` is read-only here; a write cannot move {} to project {}",
-                current.key,
-                preview_str(project)
-            ));
+            plan.decline(if project.trim().is_empty() {
+                format!(
+                    "`project` is read-only here; {} stays in project {}",
+                    current.key,
+                    preview_str(existing)
+                )
+            } else {
+                format!(
+                    "`project` is read-only here; a write cannot move {} to project {}",
+                    current.key,
+                    preview_str(project)
+                )
+            });
         }
     }
 
@@ -896,7 +912,7 @@ async fn plan_assignee(
 /// one is taken as absent, so a document cannot clear the reporter. A changed
 /// `reporter` name is never looked up: the reporter need not be a user who can
 /// be assigned the issue, so there is no search to scope it to, and the change
-/// is reported instead.
+/// is reported instead. So is an emptied name.
 ///
 /// Jira lets only a user with the Modify Reporter permission change the
 /// reporter, and its edit screen lists the field only then, so a change it
@@ -914,7 +930,7 @@ async fn plan_reporter(
     let wanted = &document.frontmatter;
     let name = wanted.reporter.as_deref().unwrap_or_default().trim();
     let existing = current.reporter.as_deref().unwrap_or_default();
-    let name_changed = !name.is_empty() && name != existing.trim();
+    let name_changed = document.has("reporter") && name != existing.trim();
     let id = wanted
         .reporter_account_id
         .as_deref()
@@ -959,6 +975,13 @@ async fn plan_reporter(
             preview_optional(existing_id),
             preview_str(id),
         );
+    } else if name_changed && name.is_empty() {
+        plan.decline(format!(
+            "an emptied `reporter` does not clear the reporter, which stays {}; where the \
+             project allows an issue without one, use `jira write --reporter \"\"` (MCP: \
+             `jira_write` with `reporter: \"\"`)",
+            preview_optional(existing)
+        ));
     } else if name_changed {
         plan.decline(format!(
             "`reporter` is not looked up by name, so the reporter stays {}; give the new \
@@ -1278,6 +1301,14 @@ async fn plan_custom_fields(
         if id == "description" {
             bail!("`{name}` is the description; edit the document body, not `custom_fields`");
         }
+        if editmeta
+            .fields
+            .get(&id)
+            .is_some_and(EditMetaField::is_adf_rich_text)
+            && says_what_is_held(&payload, current, &id, value.as_str())
+        {
+            continue;
+        }
         if plan.fields.contains_key(&id) {
             return Err(conflict(name, &id));
         }
@@ -1314,6 +1345,9 @@ async fn plan_custom_fields(
             );
         }
         plan.not_applied.extend(newly_warned(warned, &existing));
+        if says_what_is_held(&payload, current, &id, Some(&section.body)) {
+            continue;
+        }
         plan.set(
             &id,
             &section.name,
@@ -1342,6 +1376,41 @@ fn newly_warned(mut warned: Vec<String>, held: &[serde_json::Value]) -> Vec<Stri
     });
     warned.retain(|warning| !shown.contains(warning));
     warned
+}
+
+/// Whether `payload`, a value about to be sent for the rich-text field `id`,
+/// changes nothing of what `current` holds there, so that it is not sent
+/// (issue rust-works/jiraiya#639).
+///
+/// It changes nothing when it holds the same content, or, for a value written
+/// as the Markdown `written`, when it is what converting the held value, as a
+/// read renders it, gives: nothing of the edit then survived the conversion,
+/// and sending it could only lose what a read does not show. A raw ADF value
+/// says exactly what it holds, so only the first applies to it.
+fn says_what_is_held(
+    payload: &serde_json::Value,
+    current: &JiraIssue,
+    id: &str,
+    written: Option<&str>,
+) -> bool {
+    if !is_rich_text_value(payload) {
+        return false;
+    }
+    let held = current_values(current, id);
+    let held = held.first();
+    if !held.is_none_or(is_rich_text_value) {
+        return false;
+    }
+    if same_document(held, Some(payload)) {
+        return true;
+    }
+    let markdown = written.filter(|text| raw_adf_text(text).is_none());
+    markdown.is_some()
+        && held
+            .and_then(rich_text_markdown)
+            .and_then(|shown| warnings::discard(|| markdown_to_adf(&shown)).ok())
+            .and_then(|shown| serde_json::to_value(shown).ok())
+            .is_some_and(|shown| same_document(Some(&shown), Some(payload)))
 }
 
 /// The markdown a read gives for `value`, if it is rich text.
@@ -1858,6 +1927,234 @@ mod tests {
             &mut None,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn an_emptied_read_only_line_is_declined() {
+        // Issue rust-works/jiraiya#639.
+        let server = MockServer::start().await;
+        for (lines, warning) in [
+            (
+                "status: ''\n",
+                "`status` is read-only here and stays \"To Do\"; use `jira transition` (MCP: \
+                 `jira_transition`) to move the issue to another status",
+            ),
+            (
+                "status:\n",
+                "`status` is read-only here and stays \"To Do\"; use `jira transition` (MCP: \
+                 `jira_transition`) to move the issue to another status",
+            ),
+            (
+                "project:\n",
+                "`project` is read-only here; PROJ-1 stays in project \"PROJ\"",
+            ),
+            (
+                "reporter: ''\n",
+                "an emptied `reporter` does not clear the reporter, which stays \"Rita Example\"; \
+                 where the project allows an issue without one, use `jira write --reporter \"\"` \
+                 (MCP: `jira_write` with `reporter: \"\"`)",
+            ),
+            (
+                "reporter:\nreporter_account_id:\n",
+                "an emptied `reporter` does not clear the reporter, which stays \"Rita Example\"; \
+                 where the project allows an issue without one, use `jira write --reporter \"\"` \
+                 (MCP: `jira_write` with `reporter: \"\"`)",
+            ),
+        ] {
+            let doc = document(&format!("summary: Old summary\n{lines}"), "Body\n");
+            let plan = plan(&server, &doc).await.unwrap();
+            assert!(plan.fields.is_empty(), "{lines:?}: {:?}", plan.fields);
+            assert_eq!(plan.warnings, [warning], "{lines:?}");
+            assert_eq!(plan.not_applied, plan.warnings, "{lines:?}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_line_for_a_value_the_issue_lacks_asks_for_nothing() {
+        let server = MockServer::start().await;
+        let current = JiraIssue {
+            status: None,
+            reporter: None,
+            reporter_account_id: None,
+            ..issue()
+        };
+        let doc = document("summary: Old summary\nstatus:\nreporter: ''\n", "Body\n");
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &current,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[tokio::test]
+    async fn an_emptied_reporter_beside_a_changed_account_id_only_informs() {
+        let server = MockServer::start().await;
+        mount_reporter_editmeta(&server).await;
+        let doc = document(
+            &format!("summary: Old summary\nreporter:\nreporter_account_id: {BOB_ID}\n"),
+            "Body\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            plan.fields["reporter"],
+            serde_json::json!({"accountId": BOB_ID})
+        );
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(plan.not_applied.is_empty(), "{:?}", plan.not_applied);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_reporter_overrides_an_emptied_one() {
+        let server = MockServer::start().await;
+        let explicit = BTreeMap::from([(
+            "reporter".to_string(),
+            serde_json::json!({"accountId": ALICE_ID}),
+        )]);
+        let doc = document("summary: Old summary\nreporter:\n", "Body\n");
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &issue(),
+            &explicit,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.warnings, [overridden_warning("reporter")]);
+        assert_eq!(
+            plan.fields["reporter"],
+            serde_json::json!({"accountId": ALICE_ID})
+        );
+    }
+
+    /// [`issue`] whose rich-text field `Notes` holds `value`, or nothing.
+    fn issue_with_notes(value: Option<serde_json::Value>) -> JiraIssue {
+        let mut issue = issue();
+        issue.custom_fields.retain(|f| f.id != "customfield_3");
+        issue
+            .custom_fields
+            .extend(value.map(|value| custom("customfield_3", "Notes", value)));
+        issue
+    }
+
+    /// The `Notes` value sent when a document gives it, in `frontmatter` or in
+    /// `sections` after the body, to an issue holding `held`.
+    async fn notes_sent(
+        held: Option<serde_json::Value>,
+        frontmatter: &str,
+        sections: &str,
+    ) -> Option<serde_json::Value> {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document(
+            &format!("summary: Old summary\n{frontmatter}"),
+            &format!("Body\n{sections}"),
+        );
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &issue_with_notes(held),
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            plan.fields.keys().all(|id| id == "customfield_3"),
+            "{:?}",
+            plan.fields
+        );
+        assert_eq!(plan.changes.len(), plan.fields.len(), "{:?}", plan.changes);
+        plan.fields.get("customfield_3").cloned()
+    }
+
+    /// A body section giving `Notes` as `markdown`.
+    fn notes_section(markdown: &str) -> String {
+        format!("\n---\n<!-- field: Notes (customfield_3) -->\n\n{markdown}\n")
+    }
+
+    /// A `custom_fields:` entry giving `Notes` as `value`.
+    fn notes_entry(value: &serde_json::Value) -> String {
+        format!("custom_fields:\n  Notes: {value}\n")
+    }
+
+    /// Notes holding text and an untitled image.
+    const NOTES: &str = "Some notes\n\n![shot](https://example.com/a.png)";
+
+    /// [`NOTES`] with a title typed on the image, which conversion drops.
+    const TITLED: &str = "Some notes\n\n![shot](https://example.com/a.png \"Typed\")";
+
+    /// [`NOTES`] as Jira holds it.
+    fn notes_body() -> serde_json::Value {
+        serde_json::to_value(markdown_to_adf(NOTES).unwrap()).unwrap()
+    }
+
+    /// [`notes_body`] with an attribute that conversion to JFM and back does
+    /// not carry.
+    fn notes_jfm_does_not_carry() -> serde_json::Value {
+        let mut body = notes_body();
+        body["content"][0]["attrs"] = serde_json::json!({"futureAttr": true});
+        body
+    }
+
+    #[tokio::test]
+    async fn a_rich_text_value_that_changes_nothing_is_not_sent() {
+        // Issue rust-works/jiraiya#639. The text differs, so the value is
+        // converted, and gives what the field holds.
+        let held = || Some(notes_body());
+        assert_eq!(notes_sent(held(), "", &notes_section(TITLED)).await, None);
+        let entry = notes_entry(&serde_json::json!(TITLED));
+        assert_eq!(notes_sent(held(), &entry, "").await, None);
+        // A raw ADF value that spells the held one another way.
+        let mut raw = notes_body();
+        raw["content"][0]["attrs"] = serde_json::json!({"localId": ""});
+        assert_eq!(notes_sent(held(), &notes_entry(&raw), "").await, None);
+        // A real change is sent.
+        let sent = notes_sent(held(), "", &notes_section("Other notes")).await;
+        assert_eq!(sent, Some(adf("Other notes")));
+    }
+
+    #[tokio::test]
+    async fn a_value_giving_what_a_read_gives_is_not_sent_over_what_a_read_does_not_show() {
+        let held = || Some(notes_jfm_does_not_carry());
+        assert_eq!(notes_sent(held(), "", &notes_section(TITLED)).await, None);
+        let entry = notes_entry(&serde_json::json!(TITLED));
+        assert_eq!(notes_sent(held(), &entry, "").await, None);
+        // A raw ADF value says exactly what it holds, so it is sent, whether
+        // written as a mapping or as text.
+        for raw in [notes_body(), serde_json::json!(notes_body().to_string())] {
+            let sent = notes_sent(held(), &notes_entry(&raw), "").await;
+            assert!(
+                sent.as_ref()
+                    .is_some_and(|sent| same_document(Some(sent), Some(&notes_body()))),
+                "{raw}: {sent:?}"
+            );
+        }
+        let sent = notes_sent(held(), "", &notes_section("Other notes")).await;
+        assert_eq!(sent, Some(adf("Other notes")));
+    }
+
+    #[tokio::test]
+    async fn clearing_an_unset_rich_text_field_sends_nothing() {
+        for value in [serde_json::Value::Null, serde_json::json!("")] {
+            let entry = notes_entry(&value);
+            assert_eq!(notes_sent(None, &entry, "").await, None, "{value}");
+            assert_eq!(
+                notes_sent(Some(adf("Some notes")), &entry, "").await,
+                Some(serde_json::Value::Null),
+                "{value}"
+            );
+        }
+        assert_eq!(notes_sent(None, "", &notes_section("")).await, None);
     }
 
     #[tokio::test]
@@ -3536,12 +3833,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unchanged_or_emptied_reporter_is_not_a_change() {
+    async fn an_unchanged_reporter_or_emptied_reporter_id_is_not_a_change() {
         let server = MockServer::start().await;
         for lines in [
             format!("reporter: Rita Example\nreporter_account_id: {RITA_ID}\n"),
-            "reporter: ''\nreporter_account_id: ''\n".to_string(),
-            "reporter:\nreporter_account_id:\n".to_string(),
+            "reporter_account_id: ''\n".to_string(),
+            "reporter: Rita Example\nreporter_account_id:\n".to_string(),
             format!("reporter_account_id: '  {RITA_ID}  '\n"),
         ] {
             let doc = document(&format!("summary: Old summary\n{lines}"), "Body\n");

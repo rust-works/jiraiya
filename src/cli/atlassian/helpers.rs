@@ -3280,17 +3280,64 @@ mod tests {
                 }
             })
             .await;
+            // Only the caption was new, so the field is not sent (issue
+            // rust-works/jiraiya#639).
+            run.not_applied();
+            let message = run.result.unwrap_err().to_string();
+            assert!(message.contains("were not applied"), "{message}");
+            assert!(run.kept.unwrap().contains("Typed caption"));
+        }
+    }
+
+    #[tokio::test]
+    async fn jira_edit_leaves_a_value_with_only_a_dropped_addition_out_of_a_write() {
+        for entry in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            mount_notes(&server).await;
+            let run = drive_jira_edit(&server, &edit_issue(), |document| {
+                let document = replaced(document, &[("- old", "- new")]);
+                if entry {
+                    with_entry(&document, TITLED_NOTES)
+                } else {
+                    with_section(&document, "Notes", "customfield_1", TITLED_NOTES)
+                }
+            })
+            .await;
             let message = run.applied_in_part();
             assert!(
                 message.contains("\"Typed caption\" is dropped"),
                 "{message}"
             );
-            // The field is sent as it was: only the caption was new.
-            assert_eq!(
-                run.sent,
-                [serde_json::json!({"customfield_1": image_body()})]
-            );
-            assert!(run.kept.unwrap().contains("Typed caption"));
+            assert_eq!(run.sent, [serde_json::json!({"labels": ["new"]})]);
+        }
+    }
+
+    #[tokio::test]
+    async fn jira_edit_of_an_emptied_status_or_reporter_keeps_the_file() {
+        // Issue rust-works/jiraiya#639.
+        let issue = JiraIssue {
+            reporter: Some("Rita Example".to_string()),
+            ..edit_issue()
+        };
+        for (line, emptied) in [
+            ("status: To Do\n", "status:\n"),
+            ("reporter: Rita Example\n", "reporter: ''\n"),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            let run = drive_jira_edit(&server, &issue, |document| {
+                replaced(document, &[(line, emptied)])
+            })
+            .await;
+            run.not_applied();
+
+            let server = wiremock::MockServer::start().await;
+            let run = drive_jira_edit(&server, &issue, |document| {
+                replaced(document, &[(line, emptied), ("- old", "- new")])
+            })
+            .await;
+            let message = run.applied_in_part();
+            assert!(message.contains("stays"), "{message}");
+            assert_eq!(run.sent, [serde_json::json!({"labels": ["new"]})]);
         }
     }
 
