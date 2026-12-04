@@ -408,11 +408,11 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// or versions list takes one for each element; see [`named_list_value`].
 ///
 /// A decimal is refused where a field takes text or a name; see
-/// [`number_as_text`]. There a whole number stands for its digits, which a
-/// text field is sent as text. A number field takes either kind. A whole
-/// number or boolean that reads as something other than what was written
-/// (`0x10`, `+5`, `True`) arrives here as text; see
-/// [`keep_scalars_as_written`].
+/// [`number_as_text`]. There a whole number stands for its digits, and a text
+/// field, an option or a list of strings takes `true` and `false` as those
+/// words. A number field takes either kind of number. A whole number or
+/// boolean that reads as something other than what was written (`0x10`, `+5`,
+/// `True`) arrives here as text; see [`keep_scalars_as_written`].
 ///
 /// A value that [`clears`] the field (null, or text that is empty or only
 /// whitespace) sends `null` for an option, issue-link, number, date, version
@@ -504,11 +504,11 @@ fn scalar_to_api_value(
         ("date", _) => date_value(value, field),
         ("datetime", _) => datetime_value(value, field),
         ("version", _) => version_value(value, field, id),
-        // JIRA refuses a number for a text field (`Operation value must be a
-        // string`), so a whole number is sent as its digits.
+        // JIRA refuses a number or a boolean for a text field (`Operation value
+        // must be a string`), so each is sent as text.
         ("string", _) => match value {
-            serde_norway::Value::Number(number) => {
-                number_as_text(number, &field.name).map(serde_json::Value::String)
+            serde_norway::Value::Number(_) | serde_norway::Value::Bool(_) => {
+                yaml_as_string(value, &field.name).map(serde_json::Value::String)
             }
             _ => yaml_to_json(value),
         },
@@ -4121,6 +4121,13 @@ content:
             assert_eq!(
                 resolve_one(&meta, "Code name", parsed(yaml)),
                 Ok(serde_json::json!(sent))
+            );
+        }
+        // Issue #627: it refuses a boolean there too.
+        for word in ["true", "false"] {
+            assert_eq!(
+                resolve_one(&meta, "Code name", parsed(word)),
+                Ok(serde_json::json!(word))
             );
         }
         for value in [parsed("2.5"), text("2.5")] {
