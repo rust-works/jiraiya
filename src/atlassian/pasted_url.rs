@@ -368,6 +368,9 @@ pub fn decode_tiny_link(code: &str) -> Option<u64> {
 
 /// The space key in a Confluence URL: `/spaces/KEY`, `/display/KEY`, or
 /// `?spaceKey=KEY` or `?key=KEY` on an `.action` URL.
+///
+/// One with a comma is no space's key, and would be read as two where keys are
+/// listed with commas (rust-works/jiraiya#721).
 fn space_key(url: &Url) -> Result<String, Unfound> {
     let segments = segments(url);
     let action = segments
@@ -381,6 +384,7 @@ fn space_key(url: &Url) -> Result<String, Unfound> {
     from_path
         .or_else(|| query(url, "spaceKey"))
         .or_else(|| action.then(|| query(url, "key")).flatten())
+        .filter(|key| !key.contains(','))
         .ok_or(Unfound::NONE)
 }
 
