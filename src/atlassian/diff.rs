@@ -14,8 +14,7 @@
 //! puts in the body of a stored version.
 //!
 //! A block's text is that of its text nodes and what its status, date, emoji,
-//! mention and smart link nodes show, which they keep in attributes
-//! ([`shown_text`]).
+//! mention and smart link nodes show, which they keep in attributes.
 //!
 //! Node identity uses a three-tier matcher:
 //!
