@@ -5,7 +5,7 @@
 //! `src/cli/atlassian/confluence/`, so the MCP surface and the CLI share a
 //! single implementation.
 
-use super::truncate::{build_truncated_result, whole_document_result};
+use super::truncate::{build_record_result, build_truncated_result, whole_document_result};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -2791,7 +2791,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceCreateToolParams>,
     ) -> Result<CallToolResult, McpError> {
         let text = run_create_tool(&params).await.map_err(tool_error)?;
-        Ok(build_truncated_result(text))
+        Ok(change_result(params.create.dry_run, text))
     }
 
     /// Tool: update a Confluence page's body (and optionally title).
@@ -2874,7 +2874,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(text))
+        Ok(change_result(params.dry_run, text))
     }
 
     /// Tool: delete a Confluence page. Destructive — requires `confirm: true`.
@@ -2905,7 +2905,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceDeleteParams>,
     ) -> Result<CallToolResult, McpError> {
         let text = run_confluence_delete(&params).await.map_err(tool_error)?;
-        Ok(build_truncated_result(text))
+        Ok(change_result(params.dry_run, text))
     }
 
     /// Tool: publish a Confluence draft.
@@ -2949,7 +2949,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(text))
+        Ok(change_result(params.dry_run, text))
     }
 
     /// Tool: restore a Confluence page from the trash, or an earlier version.
@@ -3003,7 +3003,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(text))
+        Ok(change_result(params.dry_run, text))
     }
 
     /// Tool: move/reparent a Confluence page or folder.
@@ -5576,6 +5576,24 @@ pub(super) async fn restore_text(
         "{}Restored version {version}{title} of {content_type} {id} as version {made}.",
         warning_lines(&warnings)
     ))
+}
+
+/// The answer of a tool that creates, writes, deletes, publishes or restores a
+/// page or blog post. A dry run's preview is capped as any answer is. Otherwise
+/// `text` is plain: `warning:` lines, then what was done (a new ID, `Updated
+/// …`), which the cap never cuts, so a long list of warnings does not cost the
+/// record of the write (rust-works/jiraiya#568).
+pub(super) fn change_result(dry_run: bool, text: String) -> CallToolResult {
+    if dry_run {
+        return build_truncated_result(text);
+    }
+    let warnings: usize = text
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with("warning: "))
+        .map(str::len)
+        .sum();
+    let end = text.len();
+    build_record_result(text, warnings..end)
 }
 
 /// `warning:` lines for `warnings`, to start a plain-text result. A YAML result
@@ -16999,5 +17017,21 @@ mod tests {
                 "{request}: {adf}"
             );
         }
+    }
+
+    #[test]
+    fn a_page_change_keeps_what_it_did_under_a_small_cap() {
+        // rust-works/jiraiya#568.
+        use crate::mcp::truncate::capping::{cap_responses_at, cut_answer};
+        let _cap = cap_responses_at(1);
+        let text = "warning: a\nwarning: b\nUpdated 1\nTitle: warning: c".to_string();
+
+        let done = change_result(false, text.clone());
+        assert_eq!(
+            cut_answer(&done),
+            "\n\n[output truncated]\nUpdated 1\nTitle: warning: c"
+        );
+        let preview = change_result(true, text);
+        assert_eq!(cut_answer(&preview), "w\n\n[output truncated]");
     }
 }

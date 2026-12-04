@@ -8,14 +8,14 @@
 
 use anyhow::{anyhow, Context, Result};
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock as Content},
-    schemars, tool, tool_router, ErrorData as McpError,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
+    ErrorData as McpError,
 };
 use serde::{Deserialize, Serialize};
 
 use super::error::tool_error;
 use super::server::JiraiyaServer;
+use super::truncate::{build_truncated_result, confirmation_result};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_filter_share::{FilterSharePermission, FilterShareSpec, ShareScope};
 use crate::cli::atlassian::helpers::create_client;
@@ -358,7 +358,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: share a filter.
@@ -389,7 +389,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(confirmation_result(yaml))
     }
 
     /// Tool: remove one of a filter's share permissions.
@@ -423,7 +423,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(confirmation_result(yaml))
     }
 
     /// Tool: read or set the default share scope.
@@ -450,7 +450,10 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(match params.scope {
+            Some(_) => confirmation_result(yaml),
+            None => build_truncated_result(yaml),
+        })
     }
 }
 
@@ -1009,5 +1012,80 @@ mod tests {
             yaml.starts_with("status: ok\neditable_by: project PROJ, role Developers\nremoved:\n"),
             "{yaml}"
         );
+    }
+
+    // ── max_response_bytes (rust-works/jiraiya#568) ──
+
+    use crate::mcp::truncate::capping::{cap_responses_at, cut_answer, texts};
+
+    #[tokio::test]
+    async fn share_reads_are_capped_but_share_writes_are_kept_whole() {
+        let server = MockServer::start().await;
+        mount_list(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter/10000/permission"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!([project_share_json(7)])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/filter/10000/permission/7"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        for verb in ["GET", "PUT"] {
+            Mock::given(method(verb))
+                .and(path("/rest/api/3/filter/defaultShareScope"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"scope": "PRIVATE"})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let (_guard, _home) = handler_env(&server);
+        let _cap = cap_responses_at(1);
+        let tools = JiraiyaServer::new();
+
+        let listed = tools
+            .jira_filter_share_list(Parameters(
+                serde_json::from_value(serde_json::json!({"filter_id": "10000"})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert!(cut_answer(&listed).ends_with("[output truncated]"));
+
+        let added = tools
+            .jira_filter_share_add(Parameters(add_params(
+                serde_json::json!({"filter_id": "10000", "authenticated": true}),
+            )))
+            .await
+            .unwrap();
+        let added = texts(&added);
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(added[0].contains("project_key: PROJ"), "{added:?}");
+
+        let removed = tools
+            .jira_filter_share_remove(Parameters(remove_params("7", true)))
+            .await
+            .unwrap();
+        let removed = texts(&removed);
+        assert_eq!(removed.len(), 1, "{removed:?}");
+        assert!(removed[0].starts_with("status: ok\n"), "{removed:?}");
+
+        let read = tools
+            .jira_filter_share_default(Parameters(FilterShareDefaultParams { scope: None }))
+            .await
+            .unwrap();
+        assert_eq!(cut_answer(&read), "s\n\n[output truncated]");
+        let set = tools
+            .jira_filter_share_default(Parameters(FilterShareDefaultParams {
+                scope: Some(ShareScope::Private),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(texts(&set), ["scope: PRIVATE\n"]);
     }
 }

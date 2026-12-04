@@ -20,9 +20,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock as Content},
-    schemars, tool, tool_router, ErrorData as McpError,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
+    ErrorData as McpError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +29,7 @@ use super::cancel::{tool_error_or_cancelled, TaskCall};
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
+use super::truncate::{build_record_result, build_truncated_result};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
     check_move_parent, delete_request_body, derive_edit_actions, describe_delete, describe_keys,
@@ -90,13 +90,15 @@ struct SubmittedReport {
     subtask_count: Option<usize>,
     /// The task ID, for `jira_bulk_status`.
     task_id: String,
-    /// The finished task, when `wait` was set and it finished.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    progress: Option<BulkTaskProgress>,
     /// Why the task did not succeed on every issue, or why waiting for it
     /// failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<String>,
+    /// The finished task, when `wait` was set and it finished. Last, so that
+    /// the response cap, which cuts a submit's answer only from the task's
+    /// `failed_issues` on, keeps the rest of the report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<BulkTaskProgress>,
 }
 
 /// Previews (for `dry_run`) or submits `body`, waiting for the task when asked.
@@ -158,8 +160,8 @@ async fn submit_yaml(
         issue_count,
         subtask_count,
         task_id: task.task_id,
-        progress,
         failure,
+        progress,
     };
     serde_norway::to_string(&report).context("Failed to serialize the bulk result as YAML")
 }
@@ -717,8 +719,36 @@ pub(crate) async fn bulk_status_yaml(client: &AtlassianClient, task_id: &str) ->
     serde_norway::to_string(&progress).context("Failed to serialize the task as YAML")
 }
 
+/// The answer of a read.
 fn ok_text(text: String) -> Result<CallToolResult, McpError> {
-    Ok(CallToolResult::success(vec![Content::text(text)]))
+    Ok(build_truncated_result(text))
+}
+
+/// The answer of a bulk write: a dry run's preview, capped as any answer is,
+/// or the report of the submitted task, of which the cap cuts only the
+/// reasons issues failed (`progress.failed_issues`). The rest says what was
+/// submitted and which issues it changed, and stays small: Jira takes at most
+/// 1,000 issues a task.
+fn submitted_result(dry_run: bool, yaml: String) -> Result<CallToolResult, McpError> {
+    if dry_run {
+        return ok_text(yaml);
+    }
+    let record = record_end(&yaml);
+    Ok(build_record_result(yaml, 0..record))
+}
+
+/// Where the record of a [`SubmittedReport`] in YAML ends: at the
+/// `failed_issues` key of its `progress`, if it has one. Only that key is
+/// indented two spaces under the report's own `progress`.
+fn record_end(report: &str) -> usize {
+    report
+        .find("\nprogress:\n")
+        .and_then(|progress| {
+            report[progress..]
+                .find("\n  failed_issues:\n")
+                .map(|failed| progress + failed + 1)
+        })
+        .unwrap_or(report.len())
 }
 
 // ── tool router ────────────────────────────────────────────────────────────
@@ -764,7 +794,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        ok_text(yaml)
+        submitted_result(params.dry_run, yaml)
     }
 
     /// Tool: transition many issues at once.
@@ -796,7 +826,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        ok_text(yaml)
+        submitted_result(params.dry_run, yaml)
     }
 
     /// Tool: list the transitions a set of issues can take in bulk.
@@ -863,7 +893,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        ok_text(yaml)
+        submitted_result(params.dry_run, yaml)
     }
 
     /// Tool: list the fields a set of issues can be bulk edited in.
@@ -931,7 +961,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        ok_text(yaml)
+        submitted_result(params.dry_run, yaml)
     }
 
     /// Tool: watch many issues at once.
@@ -967,7 +997,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        ok_text(yaml)
+        submitted_result(params.dry_run, yaml)
     }
 
     /// Tool: stop watching many issues at once.
@@ -1003,7 +1033,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error_or_cancelled)?;
-        ok_text(yaml)
+        submitted_result(params.dry_run, yaml)
     }
 
     /// Tool: show a bulk task's progress or result.
@@ -1012,9 +1042,9 @@ impl JiraiyaServer {
                        `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, \
                        `jira_bulk_watch` or `jira_bulk_unwatch`): YAML {task_id, status \
                        (ENQUEUED, RUNNING, COMPLETE, FAILED, CANCELLED, ...), \
-                       progress_percent, total_issue_count, processed_issue_ids, \
-                       failed_issues, invalid_or_inaccessible_issue_count, created, started, \
-                       updated}. For a `jira_bulk_delete` task, `total_issue_count` is Jira's \
+                       progress_percent, total_issue_count, \
+                       invalid_or_inaccessible_issue_count, created, started, updated, \
+                       processed_issue_ids, failed_issues}. For a `jira_bulk_delete` task, `total_issue_count` is Jira's \
                        count of the selected issues only: it leaves out the sub-tasks deleted \
                        with them, which that call's `issue_count` includes. Mirrors `jiraiya \
                        jira bulk status`.",
@@ -2071,8 +2101,8 @@ mod tests {
                status: COMPLETE\n  \
                progress_percent: 100\n  \
                total_issue_count: 2\n  \
-               processed_issue_ids: []\n  \
-               invalid_or_inaccessible_issue_count: 0\n"
+               invalid_or_inaccessible_issue_count: 0\n  \
+               processed_issue_ids: []\n"
         );
     }
 
@@ -2429,5 +2459,105 @@ mod tests {
             .jira_bulk_unwatch(Parameters(watch_params(true, false)))
             .await
             .unwrap();
+    }
+
+    // ── max_response_bytes (rust-works/jiraiya#568) ──
+
+    use crate::mcp::truncate::capping::{cap_responses_at, cut_answer, texts};
+
+    /// A site whose watch task 77 changed issues 1 and 2 and failed on 3.
+    /// Credentials point at it while the guard lives.
+    async fn watched_site() -> (
+        MockServer,
+        crate::atlassian::auth::test_util::EnvGuard,
+        tempfile::TempDir,
+    ) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/watch"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/queue/77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "taskId": "77", "status": "COMPLETE", "progressPercent": 100,
+                "totalIssueCount": 3, "processedAccessibleIssues": [1, 2],
+                "failedAccessibleIssues": {"3": ["No permission"]},
+                "invalidOrInaccessibleIssueCount": 0,
+            })))
+            .mount(&server)
+            .await;
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let home = guard.set_credentials(&server.uri());
+        (server, guard, home)
+    }
+
+    #[tokio::test]
+    async fn a_submit_under_a_small_cap_keeps_the_task_and_what_it_changed() {
+        let (_server, _guard, _home) = watched_site().await;
+        let _cap = cap_responses_at(1);
+        let result = JiraiyaServer::new()
+            .jira_bulk_watch(Parameters(watch_params(false, true)))
+            .await
+            .unwrap();
+        assert_eq!(
+            cut_answer(&result),
+            "operation: watch\n\
+             issue_count: 2\n\
+             task_id: '77'\n\
+             failure: Bulk task 77 completed, but failed on 1 issue and skipped 0 issues that \
+             were invalid or inaccessible\n\
+             progress:\n  \
+             task_id: '77'\n  \
+             status: COMPLETE\n  \
+             progress_percent: 100\n  \
+             total_issue_count: 3\n  \
+             invalid_or_inaccessible_issue_count: 0\n  \
+             processed_issue_ids:\n  \
+             - 1\n  \
+             - 2\n\
+             \n\n[output truncated]"
+        );
+
+        // Without a task to wait for, the whole answer is the record.
+        let result = JiraiyaServer::new()
+            .jira_bulk_watch(Parameters(watch_params(false, false)))
+            .await
+            .unwrap();
+        assert_eq!(
+            texts(&result),
+            ["operation: watch\nissue_count: 2\ntask_id: '77'\n"]
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_and_dry_runs_are_capped() {
+        let (_server, _guard, _home) = watched_site().await;
+        let _cap = cap_responses_at(1);
+        let tools = JiraiyaServer::new();
+        let status = tools
+            .jira_bulk_status(Parameters(BulkStatusParams {
+                task_id: "77".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cut_answer(&status), "t\n\n[output truncated]");
+        let preview = tools
+            .jira_bulk_watch(Parameters(watch_params(true, false)))
+            .await
+            .unwrap();
+        assert_eq!(cut_answer(&preview), "d\n\n[output truncated]");
+    }
+
+    #[test]
+    fn the_record_of_a_report_ends_where_its_failed_issues_start() {
+        let record = "task_id: '77'\nprogress:\n  processed_issue_ids: []\n";
+        let report = format!("{record}  failed_issues:\n    '3':\n    - No permission\n");
+        assert_eq!(record_end(&report), record.len());
+        assert_eq!(record_end(record), record.len());
+        assert_eq!(record_end("task_id: '77'\n"), "task_id: '77'\n".len());
     }
 }

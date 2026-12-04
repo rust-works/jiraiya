@@ -214,12 +214,6 @@ pub struct BulkTaskProgress {
     /// the selected issues only: Jira leaves out the sub-tasks it deletes
     /// with them (rust-works/jiraiya#325).
     pub total_issue_count: u64,
-    /// IDs of the issues the operation succeeded on (that the user can view).
-    pub processed_issue_ids: Vec<u64>,
-    /// Issue ID to the reasons the operation failed on it (for issues the
-    /// user can view).
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub failed_issues: BTreeMap<String, Vec<String>>,
     /// Issues that were invalid or that the user cannot view.
     pub invalid_or_inaccessible_issue_count: u64,
     /// When the task was submitted, RFC 3339.
@@ -231,6 +225,13 @@ pub struct BulkTaskProgress {
     /// When the progress was last updated, RFC 3339.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated: Option<String>,
+    /// IDs of the issues the operation succeeded on (that the user can view).
+    pub processed_issue_ids: Vec<u64>,
+    /// Issue ID to the reasons the operation failed on it (for issues the
+    /// user can view). Keep it last: it is the unbounded part, and the MCP
+    /// response cap cuts the end of an answer.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed_issues: BTreeMap<String, Vec<String>>,
 }
 
 impl BulkTaskProgress {
