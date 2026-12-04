@@ -67,13 +67,12 @@ impl DelimiterRun {
     }
 }
 
-/// Notes the delimiter runs of the `len` tildes at byte `start` of `text`,
-/// ahead of node `node_index`.
+/// Notes the delimiter runs of the `len` tildes, two or four, at byte `start`
+/// of `text`, ahead of node `node_index`.
 ///
 /// Two tildes are a run.  Four are the run that closes one strikethrough and
 /// the run that opens the next, unless there is a space or nothing on either
-/// side of them, where they are text.  Any other number is text, as three or
-/// more are in GFM; so is one, which GFM would strike with.
+/// side of them, where they are text.
 pub(super) fn push_tilde_runs(
     text: &str,
     start: usize,
@@ -82,20 +81,18 @@ pub(super) fn push_tilde_runs(
     delims: &mut Vec<DelimiterRun>,
     bounds: &mut SyntaxBounds,
 ) {
-    let parts: &[(usize, usize, (bool, bool))] = match len {
-        2 => &[(0, 2, (true, true))],
-        4 => {
-            // What is beside the four.  An escape before them is not a space.
-            let (before, after) = flanks(text, start, start + 4, b'~', bounds);
-            if tildes_can_part(before, after) {
-                &[(0, 2, (false, true)), (2, 2, (true, false))]
-            } else {
-                // One run which neither opens nor closes, noted so that a
-                // warning can be given for it.
-                &[(0, 4, (false, false))]
-            }
+    let parts: &[(usize, usize, (bool, bool))] = if len == 2 {
+        &[(0, 2, (true, true))]
+    } else {
+        // What is beside the four.  An escape before them is not a space.
+        let (before, after) = flanks(text, start, start + 4, b'~', bounds);
+        if tildes_can_part(before, after) {
+            &[(0, 2, (false, true)), (2, 2, (true, false))]
+        } else {
+            // One run which neither opens nor closes, noted so that a warning
+            // can be given for it.
+            &[(0, 4, (false, false))]
         }
-        _ => &[],
     };
     for &(from, len, roles) in parts {
         let (start, end) = (start + from, start + from + len);

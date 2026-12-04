@@ -2571,7 +2571,10 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 plain_start = run_end;
             }
             '~' => {
-                // Likewise strikethrough, whose runs are two tildes.
+                // Likewise strikethrough, whose runs are two tildes, or four
+                // where two of those touch.  Any other number is text, as
+                // three or more are in GFM; so is one, which GFM would strike
+                // with.
                 let run_end = i + text[i..].bytes().take_while(|&b| b == b'~').count();
                 if matches!(run_end - i, 2 | 4) {
                     flush_plain(text, plain_start, i, &mut nodes);
@@ -2926,19 +2929,14 @@ fn takes_mark(node: &AdfNode, mark: &AdfMark) -> bool {
     takes
 }
 
-/// Prepends a mark before existing marks to preserve outside-in ordering,
-/// unless the node cannot carry it ([`takes_mark`]).
+/// Prepends a mark, which the node does not have yet, before its marks to
+/// preserve outside-in ordering, unless the node cannot carry it
+/// ([`takes_mark`]).
 fn prepend_mark(node: &mut AdfNode, mark: AdfMark) {
     if !takes_mark(node, &mark) {
         return;
     }
     if let Some(ref mut marks) = node.marks {
-        // A run carries a mark once: `_*a*_` is emphasised, not doubly so.
-        // ADF does not repeat a mark, and two `em` marks were written back as
-        // `**a**`, which is bold.
-        if marks.iter().any(|m| m.mark_type == mark.mark_type) {
-            return;
-        }
         marks.insert(0, mark);
     } else {
         node.marks = Some(vec![mark]);
