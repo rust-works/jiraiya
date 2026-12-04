@@ -614,14 +614,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_is_got_for_a_dry_run_reading_nothing_only_to_check_urls() {
-        let unasked = || -> Result<()> { panic!("no URL to check") };
-        check_unread_pasted_urls(unasked).unwrap();
-        with_pasted_urls(Vec::new(), async { check_unread_pasted_urls(unasked) })
+        let asked = std::cell::Cell::new(0);
+        let load = || -> Result<()> {
+            asked.set(asked.get() + 1);
+            Ok(())
+        };
+        check_unread_pasted_urls(load).unwrap();
+        with_pasted_urls(Vec::new(), async { check_unread_pasted_urls(load) })
             .await
             .unwrap();
+        assert_eq!(asked.get(), 0);
         let urls = vec![url("https://other.atlassian.net/browse/PROJ-1")];
         with_pasted_urls(urls, async {
-            check_unread_pasted_urls(|| Ok(())).unwrap();
+            check_unread_pasted_urls(load).unwrap();
+            assert_eq!(asked.get(), 1);
             check_unread_pasted_urls(|| -> Result<()> { bail!("no credentials") }).unwrap();
             let refused = check_unread_pasted_urls(|| check_pasted_urls(SITE)).unwrap_err();
             assert!(refused.to_string().contains("nothing was sent"));

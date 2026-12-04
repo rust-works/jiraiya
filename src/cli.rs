@@ -1138,10 +1138,9 @@ mod tests {
             &["jira", "user", "assignable", "--project", project],
         ] {
             let argv = std::iter::once("jiraiya").chain(args.iter().copied());
-            let Err(error) = Cli::try_parse_from(argv) else {
-                panic!("{args:?} was taken");
-            };
-            let error = error.to_string();
+            // Empty when the arguments were taken.
+            let error = Cli::try_parse_from(argv).err();
+            let error = error.map(|e| e.to_string()).unwrap_or_default();
             assert!(error.contains("cannot tell where"), "{args:?}: {error}");
         }
         crate::cli::atlassian::pasted_url::take_parsed_urls();
