@@ -3654,8 +3654,7 @@ impl ConfluenceApi {
     /// request, the move to the trash, so its failure says the item was left
     /// in the trash, and names the `parent` the plan read (see
     /// [`former_parent_note`]). A cancelled call ([`interrupt::requested`])
-    /// sends no purge or discard, and fails with [`Cancelled`] (see
-    /// [`ensure_removal_not_stopped`]).
+    /// sends no purge or discard, and fails with [`Cancelled`].
     pub async fn send_removal(
         &self,
         content_type: ConfluenceContentType,
