@@ -85,7 +85,13 @@ impl LoginCommand {
             auth::profile_selected(),
             &SystemEnv,
         )?;
-        save_login_to(&path, profile.as_deref(), &instance_url, credentials)
+        save_login_to(
+            &path,
+            profile.as_deref(),
+            &instance_url,
+            credentials,
+            &mut io::stderr(),
+        )
     }
 }
 
@@ -136,18 +142,20 @@ fn check_login_sources(
     Ok(())
 }
 
-/// Validates and saves credentials through the same path used by interactive login.
+/// Validates and saves credentials through the same path used by interactive
+/// login. A note of an OAuth login they replaced goes to `err`.
 fn save_login_to(
     settings_path: &std::path::Path,
     profile: Option<&str>,
     instance_url: &str,
     auth: AtlassianAuth,
+    err: &mut dyn Write,
 ) -> Result<()> {
     let credentials = AtlassianCredentials {
         instance_url: auth::check_instance_url_to_save(settings_path, profile, instance_url)?,
         auth,
     };
-    auth::save_credentials_to(settings_path, profile, &credentials)?;
+    let replaced = auth::save_credentials_to(settings_path, profile, &credentials)?;
     safe_println!(
         "\nCredentials saved to ~/.jiraiya/settings.json{}",
         profile_suffix(profile)
@@ -156,6 +164,9 @@ fn save_login_to(
     safe_println!("  Authentication: {:?}", credentials.auth.mode());
     if let AtlassianAuth::Basic { email, .. } = &credentials.auth {
         safe_println!("  Email: {email}");
+    }
+    if replaced {
+        report_replaced_login(Replacement::OtherCredential, err)?;
     }
     println!("\nRun `jiraiya auth status` to verify.");
     Ok(())
@@ -234,10 +245,11 @@ const REVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// removed either way.
 ///
 /// The refresh token is the one revoked (the access token only lives an
-/// hour). Atlassian does not document the revocation endpoint, so a refusal
-/// only means the login has to be removed in the account's app settings. The
-/// same is said when a token the logout removes cannot be read here: from a
-/// file that does not load, or through a `_FILE`, `_COMMAND` or `_ENV` form.
+/// hour). Atlassian's 3LO guide does not describe revocation by an app, so a
+/// refusal only means the login has to be removed in the account's app
+/// settings. The same is said when a token the logout removes cannot be read
+/// here: from a file that does not load, or through a `_FILE`, `_COMMAND` or
+/// `_ENV` form.
 async fn revoke_login(
     settings_path: &std::path::Path,
     profile: Option<&str>,
@@ -344,6 +356,41 @@ fn report_revocation(revoked: std::result::Result<(), String>, err: &mut (dyn Wr
             terminal::line(&reason)
         ),
     };
+}
+
+/// What was saved over an OAuth login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Replacement {
+    /// Another OAuth login, by `jiraiya login`.
+    OAuthLogin,
+    /// An API token or a PAT, by `auth login`.
+    OtherCredential,
+}
+
+/// Says that the OAuth login just replaced in `settings.json` is still good at
+/// Atlassian, and how the user can end it.
+///
+/// Nothing is revoked here. Atlassian keeps one grant per app and account and
+/// does not say what revoking a token does to it, so revoking the old token
+/// might end the new login, or others the user did not ask to end
+/// (rust-works/jiraiya#611). The remedy has the same reach, which the note
+/// says.
+pub(super) fn report_replaced_login(
+    replacement: Replacement,
+    err: &mut dyn Write,
+) -> io::Result<()> {
+    let consequence = match replacement {
+        Replacement::OAuthLogin => "if the new login is one of them, run `jiraiya login` again",
+        Replacement::OtherCredential => "the credentials just saved do not depend on it",
+    };
+    safe_writeln!(
+        err,
+        "Note: the OAuth login that was replaced has not been revoked at Atlassian, so a copy of \
+         its tokens (in an old backup, say) can be used until they expire. To end them, remove the \
+         app's access at https://id.atlassian.com/manage-profile/apps, signed in to that login's \
+         account. This ends every login that account made with that app, in other profiles and on \
+         other machines too; {consequence}."
+    )
 }
 
 /// Removes Atlassian credential keys from an explicit settings-file path and
@@ -561,7 +608,14 @@ mod tests {
     #[test]
     fn run_login_rejects_empty_instance_url() {
         let (_dir, path) = temp_settings();
-        let err = save_login_to(&path, None, "", basic_auth("me@test.com", "tok")).unwrap_err();
+        let err = save_login_to(
+            &path,
+            None,
+            "",
+            basic_auth("me@test.com", "tok"),
+            &mut io::sink(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("Instance URL"));
     }
 
@@ -579,9 +633,15 @@ mod tests {
             ),
             ("http://example.atlassian.net", "unencrypted"),
         ] {
-            let err = save_login_to(&path, None, url, basic_auth("me@test.com", "tok"))
-                .unwrap_err()
-                .to_string();
+            let err = save_login_to(
+                &path,
+                None,
+                url,
+                basic_auth("me@test.com", "tok"),
+                &mut io::sink(),
+            )
+            .unwrap_err()
+            .to_string();
             assert!(err.contains(expected), "{url}: {err}");
         }
         assert!(!path.exists());
@@ -595,6 +655,7 @@ mod tests {
             None,
             "https://org.atlassian.net/",
             basic_auth("me@test.com", "tok"),
+            &mut io::sink(),
         )
         .unwrap();
         let val: serde_json::Value =
@@ -613,6 +674,7 @@ mod tests {
             None,
             "https://org.atlassian.net",
             basic_auth("", "tok"),
+            &mut io::sink(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("ATLASSIAN_EMAIL"));
@@ -626,6 +688,7 @@ mod tests {
             None,
             "https://org.atlassian.net",
             basic_auth("me@test.com", ""),
+            &mut io::sink(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("token"));
@@ -640,6 +703,7 @@ mod tests {
             None,
             "https://org.atlassian.net",
             basic_auth("me@test.com", "tok-1"),
+            &mut io::sink(),
         )
         .unwrap();
 
@@ -662,6 +726,7 @@ mod tests {
             Some("work"),
             "https://work.atlassian.net",
             basic_auth("me@work.com", "tok-w"),
+            &mut io::sink(),
         )
         .unwrap();
 
@@ -672,6 +737,77 @@ mod tests {
             "me@work.com"
         );
         assert!(val["env"].get("ATLASSIAN_EMAIL").is_none());
+    }
+
+    /// What `auth login` notes about an OAuth login when it saves over
+    /// `settings` in the `env` map `profile` selects.
+    fn note_of_saving_over(settings: &str, profile: Option<&str>) -> String {
+        let (dir, path) = temp_settings();
+        std::fs::create_dir_all(dir.path().join(".jiraiya")).unwrap();
+        std::fs::write(&path, settings).unwrap();
+        let mut err = Vec::new();
+        save_login_to(
+            &path,
+            profile,
+            "https://org.atlassian.net",
+            basic_auth("me@test.com", "new-api-token"),
+            &mut err,
+        )
+        .unwrap();
+        String::from_utf8(err).unwrap()
+    }
+
+    #[test]
+    fn run_login_over_an_oauth_login_says_it_was_not_revoked() {
+        for (settings, profile) in [
+            (
+                r#"{"env": {"ATLASSIAN_OAUTH_ACCESS_TOKEN": "old-access",
+                            "ATLASSIAN_OAUTH_REFRESH_TOKEN": "old-refresh",
+                            "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1"}}"#,
+                None,
+            ),
+            (
+                r#"{"profiles": {"work": {"env": {"ATLASSIAN_OAUTH_ACCESS_TOKEN": "old-access"}}}}"#,
+                Some("work"),
+            ),
+            (
+                r#"{"env": {"ATLASSIAN_OAUTH_REFRESH_TOKEN_FILE": "/does/not/exist"}}"#,
+                None,
+            ),
+        ] {
+            let note = note_of_saving_over(settings, profile);
+            for expected in [
+                "has not been revoked at Atlassian",
+                "https://id.atlassian.com/manage-profile/apps",
+                "every login that account made with that app",
+                "the credentials just saved do not depend on it",
+            ] {
+                assert!(note.contains(expected), "{settings}: {note}");
+            }
+            assert!(!note.contains("jiraiya login"), "{note}");
+            assert!(!note.contains("old-"), "{note}");
+        }
+    }
+
+    #[test]
+    fn run_login_says_nothing_of_revocation_without_an_oauth_login_to_replace() {
+        for (settings, profile) in [
+            ("{}", None),
+            (r#"{"env": {"ATLASSIAN_API_TOKEN": "old"}}"#, None),
+            (
+                r#"{"env": {"ATLASSIAN_OAUTH_REFRESH_TOKEN": "",
+                            "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1"}}"#,
+                None,
+            ),
+            // The login of another map stays where it is.
+            (
+                r#"{"env": {"ATLASSIAN_OAUTH_REFRESH_TOKEN": "base"},
+                    "profiles": {"work": {"env": {}}}}"#,
+                Some("work"),
+            ),
+        ] {
+            assert_eq!(note_of_saving_over(settings, profile), "", "{settings}");
+        }
     }
 
     // ── run_logout ─────────────────────────────────────────────────
@@ -887,6 +1023,7 @@ mod tests {
             AtlassianAuth::Bearer {
                 token: "pat".into(),
             },
+            &mut io::sink(),
         )
         .unwrap();
         let saved: serde_json::Value =
@@ -897,7 +1034,8 @@ mod tests {
             &path,
             None,
             "https://self.example",
-            AtlassianAuth::Bearer { token: " ".into() }
+            AtlassianAuth::Bearer { token: " ".into() },
+            &mut io::sink()
         )
         .is_err());
     }

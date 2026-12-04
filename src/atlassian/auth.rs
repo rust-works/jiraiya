@@ -1210,6 +1210,7 @@ pub fn save_credentials(credentials: &AtlassianCredentials) -> Result<()> {
         active_profile_from(&SystemEnv).as_deref(),
         credentials,
     )
+    .map(drop)
 }
 
 /// [`save_credentials`], writing to an explicit settings-file path and env
@@ -1217,11 +1218,14 @@ pub fn save_credentials(credentials: &AtlassianCredentials) -> Result<()> {
 ///
 /// Tests inject a tempdir path and an explicit profile instead of mutating
 /// `HOME` / `JIRAIYA_PROFILE` (issue #1030).
+///
+/// Returns `true` if the credentials replaced an OAuth login in that map, which
+/// this does not revoke at Atlassian.
 pub(crate) fn save_credentials_to(
     settings_path: &std::path::Path,
     profile: Option<&str>,
     credentials: &AtlassianCredentials,
-) -> Result<()> {
+) -> Result<bool> {
     credentials.auth.validate()?;
     if credentials.instance_url.trim().is_empty() {
         anyhow::bail!("Instance URL is required");
@@ -1249,7 +1253,7 @@ pub(crate) fn save_credentials_to(
             anyhow::bail!("an OAuth login is saved by `jiraiya login`, not by `auth login`")
         }
     };
-    Settings::replace_env_vars_in(settings_path, profile, &vars, &remove)
+    oauth_store::replace_login(settings_path, profile, &vars, &remove)
 }
 
 /// The keys of an OAuth login's tokens and site, which a Basic or PAT login

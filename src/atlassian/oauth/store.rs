@@ -9,6 +9,7 @@
 //! refresh token, so one it could not write back would be spent for nothing.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use anyhow::Result;
 
@@ -135,6 +136,32 @@ pub(crate) fn sets_a_token_untyped(text: &str, profile: Option<&str>) -> bool {
     [ACCESS_TOKEN_VAR, REFRESH_TOKEN_VAR]
         .into_iter()
         .any(|name| !secret_vars_set(&Layer(&keys), name).is_empty())
+}
+
+/// Whether the `env` map `profile` selects sets an OAuth token, as the plain
+/// variable or its `_FILE`, `_COMMAND` or `_ENV` form. No token is resolved.
+fn sets_a_token(settings: &Settings, profile: Option<&str>) -> bool {
+    env_map(settings, profile).is_some_and(|map| {
+        [ACCESS_TOKEN_VAR, REFRESH_TOKEN_VAR]
+            .into_iter()
+            .any(|name| !secret_vars_set(&Layer(map), name).is_empty())
+    })
+}
+
+/// Writes a login's `vars` over the `env` map `profile` selects, removing the
+/// keys in `remove`, in one hold of the settings lock. Says whether the map set
+/// an OAuth token before: a login that is gone from the file now, and that
+/// nothing has asked Atlassian to revoke.
+pub(crate) fn replace_login(
+    settings_path: &Path,
+    profile: Option<&str>,
+    vars: &[(&str, &str)],
+    remove: &[&str],
+) -> Result<bool> {
+    let lock = Settings::lock(settings_path)?;
+    let replaced = sets_a_token(&Settings::load_from_path(settings_path)?, profile);
+    Settings::replace_env_vars_locked(&lock, settings_path, profile, vars, remove)?;
+    Ok(replaced)
 }
 
 /// Why the tokens `profile` reads cannot be written back, or `None` when they
