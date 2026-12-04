@@ -8,8 +8,8 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::custom_fields::{
-    apply_user_field_overrides, check_user_overrides, merge_set_field_overrides, on_edit_screen,
-    parse_set_field, resolve_custom_fields,
+    apply_user_field_overrides, check_user_overrides, on_edit_screen, parse_set_fields,
+    resolve_custom_fields,
 };
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_hierarchy::{
@@ -120,17 +120,13 @@ impl WriteCommand {
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
-        let overrides = self
-            .set_fields
-            .iter()
-            .map(|s| parse_set_field(s))
-            .collect::<Result<Vec<_>>>()?;
+        let scalars = parse_set_fields(&self.set_fields)?;
 
         // Checked here so that a dry run, which may build no fields, refuses
         // them too.
         check_user_overrides(self.assignee.as_deref(), self.reporter.as_deref())?;
         let user_fields_present = self.assignee.is_some() || self.reporter.is_some();
-        let other_fields_present = user_fields_present || !overrides.is_empty();
+        let other_fields_present = user_fields_present || !scalars.is_empty();
 
         if self.no_content && !other_fields_present {
             anyhow::bail!(
@@ -139,7 +135,7 @@ impl WriteCommand {
             );
         }
 
-        if matches!(self.format, ContentFormat::Adf) && !overrides.is_empty() {
+        if matches!(self.format, ContentFormat::Adf) && !scalars.is_empty() {
             anyhow::bail!(
                 "--set-field is only supported with --format jfm; ADF writes take a raw payload"
             );
@@ -150,7 +146,6 @@ impl WriteCommand {
         // (assignee/reporter/--set-field) — that combination signals a
         // "fields-only" update and should not block on stdin.
         let skip_body = self.no_content || (self.file.is_none() && other_fields_present);
-        let scalars = merge_set_field_overrides(std::collections::BTreeMap::new(), overrides);
 
         if !skip_body && matches!(self.format, ContentFormat::Jfm) {
             let input = read_input(self.file.as_deref())?;
@@ -552,6 +547,24 @@ mod tests {
         assert!(err.to_string().contains("expected --set-field"));
     }
 
+    #[tokio::test]
+    async fn a_set_field_name_given_twice_is_refused_before_any_request() {
+        // Issue #628.
+        for dry_run in [false, true] {
+            let mut c = cmd("PROJ-1");
+            c.set_fields = vec!["Team=A".to_string(), "Team=B".to_string()];
+            c.dry_run = dry_run;
+            let err = c
+                .dispatch(|| panic!("no client is needed"))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("gives `Team` more than once"),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn dry_run_with_set_field_prints_custom_fields() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -638,10 +651,7 @@ mod tests {
         let mut c = cmd("PROJ-1");
         c.set_fields = vec!["Flagged=".to_string()];
         c.dry_run = true;
-        let scalars = merge_set_field_overrides(
-            std::collections::BTreeMap::new(),
-            vec![parse_set_field(&c.set_fields[0]).unwrap()],
-        );
+        let scalars = parse_set_fields(&c.set_fields).unwrap();
         let fields = c
             .dry_run_fields(&scalars, || Ok(mock_client(&server.uri())))
             .await
@@ -2093,10 +2103,7 @@ mod tests {
         let mut c = cmd("PROJ-1");
         c.set_fields = vec!["Description=from set-field".to_string()];
         c.dry_run = true;
-        let scalars = merge_set_field_overrides(
-            std::collections::BTreeMap::new(),
-            vec![parse_set_field(&c.set_fields[0]).unwrap()],
-        );
+        let scalars = parse_set_fields(&c.set_fields).unwrap();
         // Nothing is resolved, so the preview falls back to the values given.
         assert!(c
             .dry_run_fields(&scalars, no_credentials)
@@ -2116,10 +2123,7 @@ mod tests {
         let mut c = cmd("PROJ-1");
         c.set_fields = vec!["Description=from set-field".to_string()];
         c.dry_run = true;
-        let scalars = merge_set_field_overrides(
-            std::collections::BTreeMap::new(),
-            vec![parse_set_field(&c.set_fields[0]).unwrap()],
-        );
+        let scalars = parse_set_fields(&c.set_fields).unwrap();
         let fields = c
             .dry_run_fields(&scalars, || Ok(mock_client(&server.uri())))
             .await
