@@ -14,6 +14,11 @@
 //! (rust-works/jiraiya#555; see [`crate::atlassian::recheck`]). Confluence
 //! offers no update conditional on the draft, so a save between that check and
 //! the update is still not seen.
+//!
+//! A live doc has nothing to publish by hand: Confluence publishes its edits
+//! by itself, and was seen to do so without a new version number. Its refusal
+//! says to wait and to read it again (rust-works/jiraiya#679; see
+//! [`LiveDocDraftDiffers`]).
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -30,6 +35,10 @@ pub struct EditorDraft {
     pub title: String,
     /// Its body, ADF JSON as Confluence sends it; `None` when it has none.
     pub body: Option<String>,
+    /// Whether it is a live doc's. Confluence publishes the edits of a live
+    /// doc by itself, and its editor has no control to publish or discard
+    /// them (rust-works/jiraiya#679).
+    pub live_doc: bool,
 }
 
 /// What to do with a change to a page or blog post whose editor draft differs
@@ -42,6 +51,15 @@ pub enum OnEditorDraft {
     /// Make the change, with a warning.
     Overwrite,
 }
+
+/// The refusal of a change to a live doc whose editor draft differs from it.
+///
+/// Confluence publishes the edits in such a draft by itself, without a new
+/// version number, so the same change, sent again against the reading it was
+/// planned on, can pass every check and replace them.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct LiveDocDraftDiffers(pub(crate) String);
 
 /// The change an editor draft is checked against.
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +103,25 @@ impl DraftChange {
             Self::Write => "Nothing was written",
             Self::Restore { .. } => "Nothing was restored",
         }
+    }
+
+    /// What the user can do about the draft of a live doc.
+    fn live_doc_remedy(self) -> String {
+        let retry = match self {
+            // The document written may be older than the edits it waits for.
+            Self::Write => {
+                "Wait, read it again and make the change on that reading: publishing those \
+                 edits leaves the version number as it was, so a document read earlier would \
+                 replace them without a version conflict"
+            }
+            // A restore replaces the body whatever was read before.
+            Self::Restore { .. } => "Wait, then try again",
+        };
+        format!(
+            "it is a live doc, which has no Publish or Update button, as Confluence publishes \
+             its edits by itself, about half a minute after they are made. {retry}. A draft \
+             that still differs after that may only be out of date, as after a title restore"
+        )
     }
 
     /// `. To … anyway, <hint>` for a refusal that can be overridden.
@@ -183,6 +220,7 @@ fn report_draft(
     on_draft: OnEditorDraft,
 ) -> Result<Vec<String>> {
     let target = format!("{} {}", published.noun, published.id);
+    let live_doc = matches!(&draft, Ok(Some(draft)) if draft.live_doc);
     let difference = draft.and_then(|draft| match draft {
         Some(draft) => difference(published, &draft, change),
         None => Ok(None),
@@ -216,15 +254,26 @@ fn report_draft(
              unpublished changes it holds",
             change.subject()
         )]),
-        OnEditorDraft::Refuse(hint) => anyhow::bail!(
-            "{}: its draft in the Confluence editor {differs}, so it may hold unpublished \
-             changes, which {} can discard. {}: publish or discard them in the Confluence \
-             editor first{}",
-            change.refused(&target),
-            change.subject(),
-            change.nothing_done(),
-            change.anyway(hint)
-        ),
+        OnEditorDraft::Refuse(hint) => {
+            let remedy = if live_doc {
+                change.live_doc_remedy()
+            } else {
+                "publish or discard them in the Confluence editor first".to_string()
+            };
+            let refusal = format!(
+                "{}: its draft in the Confluence editor {differs}, so it may hold unpublished \
+                 changes, which {} can discard. {}: {remedy}{}",
+                change.refused(&target),
+                change.subject(),
+                change.nothing_done(),
+                change.anyway(hint)
+            );
+            if live_doc {
+                Err(LiveDocDraftDiffers(refusal).into())
+            } else {
+                Err(anyhow::Error::msg(refusal))
+            }
+        }
     }
 }
 
@@ -357,6 +406,91 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.ends_with("in the Confluence editor first"), "{err}");
+    }
+
+    /// Serves page 12345's draft, titled `title` and holding the paragraph
+    /// `text`, as a live doc's, in the shape Confluence Cloud sends it.
+    async fn mount_live_doc_draft(server: &MockServer, title: &str, text: &str) {
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("get-draft", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "12345", "title": title, "status": "draft", "subtype": "live",
+                "spaceId": "1", "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": paragraph_body(text).to_string()}}
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_live_doc_is_not_told_to_publish_or_discard() {
+        let server = MockServer::start().await;
+        mount_live_doc_draft(&server, "Plan", "Pending.").await;
+        let api = confluence(&server);
+
+        let err = check_write_draft(
+            &api,
+            "12345",
+            &page("current", ConfluenceContentType::Page),
+            REFUSE,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is::<LiveDocDraftDiffers>());
+        assert_eq!(
+            err.to_string(),
+            "Refusing to write page 12345: its draft in the Confluence editor differs from the \
+             published page in its body, so it may hold unpublished changes, which the write can \
+             discard. Nothing was written: it is a live doc, which has no Publish or Update \
+             button, as Confluence publishes its edits by itself, about half a minute after they \
+             are made. Wait, read it again and make the change on that reading: publishing those \
+             edits leaves the version number as it was, so a document read earlier would replace \
+             them without a version conflict. A draft that still differs after that may only be \
+             out of date, as after a title restore. To write it anyway, pass \
+             --overwrite-editor-draft"
+        );
+
+        let published = paragraph_body("Published.").to_string();
+        let err = check_restore_draft(&api, &restore(&published), REFUSE)
+            .await
+            .unwrap_err();
+        assert!(err.is::<LiveDocDraftDiffers>());
+        let err = err.to_string();
+        assert!(
+            err.ends_with(
+                "Nothing was restored: it is a live doc, which has no Publish or Update button, \
+                 as Confluence publishes its edits by itself, about half a minute after they are \
+                 made. Wait, then try again. A draft that still differs after that may only be \
+                 out of date, as after a title restore. To restore it anyway, pass \
+                 --overwrite-editor-draft"
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_doc_draft_passes_or_warns_as_a_pages_does() {
+        let server = MockServer::start().await;
+        mount_live_doc_draft(&server, "Plan", "Published.").await;
+        let api = confluence(&server);
+        let current = page("current", ConfluenceContentType::Page);
+        let warnings = check_write_draft(&api, "12345", &current, REFUSE)
+            .await
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let server = MockServer::start().await;
+        mount_live_doc_draft(&server, "Plan", "Pending.").await;
+        let api = confluence(&server);
+        let warnings = check_write_draft(&api, "12345", &current, OnEditorDraft::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("the write can discard"),
+            "{warnings:?}"
+        );
     }
 
     #[tokio::test]
