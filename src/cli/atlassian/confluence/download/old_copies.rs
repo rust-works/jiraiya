@@ -877,6 +877,8 @@ mod tests {
             // The page above moved to the top.
             (whole.clone(), nested(Some(None)), true),
             (whole, nested(Some(Some("9"))), false),
+            // The same directory.
+            (nested(None), nested(None), false),
         ] {
             assert_eq!(
                 changed_on_site(&before, &now),
@@ -1157,6 +1159,12 @@ mod tests {
 
         assert!(problem.contains("already exists"), "{problem}");
         assert!(source.is_file());
+        // Nothing is removed unless the copy is made: here a file stands where
+        // a backup directory goes.
+        let problem = move_aside(&config, &source, "a/b").await.unwrap_err();
+        assert!(problem.contains("backup"), "{problem}");
+        assert!(source.is_file());
+        assert!(!is_same_entry(&source, &out.path().join("missing")));
         let directory = move_aside(&config, &config.backup_dir, "b")
             .await
             .unwrap_err();

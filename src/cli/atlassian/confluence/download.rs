@@ -295,15 +295,16 @@ impl std::fmt::Display for DownloadCancelled {
             None => format!("{manifest} lists the pages in place"),
             Some(error) => format!("{manifest} could not be written to list them: {error}"),
         };
+        let moved = self
+            .moved
+            .as_ref()
+            .map(|note| format!(". {note}"))
+            .unwrap_or_default();
         write!(
             f,
-            "Download cancelled after {} page(s); the rest were not downloaded. {listed}",
+            "Download cancelled after {} page(s); the rest were not downloaded. {listed}{moved}",
             self.pages
-        )?;
-        match &self.moved {
-            Some(note) => safe_write!(f, ". {}", terminal::line(note)),
-            None => Ok(()),
-        }
+        )
     }
 }
 
