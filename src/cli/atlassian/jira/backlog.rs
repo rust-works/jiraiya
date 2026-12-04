@@ -24,6 +24,9 @@ pub struct BacklogCommand {
 #[derive(Subcommand)]
 pub enum BacklogSubcommands {
     /// Moves issues to the backlog, out of their sprints (mirrors the `jira_backlog_add` MCP tool).
+    ///
+    /// Without `--board-id`, the issues leave their active and future sprints.
+    /// With it, they move to that board's backlog and can be ranked there.
     Add(AddCommand),
 }
 
@@ -37,9 +40,6 @@ impl BacklogCommand {
 }
 
 /// Moves issues to the backlog.
-///
-/// Without `--board-id`, the issues leave their active and future sprints.
-/// With it, they move to that board's backlog and can be ranked there.
 #[derive(Parser)]
 pub struct AddCommand {
     /// Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2"). Each may be an issue URL.

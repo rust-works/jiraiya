@@ -36,13 +36,6 @@ use crate::utils::terminal::{self, safe_write, safe_writeln};
 const DEFAULT_TIMEOUT_SECONDS: u64 = 300;
 
 /// Signs in to Atlassian Cloud with OAuth 2.0 in the browser.
-///
-/// Needs an OAuth app of your own (see `docs/oauth.md`): its client ID and
-/// secret come from `JIRAIYA_OAUTH_CLIENT_ID` and `JIRAIYA_OAUTH_CLIENT_SECRET`
-/// (the secret also as `_FILE`, `_COMMAND` or `_ENV`), and its callback URL
-/// must be `http://localhost:<port>/callback`. The tokens are saved to
-/// settings.json, in the selected profile's `env` map, and replace an API token
-/// or a PAT there.
 #[derive(Parser)]
 pub struct LoginCommand {
     /// The site to sign in to when the login reaches several: its URL or its

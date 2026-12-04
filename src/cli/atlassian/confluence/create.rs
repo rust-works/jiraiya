@@ -22,17 +22,6 @@ use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{self, safe_eprintln, safe_println};
 
 /// Creates a new Confluence page.
-///
-/// The page is published, unless the document's frontmatter says
-/// `status: draft`. With `--template`, the page is created from a template's
-/// body instead of an input file, and given the template's labels.
-///
-/// A body holding media the new page would not show is refused (dry run
-/// included) unless `--unlink-media` is given: media of a stored file, as in
-/// a read of another page, since a new page has no attachments, and media
-/// whose attachment Confluence cannot find. External (URL) media is sent as
-/// it is. To keep such media, create the page without them and add them with
-/// `write`, which keeps a link to the attachments where they are.
 #[derive(Parser)]
 pub struct CreateCommand {
     /// Input file containing a JFM document, markdown without frontmatter, or ADF

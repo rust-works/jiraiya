@@ -31,6 +31,9 @@ pub struct WorklogCommand {
 #[derive(Subcommand)]
 pub enum WorklogSubcommands {
     /// Lists worklogs on a JIRA issue (mirrors the `jira_worklog_list` MCP tool).
+    ///
+    /// The table names each worklog's author; JSON and YAML output give the
+    /// display name (`author`) and the account ID (`author_account_id`).
     List(ListCommand),
     /// Adds a worklog entry to a JIRA issue (mirrors the `jira_worklog_add` MCP tool).
     Add(AddCommand),
@@ -53,9 +56,6 @@ impl WorklogCommand {
 }
 
 /// Lists worklogs on a JIRA issue.
-///
-/// The table names each worklog's author; JSON and YAML output give the
-/// display name (`author`) and the account ID (`author_account_id`).
 #[derive(Parser)]
 pub struct ListCommand {
     /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.

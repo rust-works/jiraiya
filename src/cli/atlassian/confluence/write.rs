@@ -24,30 +24,6 @@ use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{self, safe_eprintln, safe_println};
 
 /// Pushes content to a Confluence page.
-///
-/// With a JFM document, the body and title are written. The document is also
-/// compared with the page: one that describes another page, site or content
-/// type is refused (when the ID is not a page's, such as a blog post's, the
-/// error names the command for it instead), as is a changed `space_key`, `parent_id` or `status`, or a
-/// `version` the page has moved on from. A draft stays a draft, and trashed or
-/// archived pages are not written.
-///
-/// A body that drops the `annotation-id` span of an open inline comment would
-/// detach the comment from the text, so it is refused (dry run included)
-/// unless `--detach-comments` is given; `--force` does not skip this check.
-///
-/// A body holding media whose attachment Confluence cannot find (read as
-/// `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash) would make
-/// Confluence store each as `UNKNOWN_ATTACHMENT`, losing the reference, so it
-/// is refused (dry run included) unless `--unlink-media` is given.
-///
-/// A document with the page's own title and body is not written, since there
-/// is nothing to change, unless `--allow-unchanged` is given.
-///
-/// Confluence overwrites the page's draft in its editor with what is written,
-/// so a write to a published page whose draft differs from it, and may hold
-/// unpublished changes, is refused (dry run included) unless
-/// `--overwrite-editor-draft` is given; `--force` does not skip this check.
 #[derive(Parser)]
 pub struct WriteCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.

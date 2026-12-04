@@ -20,10 +20,6 @@ use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal;
 
 /// Lists version history (metadata only) for a Confluence page or blog post.
-///
-/// On Confluence Cloud, authors are Atlassian account IDs: resolve them to
-/// display names with `jiraiya confluence user get`. On Server/Data Center
-/// they are user names.
 #[derive(Parser)]
 pub struct HistoryCommand {
     /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.

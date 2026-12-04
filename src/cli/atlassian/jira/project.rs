@@ -32,6 +32,10 @@ pub enum ProjectSubcommands {
     /// Lists a project's statuses by issue type (mirrors the `jira_project_statuses` MCP tool).
     Statuses(StatusesCommand),
     /// Shows the create-screen fields for a project + issue type (mirrors the `jira_project_create_meta` MCP tool).
+    ///
+    /// Introspects which fields are required, their types, and allowed values —
+    /// the pre-flight alternative to attempting a create and recovering from the
+    /// HTTP 400.
     CreateMeta(CreateMetaCommand),
 }
 
@@ -274,10 +278,6 @@ fn statuses_listing(by_type: &[JiraIssueTypeStatuses]) -> Listing {
 }
 
 /// Shows the create-screen fields for a project + issue type.
-///
-/// Introspects which fields are required, their types, and allowed values —
-/// the pre-flight alternative to attempting a create and recovering from the
-/// HTTP 400.
 #[derive(Parser)]
 pub struct CreateMetaCommand {
     /// Project key (e.g., "PROJ").

@@ -64,6 +64,13 @@ pub enum JiraSubcommands {
     /// were read are still output, each failed key is named with its reason
     /// (and has an `{key, error}` entry in ADF output), and the command exits
     /// non-zero. Repeated keys are read once.
+    ///
+    /// In JFM output, `assignee` and `reporter` are display names, each followed
+    /// by the person's account ID (`assignee_account_id`, `reporter_account_id`);
+    /// editing `assignee_account_id` reassigns the issue on `jira write`, and
+    /// editing `reporter_account_id` changes its reporter. A user-valued field
+    /// from `--fields` is `{name, account_id}` in JFM (a list of them for a
+    /// multi-user field); with `--format adf` it is Jira's raw user object.
     Read(read::ReadCommand),
     /// Opens a JIRA issue in the web browser, or prints its URL.
     ///
@@ -73,20 +80,43 @@ pub enum JiraSubcommands {
     /// `WAYLAND_DISPLAY` set on Linux), the URL is printed instead.
     Open(open::OpenCommand),
     /// Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool).
+    ///
+    /// With a JFM document, the body becomes the description and every writable
+    /// frontmatter field that differs from the issue (summary, labels, priority,
+    /// issue_type, parent, assignee, custom_fields) is applied too. Read-only
+    /// fields such as status are reported, and unknown frontmatter keys are
+    /// rejected.
     Write(write::WriteCommand),
     /// Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool).
     ///
     /// Replaces the body under a heading, appends to it, or replaces text,
     /// leaving the rest of the description identical in ADF. Only the
     /// description is sent. `--dry-run` shows the change as a diff.
+    ///
+    /// JIRA cannot refuse an update made on a stale read, so the description is
+    /// read again just before the update, and the edit refused if it has changed
+    /// since it was made. A change made between that read and the update is still
+    /// overwritten.
     Patch(patch::PatchCommand),
     /// Interactive fetch-edit-push cycle for a JIRA issue.
     Edit(edit::EditCommand),
     /// Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool).
     Search(search::SearchCommand),
     /// Creates a new JIRA issue (mirrors the `jira_create` MCP tool).
+    ///
+    /// Metadata is resolved with this precedence: CLI flags first, then JFM
+    /// frontmatter, then a derived or default value. Flags always win.
+    ///
+    /// Frontmatter is optional. A file with no `---` block is treated entirely as
+    /// the issue body, with every field taken from flags (the same way the MCP
+    /// `jira_create` tool works) — so `--project` and `--summary` (plus an
+    /// optional `--type`) are enough to create an issue from a plain markdown
+    /// body. No `instance` is needed: the target is taken from auth config.
     Create(create::CreateCommand),
     /// Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool).
+    ///
+    /// Prints a YAML report of the issues created, the links made and the
+    /// attachments copied; warnings go to standard error.
     Clone(clone::CloneCommand),
     /// Lists or executes workflow transitions on a JIRA issue.
     Transition(transition::TransitionCommand),
@@ -115,6 +145,12 @@ pub enum JiraSubcommands {
     /// Deletes a JIRA issue (mirrors the `jira_delete` MCP tool).
     Delete(delete::DeleteCommand),
     /// Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool).
+    ///
+    /// Runs as a Jira bulk move, which changes what a field edit cannot: the
+    /// project, or an issue type the edit screen rejects. Field values are kept,
+    /// statuses the destination workflow lacks go to its initial status, and
+    /// subtasks follow their parent, unless `--status-map` or `--field` say
+    /// otherwise.
     Move(move_issue::MoveCommand),
     /// Applies one transition or field edit to many issues, and creates issues in bulk.
     Bulk(bulk::BulkCommand),
@@ -145,8 +181,9 @@ pub enum JiraSubcommands {
     /// A key that cannot be read does not stop the others: the issues that
     /// were read are still output, each failed key is named with its reason
     /// (and has an `error` entry in JSON or YAML output), and the command
-    /// exits non-zero. Repeated keys are read once. JSON and YAML output give
-    /// each author's account ID (`author_account_id`) as well as their name.
+    /// exits non-zero. Repeated keys are read once. The table names each
+    /// change's author; JSON and YAML output give the display name (`author`)
+    /// and the account ID (`author_account_id`).
     ///
     /// On Jira Cloud, several keys are read together with Jira's bulk
     /// changelog endpoint, and their times are in UTC; an error from it

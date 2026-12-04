@@ -40,10 +40,20 @@ pub struct BulkCommand {
 #[derive(Subcommand)]
 pub enum BulkSubcommands {
     /// Transitions many issues at once (mirrors the `jira_bulk_transition` MCP tool).
+    ///
+    /// Bulk transitions offer only transitions that need no field input. The name
+    /// is resolved separately in each workflow the issues use.
     Transition(TransitionCommand),
     /// Lists the transitions a set of issues can take in bulk (mirrors the `jira_bulk_transition_list` MCP tool).
     Transitions(TransitionsCommand),
     /// Edits fields on many issues at once (mirrors the `jira_bulk_edit` MCP tool).
+    ///
+    /// Name the fields with `--set-field`, `--add-field` and `--remove-field`, or
+    /// pass the API's `editedFieldsInput` object as `--edits FILE` (JSON or YAML);
+    /// `jira bulk fields` lists the fields, their IDs and options. For example,
+    /// to add a label with `--edits`:
+    ///
+    /// `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`
     Edit(EditCommand),
     /// Lists the fields a set of issues can be bulk edited in (mirrors the `jira_bulk_fields` MCP tool).
     Fields(FieldsCommand),
@@ -53,6 +63,10 @@ pub enum BulkSubcommands {
     /// prompt and `--dry-run` count them. The result `--wait` prints is Jira's
     /// task, which counts the selected issues only and leaves the sub-tasks
     /// out, as `jira bulk status` does.
+    ///
+    /// The prompt says how many issues the keys or `--jql` selected and how many
+    /// sub-tasks go with them, naming up to ten of each; `--dry-run` shows them and
+    /// the request without deleting anything. The issues cannot be restored.
     Delete(DeleteCommand),
     /// Watches many issues at once (mirrors the `jira_bulk_watch` MCP tool).
     Watch(WatchCommand),
@@ -64,6 +78,12 @@ pub enum BulkSubcommands {
     /// issues only, and leaves out the sub-tasks deleted with them.
     Status(StatusCommand),
     /// Creates issues and links from a YAML or JSON file (mirrors the `jira_bulk_create` MCP tool).
+    ///
+    /// The file has the `jira_bulk_create` tool's parameters: `issues` (each with
+    /// `project`, `summary`, optional `description` in JFM, `issue_type` and
+    /// `alias`), optional `links` (`link_type`, `inward`, `outward`, each an alias
+    /// or an existing key) and `fail_fast`. Prints a YAML report and exits non-zero
+    /// if anything failed.
     Create(CreateCommand),
 }
 
@@ -308,9 +328,6 @@ fn progress_listing(progress: &BulkTaskProgress) -> Listing {
 // ── transition ─────────────────────────────────────────────────────────────
 
 /// Transitions many issues at once.
-///
-/// Bulk transitions offer only transitions that need no field input. The name
-/// is resolved separately in each workflow the issues use.
 #[derive(Parser)]
 pub struct TransitionCommand {
     /// The issues to transition.
@@ -475,13 +492,6 @@ fn transition_groups_text(groups: &[BulkTransitionGroup]) -> String {
 // ── edit ───────────────────────────────────────────────────────────────────
 
 /// Edits fields on many issues at once.
-///
-/// Name the fields with `--set-field`, `--add-field` and `--remove-field`, or
-/// pass the API's `editedFieldsInput` object as `--edits FILE` (JSON or YAML);
-/// `jira bulk fields` lists the fields, their IDs and options. For example,
-/// to add a label with `--edits`:
-///
-/// `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`
 #[derive(Parser)]
 pub struct EditCommand {
     /// The issues to edit.
@@ -670,10 +680,6 @@ fn fields_listing(fields: &[BulkEditableField]) -> Listing {
 // ── delete ─────────────────────────────────────────────────────────────────
 
 /// Deletes many issues at once. The issues cannot be restored.
-///
-/// The prompt says how many issues the keys or `--jql` selected and how many
-/// sub-tasks go with them, naming up to ten of each; `--dry-run` shows them and
-/// the request without deleting anything.
 #[derive(Parser)]
 pub struct DeleteCommand {
     /// The issues to delete.
@@ -897,12 +903,6 @@ impl StatusCommand {
 // ── create ─────────────────────────────────────────────────────────────────
 
 /// Creates issues and the links between them from a YAML or JSON file.
-///
-/// The file has the `jira_bulk_create` tool's parameters: `issues` (each with
-/// `project`, `summary`, optional `description` in JFM, `issue_type` and
-/// `alias`), optional `links` (`link_type`, `inward`, `outward`, each an alias
-/// or an existing key) and `fail_fast`. Prints a YAML report and exits non-zero
-/// if anything failed.
 #[derive(Parser)]
 pub struct CreateCommand {
     /// The YAML or JSON file; omit it or pass `-` to read standard input (then

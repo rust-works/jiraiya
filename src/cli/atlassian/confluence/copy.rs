@@ -18,13 +18,6 @@ use crate::utils::terminal::safe_writeln;
 
 /// Copies a Confluence page under a parent page or folder, or to the top of a
 /// space, or with `--recursive` together with all its descendants.
-///
-/// The copy carries the source page's attachments, labels and properties, but
-/// not its restrictions, unless `--include` says otherwise. A page hierarchy
-/// copy runs as a Confluence long-running task, which the command waits for
-/// unless `--no-wait` is given. Titles must be unique within a space, so a
-/// hierarchy copy into the source's own space needs `--title-prefix` or
-/// `--title-replace`.
 #[derive(Parser)]
 pub struct CopyCommand {
     /// Source Confluence page ID to copy. Also takes its URL.

@@ -43,18 +43,51 @@ pub struct CommentCommand {
 #[derive(Subcommand)]
 pub enum CommentSubcommands {
     /// Lists comments on a Confluence page or blog post (mirrors the `confluence_comment_list` MCP tool).
+    ///
+    /// Comment authors are returned as Atlassian account IDs — resolve them to
+    /// display names with `jiraiya confluence user get`.
     List(ListCommand),
     /// Adds a footer comment to a Confluence page or blog post (mirrors the `confluence_comment_add` MCP tool).
+    ///
+    /// Prints the new comment's ID, which `comment reply`, `comment edit` and
+    /// `comment delete` take.
     Add(AddCommand),
     /// Adds an inline (anchored) comment to a Confluence page or blog post (mirrors the `confluence_comment_add_inline` MCP tool).
+    ///
+    /// Prints the new comment's ID, which `comment reply`, `comment edit`,
+    /// `comment delete`, `comment resolve` and `comment reopen` take.
     AddInline(AddInlineCommand),
     /// Lists the replies of a comment (mirrors the `confluence_comment_replies` MCP tool).
+    ///
+    /// A footer reply to a reply nests under it, so the replies of a footer
+    /// comment are listed at every depth, each followed by its own replies and
+    /// naming the comment it answers. An inline reply always joins the thread's
+    /// first comment, so an inline thread has one level.
     Replies(RepliesCommand),
     /// Replies to a footer or inline comment (mirrors the `confluence_comment_reply` MCP tool).
+    ///
+    /// Prints the new comment's ID, which `comment edit` and `comment delete`
+    /// take. A footer reply to a reply nests under it, while an inline reply to a
+    /// reply joins the thread's first comment. A reply to a resolved inline thread
+    /// leaves it resolved.
     Reply(ReplyCommand),
     /// Audits inline comments for anchor drift (mirrors the `confluence_comment_audit` MCP tool).
+    ///
+    /// Inline-comment anchors do NOT follow text edits: when the annotated text is
+    /// rewritten, Confluence keeps the mark on whatever original characters survive.
+    /// This compares each comment's currently-anchored text against the reviewer's
+    /// original highlight and reports the drift. Read-only.
     Audit(AuditCommand),
     /// Moves an inline comment's anchor to a new text run (mirrors the `confluence_comment_reanchor` MCP tool).
+    ///
+    /// Operates entirely on ADF (it never round-trips through JFM, which would
+    /// discard the annotation marks the anchor depends on). Destructive — the page
+    /// or blog post is updated — so it prompts for confirmation unless `--force`.
+    ///
+    /// A published page or blog post whose draft in the Confluence editor differs
+    /// from it, and may hold unpublished changes, is not updated (dry run
+    /// included) unless `--overwrite-editor-draft` is given; `--force` does not
+    /// skip this check.
     Reanchor(ReanchorCommand),
     /// Edits an existing comment's body (mirrors the `confluence_comment_edit` MCP tool).
     Edit(EditCommand),
@@ -120,9 +153,6 @@ impl From<CommentKindArg> for CommentKind {
 }
 
 /// Lists comments on a Confluence page or blog post.
-///
-/// Comment authors are returned as Atlassian account IDs — resolve them to
-/// display names with `jiraiya confluence user get`.
 #[derive(Parser)]
 pub struct ListCommand {
     /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
@@ -164,9 +194,6 @@ impl ListCommand {
 }
 
 /// Adds a footer comment to a Confluence page or blog post.
-///
-/// Prints the new comment's ID, which `comment reply`, `comment edit` and
-/// `comment delete` take.
 #[derive(Parser)]
 pub struct AddCommand {
     /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
@@ -210,9 +237,6 @@ impl AddCommand {
 }
 
 /// Adds an inline (anchored) comment to a Confluence page or blog post.
-///
-/// Prints the new comment's ID, which `comment reply`, `comment edit`,
-/// `comment delete`, `comment resolve` and `comment reopen` take.
 #[derive(Parser)]
 pub struct AddInlineCommand {
     /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
@@ -275,11 +299,6 @@ impl AddInlineCommand {
 }
 
 /// Lists the replies of a comment.
-///
-/// A footer reply to a reply nests under it, so the replies of a footer
-/// comment are listed at every depth, each followed by its own replies and
-/// naming the comment it answers. An inline reply always joins the thread's
-/// first comment, so an inline thread has one level.
 #[derive(Parser)]
 pub struct RepliesCommand {
     /// Comment ID.
@@ -324,11 +343,6 @@ impl RepliesCommand {
 }
 
 /// Replies to a footer or inline comment.
-///
-/// Prints the new comment's ID, which `comment edit` and `comment delete`
-/// take. A footer reply to a reply nests under it, while an inline reply to a
-/// reply joins the thread's first comment. A reply to a resolved inline thread
-/// leaves it resolved.
 #[derive(Parser)]
 pub struct ReplyCommand {
     /// ID of the comment to reply to (from `comment list` or `comment replies`).
@@ -377,11 +391,6 @@ impl ReplyCommand {
 }
 
 /// Audits every inline comment on a page or blog post for anchor drift.
-///
-/// Inline-comment anchors do NOT follow text edits: when the annotated text is
-/// rewritten, Confluence keeps the mark on whatever original characters survive.
-/// This compares each comment's currently-anchored text against the reviewer's
-/// original highlight and reports the drift. Read-only.
 #[derive(Parser)]
 pub struct AuditCommand {
     /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
@@ -433,15 +442,6 @@ async fn run_audit(
 
 /// Moves an inline comment's anchor to a new run of text in the current-version
 /// ADF and writes the page or blog post back.
-///
-/// Operates entirely on ADF (it never round-trips through JFM, which would
-/// discard the annotation marks the anchor depends on). Destructive — the page
-/// or blog post is updated — so it prompts for confirmation unless `--force`.
-///
-/// A published page or blog post whose draft in the Confluence editor differs
-/// from it, and may hold unpublished changes, is not updated (dry run
-/// included) unless `--overwrite-editor-draft` is given; `--force` does not
-/// skip this check.
 #[derive(Parser)]
 pub struct ReanchorCommand {
     /// Confluence page ID, or blog post ID with `--blog`. Also takes the page's or blog post's URL.
