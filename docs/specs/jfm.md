@@ -957,13 +957,19 @@ custom_fields:
 ```
 
 A name the screen does not list is refused before anything is sent, with the
-versions it does list. Two versions of the same name need the ID. The screen can
+versions it does list. Two versions of the same name need the ID. A screen can
 leave out archived versions, so an all-digit ID it does not list (as text, a
 number or an `id`) is looked for among all the project's versions, and sent as
 written for Jira to judge when it is one of them. One that is not, such as
 another project's, is refused before the write, in a dry run too, since Jira
 refuses it. If the project's versions cannot be read, the ID is sent as written,
 with a warning.
+
+Jira takes an archived version in a version picker, on a create, an edit and a
+bulk edit, and the create and edit screens seen (Cloud) list it for one, so its
+name works too. Fix versions and Affects versions are
+[different](#archived-versions).
+
 `null` or an empty value clears the field. A multi-version picker takes a list of
 versions, as the Fix versions field does
 ([below](#setting-components-and-versions)).
@@ -998,9 +1004,33 @@ A document created in another project names that project's components and
 versions of the same names; remove the ones it lacks. An element with an `id`
 beside a name the screen does not list (an archived version, or an older read)
 goes by that ID, which is refused before the create if it is none of the
-project's.
+project's, or is [archived](#archived-versions) in Fix versions or Affects
+versions.
 `jira clone --project` gives names alone, so it refuses such a clone before
 creating anything.
+
+#### Archived Versions
+
+Jira's screens list no archived version for Fix versions or Affects versions, so
+one is given by its ID, which a read gives beside the name. What can be done
+with it, as seen on Jira Cloud:
+
+| Write                                       | Jira                              | jiraiya, in a dry run too     |
+|---------------------------------------------|-----------------------------------|-------------------------------|
+| A new issue (create, clone) holding one     | Refuses it                        | Refuses it before the create  |
+| An edit that adds one                       | Refuses it                        | Refuses it before the write   |
+| An edit whose list keeps one the field has  | Takes it, with the other changes  | Sends it                      |
+| An edit whose list leaves out one it has    | Reports success, and keeps it     | Sends it, with a warning      |
+
+So a document read from an issue that holds one writes back, but a create from
+it, or a clone, needs the field without that version
+(`--set-field "Fix versions=..."`). To add or remove one, restore it first with
+`jira version unarchive` (MCP: `jira_version_unarchive`). To tell what an edit
+does, the issue is read whenever it sets either field; if it cannot be read, the
+list is sent as written, with a warning. What Jira does with an archived version
+on a transition screen or in a multi-version picker has not been seen: it is
+sent as written. A bulk edit refuses an archived version for either field,
+even to remove it.
 
 ### Writing a JIRA Document Back
 
