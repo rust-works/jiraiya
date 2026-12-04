@@ -27,7 +27,7 @@ use crate::utils::terminal::{safe_eprintln, Document};
 pub struct ReadCommand {
     /// JIRA issue keys (e.g., PROJ-123), one or more, separated by spaces or
     /// commas. Each also takes the issue's URL.
-    // Split by [`dedupe_keys`], not by clap, so that the parser sees where a
+    // Split by [`listed_keys`], not by clap, so that the parser sees where a
     // comma stands in a URL.
     #[arg(required = true, num_args = 1.., value_parser = pasted_url::issue_keys)]
     pub keys: Vec<String>,
@@ -72,7 +72,7 @@ impl ReadCommand {
             self.out_file = Some(output);
         }
 
-        let keys = dedupe_keys(&self.keys);
+        let keys = listed_keys(&self.keys);
         if keys.is_empty() {
             anyhow::bail!("No issue keys provided. Pass one or more keys, e.g. PROJ-1 PROJ-2");
         }
@@ -157,13 +157,22 @@ async fn run_read_section(
     output_section(&item, selector, out_file, instance_url)
 }
 
-/// The keys of the arguments given, each of which may list several with
-/// commas: trimmed, without blanks or repeats (the first occurrence keeps its
-/// place).
-pub(crate) fn dedupe_keys(args: &[String]) -> Vec<String> {
+/// The keys of the command line's arguments, each of which may list several
+/// with commas, as [`dedupe_keys`] leaves them.
+fn listed_keys(args: &[String]) -> Vec<String> {
+    let listed: Vec<String> = args
+        .iter()
+        .flat_map(|arg| arg.split(','))
+        .map(str::to_string)
+        .collect();
+    dedupe_keys(&listed)
+}
+
+/// The keys given, trimmed, without blanks or repeats (the first occurrence
+/// keeps its place).
+pub(crate) fn dedupe_keys(keys: &[String]) -> Vec<String> {
     let mut unique: Vec<String> = Vec::new();
-    let keys = args.iter().flat_map(|arg| arg.split(','));
-    for key in keys.map(str::trim).filter(|k| !k.is_empty()) {
+    for key in keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
         if !unique.iter().any(|k| k == key) {
             unique.push(key.to_string());
         }
@@ -453,6 +462,13 @@ mod tests {
             dedupe_keys(&strings(&[" PROJ-2", "PROJ-1", "", "PROJ-2 "])),
             ["PROJ-2", "PROJ-1"]
         );
+        // Only the command line lists keys with commas: an element of an MCP
+        // call's `keys` is one key.
+        assert_eq!(dedupe_keys(&strings(&["PROJ-1,10005"])), ["PROJ-1,10005"]);
+        assert_eq!(
+            listed_keys(&strings(&["PROJ-1, PROJ-2,", "PROJ-1"])),
+            ["PROJ-1", "PROJ-2"]
+        );
     }
 
     #[tokio::test]
@@ -741,7 +757,7 @@ mod tests {
             read: ReadCommand,
         }
         let cli = Cli::try_parse_from(["read", "PROJ-1,PROJ-2", "PROJ-3"]).unwrap();
-        assert_eq!(dedupe_keys(&cli.read.keys), ["PROJ-1", "PROJ-2", "PROJ-3"]);
+        assert_eq!(listed_keys(&cli.read.keys), ["PROJ-1", "PROJ-2", "PROJ-3"]);
         assert!(Cli::try_parse_from(["read"]).is_err());
     }
 }
