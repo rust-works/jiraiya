@@ -148,10 +148,10 @@ pub struct ConfluenceBlogCreateParams {
     /// Creates from a body holding media the new blog post would not show:
     /// media of a stored file, such as a page's attachment, which Confluence
     /// keeps by file name alone (a file of that name uploaded to the blog post
-    /// then shows), and media whose attachment Confluence cannot find
-    /// (`id=UNKNOWN_MEDIA_ID`), which it stores as `UNKNOWN_ATTACHMENT`.
-    /// Without it such a create (and its dry run) is refused. Defaults to
-    /// `false`.
+    /// then shows, once it is published), and media whose attachment
+    /// Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as
+    /// `UNKNOWN_ATTACHMENT`. Without it such a create (and its dry run) is
+    /// refused. Defaults to `false`.
     #[serde(default)]
     pub unlink_media: bool,
     /// When true, validate and return the would-be request (method, path,
@@ -484,8 +484,8 @@ impl JiraiyaServer {
                        (`id=UNKNOWN_MEDIA_ID`). To keep stored files, create without that \
                        media and add it with `confluence_blog_write`, which links the \
                        attachment where it is, or set `unlink_media: true` and then upload \
-                       files of the same names to the new blog post. The body/document also \
-                       accept a path form \
+                       files of the same names to the new blog post (a draft takes no \
+                       uploads). The body/document also accept a path form \
                        (`content_path`/`document_path`). The blog post is published unless the \
                        document says `status: draft`. A space holds one blog post per title a \
                        day, so a published blog post's title is looked up among the blog posts \

@@ -1906,7 +1906,8 @@ another page holds them (`id=UUID collection=contentId-…`): a new page has no
 attachments, so none of them would show. To link to the attachments where they
 are, create the page without the media and add them with `write`. To give the new
 page copies, create it with `--unlink-media` and upload to it a file of the same
-name as each:
+name as each (the names must differ from each other, and a draft takes no
+uploads):
 
 ```bash
 jiraiya confluence attachment list 12345678 -o yaml     # the source page: each file_id's name
@@ -1984,7 +1985,8 @@ is not global, such as a personal one, shows as `prefix:name` (`my:todo`).
 
 `template read` prints a template's body. JFM, the default, is the body alone,
 with no frontmatter, so it can be edited and created with `confluence create
-FILE --space KEY --title TITLE`. A template variable reads as
+FILE --space KEY --title TITLE` (a create refuses any images or inline files of
+stored files in it). A template variable reads as
 `:extension[]{type=com.atlassian.confluence.template key=variable ...}`, and
 placeholder text (shown in the editor until you type over it) as
 `:placeholder[...]`. `--format adf` prints ADF JSON, and `--format storage` the
@@ -2002,8 +2004,10 @@ in its place; a `--var` the template has no variable for is an error, before
 anything is created. Placeholder text is kept: Confluence shows it in the editor
 and not on the published page. `--dry-run` reads the template, makes the
 create's checks and prints the page that would be created, with its labels. A
-template body holding media Confluence cannot find is refused, as a document
-holding it is, unless `--unlink-media` is given.
+template body holding media Confluence cannot find, or media of a stored file,
+is refused, as a document holding it is (see
+[creating pages](#creating-moving-and-copying-pages)), unless `--unlink-media`
+is given.
 
 Templates are read through the v1 REST API (`/wiki/rest/api/template`), since
 REST API v2 has none. With a personal access token (Server or Data Center), the

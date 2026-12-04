@@ -219,10 +219,10 @@ pub struct ConfluenceCreateParams {
     /// Creates from a body (or a template) holding media the new content would
     /// not show: media of a stored file, such as another page's attachment,
     /// which Confluence keeps by file name alone (a file of that name uploaded
-    /// to the new content then shows), and media whose attachment Confluence
-    /// cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as
-    /// `UNKNOWN_ATTACHMENT`. Without it such a create (and its dry run) is
-    /// refused. Defaults to `false`.
+    /// to the new content then shows, once it is published), and media whose
+    /// attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it
+    /// stores as `UNKNOWN_ATTACHMENT`. Without it such a create (and its dry
+    /// run) is refused. Defaults to `false`.
     #[serde(default)]
     pub unlink_media: bool,
     /// When true, validate, make the create's checks against the site (the
@@ -2763,7 +2763,7 @@ impl JiraiyaServer {
                        (`id=UNKNOWN_MEDIA_ID`). To keep stored files, create without that \
                        media and add it with `confluence_write`, which links the attachment \
                        where it is, or set `unlink_media: true` and then upload files of the \
-                       same names to the new page. JFM is \
+                       same names to the new page (a draft takes no uploads). JFM is \
                        GitHub-style markdown, NOT Confluence wiki markup — see resource \
                        `jiraiya://specs/jfm`. The `document`/`content` bodies each also accept a \
                        filesystem-path form (`document_path`/`content_path`) the server reads from \
@@ -4869,7 +4869,7 @@ pub(super) async fn create_content(
         check_page_title(&resolved.title)?;
         let media_warnings = check_unknown_media(
             &resolved.adf,
-            BodyWrite::Create,
+            BodyWrite::create(resolved.status),
             content_type,
             &resolved.title,
             on_unknown_media(params.unlink_media),
@@ -7086,12 +7086,20 @@ mod tests {
                 );
                 assert!(
                     err.message
-                        .ends_with("To unlink it anyway, set `unlink_media: true`"),
+                        .ends_with("To create the page anyway, set `unlink_media: true`"),
                     "{}",
                     err.message
                 );
             }
         }
+        // A draft document is told what a draft can do.
+        let draft = confluence_create_doc_params(
+            "---\ntype: confluence\ntitle: Copy\nspace_key: ENG\nstatus: draft\n---\n\n\
+             ![](){type=file id=bbb collection=contentId-111}\n",
+            None,
+        );
+        let err = run_confluence_create(&draft).await.unwrap_err().to_string();
+        assert!(err.contains("A draft takes no uploads"), "{err}");
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
