@@ -1657,6 +1657,28 @@ mod tests {
         assert!(!wrote(&server).await);
     }
 
+    /// Issue rust-works/jiraiya#612: a real create says so too, in the
+    /// warnings the server adds to the call's result.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_create_warns_when_it_cannot_check_the_title() {
+        // The mock site does not serve its time zone.
+        let (server, _guard, _home) = mock_site().await;
+        let (result, warnings) = crate::atlassian::warnings::collect(
+            JiraiyaServer::new().confluence_blog_create(Parameters(create(None))),
+        )
+        .await;
+        assert_eq!(text(&result.unwrap()), "888");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "the title was not checked against the blog posts of space ENG: the site's time \
+                 zone could not be read"
+            ),
+            "{warnings:?}"
+        );
+        assert!(wrote(&server).await);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn write_refuses_a_rename_to_a_title_held_on_the_posts_date() {
         let (server, _guard, _home) = mock_site().await;

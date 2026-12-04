@@ -281,8 +281,8 @@ mention the title, so jiraiya checks both first:
   blog posts of that date. As a date that might be wrong would refuse a post
   Confluence accepts, the create does not check the title when the date is
   uncertain: the site's time zone cannot be read or is not known, or it is
-  within 5 minutes of midnight there. Its dry run then says the title was not
-  checked, and why.
+  within 5 minutes of midnight there. The create, and its dry run, then warn
+  that the title was not checked, and why.
   Publishing a draft blog post (`confluence blog publish`, MCP
   `confluence_blog_publish`) dates it the same way, on the day it is
   published, and looks the title up among the blog posts of that date, with
