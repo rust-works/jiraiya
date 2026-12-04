@@ -907,6 +907,30 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn delete_handler_previews_without_confirm() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (_g, _home) = handler_env(&server);
+
+        let result = JiraiyaServer::new()
+            .jira_filter_delete(Parameters(FilterDeleteParams {
+                dry_run: true,
+                filter_id: "10000".to_string(),
+                confirm: false,
+            }))
+            .await
+            .unwrap();
+
+        assert!(!result.is_error.unwrap_or(false));
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn unconfirmed_delete_is_refused_before_reading_credentials() {
         let guard = crate::atlassian::auth::test_util::EnvGuard::take();
         let _home = guard.clear_credentials();
