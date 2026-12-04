@@ -7,7 +7,7 @@ use clap::Parser;
 
 use super::bulk::{submit_with_io, BulkWriteArgs, IssueSelectionArgs, Submission, WaitPolicy};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::custom_fields::parse_set_field;
+use crate::atlassian::custom_fields::parse_field_arg;
 use crate::atlassian::jira_bulk::{
     check_move_parent, issue_count, move_request_body, resolve_issue_type, BulkOperation,
 };
@@ -111,14 +111,14 @@ impl MoveCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         let status_map = parse_status_map_args(&self.status_map)?;
-        let parse = |fields: &[String]| {
+        let parse = |flag: &str, fields: &[String]| {
             fields
                 .iter()
-                .map(|f| parse_set_field(f))
+                .map(|f| parse_field_arg(flag, f))
                 .collect::<Result<Vec<_>>>()
         };
-        let fields = parse(&self.fields)?;
-        let subtask_fields = parse(&self.subtask_fields)?;
+        let fields = parse("--field", &self.fields)?;
+        let subtask_fields = parse("--subtask-field", &self.subtask_fields)?;
         let choices = SubtaskChoices {
             issue_type: self.subtask_type.as_deref(),
             fields: &subtask_fields,
@@ -599,7 +599,8 @@ pub(crate) mod tests {
 
         cmd.subtask_fields = vec!["Labels".to_string()];
         let (result, _) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
-        assert!(result.unwrap_err().to_string().contains("NAME=VALUE"));
+        let err = result.unwrap_err().to_string();
+        assert_eq!(err, "expected --subtask-field \"NAME=VALUE\", got 'Labels'");
     }
 
     #[test]

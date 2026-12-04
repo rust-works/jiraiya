@@ -1227,12 +1227,22 @@ fn yaml_to_json(value: &serde_norway::Value) -> Result<serde_json::Value> {
 /// the field. The field's type decides how the text is read; see
 /// [`resolve_custom_fields`].
 pub fn parse_set_field(input: &str) -> Result<(String, serde_norway::Value)> {
+    parse_field_arg("--set-field", input)
+}
+
+/// Parses the `NAME=VALUE` argument of `flag`, as [`parse_set_field`] does,
+/// naming `flag` where it refuses one.
+///
+/// # Errors
+///
+/// When there is no `=`, or no name before it.
+pub fn parse_field_arg(flag: &str, input: &str) -> Result<(String, serde_norway::Value)> {
     let (name, value) = input
         .split_once('=')
-        .ok_or_else(|| anyhow!("expected --set-field \"NAME=VALUE\", got '{input}'"))?;
+        .ok_or_else(|| anyhow!("expected {flag} \"NAME=VALUE\", got '{input}'"))?;
     let name = name.trim().to_string();
     if name.is_empty() {
-        bail!("--set-field requires a non-empty name before '='");
+        bail!("{flag} requires a non-empty name before '='");
     }
     let value = if value.is_empty() {
         serde_norway::Value::Null
@@ -1349,10 +1359,19 @@ fn checked_user(field: &str, value: &str) -> Result<serde_json::Value> {
 pub fn collect_set_fields(
     set_fields: Vec<(String, serde_norway::Value)>,
 ) -> Result<BTreeMap<String, serde_norway::Value>> {
+    collect_field_args("--set-field", set_fields)
+}
+
+/// Keys the values of `flag` as [`collect_set_fields`] does, naming `flag`
+/// where it refuses one.
+fn collect_field_args(
+    flag: &str,
+    fields: Vec<(String, serde_norway::Value)>,
+) -> Result<BTreeMap<String, serde_norway::Value>> {
     let mut collected = BTreeMap::new();
-    for (name, value) in set_fields {
+    for (name, value) in fields {
         if collected.contains_key(&name) {
-            bail!("--set-field gives `{name}` more than once; give each field only once");
+            bail!("{flag} gives `{name}` more than once; give each field only once");
         }
         collected.insert(name, value);
     }
@@ -1365,11 +1384,24 @@ pub fn collect_set_fields(
 ///
 /// As [`parse_set_field`] and [`collect_set_fields`].
 pub fn parse_set_fields(inputs: &[String]) -> Result<BTreeMap<String, serde_norway::Value>> {
+    parse_field_args("--set-field", inputs)
+}
+
+/// Reads every `NAME=VALUE` argument of `flag`, as [`parse_set_fields`] does,
+/// naming `flag` where it refuses one.
+///
+/// # Errors
+///
+/// As [`parse_field_arg`], and when a name is given more than once.
+pub fn parse_field_args(
+    flag: &str,
+    inputs: &[String],
+) -> Result<BTreeMap<String, serde_norway::Value>> {
     let parsed = inputs
         .iter()
-        .map(|input| parse_set_field(input))
+        .map(|input| parse_field_arg(flag, input))
         .collect::<Result<Vec<_>>>()?;
-    collect_set_fields(parsed)
+    collect_field_args(flag, parsed)
 }
 
 #[cfg(test)]

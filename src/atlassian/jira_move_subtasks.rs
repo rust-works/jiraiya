@@ -84,6 +84,18 @@ impl SubtaskChoices<'_> {
     }
 }
 
+/// Whether the options that choose for the sub-tasks can be given to a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choosable {
+    /// They can.
+    Yes,
+    /// Not while it also names issues in the destination already, which have
+    /// sub-tasks.
+    Alone,
+    /// Not at all: the sub-tasks cannot stay sub-tasks of the issues.
+    No,
+}
+
 /// What a move does to the sub-tasks of the issues it selects.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MoveSubtasks {
@@ -281,7 +293,16 @@ pub async fn plan_move_subtasks(
         }
     }
     if tell && !changing.is_empty() {
-        notes.extend(project_change_notes(client, &changing, &to, mapping.as_ref()).await?);
+        let choosable = if !to.keeps_subtasks() {
+            Choosable::No
+        } else if changing.len() < subtasks.len() {
+            Choosable::Alone
+        } else {
+            Choosable::Yes
+        };
+        notes.extend(
+            project_change_notes(client, &changing, &to, mapping.as_ref(), choosable).await?,
+        );
     }
     let moved = if converting {
         all.clone()
@@ -476,6 +497,7 @@ async fn project_change_notes(
     changing: &[&Subtask],
     to: &MoveDestination<'_>,
     mapping: Option<&SubtaskMapping>,
+    choosable: Choosable,
 ) -> Result<Vec<String>> {
     let keys = keys_of(changing);
     let named = Named::new(&keys);
@@ -505,7 +527,7 @@ async fn project_change_notes(
              which, so each is described{}.",
             describe_keys(&keys),
             quoted_names(several),
-            if to.keeps_subtasks() {
+            if choosable == Choosable::Yes {
                 "; name one with `--subtask-type` (MCP: `subtask_type`)"
             } else {
                 ""
@@ -576,7 +598,7 @@ async fn project_change_notes(
         if let Some(note) = status_note(changing, &workflows, issue_type, to) {
             notes.push(format!("{prefix}{note}"));
         }
-        if let Some(note) = required_note(&values, required, issue_type, to) {
+        if let Some(note) = required_note(&values, required, issue_type, project, choosable) {
             notes.push(format!("{prefix}{note}"));
         }
     }
@@ -672,9 +694,9 @@ fn required_note(
     values: &[JiraIssueEnvelope],
     required: &[CreateMetaField],
     issue_type: &ProjectIssueType,
-    to: &MoveDestination<'_>,
+    project: &str,
+    choosable: Choosable,
 ) -> Option<String> {
-    let project = to.project;
     let empty: Vec<String> = required
         .iter()
         .filter_map(|f| {
@@ -699,12 +721,21 @@ fn required_note(
             })
         })
         .collect();
-    let expect = if to.keeps_subtasks() {
-        "Expect Jira to refuse the whole move unless `--subtask-field` (MCP: `subtask_fields`) \
-         gives each a value; `--field` (MCP: `fields`) values do not reach sub-tasks."
-    } else {
-        "Expect Jira to refuse the whole move; field values given for the move do not reach \
-         sub-tasks."
+    let expect = match choosable {
+        Choosable::Yes => {
+            "Expect Jira to refuse the whole move unless `--subtask-field` (MCP: \
+             `subtask_fields`) gives each a value; `--field` (MCP: `fields`) values do not reach \
+             sub-tasks."
+        }
+        Choosable::Alone => {
+            "Expect Jira to refuse the whole move; `--field` (MCP: `fields`) values do not reach \
+             sub-tasks. `--subtask-field` (MCP: `subtask_fields`) can give each a value once the \
+             issues already there are left to a move of their own."
+        }
+        Choosable::No => {
+            "Expect Jira to refuse the whole move; field values given for the move do not reach \
+             sub-tasks."
+        }
     };
     (!empty.is_empty()).then(|| {
         format!(
@@ -1105,8 +1136,9 @@ pub(crate) mod tests {
                 "DEST requires of a \"Sub-task\" what sub-tasks leave empty: \"Notes\" \
                  (customfield_3; empty on P-4), \"Target\" (customfield_2; empty on P-4), \
                  \"Team\" (customfield_1; empty on P-2, P-3). Expect Jira to refuse the whole \
-                 move unless `--subtask-field` (MCP: `subtask_fields`) gives each a value; \
-                 `--field` (MCP: `fields`) values do not reach sub-tasks.",
+                 move; `--field` (MCP: `fields`) values do not reach sub-tasks. \
+                 `--subtask-field` (MCP: `subtask_fields`) can give each a value once the issues \
+                 already there are left to a move of their own.",
                 "Expect Jira to clear what belongs to the old project: components (P-2, P-4), \
                  fix versions (P-3); and the values of sub-task fields that DEST does not have.",
             ]

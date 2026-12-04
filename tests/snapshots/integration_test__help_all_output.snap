@@ -2342,7 +2342,7 @@ Options:
       --set-field <NAME=VALUE>      Set a field on the clone, over the copied value, as `jira create --set-field` does. Repeatable. An empty VALUE clears the field, which leaves a copied value the target rejects out of the clone (and out of the sub-tasks' clones)
       --with-subtasks               Clone each sub-task under the clone
       --subtask-type <TYPE>         The type of the sub-tasks' clones: a sub-task type of the project the clone goes to (default: each original's, or the project's only sub-task type where it has none of that name)
-      --subtask-field <NAME=VALUE>  Set a field on each sub-task's clone, over the copied value, as --set-field does on the clone. Repeatable. An empty VALUE clears the field. The parent, project and type cannot be set this way
+      --subtask-field <NAME=VALUE>  Set a field on each sub-task's clone, over the copied value (the description too), as --set-field does on the clone. Repeatable. An empty VALUE clears the field. The parent, project and type cannot be set this way
       --with-links                  Copy each issue link to the clone
       --with-attachments            Copy each attachment to the clone
       --dry-run                     Shows the issues that would be created, the links and the attachments, and creates nothing. Reads the original, the create screens, the issue types and the parent
