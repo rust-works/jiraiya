@@ -32,6 +32,10 @@ pub enum AttachmentSubcommands {
     /// Uploads a file as an attachment to a Confluence page (mirrors the `confluence_attachment_upload` MCP tool).
     Upload(UploadCommand),
     /// Uploads a new binary version of an existing attachment (mirrors the `confluence_attachment_update` MCP tool).
+    ///
+    /// An attachment in the trash is refused, with nothing uploaded: Confluence
+    /// would leave it there and add the file as a new attachment. Restore it in
+    /// Confluence first, or add the file with `attachment upload`.
     Update(UpdateCommand),
     /// Lists attachments on a Confluence page (mirrors the `confluence_attachment_list` MCP tool).
     List(ListCommand),

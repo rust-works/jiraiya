@@ -997,7 +997,8 @@ pub struct ConfluenceAttachmentUploadParams {
 pub struct ConfluenceAttachmentUpdateParams {
     /// Confluence page ID the attachment lives on.
     pub page_id: String,
-    /// Attachment ID to update (from `confluence_attachment_list`).
+    /// Attachment ID to update (from `confluence_attachment_list`). One in the
+    /// trash is refused.
     pub attachment_id: String,
     /// Local filesystem path whose contents become the new version. A leading
     /// `~` names the home directory and a relative path resolves against the
@@ -4400,8 +4401,9 @@ impl JiraiyaServer {
                        on the MCP server's filesystem (streamed from disk), resolved as for \
                        `confluence_attachment_upload`. The attachment keeps \
                        its name unless `filename` renames it. Fails without uploading if the \
-                       attachment is not on `page_id`, or another attachment there has its current \
-                       or new name. \
+                       attachment is in the trash (restore it in Confluence, or add the file \
+                       with `confluence_attachment_upload`) or is not on `page_id`, or another \
+                       attachment there has its current or new name. \
                        Optional `comment` / `minor_edit` as with upload. Returns YAML describing \
                        the updated attachment. Mirrors `jiraiya confluence attachment \
                        update`.",
@@ -12688,6 +12690,38 @@ mod tests {
         .unwrap();
 
         assert!(yaml.contains("att-9"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn update_attachment_result_refuses_a_trashed_attachment() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "att-1", "title": "hello.txt", "pageId": "12345", "status": "trashed"
+                })),
+            )
+            .mount(&server)
+            .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+
+        let error = update_attachment_result(
+            &phase2d_mock_api(&server),
+            "12345",
+            "att-1",
+            file.path().to_str().unwrap(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("att-1 is in the trash"), "{error}");
+        assert!(error.contains("`confluence_attachment_upload`"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

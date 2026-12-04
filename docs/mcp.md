@@ -1153,7 +1153,9 @@ These behave as the CLI does:
   move changed it. It succeeds once the move has happened: if the new position
   cannot be read back, the result carries a `warning` instead of those fields.
 - `confluence_attachment_update` keeps the attachment's comment (shown as its
-  description) unless `comment` is given; an empty one clears it.
+  description) unless `comment` is given; an empty one clears it. An attachment
+  in the trash is refused, with nothing uploaded: Confluence would leave it
+  there and add the file as a new attachment.
 - `confluence_attachment_delete` moves the attachment to the trash. One that is
   already there is refused (``Attachment att123 is already in the trash; pass
   --purge (MCP: `purge`) to delete it permanently``), with nothing deleted,
