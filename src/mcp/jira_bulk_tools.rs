@@ -1414,6 +1414,15 @@ mod tests {
             err.contains("Project DEST lists no statuses for issue type \"Subtask\""),
             "{err}"
         );
+        params.subtask_status_map = BTreeMap::from([("Review".to_string(), String::new())]);
+        let err = move_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("A status mapping needs a status on both sides"),
+            "{err}"
+        );
         params.subtask_status_map = BTreeMap::new();
 
         params.dry_run = true;
