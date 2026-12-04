@@ -698,7 +698,8 @@ mod tests {
 
     /// Every tool that deletes, removes or revokes takes an optional `confirm`
     /// boolean that defaults to `false`, and says so in its description
-    /// (ADR-0027).
+    /// (ADR-0027). Each can be previewed with `dry_run` too, and says that as
+    /// well (rust-works/jiraiya#541).
     #[test]
     fn every_destructive_tool_requires_confirm() {
         let server = JiraiyaServer::new();
@@ -739,6 +740,20 @@ mod tests {
                     .as_deref()
                     .is_some_and(|description| description.contains("confirm: true")),
                 "{} does not mention `confirm: true` in its description",
+                tool.name
+            );
+            assert_eq!(
+                schema["properties"]["dry_run"]["type"], "boolean",
+                "{} has no boolean `dry_run` parameter",
+                tool.name
+            );
+            assert!(
+                schema["properties"]["dry_run"]["default"] == false
+                    && tool
+                        .description
+                        .as_deref()
+                        .is_some_and(|description| description.contains("dry_run: true")),
+                "{}'s `dry_run` must default to `false` and be in its description",
                 tool.name
             );
         }

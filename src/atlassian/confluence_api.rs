@@ -130,7 +130,7 @@ use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, s
 use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
-    confluence_next_url, list_items, path_segment, query_list, query_value, rest_next_url,
+    confluence_next_url, list_items, path_segment, query_list, query_value, rest_next_url, url_path,
 };
 use crate::atlassian::warnings;
 
@@ -140,7 +140,7 @@ mod rendered;
 mod server_dc;
 mod templates;
 
-pub use delete_target::{AttachmentDeleteTarget, CommentDeleteTarget, OnReplies};
+pub use delete_target::{partition_labels, AttachmentDeleteTarget, CommentDeleteTarget, OnReplies};
 pub use templates::TemplatePage;
 
 /// Page size for the ancestors endpoint.
@@ -212,6 +212,13 @@ pub struct ResolvedRestriction {
     url: String,
     /// The user or group it applies to.
     pub subject: RestrictionSubject,
+}
+
+impl ResolvedRestriction {
+    /// The URL that grants or revokes it.
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
 }
 
 /// The page size to ask for to honour `limit`, where 0 asks for everything.
@@ -873,6 +880,13 @@ fn ensure_removal_not_stopped(
         ContentRemoval::Trash | ContentRemoval::TrashThenPurge => NOTHING_SUBMITTED.to_string(),
     };
     Err(Cancelled(detail).into())
+}
+
+/// The `path` a dry run shows for a request to `url`: all that follows the
+/// host, so on Server and Data Center it keeps any context path the instance
+/// URL has.
+pub(crate) fn request_path(url: &str) -> String {
+    url_path(url).unwrap_or(url).to_string()
 }
 
 /// An empty ADF document, as a request body.
@@ -3590,13 +3604,10 @@ impl ConfluenceApi {
         removal: ContentRemoval,
     ) -> Result<Vec<String>> {
         let (path, queries) = if self.client.is_confluence_server_dc() {
-            // The instance URL is absolute: the path starts after its host.
-            let url = self.content_url(id)?;
-            let path = url
-                .split_once("://")
-                .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
-                .map_or_else(|| url.clone(), str::to_string);
-            (path, server_dc::v1_queries(removal))
+            (
+                request_path(&self.content_url(id)?),
+                server_dc::v1_queries(removal),
+            )
         } else {
             let what = match content_type {
                 ConfluenceContentType::Page => "page ID",
@@ -5178,11 +5189,20 @@ impl ConfluenceApi {
         if self.client.is_confluence_server_dc() {
             self.v1_delete_comment(comment_id).await?;
         } else {
-            let url = self.comment_url(comment_id, kind)?;
+            let url = self.comment_delete_url(comment_id, kind)?;
             let response = self.client.delete(&url).await?;
             AtlassianClient::ensure_success(response).await?;
         }
         Ok(target)
+    }
+
+    /// The URL [`Self::delete_page_comment`] sends its `DELETE` to.
+    pub(crate) fn comment_delete_url(&self, comment_id: &str, kind: CommentKind) -> Result<String> {
+        if self.client.is_confluence_server_dc() {
+            self.content_url(comment_id)
+        } else {
+            self.comment_url(comment_id, kind)
+        }
     }
 
     /// Resolves (`resolved = true`) or reopens (`resolved = false`) an inline
@@ -5551,6 +5571,17 @@ impl ConfluenceApi {
             .collect())
     }
 
+    /// The URL [`Self::remove_label`] sends its `DELETE` to, with the name
+    /// checked.
+    pub(crate) fn label_removal_url(&self, page_id: &str, label_name: &str) -> Result<String> {
+        check_label_name(label_name)?;
+        Ok(format!(
+            "{}/label?name={}",
+            self.content_url(page_id)?,
+            query_value(label_name)
+        ))
+    }
+
     /// Removes a label from a Confluence page.
     ///
     /// `DELETE /wiki/rest/api/content/{id}/label?name={label}` (`/rest/api/…` on
@@ -5558,12 +5589,7 @@ impl ConfluenceApi {
     /// named in the query string because the path form of this endpoint cannot
     /// carry every label name.
     pub async fn remove_label(&self, page_id: &str, label_name: &str) -> Result<()> {
-        check_label_name(label_name)?;
-        let url = format!(
-            "{}/label?name={}",
-            self.content_url(page_id)?,
-            query_value(label_name)
-        );
+        let url = self.label_removal_url(page_id, label_name)?;
 
         let response = self.client.delete(&url).await?;
 
@@ -6208,14 +6234,10 @@ impl ConfluenceApi {
         if self.client.is_confluence_server_dc() {
             return self.v1_remove(attachment_id, "Attachment", removal).await;
         }
-        let url = self.attachment_url(attachment_id)?;
-        for (i, query) in removal.queries().iter().enumerate() {
+        let urls = self.attachment_removal_urls(attachment_id, removal)?;
+        for (i, url) in urls.iter().enumerate() {
             ensure_removal_not_stopped(removal, i, "Attachment", attachment_id, None)?;
-            let url = match query {
-                Some(query) => format!("{url}?{query}"),
-                None => url.clone(),
-            };
-            let sent = self.send_delete(&url).await;
+            let sent = self.send_delete(url).await;
             if i == 0 {
                 sent?;
             } else {
@@ -6231,6 +6253,49 @@ impl ConfluenceApi {
     async fn send_delete(&self, url: &str) -> Result<()> {
         let response = self.client.delete(url).await?;
         AtlassianClient::ensure_success(response).await.map(drop)
+    }
+
+    /// The URL of each `DELETE` that `removal` of attachment `attachment_id`
+    /// sends, in order.
+    fn attachment_removal_urls(
+        &self,
+        attachment_id: &str,
+        removal: ContentRemoval,
+    ) -> Result<Vec<String>> {
+        let (url, queries) = if self.client.is_confluence_server_dc() {
+            (
+                self.content_url(attachment_id)?,
+                server_dc::v1_queries(removal),
+            )
+        } else {
+            (self.attachment_url(attachment_id)?, removal.queries())
+        };
+        Ok(queries
+            .iter()
+            .map(|query| match query {
+                Some(query) => format!("{url}?{query}"),
+                None => url.clone(),
+            })
+            .collect())
+    }
+
+    /// What [`Self::delete_attachment`] with `purge` does to attachment
+    /// `attachment_id`, read in `status`, and the path of each `DELETE` it
+    /// sends, in order, for a dry run. Fails as the delete does for one
+    /// already in the trash without `purge`.
+    pub(crate) fn attachment_removal(
+        &self,
+        attachment_id: &str,
+        status: Option<&str>,
+        purge: bool,
+    ) -> Result<(ContentRemoval, Vec<String>)> {
+        let removal = ContentRemoval::plan_attachment(attachment_id, status, purge)?;
+        let paths = self
+            .attachment_removal_urls(attachment_id, removal)?
+            .iter()
+            .map(|url| request_path(url))
+            .collect();
+        Ok((removal, paths))
     }
 
     /// Fetches metadata for a single attachment by ID (v2 API).

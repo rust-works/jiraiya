@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::comment_kind::holder;
-use super::{is_not_found, ConfluenceApi, ContentTypeHint, ResolvedRestriction};
+use super::{is_not_found, ConfluenceApi, ContentTypeHint, ResolvedRestriction, WatchTarget};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 use crate::atlassian::delete_target::{capitalised, missing_target, missing_target_of};
@@ -202,6 +202,18 @@ fn own_mark(kind: CommentKind, read: &Value) -> Option<Mark> {
         })
 }
 
+/// Splits the label `names` a removal was given into those among the labels
+/// `on` the content and those that are not, each in the order given.
+///
+/// Confluence stores a label lower-cased, beyond ASCII too, so case is
+/// ignored.
+pub fn partition_labels(names: Vec<String>, on: &[String]) -> (Vec<String>, Vec<String>) {
+    names.into_iter().partition(|name| {
+        let name = name.to_lowercase();
+        on.iter().any(|label| label.to_lowercase() == name)
+    })
+}
+
 /// A reply, as far as counting the replies of a comment reads it.
 #[derive(Deserialize)]
 struct ReplyEntry {
@@ -328,6 +340,29 @@ impl ConfluenceApi {
             name: format!("{target} ({}{on})", terminal::line(&entry.title)),
             status: entry.status,
         })
+    }
+
+    /// Whether `account_id` (you when `None`) watches `target`, read before
+    /// the watch is removed, so that a missing page or space fails there.
+    ///
+    /// The caller checks the target with `ConfluenceApi::watch_url` first.
+    pub async fn watch_removal_target(
+        &self,
+        target: WatchTarget<'_>,
+        account_id: Option<&str>,
+    ) -> Result<bool> {
+        let who = account_id.unwrap_or("you");
+        let verb = if account_id.is_some() { "is" } else { "are" };
+        let status = self
+            .watch_status(target, account_id)
+            .await
+            .with_context(|| {
+                format!(
+                    "Could not read whether {who} {verb} watching {target}, so nothing was \
+                     removed"
+                )
+            })?;
+        Ok(status.watching)
     }
 
     /// The labels on content `id`, which `confluence label remove` was given

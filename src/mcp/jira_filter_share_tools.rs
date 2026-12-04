@@ -13,10 +13,11 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::dry_run::dry_run_outcome_yaml;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
 use super::truncate::{build_record_result, build_truncated_result, confirmation_result};
-use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::client::{AtlassianClient, PlannedRequest};
 use crate::atlassian::jira_filter_share::{FilterSharePermission, FilterShareSpec, ShareScope};
 use crate::cli::atlassian::helpers::create_client;
 
@@ -127,9 +128,14 @@ pub struct FilterShareRemoveParams {
     #[serde(default)]
     pub edit: bool,
     /// Must be `true` to authorise the removal; the tool refuses (without
-    /// calling the API) when `false`.
+    /// calling the API) when `false`. Not needed with `dry_run`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, check that the filter has the permission and return the
+    /// would-be request (`outcome` naming it, method, path, body) without
+    /// removing it (and without requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `jira_filter_share_default` tool.
@@ -278,13 +284,57 @@ struct ShareRemoved {
     removed: FilterSharePermission,
 }
 
+/// The dry run of a share (or edit permission) removal: the permission, as
+/// read, and the request that removes it. An edit permission is removed on
+/// Cloud by writing back the others.
+async fn filter_share_remove_preview(
+    client: &AtlassianClient,
+    params: &FilterShareRemoveParams,
+) -> Result<String> {
+    let (permission, noun, request) = if params.edit {
+        let permission = client
+            .find_filter_edit_permission(&params.filter_id, &params.permission_id)
+            .await?;
+        let request = client
+            .filter_edit_removal_request(&params.filter_id, &permission)
+            .await?;
+        (permission, "Edit permission", request)
+    } else {
+        let url = client.filter_share_delete_url(&params.filter_id, &params.permission_id)?;
+        let permission = client
+            .find_filter_share_permission(&params.filter_id, &params.permission_id)
+            .await?;
+        let request = PlannedRequest {
+            method: "DELETE",
+            url,
+            body: None,
+        };
+        (permission, "Share", request)
+    };
+    dry_run_outcome_yaml(
+        format!(
+            "{noun} {} ({}) would be removed from filter {}.",
+            permission.id,
+            permission.describe(),
+            params.filter_id
+        ),
+        request.method,
+        client.path_of(&request.url),
+        request.body,
+    )
+}
+
 /// Removes the share (or edit) permission after checking the filter still
 /// has it: Jira answers a delete of an ID the filter does not have with
-/// success.
+/// success. A dry run needs no `confirm`: it makes the same check and previews
+/// the request (see [`filter_share_remove_preview`]).
 pub(crate) async fn filter_share_remove_yaml(
     client: &AtlassianClient,
     params: &FilterShareRemoveParams,
 ) -> Result<String> {
+    if params.dry_run {
+        return filter_share_remove_preview(client, params).await;
+    }
     ensure_remove_confirmed(params)?;
     let permission = if params.edit {
         let permission = client
@@ -412,8 +462,12 @@ impl JiraiyaServer {
                        can. Pass `confirm: true` to authorise — without it the tool \
                        refuses and makes no API call. Fails, removing nothing, when the filter \
                        has no such permission (IDs change whenever its shares change). Returns \
-                       YAML `{status: ok, shared_with (or editable_by), removed}`. Mirrors \
-                       `jiraiya jira filter share remove`.",
+                       YAML `{status: ok, shared_with (or editable_by), removed}`. Set \
+                       `dry_run: true` (no `confirm` needed) to make the same check and \
+                       preview the request (`outcome` naming the permission, method, path, \
+                       body: on Cloud an edit permission is removed by writing back the \
+                       others) without removing anything. Mirrors \
+                       `jiraiya jira filter share remove` (and `--dry-run`).",
         annotations(
             title = "Remove Jira filter share",
             read_only_hint = false,
@@ -427,13 +481,19 @@ impl JiraiyaServer {
         Parameters(params): Parameters<FilterShareRemoveParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
-            ensure_remove_confirmed(&params)?;
+            if !params.dry_run {
+                ensure_remove_confirmed(&params)?;
+            }
             let (client, _) = create_client()?;
             filter_share_remove_yaml(&client, &params).await
         })
         .await
         .map_err(tool_error)?;
-        Ok(confirmation_result(yaml))
+        Ok(if params.dry_run {
+            build_truncated_result(yaml)
+        } else {
+            confirmation_result(yaml)
+        })
     }
 
     /// Tool: read or set the default share scope.
@@ -485,6 +545,7 @@ mod tests {
 
     fn remove_params(permission_id: &str, confirm: bool) -> FilterShareRemoveParams {
         FilterShareRemoveParams {
+            dry_run: false,
             filter_id: "10000".to_string(),
             permission_id: permission_id.to_string(),
             confirm,
@@ -1022,6 +1083,70 @@ mod tests {
             yaml.starts_with("status: ok\neditable_by: project PROJ, role Developers\nremoved:\n"),
             "{yaml}"
         );
+    }
+
+    #[tokio::test]
+    async fn filter_share_remove_dry_run_checks_the_permission_and_removes_nothing() {
+        let server = MockServer::start().await;
+        mount_list(&server).await;
+        let client = mock_client(&server);
+        let params = |permission_id: &str| FilterShareRemoveParams {
+            dry_run: true,
+            ..remove_params(permission_id, false)
+        };
+
+        let yaml = filter_share_remove_yaml(&client, &params("20002"))
+            .await
+            .unwrap();
+
+        assert!(yaml.contains("Share 20002 ("), "{yaml}");
+        assert!(
+            yaml.contains("would be removed from filter 10000."),
+            "{yaml}"
+        );
+        assert!(yaml.contains("method: DELETE"), "{yaml}");
+        assert!(
+            yaml.contains("path: /rest/api/3/filter/10000/permission/20002"),
+            "{yaml}"
+        );
+        assert!(filter_share_remove_yaml(&client, &params("999"))
+            .await
+            .is_err());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn filter_share_remove_dry_run_with_edit_shows_what_would_be_written_back() {
+        let server = MockServer::start().await;
+        mount_filter_edits(
+            &server,
+            serde_json::json!([project_share_json(7), role_share_json(9)]),
+            2,
+        )
+        .await;
+
+        let yaml = filter_share_remove_yaml(
+            &mock_client(&server),
+            &FilterShareRemoveParams {
+                dry_run: true,
+                edit: true,
+                ..remove_params("9", false)
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            yaml.contains("Edit permission 9 (project PROJ, role Developers) would be removed"),
+            "{yaml}"
+        );
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(parsed["method"].as_str(), Some("PUT"), "{yaml}");
+        assert_eq!(parsed["path"].as_str(), Some("/rest/api/3/filter/10000"));
+        let kept = parsed["body"]["editPermissions"].as_sequence().unwrap();
+        assert_eq!(kept.len(), 1, "{yaml}");
+        assert_eq!(kept[0]["type"].as_str(), Some("project"), "{yaml}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     // ── max_response_bytes (rust-works/jiraiya#568) ──

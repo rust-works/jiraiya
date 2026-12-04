@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use std::io::{self, BufRead, Write};
 
-use crate::atlassian::confluence_api::{label_names, ConfluenceApi, LABELS_CLI};
+use crate::atlassian::confluence_api::{label_names, partition_labels, ConfluenceApi, LABELS_CLI};
 use crate::atlassian::confluence_types::{ConfluenceContentType, ConfluenceLabel};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
@@ -203,12 +203,7 @@ impl RemoveCommand {
             // The prompt and the dry run name only the labels that are there
             // (rust-works/jiraiya#490). `--force` alone sends every name, as
             // it skips the prompt.
-            let (present, absent): (Vec<String>, Vec<String>) =
-                names.into_iter().partition(|name| {
-                    // Confluence stores a label lower-cased, beyond ASCII too.
-                    let name = name.to_lowercase();
-                    on.iter().any(|label| label.to_lowercase() == name)
-                });
+            let (present, absent) = partition_labels(names, &on);
             if !absent.is_empty() {
                 safe_writeln!(
                     writer,

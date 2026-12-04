@@ -23,10 +23,10 @@ use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::confluence_api::{
-    former_parent_note, label_names, version_restore_path, ConfluenceApi, ContentRemoval,
-    OnReplies, RestrictionSubject, ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP,
-    LABELS_MCP, LONG_TASK_WAIT_INTERVAL, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP,
-    RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
+    former_parent_note, label_names, partition_labels, request_path, version_restore_path,
+    AttachmentDeleteTarget, ConfluenceApi, ContentRemoval, OnReplies, RestrictionSubject,
+    ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP, LABELS_MCP, LONG_TASK_WAIT_INTERVAL,
+    PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP, RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{body_warnings, check_body, LinkWrite};
 use crate::atlassian::confluence_media::{
@@ -46,6 +46,7 @@ use crate::atlassian::confluence_write::{
 use crate::atlassian::create::{
     prepend_warnings, resolve_confluence_create, DocumentSite, ShadowedField,
 };
+use crate::atlassian::delete_target::capitalised;
 use crate::atlassian::document::{
     content_item_to_document, declares_jfm_frontmatter, opens_frontmatter, strip_bom,
 };
@@ -73,7 +74,9 @@ use crate::utils::path::attachment_filename;
 use super::cancel::{tool_error_or_cancelled, Cancelled, TaskCall};
 use super::confluence_template_tools::{run_create_tool, ConfluenceCreateToolParams};
 use super::content_input::{name_blank_comment_file, require_content_input, resolve_content_input};
-use super::dry_run::{dry_run_outcome_yaml, dry_run_request_yaml};
+use super::dry_run::{
+    dry_run_deletes_yaml, dry_run_no_change_yaml, dry_run_outcome_yaml, dry_run_request_yaml,
+};
 use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::output_file::{prepare_output_file, OutputFile};
@@ -494,9 +497,14 @@ pub struct ConfluenceWatcherRemoveParams {
     #[serde(flatten)]
     pub watch: ConfluenceWatchParams,
     /// Must be `true` to confirm this destructive operation; without it the
-    /// tool refuses. Defaults to `false`.
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read the watch and return the would-be request (`outcome`,
+    /// method, path), or say there is nothing to remove, without removing it
+    /// (and without requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `confluence_space_get` tool.
@@ -548,9 +556,15 @@ pub struct ConfluenceRestrictionRevokeParams {
     #[serde(default)]
     pub group: Option<String>,
     /// Must be `true` to confirm this destructive operation; without it the
-    /// tool refuses. Defaults to `false`.
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read whether the restriction is in place and return the
+    /// would-be request (`outcome`, method, path), or say there is nothing to
+    /// revoke, without revoking it (and without requiring `confirm`). Defaults
+    /// to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `confluence_download` tool.
@@ -848,9 +862,15 @@ pub struct ConfluenceCommentDeleteParams {
     #[serde(default)]
     pub orphan_replies: bool,
     /// Must be `true` to confirm this destructive operation; without it the
-    /// tool refuses. Defaults to `false`.
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read the comment and its replies and return what would be
+    /// deleted (`outcome`, method, path), or fail as the delete would, without
+    /// deleting anything (and without requiring `confirm`). Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `confluence_comment_resolve` / `confluence_comment_reopen`
@@ -908,9 +928,14 @@ pub struct ConfluenceLabelRemoveParams {
     /// Labels to remove.
     pub labels: Vec<String>,
     /// Must be `true` to confirm this destructive operation; without it the
-    /// tool refuses. Defaults to `false`.
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read the labels and return what would be removed (`outcome`
+    /// and `requests`), or say none of them is there, without removing any (and
+    /// without requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `confluence_user_search` tool.
@@ -1032,7 +1057,7 @@ pub struct ConfluenceAttachmentDeleteParams {
     /// Attachment ID.
     pub attachment_id: String,
     /// Must be `true` to confirm this destructive operation; without it the
-    /// tool refuses. Defaults to `false`.
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
     #[serde(default)]
     pub confirm: bool,
     /// Delete the attachment permanently instead of moving it to the trash
@@ -1041,6 +1066,12 @@ pub struct ConfluenceAttachmentDeleteParams {
     /// Defaults to false.
     #[serde(default)]
     pub purge: Option<bool>,
+    /// When true, read the attachment and return what the delete would do
+    /// (`outcome` and `requests`), or fail as the delete would, without
+    /// deleting anything (and without requiring `confirm`). Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `confluence_space_list` tool.
@@ -1982,11 +2013,14 @@ pub async fn edit_comment_result(
     to_yaml(&result)
 }
 
-/// Deletes a comment and returns the outcome as YAML. Refuses without an
-/// explicit `confirm`, and refuses a comment with replies without
-/// `orphan_replies`, which reports them under `warnings`.
+/// Deletes a comment and returns the outcome as YAML.
 ///
-/// The message names a highlight mark the delete leaves in the body
+/// Refuses without an explicit `confirm`, and refuses a comment with replies
+/// without `orphan_replies`, which reports them under `warnings`. A dry run
+/// needs no `confirm`: it reads the comment and says what would be deleted, or
+/// fails as the delete would.
+///
+/// The message of a delete names a highlight mark it leaves in the body
 /// (rust-works/jiraiya#683).
 pub async fn delete_comment_result(
     api: &ConfluenceApi,
@@ -1994,8 +2028,9 @@ pub async fn delete_comment_result(
     kind: CommentKind,
     orphan_replies: bool,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
-    if !confirm {
+    if !confirm && !dry_run {
         anyhow::bail!(
             "Refusing to delete comment {comment_id}: pass `confirm: true` to authorise this irreversible operation."
         );
@@ -2005,6 +2040,22 @@ pub async fn delete_comment_result(
     } else {
         OnReplies::Refuse(Some("set `orphan_replies: true`"))
     };
+    if dry_run {
+        let path = request_path(&api.comment_delete_url(comment_id, kind)?);
+        let target = api
+            .comment_delete_target(comment_id, kind, on_replies)
+            .await?;
+        let notice = target
+            .replies_notice()
+            .map(|notice| format!(" {notice}"))
+            .unwrap_or_default();
+        return dry_run_outcome_yaml(
+            format!("{} would be deleted.{notice}", capitalised(&target.name)),
+            "DELETE",
+            path,
+            None,
+        );
+    }
     let deleted = api
         .delete_page_comment(comment_id, kind, on_replies)
         .await?;
@@ -2117,22 +2168,29 @@ pub async fn add_labels_result(
 }
 
 /// Removes labels from a Confluence page or blog post and returns a YAML
-/// confirmation, which names what the ID is (see
-/// [`ConfluenceApi::find_labels`]).
+/// confirmation.
+///
+/// The confirmation names what the ID is (see
+/// [`ConfluenceApi::find_labels`]). A dry run needs no `confirm`: it reads the
+/// labels and says what would be removed.
 pub async fn remove_labels_result(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
     id: &str,
     labels: &[String],
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
     if labels.is_empty() {
         anyhow::bail!("`labels` must contain at least one label");
     }
-    if !confirm {
+    if !confirm && !dry_run {
         anyhow::bail!(
             "Refusing to remove labels from {content_type} {id}: pass `confirm: true` to authorise this destructive operation."
         );
+    }
+    if dry_run {
+        return label_removal_preview(api, content_type, id, labels).await;
     }
 
     // A bad name is refused before the ID is read.
@@ -2156,6 +2214,46 @@ pub async fn remove_labels_result(
         labels: &removed,
     };
     to_yaml(&result)
+}
+
+/// The dry run of a label removal: which of `labels` are on the content and
+/// would be removed, and the requests the call sends, one for every name given,
+/// on the content or not. When none is on it, `changed: false`.
+async fn label_removal_preview(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    labels: &[String],
+) -> Result<String> {
+    // A bad name is refused before the ID is read.
+    let names = label_names(labels)?;
+    let (content_type, on) = api
+        .label_removal_target(content_type, id, LABELS_MCP)
+        .await?;
+    let paths = names
+        .iter()
+        .map(|name| Ok(request_path(&api.label_removal_url(id, name)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let (present, absent) = partition_labels(names, &on);
+    if present.is_empty() {
+        return dry_run_no_change_yaml(format!(
+            "No labels would be removed from {content_type} {id}: it does not have {}.",
+            absent.join(", ")
+        ));
+    }
+    let not_on = if absent.is_empty() {
+        String::new()
+    } else {
+        format!(" Not on {content_type} {id}: {}.", absent.join(", "))
+    };
+    dry_run_deletes_yaml(
+        format!(
+            "{} label(s) would be removed from {content_type} {id}: {}.{not_on}",
+            present.len(),
+            present.join(", ")
+        ),
+        paths,
+    )
 }
 
 /// Copies a page and returns YAML naming the new one, with the title it got.
@@ -2543,18 +2641,43 @@ fn resolve_attachment_path(
     }
 }
 
-/// Deletes an attachment and returns a YAML confirmation. Refuses without an
-/// explicit `confirm`.
+/// The dry run of an attachment delete, with `purge` or without: what it would
+/// do to the attachment, as read, and the requests it would send.
+async fn attachment_delete_preview(
+    api: &ConfluenceApi,
+    attachment_id: &str,
+    purge: bool,
+) -> Result<String> {
+    let AttachmentDeleteTarget { name, status } =
+        api.attachment_delete_target(attachment_id).await?;
+    let (removal, paths) = api
+        .attachment_removal(attachment_id, status.as_deref(), purge)
+        .with_context(|| format!("Deleting {name} would be refused"))?;
+    let target = match removal {
+        ContentRemoval::Purge => format!("Trashed {name}"),
+        _ => capitalised(&name),
+    };
+    dry_run_deletes_yaml(format!("{target} would be {}.", removal.outcome()), paths)
+}
+
+/// Deletes an attachment and returns a YAML confirmation.
+///
+/// Refuses without an explicit `confirm`. A dry run needs none: it reads the
+/// attachment and says what the delete would do, or fails as the delete would.
 pub async fn delete_attachment_result(
     api: &ConfluenceApi,
     attachment_id: &str,
     purge: bool,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
-    if !confirm {
+    if !confirm && !dry_run {
         anyhow::bail!(
             "Refusing to delete attachment {attachment_id}: pass `confirm: true` to authorise this destructive operation."
         );
+    }
+    if dry_run {
+        return attachment_delete_preview(api, attachment_id, purge).await;
     }
     api.delete_attachment(attachment_id, purge).await?;
     let message = format!(
@@ -2572,17 +2695,38 @@ pub async fn delete_attachment_result(
 }
 
 /// Removes a watcher from a page, space or label and returns YAML
-/// `{watching: false}`. Refuses without an explicit `confirm`.
+/// `{watching: false}`.
+///
+/// Refuses without an explicit `confirm`. A dry run needs none: it reads the
+/// watch, and says what would be removed, or that nothing is there.
 pub async fn remove_watcher_result(
     api: &ConfluenceApi,
     target: WatchTarget<'_>,
     account_id: Option<&str>,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
-    if !confirm {
+    if !confirm && !dry_run {
         anyhow::bail!(
             "Refusing to remove a watcher from {target}: pass `confirm: true` to authorise this destructive operation."
         );
+    }
+    if dry_run {
+        let path = request_path(&api.watch_url(target, account_id)?);
+        if !api.watch_removal_target(target, account_id).await? {
+            let who = account_id.map_or_else(
+                || "You are".to_string(),
+                |account_id| format!("{account_id} is"),
+            );
+            return dry_run_no_change_yaml(format!(
+                "{who} not watching {target}; nothing would be removed."
+            ));
+        }
+        let watch = account_id.map_or_else(
+            || format!("Your watch of {target}"),
+            |account_id| format!("Watcher {account_id} of {target}"),
+        );
+        return dry_run_outcome_yaml(format!("{watch} would be removed."), "DELETE", path, None);
     }
     api.remove_watcher(target, account_id).await?;
     to_yaml(&serde_json::json!({ "watching": false }))
@@ -2614,8 +2758,11 @@ pub async fn grant_restriction_result(
 }
 
 /// Revokes a user's or group's page restriction and returns YAML
-/// `{status: ok}` (with the group it resolved, for a group). Refuses without
-/// an explicit `confirm`.
+/// `{status: ok}` (with the group it resolved, for a group).
+///
+/// Refuses without an explicit `confirm`. A dry run needs none: it reads
+/// whether the restriction is in place, and says what would be revoked, or
+/// that nothing is there.
 pub async fn revoke_restriction_result(
     api: &ConfluenceApi,
     content_id: &str,
@@ -2623,10 +2770,31 @@ pub async fn revoke_restriction_result(
     account_id: Option<&str>,
     group: Option<&str>,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
-    if !confirm {
+    if !confirm && !dry_run {
         anyhow::bail!(
             "Refusing to revoke a restriction on page {content_id}: pass `confirm: true` to authorise this destructive operation."
+        );
+    }
+    if dry_run {
+        let restriction = api
+            .resolve_restriction(content_id, operation, account_id, group)
+            .await?;
+        let who = restriction.subject.label();
+        if !api.restriction_in_place(content_id, &restriction).await? {
+            return dry_run_no_change_yaml(format!(
+                "Page {content_id} has no {operation} restriction for {who}; nothing would be \
+                 revoked."
+            ));
+        }
+        return dry_run_outcome_yaml(
+            format!(
+                "The {operation} restriction on page {content_id} from {who} would be revoked."
+            ),
+            "DELETE",
+            request_path(restriction.url()),
+            None,
         );
     }
     let subject = api
@@ -3246,8 +3414,11 @@ impl JiraiyaServer {
         description = "Remove a watcher from a Confluence page (`content_id`), space \
                        (`space`, a key) or label (`label`, a name); give exactly one. \
                        `account_id` defaults to the authenticated user. Requires \
-                       `confirm: true`. Returns YAML `{watching: false}`. Mirrors \
-                       `jiraiya confluence watcher remove`.",
+                       `confirm: true`. Returns YAML `{watching: false}`. Set `dry_run: true` \
+                       (no `confirm` needed) to read the watch and return the request that \
+                       would be sent (`outcome`, method, path), or `changed: false` when there \
+                       is no watch to remove, without removing it. Mirrors \
+                       `jiraiya confluence watcher remove` (and `--dry-run`).",
         annotations(
             title = "Remove Confluence watcher",
             read_only_hint = false,
@@ -3268,6 +3439,7 @@ impl JiraiyaServer {
                 params.watch.target()?,
                 params.watch.account_id.as_deref(),
                 params.confirm,
+                params.dry_run,
             )
             .await
         })
@@ -3350,8 +3522,12 @@ impl JiraiyaServer {
                        `account_id` or `group`. `group` is a group ID or name; a name is \
                        looked up, and must match exactly one group. Revoking can widen who \
                        sees or edits the page: requires `confirm: true`. Returns YAML \
-                       `{status: ok}`, plus `group: {id, name}` for a group. Mirrors \
-                       `jiraiya confluence restriction revoke`.",
+                       `{status: ok}`, plus `group: {id, name}` for a group. Set \
+                       `dry_run: true` (no `confirm` needed) to read whether the restriction \
+                       is in place and return the request that would be sent (`outcome`, \
+                       method, path), or `changed: false` when it is not, without revoking \
+                       anything. Mirrors `jiraiya confluence restriction revoke` (and \
+                       `--dry-run`).",
         annotations(
             title = "Revoke Confluence page restriction",
             read_only_hint = false,
@@ -3374,6 +3550,7 @@ impl JiraiyaServer {
                 params.account_id.as_deref(),
                 params.group.as_deref(),
                 params.confirm,
+                params.dry_run,
             )
             .await
         })
@@ -3707,8 +3884,10 @@ impl JiraiyaServer {
                        Irreversible: pass `confirm: true` to authorise — without it the tool \
                        refuses and makes no API call. Returns YAML, whose `message` names such \
                        a mark's `annotation-id`, with a `warnings` key naming any replies left \
-                       behind. Mirrors \
-                       `jiraiya confluence comment delete`.",
+                       behind. Set `dry_run: true` (no `confirm` needed) to read the comment \
+                       and its replies and return what would be deleted (`outcome`, method, \
+                       path), or the reason it would be refused, without deleting anything. \
+                       Mirrors `jiraiya confluence comment delete` (and `--dry-run`).",
         annotations(
             title = "Delete Confluence comment",
             read_only_hint = false,
@@ -3730,6 +3909,7 @@ impl JiraiyaServer {
             kind,
             params.orphan_replies,
             params.confirm,
+            params.dry_run,
         )
         .await
         .map_err(tool_error_or_cancelled)?;
@@ -4038,8 +4218,11 @@ impl JiraiyaServer {
         description = "Remove one or more labels from a Confluence page or blog post; \
                        `blog: true` says the `id` is a blog post's. Destructive \
                        operation: callers must explicitly pass `confirm: true` for the \
-                       removal to proceed; otherwise the tool refuses with an error. \
-                       Mirrors `jiraiya confluence label remove`.",
+                       removal to proceed; otherwise the tool refuses with an error. Set \
+                       `dry_run: true` (no `confirm` needed) to read the labels and return \
+                       what would be removed (`outcome`) and the requests, one for every name \
+                       given, or `changed: false` when none of them is there, without removing \
+                       any. Mirrors `jiraiya confluence label remove` (and `--dry-run`).",
         annotations(
             title = "Remove Confluence labels",
             read_only_hint = false,
@@ -4060,6 +4243,7 @@ impl JiraiyaServer {
             &params.id,
             &params.labels,
             params.confirm,
+            params.dry_run,
         )
         .await
         .map_err(tool_error_or_cancelled)?;
@@ -4517,8 +4701,11 @@ impl JiraiyaServer {
                        Set `purge: true` to delete it permanently instead of moving it to the \
                        trash (requires space admin): one not yet in the trash is moved there, \
                        then purged. An attachment already in the trash is refused without \
-                       `purge: true`. Mirrors \
-                       `jiraiya confluence attachment delete --force`.",
+                       `purge: true`. Set `dry_run: true` (no `confirm` needed) to read the \
+                       attachment and return what the delete would do (`outcome`) and the \
+                       requests it would send, or the reason it would be refused, without \
+                       deleting anything. Mirrors \
+                       `jiraiya confluence attachment delete --force` (and `--dry-run`).",
         annotations(
             title = "Delete Confluence attachment",
             read_only_hint = false,
@@ -4538,6 +4725,7 @@ impl JiraiyaServer {
             &params.attachment_id,
             params.purge.unwrap_or(false),
             params.confirm,
+            params.dry_run,
         )
         .await
         .map_err(tool_error_or_cancelled)?;
@@ -4799,21 +4987,19 @@ async fn folder_delete_text(
             .plan_folder_delete(id)
             .await
             .with_context(|| format!("Deleting folder {id} would be refused"))?;
-        let preview = DeleteDryRun {
-            dry_run: true,
-            outcome: format!(
+        return dry_run_deletes_yaml(
+            format!(
                 "Folder {id} ({}) would be moved to the trash. Its pages and folders would move \
                  up to {}, not be deleted.",
                 folder.title,
                 folder.children_destination()
             ),
-            requests: vec![DeleteDryRunRequest {
-                method: "DELETE",
-                path: format!("{}/{}", NewFolder::PATH, path_segment("folder ID", id)?),
-            }],
-        };
-        return serde_norway::to_string(&preview)
-            .context("Failed to serialize dry-run preview as YAML");
+            vec![format!(
+                "{}/{}",
+                NewFolder::PATH,
+                path_segment("folder ID", id)?
+            )],
+        );
     }
     let folder = api.delete_folder(id).await?;
     Ok(format!(
@@ -5416,24 +5602,6 @@ pub(super) struct DeleteOptions {
     pub dry_run: bool,
 }
 
-/// A dry run of a delete: what it would do, and the requests it would send.
-#[derive(Debug, Serialize)]
-struct DeleteDryRun {
-    /// Always `true`: marks the output as a dry-run preview.
-    dry_run: bool,
-    /// What would happen to the page or blog post, as a sentence.
-    outcome: String,
-    /// The requests that would be sent, in order.
-    requests: Vec<DeleteDryRunRequest>,
-}
-
-/// One request of a [`DeleteDryRun`].
-#[derive(Debug, Serialize)]
-struct DeleteDryRunRequest {
-    method: &'static str,
-    path: String,
-}
-
 /// Renders `removal` of `content_type` `id`, from under `parent`, as a
 /// dry-run preview in YAML.
 fn delete_dry_run_yaml(
@@ -5447,23 +5615,14 @@ fn delete_dry_run_yaml(
         .children_move(content_type, removal, parent)
         .map(|children| format!(" {}", children.in_a_dry_run()))
         .unwrap_or_default();
-    let preview = DeleteDryRun {
-        dry_run: true,
-        outcome: format!(
+    dry_run_deletes_yaml(
+        format!(
             "{} {id} would be {}.{children}",
             content_type.capitalized(),
             removal.outcome()
         ),
-        requests: api
-            .removal_paths(content_type, id, removal)?
-            .into_iter()
-            .map(|path| DeleteDryRunRequest {
-                method: "DELETE",
-                path,
-            })
-            .collect(),
-    };
-    serde_norway::to_string(&preview).context("Failed to serialize dry-run preview as YAML")
+        api.removal_paths(content_type, id, removal)?,
+    )
 }
 
 /// Deletes a page or blog post, or with `draft` discards a draft one, once
@@ -11867,6 +12026,7 @@ mod tests {
             CommentKind::Inline,
             true,
             false,
+            false,
         )
         .await
         .unwrap_err();
@@ -11912,7 +12072,7 @@ mod tests {
                 "To delete it anyway, set `orphan_replies: true`",
             ),
         ] {
-            let err = delete_comment_result(&api, "c9", kind, orphan_replies, true)
+            let err = delete_comment_result(&api, "c9", kind, orphan_replies, true, false)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -11937,6 +12097,7 @@ mod tests {
             CommentKind::Footer,
             true,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -12069,6 +12230,7 @@ mod tests {
             CommentKind::Inline,
             false,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -12076,6 +12238,322 @@ mod tests {
         assert!(yaml.contains("deleted"));
         // No replies, so nothing to warn of.
         assert!(!yaml.contains("warnings"), "{yaml}");
+    }
+
+    // ── dry runs of deletes and removals (rust-works/jiraiya#541) ──
+
+    const DRY_RUN_ACCOUNT: &str = "123456:00000000-0000-0000-0000-00000000000a";
+
+    #[tokio::test]
+    async fn a_comment_delete_dry_run_names_the_comment_and_deletes_nothing() {
+        let server = wiremock::MockServer::start().await;
+        mount_thread(&server, "inline", "c9", &[]).await;
+        let api = phase2d_mock_api(&server);
+
+        let yaml = delete_comment_result(&api, "c9", CommentKind::Inline, false, false, true)
+            .await
+            .unwrap();
+
+        assert!(yaml.contains("dry_run: true"), "{yaml}");
+        assert!(
+            yaml.contains("outcome: Inline comment c9 would be deleted."),
+            "{yaml}"
+        );
+        assert!(yaml.contains("method: DELETE"), "{yaml}");
+        assert!(
+            yaml.contains("path: /wiki/api/v2/inline-comments/c9"),
+            "{yaml}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_comment_delete_dry_run_treats_replies_as_the_delete_does() {
+        let server = wiremock::MockServer::start().await;
+        mount_thread(&server, "footer", "c9", &["c10"]).await;
+        let api = phase2d_mock_api(&server);
+        let footer = CommentKind::Footer;
+
+        let err = delete_comment_result(&api, "c9", footer, false, true, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("set `orphan_replies: true`"), "{err}");
+
+        let yaml = delete_comment_result(&api, "c9", footer, true, false, true)
+            .await
+            .unwrap();
+        assert!(yaml.contains("would be deleted. It has "), "{yaml}");
+        assert!(yaml.contains("c10"), "{yaml}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_label_removal_dry_run_says_which_labels_are_there() {
+        let server = wiremock::MockServer::start().await;
+        mount_page_labels(&server, &["draft"]).await;
+        let api = phase2d_mock_api(&server);
+        let page = ConfluenceContentType::Page;
+
+        let both = ["draft".to_string(), "stale".to_string()];
+        let yaml = remove_labels_result(&api, page, "12345", &both, false, true)
+            .await
+            .unwrap();
+        assert!(
+            yaml.contains("1 label(s) would be removed from page 12345: draft."),
+            "{yaml}"
+        );
+        assert!(yaml.contains("Not on page 12345: stale."), "{yaml}");
+        // The call sends one request for every name given.
+        assert_eq!(yaml.matches("method: DELETE").count(), 2, "{yaml}");
+        assert!(yaml.contains("draft"), "{yaml}");
+
+        let only = ["draft".to_string()];
+        let yaml = remove_labels_result(&api, page, "12345", &only, false, true)
+            .await
+            .unwrap();
+        assert!(!yaml.contains("Not on"), "{yaml}");
+
+        let absent = ["stale".to_string()];
+        let yaml = remove_labels_result(&api, page, "12345", &absent, false, true)
+            .await
+            .unwrap();
+        assert!(yaml.contains("changed: false"), "{yaml}");
+        assert!(yaml.contains("it does not have stale."), "{yaml}");
+        assert!(!yaml.contains("method:"), "{yaml}");
+
+        let bad = ["  ".to_string()];
+        assert!(remove_labels_result(&api, page, "12345", &bad, false, true)
+            .await
+            .is_err());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_attachment_delete_dry_run_says_what_each_delete_would_do() {
+        let server = wiremock::MockServer::start().await;
+        for (id, status) in [("att1", "current"), ("att2", "trashed")] {
+            crate::test_support::mount_delete_target(
+                &server,
+                &format!("/wiki/api/v2/attachments/{id}"),
+                serde_json::json!({
+                    "id": id, "title": "a.png", "status": status, "pageId": "12345"
+                }),
+            )
+            .await;
+        }
+        let api = phase2d_mock_api(&server);
+
+        for (id, purge, outcome, queries) in [
+            (
+                "att1",
+                false,
+                "Attachment att1 (a.png on page 12345) would be moved to the trash.",
+                &[""][..],
+            ),
+            (
+                "att1",
+                true,
+                "Attachment att1 (a.png on page 12345) would be moved to the trash, then purged \
+                 (deleted permanently).",
+                &["", "?purge=true"],
+            ),
+            (
+                "att2",
+                true,
+                "Trashed attachment att2 (a.png on page 12345) would be purged from the trash \
+                 (deleted permanently).",
+                &["?purge=true"],
+            ),
+        ] {
+            let yaml = delete_attachment_result(&api, id, purge, false, true)
+                .await
+                .unwrap();
+            let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+            assert_eq!(parsed["outcome"].as_str(), Some(outcome), "{yaml}");
+            let requests: Vec<_> = parsed["requests"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .map(|request| {
+                    assert_eq!(request["method"].as_str(), Some("DELETE"), "{yaml}");
+                    request["path"].as_str().unwrap().to_string()
+                })
+                .collect();
+            let expected: Vec<_> = queries
+                .iter()
+                .map(|query| format!("/wiki/api/v2/attachments/{id}{query}"))
+                .collect();
+            assert_eq!(requests, expected, "{yaml}");
+        }
+
+        let err = delete_attachment_result(&api, "att2", false, true, true)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("Deleting attachment att2 (a.png on page 12345) would be refused"),
+            "{err}"
+        );
+        assert!(err.contains("already in the trash"), "{err}");
+
+        let err = delete_attachment_result(&api, "att9", false, false, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("att9 does not exist"), "{err}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_attachment_delete_dry_run_on_server_dc_lists_both_requests() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/content/12",
+            serde_json::json!({
+                "id": "12", "type": "attachment", "title": "a.png", "status": "current"
+            }),
+        )
+        .await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+
+        let yaml = delete_attachment_result(&ConfluenceApi::new(client), "12", true, false, true)
+            .await
+            .unwrap();
+
+        assert!(
+            yaml.contains("would be moved to the trash, then purged (deleted permanently)."),
+            "{yaml}"
+        );
+        assert!(yaml.contains("path: /rest/api/content/12\n"), "{yaml}");
+        assert!(
+            yaml.contains("path: /rest/api/content/12?status=trashed"),
+            "{yaml}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_watcher_removal_dry_run_says_whether_there_is_a_watch() {
+        let server = wiremock::MockServer::start().await;
+        for (id, watching) in [("12345", true), ("999", false)] {
+            crate::test_support::mount_delete_target(
+                &server,
+                &format!("/wiki/rest/api/user/watch/content/{id}"),
+                serde_json::json!({"watching": watching}),
+            )
+            .await;
+        }
+        let api = phase2d_mock_api(&server);
+        let watched = WatchTarget::Content("12345");
+
+        let yaml = remove_watcher_result(&api, watched, None, false, true)
+            .await
+            .unwrap();
+        assert!(yaml.contains("Your watch of "), "{yaml}");
+        assert!(yaml.contains("would be removed."), "{yaml}");
+        assert!(
+            yaml.contains("path: /wiki/rest/api/user/watch/content/12345"),
+            "{yaml}"
+        );
+
+        let yaml = remove_watcher_result(&api, watched, Some(DRY_RUN_ACCOUNT), false, true)
+            .await
+            .unwrap();
+        assert!(
+            yaml.contains(&format!("Watcher {DRY_RUN_ACCOUNT} of ")),
+            "{yaml}"
+        );
+        assert!(yaml.contains("?accountId="), "{yaml}");
+
+        let unwatched = WatchTarget::Content("999");
+        for (account, who) in [
+            (None, "You are not watching".to_string()),
+            (
+                Some(DRY_RUN_ACCOUNT),
+                format!("{DRY_RUN_ACCOUNT} is not watching"),
+            ),
+        ] {
+            let yaml = remove_watcher_result(&api, unwatched, account, false, true)
+                .await
+                .unwrap();
+            assert!(yaml.contains("changed: false"), "{yaml}");
+            assert!(yaml.contains(&who), "{yaml}");
+        }
+
+        let missing = WatchTarget::Content("404");
+        let err = remove_watcher_result(&api, missing, None, false, true)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("so nothing was removed"),
+            "{err:#}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restriction_revoke_dry_run_says_whether_it_is_in_place() {
+        let server = wiremock::MockServer::start().await;
+        mount_devs_group(&server).await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/g-1",
+            serde_json::json!({}),
+        )
+        .await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/wiki/api/v2/pages/12345",
+            serde_json::json!({
+                "id": "12345", "title": "Plan", "status": "current", "spaceId": "1",
+                "version": {"number": 1}
+            }),
+        )
+        .await;
+        let api = phase2d_mock_api(&server);
+
+        let yaml =
+            revoke_restriction_result(&api, "12345", "read", None, Some("devs"), false, true)
+                .await
+                .unwrap();
+        assert!(
+            yaml.contains(
+                "The read restriction on page 12345 from group devs (g-1) would be revoked."
+            ),
+            "{yaml}"
+        );
+        assert!(
+            yaml.contains(
+                "path: /wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/g-1"
+            ),
+            "{yaml}"
+        );
+
+        let yaml = revoke_restriction_result(
+            &api,
+            "12345",
+            "update",
+            Some(DRY_RUN_ACCOUNT),
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("changed: false"), "{yaml}");
+        assert!(
+            yaml.contains("has no update restriction for user"),
+            "{yaml}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     #[tokio::test]
@@ -12557,6 +13035,7 @@ mod tests {
             "12345",
             &["draft".to_string()],
             false,
+            false,
         )
         .await
         .unwrap_err();
@@ -12585,6 +13064,7 @@ mod tests {
             "12345",
             &["draft".to_string(), "old".to_string()],
             true,
+            false,
         )
         .await
         .unwrap();
@@ -12601,6 +13081,7 @@ mod tests {
             "12345",
             &[],
             true,
+            false,
         )
         .await
         .unwrap_err();
@@ -12626,6 +13107,7 @@ mod tests {
             "12345",
             &["draft".to_string()],
             true,
+            false,
         )
         .await
         .unwrap_err();
@@ -14313,6 +14795,7 @@ mod tests {
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
             .confluence_comment_delete(Parameters(ConfluenceCommentDeleteParams {
+                dry_run: false,
                 comment_id: "555".to_string(),
                 kind: "inline".to_string(),
                 orphan_replies: false,
@@ -14506,6 +14989,7 @@ mod tests {
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
             .confluence_watcher_remove(Parameters(ConfluenceWatcherRemoveParams {
+                dry_run: false,
                 watch: ConfluenceWatchParams {
                     content_id: Some("12345".to_string()),
                     ..ConfluenceWatchParams::default()
@@ -14571,6 +15055,7 @@ mod tests {
             assert_eq!(result_text(&added), "---\nwatching: true");
             let removed = server
                 .confluence_watcher_remove(Parameters(ConfluenceWatcherRemoveParams {
+                    dry_run: false,
                     watch: params,
                     confirm: true,
                 }))
@@ -14602,6 +15087,7 @@ mod tests {
                 .unwrap_err(),
             server
                 .confluence_watcher_remove(Parameters(ConfluenceWatcherRemoveParams {
+                    dry_run: false,
                     watch: two(),
                     confirm: true,
                 }))
@@ -14807,6 +15293,7 @@ mod tests {
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
             .confluence_restriction_revoke(Parameters(ConfluenceRestrictionRevokeParams {
+                dry_run: false,
                 content_id: "12345".to_string(),
                 operation: "read".to_string(),
                 account_id: None,
@@ -15081,6 +15568,7 @@ mod tests {
         for purge in [None, Some(false), Some(true)] {
             let error = make_server()
                 .confluence_attachment_delete(Parameters(ConfluenceAttachmentDeleteParams {
+                    dry_run: false,
                     attachment_id: "att1".to_string(),
                     confirm: false,
                     purge,
@@ -15091,6 +15579,7 @@ mod tests {
         }
         let error = make_server()
             .confluence_watcher_remove(Parameters(ConfluenceWatcherRemoveParams {
+                dry_run: false,
                 watch: ConfluenceWatchParams {
                     content_id: Some("12345".to_string()),
                     ..ConfluenceWatchParams::default()
@@ -15102,6 +15591,7 @@ mod tests {
         assert!(error.message.contains("confirm: true"), "{}", error.message);
         let error = make_server()
             .confluence_restriction_revoke(Parameters(ConfluenceRestrictionRevokeParams {
+                dry_run: false,
                 content_id: "12345".to_string(),
                 operation: "read".to_string(),
                 account_id: None,
@@ -15141,6 +15631,7 @@ mod tests {
         let _env = EnvGuard::set(&srv.uri());
         let params = |purge| {
             Parameters(ConfluenceAttachmentDeleteParams {
+                dry_run: false,
                 attachment_id: "att1".to_string(),
                 confirm: true,
                 purge,
@@ -16587,7 +17078,7 @@ mod tests {
             .unwrap();
         assert!(yaml.contains("to blog post 777"), "{yaml}");
         let labels = ["news".to_string()];
-        let err = remove_labels_result(&api, blog, "777", &labels, false)
+        let err = remove_labels_result(&api, blog, "777", &labels, false, false)
             .await
             .unwrap_err();
         assert!(
@@ -16595,7 +17086,7 @@ mod tests {
                 .starts_with("Refusing to remove labels from blog post 777"),
             "{err}"
         );
-        let yaml = remove_labels_result(&api, blog, "777", &labels, true)
+        let yaml = remove_labels_result(&api, blog, "777", &labels, true, false)
             .await
             .unwrap();
         assert!(yaml.contains("from blog post 777"), "{yaml}");
@@ -17006,7 +17497,7 @@ mod tests {
             let result = match tool {
                 "list" => list_labels_yaml(&api, blog, "777", 0).await,
                 "add" => add_labels_result(&api, blog, "777", &labels).await,
-                _ => remove_labels_result(&api, blog, "777", &labels, true).await,
+                _ => remove_labels_result(&api, blog, "777", &labels, true, false).await,
             };
             assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
             assert_other_type_probed(&server, "777", blog).await;
@@ -17042,7 +17533,7 @@ mod tests {
             yaml.contains("Added 1 label(s) to blog post 777."),
             "{yaml}"
         );
-        let yaml = remove_labels_result(&api, page, "777", &labels, true)
+        let yaml = remove_labels_result(&api, page, "777", &labels, true, false)
             .await
             .unwrap();
         assert!(
@@ -17075,7 +17566,7 @@ mod tests {
                 ("add", add_labels_result(&api, asked, "777", &labels).await),
                 (
                     "remove",
-                    remove_labels_result(&api, asked, "777", &labels, true).await,
+                    remove_labels_result(&api, asked, "777", &labels, true, false).await,
                 ),
             ] {
                 assert_eq!(result.unwrap_err().to_string(), expected, "{tool} {blog}");

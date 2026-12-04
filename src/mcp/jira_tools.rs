@@ -23,13 +23,15 @@ use serde::{Deserialize, Serialize};
 
 use super::cancel::{tool_error_or_cancelled, TaskCall};
 use super::catalogue_cache::CatalogueCache;
-use super::dry_run::{dry_run_no_change_yaml, dry_run_outcome_yaml, dry_run_request_yaml};
+use super::dry_run::{
+    dry_run_delete_yaml, dry_run_no_change_yaml, dry_run_outcome_yaml, dry_run_request_yaml,
+};
 use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::server::JiraiyaServer;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::{board_types, AtlassianClient};
-use crate::atlassian::delete_target::capitalised;
+use crate::atlassian::delete_target::{capitalised, with_worklog_effects};
 use crate::atlassian::error::with_subtask_delete_hint;
 use crate::atlassian::jira_assign::JiraAssignment;
 use crate::atlassian::jira_deployment::ServerDcGap;
@@ -158,9 +160,14 @@ pub struct AttachmentDeleteParams {
     /// Attachment ID to delete.
     pub attachment_id: String,
     /// Must be `true` to confirm this destructive operation; without it the
-    /// tool refuses. Defaults to `false`.
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read the attachment and return the would-be request
+    /// (`outcome` naming it, method, path) without deleting it (and without
+    /// requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Result returned by [`attachment_upload_yaml`].
@@ -295,12 +302,19 @@ pub(crate) async fn attachment_upload_yaml(
 }
 
 /// Deletes an attachment by ID (guarded by `confirm`) and returns YAML
-/// `{status: ok}` on success.
+/// `{status: ok}` on success. A dry run needs no `confirm`: it reads the
+/// attachment and previews the delete.
 pub(crate) async fn attachment_delete_yaml(
     client: &AtlassianClient,
     attachment_id: &str,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
+    if dry_run {
+        let url = client.attachment_delete_url(attachment_id)?;
+        let target = client.attachment_delete_target(attachment_id).await?;
+        return dry_run_delete_yaml(&target, client.path_of(&url));
+    }
     if !confirm {
         return Err(anyhow!(
             "Refusing to delete attachment {attachment_id}: pass `confirm: true` to authorise this irreversible operation."
@@ -798,16 +812,27 @@ pub struct SprintDeleteParams {
     /// Sprint ID.
     pub sprint_id: u64,
     /// Must be `true` to authorise the irreversible delete; the tool refuses
-    /// (without calling the API) when `false`.
+    /// (without calling the API) when `false`. Not needed with `dry_run`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read the sprint and return the would-be request (`outcome`
+    /// naming it, method, path) without deleting it (and without requiring
+    /// `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 pub(crate) async fn sprint_delete_yaml(
     client: &AtlassianClient,
     sprint_id: u64,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
+    if dry_run {
+        let url = client.sprint_delete_url(sprint_id);
+        let target = client.sprint_delete_target(sprint_id).await?;
+        return dry_run_delete_yaml(&target, client.path_of(&url));
+    }
     if !confirm {
         return Err(anyhow!(
             "Refusing to delete sprint {sprint_id}: pass `confirm: true` to authorise this irreversible operation."
@@ -989,9 +1014,14 @@ pub struct VersionDeleteParams {
     #[serde(default)]
     pub move_custom_fields: std::collections::BTreeMap<String, String>,
     /// Must be `true` to authorise the irreversible delete; the tool refuses
-    /// (without calling the API) when `false`.
+    /// (without calling the API) when `false`. Not needed with `dry_run`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, check the moves, read the version and return the would-be
+    /// request (`outcome` naming it, method, path, body) without deleting it
+    /// (and without requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// The reply of `jira_version_release`: `status: ok` plus what the release
@@ -1101,7 +1131,28 @@ pub(crate) async fn version_delete_yaml(
     move_affected_issues_to: Option<&str>,
     move_custom_fields: &std::collections::BTreeMap<String, String>,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
+    let moves: Vec<(String, String)> = move_custom_fields
+        .iter()
+        .map(|(field, to)| (field.clone(), to.clone()))
+        .collect();
+    if dry_run {
+        // Bad moves are refused as the delete refuses them, before the read.
+        let request = client.version_delete_request(
+            version_id,
+            move_fix_issues_to,
+            move_affected_issues_to,
+            &moves,
+        )?;
+        let target = client.version_delete_target(version_id).await?;
+        return dry_run_outcome_yaml(
+            format!("{} would be deleted.", capitalised(&target)),
+            request.method,
+            client.path_of(&request.url),
+            request.body,
+        );
+    }
     if !confirm {
         return Err(anyhow!(
             "Refusing to delete version {version_id}: pass `confirm: true` to authorise this irreversible operation."
@@ -1112,10 +1163,7 @@ pub(crate) async fn version_delete_yaml(
             version_id,
             move_fix_issues_to,
             move_affected_issues_to,
-            &move_custom_fields
-                .iter()
-                .map(|(field, to)| (field.clone(), to.clone()))
-                .collect::<Vec<_>>(),
+            &moves,
         )
         .await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
@@ -1167,9 +1215,14 @@ pub struct ComponentDeleteParams {
     #[serde(default)]
     pub move_issues_to: Option<String>,
     /// Must be `true` to authorise the irreversible delete; the tool refuses
-    /// (without calling the API) when `false`.
+    /// (without calling the API) when `false`. Not needed with `dry_run`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read the component and return the would-be request
+    /// (`outcome` naming it, method, path) without deleting it (and without
+    /// requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 pub(crate) async fn component_list_yaml(client: &AtlassianClient, project: &str) -> Result<String> {
@@ -1209,7 +1262,13 @@ pub(crate) async fn component_delete_yaml(
     component_id: &str,
     move_issues_to: Option<&str>,
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
+    if dry_run {
+        let url = client.component_delete_url(component_id, move_issues_to)?;
+        let target = client.component_delete_target(component_id).await?;
+        return dry_run_delete_yaml(&target, client.path_of(&url));
+    }
     if !confirm {
         return Err(anyhow!(
             "Refusing to delete component {component_id}: pass `confirm: true` to authorise this irreversible operation."
@@ -2027,7 +2086,7 @@ pub struct WorklogDeleteParams {
     /// Worklog ID to delete (from `jira_worklog_list`).
     pub worklog_id: String,
     /// Must be `true` to authorise the irreversible delete; the tool refuses
-    /// (without calling the API) when `false`.
+    /// (without calling the API) when `false`. Not needed with `dry_run`.
     #[serde(default)]
     pub confirm: bool,
     /// How to change the issue's remaining estimate: `auto` (Jira's default)
@@ -2045,6 +2104,11 @@ pub struct WorklogDeleteParams {
     /// Whether Jira emails the issue's watchers (default `true`).
     #[serde(default = "default_notify_users")]
     pub notify_users: bool,
+    /// When true, read the worklog and return the would-be request (`outcome`
+    /// naming it and what the options do, method, path) without deleting it
+    /// (and without requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 impl WorklogDeleteParams {
@@ -2150,7 +2214,16 @@ pub(crate) async fn worklog_delete_yaml(
     worklog_id: &str,
     confirm: bool,
     options: &WorklogWriteOptions,
+    dry_run: bool,
 ) -> Result<String> {
+    if dry_run {
+        let url = client.worklog_delete_url(key, worklog_id, options)?;
+        let target = client.worklog_delete_target(key, worklog_id).await?;
+        return dry_run_delete_yaml(
+            &with_worklog_effects(&target, options),
+            client.path_of(&url),
+        );
+    }
     if !confirm {
         return Err(anyhow!(
             "Refusing to delete worklog {worklog_id} on {key}: pass `confirm: true` to authorise this irreversible operation."
@@ -2181,9 +2254,15 @@ pub struct LabelRemoveParams {
     /// Labels to remove. JIRA labels cannot contain spaces.
     pub labels: Vec<String>,
     /// Must be `true` to confirm this destructive operation; without it the
-    /// tool refuses. Defaults to `false`.
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
     #[serde(default)]
     pub confirm: bool,
+    /// When true, read the issue's labels and return the would-be request
+    /// (`outcome`, method, path, body), or say there is nothing to remove,
+    /// without changing the issue (and without requiring `confirm`). Defaults
+    /// to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// A label tool's answer: `status: ok` and what the tool did.
@@ -2210,15 +2289,48 @@ pub(crate) async fn label_add_yaml(
     .context("Failed to serialize label result as YAML")
 }
 
-/// Removes labels and reports `removed` and `not_present`.
+/// The dry run of [`label_remove_yaml`].
+async fn label_remove_preview(
+    client: &AtlassianClient,
+    key: &str,
+    labels: &[String],
+) -> Result<String> {
+    path_segment("issue key", key)?;
+    let plan = plan_label_removal(client, key, labels).await?;
+    if plan.removed.is_empty() {
+        return dry_run_no_change_yaml(format!(
+            "No labels would be removed from {key}: it does not have {}.",
+            plan.not_present.join(", ")
+        ));
+    }
+    let request = client.issue_labels_request(&plan.key, &[], &plan.requested())?;
+    let not_on = plan
+        .not_present_line()
+        .map(|line| format!(" {line}"))
+        .unwrap_or_default();
+    dry_run_outcome_yaml(
+        format!("{} would be removed.{not_on}", capitalised(&plan.what())),
+        request.method,
+        client.path_of(&request.url),
+        request.body,
+    )
+}
+
+/// Removes labels and reports `removed` and `not_present`. A dry run needs no
+/// `confirm`: it reads the issue's labels and previews the update, or says that
+/// none of them is on the issue, so nothing would be sent.
 pub(crate) async fn label_remove_yaml(
     client: &AtlassianClient,
     key: &str,
     labels: &[String],
     confirm: bool,
+    dry_run: bool,
 ) -> Result<String> {
     if requested_labels(labels).is_empty() {
         return Err(anyhow!("No labels supplied."));
+    }
+    if dry_run {
+        return label_remove_preview(client, key, labels).await;
     }
     if !confirm {
         return Err(anyhow!(
@@ -2467,13 +2579,19 @@ pub struct DeleteParams {
     /// JIRA issue key to delete (e.g., `PROJ-123`).
     pub key: String,
     /// Must be `true` to confirm this destructive operation; without it the
-    /// tool refuses. Defaults to `false`.
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
     #[serde(default)]
     pub confirm: bool,
     /// Deletes the issue's sub-tasks with it. Jira refuses to delete an issue
     /// that has sub-tasks without this. Default `false`.
     #[serde(default)]
     pub delete_subtasks: bool,
+    /// When true, read the issue and its sub-tasks and return the would-be
+    /// request (`outcome` naming them, method, path), or fail as the delete
+    /// would for sub-tasks without `delete_subtasks`, without deleting
+    /// anything (and without requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// The refusal returned when `confirm` is not `true`.
@@ -2504,12 +2622,39 @@ pub(crate) async fn delete_refusal(
     }
 }
 
+/// The dry run of [`delete_yaml`]: the issue, and any sub-tasks that would go
+/// with it, as read.
+async fn delete_preview(
+    client: &AtlassianClient,
+    key: &str,
+    delete_subtasks: bool,
+) -> Result<String> {
+    let url = client.issue_delete_url(key, delete_subtasks)?;
+    let issue = client
+        .issue_delete_target(key, delete_subtasks, "`delete_subtasks: true`")
+        .await?;
+    let with = issue
+        .subtasks
+        .map(|subtasks| format!(", and with it its {}: {}", subtasks.count, subtasks.list))
+        .unwrap_or_default();
+    dry_run_outcome_yaml(
+        format!("{} would be deleted{with}.", issue.name),
+        "DELETE",
+        client.path_of(&url),
+        None,
+    )
+}
+
 pub(crate) async fn delete_yaml(
     client: &AtlassianClient,
     key: &str,
     confirm: bool,
     delete_subtasks: bool,
+    dry_run: bool,
 ) -> Result<String> {
+    if dry_run {
+        return delete_preview(client, key, delete_subtasks).await;
+    }
     if !confirm {
         return Err(delete_refusal(Some(client), key, delete_subtasks).await);
     }
@@ -2679,8 +2824,11 @@ impl JiraiyaServer {
         description = "Delete a JIRA attachment by ID. **DESTRUCTIVE AND IRREVERSIBLE** (JIRA \
                        has no trash). You must explicitly pass `confirm: true` for the deletion \
                        to proceed; otherwise the tool returns an error without contacting the \
-                       API. Returns YAML `{status: ok}` on success. Mirrors `jiraiya \
-                       jira attachment delete --force`.",
+                       API. Returns YAML `{status: ok}` on success. Set `dry_run: true` (no \
+                       `confirm` needed) to read the attachment and preview the request \
+                       (`outcome` naming it, method, path) without deleting it; one that does \
+                       not exist fails the dry run. Mirrors `jiraiya \
+                       jira attachment delete --force` (and `--dry-run`).",
         annotations(
             title = "Delete Jira attachment",
             read_only_hint = false,
@@ -2695,7 +2843,7 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         // Reject before loading credentials so a missing-config environment can
         // still see the destructive guard.
-        if !params.confirm {
+        if !params.confirm && !params.dry_run {
             return Err(tool_error(anyhow!(
                 "Refusing to delete attachment {}: pass `confirm: true` to authorise this irreversible operation.",
                 params.attachment_id
@@ -2703,7 +2851,13 @@ impl JiraiyaServer {
         }
         let yaml = (async {
             let (client, _) = create_client()?;
-            attachment_delete_yaml(&client, &params.attachment_id, params.confirm).await
+            attachment_delete_yaml(
+                &client,
+                &params.attachment_id,
+                params.confirm,
+                params.dry_run,
+            )
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -3175,7 +3329,10 @@ impl JiraiyaServer {
     #[tool(
         description = "Delete a JIRA sprint (by `sprint_id`). Irreversible: pass `confirm: true` \
                        to authorise — without it the tool refuses and makes no API call. Returns \
-                       YAML `{status: ok}`. Mirrors `jiraiya jira sprint delete`.",
+                       YAML `{status: ok}`. Set `dry_run: true` (no `confirm` needed) to read \
+                       the sprint and preview the request (`outcome` naming it, method, path) \
+                       without deleting it; one that does not exist fails the dry run. Mirrors \
+                       `jiraiya jira sprint delete` (and `--dry-run`).",
         annotations(
             title = "Delete Jira sprint",
             read_only_hint = false,
@@ -3190,7 +3347,7 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            sprint_delete_yaml(&client, params.sprint_id, params.confirm).await
+            sprint_delete_yaml(&client, params.sprint_id, params.confirm, params.dry_run).await
         })
         .await
         .map_err(tool_error)?;
@@ -3477,8 +3634,11 @@ impl JiraiyaServer {
                        custom fields via `move_custom_fields` (Jira Cloud only). \
                        Irreversible: pass \
                        `confirm: true` to authorise — without it the tool refuses and makes no \
-                       API call. Returns YAML `{status: ok}`. Mirrors `jiraiya jira \
-                       version delete`.",
+                       API call. Returns YAML `{status: ok}`. Set `dry_run: true` (no `confirm` \
+                       needed) to check the moves, read the version and preview the request \
+                       (`outcome` naming it, method, path, body) without deleting it; one that \
+                       does not exist fails the dry run. Mirrors `jiraiya jira \
+                       version delete` (and `--dry-run`).",
         annotations(
             title = "Delete Jira version",
             read_only_hint = false,
@@ -3500,6 +3660,7 @@ impl JiraiyaServer {
                 params.move_affected_issues_to.as_deref(),
                 &params.move_custom_fields,
                 params.confirm,
+                params.dry_run,
             )
             .await
         })
@@ -3604,8 +3765,11 @@ impl JiraiyaServer {
         description = "Delete a JIRA component (by `component_id` from `jira_component_list`). \
                        Optionally reassign referencing issues via `move_issues_to`. \
                        Irreversible: pass `confirm: true` to authorise — without it the tool \
-                       refuses and makes no API call. Returns YAML `{status: ok}`. Mirrors \
-                       `jiraiya jira component delete`.",
+                       refuses and makes no API call. Returns YAML `{status: ok}`. Set \
+                       `dry_run: true` (no `confirm` needed) to read the component and preview \
+                       the request (`outcome` naming it, method, path) without deleting it; \
+                       one that does not exist fails the dry run. Mirrors \
+                       `jiraiya jira component delete` (and `--dry-run`).",
         annotations(
             title = "Delete Jira component",
             read_only_hint = false,
@@ -3625,6 +3789,7 @@ impl JiraiyaServer {
                 &params.component_id,
                 params.move_issues_to.as_deref(),
                 params.confirm,
+                params.dry_run,
             )
             .await
         })
@@ -4298,8 +4463,11 @@ impl JiraiyaServer {
                        increases the remaining estimate by the time removed; \
                        `adjust_estimate` changes that (`leave`, `new` with `new_estimate`, \
                        `manual` with `increase_by`). `notify_users: false` skips the watcher \
-                       email. Returns YAML `{status: ok}`. Mirrors `jiraiya jira worklog \
-                       delete`.",
+                       email. Returns YAML `{status: ok}`. Set `dry_run: true` (no `confirm` \
+                       needed) to read the worklog and preview the request (`outcome` naming it \
+                       and what the options do, method, path) without deleting it; one that \
+                       does not exist fails the dry run. Mirrors `jiraiya jira worklog \
+                       delete` (and `--dry-run`).",
         annotations(
             title = "Delete Jira worklog",
             read_only_hint = false,
@@ -4321,6 +4489,7 @@ impl JiraiyaServer {
                 &params.worklog_id,
                 params.confirm,
                 &options,
+                params.dry_run,
             )
             .await
         })
@@ -4365,8 +4534,11 @@ impl JiraiyaServer {
                        issue's other labels untouched). Requires `confirm: true`. Reads the \
                        issue's labels first, to report what changed (nothing is sent when it \
                        has none of them); returns YAML \
-                       `{status: ok, key, removed, not_present}`. Mirrors `jiraiya jira label \
-                       remove`.",
+                       `{status: ok, key, removed, not_present}`. Set `dry_run: true` (no \
+                       `confirm` needed) to read the labels and preview the request (`outcome`, \
+                       method, path, body), or `changed: false` when the issue has none of \
+                       them, without changing the issue. Mirrors `jiraiya jira label \
+                       remove` (and `--dry-run`).",
         annotations(
             title = "Remove Jira labels",
             read_only_hint = false,
@@ -4381,7 +4553,14 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            label_remove_yaml(&client, &params.key, &params.labels, params.confirm).await
+            label_remove_yaml(
+                &client,
+                &params.key,
+                &params.labels,
+                params.confirm,
+                params.dry_run,
+            )
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -4717,8 +4896,12 @@ impl JiraiyaServer {
                        the tool deletes nothing and returns an error (which, with \
                        `delete_subtasks: true`, names the sub-tasks that would go too). Jira refuses to delete an issue that \
                        has sub-tasks unless `delete_subtasks: true` is also passed, which \
-                       deletes them with it. Returns YAML `{status: ok}` on success. Mirrors \
-                       `jiraiya jira delete`.",
+                       deletes them with it. Returns YAML `{status: ok}` on success. Set \
+                       `dry_run: true` (no `confirm` needed) to read the issue and preview the \
+                       request (`outcome` naming the issue and any sub-tasks that would go with \
+                       it, method, path) without deleting anything; a missing issue fails the \
+                       dry run, as do sub-tasks without `delete_subtasks`. Mirrors \
+                       `jiraiya jira delete` (and `--dry-run`).",
         annotations(
             title = "Delete Jira issue",
             read_only_hint = false,
@@ -4737,12 +4920,19 @@ impl JiraiyaServer {
             // sub-tasks.
             let client = match create_client() {
                 Ok((client, _)) => client,
-                Err(_) if !params.confirm => {
+                Err(_) if !params.confirm && !params.dry_run => {
                     return Err(delete_refusal(None, &params.key, params.delete_subtasks).await)
                 }
                 Err(e) => return Err(e),
             };
-            delete_yaml(&client, &params.key, params.confirm, params.delete_subtasks).await
+            delete_yaml(
+                &client,
+                &params.key,
+                params.confirm,
+                params.delete_subtasks,
+                params.dry_run,
+            )
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -5181,7 +5371,7 @@ mod tests {
     #[tokio::test]
     async fn attachment_delete_yaml_requires_confirm() {
         let client = mock_client("https://example.atlassian.net");
-        let err = attachment_delete_yaml(&client, "10042", false)
+        let err = attachment_delete_yaml(&client, "10042", false, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("confirm: true"));
@@ -5198,7 +5388,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let yaml = attachment_delete_yaml(&client, "10042", true)
+        let yaml = attachment_delete_yaml(&client, "10042", true, false)
             .await
             .unwrap();
         assert!(yaml.contains("status: ok"));
@@ -5354,6 +5544,7 @@ mod tests {
         let srv = JiraiyaServer::new();
         let result = srv
             .jira_attachment_delete(Parameters(AttachmentDeleteParams {
+                dry_run: false,
                 attachment_id: "10042".to_string(),
                 confirm: false,
             }))
@@ -5375,6 +5566,7 @@ mod tests {
         let srv = JiraiyaServer::new();
         let result = srv
             .jira_attachment_delete(Parameters(AttachmentDeleteParams {
+                dry_run: false,
                 attachment_id: "10042".to_string(),
                 confirm: true,
             }))
@@ -6253,7 +6445,9 @@ mod tests {
     #[tokio::test]
     async fn sprint_delete_yaml_without_confirm_refuses() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = sprint_delete_yaml(&client, 42, false).await.unwrap_err();
+        let err = sprint_delete_yaml(&client, 42, false, false)
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("Refusing to delete sprint 42"));
         assert!(msg.contains("confirm: true"));
@@ -6268,7 +6462,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = sprint_delete_yaml(&client, 42, true).await.unwrap();
+        let yaml = sprint_delete_yaml(&client, 42, true, false).await.unwrap();
         assert!(yaml.contains("ok"));
     }
 
@@ -6596,7 +6790,7 @@ mod tests {
     #[tokio::test]
     async fn version_delete_yaml_without_confirm_refuses() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = version_delete_yaml(&client, "100", None, None, &BTreeMap::new(), false)
+        let err = version_delete_yaml(&client, "100", None, None, &BTreeMap::new(), false, false)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -6619,7 +6813,7 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let moves = BTreeMap::from([("customfield_10010".to_string(), "102".to_string())]);
-        let yaml = version_delete_yaml(&client, "100", Some("101"), None, &moves, true)
+        let yaml = version_delete_yaml(&client, "100", Some("101"), None, &moves, true, false)
             .await
             .unwrap();
         assert_eq!(yaml, "status: ok\n");
@@ -6672,7 +6866,7 @@ mod tests {
     #[tokio::test]
     async fn component_delete_yaml_without_confirm_refuses() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = component_delete_yaml(&client, "1", None, false)
+        let err = component_delete_yaml(&client, "1", None, false, false)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -6689,7 +6883,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = component_delete_yaml(&client, "1", None, true)
+        let yaml = component_delete_yaml(&client, "1", None, true, false)
             .await
             .unwrap();
         assert!(yaml.contains("ok"));
@@ -8489,6 +8683,7 @@ mod tests {
             "100",
             false,
             &WorklogWriteOptions::default(),
+            false,
         )
         .await
         .unwrap_err();
@@ -8512,6 +8707,7 @@ mod tests {
             "100",
             true,
             &WorklogWriteOptions::default(),
+            false,
         )
         .await
         .unwrap();
@@ -8927,6 +9123,7 @@ mod tests {
             .await;
         let delete = JiraiyaServer::new()
             .jira_worklog_delete(Parameters(WorklogDeleteParams {
+                dry_run: false,
                 key: "PROJ-1".to_string(),
                 worklog_id: "100".to_string(),
                 confirm: true,
@@ -9003,6 +9200,7 @@ mod tests {
             "PROJ-1",
             &["stale".to_string(), "not-there".to_string()],
             true,
+            false,
         )
         .await
         .unwrap();
@@ -9017,7 +9215,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_issue_labels(&server).await;
         let client = mock_client(&server.uri());
-        let yaml = label_remove_yaml(&client, "PROJ-1", &["not-there".to_string()], true)
+        let yaml = label_remove_yaml(&client, "PROJ-1", &["not-there".to_string()], true, false)
             .await
             .unwrap();
         assert_eq!(
@@ -9041,7 +9239,7 @@ mod tests {
     async fn label_remove_yaml_without_confirm_sends_nothing() {
         let server = MockServer::start().await;
         let client = mock_client(&server.uri());
-        let err = label_remove_yaml(&client, "PROJ-1", &["stale".to_string()], false)
+        let err = label_remove_yaml(&client, "PROJ-1", &["stale".to_string()], false, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("confirm: true"));
@@ -9058,11 +9256,11 @@ mod tests {
     #[tokio::test]
     async fn label_remove_yaml_empty_errors() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = label_remove_yaml(&client, "PROJ-1", &[], true)
+        let err = label_remove_yaml(&client, "PROJ-1", &[], true, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("No labels"));
-        let err = label_remove_yaml(&client, "PROJ-1", &[" ".to_string()], false)
+        let err = label_remove_yaml(&client, "PROJ-1", &[" ".to_string()], false, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("No labels"));
@@ -9903,7 +10101,7 @@ mod tests {
     async fn delete_yaml_requires_confirm_true() {
         // Without `delete_subtasks` the refusal reads nothing.
         let client = mock_client("http://nowhere.invalid");
-        let err = delete_yaml(&client, "PROJ-1", false, false)
+        let err = delete_yaml(&client, "PROJ-1", false, false, false)
             .await
             .unwrap_err();
         assert_eq!(
@@ -9922,7 +10120,7 @@ mod tests {
         )
         .await;
         let client = mock_client(&server.uri());
-        let err = delete_yaml(&client, "PROJ-1", false, true)
+        let err = delete_yaml(&client, "PROJ-1", false, true, false)
             .await
             .unwrap_err();
         assert_eq!(
@@ -9944,7 +10142,7 @@ mod tests {
         )
         .await;
         let client = mock_client(&server.uri());
-        let err = delete_yaml(&client, "PROJ-1", false, true)
+        let err = delete_yaml(&client, "PROJ-1", false, true, false)
             .await
             .unwrap_err();
         assert!(err.to_string().ends_with("irreversible operation."));
@@ -9955,7 +10153,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_refusal_read(&server, ResponseTemplate::new(404)).await;
         let client = mock_client(&server.uri());
-        let err = delete_yaml(&client, "PROJ-1", false, true)
+        let err = delete_yaml(&client, "PROJ-1", false, true, false)
             .await
             .unwrap_err();
         assert!(err.to_string().ends_with("irreversible operation."));
@@ -9977,7 +10175,9 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = delete_yaml(&client, "PROJ-1", true, false).await.unwrap();
+        let yaml = delete_yaml(&client, "PROJ-1", true, false, false)
+            .await
+            .unwrap();
         assert!(yaml.contains("ok"));
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests[0].url.query(), None);
@@ -9994,7 +10194,9 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = delete_yaml(&client, "PROJ-1", true, true).await.unwrap();
+        let yaml = delete_yaml(&client, "PROJ-1", true, true, false)
+            .await
+            .unwrap();
         assert!(yaml.contains("ok"));
     }
 
@@ -10007,7 +10209,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = delete_yaml(&client, "PROJ-1", true, false)
+        let err = delete_yaml(&client, "PROJ-1", true, false, false)
             .await
             .unwrap_err();
         assert_eq!(
@@ -10026,7 +10228,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = delete_yaml(&client, "PROJ-1", true, true)
+        let err = delete_yaml(&client, "PROJ-1", true, true, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("HTTP 400"));
@@ -10041,10 +10243,269 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = delete_yaml(&client, "PROJ-1", true, false)
+        let err = delete_yaml(&client, "PROJ-1", true, false, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    // ── dry runs of deletes and removals (rust-works/jiraiya#541) ──
+
+    /// Answers `GET route` with `body`.
+    async fn mount_read(server: &MockServer, route: &str, body: serde_json::Value) {
+        crate::test_support::mount_delete_target(server, route, body).await;
+    }
+
+    /// The `outcome`, `method` and `path` of a one-request dry run.
+    fn planned(yaml: &str) -> (String, String, String) {
+        let parsed: serde_norway::Value = serde_norway::from_str(yaml).unwrap();
+        assert_eq!(parsed["dry_run"].as_bool(), Some(true), "{yaml}");
+        let field = |name: &str| parsed[name].as_str().unwrap_or_default().to_string();
+        (field("outcome"), field("method"), field("path"))
+    }
+
+    fn one_delete(outcome: &str, path: &str) -> (String, String, String) {
+        (outcome.to_string(), "DELETE".to_string(), path.to_string())
+    }
+
+    #[tokio::test]
+    async fn attachment_sprint_and_component_delete_dry_runs_name_their_targets() {
+        let server = MockServer::start().await;
+        mount_read(
+            &server,
+            "/rest/api/3/attachment/10042",
+            serde_json::json!({"filename": "report.pdf"}),
+        )
+        .await;
+        mount_read(
+            &server,
+            "/rest/agile/1.0/sprint/42",
+            serde_json::json!({"id": 42, "name": "Sprint 5", "state": "closed"}),
+        )
+        .await;
+        mount_read(
+            &server,
+            "/rest/api/3/component/1",
+            serde_json::json!({"name": "Backend", "project": "PROJ"}),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+
+        let yaml = attachment_delete_yaml(&client, "10042", false, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            planned(&yaml),
+            one_delete(
+                "Attachment 10042 (report.pdf) would be deleted.",
+                "/rest/api/3/attachment/10042"
+            )
+        );
+        let yaml = sprint_delete_yaml(&client, 42, false, true).await.unwrap();
+        assert_eq!(
+            planned(&yaml),
+            one_delete(
+                "Sprint 42 (Sprint 5, closed) would be deleted.",
+                "/rest/agile/1.0/sprint/42"
+            )
+        );
+        let yaml = component_delete_yaml(&client, "1", Some("2"), false, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            planned(&yaml),
+            one_delete(
+                "Component 1 (Backend in PROJ) would be deleted.",
+                "/rest/api/3/component/1?moveIssuesTo=2"
+            )
+        );
+
+        for result in [
+            attachment_delete_yaml(&client, "404", false, true).await,
+            sprint_delete_yaml(&client, 404, false, true).await,
+            component_delete_yaml(&client, "404", None, false, true).await,
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("404 does not exist"), "{err}");
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn version_delete_dry_run_shows_the_request_and_refuses_bad_moves() {
+        let server = MockServer::start().await;
+        mount_read(
+            &server,
+            "/rest/api/3/version/100",
+            serde_json::json!({"name": "1.0"}),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        let moves = BTreeMap::from([("customfield_10010".to_string(), "101".to_string())]);
+
+        let yaml = version_delete_yaml(&client, "100", Some("101"), None, &moves, false, true)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            planned(&yaml),
+            (
+                "Version 100 (1.0) would be deleted.".to_string(),
+                "POST".to_string(),
+                "/rest/api/3/version/100/removeAndSwap".to_string()
+            )
+        );
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(parsed["body"]["moveFixIssuesTo"].as_u64(), Some(101));
+        assert_eq!(
+            parsed["body"]["customFieldReplacementList"][0]["customFieldId"].as_u64(),
+            Some(10010),
+            "{yaml}"
+        );
+
+        // A bad move is refused before anything is read.
+        let before = server.received_requests().await.unwrap().len();
+        let none = BTreeMap::new();
+        let err = version_delete_yaml(&client, "100", Some("next"), None, &none, false, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("next"), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
+
+        let err = version_delete_yaml(&client, "404", None, None, &none, false, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Version 404 does not exist"), "{err}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn worklog_delete_dry_run_says_what_the_options_would_do() {
+        let server = MockServer::start().await;
+        mount_read(
+            &server,
+            "/rest/api/3/issue/PROJ-1/worklog/100",
+            serde_json::json!({"timeSpent": "2h"}),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        let options = WorklogWriteOptions {
+            notify_users: false,
+            ..WorklogWriteOptions::default()
+        };
+
+        let yaml = worklog_delete_yaml(&client, "PROJ-1", "100", false, &options, true)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            planned(&yaml),
+            one_delete(
+                "Worklog 100 on PROJ-1 (2h; watchers not emailed) would be deleted.",
+                "/rest/api/3/issue/PROJ-1/worklog/100?notifyUsers=false"
+            )
+        );
+        let err = worklog_delete_yaml(&client, "PROJ-1", "404", false, &options, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("404 on PROJ-1 does not exist"), "{err}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn label_remove_dry_run_previews_the_update_or_says_nothing_would_change() {
+        let server = MockServer::start().await;
+        mount_issue_labels(&server).await;
+        let client = mock_client(&server.uri());
+
+        let labels = ["stale".to_string(), "not-there".to_string()];
+        let yaml = label_remove_yaml(&client, "PROJ-1", &labels, false, true)
+            .await
+            .unwrap();
+        let (outcome, method, path) = planned(&yaml);
+        assert!(outcome.contains("stale"), "{yaml}");
+        assert!(outcome.contains("would be removed."), "{yaml}");
+        assert!(outcome.contains("not-there"), "{yaml}");
+        assert_eq!(
+            (method.as_str(), path.as_str()),
+            ("PUT", "/rest/api/3/issue/PROJ-1")
+        );
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        let ops = &parsed["body"]["update"]["labels"];
+        assert_eq!(ops[0]["remove"].as_str(), Some("stale"), "{yaml}");
+        assert_eq!(ops[1]["remove"].as_str(), Some("not-there"), "{yaml}");
+
+        let absent = ["not-there".to_string()];
+        let yaml = label_remove_yaml(&client, "PROJ-1", &absent, false, true)
+            .await
+            .unwrap();
+        assert!(yaml.contains("changed: false"), "{yaml}");
+        assert!(yaml.contains("it does not have not-there."), "{yaml}");
+
+        let err = label_remove_yaml(&client, "PROJ-404", &absent, false, true).await;
+        assert!(err.is_err());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn issue_delete_dry_run_names_the_subtasks_and_refuses_as_the_delete_does() {
+        let server = MockServer::start().await;
+        mount_read(
+            &server,
+            "/rest/api/3/issue/PROJ-1",
+            serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "Parent",
+                    "subtasks": [{"key": "PROJ-2", "fields": {"summary": "First"}}]
+                }
+            }),
+        )
+        .await;
+        mount_read(
+            &server,
+            "/rest/api/3/issue/PROJ-3",
+            serde_json::json!({"key": "PROJ-3", "fields": {"summary": "Alone"}}),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+
+        let err = delete_yaml(&client, "PROJ-1", false, false, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Not deleting PROJ-1 (Parent)"), "{err}");
+        assert!(err.contains("`delete_subtasks: true`"), "{err}");
+
+        let yaml = delete_yaml(&client, "PROJ-1", false, true, true)
+            .await
+            .unwrap();
+        let (outcome, method, path) = planned(&yaml);
+        assert!(
+            outcome.starts_with("PROJ-1 (Parent) would be deleted, and with it its "),
+            "{yaml}"
+        );
+        assert!(outcome.contains("PROJ-2"), "{yaml}");
+        assert_eq!(method, "DELETE");
+        assert_eq!(path, "/rest/api/3/issue/PROJ-1?deleteSubtasks=true");
+
+        let yaml = delete_yaml(&client, "PROJ-3", false, false, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            planned(&yaml),
+            one_delete(
+                "PROJ-3 (Alone) would be deleted.",
+                "/rest/api/3/issue/PROJ-3"
+            )
+        );
+        assert!(delete_yaml(&client, "PROJ-404", false, false, true)
+            .await
+            .is_err());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     // ── #[tool] handler wrappers (create_client boundary) ──────────
@@ -10080,6 +10541,7 @@ mod tests {
         let (_g, _home) = handler_env(&server);
         let r = JiraiyaServer::new()
             .jira_delete(Parameters(DeleteParams {
+                dry_run: false,
                 key: "PROJ-1".to_string(),
                 confirm: true,
                 delete_subtasks: true,
@@ -10100,6 +10562,7 @@ mod tests {
         let (_g, _home) = handler_env(&server);
         let err = JiraiyaServer::new()
             .jira_delete(Parameters(DeleteParams {
+                dry_run: false,
                 key: "PROJ-1".to_string(),
                 confirm: false,
                 delete_subtasks: true,
@@ -10116,6 +10579,7 @@ mod tests {
         let srv = JiraiyaServer::new();
         let err = srv
             .jira_delete(Parameters(DeleteParams {
+                dry_run: false,
                 key: "PROJ-1".to_string(),
                 confirm: false,
                 delete_subtasks: false,
@@ -10125,6 +10589,7 @@ mod tests {
         assert!(err.message.starts_with("Refusing to delete PROJ-1"));
         let err = srv
             .jira_delete(Parameters(DeleteParams {
+                dry_run: false,
                 key: "PROJ-1".to_string(),
                 confirm: true,
                 delete_subtasks: false,
@@ -10174,6 +10639,7 @@ mod tests {
         let (_g, _home) = handler_env(&server);
         let r = JiraiyaServer::new()
             .jira_worklog_delete(Parameters(WorklogDeleteParams {
+                dry_run: false,
                 key: "PROJ-1".to_string(),
                 worklog_id: "100".to_string(),
                 confirm: true,
@@ -10271,6 +10737,7 @@ mod tests {
         let (_g, _home) = handler_env(&server);
         let r = JiraiyaServer::new()
             .jira_version_delete(Parameters(VersionDeleteParams {
+                dry_run: false,
                 version_id: "10000".to_string(),
                 move_fix_issues_to: None,
                 move_affected_issues_to: None,
@@ -10413,6 +10880,7 @@ mod tests {
         let (_g, _home) = handler_env(&server);
         let r = JiraiyaServer::new()
             .jira_sprint_delete(Parameters(SprintDeleteParams {
+                dry_run: false,
                 sprint_id: 42,
                 confirm: true,
             }))
@@ -10453,6 +10921,7 @@ mod tests {
         let (_g, _home) = handler_env(&server);
         let r = JiraiyaServer::new()
             .jira_label_remove(Parameters(LabelRemoveParams {
+                dry_run: false,
                 key: "PROJ-1".to_string(),
                 labels: vec!["stale".to_string()],
                 confirm: true,
@@ -10539,6 +11008,7 @@ mod tests {
         let (_g, _home) = handler_env(&server);
         let r = JiraiyaServer::new()
             .jira_component_delete(Parameters(ComponentDeleteParams {
+                dry_run: false,
                 component_id: "10000".to_string(),
                 move_issues_to: None,
                 confirm: true,

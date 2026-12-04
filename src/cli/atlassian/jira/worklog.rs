@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::delete_target::with_worklog_effects;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{
     JiraVisibilityChange, JiraWorklog, JiraWorklogList, WorklogEstimate, WorklogEstimateMode,
@@ -493,7 +494,7 @@ impl DeleteCommand {
             let target = client
                 .worklog_delete_target(&self.key, &self.worklog_id)
                 .await?;
-            let target = with_effects(&target, &delete_effects(&options));
+            let target = with_worklog_effects(&target, &options);
             let prompt = format!("Delete {target}? [y/N] ");
             let dry_run_message = format!("Would delete {target}.");
 
@@ -525,45 +526,6 @@ impl DeleteCommand {
         )?;
 
         Ok(())
-    }
-}
-
-/// `target` followed by `effects` (` (…)` or empty), in one pair of
-/// parentheses when `target` already ends in one:
-/// `worklog 100 on PROJ-1 (2h, by A User; watchers not emailed)`.
-fn with_effects(target: &str, effects: &str) -> String {
-    match (target.strip_suffix(')'), effects.strip_prefix(" (")) {
-        (Some(open), Some(more)) => format!("{open}; {more}"),
-        _ => format!("{target}{effects}"),
-    }
-}
-
-/// What a delete's options do beyond removing the worklog, for the prompt and
-/// the dry run: ` (…)`, or empty when every option is Jira's default.
-fn delete_effects(options: &WorklogWriteOptions) -> String {
-    let mut effects = Vec::new();
-    match &options.estimate {
-        None => {}
-        Some(WorklogEstimate::Auto) => {
-            effects.push("remaining estimate increased by the time removed".to_string());
-        }
-        Some(WorklogEstimate::Leave) => {
-            effects.push("remaining estimate left unchanged".to_string());
-        }
-        Some(WorklogEstimate::New(estimate)) => {
-            effects.push(format!("remaining estimate set to {estimate}"));
-        }
-        Some(WorklogEstimate::Manual(amount)) => {
-            effects.push(format!("remaining estimate increased by {amount}"));
-        }
-    }
-    if !options.notify_users {
-        effects.push("watchers not emailed".to_string());
-    }
-    if effects.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", effects.join("; "))
     }
 }
 
@@ -2080,52 +2042,6 @@ mod tests {
         assert_eq!(
             only_query(&server).await.as_deref(),
             Some("adjustEstimate=new&newEstimate=1d")
-        );
-    }
-
-    #[test]
-    fn delete_effects_name_every_non_default_option() {
-        let with = |estimate, notify_users| WorklogWriteOptions {
-            estimate,
-            notify_users,
-            visibility: None,
-        };
-        assert_eq!(delete_effects(&with(None, true)), "");
-        assert_eq!(
-            delete_effects(&with(Some(WorklogEstimate::Auto), true)),
-            " (remaining estimate increased by the time removed)"
-        );
-        assert_eq!(
-            delete_effects(&with(Some(WorklogEstimate::Leave), false)),
-            " (remaining estimate left unchanged; watchers not emailed)"
-        );
-        assert_eq!(
-            delete_effects(&with(Some(WorklogEstimate::New("0m".to_string())), true)),
-            " (remaining estimate set to 0m)"
-        );
-        assert_eq!(
-            delete_effects(&with(Some(WorklogEstimate::Manual("1h".to_string())), true)),
-            " (remaining estimate increased by 1h)"
-        );
-        assert_eq!(
-            delete_effects(&with(None, false)),
-            " (watchers not emailed)"
-        );
-    }
-
-    #[test]
-    fn with_effects_shares_the_targets_parentheses() {
-        assert_eq!(
-            with_effects("worklog 1 on P-1 (2h)", " (watchers not emailed)"),
-            "worklog 1 on P-1 (2h; watchers not emailed)"
-        );
-        assert_eq!(
-            with_effects("worklog 1 on P-1", " (watchers not emailed)"),
-            "worklog 1 on P-1 (watchers not emailed)"
-        );
-        assert_eq!(
-            with_effects("worklog 1 on P-1 (2h)", ""),
-            "worklog 1 on P-1 (2h)"
         );
     }
 

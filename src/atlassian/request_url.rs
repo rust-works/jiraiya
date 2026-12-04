@@ -127,7 +127,7 @@ fn without_gateway_prefix(path: &str) -> &str {
 
 /// The path and query of `url` when it is an absolute `http`/`https` URL
 /// (empty when it has none), `None` when it is not one.
-fn url_path(url: &str) -> Option<&str> {
+pub(crate) fn url_path(url: &str) -> Option<&str> {
     url.split_once("://")
         .filter(|(scheme, _)| matches!(*scheme, "http" | "https"))
         .map(|(_, rest)| rest.find('/').map_or("", |start| &rest[start..]))

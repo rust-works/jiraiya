@@ -180,7 +180,7 @@ impl From<FilterEntry> for JiraFilter {
 impl AtlassianClient {
     /// `{instance}/rest/api/3/filter/{id}`, with the ID encoded as one path
     /// segment.
-    fn filter_url(&self, filter_id: &str) -> Result<String> {
+    pub(crate) fn filter_url(&self, filter_id: &str) -> Result<String> {
         Ok(self.jira_api_url(&format!("filter/{}", path_segment("filter ID", filter_id)?)))
     }
 
