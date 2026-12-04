@@ -380,6 +380,16 @@ pub(crate) struct CurrentIssues {
     pub(crate) missing: Vec<String>,
 }
 
+/// An issue a key or ID stands for, as [`AtlassianClient::read_named_issues`]
+/// finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamedIssue {
+    /// Its ID.
+    pub(crate) id: String,
+    /// Its key, as Jira spells it now.
+    pub(crate) key: String,
+}
+
 /// An entry of a `subtasks` field.
 #[derive(Debug, Deserialize)]
 pub(crate) struct SubtaskRaw {
@@ -519,6 +529,64 @@ impl AtlassianClient {
         })
     }
 
+    /// Reads which issue each of `names` (keys or IDs) stands for now, in
+    /// requests of up to [`BULK_FETCH_ISSUES_MAX`] names, and further ones as
+    /// in [`Self::bulk_fetch_issues`]. A key in another case and a moved
+    /// issue's old key stand for the issue.
+    ///
+    /// Returns one entry per name, in the order given, `None` where Jira
+    /// returns no issue for it.
+    ///
+    /// # Errors
+    ///
+    /// When a request fails, a further one included, since a name left
+    /// unmatched by it may stand for any issue.
+    pub(crate) async fn read_named_issues(
+        &self,
+        names: &[String],
+    ) -> Result<Vec<Option<NamedIssue>>> {
+        let mut found = Vec::with_capacity(names.len());
+        for chunk in names.chunks(BULK_FETCH_ISSUES_MAX) {
+            let (entries, failed) = self.read_issue_ids(chunk).await?;
+            if let Some(why) = failed {
+                bail!("Failed to find which issue each key stands for: {why}");
+            }
+            // The first entries are those of `chunk`, in its order.
+            found.extend(
+                entries
+                    .into_iter()
+                    .take(chunk.len())
+                    .map(|entry| match entry.outcome {
+                        BulkOutcome::Read(id) => Some(NamedIssue { id, key: entry.key }),
+                        BulkOutcome::Failed(_) => None,
+                    }),
+            );
+        }
+        Ok(found)
+    }
+
+    /// [`Self::match_chunk`] for one request for the IDs of the issues
+    /// `chunk` names.
+    async fn read_issue_ids(
+        &self,
+        chunk: &[String],
+    ) -> Result<(Vec<BulkEntry<String>>, Option<String>)> {
+        let summary = ["summary".to_string()];
+        let response = self.post_issue_bulkfetch(chunk, &summary, false).await?;
+        let fetched = response
+            .issues
+            .into_iter()
+            .map(|envelope| Fetched {
+                value: envelope.id.clone(),
+                id: envelope.id,
+                key: envelope.key,
+            })
+            .collect();
+        Ok(self
+            .match_chunk(chunk, fetched, response.issue_errors)
+            .await)
+    }
+
     /// `GET /rest/api/3/issue/{key}` with `fields`, as Jira answers it.
     async fn get_issue_envelope(&self, key: &str, fields: &[String]) -> Result<JiraIssueEnvelope> {
         let url = format!(
@@ -576,10 +644,10 @@ impl AtlassianClient {
                     }
                 })
                 .collect();
-            entries.extend(
-                self.match_chunk(chunk, fetched, response.issue_errors)
-                    .await,
-            );
+            let (matched, _) = self
+                .match_chunk(chunk, fetched, response.issue_errors)
+                .await;
+            entries.extend(matched);
         }
         Ok(entries)
     }
@@ -604,23 +672,9 @@ impl AtlassianClient {
         limit: u32,
     ) -> Result<Vec<BulkEntry<Vec<JiraChangelogEntry>>>> {
         self.require_jira_cloud("Reading Jira changelogs in bulk", ServerDcGap::CloudOnly)?;
-        let summary = ["summary".to_string()];
         let mut issue_ids: Vec<BulkEntry<String>> = Vec::with_capacity(keys.len());
         for chunk in keys.chunks(BULK_FETCH_ISSUES_MAX) {
-            let response = self.post_issue_bulkfetch(chunk, &summary, false).await?;
-            let fetched = response
-                .issues
-                .into_iter()
-                .map(|envelope| Fetched {
-                    value: envelope.id.clone(),
-                    id: envelope.id,
-                    key: envelope.key,
-                })
-                .collect();
-            issue_ids.extend(
-                self.match_chunk(chunk, fetched, response.issue_errors)
-                    .await,
-            );
+            issue_ids.extend(self.read_issue_ids(chunk).await?.0);
         }
 
         let mut ids: Vec<String> = Vec::new();
@@ -673,13 +727,14 @@ impl AtlassianClient {
     ///
     /// The first of those requests to fail ends them, so that what the
     /// response already holds is not lost with it. Each identifier still to
-    /// be asked for alone that then fails for want of an issue says why.
+    /// be asked for alone that then fails for want of an issue says why, and
+    /// so does the second value returned.
     async fn match_chunk<T: Clone + Send>(
         &self,
         chunk: &[String],
         fetched: Vec<Fetched<T>>,
         errors: Vec<BulkIssueError>,
-    ) -> Vec<BulkEntry<T>> {
+    ) -> (Vec<BulkEntry<T>>, Option<String>) {
         let summary = ["summary".to_string()];
         let again = to_ask_again(chunk, &fetched, &errors);
         let mut ask = again.identifiers.as_slice();
@@ -718,6 +773,7 @@ impl AtlassianClient {
             }
         }
         let mut entries = match_requested(chunk, fetched, errors, &answers);
+        let failed = stopped.as_ref().map(|(_, why)| why.clone());
         if let Some((unasked, why)) = stopped {
             // The first entries are those of `chunk`, in its order.
             for (entry, wanted) in entries.iter_mut().zip(chunk) {
@@ -733,7 +789,7 @@ impl AtlassianClient {
                 }
             }
         }
-        entries
+        (entries, failed)
     }
 
     /// `POST /rest/api/3/issue/bulkfetch` for `ids` with `fields`, and

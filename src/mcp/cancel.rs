@@ -632,6 +632,7 @@ mod server_tests {
     async fn a_cancelled_bulk_wait_announces_the_task_and_logs_it() {
         let guard = EnvGuard::take();
         let site = MockServer::start().await;
+        crate::test_support::mount_named_keys(&site).await;
         let _home = guard.set_credentials(&site.uri());
         Mock::given(method("POST"))
             .and(path("/rest/api/3/bulk/issues/watch"))

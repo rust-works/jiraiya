@@ -192,6 +192,7 @@ pub(crate) mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     async fn mount_project(server: &MockServer) {
+        crate::test_support::mount_named_keys(server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/project/DEST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({

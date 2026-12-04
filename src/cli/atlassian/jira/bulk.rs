@@ -1098,6 +1098,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn mount_task(server: &MockServer, op: &str, status: &str) {
+        crate::test_support::mount_named_keys(server).await;
         Mock::given(method("POST"))
             .and(path(format!("/rest/api/3/bulk/issues/{op}")))
             .respond_with(
@@ -1131,6 +1132,7 @@ pub(crate) mod tests {
     }
 
     async fn mount_transitions(server: &MockServer) {
+        crate::test_support::mount_named_keys(server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/issues/transition"))
             .and(query_param("issueIdsOrKeys", "P-1,Q-1"))
@@ -1237,6 +1239,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn transition_names_a_transition_two_workflows_share_once() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/issues/transition"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1489,6 +1492,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn edit_derives_actions_and_sends_the_edits() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/bulk/issues/fields"))
             .and(body_json(serde_json::json!({
@@ -1528,7 +1532,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn edit_uses_explicit_actions_and_prompts() {
-        let client = mock_client("http://127.0.0.1:1");
+        let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
+        let client = mock_client(&server.uri());
         let cmd = EditCommand {
             selection: selection(&["P-1"]),
             edits: Some("-".to_string()),
@@ -1616,6 +1622,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn edit_by_field_name_resolves_the_fields_and_sends_their_buckets() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         mount_editable_fields(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/bulk/issues/fields"))
@@ -1656,6 +1663,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn edit_by_field_name_names_components_and_versions_from_the_project() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/issues/fields"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1724,6 +1732,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn edit_by_field_name_refuses_a_bad_value_before_the_prompt() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         mount_editable_fields(&server).await;
         let client = mock_client(&server.uri());
         let cmd = set_field_cmd(&["Priority=Urgent"], &[], BulkWriteArgs::default());
@@ -1758,6 +1767,7 @@ pub(crate) mod tests {
         const ALICE: &str = "123456:00000000-0000-0000-0000-00000000000a";
         const BOB: &str = "0123456789abcdef01234567";
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         mount_user_fields(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/bulk/issues/fields"))
@@ -1791,6 +1801,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn edit_refuses_a_user_that_is_not_an_account_id_before_the_prompt() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         mount_user_fields(&server).await;
         let client = mock_client(&server.uri());
         for value in [
@@ -1804,8 +1815,14 @@ pub(crate) mod tests {
             assert!(err.contains("is not an account ID: "), "{value}: {err}");
             assert!(out.is_empty(), "{out}");
         }
+        // Nothing but reads, one of them of the issues named.
         let sent = server.received_requests().await.unwrap();
-        assert!(sent.iter().all(|r| r.method.as_str() == "GET"), "{sent:?}");
+        assert!(
+            sent.iter().all(
+                |r| r.method.as_str() == "GET" || r.url.path() == "/rest/api/3/issue/bulkfetch"
+            ),
+            "{sent:?}"
+        );
     }
 
     #[tokio::test]
@@ -1857,6 +1874,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn fields_lists_ids_options_and_why_unavailable() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/bulk/issues/fields"))
             .and(query_param("issueIdsOrKeys", "P-1"))
@@ -2233,6 +2251,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn delete_sends_the_keys_and_the_notification_flag() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/bulk/issues/delete"))
             .and(body_json(serde_json::json!({
@@ -2278,6 +2297,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn delete_stops_before_the_prompt_when_the_subtask_read_fails() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/bulkfetch"))
             .respond_with(ResponseTemplate::new(400))
@@ -2336,10 +2356,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// `--force` alone skips the read of the issues and their sub-tasks.
+    /// `--force` alone skips the read of the issues' sub-tasks.
     #[tokio::test]
-    async fn a_forced_delete_does_not_look_the_keys_up() {
+    async fn a_forced_delete_does_not_look_the_subtasks_up() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         refuse_lookups(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/bulk/issues/delete"))
@@ -2356,6 +2377,72 @@ pub(crate) mod tests {
         });
         let (result, _) = run_with_input(&cmd, &client, b"").await;
         result.unwrap();
+    }
+
+    /// An issue named by its key and its ID is one issue to the preview and to
+    /// the request, which Jira refuses when it names the issue twice, forced
+    /// or not (rust-works/jiraiya#711).
+    #[tokio::test]
+    async fn delete_takes_an_issue_named_twice_once() {
+        let server = MockServer::start().await;
+        mount_one_issue_named(&server, &["P-1", "10000"]).await;
+        mount_delete_read(
+            &server,
+            &["P-1"],
+            vec![issue_with_subtasks("10000", "P-1", &[])],
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        let cmd = DeleteCommand {
+            selection: selection(&["P-1", "10000"]),
+            write: BulkWriteArgs {
+                dry_run: true,
+                ..BulkWriteArgs::default()
+            },
+        };
+        let (result, out) = run_with_input(&cmd, &client, b"").await;
+        result.unwrap();
+        assert!(
+            out.starts_with("Would permanently delete 1 issue (P-1), which has no sub-tasks."),
+            "{out}"
+        );
+        assert!(!out.contains("10000"), "{out}");
+
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .and(body_json(serde_json::json!({
+                "selectedIssueIdsOrKeys": ["P-1"],
+                "sendBulkNotification": true,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cmd = DeleteCommand {
+            selection: selection(&["P-1", "10000"]),
+            write: forced(),
+        };
+        let (result, _) = run_with_input(&cmd, &client, b"").await;
+        result.unwrap();
+    }
+
+    /// Answers the selection's read of `names`, which all name issue `P-1`.
+    async fn mount_one_issue_named(server: &MockServer, names: &[&str]) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(body_json(serde_json::json!({
+                "issueIdsOrKeys": names,
+                "fields": ["summary"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"id": "10000", "key": "P-1", "fields": {}}],
+            })))
+            // Ahead of the echo of other selections.
+            .with_priority(1)
+            .mount(server)
+            .await;
     }
 
     #[tokio::test]
@@ -2557,6 +2644,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn watch_sends_the_keys_without_asking() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         mount_clean_task(&server, "watch", &["P-1", "Q-1"]).await;
         let client = mock_client(&server.uri());
         let cmd = WatchCommand {
@@ -2574,6 +2662,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unwatch_waits_for_the_task() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         mount_clean_task(&server, "unwatch", &["P-1", "Q-1"]).await;
         let client = mock_client(&server.uri());
         let cmd = UnwatchCommand {
@@ -2595,6 +2684,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn watch_and_unwatch_dry_runs_print_the_request() {
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(500))
             .expect(0)
@@ -2760,6 +2850,7 @@ pub(crate) mod tests {
     async fn execute_delete_watch_and_unwatch_through_create_client() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
         for op in ["delete", "watch", "unwatch"] {
             Mock::given(method("POST"))
                 .and(path(format!("/rest/api/3/bulk/issues/{op}")))
