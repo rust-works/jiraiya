@@ -17,6 +17,7 @@
 //! votes and remote links are never copied.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -1014,8 +1015,8 @@ pub async fn run_clone(client: &AtlassianClient, plan: ClonePlan) -> Result<Clon
     Ok(report)
 }
 
-/// Downloads each attachment into a temporary directory, under its own name,
-/// and uploads those downloaded to `key` in one request. Returns the names
+/// Downloads each attachment into a temporary directory and uploads those
+/// downloaded to `key` in one request, each under its own name. Returns the names
 /// uploaded, and what failed, one sentence each. A cancelled copy downloads
 /// no more and uploads nothing.
 async fn copy_attachments(
@@ -1037,13 +1038,13 @@ async fn copy_attachments(
             // patchcov: coverage end
         }
     };
-    let mut files: Vec<PathBuf> = Vec::with_capacity(attachments.len());
+    let mut files: Vec<(PathBuf, String)> = Vec::with_capacity(attachments.len());
     for attachment in attachments {
         if interrupt::requested() {
             break;
         }
         match download_attachment(client, attachment, dir.path()).await {
-            Ok(path) => files.push(path),
+            Ok(path) => files.push((path, upload_filename(&attachment.filename, &attachment.id))),
             Err(err) => failed.push(format!(
                 "attachment {} of {original} was not copied to {key}: {err:#}",
                 attachment.filename
@@ -1059,7 +1060,7 @@ async fn copy_attachments(
     if files.is_empty() {
         return (Vec::new(), failed);
     }
-    match client.upload_attachments(key, &files).await {
+    match client.upload_attachments_named(key, &files).await {
         Ok(uploaded) => (uploaded.into_iter().map(|a| a.filename).collect(), failed),
         Err(err) => {
             failed.push(format!(
@@ -1070,18 +1071,20 @@ async fn copy_attachments(
     }
 }
 
-/// Downloads `attachment` into a directory of its own in `dir`, so
-/// attachments of the same name keep it, and returns the file's path.
+/// Downloads `attachment` into `dir`, to a file named after its ID, and
+/// returns the file's path. Its name stays off the disk: not every filesystem
+/// can hold it, and Windows reads some as a device or as part of another file
+/// (rust-works/jiraiya#619).
 async fn download_attachment(
     client: &AtlassianClient,
     attachment: &CopiedAttachment,
     dir: &std::path::Path,
 ) -> Result<PathBuf> {
     let bytes = client.get_bytes(&attachment.content_url).await?;
-    let own = dir.join(id_component(&attachment.id));
-    std::fs::create_dir(&own).with_context(|| format!("Failed to create {}", own.display()))?;
-    let path = own.join(upload_filename(&attachment.filename, &attachment.id));
-    std::fs::write(&path, bytes).with_context(|| format!("Failed to write {}", path.display()))?;
+    let path = dir.join(id_component(&attachment.id));
+    std::fs::File::create_new(&path)
+        .and_then(|mut file| file.write_all(&bytes))
+        .with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(path)
 }
 
@@ -1553,6 +1556,35 @@ mod tests {
         let uploads = requests(&server, "POST", "/rest/api/3/issue/PROJ-10/attachments").await;
         let upload = String::from_utf8_lossy(&uploads[0].body);
         assert!(upload.contains("filename=\"a\u{200f}b.txt\""), "{upload}");
+    }
+
+    #[tokio::test]
+    async fn a_copied_attachment_keeps_a_name_windows_cannot_give_a_file() {
+        let server = MockServer::start().await;
+        mount_attachment_copy(&server, "PROJ-10").await;
+        let attachments: Vec<CopiedAttachment> = ["NUL", "ab:c?.png", "a.txt."]
+            .iter()
+            .enumerate()
+            .map(|(n, filename)| CopiedAttachment {
+                id: format!("3{n}"),
+                filename: (*filename).to_string(),
+                size: 5,
+                content_url: format!("{}/rest/api/3/attachment/content/30", server.uri()),
+            })
+            .collect();
+
+        let (_, failed) =
+            copy_attachments(&client(&server), &attachments, "PROJ-1", "PROJ-10").await;
+
+        assert!(failed.is_empty(), "{failed:?}");
+        let uploads = requests(&server, "POST", "/rest/api/3/issue/PROJ-10/attachments").await;
+        let upload = String::from_utf8_lossy(&uploads[0].body);
+        for name in ["NUL", "ab:c?.png", "a.txt."] {
+            assert!(upload.contains(&format!("filename=\"{name}\"")), "{upload}");
+        }
+        // The type still comes from the name, and each part carries the bytes.
+        assert!(upload.contains("Content-Type: image/png"), "{upload}");
+        assert_eq!(upload.matches("hello").count(), 3, "{upload}");
     }
 
     #[tokio::test]

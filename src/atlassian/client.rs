@@ -524,18 +524,19 @@ pub struct AtlassianClient {
 }
 
 /// The multipart form uploading `files` as JIRA attachments, streaming each.
-async fn attachments_form(files: &[PathBuf]) -> Result<reqwest::multipart::Form> {
+/// A file given a name is attached under it, and any other under its own.
+async fn attachments_form(files: &[(PathBuf, Option<String>)]) -> Result<reqwest::multipart::Form> {
     let mut form = reqwest::multipart::Form::new();
-    for file in files {
+    for (file, name) in files {
         let metadata = tokio::fs::metadata(file)
             .await
             .with_context(|| format!("Failed to read file metadata for {}", file.display()))?;
         let size = metadata.len();
         // Both checks come before the open: Windows refuses to open a
         // directory, which would hide the reason behind "Failed to open".
-        let filename = file
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
+        let filename = name
+            .clone()
+            .or_else(|| file.file_name().map(|s| s.to_string_lossy().into_owned()))
             .ok_or_else(|| {
                 anyhow::anyhow!("File path has no filename component: {}", file.display())
             })?;
@@ -546,7 +547,7 @@ async fn attachments_form(files: &[PathBuf]) -> Result<reqwest::multipart::Form>
             .await
             .with_context(|| format!("Failed to open {}", file.display()))?;
 
-        let mime = mime_guess::from_path(file).first_or_octet_stream();
+        let mime = mime_guess::from_path(&filename).first_or_octet_stream();
         let body = reqwest::Body::wrap_stream(ReaderStream::new(handle));
         let part = reqwest::multipart::Part::stream_with_length(body, size)
             .file_name(filename)
@@ -18856,6 +18857,30 @@ impl AtlassianClient {
         &self,
         key: &str,
         files: &[PathBuf],
+    ) -> Result<Vec<JiraAttachment>> {
+        let files: Vec<_> = files.iter().map(|file| (file.clone(), None)).collect();
+        self.upload_attachment_files(key, &files).await
+    }
+
+    /// [`Self::upload_attachments`], attaching each file under the name given
+    /// with it, which need not be one a local file can have.
+    pub(crate) async fn upload_attachments_named(
+        &self,
+        key: &str,
+        files: &[(PathBuf, String)],
+    ) -> Result<Vec<JiraAttachment>> {
+        let files: Vec<_> = files
+            .iter()
+            .map(|(file, name)| (file.clone(), Some(name.clone())))
+            .collect();
+        self.upload_attachment_files(key, &files).await
+    }
+
+    /// Posts `files` as attachments of the issue `key`.
+    async fn upload_attachment_files(
+        &self,
+        key: &str,
+        files: &[(PathBuf, Option<String>)],
     ) -> Result<Vec<JiraAttachment>> {
         let url = format!("{}/attachments", self.issue_url(key)?);
 
