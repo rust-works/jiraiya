@@ -568,7 +568,11 @@ The write and restore tools change that draft, and can discard what it holds, so
 with `confluence_restore` or `confluence_blog_restore` refuse, dry run
 included, a published page or blog post whose draft differs from it. Ask the
 user to publish or discard the changes in the editor, or, once they agree to
-lose them, set `overwrite_editor_draft: true`; the result then warns. After an
+lose them, set `overwrite_editor_draft: true`; the result then warns. A live doc
+has nothing to publish or discard: wait about half a minute and read it again
+before retrying, as its edits are published without a new version, so older
+content would replace them with no version conflict (see
+[live docs](specs/jfm.md#live-docs)). After an
 overridden change, the editor can show a stale title, doubled text or lost
 edits: check it there before publishing from it (see
 [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).

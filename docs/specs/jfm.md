@@ -399,6 +399,9 @@ their last question.
 Confluence offers no update conditional on the draft, so an edit saved between
 the last read and the update is still not seen.
 
+A live doc is checked the same way, but refused with
+[other advice](#live-docs).
+
 After overriding the check, look at the page in the editor before publishing
 from there. Confluence was also seen to merge a published change into a draft
 that already held it, doubling the edited text.
@@ -416,6 +419,40 @@ way to publish a published item's draft:
   higher when it was untouched, and its `createdAt` follows every change. A
   draft that differs from the page looks the same whether it holds real edits
   or a stale title.
+
+#### Live Docs
+
+A live doc (`subtype` `live` in the API) has no Publish or Update button:
+Confluence publishes what is typed in its editor by itself. jiraiya reads and
+writes one as it does a page. On a Confluence Cloud site (Confluence documents
+none of this):
+
+- Published content caught up with the draft about 30 seconds after an edit.
+  Until then the two differ, and a change is
+  [refused](#changes-refused-for-the-editors-draft), saying to wait, as there is
+  nothing to publish or discard by hand.
+- Publishing those edits made no new version: a live doc edited for some minutes
+  stayed at version 1, the only entry in its history. So
+  [the version check](#version-conflicts) does not see edits made in a live
+  doc's editor. Once Confluence has published them, the draft matches again, and
+  a document read before them is written over them with no refusal. The same
+  holds for edits published while a confirmation prompt or the `edit` editor is
+  open. Read a live doc again just before changing it, and avoid changing one
+  that someone is editing. After the refusal above, `edit` accepts nothing more:
+  run it again, and copy your changes from the document it kept.
+- A write through the API made a new version, as for a page.
+- After `restore --version --restore-title`, the draft kept the newer title and
+  still differed minutes later: waiting does not clear such a draft.
+  `--overwrite-editor-draft` writes over it.
+- The check cannot see what the editor has not saved. Once, for three to four
+  minutes, the editor showed a table cell's text and "Saved" while the draft and
+  the published body both held only its first letter, and a write dry run
+  passed; the draft got the rest with the next edit. Eight later edits all
+  reached the draft, seven within seconds and one after about 35 seconds.
+
+Not verified: what a write does to an edit that the editor has not saved, or
+that Confluence has saved and not yet published, and whether the latter is still
+published when the live doc is closed first.
 
 #### Unchanged Writes
 
@@ -501,6 +538,9 @@ the write fails with a version conflict and nothing is sent. Read the page
 again and reapply the change, or overwrite the newer version with
 `--ignore-version` (`ignore_version: true` over MCP). `--force` only skips the
 confirmation prompt and does not override a conflict.
+
+An edit made in the editor of a [live doc](#live-docs) was seen to be published
+without a new version, so no version conflict shows it.
 
 A write that creates a new version leaves the document behind it, so it has to be
 read again before it can be written a second time. A write that makes none (see

@@ -1891,6 +1891,14 @@ keeping the old title after `restore --restore-title`, is refused the same way.
 What the comparison ignores is listed in
 [changes refused for the editor's draft](specs/jfm.md#changes-refused-for-the-editors-draft).
 
+A live doc has no Publish or Update button: Confluence publishes what is typed
+in it by itself, about half a minute after an edit, and the refusal says to wait.
+Then read it again before you write: those edits were seen to leave the version
+number as it was, so a document read earlier would replace them without a
+version conflict. For the same reason, avoid changing a live doc that someone is
+editing. See [live docs](specs/jfm.md#live-docs), including what is not known
+about edits still on their way.
+
 ### Reading a page as it shows
 
 A normal read returns the page's source, where a macro is a placeholder such as
