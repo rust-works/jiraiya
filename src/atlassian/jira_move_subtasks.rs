@@ -1209,6 +1209,82 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn gaps_in_what_jira_answers_leave_out_only_what_they_hide() {
+        let server = MockServer::start().await;
+        // Asked once for both parents that leave their projects.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/DEST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "id-DEST"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut first = parent(
+            "P-1",
+            "P",
+            &[("P-2", "3", "Review"), ("P-3", "3", "Review")],
+        );
+        // One sub-task is listed without its status.
+        first["fields"]["subtasks"][0]["fields"] = json!({});
+        mount_parents(
+            &server,
+            vec![first, parent("Q-1", "Q", &[("Q-2", "3", "Review")])],
+        )
+        .await;
+        // Only the first subtask type has a workflow listed.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/DEST/statuses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id": "5", "name": "Sub-task", "subtask": true,
+                 "statuses": [{"id": "3", "name": "Review"}]},
+            ])))
+            .mount(&server)
+            .await;
+        mount_destination(
+            &server,
+            &[
+                (
+                    "5",
+                    "Sub-task",
+                    &["3"],
+                    json!([field("customfield_1", "Points", true)]),
+                ),
+                ("6", "Chore", &["3"], json!([])),
+            ],
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(body_partial_json(
+                json!({"issueIdsOrKeys": ["P-2", "P-3", "Q-2"]}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues": [
+                {"id": "2", "key": "P-2", "fields": {"customfield_1": 5}},
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let types = types(&[("5", "Sub-task"), ("6", "Chore")]);
+        let found = plan(&server, &["P-1", "Q-1"], &types, "Task", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.notes,
+            [
+                "Sub-tasks P-2, P-3, Q-2 move to DEST with their parents.",
+                "In DEST, P-2, P-3, Q-2 get new keys and one of its subtask types (\"Sub-task\", \
+                 \"Chore\"). Jira does not say which, so each is described.",
+                "Could not read the fields of P-3, Q-2, so the required fields left empty and the \
+                 components and versions lost are not told for them.",
+                "As \"Sub-task\": Sub-tasks P-2, P-3, Q-2 keep their statuses.",
+                "Expect Jira to clear the values of sub-task fields that DEST does not have.",
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn failed_or_unreadable_answers_are_errors() {
         let server = MockServer::start().await;
         let types = types(&[("5", "Sub-task")]);
@@ -1235,8 +1311,15 @@ pub(crate) mod tests {
 
         // The destination cannot be read.
         let server = MockServer::start().await;
-        mount_dest_project(&server).await;
         mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Review")])]).await;
+        let e = plan(&server, &["P-1"], &types, "Task", None)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").starts_with("Failed to read project DEST"),
+            "{e:#}"
+        );
+        mount_dest_project(&server).await;
         let e = plan(&server, &["P-1"], &types, "Task", None)
             .await
             .unwrap_err();
