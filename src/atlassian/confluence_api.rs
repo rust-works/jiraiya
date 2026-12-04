@@ -5582,7 +5582,10 @@ impl ConfluenceApi {
     /// Confluence takes a file for published content unless it is told that
     /// the content is a draft, and answers 404 for one that has never been
     /// published. On Cloud, such a 404 is followed by a read of the content's
-    /// status, and the file is sent again if that is `draft`.
+    /// status, and the file is sent again if that is `draft`. A read that
+    /// fails other than with a 404 is reported along with the first answer.
+    /// Server and Data Center, where an upload to a draft has not been tried,
+    /// are sent the file once.
     ///
     /// Streams the file body — the file is never fully buffered in memory.
     /// Sends `X-Atlassian-Token: no-check` (Atlassian convention for
@@ -5612,18 +5615,29 @@ impl ConfluenceApi {
         self.ensure_attachment_name_unused(page_id, &name).await?;
 
         let headers = [("X-Atlassian-Token", "no-check")];
-        let mut response = self.client.post_multipart(&url, &form, &headers).await?;
-        // A 404 stored nothing, so the file can be sent again.
-        if response.status().as_u16() == 404 && self.is_unpublished_draft(page_id).await {
-            let url = format!("{url}?status=draft");
-            response = self.client.post_multipart(&url, &form, &headers).await?;
-        }
+        let response = self.client.post_multipart(&url, &form, &headers).await?;
+        let stored = match AtlassianClient::ensure_success(response).await {
+            Err(refused) if is_not_found(&refused) && !self.client.is_confluence_server_dc() => {
+                match self.read_v1_content(page_id).await {
+                    // A 404 stored nothing, so the file can be sent again.
+                    Ok(content) if content.status.as_deref() == Some("draft") => {
+                        let url = format!("{url}?status=draft");
+                        let response = self.client.post_multipart(&url, &form, &headers).await?;
+                        AtlassianClient::ensure_success(response).await
+                    }
+                    Err(unread) if !is_not_found(&unread) => Err(refused.context(format!(
+                        "Nothing was uploaded, and the file was not sent as one for a draft, \
+                         as reading whether {page_id} is a draft failed: {unread:#}"
+                    ))),
+                    _ => Err(refused),
+                }
+            }
+            answered => answered,
+        }?;
 
-        let resp: ConfluenceV1AttachmentResponse = AtlassianClient::parse_json(
-            AtlassianClient::ensure_success(response).await?,
-            "Failed to parse upload attachment response",
-        )
-        .await?;
+        let resp: ConfluenceV1AttachmentResponse =
+            AtlassianClient::parse_json(stored, "Failed to parse upload attachment response")
+                .await?;
 
         let entry = resp
             .results
@@ -5633,18 +5647,6 @@ impl ConfluenceApi {
         let attachment = ConfluenceAttachment::from(entry);
         check_stored_name(&attachment, &name)?;
         Ok(attachment)
-    }
-
-    /// Whether `content_id` is a page or blog post that has never been
-    /// published. `false` when Confluence does not say, and on Server and Data
-    /// Center, where an upload to a draft has not been tried.
-    async fn is_unpublished_draft(&self, content_id: &str) -> bool {
-        if self.client.is_confluence_server_dc() {
-            return false;
-        }
-        self.read_v1_content(content_id)
-            .await
-            .is_ok_and(|content| content.status.as_deref() == Some("draft"))
     }
 
     /// Uploads a **new binary version** of an existing attachment, bumping its
@@ -16144,6 +16146,33 @@ mod tests {
                 "{status:?}"
             );
         }
+    }
+
+    /// Without the status the draft is not known for one, so the reason is
+    /// given with the upload's own answer.
+    #[tokio::test]
+    async fn an_upload_says_why_the_status_could_not_be_read() {
+        let server = wiremock::MockServer::start().await;
+        mount_draft_upload(&server, Some("draft"), wiremock::ResponseTemplate::new(200)).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("no read"))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let (_dir, path) = local_file("a.txt");
+
+        let error = api_for(&server)
+            .upload_attachment("12345", &path, None, None, false)
+            .await
+            .unwrap_err();
+
+        assert!(is_not_found(&error), "{error:#}");
+        let message = format!("{error:#}");
+        for part in ["whether 12345 is a draft failed", "403", NO_CURRENT_CONTENT] {
+            assert!(message.contains(part), "{part} missing from {message}");
+        }
+        assert_eq!(uploads(&server).await.len(), 1);
     }
 
     #[tokio::test]
