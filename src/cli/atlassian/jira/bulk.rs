@@ -111,7 +111,8 @@ impl BulkCommand {
 #[derive(Args, Debug, Default)]
 pub struct IssueSelectionArgs {
     /// Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use
-    /// `--jql`. Also takes the issue's URL.
+    /// `--jql`. Also takes the issue's URL. The keys are read first, so that
+    /// an issue named twice is taken once, under its current key.
     #[arg(value_name = "KEY", required_unless_present = "jql", value_parser = pasted_url::issue_key)]
     pub keys: Vec<String>,
 

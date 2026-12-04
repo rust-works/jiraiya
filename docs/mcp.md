@@ -1287,7 +1287,7 @@ where that call would fail before writing. These read from the site:
 | Tool                            | What a dry run reads                                                                                                                                                                                              |
 |---------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `jira_create`                   | the project's issue types and the parent (and both projects, for another project's epic); the create screen, for its fields and the required ones; the user and site fields, for a document                       |
-| `jira_clone`                    | the original (and each sub-task) with every field, and its edit screen; the create screens and issue types; the parent; the user and site fields                                                                  |
+| `jira_clone`                    | the original (and each sub-task) with every field, and its edit screen; the create screens and issue types; the parent (and both projects, for another project's epic); the user and site fields                  |
 | `jira_edit`                     | the edit screen, to resolve field names and values; the issue, for a description; for a `parent`, the issue and the new parent (and both projects, for another project's epic)                                    |
 | `jira_write`                    | the issue, for a description; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type; the issue and a new parent (and both projects, for another project's epic) |
 | `jira_assign`                   | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                                                                    |
@@ -1406,9 +1406,9 @@ its current key: Jira refuses a bulk operation that names one issue twice (by
 its key and its ID, or an old key beside the current one), and its bulk move
 refuses an old key or a key in another case. A second name for an issue is
 dropped, and a moved issue's old key replaced, each with a warning in the
-result. An issue ID is sent as given, and so is a name that matches no issue,
-for the operation to refuse. Counts, `expected_issue_count` among them, are of
-the issues so named.
+result; an ID is replaced by the key too. A name that matches no issue is sent
+as given, for the operation to refuse. Counts, `expected_issue_count` among
+them, are of the issues so named.
 
 - **`jira_move`** moves the issues to `project` as `issue_type` (a name or ID
   the destination offers), under `parent` when given; a subtask type needs one.
