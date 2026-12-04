@@ -449,8 +449,11 @@ then the only copy of that part. Part of it is not applied when:
 - its body converts with a warning that the markdown the editor was given does
   not (an image title added, say);
 - its body has a link that Confluence will change, or a link title it will not
-  store (see [Links](#links)), and the markdown the editor was given has no
-  such warning;
+  store (see [Links](#links)), or a [table cell border](#cell-borders) it will
+  not store, and the markdown the editor was given has no such warning. A
+  [relative address of a space, page or blog
+  post](#relative-addresses-of-spaces-pages-and-blog-posts) that is stored in
+  full and goes where it did is warned of, but applied;
 - its title was emptied, which keeps the current one.
 
 When there is then nothing to write, the edit reports that nothing was written
@@ -1657,8 +1660,9 @@ A link to a bare fragment (an `href` that starts with `#` and holds no other
   in one as a line feed, which is not reported.
 - **A comment** (added, replied to or edited, footer or inline) replaces it
   with the comment's own address, so `[top](#top)` no longer points to `#top`.
-  Write the page's address before the `#` instead
-  (`[top](/wiki/spaces/ENG/pages/123#top)`), which a comment keeps.
+  Write the page's full address before the `#` instead
+  (`[top](https://example.atlassian.net/wiki/spaces/ENG/pages/123#top)`),
+  which a comment keeps pointing there.
 
 On an update and in a comment, a fragment that is only whitespace (`# `,
 `#\t`, `#` U+3000, or another character Java counts as whitespace, which
@@ -1718,6 +1722,10 @@ Below, `site` stands for the site's own address.
   as `/wiki/x/AbCd` short links, `/wiki/display/ENG`,
   `/wiki/pages/viewpage.action?pageId=123`, `/browse/ENG-1` and attachment
   download paths.
+
+An edit keeps your document, as for any part that is not applied, when the
+stored address would not go where yours did: one that names another host
+(`//example.com/spaces/…`), or a space's with a query.
 
 jiraiya looks nothing up, so it warns of every address in a form that is
 replaced, saying that it will be if the site has that content. Confluence
@@ -2315,7 +2323,8 @@ still learns what was lost: as one more text content block after the tool's
 output, a YAML list under `warnings:` of double-quoted strings, which also
 follows the error text of a failed call (see [Warnings](../mcp.md#warnings)).
 This includes dry runs and `atlassian_convert`. A Confluence create's or comment's warnings
-about link titles and `href`s (see [Links](#links)) are given the same way; a
+about link titles and `href`s (see [Links](#links)) and about [table cell
+borders](#cell-borders) are given the same way; a
 page write gives them with its other warnings, which an MCP write tool lists
 under `warnings` in a dry run's YAML and puts at the start of a write's result
 as `warning:` lines.

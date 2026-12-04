@@ -679,7 +679,9 @@ use Stored::{CommentAddress, Dropped, Hash, Kept, PageAddress};
 ///
 /// They are written here with the placeholder space key `NOSPACE` and the ID
 /// `1`, which name nothing, so Confluence keeps each as sent. jiraiya looks
-/// nothing up, and warns of each that its content may be so replaced.
+/// nothing up, and warns of each that its content may be so replaced. The live
+/// probe replays them only so, and does not tell when Confluence changes what
+/// it does with an address of content that exists.
 pub const SITE_ADDRESSES: &[&str] = &[
     // A space.
     "/wiki/spaces/NOSPACE",
