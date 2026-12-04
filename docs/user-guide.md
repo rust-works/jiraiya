@@ -2925,7 +2925,7 @@ labels, a name with a character Confluence does not allow in a label
 name longer than the 255 characters Confluence allows (it counts a character
 outside the Basic Multilingual Plane, such as an emoji, as two), and names every
 such label. It sends at most 20 labels per request, so if a later request fails
-the error says how many were added first. `label remove` tries every label and,
+the error says how many were sent first. `label remove` tries every label and,
 if any cannot be removed, says which were and which were not.
 
 A restriction names an operation, `read` or `update`, and either a user

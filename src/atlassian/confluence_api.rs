@@ -5621,7 +5621,7 @@ impl ConfluenceApi {
     /// them.
     ///
     /// A cancelled call ([`interrupt::requested`]) sends no further batch, and
-    /// fails with [`Cancelled`], naming the labels added.
+    /// fails with [`Cancelled`], naming the labels sent.
     pub async fn add_labels(&self, page_id: &str, labels: &[String]) -> Result<Vec<String>> {
         let url = format!("{}/label", self.content_url(page_id)?);
         let names = label_names(labels)?;
@@ -5637,7 +5637,7 @@ impl ConfluenceApi {
                 }
                 let added = batch * LABELS_PER_REQUEST;
                 return Err(Cancelled(format!(
-                    "The request was cancelled, so jiraiya sent no further request: added the \
+                    "The request was cancelled, so jiraiya sent no further request: sent the \
                      first {added} of {} labels to content {page_id} ({}); the other {} were not \
                      sent",
                     names.len(),
@@ -5664,7 +5664,7 @@ impl ConfluenceApi {
                 Err(error) => {
                     let added = batch * LABELS_PER_REQUEST;
                     return Err(error.context(format!(
-                        "Failed to add labels after the first {added} were added"
+                        "Failed to add labels after the first {added} were sent"
                     )));
                 }
             };
@@ -16218,7 +16218,7 @@ mod tests {
         let detail = err.downcast::<Cancelled>().unwrap().0;
         assert!(
             detail.starts_with(
-                "The request was cancelled, so jiraiya sent no further request: added the first \
+                "The request was cancelled, so jiraiya sent no further request: sent the first \
                  20 of 45 labels to content 12345 (l1, l2, "
             ),
             "{detail}"

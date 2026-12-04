@@ -358,7 +358,8 @@ impl JiraiyaServer {
     #[tool(
         description = "List Confluence blog posts, in one space (`space`, e.g. \"ENG\") or across \
                        every space, one response per call. Returns summary records: `id`, `title`, \
-                       `status`, `spaceId`, `authorId`, `createdAt` — no bodies; read one with \
+                       `status`, `spaceId`, `spaceKey` (left out when the space cannot be read), \
+                       `authorId`, `createdAt` — no bodies; read one with \
                        `confluence_blog_read`. Optional filters: `status` (`current`, `trashed` or \
                        `deleted`; drafts cannot be listed) and `sort` (e.g. `-created-date`), \
                        passed through to the Confluence v2 API. Pass the returned `next_cursor` \
