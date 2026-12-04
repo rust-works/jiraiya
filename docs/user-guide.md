@@ -672,7 +672,7 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   (`'Fix versions=1.0,2.0'`). An ID the screen does not list, as an archived
   version's may not be, must be one of the project's. An edit can keep an
   [archived version](specs/jfm.md#archived-versions) in Fix versions or Affects
-  versions, but cannot add or remove one. See
+  versions, naming it or giving its ID, but cannot add or remove one. See
   [setting components and versions](specs/jfm.md#setting-components-and-versions).
 - **Users.** A user-valued custom field takes an account ID:
   `Reviewer=123456:00000000-0000-0000-0000-00000000000a`. A multi-user field
@@ -1358,6 +1358,12 @@ jiraiya jira bulk create batch.yaml
     reports it done and keeps the version). There, setting or clearing either
     field also leaves the archived versions the issues hold. `jira version
     unarchive` restores a version.
+  - A bulk edit that sets, clears or removes Fix versions or Affects versions,
+    with these options or `--edits`, reads those fields of the selected issues
+    (one request for every 100), in a dry run too, and warns of each archived
+    version it would not remove, with how many issues keep it and up to ten of
+    their keys. It goes ahead all the same. If the issues cannot be read, it
+    warns that they were not checked.
   - A field whose type takes no value this way (a cascading select, a sprint,
     rank, ...) is refused, as is one Jira says cannot be bulk edited on these
     issues, with its reason.

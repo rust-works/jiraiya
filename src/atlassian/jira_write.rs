@@ -40,7 +40,7 @@ use crate::atlassian::document::{
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_hierarchy::{check_parent_text, TypeChange};
 use crate::atlassian::jira_label::check_labels;
-use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
+use crate::atlassian::jira_named_ids::{check_unlisted_ids, offering_held, WriteTarget};
 use crate::atlassian::jira_types::{
     AssignableScope, EditMeta, EditMetaField, FieldSelection, JiraField, JiraIssue,
     JiraUserSearchResult,
@@ -1316,6 +1316,17 @@ async fn plan_custom_fields(
             let one = BTreeMap::from([(name.clone(), value.clone())]);
             let (resolved, warned) =
                 warnings::observe(|| resolve_custom_fields(&one, &[], editmeta));
+            // An archived version the issue holds can be named too, though
+            // the screen leaves it out.
+            let resolved = resolved.or_else(|refused| {
+                let wider = ids
+                    .first()
+                    .and_then(|id| offering_held(editmeta, id, &current_values(current, id)));
+                match wider {
+                    Some(wider) => resolve_custom_fields(&one, &[], &wider),
+                    None => Err(refused),
+                }
+            });
             dropped.clone_from(&warned);
             plan.not_applied.extend(newly_warned(warned, &existing));
             match resolved {

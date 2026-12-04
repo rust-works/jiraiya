@@ -42,6 +42,7 @@ use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edit
 use crate::atlassian::jira_bulk_move::{resolve_move_mappings, status_pair};
 use crate::atlassian::jira_marks::check_documents;
 use crate::atlassian::jira_move_subtasks::{plan_move_subtasks, MoveDestination, SubtaskChoices};
+use crate::atlassian::jira_named_ids::warn_of_bulk_kept_versions;
 use crate::cli::atlassian::helpers::create_client;
 
 /// How a write waits for its task, and the tool call it belongs to.
@@ -618,6 +619,7 @@ pub(crate) async fn bulk_edit_yaml(
                 (keys, edits, actions)
             }
         };
+        warn_of_bulk_kept_versions(client, &keys, &edits, &actions).await;
         let body = edit_request_body(
             &keys,
             &edits,
@@ -965,7 +967,10 @@ impl JiraiyaServer {
                        and `set_fields` replaces them (an empty value clears a list, number, date \
                        or user field); add and remove work on labels, components and versions; \
                        priorities, issue types, select options, components and versions are \
-                       named or given by ID; rich text is JFM. Or pass the API's `editedFieldsInput` object as `edits` (with \
+                       named or given by ID; rich text is JFM. Jira keeps an archived version in \
+                       Fix versions or Affects versions that an edit sets, clears or removes: \
+                       such an edit reads the issues, in a dry run too, and warns of each. \
+                       Or pass the API's `editedFieldsInput` object as `edits` (with \
                        optional `actions`, the field IDs to change). `jira_bulk_fields` lists \
                        the fields. Requires `confirm: true`; `dry_run: true` returns the request \
                        instead. Returns YAML {operation, issue_count, task_id}, plus `progress` \
@@ -2936,5 +2941,40 @@ mod tests {
         assert_eq!(record_end(&report), record.len());
         assert_eq!(record_end(record), record.len());
         assert_eq!(record_end("task_id: '77'\n"), "task_id: '77'\n".len());
+    }
+
+    #[tokio::test]
+    async fn edit_warns_of_the_archived_version_the_issues_keep() {
+        // Issue #754: in the dry run and the real run.
+        let server = MockServer::start().await;
+        crate::test_support::mount_bulk_archived_holder(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        for dry_run in [true, false] {
+            let mut params = field_edit_params(&[("Fix versions", "")], &[]);
+            params.dry_run = dry_run;
+
+            let (yaml, warned) = Box::pin(crate::atlassian::warnings::collect(bulk_edit_yaml(
+                &client,
+                &params,
+                Wait::default(),
+            )))
+            .await;
+
+            yaml.unwrap();
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(
+                warned[0].starts_with("Fix versions keeps the archived version \"0.9\" (ID 10)"),
+                "{warned:?}"
+            );
+        }
     }
 }
