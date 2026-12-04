@@ -393,8 +393,10 @@ impl AtlassianClient {
     /// now, in requests of up to [`BULK_FETCH_ISSUES_MAX`] keys.
     ///
     /// `issue/bulkfetch` leaves out a key it cannot return and returns an
-    /// issue that has moved under its new key, so each key it returns no issue
-    /// for is then read on its own.
+    /// issue that has moved under its new key. So when it returns fewer issues
+    /// than it was asked for, each key none came back under is then read on
+    /// its own. As many issues as keys leaves none unaccounted for, and no
+    /// further read, however many came back under new keys.
     ///
     /// # Errors
     ///
@@ -414,12 +416,17 @@ impl AtlassianClient {
                 .iter()
                 .flat_map(|i| [i.key.to_ascii_uppercase(), i.id.clone()])
                 .collect();
+            let returned: HashSet<&str> = response.issues.iter().map(|i| i.id.as_str()).collect();
+            let all_returned = returned.len() >= chunk.len();
             issues.extend(
                 response
                     .issues
                     .into_iter()
                     .filter(|i| seen.insert(i.id.clone())),
             );
+            if all_returned {
+                continue;
+            }
             for key in chunk
                 .iter()
                 .filter(|k| !found.contains(&k.to_ascii_uppercase()))

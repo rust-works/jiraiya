@@ -984,7 +984,8 @@ impl AtlassianClient {
     }
 
     /// Lists the keys of the sub-tasks of `selected` (keys or IDs) that a bulk
-    /// delete of them would also delete, for its prompt and dry run.
+    /// delete of them would also delete, for its prompt and dry run. `by_query`
+    /// says that a JQL query selected them.
     ///
     /// They come from the `subtasks` field of each selected issue, read as it
     /// is now (`AtlassianClient::read_current_subtasks`): a JQL search reads an
@@ -996,8 +997,13 @@ impl AtlassianClient {
     ///
     /// When a read fails, or any of `selected` names no issue the caller can
     /// see, naming them (rust-works/jiraiya#490): it would be named as if it
-    /// were to go, and its sub-tasks cannot be told.
-    pub async fn bulk_delete_subtasks(&self, selected: &[String]) -> Result<Vec<String>> {
+    /// were to go, and its sub-tasks cannot be told. A query's search can
+    /// still list an issue just deleted, which the refusal then says.
+    pub async fn bulk_delete_subtasks(
+        &self,
+        selected: &[String],
+        by_query: bool,
+    ) -> Result<Vec<String>> {
         self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
         let read = self
             .read_current_subtasks(selected, &[])
@@ -1005,8 +1011,14 @@ impl AtlassianClient {
             .context("Failed to look up the issues' sub-tasks")?;
         if !read.missing.is_empty() {
             let one = read.missing.len() == 1;
+            let lag = if by_query {
+                ". The search a query runs can still list an issue just deleted: try again \
+                 shortly"
+            } else {
+                ""
+            };
             bail!(
-                "{} {} not exist, or you cannot see {}, so nothing was deleted",
+                "{} {} not exist, or you cannot see {}, so nothing was deleted{lag}",
                 describe_keys(&read.missing),
                 if one { "does" } else { "do" },
                 if one { "it" } else { "them" }
@@ -2532,14 +2544,15 @@ mod tests {
         .await;
         refuse_searches(&server).await;
         let found = mock_client(&server.uri())
-            .bulk_delete_subtasks(&selected)
+            .bulk_delete_subtasks(&selected, false)
             .await
             .unwrap();
         assert_eq!(found, keys(&["P-200", "P-201"]));
     }
 
     /// A sub-task that is selected itself is not counted again, whether the
-    /// selection names it by ID or by a key it had before it moved.
+    /// selection names it by ID or by a key it had before it moved. As many
+    /// issues came back as were asked for, so no key is read on its own.
     #[tokio::test]
     async fn bulk_delete_subtasks_leaves_out_a_subtask_selected_by_id_or_former_key() {
         let server = MockServer::start().await;
@@ -2558,25 +2571,41 @@ mod tests {
             ],
         )
         .await;
-        // No issue came back as OLD-3, so it is read on its own.
         Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/OLD-3"))
-            .and(query_param("fields", "subtasks"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(issue_with_subtasks(
-                    "10003",
-                    "NEW-3",
-                    &[],
-                )),
-            )
-            .expect(1)
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
             .mount(&server)
             .await;
         let found = mock_client(&server.uri())
-            .bulk_delete_subtasks(&keys(&selected))
+            .bulk_delete_subtasks(&keys(&selected), false)
             .await
             .unwrap();
         assert_eq!(found, keys(&["P-4"]));
+    }
+
+    /// An issue that moved is not called missing alongside one that is: with
+    /// fewer issues back than keys, each unmatched key is read on its own.
+    #[tokio::test]
+    async fn bulk_delete_subtasks_reads_each_unmatched_key_of_a_short_answer() {
+        let server = MockServer::start().await;
+        let selected = ["OLD-1", "P-404"];
+        let moved = issue_with_subtasks("10001", "NEW-1", &[("10002", "NEW-2")]);
+        mount_delete_read(&server, &selected, vec![moved.clone()]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/OLD-1"))
+            .and(query_param("fields", "subtasks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(moved))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = mock_client(&server.uri())
+            .bulk_delete_subtasks(&keys(&selected), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "P-404 does not exist, or you cannot see it, so nothing was deleted"
+        );
     }
 
     /// rust-works/jiraiya#490: every selected key that names no issue is
@@ -2592,12 +2621,28 @@ mod tests {
         )
         .await;
         let err = mock_client(&server.uri())
-            .bulk_delete_subtasks(&keys(&selected))
+            .bulk_delete_subtasks(&keys(&selected), false)
             .await
             .unwrap_err();
         assert_eq!(
             err.to_string(),
             "P-404, Q-404 do not exist, or you cannot see them, so nothing was deleted"
+        );
+    }
+
+    /// A key a query selected may be one the search index still lists.
+    #[tokio::test]
+    async fn bulk_delete_subtasks_says_a_query_may_list_a_deleted_issue() {
+        let server = MockServer::start().await;
+        mount_delete_read(&server, &["P-404"], vec![]).await;
+        let err = mock_client(&server.uri())
+            .bulk_delete_subtasks(&keys(&["P-404"]), true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "P-404 does not exist, or you cannot see it, so nothing was deleted. The search a \
+             query runs can still list an issue just deleted: try again shortly"
         );
     }
 
@@ -2610,7 +2655,7 @@ mod tests {
             .mount(&server)
             .await;
         let err = mock_client(&server.uri())
-            .bulk_delete_subtasks(&keys(&["P-1"]))
+            .bulk_delete_subtasks(&keys(&["P-1"]), false)
             .await
             .unwrap_err();
         let err = format!("{err:#}");
@@ -2630,7 +2675,7 @@ mod tests {
             .mount(&server)
             .await;
         let err = mock_client(&server.uri())
-            .bulk_delete_subtasks(&keys(&["P-1"]))
+            .bulk_delete_subtasks(&keys(&["P-1"]), false)
             .await
             .unwrap_err();
         assert!(
@@ -2650,7 +2695,7 @@ mod tests {
         )
         .await;
         let err = mock_client(&server.uri())
-            .bulk_delete_subtasks(&keys(&["P-1"]))
+            .bulk_delete_subtasks(&keys(&["P-1"]), false)
             .await
             .unwrap_err();
         assert!(

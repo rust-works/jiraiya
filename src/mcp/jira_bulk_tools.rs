@@ -628,8 +628,9 @@ pub(crate) async fn bulk_delete_yaml(
     check_delete_params(params)?;
     let reads = async {
         let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
-        // This also refuses a key that names no issue.
-        let subtasks = client.bulk_delete_subtasks(&keys).await?;
+        // This also refuses a selected issue that cannot be read.
+        let by_query = params.keys.is_empty();
+        let subtasks = client.bulk_delete_subtasks(&keys, by_query).await?;
         Ok((keys, subtasks))
     };
     let (keys, subtasks) = wait.call.read_before_submitting(reads).await?;
