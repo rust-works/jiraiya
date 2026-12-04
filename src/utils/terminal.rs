@@ -19,9 +19,8 @@
 //! `yaml`) are data into a pipe or a file and text to read on a terminal, so
 //! they are kept byte for byte only where standard output is not a terminal
 //! (rust-works/jiraiya#586, rust-works/jiraiya#618). On a terminal JSON and
-//! YAML have what [`block`] removes written as escapes ([`json`], [`yaml`]),
-//! so they say the same, and a document of text has it removed
-//! ([`print_document`]).
+//! YAML have what [`block`] removes written as escapes, so they say the same,
+//! and a document of text has it removed ([`print_document`]).
 //!
 //! The name of a downloaded file and a line of `download.log` are read too, so
 //! they go through [`line()`] (rust-works/jiraiya#587).
