@@ -475,6 +475,33 @@ mod tests {
         );
     }
 
+    /// An upload to a draft has not been tried on Server and Data Center, so
+    /// a 404 there is reported as it came.
+    #[tokio::test]
+    async fn an_upload_answered_404_is_sent_once() {
+        let server = MockServer::start().await;
+        answer(&server, LISTING, None, listing(json!([]), None)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let error = pat(&server)
+            .upload_attachment("12345", &file, None, None, false)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("404"), "{error}");
+        assert_eq!(
+            sent(&server).await,
+            [
+                "GET /confluence/rest/api/content/12345/child/attachment\
+                     ?limit=250&expand=version,container",
+                "POST /confluence/rest/api/content/12345/child/attachment",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn an_update_checks_the_owner_and_keeps_the_comment() {
         let server = MockServer::start().await;

@@ -219,10 +219,10 @@ pub struct ConfluenceCreateParams {
     /// Creates from a body (or a template) holding media the new content would
     /// not show: media of a stored file, such as another page's attachment,
     /// which Confluence keeps by file name alone (a file of that name uploaded
-    /// to the new content then shows, once it is published), and media whose
-    /// attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it
-    /// stores as `UNKNOWN_ATTACHMENT`. Without it such a create (and its dry
-    /// run) is refused. Defaults to `false`.
+    /// to the new content then shows), and media whose attachment Confluence
+    /// cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as
+    /// `UNKNOWN_ATTACHMENT`. Without it such a create (and its dry run) is
+    /// refused. Defaults to `false`.
     #[serde(default)]
     pub unlink_media: bool,
     /// When true, validate, make the create's checks against the site (the
@@ -2768,7 +2768,7 @@ impl JiraiyaServer {
                        (`id=UNKNOWN_MEDIA_ID`). To keep stored files, create without that \
                        media and add it with `confluence_write`, which links the attachment \
                        where it is, or set `unlink_media: true` and then upload files of the \
-                       same names to the new page (a draft takes no uploads). JFM is \
+                       same names to the new page. JFM is \
                        GitHub-style markdown, NOT Confluence wiki markup — see resource \
                        `jiraiya://specs/jfm`. The `document`/`content` bodies each also accept a \
                        filesystem-path form (`document_path`/`content_path`) the server reads from \
@@ -4078,11 +4078,11 @@ impl JiraiyaServer {
 
     /// Uploads a file as an attachment to a Confluence page.
     #[tool(
-        description = "Upload a local file as an attachment to a Confluence page. \
-                       `file_path` is a path on the MCP server's filesystem (the file is \
-                       streamed from disk, never fully buffered): a leading `~` names the home \
-                       directory and a relative path resolves against the server's working \
-                       directory. Optional `filename` \
+        description = "Upload a local file as an attachment to a Confluence page or blog post \
+                       (on Cloud, also one that is a draft never published). `file_path` is a \
+                       path on the MCP server's filesystem (the file is streamed from disk, never \
+                       fully buffered): a leading `~` names the home directory and a relative \
+                       path resolves against the server's working directory. Optional `filename` \
                        overrides the stored name; `comment` is recorded as a version note; \
                        `minor_edit` (default false) marks the upload as minor. \
                        Fails without uploading if the page already has an attachment with \
@@ -4877,7 +4877,7 @@ pub(super) async fn create_content(
         check_page_title(&resolved.title)?;
         let media_warnings = check_unknown_media(
             &resolved.adf,
-            BodyWrite::create(resolved.status),
+            BodyWrite::Create,
             content_type,
             &resolved.title,
             on_unknown_media(params.unlink_media),
@@ -7160,14 +7160,17 @@ mod tests {
                 );
             }
         }
-        // A draft document is told what a draft can do.
+        // A draft takes uploads too, so is offered the same ways.
         let draft = confluence_create_doc_params(
             "---\ntype: confluence\ntitle: Copy\nspace_key: ENG\nstatus: draft\n---\n\n\
              ![](){type=file id=bbb collection=contentId-111}\n",
             None,
         );
         let err = run_confluence_create(&draft).await.unwrap_err().to_string();
-        assert!(err.contains("A draft takes no uploads"), "{err}");
+        assert!(
+            err.contains("or create the page anyway and then upload a file of the same name"),
+            "{err}"
+        );
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
@@ -11949,6 +11952,49 @@ mod tests {
             .await
             .unwrap();
         assert!(yaml.contains("resolved"));
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_result_uploads_to_a_draft() {
+        use wiremock::matchers::{method, path, query_param};
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/content/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"type": "page", "status": "draft"})),
+            )
+            .mount(&server)
+            .await;
+        // Without `status=draft` nothing matches, which wiremock answers 404.
+        wiremock::Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/12345/child/attachment"))
+            .and(query_param("status", "draft"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "att-9", "title": "x.txt"}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        tokio::fs::write(&path, b"new bytes").await.unwrap();
+
+        let yaml = upload_attachment_result(
+            &phase2d_mock_api(&server),
+            "12345",
+            path.to_str().unwrap(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(yaml.contains("att-9"), "{yaml}");
     }
 
     #[tokio::test]

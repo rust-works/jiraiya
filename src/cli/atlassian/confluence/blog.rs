@@ -496,9 +496,9 @@ pub struct CreateBlogCommand {
     /// Creates from a body holding media the new blog post would not show:
     /// media of a stored file, such as a page's attachment, which Confluence
     /// keeps by file name alone (a file of that name uploaded to the blog post
-    /// then shows, once it is published), and media whose attachment
-    /// Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as
-    /// `UNKNOWN_ATTACHMENT`. Without it such a create is refused.
+    /// then shows), and media whose attachment Confluence cannot find
+    /// (`id=UNKNOWN_MEDIA_ID`), which it stores as `UNKNOWN_ATTACHMENT`.
+    /// Without it such a create is refused.
     #[arg(long)]
     pub unlink_media: bool,
 

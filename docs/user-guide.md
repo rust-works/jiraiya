@@ -1913,8 +1913,7 @@ another page holds them (`id=UUID collection=contentId-…`): a new page has no
 attachments, so none of them would show. To link to the attachments where they
 are, create the page without the media and add them with `write`. To give the new
 page copies, create it with `--unlink-media` and upload to it a file of the same
-name as each (the names must differ from each other, and a draft takes no
-uploads):
+name as each (the names must differ from each other):
 
 ```bash
 jiraiya confluence attachment list 12345678 -o yaml     # the source page: each file_id's name
@@ -2707,7 +2706,9 @@ jiraiya confluence attachment delete att98765                  # to the trash
 ```
 
 - `upload` adds a new attachment. A name the page already has, in any case, is
-  refused; use `update` to add a version.
+  refused; use `update` to add a version. On Cloud a
+  [draft](#drafts-the-trash-and-old-versions) page or blog post, never
+  published, takes uploads too.
 - `update` adds a version and keeps the attachment's name unless `--filename`
   renames it, and its comment (shown as the description) unless `--comment`
   gives another; `--comment ""` clears it. It also takes `--minor-edit`.
