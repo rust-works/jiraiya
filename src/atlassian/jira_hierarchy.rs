@@ -13,6 +13,7 @@
 //! say, nothing is refused.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
@@ -40,6 +41,28 @@ pub fn check_parent_text(parent: &str) -> Result<()> {
         .map(|resolved| format!(": give {}", resolved.value))
         .unwrap_or_default();
     bail!("`parent` takes an issue key, not a URL ({parent}){hint}")
+}
+
+/// Refuses a URL for the parent where it can be told without reading the site.
+///
+/// The parent is the one among `fields`, explicit values as they are written,
+/// or else `document`, the `parent` of a document, which those replace.
+///
+/// # Errors
+///
+/// As [`check_parent_text`].
+pub fn check_parent_input<'a>(
+    document: Option<&str>,
+    fields: impl IntoIterator<Item = (&'a String, &'a serde_norway::Value)>,
+) -> Result<()> {
+    let explicit = fields
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("parent"));
+    let parent = match explicit {
+        Some((_, value)) => value.as_str(),
+        None => document,
+    };
+    parent.map_or(Ok(()), |parent| check_parent_text(parent.trim()))
 }
 
 /// What a `parent` field value in API shape names.
@@ -131,6 +154,17 @@ fn type_names(types: &[JiraIssueType]) -> String {
     names.join(", ")
 }
 
+/// What a failure to read a parent is reported with, which says nothing
+/// against the parent, as a refusal does.
+#[derive(Debug)]
+pub struct ParentUnread(String);
+
+impl fmt::Display for ParentUnread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Failed to read the parent {}", self.0)
+    }
+}
+
 /// An issue that another is to be put under.
 #[derive(Debug, Clone)]
 pub struct ParentIssue {
@@ -160,7 +194,7 @@ impl ParentIssue {
                 Some(AtlassianError::ApiRequestFailed { status: 404, .. }) => {
                     anyhow!("the parent {reference} does not exist, or you cannot see it")
                 }
-                _ => err.context(format!("Failed to read the parent {reference}")),
+                _ => err.context(ParentUnread(reference.to_string())),
             })?;
         let project = place.project.unwrap_or_else(|| {
             place
@@ -241,9 +275,10 @@ pub fn check_without_parent(child: &JiraIssueType) -> Result<()> {
     if child.subtask {
         let child_type = &child.name;
         bail!(
-            "{child_type} is a sub-task type, and a new {child_type} needs a parent: give its key \
-             as the document's `parent:`, with `--set-field parent=<KEY>`, or (MCP) in \
-             `custom_fields`"
+            "{child_type} is a sub-task type, and a new {child_type} needs a parent, but none \
+             would be sent: give its key with `--set-field parent=<KEY>` (MCP: `custom_fields`) \
+             or as a document's `parent:`, which is left out when the create screen has no \
+             parent field"
         );
     }
     Ok(())
@@ -499,6 +534,25 @@ mod tests {
             err.ends_with("(https://example.atlassian.net/nothing)"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn an_explicit_parent_replaces_the_documents_before_anything_is_read() {
+        let url = "https://example.atlassian.net/browse/PROJ-1";
+        let set =
+            |name: &str, value: serde_norway::Value| BTreeMap::from([(name.to_string(), value)]);
+        check_parent_input(None, &BTreeMap::new()).unwrap();
+        check_parent_input(Some("PROJ-1"), &set("summary", url.into())).unwrap();
+        check_parent_input(Some(url), &set("parent", "PROJ-2".into())).unwrap();
+        // A value that is not text is left for the screen to judge.
+        check_parent_input(Some(url), &set("parent", serde_norway::Value::Null)).unwrap();
+        for result in [
+            check_parent_input(Some(url), &BTreeMap::new()),
+            check_parent_input(None, &set("Parent", format!(" {url} ").into())),
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("not a URL"), "{err}");
+        }
     }
 
     #[test]

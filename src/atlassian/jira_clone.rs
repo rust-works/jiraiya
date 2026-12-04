@@ -30,6 +30,7 @@ use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED, NOT_SENT};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_hierarchy::{
     check_new_issue, check_under, find_issue_type, holds_subtasks, project_types, ParentIssue,
+    ParentUnread,
 };
 use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue, JiraIssueType};
 use crate::utils::path::{id_component, upload_filename};
@@ -247,15 +248,17 @@ async fn check_clone(
     let parent = fields.get("parent");
     check_new_issue(client, types, &create.project, &create.issue_type, parent)
         .await
-        .with_context(|| {
-            // The parent the clone copies, rather than one it was given.
+        .map_err(|err| {
+            // The parent the clone copies, rather than one it was given. One
+            // that only could not be read may well be fine.
             let copied = create.parent.as_deref().filter(|copied| {
-                parent
-                    .and_then(|value| value.get("key"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some(*copied)
+                err.downcast_ref::<ParentUnread>().is_none()
+                    && parent
+                        .and_then(|value| value.get("key"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(*copied)
             });
-            match copied {
+            let context = match copied {
                 Some(copied) if child.subtask => format!(
                 "Failed to clone {original}, whose parent {copied} the clone keeps: give another \
                  with `--set-field parent=<KEY>` (MCP: `custom_fields`)"
@@ -266,7 +269,8 @@ async fn check_clone(
                  another"
                 ),
                 None => format!("Failed to clone {original}"),
-            }
+            };
+            err.context(context)
         })
 }
 
@@ -2382,6 +2386,39 @@ mod tests {
                 .collect(),
             ..CloneOptions::default()
         }
+    }
+
+    #[tokio::test]
+    async fn a_kept_parent_that_cannot_be_read_is_not_said_to_need_removing() {
+        let server = MockServer::start().await;
+        mount_task_with_subtask(&server).await;
+        mount_issue(
+            &server,
+            "PROJ-6",
+            json!({
+                "summary": "Story",
+                "issuetype": {"name": "Story"},
+                "parent": {"key": "PROJ-7"}
+            }),
+            json!({}),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-7"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let err = plan_clone(&client(&server), "PROJ-6", &CloneOptions::default())
+            .await
+            .unwrap_err();
+
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with("Failed to clone PROJ-6: Failed to read the parent PROJ-7"),
+            "{err}"
+        );
+        assert!(!err.contains("--set-field"), "{err}");
     }
 
     #[tokio::test]

@@ -1147,19 +1147,25 @@ async fn run_jira_edit(
 }
 
 /// Checks a `parent` among the `fields` of a call that edits `key`
-/// ([`check_explicit_parent`]), reading the edit screen only for a removal.
+/// ([`check_explicit_parent`]), reading the edit screen only for a removal. A
+/// cached screen may be that of the sub-task the issue no longer is, so a
+/// removal it refuses is tried once more against the screen as it is now.
 async fn check_parent_override(
     client: &AtlassianClient,
     cache: &CatalogueCache,
     key: &str,
     fields: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<()> {
-    let editmeta = if removes_parent(fields) {
-        Some(cache.editmeta(client, key).await?)
-    } else {
-        None
-    };
-    check_explicit_parent(key, fields, editmeta.as_deref())
+    if !removes_parent(fields) {
+        return check_explicit_parent(key, fields, None);
+    }
+    let cached = cache.editmeta(client, key).await?;
+    if check_explicit_parent(key, fields, Some(&cached)).is_ok() {
+        return Ok(());
+    }
+    cache.forget_editmeta(key).await;
+    let current = cache.editmeta(client, key).await?;
+    check_explicit_parent(key, fields, Some(&current))
 }
 
 /// Resolves `scalars` against the edit screen of `key`. The screen may be a
@@ -9461,6 +9467,39 @@ mod tests {
             .mount(server)
             .await;
         crate::test_support::mount_project_types(server, "PROJ").await;
+    }
+
+    #[tokio::test]
+    async fn a_parent_removal_is_checked_against_the_screen_as_it_is_now() {
+        // The cached screen is the sub-task's; the issue has since been made a
+        // standard one, whose parent may be removed.
+        let server = MockServer::start().await;
+        let screen = |required| {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {"parent": {"name": "Parent", "required": required,
+                    "schema": {"type": "issuelink", "system": "parent"}}}
+            }))
+        };
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-2/editmeta"))
+            .respond_with(screen(true))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-2/editmeta"))
+            .respond_with(screen(false))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = mock_cache();
+        cache.editmeta(&client, "PROJ-2").await.unwrap();
+
+        let fields = edit_fields(&[("Parent", serde_json::Value::Null)]);
+        run_jira_edit(&client, &cache, "PROJ-2", &fields, true)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

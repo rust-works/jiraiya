@@ -25,7 +25,7 @@ use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, ConfluenceFrontmatter, CustomFieldSection,
     JfmFrontmatter, JiraCreateFrontmatter,
 };
-use crate::atlassian::jira_hierarchy::check_parent_text;
+use crate::atlassian::jira_hierarchy::check_parent_input;
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_types::{AssignableScope, EditMeta, JiraCreatedIssue, JiraField};
 use crate::atlassian::jira_write::{
@@ -484,16 +484,8 @@ pub fn resolve_jira_create(
         (sets("description"), sets("summary"), sets("parent"));
     let parent = non_blank(fm.parent);
     // Refused before anything is read, so a dry run without credentials
-    // refuses it too. An explicit parent replaces the document's.
-    if let Some(parent) = parent.as_deref().filter(|_| !sets_parent) {
-        check_parent_text(parent)?;
-    }
-    if let Some((_, serde_norway::Value::String(text))) = set_fields
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("parent"))
-    {
-        check_parent_text(text.trim())?;
-    }
+    // refuses it too.
+    check_parent_input(parent.as_deref(), &set_fields)?;
     let site = DocumentSite {
         creates: Creates::Issue,
         instance: fm.instance.trim().to_string(),
