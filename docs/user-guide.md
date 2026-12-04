@@ -887,8 +887,8 @@ take `--with-subtasks`; a sub-task cloned as a standard issue must drop the
 parent it keeps (`--set-field parent=`); and a sub-task cloned into another
 project needs a parent there (`--set-field parent=<KEY>`). A field a create
 screen requires that a clone would leave empty stops the clone too: give it with
-`--set-field`. That does not reach the sub-tasks' clones, so set it on the
-sub-task first, or clone without `--with-subtasks`.
+`--set-field`. That gives a sub-task's clone no value, so set it on the sub-task
+first, or clone without `--with-subtasks`.
 
 Prints a YAML report: each clone's `original`, `key`, `self_url`, the `links`
 made and the `attachments` copied. Jira has no transactions, so a failure
