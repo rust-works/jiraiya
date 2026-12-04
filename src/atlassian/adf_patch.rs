@@ -156,6 +156,8 @@ pub struct Section {
     /// Which of the headings that `heading` matches this is, counting from 1;
     /// `None` when it matches no other.
     pub occurrence: Option<usize>,
+    /// How many headings `heading` matches.
+    pub matching: usize,
 }
 
 /// The one section of `doc` that `selector` names: the same one an edit of it
@@ -192,20 +194,62 @@ pub fn read_section(doc: &AdfDocument, selector: &SectionSelector) -> Result<Sec
         blocks,
         heading: line,
         occurrence,
+        matching: matching.len(),
     })
 }
 
-/// Whether `content` starts with a copy of the heading of the section
-/// `selector` names in `doc`, which an edit of the section drops.
+/// Whether `content` starts with the heading of the section `selector` names
+/// in `doc` as a read of it gives that heading: of its level, and rendering
+/// as it does, so that a change of its text or formatting is not taken for a
+/// copy of it.
 pub(crate) fn starts_with_heading(
     doc: &AdfDocument,
     selector: &SectionSelector,
     content: &[AdfNode],
 ) -> Result<bool> {
     let heading = find_section(doc, selector)?;
-    Ok(content
-        .first()
-        .is_some_and(|first| same_heading(first, &heading)))
+    Ok(content.first().is_some_and(|first| {
+        heading_level(first) == Some(heading.level) && heading_texts(first).1 == heading.jfm
+    }))
+}
+
+/// Where a section read found its heading: the heading line and occurrence its
+/// frontmatter gives, and how many headings the line matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadAt {
+    /// The heading, as [`Section::heading`] names it.
+    pub heading: String,
+    /// [`Section::occurrence`].
+    pub occurrence: Option<usize>,
+    /// How many headings of the document `heading` matched.
+    pub matching: usize,
+}
+
+/// Whether `selector` names, in `doc`, the heading found `at` in the document
+/// a section was read from. `None` when `doc` no longer has as many headings
+/// of that name, so that which one was read cannot be told.
+pub(crate) fn names_heading_read(
+    doc: &AdfDocument,
+    selector: &SectionSelector,
+    at: &ReadAt,
+) -> Result<Option<bool>> {
+    let wanted = parse_heading(&SectionSelector {
+        heading: at.heading.clone(),
+        level: None,
+        occurrence: None,
+    })?;
+    let headings = all_headings(doc);
+    let matching = matching_headings(&headings, &wanted);
+    let read = matching
+        .get(at.occurrence.unwrap_or(1).saturating_sub(1))
+        .filter(|_| matching.len() == at.matching);
+    let Some(read) = read else {
+        return Ok(None);
+    };
+    let named = find_section(doc, selector)?;
+    Ok(Some(
+        named.container == read.container && named.index == read.index,
+    ))
 }
 
 /// Applies `edit` to `doc`, returning the edited copy.
@@ -283,8 +327,11 @@ fn splice_section(
         content.remove(0);
     }
     // Empty content is more likely a mistake (an empty file or standard
-    // input) than a wish to delete the section's body.
-    if content.is_empty() {
+    // input) than a wish to delete the section's body. A heading alone, put
+    // back on a section that has no body, deletes nothing: that is a section
+    // read put back as it was.
+    let as_it_was = splice == Splice::Replace && dropped_heading && start == end;
+    if content.is_empty() && !as_it_was {
         let besides = if dropped_heading {
             " besides a copy of its heading"
         } else {
@@ -997,6 +1044,7 @@ fn scope_blocks<'a>(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::adf::AdfMark;
     use crate::atlassian::adf_validated::ValidatedAdfDocument;
     use crate::atlassian::convert::markdown_to_adf;
     use serde_json::json;
@@ -1878,6 +1926,55 @@ mod tests {
     }
 
     #[test]
+    fn a_bodiless_section_put_back_changes_nothing() {
+        let mut doc = page();
+        // "Overview" with nothing under it.
+        doc.content.truncate(2);
+        let blocks = read_section(&doc, &section("Overview")).unwrap().blocks;
+        let put_back = PatchEdit::ReplaceSection {
+            section: section("Overview"),
+            content: blocks.clone(),
+        };
+        assert_eq!(apply_patch(&doc, &put_back).unwrap().doc, doc);
+        // Appending nothing, or putting nothing, is still refused.
+        for edit in [
+            PatchEdit::AppendToSection {
+                section: section("Overview"),
+                content: blocks,
+            },
+            PatchEdit::ReplaceSection {
+                section: section("Overview"),
+                content: Vec::new(),
+            },
+        ] {
+            assert!(apply_patch(&doc, &edit).is_err(), "{edit:?}");
+        }
+    }
+
+    #[test]
+    fn the_heading_read_is_the_one_named_only_while_as_many_match() {
+        let doc = page();
+        let read = read_section(&doc, &nth_section("Install", 2)).unwrap();
+        let at = ReadAt {
+            heading: read.heading,
+            occurrence: read.occurrence,
+            matching: read.matching,
+        };
+        assert_eq!(at.matching, 2);
+        let names = |doc: &AdfDocument, selector: &SectionSelector| {
+            names_heading_read(doc, selector, &at).unwrap()
+        };
+        assert_eq!(names(&doc, &nth_section("Install", 2)), Some(true));
+        assert_eq!(names(&doc, &nth_section("## Install", 2)), Some(true));
+        assert_eq!(names(&doc, &nth_section("Install", 1)), Some(false));
+        let mut grown = doc.clone();
+        grown
+            .content
+            .insert(0, AdfNode::heading(2, vec![AdfNode::text("Install")]));
+        assert_eq!(names(&grown, &nth_section("Install", 2)), None);
+    }
+
+    #[test]
     fn content_starts_with_the_heading_only_when_it_is_that_heading() {
         let doc = page();
         let usage = read_section(&doc, &section("Usage")).unwrap().blocks;
@@ -1885,6 +1982,13 @@ mod tests {
         assert!(!starts_with_heading(&doc, &section("Linux"), &usage).unwrap());
         assert!(!starts_with_heading(&doc, &section("Usage"), &usage[1..]).unwrap());
         assert!(!starts_with_heading(&doc, &section("Usage"), &[]).unwrap());
+        // The same text, made bold: a change, not a copy.
+        let mut bold = usage.clone();
+        bold[0] = AdfNode::heading(
+            2,
+            vec![AdfNode::text_with_marks("Usage", vec![AdfMark::strong()])],
+        );
+        assert!(!starts_with_heading(&doc, &section("Usage"), &bold).unwrap());
         assert!(starts_with_heading(&doc, &section("Nope"), &usage).is_err());
     }
 }

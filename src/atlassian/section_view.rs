@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::adf_patch::{read_section, SectionSelector};
+use crate::atlassian::adf_patch::{read_section, ReadAt, SectionSelector};
 use crate::atlassian::api::{ContentItem, ContentMetadata};
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::ConfluenceContentType;
@@ -61,6 +61,17 @@ pub struct SectionSource {
     pub id: String,
     /// The version of the page or blog post read.
     pub version: Option<u32>,
+    /// Which heading was read. `None` when the frontmatter does not say.
+    pub at: Option<ReadAt>,
+}
+
+/// Content that is a section read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SectionRead {
+    /// Marked by its marker line alone, without the frontmatter.
+    Marked,
+    /// With the frontmatter, which says where it is from.
+    From(SectionSource),
 }
 
 /// The frontmatter of a section read.
@@ -79,6 +90,9 @@ struct ViewFrontmatter<'a> {
     section: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     occurrence: Option<usize>,
+    /// With `occurrence`, how many headings `section` matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    occurrences: Option<usize>,
 }
 
 /// What is read back from the frontmatter of a section read.
@@ -95,6 +109,12 @@ struct SourceFrontmatter {
     key: Option<String>,
     #[serde(default, deserialize_with = "deserialize_version")]
     version: Option<u32>,
+    #[serde(default)]
+    section: Option<String>,
+    #[serde(default)]
+    occurrence: Option<usize>,
+    #[serde(default)]
+    occurrences: Option<usize>,
 }
 
 /// The section `selector` names of `item`, a page, blog post or issue as just
@@ -148,6 +168,7 @@ pub fn section_document(
         version,
         section: &section.heading,
         occurrence: section.occurrence,
+        occurrences: section.occurrence.map(|_| section.matching),
     })
     .context("Failed to serialize the section's frontmatter to YAML")?;
     let end = if markdown.ends_with('\n') { "" } else { "\n" };
@@ -197,23 +218,23 @@ pub(crate) fn refuse_view(input: &str) -> Result<()> {
 }
 
 /// What a section edit takes from `input` when it is a section read: its
-/// markdown without the frontmatter and the marker line, and, when it has the
-/// frontmatter, where it was read from. `None` for any other input.
+/// markdown without the frontmatter and the marker line, and what the
+/// frontmatter says, if it has one. `None` for any other input.
 ///
 /// # Errors
 ///
 /// Fails when the frontmatter of a section read is unterminated or cannot be
 /// read.
-pub(crate) fn take_section_view(input: &str) -> Result<Option<(String, Option<SectionSource>)>> {
+pub(crate) fn take_section_view(input: &str) -> Result<Option<(String, SectionRead)>> {
     if !is_section_view(input) {
         return Ok(None);
     }
-    let (source, body) = if declares_section(input) {
+    let (read, body) = if declares_section(input) {
         let (yaml, body) = split_delimited(input)?;
         let source = yaml.map(parse_source).transpose()?;
-        (source, body)
+        (source.map_or(SectionRead::Marked, SectionRead::From), body)
     } else {
-        (None, strip_bom(input).to_string())
+        (SectionRead::Marked, strip_bom(input).to_string())
     };
     let marker = marker_line(&body);
     let markdown = body
@@ -222,7 +243,7 @@ pub(crate) fn take_section_view(input: &str) -> Result<Option<(String, Option<Se
         .filter(|(n, _)| Some(*n) != marker)
         .map(|(_, line)| line)
         .collect();
-    Ok(Some((markdown, source)))
+    Ok(Some((markdown, read)))
 }
 
 /// Reads where a section read is from out of its frontmatter.
@@ -239,6 +260,19 @@ fn parse_source(yaml: &str) -> Result<SectionSource> {
             frontmatter.page_id
         },
         version: frontmatter.version,
+        // A line with no `occurrence` matched one heading.
+        at: frontmatter.section.and_then(|heading| {
+            let occurrence = frontmatter.occurrence;
+            let matching = match occurrence {
+                Some(_) => frontmatter.occurrences?,
+                None => 1,
+            };
+            Some(ReadAt {
+                heading,
+                occurrence,
+                matching,
+            })
+        }),
     })
 }
 
@@ -357,7 +391,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            second.contains("section: '## Install'\noccurrence: 2\n---\n"),
+            second.contains("section: '## Install'\noccurrence: 2\noccurrences: 2\n---\n"),
             "{second}"
         );
         assert!(second.ends_with("## Install\n\nCall it.\n"), "{second}");
@@ -440,13 +474,18 @@ mod tests {
         for input in [view(), view().replace('\n', "\r\n")] {
             let fragment = parse_fragment(&input, false, PatchProduct::Confluence).unwrap();
             assert_eq!(
-                fragment.source,
-                Some(SectionSource {
+                fragment.read,
+                Some(SectionRead::From(SectionSource {
                     content_type: Some(ConfluenceContentType::Page),
                     instance: SITE.to_string(),
                     id: "12345".to_string(),
                     version: Some(3),
-                })
+                    at: Some(ReadAt {
+                        heading: "## Install".to_string(),
+                        occurrence: None,
+                        matching: 1,
+                    }),
+                }))
             );
             let types: Vec<_> = fragment.content.iter().map(|n| &n.node_type).collect();
             assert_eq!(types, ["heading", "paragraph"], "{input:?}");
@@ -456,40 +495,47 @@ mod tests {
         let document = view();
         let (_, body) = document.split_once("\n---\n").unwrap();
         let fragment = parse_fragment(body, false, PatchProduct::Confluence).unwrap();
-        assert_eq!(fragment.source, None);
+        assert_eq!(fragment.read, Some(SectionRead::Marked));
         assert_eq!(fragment.content.len(), 2);
         let unmarked = document.replace(MARKER_LINE, "");
         let fragment = parse_fragment(&unmarked, false, PatchProduct::Confluence).unwrap();
         assert_eq!(fragment.content.len(), 2);
-        assert!(fragment.source.is_some());
+        assert!(matches!(fragment.read, Some(SectionRead::From(_))));
     }
 
     #[test]
     fn a_jira_section_names_its_key_and_ids_may_be_written_as_numbers() {
-        let source =
-            take_section_view("---\ntype: jira-section\nkey: PROJ-1\ninstance:\n---\n\n## S\n")
-                .unwrap()
-                .unwrap()
-                .1;
+        let read = |input: &str| take_section_view(input).unwrap().unwrap().1;
+        // An `occurrence` without `occurrences` cannot be checked.
         assert_eq!(
-            source,
-            Some(SectionSource {
+            read(
+                "---\ntype: jira-section\nkey: PROJ-1\ninstance:\nsection: S\noccurrence: 2\n---\n"
+            ),
+            SectionRead::From(SectionSource {
                 content_type: None,
                 instance: String::new(),
                 id: "PROJ-1".to_string(),
                 version: None,
+                at: None,
             })
         );
-        let source = take_section_view(
-            "---\ntype: confluence-section\ncontent_type: blogpost\npage_id: 12\n\
-             version: \"4\"\n---\n",
-        )
-        .unwrap()
-        .unwrap()
-        .1
-        .unwrap();
-        assert_eq!(source.content_type, Some(ConfluenceContentType::BlogPost));
-        assert_eq!((source.id.as_str(), source.version), ("12", Some(4)));
+        assert_eq!(
+            read(
+                "---\ntype: confluence-section\ncontent_type: blogpost\npage_id: 12\n\
+                 version: \"4\"\nsection: S\noccurrence: 2\noccurrences: 3\n---\n"
+            ),
+            SectionRead::From(SectionSource {
+                content_type: Some(ConfluenceContentType::BlogPost),
+                instance: String::new(),
+                id: "12".to_string(),
+                version: Some(4),
+                at: Some(ReadAt {
+                    heading: "S".to_string(),
+                    occurrence: Some(2),
+                    matching: 3,
+                }),
+            })
+        );
     }
 
     #[test]

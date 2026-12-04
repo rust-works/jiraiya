@@ -13,7 +13,7 @@ use crate::atlassian::content_patch::{
     PatchProduct,
 };
 use crate::atlassian::inline_comment::OnDetach;
-use crate::atlassian::section_view::SectionSource;
+use crate::atlassian::section_view::SectionRead;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{print_new_warnings, print_write_warnings, read_input};
 use crate::utils::terminal::{self, safe_print, safe_println};
@@ -93,7 +93,7 @@ pub struct PatchArgs {
 impl PatchArgs {
     /// The edit asked for, reading the new content when there is one, and
     /// where that content was read from when it is a section read.
-    pub(crate) fn edit(&self, product: PatchProduct) -> Result<(PatchEdit, Option<SectionSource>)> {
+    pub(crate) fn edit(&self, product: PatchProduct) -> Result<(PatchEdit, Option<SectionRead>)> {
         let section = self.section.as_ref().map(|heading| SectionSelector {
             heading: heading.clone(),
             level: self.level,
@@ -117,14 +117,14 @@ impl PatchArgs {
             bail!("Name the section to edit with --section, or the text to replace with --find");
         };
         let input = read_input(self.file.as_deref())?;
-        let Fragment { content, source } =
+        let Fragment { content, read } =
             parse_fragment(&input, matches!(self.format, ContentFormat::Adf), product)?;
         let edit = if self.append {
             PatchEdit::AppendToSection { section, content }
         } else {
             PatchEdit::ReplaceSection { section, content }
         };
-        Ok((edit, source))
+        Ok((edit, read))
     }
 }
 

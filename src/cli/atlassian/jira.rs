@@ -71,6 +71,10 @@ pub enum JiraSubcommands {
     /// editing `reporter_account_id` changes its reporter. A user-valued field
     /// from `--fields` is `{name, account_id}` in JFM (a list of them for a
     /// multi-user field); with `--format adf` it is Jira's raw user object.
+    ///
+    /// `--section` outputs only the section under one heading of one issue's
+    /// description, which `jira patch --section` takes back and `jira write`
+    /// refuses.
     Read(read::ReadCommand),
     /// Opens a JIRA issue in the web browser, or prints its URL.
     ///

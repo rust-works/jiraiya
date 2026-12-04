@@ -59,6 +59,9 @@ pub enum ConfluenceSubcommands {
     ///
     /// Any author/version metadata is returned as Atlassian account IDs — resolve
     /// them to display names with `jiraiya confluence user get`.
+    ///
+    /// `--section` outputs only the section under one heading, which
+    /// `confluence patch --section` takes back and `confluence write` refuses.
     Read(read::ReadCommand),
     /// Opens a Confluence page or blog post in the web browser, or prints its URL.
     ///

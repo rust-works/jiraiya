@@ -50,6 +50,10 @@ pub enum BlogSubcommands {
     ///
     /// Any author/version metadata is returned as Atlassian account IDs — resolve
     /// them to display names with `jiraiya confluence user get`.
+    ///
+    /// `--section` outputs only the section under one heading, which
+    /// `confluence blog patch --section` takes back and `confluence blog write`
+    /// refuses.
     Read(ReadCommand),
     /// Interactive fetch-edit-push cycle for a blog post.
     ///
@@ -254,7 +258,7 @@ fn posts_listing(posts: &BlogPostSummaryPage) -> Listing {
 }
 
 /// Fetches a blog post and outputs it as JFM markdown, ADF JSON or, with
-/// `--rendered`, as it shows. `--section` outputs one section of it.
+/// `--rendered`, as it shows.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
