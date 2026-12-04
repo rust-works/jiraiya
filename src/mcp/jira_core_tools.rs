@@ -19,6 +19,7 @@ use crate::atlassian::adf_validated::{
     body_to_validated_adf, markdown_to_validated_adf, ValidatedAdfDocument,
 };
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::create::{
     create_planned_jira_issue, plan_create_fields, resolve_create_custom_fields,
     resolve_jira_create, summary_field,
@@ -49,7 +50,7 @@ use crate::cli::atlassian::jira::visibility::Caller;
 
 use super::cancel::TaskCall;
 use super::catalogue_cache::CatalogueCache;
-use super::content_input::{require_content_input, resolve_content_input};
+use super::content_input::{name_blank_comment_file, require_content_input, resolve_content_input};
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::output_file::{prepare_output_file, OutputFile};
@@ -1518,6 +1519,7 @@ async fn run_jira_comment(
             let text =
                 body.ok_or_else(|| anyhow::anyhow!("`body` is required when action is \"add\""))?;
             let adf = body_to_validated_adf(text)?;
+            check_comment_body(&adf, "`body`")?;
             let visibility = visibility.map(|v| v.to_visibility("comment")).transpose()?;
             let created = client.add_comment(key, &adf, visibility.as_ref()).await?;
             let message = comment_added_message(key, &created, visibility.as_ref(), Caller::Mcp)?;
@@ -1541,6 +1543,7 @@ async fn run_jira_comment_edit(
 ) -> Result<String> {
     let visibility = visibility_change("comment", visibility, clear_visibility)?;
     let adf = body_to_validated_adf(body)?;
+    check_comment_body(&adf, "`body`")?;
     let updated = client
         .update_comment(key, comment_id, &adf, visibility.as_ref())
         .await?;
@@ -2104,6 +2107,7 @@ impl JiraiyaServer {
             params.visibility.as_ref(),
         )
         .await
+        .map_err(|err| name_blank_comment_file(err, params.body_path.as_deref(), "body"))
         .map_err(tool_error)?;
         ok_text(text)
     }
@@ -2151,6 +2155,7 @@ impl JiraiyaServer {
             params.clear_visibility,
         )
         .await
+        .map_err(|err| name_blank_comment_file(err, params.body_path.as_deref(), "body"))
         .map_err(tool_error)?;
         ok_text(text)
     }
@@ -10075,6 +10080,62 @@ mod tests {
                 "{error:#}"
             );
         }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Issue rust-works/jiraiya#633: each tool that sends a comment refuses a
+    /// blank one, naming the parameter or file, before any request.
+    #[tokio::test(flavor = "current_thread")]
+    async fn comment_tools_refuse_a_blank_body_before_any_request() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blank.md");
+        std::fs::write(&file, "\n  \n").unwrap();
+        let path = file.to_str().unwrap();
+        let tools = JiraiyaServer::new();
+        let refusal = |input: &str| {
+            format!(
+                "The comment body from {input} is blank: it holds no text or other content, so \
+                 nothing was sent"
+            )
+        };
+
+        for (field, value, input) in [
+            ("body", "", "`body`".to_string()),
+            ("body_path", path, format!("the `body_path` file {path}")),
+        ] {
+            let add = tools
+                .jira_comment(Parameters(
+                    serde_json::from_value(
+                        serde_json::json!({"key": "PROJ-1", "action": "add", field: value}),
+                    )
+                    .unwrap(),
+                ))
+                .await;
+            let edit = tools
+                .jira_comment_edit(Parameters(
+                    serde_json::from_value(
+                        serde_json::json!({"key": "PROJ-1", "comment_id": "100", field: value}),
+                    )
+                    .unwrap(),
+                ))
+                .await;
+            for result in [add, edit] {
+                assert_eq!(result.unwrap_err().message, refusal(&input));
+            }
+        }
+
+        let transition = tools
+            .jira_transition(Parameters(
+                serde_json::from_value(
+                    serde_json::json!({"key": "PROJ-1", "transition": "Done", "comment": "  "}),
+                )
+                .unwrap(),
+            ))
+            .await;
+        assert_eq!(transition.unwrap_err().message, refusal("`comment`"));
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

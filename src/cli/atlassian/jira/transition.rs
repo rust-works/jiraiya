@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::convert::adf_to_plain_text;
 use crate::atlassian::custom_fields::{names_user_field, parse_set_field};
 use crate::atlassian::error::AtlassianError;
@@ -273,8 +274,10 @@ impl CommentBefore {
 
 impl TransitionComment {
     /// The comment to post with a transition (JFM), restricted to
-    /// `visibility`, for `caller`; `None` when there is no comment. A
-    /// restriction without a comment is refused, before any request.
+    /// `visibility`, for `caller`; `None` when there is no comment, as an
+    /// empty `text` gives none. Any other blank comment (see
+    /// [`check_comment_body`]) is refused, and so is a restriction without a
+    /// comment, before any request.
     pub(crate) fn new(
         text: Option<&str>,
         visibility: Option<JiraVisibility>,
@@ -284,6 +287,9 @@ impl TransitionComment {
             .filter(|s| !s.is_empty())
             .map(body_to_validated_adf)
             .transpose()?;
+        if let Some(adf) = &adf {
+            check_comment_body(adf, caller.either("`--comment`", "`comment`"))?;
+        }
         match (adf, visibility) {
             (Some(adf), visibility) => Ok(Some(Self {
                 adf,
@@ -1787,6 +1793,29 @@ mod tests {
         assert!(TransitionComment::new(Some(""), None, Caller::Cli)
             .unwrap()
             .is_none());
+    }
+
+    /// Issue rust-works/jiraiya#633: a blank comment is refused before the
+    /// transition, which could otherwise run and only then fail to post it.
+    #[test]
+    fn a_blank_comment_is_refused() {
+        for text in ["   ", "\n", "---\ntype: jira\n---\n"] {
+            for (caller, flag) in [(Caller::Cli, "`--comment`"), (Caller::Mcp, "`comment`")] {
+                for visibility in [None, Some(role("Administrators"))] {
+                    let err = TransitionComment::new(Some(text), visibility, caller)
+                        .unwrap_err()
+                        .to_string();
+                    assert_eq!(
+                        err,
+                        format!(
+                            "The comment body from {flag} is blank: it holds no text or other \
+                             content, so nothing was sent"
+                        ),
+                        "{text:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// The visibility flags parse into the restriction and require

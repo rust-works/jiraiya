@@ -926,7 +926,9 @@ and a resolution must be one the screen allows (matched ignoring case).
 A transition without a screen (`has_screen: false` in `transition list -o yaml`)
 cannot set fields or a resolution: set them with `jira write --set-field` before
 or after the transition.
-`--comment` takes JFM Markdown. When the transition has a screen
+`--comment` takes JFM Markdown. `--comment ""` adds no comment; one that is
+otherwise [blank](#comments), such as spaces alone, is refused before anything
+is sent. When the transition has a screen
 (`has_screen: true`), the comment travels in the transition request, whatever
 fields the screen shows, so Jira applies both or neither: if it refuses the
 transition, the issue keeps its status and gets no comment. A transition
@@ -959,6 +961,9 @@ jiraiya jira comment edit PROJ-123 10010 revised.md \
 jiraiya jira comment edit PROJ-123 10010 revised.md --clear-visibility
 jiraiya jira comment delete PROJ-123 10010
 ```
+
+`add` and `edit` refuse a blank body, naming the file, before any request: one
+with no content, or nothing but empty paragraphs, whitespace and line breaks.
 
 `comment list` shows the IDs that `edit` and `delete` take, and the group or
 role a restricted comment is limited to. With `-o json` or `-o yaml`, each
@@ -2529,6 +2534,10 @@ jiraiya confluence comment reopen 555
   reply or a footer comment is refused.
 - `edit --expected-version N` fails if the comment changed since you read that
   version (shown by `comment list -o yaml`).
+- `add`, `add-inline`, `reply` and `edit` refuse a blank body, naming the file,
+  before any request: one with no content, or nothing but empty paragraphs,
+  whitespace and line breaks. Confluence refuses one with no content without
+  saying why, and would store the others as blank comments.
 - `add`, `add-inline`, `reply` and `edit` refuse a body holding media whose
   attachment Confluence cannot find, read as `id=UNKNOWN_MEDIA_ID` (an
   attachment in the trash, say), before any request: Confluence would store each

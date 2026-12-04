@@ -17,6 +17,7 @@
 use anyhow::{Context, Result};
 
 use super::local_path::resolve_local_path;
+use crate::atlassian::comment_body::BlankCommentBody;
 
 /// Resolves a body parameter supplied either inline or via a filesystem path.
 ///
@@ -64,6 +65,25 @@ pub fn require_content_input(
 ) -> Result<String> {
     resolve_content_input(inline, path, field)?
         .ok_or_else(|| anyhow::anyhow!("Provide either `{field}` or `{field}_path`."))
+}
+
+/// Names the file in the refusal of a blank comment body that was read from
+/// one.
+///
+/// The refusal (see [`BlankCommentBody`]) names `field` alone. Any other
+/// error, and one for an inline body, is returned as it is.
+pub fn name_blank_comment_file(
+    err: anyhow::Error,
+    path: Option<&str>,
+    field: &str,
+) -> anyhow::Error {
+    match path {
+        Some(path) if err.is::<BlankCommentBody>() => BlankCommentBody {
+            input: format!("the `{field}_path` file {path}"),
+        }
+        .into(),
+        _ => err,
+    }
 }
 
 #[cfg(test)]
@@ -179,5 +199,26 @@ mod tests {
 
         let got = require_content_input(None, Some(path.to_str().unwrap()), "content").unwrap();
         assert_eq!(got, "required body");
+    }
+
+    #[test]
+    fn only_a_blank_comment_read_from_a_file_is_renamed() {
+        let blank = || {
+            anyhow::Error::from(BlankCommentBody {
+                input: "`body`".to_string(),
+            })
+        };
+        let named = name_blank_comment_file(blank(), Some("n.md"), "body").to_string();
+        assert!(
+            named.starts_with("The comment body from the `body_path` file n.md is blank"),
+            "{named}"
+        );
+        let inline = name_blank_comment_file(blank(), None, "body").to_string();
+        assert!(
+            inline.starts_with("The comment body from `body` is blank"),
+            "{inline}"
+        );
+        let other = name_blank_comment_file(anyhow::anyhow!("other"), Some("n.md"), "body");
+        assert_eq!(other.to_string(), "other");
     }
 }

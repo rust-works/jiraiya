@@ -18,6 +18,7 @@ pub mod attrs;
 pub mod auth;
 pub(crate) mod blog_date;
 pub mod client;
+pub mod comment_body;
 pub mod confluence_api;
 pub mod confluence_deployment;
 #[cfg(any(test, feature = "live-probe"))]
