@@ -985,6 +985,7 @@ impl AtlassianClient {
 
     /// The request [`Self::remove_filter_edit_permission`] would send to
     /// remove `expected`, made after the same read and checks.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub(crate) async fn filter_edit_removal_request(
         &self,
         filter_id: &str,

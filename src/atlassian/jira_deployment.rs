@@ -98,6 +98,7 @@ impl AtlassianClient {
 
     /// `url`, built on the instance URL, relative to it: the `path` a Jira
     /// dry run shows.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub(crate) fn path_of(&self, url: &str) -> String {
         url.strip_prefix(self.instance_url())
             .unwrap_or(url)
