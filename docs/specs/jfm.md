@@ -2630,7 +2630,7 @@ such a description creates nothing.
 | `breakout`                  | any panel or rule                           |
 | `breakout`                  | a code block directly in a quote or a panel |
 | `fontSize`                  | a paragraph directly in a quote or a panel  |
-| `border`, `backgroundColor` | a table cell or header (the mark, in ADF)   |
+| `border`, `backgroundColor` | a table cell or header                      |
 
 Jira keeps `breakout` on a code block, an expand and a layout section at the
 top level, and `fontSize` on a paragraph elsewhere, in a list in a quote or
