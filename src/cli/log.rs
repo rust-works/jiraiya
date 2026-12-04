@@ -2,7 +2,7 @@
 //!
 //! Read-only and synchronous. Streams [`request_log::log_file_path`] line by
 //! line, applies the filter matrix, and renders each match as `oneline`,
-//! `json` (byte-identical to the on-disk NDJSON), or `full`.
+//! `json` (the on-disk NDJSON, byte for byte into a pipe or a file), or `full`.
 
 mod format;
 mod prune;
@@ -22,7 +22,7 @@ use query::Filter;
 pub enum Format {
     /// One compact line per record (default).
     Oneline,
-    /// The on-disk NDJSON line, verbatim (composes with `jq`).
+    /// The on-disk NDJSON line (composes with `jq`), verbatim into a pipe or a file.
     Json,
     /// A labelled, multi-line block per record.
     Full,
