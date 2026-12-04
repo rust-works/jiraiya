@@ -1294,7 +1294,7 @@ where that call would fail before writing. These read from the site:
 | `jira_edit`                     | the edit screen, to resolve field names and values; the issue, for a description; for a `parent`, the issue and the new parent (and both projects, for another project's epic)                                    |
 | `jira_write`                    | the issue, for a description; the edit screen, for string `fields` values or a `null` parent; the project, for a change of issue type; the issue and a new parent (and both projects, for another project's epic) |
 | `jira_assign`                   | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                                                                    |
-| `jira_move`                     | the issues `keys` names, or `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screens; the sub-tasks                              |
+| `jira_move`                     | the issues `keys` names, or `jql` matches; the project's issue types; for mappings, the issues' statuses and the project's statuses or create screens; the sub-tasks; for a dry run, the parent (and projects)    |
 | `jira_bulk_transition`          | the issues `keys` names, or `jql` matches; the transitions available to the issues                                                                                                                                |
 | `jira_bulk_edit`                | the issues `keys` names, or `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names                                                  |
 | `jira_link_parent`              | the issue and the new parent (and both projects, for another project's epic); with `remove`, the issue alone                                                                                                      |
@@ -1421,17 +1421,26 @@ them, are of the issues so named.
   workflow lacks go to its initial status, and subtasks follow their parent.
   Converting an issue that has subtasks to a subtask type moves them under
   `parent` too, and converting one to an epic is not refused and can leave its
-  subtasks with no parent. A subtask that moves to another project gets a new
+  subtasks with no parent. A move takes standard issues or subtasks, not both:
+  Jira refuses a selection that mixes them, and so do the dry run and a call
+  with a `subtask_*` parameter (in `jql`, `AND issuetype in
+  standardIssueTypes()` leaves subtasks out). The dry run also reads `parent`
+  and refuses one Jira would: one that does not exist, one of the issues moved,
+  a subtask, one that is not a level above the type, for a subtask type one of
+  another project, and, for a standard type, an epic of a team-managed project
+  where the destination is company-managed. A confirmed call without a
+  `subtask_*` parameter reads none of this; Jira refuses it before anything
+  changes. A subtask that moves to another project gets a new
   key and a subtask type there, and loses its components, versions and the
   values of fields that project does not have. Jira refuses to convert an issue
   to a subtask type in another project when a subtask is in a status the
-  workflow there lacks, whatever `status_map` says: move it there as another
-  type first. `status_map`
+  workflow there lacks, whatever `status_map` says: map it with
+  `subtask_status_map`. `status_map`
   (`{"In Review": "In Progress"}`) maps a status the issues are in to one of the
   destination workflow's, by name or ID; with any mapping, every status the
   destination lacks must be mapped. A status the destination also has cannot be
-  mapped elsewhere, since Jira keeps it. Subtasks that move with their parent
-  are not mapped: one in a status the destination lacks goes to its initial
+  mapped elsewhere, since Jira keeps it. It does not reach subtasks that move
+  with their parent: one in a status the destination lacks goes to its initial
   status. `fields` (`{"Fix versions": "1.0"}`) gives values for the fields the
   destination requires, keyed by name or ID on its create screen: JFM for rich
   text, comma-separated values for a list field. Select options, versions,
@@ -1441,13 +1450,17 @@ them, are of the issues so named.
   and only required fields some issue leaves empty need one. They do not reach
   subtasks: Jira refuses the move if one leaves a required field empty. For the
   subtasks that move to another project with the issues, `subtask_type` names
-  their type there (a name or ID; without it Jira picks one) and
+  their type there (a name or ID; without it Jira picks one),
+  `subtask_status_map` maps their statuses to those of that type's workflow, as
+  `status_map` does for the issues (with any, map every status it lacks among
+  them; without, such a subtask goes to the initial status), and
   `subtask_fields` gives values for the fields that type requires, as `fields`
-  does for the issues; without `subtask_type` they take the destination's only
-  subtask type, and are refused where it has several. Both are refused when no
-  subtask leaves its project, when `issue_type` is a subtask type or above a
-  task, and when some subtask of the selected issues is already in the
-  destination, since Jira takes this mapping only for every subtask of the
+  does for the issues. Without `subtask_type` they take the destination's only
+  subtask type, and are refused where it has several. Each subtask keeps its
+  parent; with a subtask `issue_type` it goes under `parent` beside the issues.
+  All three are refused when no subtask leaves its project, when `issue_type`
+  is above a task, and when some subtask of the selected issues is already in
+  the destination, since Jira takes this mapping only for every subtask of the
   issues moved.
 
   Its dry run reads the subtasks of the selected issues and returns, beside the

@@ -494,13 +494,16 @@ pub struct MoveMappings {
 }
 
 /// The sub-tasks of the issues being moved, mapped by name rather than left to
-/// Jira (rust-works/jiraiya#658).
+/// Jira (rust-works/jiraiya#658, rust-works/jiraiya#742).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubtaskMapping {
     /// The ID of the destination subtask type.
     pub issue_type_id: String,
     /// The keys of the sub-tasks.
     pub keys: Vec<String>,
+    /// Destination status ID to the IDs of the sub-tasks' current statuses
+    /// that go to it, as [`MoveMappings::statuses`].
+    pub statuses: BTreeMap<String, Vec<String>>,
     /// Field ID to its `{retain, type, value}`, as [`MoveMappings::fields`].
     pub fields: BTreeMap<String, serde_json::Value>,
 }
@@ -517,7 +520,9 @@ pub struct SubtaskMapping {
 /// `inferSubtaskTypeDefault` off, since Jira takes no mapping of a subtask it
 /// moves by itself, and is sent as an entry of its own,
 /// `<project>,<subtaskTypeId>`, which names no parent so that each subtask
-/// keeps its own. The parent is sent in upper case.
+/// keeps its own or, when the issues become sub-tasks, goes under their new
+/// parent beside them. It carries its own status and field mappings. The
+/// parent is sent in upper case.
 ///
 /// # Errors
 ///
@@ -547,17 +552,18 @@ pub fn move_request_body(
         target.push_str(&parent.to_ascii_uppercase());
     }
     let infer_subtasks = mappings.subtasks.is_none();
-    let mut sources = move_sources(keys, &mappings.fields, infer_subtasks);
-    sources["inferStatusDefaults"] = mappings.statuses.is_empty().into();
-    if !mappings.statuses.is_empty() {
-        sources["targetStatus"] = serde_json::json!([{"statuses": mappings.statuses}]);
-    }
+    let sources = move_sources(keys, &mappings.statuses, &mappings.fields, infer_subtasks);
     let mut mapping = serde_json::Map::new();
     mapping.insert(target, sources);
     if let Some(subtasks) = &mappings.subtasks {
         mapping.insert(
             format!("{project},{}", subtasks.issue_type_id),
-            move_sources(&subtasks.keys, &subtasks.fields, infer_subtasks),
+            move_sources(
+                &subtasks.keys,
+                &subtasks.statuses,
+                &subtasks.fields,
+                infer_subtasks,
+            ),
         );
     }
     Ok(serde_json::json!({
@@ -567,19 +573,24 @@ pub fn move_request_body(
 }
 
 /// One entry of a move's `targetToSourcesMapping`: the issues `keys`, given the
-/// values `fields`, with every status left to Jira.
+/// status mappings `statuses` and the values `fields`; what neither maps is left
+/// to Jira.
 fn move_sources(
     keys: &[String],
+    statuses: &BTreeMap<String, Vec<String>>,
     fields: &BTreeMap<String, serde_json::Value>,
     infer_subtasks: bool,
 ) -> serde_json::Value {
     let mut sources = serde_json::json!({
         "inferClassificationDefaults": true,
         "inferFieldDefaults": fields.is_empty(),
-        "inferStatusDefaults": true,
+        "inferStatusDefaults": statuses.is_empty(),
         "inferSubtaskTypeDefault": infer_subtasks,
         "issueIdsOrKeys": keys,
     });
+    if !statuses.is_empty() {
+        sources["targetStatus"] = serde_json::json!([{"statuses": statuses}]);
+    }
     if !fields.is_empty() {
         sources["targetMandatoryFields"] = serde_json::json!([{"fields": fields}]);
     }
@@ -2337,6 +2348,7 @@ mod tests {
             subtasks: Some(SubtaskMapping {
                 issue_type_id: "10113".to_string(),
                 keys: keys(&["P-2", "P-3"]),
+                statuses: BTreeMap::new(),
                 fields: BTreeMap::from([("labels".to_string(), value.clone())]),
             }),
             ..MoveMappings::default()
@@ -2361,6 +2373,50 @@ mod tests {
                     "inferSubtaskTypeDefault": false,
                     "issueIdsOrKeys": ["P-2", "P-3"],
                     "targetMandatoryFields": [{"fields": {"labels": value}}],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn move_body_gives_the_subtasks_their_own_status_mappings() {
+        // rust-works/jiraiya#742: the shape Jira took live, for a conversion to
+        // a subtask type too, where the sub-tasks' entry names no parent.
+        let mappings = MoveMappings {
+            subtasks: Some(SubtaskMapping {
+                issue_type_id: "10113".to_string(),
+                keys: keys(&["P-2"]),
+                statuses: BTreeMap::from([("4".to_string(), vec!["2".to_string()])]),
+                fields: BTreeMap::new(),
+            }),
+            ..MoveMappings::default()
+        };
+        let body = move_request_body(
+            &keys(&["P-1"]),
+            "DEST",
+            "10113",
+            Some("dest-9"),
+            &mappings,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            body["targetToSourcesMapping"],
+            serde_json::json!({
+                "DEST,10113,DEST-9": {
+                    "inferClassificationDefaults": true,
+                    "inferFieldDefaults": true,
+                    "inferStatusDefaults": true,
+                    "inferSubtaskTypeDefault": false,
+                    "issueIdsOrKeys": ["P-1"],
+                },
+                "DEST,10113": {
+                    "inferClassificationDefaults": true,
+                    "inferFieldDefaults": true,
+                    "inferStatusDefaults": false,
+                    "inferSubtaskTypeDefault": false,
+                    "issueIdsOrKeys": ["P-2"],
+                    "targetStatus": [{"statuses": {"4": ["2"]}}],
                 },
             })
         );

@@ -184,7 +184,10 @@ pub struct MoveParams {
     pub project: String,
     /// Destination issue type, by name (any case) or ID.
     pub issue_type: String,
-    /// Destination parent issue key or ID. Required for a subtask type.
+    /// Destination parent issue key or ID. Required for a subtask type. The
+    /// dry run refuses a parent Jira would: one of the issues moved, one that
+    /// is not a level above the type, or, for a subtask, one in another
+    /// project.
     #[serde(default)]
     pub parent: Option<String>,
     /// Status mappings: a status the issues are in and the destination
@@ -192,8 +195,8 @@ pub struct MoveParams {
     /// workflow's, each a name (any case) or ID, e.g. `{"In Review": "In
     /// Progress"}`. With any mapping Jira stops sending statuses the
     /// destination lacks to its initial status, so map each such status.
-    /// Subtasks that move with the issues are not mapped: one in a status
-    /// the destination lacks goes to its initial status.
+    /// It does not reach subtasks that move with the issues: see
+    /// `subtask_status_map`.
     #[serde(default)]
     pub status_map: BTreeMap<String, String>,
     /// Values for fields the destination requires, keyed by field name (any
@@ -210,10 +213,21 @@ pub struct MoveParams {
     pub fields: BTreeMap<String, String>,
     /// The type the subtasks that move to the destination project with the
     /// issues take there, by name (any case) or ID: one of its subtask types.
-    /// Without it, and without `subtask_fields`, Jira picks one. Not with an
-    /// `issue_type` that is a subtask type or above a task, such as an epic.
+    /// Without it, and without `subtask_status_map` or `subtask_fields`, Jira
+    /// picks one. Not with an `issue_type` above a task, such as an epic; with
+    /// a subtask `issue_type` the subtasks go under `parent` beside the
+    /// issues.
     #[serde(default)]
     pub subtask_type: Option<String>,
+    /// Status mappings for the subtasks that move to the destination project
+    /// with the issues, written as `status_map`, to statuses of their type's
+    /// workflow there. With any, map every status that workflow lacks among
+    /// them. Without, such a subtask goes to the initial status; with a
+    /// subtask `issue_type` and no `subtask_*` option Jira refuses the move
+    /// instead. Where the destination has more than one subtask type, name
+    /// theirs in `subtask_type`.
+    #[serde(default)]
+    pub subtask_status_map: BTreeMap<String, String>,
     /// Values for fields the subtasks' type in the destination requires, for
     /// the subtasks that move there with the issues, keyed and written as
     /// `fields`. Subtasks that have a value keep it. With any, Jira stops
@@ -433,10 +447,16 @@ pub(crate) async fn move_yaml(
         .iter()
         .map(|(from, to)| status_pair(from, to))
         .collect::<Result<Vec<_>>>()?;
+    let subtask_status_map = params
+        .subtask_status_map
+        .iter()
+        .map(|(from, to)| status_pair(from, to))
+        .collect::<Result<Vec<_>>>()?;
     let fields = move_fields(&params.fields);
     let subtask_fields = move_fields(&params.subtask_fields);
     let choices = SubtaskChoices {
         issue_type: params.subtask_type.as_deref(),
+        status_map: &subtask_status_map,
         fields: &subtask_fields,
     };
     let reads = async {
@@ -830,17 +850,21 @@ impl JiraiyaServer {
                        too. To choose \
                        instead, `status_map` maps a status the issues are in to a destination \
                        status ({\"In Review\": \"In Progress\"}, names or IDs; then every \
-                       status the destination lacks must be mapped; subtasks are not mapped), \
+                       status the destination lacks must be mapped; it does not reach \
+                       subtasks), \
                        and `fields` gives values for fields the destination requires \
                        ({\"Fix versions\": \"1.0\"}, field and value names or IDs; issues \
                        that have a value keep it). For subtasks that move to another \
-                       project with the issues, `subtask_type` names their type there \
-                       and `subtask_fields` gives values for the fields it requires. \
+                       project with the issues, `subtask_type` names their type there, \
+                       `subtask_status_map` maps their statuses and `subtask_fields` gives \
+                       values for the fields it requires. `keys` or `jql` may not select \
+                       both standard issues and subtasks. \
                        Requires \
                        `confirm: true`; `dry_run: true` returns the request instead, with an \
                        `outcome`, `issue_count`, `subtask_count` and `subtask_notes` saying \
                        what happens to the issues' subtasks (which required fields they leave \
-                       empty, what they lose), so run it first for an issue with subtasks. \
+                       empty, what they lose) and refusing a `parent` Jira would, so run it \
+                       first. \
                        Returns \
                        YAML {operation, issue_count, task_id}, plus `progress` and any \
                        `failure` when `wait: true` (it waits up to 60 s). `send_notification` \
@@ -1145,7 +1169,7 @@ impl JiraiyaServer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::atlassian::jira_move_subtasks::tests::{mount_parents, parent};
+    use crate::atlassian::jira_move_subtasks::tests::{mount_parents, mount_place, parent};
     use crate::mcp::cancel::with_task_call;
     use crate::test_support::oauth_site::{gateway_path, OAuthSite};
     use crate::test_support::{issue_with_subtasks, mount_delete_read, mount_delete_selection};
@@ -1208,6 +1232,7 @@ mod tests {
             status_map: BTreeMap::new(),
             fields: BTreeMap::new(),
             subtask_type: None,
+            subtask_status_map: BTreeMap::new(),
             subtask_fields: BTreeMap::new(),
             send_notification: Some(false),
             wait: false,
@@ -1253,6 +1278,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_project(&server).await;
         mount_parents(&server, vec![parent("P-1", "P", &[("P-2", "3", "Review")])]).await;
+        mount_place(&server, "DEST-9", "DEST", 1).await;
         let client = mock_client(&server.uri());
         let mut params = move_params(false, true);
         params.parent = Some("DEST-9".to_string());
@@ -1266,6 +1292,49 @@ mod tests {
                  method: POST\n"
             ),
             "{yaml}"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_dry_run_refuses_what_jira_would() {
+        // rust-works/jiraiya#741.
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_parents(&server, vec![parent("P-1", "P", &[])]).await;
+        mount_place(&server, "DEST-9", "DEST", -1).await;
+        let client = mock_client(&server.uri());
+        let mut params = move_params(false, true);
+        params.parent = Some("DEST-9".to_string());
+        let err = move_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("DEST-9 is a sub-task"), "{err}");
+
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_parents(
+            &server,
+            vec![
+                serde_json::json!({"id": "1", "key": "P-1", "fields": {
+                    "issuetype": {"subtask": false},
+                }}),
+                serde_json::json!({"id": "2", "key": "P-2", "fields": {
+                    "issuetype": {"subtask": true}, "parent": {"key": "P-9"},
+                }}),
+            ],
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        let mut params = move_params(false, true);
+        params.keys = keys(&["P-1", "P-2"]);
+        let err = move_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Sub-task P-2 cannot move in one move with P-1:"),
+            "{err}"
         );
     }
 
@@ -1331,6 +1400,19 @@ mod tests {
         params.subtask_fields = BTreeMap::from([("Labels".to_string(), "a".to_string())]);
         let yaml = move_yaml(&client, &params, Wait::default()).await.unwrap();
         assert!(yaml.contains("task_id: '77'"), "{yaml}");
+
+        // A status mapping of the sub-tasks goes with their entry
+        // (rust-works/jiraiya#742); one that cannot be applied moves nothing.
+        params.subtask_status_map = BTreeMap::from([("Review".to_string(), "Done".to_string())]);
+        let err = move_yaml(&client, &params, Wait::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Project DEST lists no statuses for issue type \"Subtask\""),
+            "{err}"
+        );
+        params.subtask_status_map = BTreeMap::new();
 
         params.dry_run = true;
         params.subtask_type = Some("Subtask".to_string());
