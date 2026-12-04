@@ -790,6 +790,28 @@ mod tests {
         }
     }
 
+    /// The message that there is nothing to withdraw is printed with `?`.
+    #[tokio::test]
+    async fn remove_without_a_vote_propagates_a_failed_print() {
+        let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 1, false).await;
+        let client = mock_client(&server.uri());
+        let cmd = RemoveCommand {
+            force: false,
+            dry_run: true,
+            ..force_remove()
+        };
+        let err = cmd
+            .execute_with_io(
+                &client,
+                &mut std::io::Cursor::new(Vec::new()),
+                &mut FailingWriter,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"));
+    }
+
     /// A dry run with a failing writer covers `?` on the guard.
     #[tokio::test]
     async fn remove_dry_run_propagates_guard_error() {
