@@ -12151,6 +12151,7 @@ mod tests {
             CommentKind::Inline,
             false,
             true,
+            false,
         )
         .await
         .unwrap();
