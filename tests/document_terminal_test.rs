@@ -244,10 +244,12 @@ fn a_followed_log_is_unchanged_in_a_pipe_until_the_pipe_closes() {
     append.write_all(line.as_bytes()).unwrap();
     assert_eq!(next(), line);
 
-    // The next line has nowhere to go.
-    append.write_all(line.as_bytes()).unwrap();
+    // A later line has nowhere to go. More than one is appended, as the first
+    // may be read with the lines already there, whose broken pipe is passed
+    // over, before the log is followed.
     let start = Instant::now();
     let status = loop {
+        append.write_all(line.as_bytes()).unwrap();
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
@@ -255,7 +257,7 @@ fn a_followed_log_is_unchanged_in_a_pipe_until_the_pipe_closes() {
             let _ = child.kill();
             panic!("the command did not exit");
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(100));
     };
     assert!(status.success(), "{status:?}");
 }
