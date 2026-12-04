@@ -3030,12 +3030,12 @@ saying the write succeeded, on a page write and in a comment
 (rust-works/jiraiya#724): as a [`mediaGroup`](#nodes-jfm-cannot-hold), without
 its layout, width or caption. If the node has a link, a page stores it instead
 as an inline file with that link, in a paragraph of its own and without its
-`border`, and a comment drops the link. A document does not usually say what kind of file it names, and
-jiraiya does not look it up, so such a node is sent without a warning unless its
-`media` has the `__fileMimeType` that Confluence adds to media it returns (in
-ADF input or an `adf-unsupported` block; JFM does not carry it). Page and blog
-post writes, creates and patches, and comments, warn of one whose type is
-neither `image/…` nor `video/…`.
+`border`, and a comment drops the link. A document does not usually say what
+kind of file it names, and jiraiya does not look it up, so such a node is sent
+without a warning unless its `media` has the `__fileMimeType` that Confluence
+adds to media it returns (in ADF input or an `adf-unsupported` block; JFM does
+not carry it). Page and blog post writes, creates and patches, and comments,
+warn of one whose type is neither `image/…` nor `video/…`.
 
 In both forms `layout`, `widthType` and `mode` belong to the `mediaSingle`. Its
 `width` is `mediaWidth` for a file and `width` for an external image; the size
@@ -3101,10 +3101,11 @@ mark, such as a `link` or a [`border`](#border-mark-on-media), is written as
 This is about a `mediaInline` that names a file, of any `type` but `external`
 (for which see [External Inline Media](#external-inline-media)). A page or blog
 post keeps one, and its link, where it is written. A comment, footer or inline,
-added, replied with or edited, keeps one there only if it is an inline image, of `type` `image` and naming an image file, or if a list,
-task or decision item holds it. Any other, an image file of `type` `file` or of
-no `type` included, Confluence moves out of its text, saying the write
-succeeded (rust-works/jiraiya#724): it splits the paragraph or heading around a
+added, replied with or edited, keeps one there only if it is an inline image, of
+`type` `image` and naming an image file, or if a list, task or decision item
+holds it. Any other, an image file of `type` `file` or of no `type` included,
+Confluence moves out of its text, saying the write succeeded
+(rust-works/jiraiya#724): it splits the paragraph or heading around a
 `mediaGroup` holding the file, which keeps a `border` but not a `link`. A
 comment write warns of each such node of any `type` but `image` and `external`,
 saying how many links are lost, and still sends it. One of `type` `image` that
