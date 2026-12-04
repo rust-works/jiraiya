@@ -16,10 +16,6 @@ use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome}
 use crate::utils::terminal::{self, safe_writeln};
 
 /// Deletes a Confluence page.
-///
-/// On Confluence Cloud the pages and folders under it are not deleted: they
-/// move up to its parent, and restoring the page does not move them back. The
-/// question and `--dry-run` say where they go.
 #[derive(Parser)]
 pub struct DeleteCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.

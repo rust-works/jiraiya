@@ -19,16 +19,6 @@ use crate::utils::terminal::{safe_eprintln, Document};
 
 /// Fetches one or more JIRA issues and outputs them as JFM markdown or ADF
 /// JSON.
-///
-/// Several keys are read with `POST /rest/api/3/issue/bulkfetch`, up to 100
-/// per request, on Jira Cloud only; see [`run_read_many`].
-///
-/// In JFM output, `assignee` and `reporter` are display names, each followed
-/// by the person's account ID (`assignee_account_id`, `reporter_account_id`);
-/// editing `assignee_account_id` reassigns the issue on `jira write`, and
-/// editing `reporter_account_id` changes its reporter. A user-valued field
-/// from `--fields` is `{name, account_id}` in JFM (a list of them for a
-/// multi-user field); with `--format adf` it is Jira's raw user object.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// JIRA issue keys (e.g., PROJ-123), one or more, separated by spaces or

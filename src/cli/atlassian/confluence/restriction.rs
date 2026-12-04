@@ -27,6 +27,8 @@ pub enum RestrictionSubcommands {
     /// Grants a user or group a restriction for an operation (mirrors the `confluence_restriction_grant` MCP tool).
     Grant(SubjectCommand),
     /// Revokes a user's or group's restriction for an operation (mirrors the `confluence_restriction_revoke` MCP tool).
+    ///
+    /// Prompts for confirmation unless `--force`.
     Revoke(RevokeCommand),
 }
 
@@ -101,8 +103,6 @@ pub struct SubjectCommand {
 }
 
 /// Revokes a user's or group's restriction on a Confluence page.
-///
-/// Prompts for confirmation unless `--force`.
 #[derive(Parser)]
 pub struct RevokeCommand {
     /// The restriction to revoke.

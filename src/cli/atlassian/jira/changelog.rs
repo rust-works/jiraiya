@@ -16,10 +16,6 @@ use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal;
 
 /// Shows change history for one or more JIRA issues.
-///
-/// The table names each change's author; JSON and YAML output give the
-/// display name (`author`) and the account ID (`author_account_id`). The help
-/// shown for the command is the `Changelog` variant's, in `jira.rs`.
 #[derive(Parser)]
 pub struct ChangelogCommand {
     /// Issue keys, comma-separated (e.g., PROJ-1 or PROJ-1,PROJ-2). Each may be an issue URL.

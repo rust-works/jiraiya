@@ -50,15 +50,6 @@ ADF INPUT (--format adf):
   The body is a raw ADF payload; supply --project and --summary as flags.";
 
 /// Creates a new JIRA issue.
-///
-/// Metadata is resolved with this precedence: CLI flags first, then JFM
-/// frontmatter, then a derived or default value. Flags always win.
-///
-/// Frontmatter is optional. A file with no `---` block is treated entirely as
-/// the issue body, with every field taken from flags (the same way the MCP
-/// `jira_create` tool works) — so `--project` and `--summary` (plus an
-/// optional `--type`) are enough to create an issue from a plain markdown
-/// body. No `instance` is needed: the target is taken from auth config.
 #[derive(Parser)]
 #[command(after_help = CREATE_AFTER_HELP)]
 pub struct CreateCommand {

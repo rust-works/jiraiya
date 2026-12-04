@@ -646,7 +646,7 @@ Options:
       --overwrite-editor-draft     Re-anchors even though the draft in the Confluence editor differs from the page or blog post, discarding unpublished changes it may hold. Without it such a re-anchor is refused
       --force                      Skips the confirmation prompt
       --dry-run                    Prints what would change without writing the page or blog post. Reads it and its comments and makes every check the re-anchor makes
-  -h, --help                       Print help
+  -h, --help                       Print help (see more with '--help')
 
 
 ================================================================================
@@ -1039,7 +1039,7 @@ Commands:
   help    Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help  Print help
+  -h, --help  Print help (see more with '--help')
 
 
 ================================================================================
@@ -1206,7 +1206,7 @@ Arguments:
 Options:
       --force    Skips the confirmation prompt
       --dry-run  Prints what would be published without publishing it. Reads the page and looks its title up in the space
-  -h, --help     Print help
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
@@ -1676,7 +1676,7 @@ Options:
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
       --force                    Skips the confirmation prompt
       --dry-run                  Prints what would be removed without removing it. Reads whether the user is watching
-  -h, --help                     Print help
+  -h, --help                     Print help (see more with '--help')
 
 
 ================================================================================
@@ -2144,7 +2144,7 @@ Arguments:
 Options:
       --force    Skips the confirmation prompt
       --dry-run  Lists what would be created without creating it. Makes no API calls
-  -h, --help     Print help
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
@@ -2189,7 +2189,7 @@ Options:
       --wait                       Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
       --force                      Skips the confirmation prompt
       --dry-run                    Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
-  -h, --help                       Print help
+  -h, --help                       Print help (see more with '--help')
 
 
 ================================================================================
@@ -2244,7 +2244,7 @@ Options:
       --wait                  Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
       --force                 Skips the confirmation prompt
       --dry-run               Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
-  -h, --help                  Print help
+  -h, --help                  Print help (see more with '--help')
 
 
 ================================================================================
@@ -2338,7 +2338,7 @@ Options:
       --with-links              Copy each issue link to the clone
       --with-attachments        Copy each attachment to the clone
       --dry-run                 Shows the issues that would be created, the links and the attachments, and creates nothing. Reads the original and the create screens
-  -h, --help                    Print help
+  -h, --help                    Print help (see more with '--help')
 
 WHAT IS COPIED:
   The fields the target's create screen accepts, as `jira read --all-fields`
@@ -2969,7 +2969,7 @@ Arguments:
 
 Options:
       --labels <LABELS>  Labels to add (comma-separated). JIRA labels cannot contain spaces
-  -h, --help             Print help
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
@@ -2987,7 +2987,7 @@ Options:
       --labels <LABELS>  Labels to remove (comma-separated)
       --force            Skips the confirmation prompt
       --dry-run          Prints what would be removed without changing the issue
-  -h, --help             Print help
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
@@ -3179,7 +3179,7 @@ Options:
       --wait                  Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
       --force                 Skips the confirmation prompt
       --dry-run               Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
-  -h, --help                  Print help
+  -h, --help                  Print help (see more with '--help')
 
 
 ================================================================================
@@ -3859,7 +3859,7 @@ Arguments:
 Options:
       --release-date <RELEASE_DATE>  Release date (ISO 8601, "YYYY-MM-DD"). Defaults to leaving it unset
       --require-resolved             Refuse to release, changing nothing, while any of the version's issues are unresolved (or when they cannot be counted)
-  -h, --help                         Print help
+  -h, --help                         Print help (see more with '--help')
 
 
 ================================================================================
@@ -4279,7 +4279,7 @@ Options:
       --port <PORT>         The loopback port to wait on for the redirect, which must be the one in the app's callback URL. Defaults to `JIRAIYA_OAUTH_REDIRECT_PORT`, then 8976
       --timeout <SECONDS>   How long to wait for the browser to return, in seconds [default: 300]
       --no-browser          Prints the URL to open instead of opening it. It is printed anyway when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux
-  -h, --help                Print help
+  -h, --help                Print help (see more with '--help')
 
 
 ================================================================================

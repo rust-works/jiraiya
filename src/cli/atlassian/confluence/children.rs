@@ -12,9 +12,6 @@ use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal;
 
 /// Lists child pages of a Confluence page, or top-level pages in a space.
-///
-/// Folders, whiteboards and other content that can hold pages are listed too,
-/// marked with their type.
 #[derive(Parser)]
 pub struct ChildrenCommand {
     /// Page or folder ID whose children should be listed. Omit when using `--space`.

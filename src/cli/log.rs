@@ -29,9 +29,6 @@ pub enum Format {
 }
 
 /// Searches and pretty-prints the local invocation + HTTP request log.
-///
-/// With no subcommand, the flags below search the log; the `prune` subcommand
-/// trims the log to bound its on-disk growth.
 #[derive(Parser)]
 pub struct LogCommand {
     /// Subcommand; when absent, the flags below search the log.

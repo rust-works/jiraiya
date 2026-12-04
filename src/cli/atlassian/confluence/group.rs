@@ -22,6 +22,8 @@ pub struct GroupCommand {
 #[derive(Subcommand)]
 pub enum GroupSubcommands {
     /// Searches Confluence groups by name, listing each group's name and ID (mirrors the `confluence_group_search` MCP tool).
+    ///
+    /// A restriction's `--group` takes either the ID or the exact name this lists.
     Search(GroupSearchCommand),
 }
 
@@ -35,8 +37,6 @@ impl GroupCommand {
 }
 
 /// Searches Confluence groups by name.
-///
-/// A restriction's `--group` takes either the ID or the exact name this lists.
 #[derive(Parser)]
 pub struct GroupSearchCommand {
     /// Text to match anywhere in a group name, ignoring case. Omit it to list

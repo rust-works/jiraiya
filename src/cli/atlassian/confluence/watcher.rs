@@ -37,6 +37,8 @@ pub enum WatcherSubcommands {
     Add(WatchArgs),
     /// Removes a watcher from a page, space or label (mirrors the
     /// `confluence_watcher_remove` MCP tool).
+    ///
+    /// Prompts for confirmation unless `--force`.
     Remove(RemoveWatcherCommand),
 }
 
@@ -112,8 +114,6 @@ impl WatchArgs {
 }
 
 /// Removes a watcher from a Confluence page, space or label.
-///
-/// Prompts for confirmation unless `--force`.
 #[derive(Parser)]
 pub struct RemoveWatcherCommand {
     /// The page, space or label, and the user to stop watching it.

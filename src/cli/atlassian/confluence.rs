@@ -56,6 +56,9 @@ pub enum ConfluenceSubcommands {
     /// comments, and the `localId` attributes of task items and other stateful
     /// nodes. Preserve them verbatim when editing so a later `write` does not
     /// detach those comments.
+    ///
+    /// Any author/version metadata is returned as Atlassian account IDs — resolve
+    /// them to display names with `jiraiya confluence user get`.
     Read(read::ReadCommand),
     /// Opens a Confluence page or blog post in the web browser, or prints its URL.
     ///
@@ -68,31 +71,81 @@ pub enum ConfluenceSubcommands {
     ///
     /// This fully replaces the page body. Edit the JFM produced by `read`
     /// rather than writing a fresh body, and keep its `annotation-id` spans
-    /// and `localId` attributes intact. An inline comment is anchored by the
-    /// span around the text it highlights: a body that drops the span of an
-    /// open comment would detach it (it stays open but highlights nothing), so
-    /// such a write is refused unless `--detach-comments` is given.
+    /// and `localId` attributes intact.
+    ///
+    /// With a JFM document, the body and title are written. The document is also
+    /// compared with the page: one that describes another page, site or content
+    /// type is refused (when the ID is not a page's, such as a blog post's, the
+    /// error names the command for it instead), as is a changed `space_key`,
+    /// `parent_id` or `status`, or a `version` the page has moved on from. A
+    /// draft stays a draft, and trashed or archived pages are not written.
+    ///
+    /// An inline comment is anchored by the span around the text it highlights:
+    /// a body that drops the span of an open comment would detach it (it stays
+    /// open but highlights nothing), so such a write is refused (dry run
+    /// included) unless `--detach-comments` is given; `--force` does not skip
+    /// this check.
+    ///
+    /// A body holding media whose attachment Confluence cannot find (read as
+    /// `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash) would make
+    /// Confluence store each as `UNKNOWN_ATTACHMENT`, losing the reference, so it
+    /// is refused (dry run included) unless `--unlink-media` is given.
+    ///
+    /// A document with the page's own title and body is not written, since there
+    /// is nothing to change, unless `--allow-unchanged` is given.
+    ///
+    /// Confluence overwrites the page's draft in its editor with what is written,
+    /// so a write to a published page whose draft differs from it, and may hold
+    /// unpublished changes, is refused (dry run included) unless
+    /// `--overwrite-editor-draft` is given; `--force` does not skip this check.
     Write(write::WriteCommand),
     /// Edits one section of a Confluence page in place (mirrors the `confluence_patch` MCP tool).
     ///
-    /// Replaces the body under a heading, appends to it, or replaces text,
-    /// leaving the rest of the page identical in ADF, inline-comment
-    /// highlights and macros included. `--dry-run` shows the change as a diff.
+    /// Replaces the body of the section under a heading (`--section`), appends
+    /// to it (`--append`), or replaces text (`--find`/`--replace`), leaving the
+    /// rest of the page identical in ADF, inline-comment highlights and macros
+    /// included. `--dry-run` shows the change as a diff. The page is read,
+    /// edited and written back on condition that nobody changed it in between;
+    /// `--version` also refuses a page that is no longer at the version you read.
+    ///
+    /// An edit that drops the highlight of an open inline comment would detach
+    /// the comment from the text, so it is refused (dry run included) unless
+    /// `--detach-comments` is given; `--force` does not skip this check.
+    ///
+    /// An edit of a published page whose draft in the Confluence editor differs
+    /// from it, and may hold unpublished changes, is refused the same way unless
+    /// `--overwrite-editor-draft` is given.
     Patch(patch::PatchCommand),
     /// Interactive fetch-edit-push cycle for a Confluence page.
     Edit(edit::EditCommand),
     /// Searches Confluence content using CQL (mirrors the `confluence_search` MCP tool).
     Search(search::SearchCommand),
     /// Creates a new Confluence page (mirrors the `confluence_create` MCP tool).
+    ///
+    /// The page is published, unless the document's frontmatter says
+    /// `status: draft`. With `--template`, the page is created from a template's
+    /// body instead of an input file, and given the template's labels.
+    ///
+    /// A body holding media the new page would not show is refused (dry run
+    /// included) unless `--unlink-media` is given: media of a stored file, as in
+    /// a read of another page, since a new page has no attachments, and media
+    /// whose attachment Confluence cannot find. External (URL) media is sent as
+    /// it is. To keep such media, create the page without them and add them with
+    /// `write`, which keeps a link to the attachments where they are.
     Create(create::CreateCommand),
     /// Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool).
     ///
-    /// A page is moved to the space's trash. On Confluence Cloud its child
-    /// pages move up to its parent, and the result names the page or folder it
-    /// was under: a restore from the trash puts it under the space's home page
-    /// instead.
+    /// A page is moved to the space's trash. On Confluence Cloud the pages and
+    /// folders under it are not deleted: they move up to its parent, and
+    /// restoring the page does not move them back. The question and `--dry-run`
+    /// say where they go. The result names the page or folder it was under: a
+    /// restore from the trash puts it under the space's home page instead.
     Delete(delete::DeleteCommand),
     /// Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool).
+    ///
+    /// A published page is refused: the API cannot publish its unpublished
+    /// changes. Publish them in the Confluence editor after checking them there, as
+    /// a change made through the API can leave the editor's draft out of date.
     Publish(publish::PublishCommand),
     /// Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool).
     ///
@@ -128,20 +181,48 @@ pub enum ConfluenceSubcommands {
     /// read back: the output then has a `warning` in place of what was not read.
     Move(move_page::MoveCommand),
     /// Copies a Confluence page, alone or with its descendants, under a parent or to the top of a space (mirrors the `confluence_copy` MCP tool).
+    ///
+    /// The copy carries the source page's attachments, labels and properties, but
+    /// not its restrictions, unless `--include` says otherwise. A page hierarchy
+    /// copy runs as a Confluence long-running task, which the command waits for
+    /// unless `--no-wait` is given. Titles must be unique within a space, so a
+    /// hierarchy copy into the source's own space needs `--title-prefix` or
+    /// `--title-replace`.
     Copy(copy::CopyCommand),
     /// Shows Confluence long-running tasks, such as a page hierarchy copy.
     LongTask(long_task::LongTaskCommand),
     /// Manages labels on Confluence pages and blog posts.
+    ///
+    /// Each subcommand takes either's ID, and says which it is. `--blog` says the
+    /// ID is a blog post's, and a page's is then refused, as is a folder or other
+    /// content with or without it.
     Label(label::LabelCommand),
     /// Manages attachments on Confluence pages.
     Attachment(attachment::AttachmentCommand),
     /// Creates, reads, deletes and restores Confluence folders.
     Folder(folder::FolderCommand),
     /// Recursively downloads a Confluence page tree, or a blog post (mirrors the `confluence_download` MCP tool).
+    ///
+    /// Pages inside folders, whiteboards and databases are included. The command
+    /// fails if any page or attachment could not be downloaded, or the children of
+    /// any item could not be listed. `manifest.json` in the output directory
+    /// records every page downloaded there, including by earlier runs.
+    ///
+    /// Takes either a single root page or folder ID (positional) or a space key
+    /// (`--space`), from which every top-level page in the space becomes
+    /// a separate root in the download tree. With `--blog`, the ID is a blog
+    /// post's, which is downloaded on its own: a blog post has no children.
     Download(download::DownloadCommand),
     /// Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool).
+    ///
+    /// Folders, whiteboards and other content that can hold pages are listed too,
+    /// marked with their type.
     Children(children::ChildrenCommand),
     /// Lists version history (metadata) for a Confluence page or blog post (mirrors the `confluence_history` MCP tool).
+    ///
+    /// On Confluence Cloud, authors are Atlassian account IDs: resolve them to
+    /// display names with `jiraiya confluence user get`. On Server/Data Center
+    /// they are user names.
     History(history::HistoryCommand),
     /// Compares two versions of a Confluence page or blog post (structural diff).
     Compare(compare::CompareCommandGroup),

@@ -26,6 +26,9 @@ pub struct TaskCommand {
 #[derive(Subcommand)]
 pub enum TaskSubcommands {
     /// Lists the tasks you can view, filtered by status, people, place and dates (mirrors the `confluence_task_list` MCP tool).
+    ///
+    /// Dates are ISO 8601: a date alone (`2026-12-31`) is a whole UTC day, and a
+    /// timestamp without an offset is in UTC. Every range is inclusive.
     List(Box<ListCommand>),
     /// Shows one task (mirrors the `confluence_task_get` MCP tool).
     Get(GetCommand),
@@ -56,9 +59,6 @@ impl TaskCommand {
 }
 
 /// Lists Confluence tasks.
-///
-/// Dates are ISO 8601: a date alone (`2026-12-31`) is a whole UTC day, and a
-/// timestamp without an offset is in UTC. Every range is inclusive.
 #[derive(Parser)]
 pub struct ListCommand {
     /// Only tasks with this status.

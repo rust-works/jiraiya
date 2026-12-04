@@ -36,9 +36,6 @@ WHAT IS COPIED:
   listed under `failed:` and the command exits non-zero.";
 
 /// Clones a JIRA issue (mirrors the `jira_clone` MCP tool).
-///
-/// Prints a YAML report of the issues created, the links made and the
-/// attachments copied; warnings go to standard error.
 #[derive(Parser)]
 #[command(after_help = CLONE_AFTER_HELP)]
 pub struct CloneCommand {

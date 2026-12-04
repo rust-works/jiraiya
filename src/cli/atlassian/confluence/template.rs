@@ -25,6 +25,10 @@ pub enum TemplateSubcommands {
     /// Lists the global or a space's templates (mirrors the `confluence_template_list` MCP tool).
     List(ListCommand),
     /// Prints a template's body as JFM, ADF or storage format (mirrors the `confluence_template_read` MCP tool).
+    ///
+    /// JFM is the body alone, with no frontmatter: edit it and create a page
+    /// with `confluence create FILE --space KEY --title TITLE`, or create one
+    /// straight from the template with `confluence create --template ID`.
     Read(ReadCommand),
 }
 
@@ -117,10 +121,6 @@ fn templates_listing(page: &ConfluenceTemplatePage) -> Listing {
 }
 
 /// Prints a Confluence template's body.
-///
-/// JFM is the body alone, with no frontmatter: edit it and create a page
-/// with `confluence create FILE --space KEY --title TITLE`, or create one
-/// straight from the template with `confluence create --template ID`.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// Template ID, as `template list` shows it.

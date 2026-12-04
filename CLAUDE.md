@@ -45,6 +45,9 @@ not jiraiya ones.
 - jiraiya's own environment variables are `JIRAIYA_*`. The credential variables keep
   Atlassian's names (`ATLASSIAN_EMAIL`, `ATLASSIAN_API_TOKEN`, `ATLASSIAN_INSTANCE_URL`,
   `ATLASSIAN_PAT`). Settings live in `~/.jiraiya/settings.json`.
+- A subcommand variant's doc comment replaces the doc comment of the `*Command` struct it
+  wraps, so write a command's long help (paragraphs after the first) on the variant, not on
+  the struct. `src/cli/long_help_guard.rs` fails when a struct's long help would be hidden.
 - Attach a flag to the narrowest command whose whole subtree reads it. Only `--profile` is
   global; `--instance` is subtree-global on `jira` and `confluence` and a plain flag on
   `auth status`. A structural test in `src/cli.rs` pins the placement.

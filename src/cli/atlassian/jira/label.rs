@@ -31,8 +31,15 @@ pub struct LabelCommand {
 #[derive(Subcommand)]
 pub enum LabelSubcommands {
     /// Adds one or more labels to a JIRA issue (mirrors the `jira_label_add` MCP tool).
+    ///
+    /// Reports the labels added and those already on the issue; only the new
+    /// ones are sent.
     Add(AddCommand),
     /// Removes one or more labels from a JIRA issue (mirrors the `jira_label_remove` MCP tool).
+    ///
+    /// Reads the issue's labels first, so the prompt, the dry run and the report
+    /// name only the labels on the issue, and a line names those that are not.
+    /// Prompts for confirmation unless `--force`.
     Remove(RemoveCommand),
 }
 
@@ -62,9 +69,6 @@ fn require_addable_labels(labels: &[String]) -> Result<()> {
 }
 
 /// Adds labels to a JIRA issue.
-///
-/// Reports the labels added and those already on the issue; only the new
-/// ones are sent.
 #[derive(Parser)]
 pub struct AddCommand {
     /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
@@ -99,10 +103,6 @@ impl AddCommand {
 }
 
 /// Removes labels from a JIRA issue.
-///
-/// Reads the issue's labels first, so the prompt, the dry run and the report
-/// name only the labels on the issue, and a line names those that are not.
-/// Prompts for confirmation unless `--force`.
 #[derive(Parser)]
 pub struct RemoveCommand {
     /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.

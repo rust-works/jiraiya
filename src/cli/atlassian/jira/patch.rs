@@ -16,15 +16,6 @@ use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::patch::{run_patch, PatchArgs};
 
 /// Edits one section of a JIRA issue's description in place.
-///
-/// Replaces the body of the section under a heading (`--section`), appends
-/// to it (`--append`), or replaces text (`--find`/`--replace`), leaving the
-/// rest of the description as it is in ADF. Only the description is sent.
-///
-/// JIRA cannot refuse an update made on a stale read, so the description is
-/// read again just before the update, and the edit refused if it has changed
-/// since it was made. A change made between that read and the update is still
-/// overwritten.
 #[derive(Parser)]
 pub struct PatchCommand {
     /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.

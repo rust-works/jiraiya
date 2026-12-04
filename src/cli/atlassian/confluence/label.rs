@@ -15,10 +15,6 @@ use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome}
 use crate::utils::terminal::{safe_println, safe_writeln};
 
 /// Manages labels on Confluence pages and blog posts.
-///
-/// Each subcommand takes either's ID, and says which it is. `--blog` says the
-/// ID is a blog post's, and a page's is then refused, as is a folder or other
-/// content with or without it.
 #[derive(Parser)]
 pub struct LabelCommand {
     /// The label subcommand to execute.

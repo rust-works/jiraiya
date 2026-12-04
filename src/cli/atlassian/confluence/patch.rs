@@ -16,21 +16,6 @@ use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::patch::{run_patch, PatchArgs};
 
 /// Edits one section of a Confluence page in place.
-///
-/// Replaces the body of the section under a heading (`--section`), appends
-/// to it (`--append`), or replaces text (`--find`/`--replace`), leaving the
-/// rest of the page as it is in ADF: its inline-comment highlights, macros
-/// and ids are not touched. The page is read, edited and written back on
-/// condition that nobody changed it in between; `--version` also refuses a
-/// page that is no longer at the version you read.
-///
-/// An edit that drops the highlight of an open inline comment would detach
-/// the comment from the text, so it is refused (dry run included) unless
-/// `--detach-comments` is given; `--force` does not skip this check.
-///
-/// An edit of a published page whose draft in the Confluence editor differs
-/// from it, and may hold unpublished changes, is refused the same way unless
-/// `--overwrite-editor-draft` is given.
 #[derive(Parser)]
 pub struct PatchCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.

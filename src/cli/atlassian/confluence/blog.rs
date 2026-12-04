@@ -46,6 +46,9 @@ pub enum BlogSubcommands {
     /// cannot be written to a page by mistake. Preserve the `annotation-id`
     /// spans and `localId` attributes when editing: the spans anchor inline
     /// comments.
+    ///
+    /// Any author/version metadata is returned as Atlassian account IDs — resolve
+    /// them to display names with `jiraiya confluence user get`.
     Read(ReadCommand),
     /// Interactive fetch-edit-push cycle for a blog post.
     ///
@@ -54,20 +57,50 @@ pub enum BlogSubcommands {
     Edit(EditBlogCommand),
     /// Pushes content to a blog post (mirrors the `confluence_blog_write` MCP tool).
     ///
-    /// This fully replaces the body. Keep the `annotation-id` spans that `blog
-    /// read` emits: a body that drops the span of an open inline comment would
-    /// detach it, so such a write is refused unless `--detach-comments` is
-    /// given. So is a write to a published blog post whose draft in the
-    /// Confluence editor differs from it, and may hold unpublished changes,
-    /// unless `--overwrite-editor-draft` is given.
+    /// This fully replaces the body.
+    ///
+    /// With a JFM document, the body and title are written. The document is also
+    /// compared with the blog post: one that describes a page, another blog post
+    /// or another site is refused, as is a changed `space_key` or `status`, or a
+    /// `version` the blog post has moved on from. A draft stays a draft, and a
+    /// trashed blog post is not written.
+    ///
+    /// Keep the `annotation-id` spans that `blog read` emits: a body that drops
+    /// the span of an open inline comment would detach the comment from the
+    /// text, so it is refused (dry run included) unless `--detach-comments` is
+    /// given; `--force` does not skip this check.
+    ///
+    /// A document with the blog post's own title and body is not written, since
+    /// there is nothing to change, unless `--allow-unchanged` is given.
+    ///
+    /// Confluence overwrites the blog post's draft in its editor with what is
+    /// written, so a write to a published blog post whose draft differs from it,
+    /// and may hold unpublished changes, is refused (dry run included) unless
+    /// `--overwrite-editor-draft` is given; `--force` does not skip this check.
     Write(WriteBlogCommand),
     /// Edits one section of a blog post in place (mirrors the `confluence_blog_patch` MCP tool).
     ///
-    /// Replaces the body under a heading, appends to it, or replaces text,
-    /// leaving the rest of the blog post identical in ADF, inline-comment
-    /// highlights and macros included. `--dry-run` shows the change as a diff.
+    /// Replaces the body of the section under a heading (`--section`), appends
+    /// to it (`--append`), or replaces text (`--find`/`--replace`), leaving the
+    /// rest of the blog post identical in ADF, inline-comment highlights and
+    /// macros included. `--dry-run` shows the change as a diff. The edit is
+    /// written on condition that nobody changed the blog post since it was read;
+    /// `--version` also refuses one that is no longer at the version you read.
+    ///
+    /// An edit that drops the highlight of an open inline comment is refused (dry
+    /// run included) unless `--detach-comments` is given; `--force` does not skip
+    /// this check. An edit of a published blog post whose draft in the
+    /// Confluence editor differs from it, and may hold unpublished changes, is
+    /// refused the same way unless `--overwrite-editor-draft` is given.
     Patch(PatchBlogCommand),
     /// Creates a new blog post (mirrors the `confluence_blog_create` MCP tool).
+    ///
+    /// The blog post is published, unless the document's frontmatter says
+    /// `status: draft`. A page's document (one with a `page_id` and no
+    /// `content_type: blogpost`) is refused, and so is one with a `parent_id`, as
+    /// a blog post has no parent page. A body holding media whose attachment
+    /// Confluence cannot find is refused (dry run included) unless
+    /// `--unlink-media` is given.
     Create(CreateBlogCommand),
     /// Deletes a blog post (mirrors the `confluence_blog_delete` MCP tool).
     Delete(DeleteBlogCommand),
@@ -219,9 +252,6 @@ fn posts_listing(posts: &BlogPostSummaryPage) -> Listing {
 
 /// Fetches a blog post and outputs it as JFM markdown, ADF JSON or, with
 /// `--rendered`, as it shows.
-///
-/// Any author/version metadata is returned as Atlassian account IDs — resolve
-/// them to display names with `jiraiya confluence user get`.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
@@ -320,24 +350,6 @@ impl EditBlogCommand {
 }
 
 /// Pushes content to a blog post.
-///
-/// With a JFM document, the body and title are written. The document is also
-/// compared with the blog post: one that describes a page, another blog post
-/// or another site is refused, as is a changed `space_key` or `status`, or a
-/// `version` the blog post has moved on from. A draft stays a draft, and a
-/// trashed blog post is not written.
-///
-/// A body that drops the `annotation-id` span of an open inline comment would
-/// detach the comment from the text, so it is refused (dry run included)
-/// unless `--detach-comments` is given; `--force` does not skip this check.
-///
-/// A document with the blog post's own title and body is not written, since
-/// there is nothing to change, unless `--allow-unchanged` is given.
-///
-/// Confluence overwrites the blog post's draft in its editor with what is
-/// written, so a write to a published blog post whose draft differs from it,
-/// and may hold unpublished changes, is refused (dry run included) unless
-/// `--overwrite-editor-draft` is given; `--force` does not skip this check.
 #[derive(Parser)]
 pub struct WriteBlogCommand {
     /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
@@ -413,18 +425,6 @@ impl From<WriteBlogCommand> for WriteCommand {
 }
 
 /// Edits one section of a blog post in place.
-///
-/// Replaces the body of the section under a heading (`--section`), appends
-/// to it (`--append`), or replaces text (`--find`/`--replace`), leaving the
-/// rest of the blog post as it is in ADF. The edit is written on condition
-/// that nobody changed the blog post since it was read; `--version` also
-/// refuses one that is no longer at the version you read.
-///
-/// An edit that drops the highlight of an open inline comment is refused (dry
-/// run included) unless `--detach-comments` is given; `--force` does not skip
-/// this check. An edit of a published blog post whose draft in the Confluence
-/// editor differs from it, and may hold unpublished changes, is refused the
-/// same way unless `--overwrite-editor-draft` is given.
 #[derive(Parser)]
 pub struct PatchBlogCommand {
     /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
@@ -473,13 +473,6 @@ impl From<PatchBlogCommand> for PatchCommand {
 }
 
 /// Creates a new blog post.
-///
-/// The blog post is published, unless the document's frontmatter says
-/// `status: draft`. A page's document (one with a `page_id` and no
-/// `content_type: blogpost`) is refused, and so is one with a `parent_id`, as
-/// a blog post has no parent page. A body holding media whose attachment
-/// Confluence cannot find is refused (dry run included) unless
-/// `--unlink-media` is given.
 #[derive(Parser)]
 pub struct CreateBlogCommand {
     /// Input file containing a JFM document, markdown without frontmatter, or ADF

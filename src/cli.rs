@@ -10,6 +10,8 @@ pub(crate) mod editor;
 pub mod format;
 pub mod help;
 pub mod log;
+#[cfg(test)]
+mod long_help_guard;
 pub mod resources;
 
 /// Top-level clap-derived CLI struct; the library entry point for embedding
@@ -62,12 +64,22 @@ pub enum Commands {
     /// Converts between JFM markdown and ADF JSON.
     Convert(atlassian::convert::ConvertCommand),
     /// Signs in to Atlassian Cloud with OAuth 2.0 in the browser.
+    ///
+    /// Needs an OAuth app of your own (see `docs/oauth.md`): its client ID and
+    /// secret come from `JIRAIYA_OAUTH_CLIENT_ID` and `JIRAIYA_OAUTH_CLIENT_SECRET`
+    /// (the secret also as `_FILE`, `_COMMAND` or `_ENV`), and its callback URL
+    /// must be `http://localhost:<port>/callback`. The tokens are saved to
+    /// settings.json, in the selected profile's `env` map, and replace an API token
+    /// or a PAT there.
     Login(atlassian::login::LoginCommand),
     /// Signs out: removes the stored credentials, revoking an OAuth login.
     Logout(atlassian::auth::LogoutCommand),
     /// Manages Atlassian Cloud credentials.
     Auth(atlassian::auth::AuthCommand),
     /// Search the local invocation + HTTP request log.
+    ///
+    /// With no subcommand, the flags below search the log; the `prune` subcommand
+    /// trims the log to bound its on-disk growth.
     Log(log::LogCommand),
     /// Embedded reference resources (specs, etc.).
     Resources(resources::ResourcesCommand),

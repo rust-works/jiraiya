@@ -37,6 +37,8 @@ pub enum VersionSubcommands {
     /// `jira_version_edit` MCP tool).
     Edit(EditCommand),
     /// Marks a version as released (mirrors the `jira_version_release` MCP tool).
+    ///
+    /// Counts the version's unresolved issues first, and warns when any remain.
     Release(ReleaseCommand),
     /// Marks a released version as unreleased (mirrors the
     /// `jira_version_unrelease` MCP tool).
@@ -283,8 +285,6 @@ impl EditCommand {
 }
 
 /// Marks a project version as released.
-///
-/// Counts the version's unresolved issues first, and warns when any remain.
 #[derive(Parser)]
 pub struct ReleaseCommand {
     /// Version ID (from `version list`).

@@ -42,16 +42,6 @@ pub enum OnConflict {
 }
 
 /// Recursively downloads a Confluence page tree.
-///
-/// Pages inside folders, whiteboards and databases are included. The command
-/// fails if any page or attachment could not be downloaded, or the children of
-/// any item could not be listed. `manifest.json` in the output directory
-/// records every page downloaded there, including by earlier runs.
-///
-/// Takes either a single root page or folder ID (positional) or a space key
-/// (`--space`), from which every top-level page in the space becomes
-/// a separate root in the download tree. With `--blog`, the ID is a blog
-/// post's, which is downloaded on its own: a blog post has no children.
 #[derive(Parser)]
 #[command(group(
     ArgGroup::new("source")

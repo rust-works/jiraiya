@@ -14,9 +14,6 @@ use crate::utils::terminal::{safe_eprintln, Document};
 
 /// Fetches a Confluence page and outputs it as JFM markdown, ADF JSON or, with
 /// `--rendered`, as it shows.
-///
-/// Any author/version metadata is returned as Atlassian account IDs — resolve
-/// them to display names with `jiraiya confluence user get`.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.

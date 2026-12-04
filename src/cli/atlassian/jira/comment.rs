@@ -33,6 +33,9 @@ pub struct CommentCommand {
 #[derive(Subcommand)]
 pub enum CommentSubcommands {
     /// Lists comments on a JIRA issue (mirrors the `jira_comment` MCP tool with `action: list`).
+    ///
+    /// The table names each comment's author; JSON and YAML output give the
+    /// display name (`author`) and the account ID (`author_account_id`).
     List(ListCommand),
     /// Adds a comment to a JIRA issue (mirrors the `jira_comment` MCP tool with `action: add`).
     Add(AddCommand),
@@ -55,9 +58,6 @@ impl CommentCommand {
 }
 
 /// Lists comments on a JIRA issue.
-///
-/// The table names each comment's author; JSON and YAML output give the
-/// display name (`author`) and the account ID (`author_account_id`).
 #[derive(Parser)]
 pub struct ListCommand {
     /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
