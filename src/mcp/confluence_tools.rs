@@ -18205,8 +18205,10 @@ mod tests {
         let calls = call_comment_body_tools(serde_json::json!({"unlink_media": true})).await;
         for (result, warnings) in calls {
             result.unwrap();
-            assert_eq!(warnings.len(), 1, "{warnings:?}");
-            assert!(warnings[0].contains("`UNKNOWN_ATTACHMENT`"), "{warnings:?}");
+            // The body's inline file is also moved (issue #724).
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings[0].contains("will not stay"), "{warnings:?}");
+            assert!(warnings[1].contains("`UNKNOWN_ATTACHMENT`"), "{warnings:?}");
         }
         let sent: Vec<(String, String)> = srv
             .received_requests()
