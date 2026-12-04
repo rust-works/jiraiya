@@ -1797,6 +1797,16 @@ mod tests {
             assert!(err.contains("jira version unarchive 19"), "{err}");
         }
 
+        // A name that matches no field is left to the builder's error.
+        let edits = [set("Nope", "x"), set("Fix versions", "1.0")];
+        let err = resolve_field_edits(&client, &issues(), &edits)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("No field called \"Nope\""),
+            "{err}"
+        );
+
         for edit in [
             set("Fix versions", "1.0"),
             set("Fix versions", ""),
