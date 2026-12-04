@@ -14,11 +14,11 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{
     body_to_validated_adf, markdown_to_validated_adf, ValidatedAdfDocument,
 };
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::create::{
     create_planned_jira_issue, plan_create_fields, resolve_create_custom_fields,
     resolve_jira_create, summary_field,
@@ -1190,12 +1190,9 @@ async fn run_jira_write(
                         markdown_to_validated_adf(strip_bom(c))?
                     }
                 }
-                ReadFormat::Adf => {
-                    refuse_rendered(c)?;
-                    ValidatedAdfDocument::try_new(
-                        serde_json::from_str(c).context("Failed to parse ADF JSON")?,
-                    )?
-                }
+                // `null`, which an ADF read gives for no description, is an
+                // empty one, and a rendered read is refused.
+                ReadFormat::Adf => ValidatedAdfDocument::try_new(AdfDocument::from_json_str(c)?)?,
             };
             Some(validated)
         }
@@ -9923,6 +9920,8 @@ mod tests {
             .into_iter()
             .chain([
                 (serde_json::Value::Null, empty, "adf"),
+                // As `jira_read` gives it, in ADF.
+                (serde_json::Value::Null, "null", "adf"),
                 (serde_json::Value::Null, "", "jfm"),
             ]);
         for (stored, content, format) in cases {
