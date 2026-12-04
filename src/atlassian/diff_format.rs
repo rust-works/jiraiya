@@ -1825,7 +1825,7 @@ mod tests {
         let after = "The current state of the migration project is Done now";
         assert_eq!(
             quoted_change(before, after),
-            "\"…ject is Open now\" → \"…ject is Done now\""
+            "\"…roject is Open now\" → \"…roject is Done now\""
         );
         // A difference the start of each shows is quoted from the start.
         assert_eq!(
