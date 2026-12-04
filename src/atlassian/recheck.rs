@@ -124,6 +124,7 @@ mod tests {
     use crate::atlassian::confluence_types::{
         ConfluenceVersionRestoreParams, ConfluenceVersionRestoreRequest,
     };
+    use crate::atlassian::jira_api::JiraApi;
     use serde_json::json;
     use std::sync::Arc;
     use wiremock::matchers::{method, path};
@@ -170,6 +171,16 @@ mod tests {
             "{err}"
         );
         assert_eq!(crate::test_support::draft_reads(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_jira_issue_has_no_version_or_status_to_compare() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_sectioned_issue(&server).await;
+        let api = JiraApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "token").unwrap());
+        let issue = reread_for_write(&api, "PROJ-1", None).await.unwrap();
+        assert_eq!(issue.title, "S");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

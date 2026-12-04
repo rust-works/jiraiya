@@ -3572,11 +3572,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn confluence_edit_of_only_the_title_refuses_a_stored_body_that_is_not_valid_adf() {
+        // The body read when the document is applied is the one sent.
+        const SITE: &str = "https://example.atlassian.net";
+        let api = MockApi::confluence_page(Some(serde_json::json!(
+            {"version": 1, "type": "doc", "content": [{"type": "blockquote", "content": [
+                {"type": "heading", "attrs": {"level": 1}, "content": [
+                    {"type": "text", "text": "Quoted"}]}]}]}
+        )));
+        let mut original = api.content.clone();
+        original.body_adf = Some(crate::test_support::paragraph_body("body"));
+        let shown = content_item_to_document(&original, SITE)
+            .unwrap()
+            .render()
+            .unwrap();
+        let renamed = replaced(&shown, &[("title: Test Page", "title: Renamed")]);
+        let err = apply_page_edit("12345", &api, SITE, &original, &renamed)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid ADF nesting"), "{err}");
+        assert!(!api.was_update_called());
+    }
+
     /// Removes every mark from `node` and what it holds.
     fn strip_marks(node: &mut serde_json::Value) {
-        if let Some(node) = node.as_object_mut() {
-            node.remove("marks");
-        }
+        node.as_object_mut().unwrap().remove("marks");
         if let Some(content) = node.get_mut("content").and_then(|c| c.as_array_mut()) {
             content.iter_mut().for_each(strip_marks);
         }
