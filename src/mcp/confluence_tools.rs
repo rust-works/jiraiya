@@ -21,6 +21,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::confluence_api::{
     former_parent_note, label_names, version_restore_path, ConfluenceApi, ContentRemoval,
     OnReplies, RestrictionSubject, ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP,
@@ -71,7 +72,7 @@ use crate::utils::path::attachment_filename;
 
 use super::cancel::{tool_error_or_cancelled, Cancelled, TaskCall};
 use super::confluence_template_tools::{run_create_tool, ConfluenceCreateToolParams};
-use super::content_input::{require_content_input, resolve_content_input};
+use super::content_input::{name_blank_comment_file, require_content_input, resolve_content_input};
 use super::dry_run::{dry_run_outcome_yaml, dry_run_request_yaml};
 use super::error::tool_error;
 use super::local_path::resolve_local_path;
@@ -1795,16 +1796,18 @@ pub async fn list_comment_replies_yaml(
     })
 }
 
-/// Converts a comment body that `write` sends, refusing one Confluence would
-/// refuse and reporting what it will change in the body's links (see
-/// [`check_links`]). Media Confluence cannot find is refused too, or warned of
-/// with `unlink_media` (see [`check_comment_unknown_media`]).
+/// Converts a comment body that `write` sends, refusing a blank one (see
+/// [`check_comment_body`]) and one Confluence would refuse, and reporting what
+/// it will change in the body's links (see [`check_links`]). Media Confluence
+/// cannot find is refused too, or warned of with `unlink_media` (see
+/// [`check_comment_unknown_media`]).
 fn comment_body(
     content: &str,
     write: CommentWrite<'_>,
     unlink_media: bool,
 ) -> Result<ValidatedAdfDocument> {
     let adf = body_to_validated_adf(content)?;
+    check_comment_body(&adf, "`content`")?;
     check_links(&adf, LinkWrite::Comment)?;
     for warning in check_comment_unknown_media(&adf, write, on_unknown_media(unlink_media))? {
         warnings::report(warning);
@@ -3528,6 +3531,7 @@ impl JiraiyaServer {
             params.unlink_media,
         )
         .await
+        .map_err(|err| name_blank_comment_file(err, params.content_path.as_deref(), "content"))
         .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
@@ -3578,6 +3582,7 @@ impl JiraiyaServer {
             params.unlink_media,
         )
         .await
+        .map_err(|err| name_blank_comment_file(err, params.content_path.as_deref(), "content"))
         .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
@@ -3625,6 +3630,7 @@ impl JiraiyaServer {
             params.unlink_media,
         )
         .await
+        .map_err(|err| name_blank_comment_file(err, params.content_path.as_deref(), "content"))
         .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
@@ -3764,6 +3770,7 @@ impl JiraiyaServer {
             params.unlink_media,
         )
         .await
+        .map_err(|err| name_blank_comment_file(err, params.content_path.as_deref(), "content"))
         .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
@@ -17534,5 +17541,78 @@ mod tests {
         assert_eq!(warned, "warning: not read: {    oops }\n");
         let done = change_result(false, warned + "Restored 1");
         assert_eq!(cut_answer(&done), "\n\n[output truncated]\nRestored 1");
+    }
+
+    /// Issue rust-works/jiraiya#633: each tool that sends a comment refuses a
+    /// blank body, naming the parameter or file, before any request.
+    #[tokio::test(flavor = "current_thread")]
+    async fn comment_tools_refuse_a_blank_body_before_any_request() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blank.md");
+        std::fs::write(&file, "\n  \n").unwrap();
+        let path = file.to_str().unwrap();
+        let tools = JiraiyaServer::new();
+
+        for (body, input) in [
+            (
+                serde_json::json!({"content": "  \n"}),
+                "`content`".to_string(),
+            ),
+            (
+                serde_json::json!({"content_path": path}),
+                format!("the `content_path` file {path}"),
+            ),
+        ] {
+            let params = |extra: serde_json::Value| {
+                let mut params = body.clone();
+                for (key, value) in extra.as_object().unwrap() {
+                    params[key] = value.clone();
+                }
+                params
+            };
+            let add = tools
+                .confluence_comment_add(Parameters(
+                    serde_json::from_value(params(serde_json::json!({"id": "12345"}))).unwrap(),
+                ))
+                .await;
+            let inline = tools
+                .confluence_comment_add_inline(Parameters(
+                    serde_json::from_value(params(
+                        serde_json::json!({"id": "12345", "anchor_text": "x"}),
+                    ))
+                    .unwrap(),
+                ))
+                .await;
+            let reply = tools
+                .confluence_comment_reply(Parameters(
+                    serde_json::from_value(params(
+                        serde_json::json!({"comment_id": "555", "kind": "footer"}),
+                    ))
+                    .unwrap(),
+                ))
+                .await;
+            let edit = tools
+                .confluence_comment_edit(Parameters(
+                    serde_json::from_value(params(
+                        serde_json::json!({"comment_id": "555", "kind": "footer"}),
+                    ))
+                    .unwrap(),
+                ))
+                .await;
+            for result in [add, inline, reply, edit] {
+                let err = result.unwrap_err();
+                assert_eq!(
+                    err.message,
+                    format!(
+                        "The comment body from {input} is blank: it holds no text or other \
+                         content, so nothing was sent"
+                    )
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityChange};
@@ -13,7 +14,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{
     print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
-use crate::cli::atlassian::helpers::{create_client, read_input};
+use crate::cli::atlassian::helpers::{create_client, input_name, read_input};
 use crate::cli::atlassian::jira::visibility::{
     self, check_visibility_applied, Caller, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
 };
@@ -234,7 +235,8 @@ impl DeleteCommand {
     }
 }
 
-/// Parses the input file into a validated ADF document.
+/// Parses the input file into a validated ADF document. A blank body is
+/// refused (see [`check_comment_body`]).
 fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<ValidatedAdfDocument> {
     let input = read_input(file)?;
 
@@ -247,6 +249,7 @@ fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<Vali
             ValidatedAdfDocument::try_new(adf)?
         }
     };
+    check_comment_body(&validated, &input_name(file))?;
     Ok(validated)
 }
 
@@ -1804,5 +1807,47 @@ mod tests {
                 "{error:#}"
             );
         }
+    }
+
+    /// Issue rust-works/jiraiya#633: `add` and `edit` refuse a blank body,
+    /// naming its file, before any request.
+    #[tokio::test]
+    async fn comment_commands_refuse_a_blank_body_before_any_request() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        let path = || Some(file.to_str().unwrap().to_string());
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        for body in ["", " \n\t\n"] {
+            fs::write(&file, body).unwrap();
+            for command in [
+                CommentSubcommands::Add(AddCommand {
+                    key: "PROJ-1".to_string(),
+                    file: path(),
+                    format: ContentFormat::Jfm,
+                    visibility: VisibilityArgs::default(),
+                }),
+                CommentSubcommands::Edit(EditCommand {
+                    key: "PROJ-1".to_string(),
+                    comment_id: "100".to_string(),
+                    file: path(),
+                    format: ContentFormat::Jfm,
+                    visibility: VisibilityEditArgs::default(),
+                }),
+            ] {
+                let error = CommentCommand { command }.execute().await.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "The comment body from file {} is blank: it holds no text or other \
+                         content, so nothing was sent",
+                        file.display()
+                    )
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
+use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::confluence_api::{ConfluenceApi, OnReplies, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_links::{check_links, LinkWrite};
 use crate::atlassian::confluence_media::{
@@ -27,7 +28,7 @@ use crate::cli::atlassian::format::{
     print_listing, write_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::{
-    create_client, print_new_warnings, print_write_warnings, read_input,
+    create_client, input_name, print_new_warnings, print_write_warnings, read_input,
 };
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -878,9 +879,9 @@ fn render_drifts(drifts: &[CommentDrift]) -> String {
 ///
 /// Shared by `comment add`, `add-inline`, `reply` and `edit`, so they accept
 /// the same input formats — JFM with frontmatter, raw markdown, or pre-built
-/// ADF JSON. A body holding media Confluence cannot find is refused for
-/// `write`, or warned of with `unlink_media` (see
-/// [`check_comment_unknown_media`]).
+/// ADF JSON. A blank body is refused (see [`check_comment_body`]). A body
+/// holding media Confluence cannot find is refused for `write`, or warned of
+/// with `unlink_media` (see [`check_comment_unknown_media`]).
 fn parse_comment_input(
     file: Option<&str>,
     format: ContentFormat,
@@ -898,6 +899,7 @@ fn parse_comment_input(
             ValidatedAdfDocument::try_new(adf)?
         }
     };
+    check_comment_body(&validated, &input_name(file))?;
     check_links(&validated, LinkWrite::Comment)?;
     let on_unknown = if unlink_media {
         OnUnknownMedia::Unlink
@@ -4280,5 +4282,49 @@ mod tests {
                 "{request}: {adf}"
             );
         }
+    }
+
+    /// Issue rust-works/jiraiya#633: `add`, `add-inline`, `reply` and `edit`
+    /// refuse a blank body, naming its file, before any request.
+    #[tokio::test]
+    async fn comment_commands_refuse_a_blank_body_before_any_request() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("body");
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        for (format, body) in [
+            (ContentFormat::Jfm, ""),
+            (ContentFormat::Jfm, "  \n\n\t\n"),
+            (ContentFormat::Jfm, "---\ntype: confluence\n---\n"),
+            (
+                ContentFormat::Adf,
+                r#"{"version":1,"type":"doc","content":[]}"#,
+            ),
+            (
+                ContentFormat::Adf,
+                r#"{"version":1,"type":"doc","content":[{"type":"paragraph"}]}"#,
+            ),
+        ] {
+            fs::write(&file, body).unwrap();
+            for (command, _) in comment_body_commands(&file, &format, false) {
+                let error = CommentCommand { command }
+                    .execute()
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(
+                    error,
+                    format!(
+                        "The comment body from file {} is blank: it holds no text or other \
+                         content, so nothing was sent",
+                        file.display()
+                    ),
+                    "{body:?}"
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

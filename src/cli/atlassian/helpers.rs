@@ -1031,6 +1031,14 @@ pub fn read_input(file: Option<&str>) -> Result<String> {
     }
 }
 
+/// What a message calls the input [`read_input`] reads for `file`.
+pub fn input_name(file: Option<&str>) -> String {
+    match file {
+        Some("-") | None => "standard input".to_string(),
+        Some(path) => format!("file {path}"),
+    }
+}
+
 /// Opens a file in the user's editor.
 fn open_editor(file: &std::path::Path) -> Result<()> {
     use std::env;
@@ -3819,5 +3827,12 @@ mod tests {
             &BTreeMap::new(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn an_input_is_named_by_its_file_or_as_standard_input() {
+        assert_eq!(input_name(None), "standard input");
+        assert_eq!(input_name(Some("-")), "standard input");
+        assert_eq!(input_name(Some("note.md")), "file note.md");
     }
 }
