@@ -1209,23 +1209,26 @@ async fn run_jira_edit(
             .iter()
             .map(|(id, value)| (id.clone(), value.clone()))
             .collect();
-        let mut preview = dry_run_request_yaml(
-            "PUT",
-            format!("/rest/api/3/issue/{}", path_segment("issue key", key)?),
-            Some(serde_json::json!({ "fields": body })),
-        )?;
-        if !unchanged_fields.is_empty() {
-            let left_out =
-                std::collections::BTreeMap::from([("unchanged_fields", unchanged_fields)]);
-            preview.push_str(&yaml_result(&left_out)?);
-        }
-        return Ok(preview);
+        let url = format!("/rest/api/3/issue/{}", path_segment("issue key", key)?);
+        let body = Some(serde_json::json!({ "fields": body }));
+        return dry_run_request_yaml("PUT", url, body)
+            .and_then(|preview| list_unchanged(preview, unchanged_fields));
     }
 
     client
         .update_issue_with_custom_fields(key, None, None, &resolved)
         .await?;
     report(resolved.keys().cloned().collect(), unchanged_fields)
+}
+
+/// `preview`, the request a `jira_edit` dry run would send, with the fields
+/// it leaves out of it listed under `unchanged_fields`, when there are any.
+fn list_unchanged(preview: String, unchanged_fields: Vec<String>) -> Result<String> {
+    if unchanged_fields.is_empty() {
+        return Ok(preview);
+    }
+    let left_out = std::collections::BTreeMap::from([("unchanged_fields", unchanged_fields)]);
+    yaml_result(&left_out).map(|left_out| preview + &left_out)
 }
 
 /// Checks a new parent among the `fields` a call would send to edit `key`, as a
