@@ -179,9 +179,9 @@ const DROPPED_CELL_MARKS: [DroppedCellMark; 2] = [
     },
 ];
 
-/// The warnings for the marks Confluence will drop from `doc`'s table cells
-/// ([`DROPPED_CELL_MARKS`]): one for each type of mark, saying how many cells
-/// carry it and quoting the first of them that has text.
+/// The warnings for the marks Confluence will drop from `doc`'s table cells,
+/// `border` and `backgroundColor`: one for each type of mark, saying how many
+/// cells carry it and quoting the first of them that has text.
 pub fn cell_mark_warnings(doc: &AdfDocument) -> Vec<String> {
     DROPPED_CELL_MARKS
         .iter()
@@ -502,7 +502,7 @@ enum HrefChange {
 
 /// Content on the site that a relative address can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SiteTarget {
+enum SiteTarget {
     /// A space, by its key.
     Space,
     /// A page, by its ID.
