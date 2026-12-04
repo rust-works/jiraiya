@@ -762,6 +762,14 @@ mod tests {
             .unwrap();
         assert!(warnings.is_empty());
         assert!(server.received_requests().await.unwrap().is_empty());
+
+        // Nor does a second check, which reads the issue and nothing else.
+        crate::test_support::mount_sectioned_issue(&server).await;
+        let warnings = recheck_write_draft(&api, "PROJ-1", None, REFUSE)
+            .await
+            .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

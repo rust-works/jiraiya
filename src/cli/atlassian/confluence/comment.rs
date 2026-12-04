@@ -3265,7 +3265,7 @@ mod tests {
                 overwrite_editor_draft: overwrite,
                 ..reanchor_command(false, false)
             };
-            let mut reader = crate::test_support::Answer::new("y\n", &asked);
+            let mut reader = crate::test_support::Answer::reader("y\n", &asked);
             let mut writer: Vec<u8> = Vec::new();
             let result = command
                 .execute_with_io(&api, &mut reader, &mut writer)
