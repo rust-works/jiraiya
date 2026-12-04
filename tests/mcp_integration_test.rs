@@ -3631,7 +3631,7 @@ async fn mcp_binary_refuses_a_misplaced_selection() -> Result<()> {
     for (settings, named) in [
         (
             r#"{"read_only":true,"env":{"K":"sekrit"}}"#,
-            "settings.json has read_only outside the mcp section",
+            "settings.json has read_only where the server does not read it",
         ),
         (
             r#"{"MCP":{"read_only":true},"env":{"K":"sekrit"}}"#,
@@ -3639,11 +3639,11 @@ async fn mcp_binary_refuses_a_misplaced_selection() -> Result<()> {
         ),
         (
             r#"{"profiles":{"p":{"mcp":{"read_only":true},"env":{"K":"sekrit"}}}}"#,
-            "settings.json has profiles.p.mcp.read_only outside the mcp section",
+            "settings.json has profiles.p.mcp.read_only where the server does not read it",
         ),
         (
             r#"{"mcpp":{"read_only":true},"env":{"K":"sekrit"}}"#,
-            "settings.json has mcpp.read_only outside the mcp section",
+            "settings.json has mcpp.read_only where the server does not read it",
         ),
     ] {
         assert_mcp_binary_refuses_to_start(
