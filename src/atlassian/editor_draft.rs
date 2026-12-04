@@ -729,10 +729,17 @@ mod tests {
             .mount(&server)
             .await;
         let confluence = confluence(&server);
-        let mut current = page("current", ConfluenceContentType::Page);
-        if let ContentMetadata::Confluence { live_doc, .. } = &mut current.metadata {
-            *live_doc = true;
-        }
+        let current = ContentItem {
+            metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::Page,
+                space_key: "ENG".to_string(),
+                status: Some("current".to_string()),
+                version: Some(4),
+                parent_id: None,
+                live_doc: true,
+            },
+            ..page("current", ConfluenceContentType::Page)
+        };
         let warnings = check_write_draft(
             &confluence.content(ConfluenceContentType::Page),
             "12345",
