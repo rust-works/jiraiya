@@ -442,7 +442,9 @@ token](#what-oauth-cannot-do)). Nor are the endpoints of slides: their
 listings of other containers, and the read of a slide has no row. The two rows
 of page analytics (`confluence views` and `stale`) have the classic scope the
 REST reference page of each operation recommends, read on 2026-12-05; no OAuth
-login has tried them. When jiraiya still calls the content endpoints, and why,
+login has tried them. The same holds of the two watcher listings of a page
+(`confluence watcher list`), and the listing of a space's watchers has the
+granular scopes its reference page gives, which names no classic one. When jiraiya still calls the content endpoints, and why,
 is in [Endpoints Atlassian does not
 publish](user-guide.md#endpoints-atlassian-does-not-publish). Nothing compares the
 table with the published descriptions automatically.
