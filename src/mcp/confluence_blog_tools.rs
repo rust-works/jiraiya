@@ -64,8 +64,9 @@ pub struct ConfluenceBlogListParams {
 pub struct ConfluenceBlogReadParams {
     /// Confluence blog post ID (e.g., "12345678").
     pub id: String,
-    /// Output format: `"jfm"` (default, AI-friendly markdown) or `"adf"`
-    /// (raw ADF JSON).
+    /// Output format: `"jfm"` (default, AI-friendly markdown), `"adf"`
+    /// (raw ADF JSON), or `"storage"` (Confluence XHTML storage format,
+    /// read-only: no tool writes it back).
     #[serde(default)]
     pub format: Option<String>,
     /// Read a specific historical version instead of the current head (e.g.
@@ -407,7 +408,8 @@ impl JiraiyaServer {
                        frontmatter says `content_type: blogpost` so that the document cannot be \
                        written to a page by mistake. Preserve its `annotation-id` spans and \
                        `localId` attributes when editing: the spans anchor inline comments. Pass format=\"adf\" for the raw ADF \
-                       JSON. Pass `version` to read that historical version instead of the latest. \
+                       JSON, or format=\"storage\" for the raw Confluence XHTML storage format \
+                       (read-only: no tool writes it back, cut off at the response size limit). Pass `version` to read that historical version instead of the latest. \
                        Pass `section` (with `level`/`occurrence`) to read only the section under \
                        a heading, which `confluence_blog_patch` takes back, edited, as `content`, \
                        and `confluence_blog_write` refuses. \
@@ -2301,5 +2303,55 @@ mod tests {
             .unwrap();
         let sent = crate::test_support::put_bodies(&server).await;
         assert_eq!(sent[0]["version"]["message"], "Why");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_blog_read_storage_returns_raw_xhtml() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let storage_xml = "<p>Blog post storage</p>";
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .and(query_param("body-format", "storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "777",
+                "title": "Release notes",
+                "status": "current",
+                "spaceId": "98765",
+                "version": {"number": 1},
+                "body": {"storage": {"representation": "storage", "value": storage_xml}}
+            })))
+            .mount(&server)
+            .await;
+        let guard = EnvGuard::take();
+        let home = guard.set_credentials(&server.uri());
+        let params = || -> ConfluenceBlogReadParams {
+            serde_json::from_value(json!({"id": "777", "format": "storage"})).unwrap()
+        };
+        let out_path = home.path().join("blog.xml");
+
+        let inline = JiraiyaServer::new()
+            .confluence_blog_read(Parameters(params()))
+            .await
+            .unwrap();
+        let summary = JiraiyaServer::new()
+            .confluence_blog_read_to_file(Parameters(ConfluenceBlogReadToFileParams {
+                read: params(),
+                output_file: out_path.to_str().unwrap().to_string(),
+                overwrite: None,
+            }))
+            .await
+            .unwrap();
+
+        assert_eq!(inline.content[0].as_text().unwrap().text, storage_xml);
+        assert!(summary.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("format: storage"));
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), storage_xml);
     }
 }

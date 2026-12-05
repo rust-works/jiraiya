@@ -154,6 +154,7 @@ mod rendered;
 mod restriction_grant;
 mod restrictions;
 mod server_dc;
+mod storage;
 mod templates;
 mod watchers;
 

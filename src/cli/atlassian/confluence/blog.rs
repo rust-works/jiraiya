@@ -22,7 +22,10 @@ use super::create::CreateCommand;
 use super::delete::DeleteCommand;
 use super::patch::PatchCommand;
 use super::publish::PublishCommand;
-use super::read::{run_read_content, run_read_rendered_content, run_read_section_content};
+use super::read::{
+    run_read_content, run_read_rendered_content, run_read_section_content,
+    run_read_storage_content, section_for_confluence_read, ConfluenceReadFormat,
+};
 use super::restore::RestoreCommand;
 use super::write::WriteCommand;
 use crate::cli::atlassian::pasted_url;
@@ -42,12 +45,15 @@ pub struct BlogCommand {
 pub enum BlogSubcommands {
     /// Lists blog posts in a space or across the site (mirrors the `confluence_blog_list` MCP tool).
     List(ListCommand),
-    /// Fetches a blog post and outputs it as JFM markdown, ADF JSON or, with `--rendered`, as it shows (mirrors the `confluence_blog_read` MCP tool).
+    /// Fetches a blog post and outputs it as JFM markdown, ADF JSON, storage format or, with `--rendered`, as it shows (mirrors the `confluence_blog_read` MCP tool).
     ///
     /// The JFM frontmatter says `content_type: blogpost`, so that the document
     /// cannot be written to a page by mistake. Preserve the `annotation-id`
     /// spans and `localId` attributes when editing: the spans anchor inline
     /// comments.
+    ///
+    /// `--format storage` outputs the raw Confluence XHTML storage body
+    /// (read-only: no command writes it back).
     ///
     /// Any author/version metadata is returned as Atlassian account IDs — resolve
     /// them to display names with `jiraiya confluence user get`.
@@ -258,8 +264,8 @@ fn posts_listing(posts: &BlogPostSummaryPage) -> Listing {
         .maybe_note(next.map(|cursor| format!("Next page: --cursor {cursor}")))
 }
 
-/// Fetches a blog post and outputs it as JFM markdown, ADF JSON or, with
-/// `--rendered`, as it shows.
+/// Fetches a blog post and outputs it as JFM markdown, ADF JSON, storage
+/// format or, with `--rendered`, as it shows.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
@@ -270,9 +276,11 @@ pub struct ReadCommand {
     #[arg(long = "out-file", value_name = "PATH", conflicts_with_all = ["web", "print"])]
     pub out_file: Option<String>,
 
-    /// Output format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with_all = ["web", "print"])]
-    pub format: ContentFormat,
+    /// Output format: `jfm` (markdown with frontmatter), `adf` (raw ADF JSON)
+    /// or `storage` (Confluence XHTML storage format, read-only: no command
+    /// writes it back).
+    #[arg(long, value_enum, default_value_t = ConfluenceReadFormat::Jfm, conflicts_with_all = ["web", "print"])]
+    pub format: ConfluenceReadFormat,
 
     /// Read a specific historical version instead of the current head
     /// (e.g. `--version 3`). Confluence stores each version as an immutable
@@ -300,7 +308,7 @@ impl ReadCommand {
     /// Fetches the blog post and outputs it.
     pub async fn execute(self) -> Result<()> {
         // Refused before any credential is needed.
-        self.section.selector(&self.format)?;
+        section_for_confluence_read(&self.section, self.format)?;
         let (client, instance_url) = create_client()?;
         if self.web.web {
             let url = web::content_url(&instance_url, client.auth_mode(), &self.id)?;
@@ -317,7 +325,7 @@ async fn run_read_blog_post(
     cmd: &ReadCommand,
     instance_url: &str,
 ) -> Result<()> {
-    if let Some(selector) = cmd.section.selector(&cmd.format)? {
+    if let Some(selector) = section_for_confluence_read(&cmd.section, cmd.format)? {
         return run_read_section_content(
             api,
             ConfluenceContentType::BlogPost,
@@ -340,16 +348,30 @@ async fn run_read_blog_post(
         )
         .await;
     }
-    run_read_content(
-        api,
-        ConfluenceContentType::BlogPost,
-        &cmd.id,
-        cmd.version,
-        cmd.out_file.as_deref(),
-        &cmd.format,
-        instance_url,
-    )
-    .await
+    match cmd.format.content_format() {
+        Some(format) => {
+            run_read_content(
+                api,
+                ConfluenceContentType::BlogPost,
+                &cmd.id,
+                cmd.version,
+                cmd.out_file.as_deref(),
+                &format,
+                instance_url,
+            )
+            .await
+        }
+        None => {
+            run_read_storage_content(
+                api,
+                ConfluenceContentType::BlogPost,
+                &cmd.id,
+                cmd.version,
+                cmd.out_file.as_deref(),
+            )
+            .await
+        }
+    }
 }
 
 /// Interactive fetch-edit-push cycle for a Confluence blog post.
@@ -969,6 +991,52 @@ mod tests {
         assert!(
             ReadCommand::try_parse_from(["read", "1", "--rendered", "--format", "adf"]).is_err()
         );
+        assert!(
+            ReadCommand::try_parse_from(["read", "1", "--rendered", "--format", "storage"])
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_storage_reads_the_blog_posts_storage_body() {
+        let storage_xml = "<p>Blog storage</p>";
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .and(wiremock::matchers::query_param("body-format", "storage"))
+            .and(wiremock::matchers::query_param("version", "2"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777",
+                    "title": "Release notes",
+                    "status": "historical",
+                    "spaceId": "98765",
+                    "version": {"number": 2},
+                    "body": {"storage": {"representation": "storage", "value": storage_xml}}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("post.xml");
+        let cmd = ReadCommand::try_parse_from([
+            "read",
+            "777",
+            "--format",
+            "storage",
+            "--version",
+            "2",
+            "--out-file",
+            out.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        run_read_blog_post(&api, &cmd, &server.uri()).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), storage_xml);
     }
 
     #[tokio::test]
@@ -1006,7 +1074,7 @@ mod tests {
         let cmd = ReadCommand {
             id: "777".to_string(),
             out_file: Some(out.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceReadFormat::Jfm,
             version: Some(1),
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
@@ -1087,7 +1155,7 @@ mod tests {
             command: BlogSubcommands::Read(ReadCommand {
                 id: "777".to_string(),
                 out_file: Some(out.to_str().unwrap().to_string()),
-                format: ContentFormat::Jfm,
+                format: ConfluenceReadFormat::Jfm,
                 version: None,
                 web: crate::cli::atlassian::web::WebArgs::default(),
                 rendered: false,
@@ -1277,7 +1345,7 @@ mod tests {
             BlogSubcommands::Read(ReadCommand {
                 id: "777".to_string(),
                 out_file: None,
-                format: ContentFormat::Jfm,
+                format: ConfluenceReadFormat::Jfm,
                 version: Some(1),
                 web: crate::cli::atlassian::web::WebArgs::default(),
                 rendered: false,

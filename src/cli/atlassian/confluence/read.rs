@@ -1,7 +1,7 @@
 //! CLI command for reading Confluence pages.
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::api::{AtlassianApi, ContentItem};
@@ -14,8 +14,32 @@ use crate::cli::atlassian::section::{output_section, SectionArgs};
 use crate::cli::atlassian::web::{self, WebArgs};
 use crate::utils::terminal::{safe_eprintln, Document};
 
-/// Fetches a Confluence page and outputs it as JFM markdown, ADF JSON or, with
-/// `--rendered`, as it shows.
+/// Output format for `confluence read` and `confluence blog read`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum ConfluenceReadFormat {
+    /// JFM markdown with YAML frontmatter.
+    #[default]
+    Jfm,
+    /// Raw Atlassian Document Format JSON.
+    Adf,
+    /// Confluence XHTML storage format (read-only: no command writes it back).
+    Storage,
+}
+
+impl ConfluenceReadFormat {
+    /// The corresponding [`ContentFormat`], or `None` for read-only storage
+    /// format.
+    pub(crate) fn content_format(self) -> Option<ContentFormat> {
+        match self {
+            Self::Jfm => Some(ContentFormat::Jfm),
+            Self::Adf => Some(ContentFormat::Adf),
+            Self::Storage => None,
+        }
+    }
+}
+
+/// Fetches a Confluence page and outputs it as JFM markdown, ADF JSON,
+/// storage format or, with `--rendered`, as it shows.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// Confluence page ID (e.g., 12345678). Also takes its URL.
@@ -30,9 +54,11 @@ pub struct ReadCommand {
     #[arg(long = "output", hide = true, conflicts_with_all = ["web", "print"])]
     pub output: Option<String>,
 
-    /// Output format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with_all = ["web", "print"])]
-    pub format: ContentFormat,
+    /// Output format: `jfm` (markdown with frontmatter), `adf` (raw ADF JSON)
+    /// or `storage` (Confluence XHTML storage format, read-only: no command
+    /// writes it back).
+    #[arg(long, value_enum, default_value_t = ConfluenceReadFormat::Jfm, conflicts_with_all = ["web", "print"])]
+    pub format: ConfluenceReadFormat,
 
     /// Read a specific historical version instead of the current head
     /// (e.g. `--version 3`). Confluence stores each version as an immutable
@@ -63,7 +89,7 @@ impl ReadCommand {
             self.out_file = Some(output);
         }
 
-        let section = self.section.selector(&self.format)?;
+        let section = section_for_confluence_read(&self.section, self.format)?;
         let (client, instance_url) = create_client()?;
         if self.web.web {
             let url = web::content_url(&instance_url, client.auth_mode(), &self.id)?;
@@ -93,17 +119,74 @@ impl ReadCommand {
             )
             .await;
         }
-        run_read_content(
-            &api,
-            ConfluenceContentType::Page,
-            &self.id,
-            self.version,
-            self.out_file.as_deref(),
-            &self.format,
-            &instance_url,
-        )
-        .await
+        match self.format.content_format() {
+            Some(format) => {
+                run_read_content(
+                    &api,
+                    ConfluenceContentType::Page,
+                    &self.id,
+                    self.version,
+                    self.out_file.as_deref(),
+                    &format,
+                    &instance_url,
+                )
+                .await
+            }
+            None => {
+                run_read_storage_content(
+                    &api,
+                    ConfluenceContentType::Page,
+                    &self.id,
+                    self.version,
+                    self.out_file.as_deref(),
+                )
+                .await
+            }
+        }
     }
+}
+
+/// Resolves `--section` against a Confluence read format, refusing `--format
+/// adf` and `--format storage` before any credential is read.
+pub(super) fn section_for_confluence_read(
+    section: &SectionArgs,
+    format: ConfluenceReadFormat,
+) -> Result<Option<SectionSelector>> {
+    match format.content_format() {
+        Some(content_format) => section.selector(&content_format),
+        None if section.section.is_some() => anyhow::bail!(
+            "--section outputs JFM only: storage format has no section view. Leave out \
+             --format storage"
+        ),
+        None => Ok(None),
+    }
+}
+
+/// Fetches `content_type` content `id`'s body in Confluence XHTML storage
+/// format, at historical `version` if one is given, and outputs it to
+/// `out_file` (or stdout) as read-only text. When the ID is the other type's,
+/// the error names the command that reads it.
+pub(super) async fn run_read_storage_content(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    version: Option<u32>,
+    out_file: Option<&str>,
+) -> Result<()> {
+    let storage = api.get_storage_content(content_type, id, version).await;
+    let storage = api
+        .hint_content_type(storage, content_type, id, READ_CLI)
+        .await?;
+    let end = if out_file.is_none() && !storage.is_empty() && !storage.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    output_text(&format!("{storage}{end}"), Document::Text, out_file)?;
+    if let Some(path) = out_file {
+        safe_eprintln!("Saved to: {path}");
+    }
+    Ok(())
 }
 
 /// Fetches `content_type` content `id` as Confluence renders it, at historical
@@ -194,7 +277,7 @@ mod tests {
             id: "12345".to_string(),
             out_file: Some("page.md".to_string()),
             output: None,
-            format: ContentFormat::Jfm,
+            format: ConfluenceReadFormat::Jfm,
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
@@ -202,7 +285,7 @@ mod tests {
         };
         assert_eq!(cmd.id, "12345");
         assert_eq!(cmd.out_file.as_deref(), Some("page.md"));
-        assert!(matches!(cmd.format, ContentFormat::Jfm));
+        assert!(matches!(cmd.format, ConfluenceReadFormat::Jfm));
         assert!(cmd.version.is_none());
     }
 
@@ -212,7 +295,7 @@ mod tests {
             id: "99999".to_string(),
             out_file: None,
             output: None,
-            format: ContentFormat::Adf,
+            format: ConfluenceReadFormat::Adf,
             version: Some(3),
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
@@ -220,7 +303,7 @@ mod tests {
         };
         assert_eq!(cmd.id, "99999");
         assert!(cmd.out_file.is_none());
-        assert!(matches!(cmd.format, ContentFormat::Adf));
+        assert!(matches!(cmd.format, ConfluenceReadFormat::Adf));
         assert_eq!(cmd.version, Some(3));
     }
 
@@ -283,7 +366,7 @@ mod tests {
             id: "12345".to_string(),
             out_file: None,
             output: None,
-            format: ContentFormat::Jfm,
+            format: ConfluenceReadFormat::Jfm,
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
@@ -303,7 +386,7 @@ mod tests {
             id: "12345".to_string(),
             out_file: None,
             output: Some("page.md".to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceReadFormat::Jfm,
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
@@ -329,7 +412,7 @@ mod tests {
             id: "12345".to_string(),
             out_file: Some(out_path.to_str().unwrap().to_string()),
             output: None,
-            format: ContentFormat::Jfm,
+            format: ConfluenceReadFormat::Jfm,
             version: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
@@ -360,7 +443,7 @@ mod tests {
             id: "12345".to_string(),
             out_file: Some(out_path.to_str().unwrap().to_string()),
             output: None,
-            format: ContentFormat::Jfm,
+            format: ConfluenceReadFormat::Jfm,
             version: Some(3),
             web: crate::cli::atlassian::web::WebArgs::default(),
             rendered: false,
@@ -428,7 +511,7 @@ mod tests {
                 id: "12345".to_string(),
                 out_file: Some(out_path.to_str().unwrap().to_string()),
                 output: None,
-                format: ContentFormat::Jfm,
+                format: ConfluenceReadFormat::Jfm,
                 version,
                 web: crate::cli::atlassian::web::WebArgs::default(),
                 rendered: true,
@@ -492,6 +575,7 @@ mod tests {
         for other in [
             &["--format", "jfm"][..],
             &["--format", "adf"],
+            &["--format", "storage"],
             &["--web"],
             &["--web", "--print"],
         ] {
@@ -500,6 +584,111 @@ mod tests {
                     .err()
                     .unwrap();
             assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_command_execute_storage_writes_raw_xhtml() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let storage_xml = "<p>Hello <em>storage</em></p>";
+        for version in [None, Some(3)] {
+            let server = wiremock::MockServer::start().await;
+            let mut mock = wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .and(wiremock::matchers::query_param("body-format", "storage"));
+            if let Some(v) = version {
+                mock = mock.and(wiremock::matchers::query_param("version", v.to_string()));
+            }
+            mock.respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "id": "12345",
+                    "title": "Mock Page",
+                    "status": "current",
+                    "spaceId": "98",
+                    "version": {"number": version.unwrap_or(1)},
+                    "body": {"storage": {"representation": "storage", "value": storage_xml}}
+                }),
+            ))
+            .mount(&server)
+            .await;
+
+            let temp_dir = tempfile::tempdir().unwrap();
+            let out_path = temp_dir.path().join("page.xml");
+
+            set_atlassian_env(&server.uri());
+            let cmd = ReadCommand {
+                id: "12345".to_string(),
+                out_file: Some(out_path.to_str().unwrap().to_string()),
+                output: None,
+                format: ConfluenceReadFormat::Storage,
+                version,
+                web: crate::cli::atlassian::web::WebArgs::default(),
+                rendered: false,
+                section: crate::cli::atlassian::section::SectionArgs::default(),
+            };
+            let result = cmd.execute().await;
+            clear_atlassian_env();
+            assert!(result.is_ok(), "{result:?}");
+
+            assert_eq!(std::fs::read_to_string(&out_path).unwrap(), storage_xml);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_storage_read_goes_to_stdout_or_fails_with_its_destination() {
+        use crate::atlassian::client::AtlassianClient;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("body-format", "storage"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "Mock Page",
+                    "status": "current",
+                    "spaceId": "98",
+                    "body": {"storage": {"representation": "storage", "value": "<p>x</p>"}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
+
+        run_read_storage_content(&api, ConfluenceContentType::Page, "12345", None, None)
+            .await
+            .unwrap();
+        let error = run_read_storage_content(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            None,
+            Some("/nonexistent_zxq/out.xml"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("/nonexistent_zxq"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_storage_read_of_the_other_types_id_names_the_command_that_reads_it() {
+        use crate::atlassian::client::AtlassianClient;
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let server = wiremock::MockServer::start().await;
+            mount_read_as_the_other_type(&server, "777", asked).await;
+            let api =
+                ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
+            let err = run_read_storage_content(&api, asked, "777", None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), other_type_hint("777", asked, READ_CLI));
+            assert_other_type_probed(&server, "777", asked).await;
         }
     }
 
