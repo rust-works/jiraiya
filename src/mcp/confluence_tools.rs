@@ -3348,8 +3348,9 @@ impl JiraiyaServer {
                        archived page is refused too, and so is a draft whose title another \
                        current or archived page of the space holds, and so is one holding media \
                        whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which \
-                       publishing would unlink: write it with `unlink_media: true` first to \
-                       unlink them. Set `dry_run: true` to read \
+                       publishing would unlink: restore the attachment, or remove the media \
+                       from the draft with `confluence_write` (writing it with \
+                       `unlink_media: true` does not clear it). Set `dry_run: true` to read \
                        the page, check its title and return the request that would be sent \
                        (method, path, body) without publishing. Mirrors \
                        `jiraiya confluence publish --force` (and \
@@ -17586,7 +17587,8 @@ mod tests {
                 err.message
             );
             assert!(
-                err.message.contains("`unlink_media: true` over MCP"),
+                err.message
+                    .ends_with("Restore the attachment first, or remove it from the draft"),
                 "{}",
                 err.message
             );

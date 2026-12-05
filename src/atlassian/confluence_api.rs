@@ -4465,17 +4465,16 @@ impl ConfluenceApi {
             .with_context(|| format!("Confluence returned no body for draft {id}"))?;
         // The body goes back as read, so media Confluence could not find in
         // it would be unlinked. One that cannot be parsed is sent unchecked,
-        // as before.
+        // as before. No way to publish it anyway is offered: a draft written
+        // with unlinked media still reads as unknown media
+        // (rust-works/jiraiya#798).
         if let Ok(adf) = AdfDocument::from_json_str(&body) {
             check_unknown_media(
                 &adf,
                 BodyWrite::Publish,
                 content_type,
                 id,
-                OnUnknownMedia::Refuse(Some(
-                    "write the draft with `--unlink-media` (`unlink_media: true` over MCP) first, \
-                     which keeps it a draft, then publish it",
-                )),
+                OnUnknownMedia::Refuse(None),
             )?;
         }
         let scope = match content_type {

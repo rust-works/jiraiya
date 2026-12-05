@@ -646,8 +646,9 @@ impl JiraiyaServer {
                        not checked and the result says why in a `warning:` line (a dry run lists \
                        it under its YAML's `warnings`). A draft holding media whose attachment \
                        Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) is refused, as publishing \
-                       would unlink them: write it with `unlink_media: true` first to unlink \
-                       them. Set \
+                       would unlink them: restore the attachment, or remove the media from the \
+                       draft with `confluence_blog_write` (writing it with `unlink_media: true` \
+                       does not clear it). Set \
                        `dry_run: true` to read the blog post, check its title and return the \
                        request that would be sent (method, path, body) without publishing. \
                        Mirrors `jiraiya confluence blog publish --force` (and `--dry-run`).",
