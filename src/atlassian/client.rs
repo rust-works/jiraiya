@@ -14535,6 +14535,9 @@ impl AtlassianClient {
         B: Fn(RequestBuilder) -> Fut + Send + Sync,
         Fut: Future<Output = Result<RequestBuilder>> + Send,
     {
+        // Every operation a test sends must be in the OAuth scope table.
+        #[cfg(test)]
+        crate::atlassian::oauth::scopes::require_listed(method.as_str(), url);
         let build = &build;
         let check = &check;
         let method_ref = &method;

@@ -133,6 +133,7 @@ use crate::atlassian::editor_draft::EditorDraft;
 use crate::atlassian::error::{is_no_api_page, summarize_body, AtlassianError};
 use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, selectable_text};
 use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
+use crate::atlassian::oauth::scopes as oauth_scopes;
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value, rest_next_url, url_path,
@@ -432,6 +433,23 @@ fn container_collection(content_type: Option<&str>) -> Option<&'static str> {
         .map(|(_, collection)| *collection)
 }
 
+/// The title and parent read back of a moved container, or, when its own read
+/// was refused for the scopes of an OAuth login, as it is by default for a
+/// whiteboard, database or embed: the title the v1 read gave and the last of
+/// the ancestors, when both are known.
+fn recover_moved_item(
+    item: Result<(String, Option<String>)>,
+    v1_title: Option<String>,
+    ancestors: Option<&Vec<String>>,
+) -> Result<(String, Option<String>)> {
+    match (item, v1_title, ancestors) {
+        (Err(error), Some(title), Some(ancestors)) if is_scope_mismatch(&error) => {
+            Ok((title, ancestors.last().cloned()))
+        }
+        (item, _, _) => item,
+    }
+}
+
 /// What a move read about its content before moving it.
 struct MoveSource {
     /// Its type, when it could be read.
@@ -520,6 +538,31 @@ fn is_not_found(error: &anyhow::Error) -> bool {
         error.downcast_ref::<AtlassianError>(),
         Some(AtlassianError::ApiRequestFailed { status: 404, .. })
     )
+}
+
+/// Whether `error` says the scopes of an OAuth token do not cover the request.
+fn is_scope_mismatch(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<AtlassianError>(),
+        Some(AtlassianError::OAuthScopeMismatch(_))
+    )
+}
+
+/// A content type whose read [`ConfluenceApi::find_container`] was refused for
+/// the scopes of an OAuth login.
+struct UnreadContainer {
+    content_type: &'static str,
+    collection: &'static str,
+    refusal: anyhow::Error,
+}
+
+/// `items` as a list in a sentence, `or` or `and` before the last.
+fn sentence_list(items: &[String], last: &str) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [others @ .., end] => format!("{} {last} {end}", others.join(", ")),
+    }
 }
 
 /// Whether `error` is a request Confluence would not answer for this caller:
@@ -2809,8 +2852,10 @@ impl ConfluenceApi {
     ///
     /// After the move, what moved is read back through the endpoint serving its
     /// type, with its ancestors and space, to populate the returned
-    /// [`MovedPage`]. Once the move has succeeded this does not fail: what
-    /// cannot be read is named in [`MovedPage::warning`].
+    /// [`MovedPage`]. An OAuth login refused that endpoint for lack of its
+    /// scope still gets the title and parent from the other reads. Once the
+    /// move has succeeded this does not fail: what cannot be read is named in
+    /// [`MovedPage::warning`].
     pub async fn move_page(
         &self,
         page_id: &str,
@@ -2880,14 +2925,23 @@ impl ConfluenceApi {
             .ok()
             .and_then(|content| content.content_type.clone())
             .or(content_type);
+        let v1_title = after
+            .as_ref()
+            .ok()
+            .and_then(|content| content.title.clone());
         let space_key = after.and_then(|content| content.space_key());
         let (item, ancestors) = match container_collection(content_type.as_deref()) {
-            Some(collection) => (
-                self.fetch_moved_container(collection, page_id).await,
-                self.get_container_ancestors(collection, page_id)
+            Some(collection) => {
+                let item = self.fetch_moved_container(collection, page_id).await;
+                let ancestors: Result<Vec<String>> = self
+                    .get_container_ancestors(collection, page_id)
                     .await
-                    .map(|ancestors| ancestors.into_iter().map(|a| a.id).collect()),
-            ),
+                    .map(|ancestors| ancestors.into_iter().map(|a| a.id).collect());
+                (
+                    recover_moved_item(item, v1_title, ancestors.as_ref().ok()),
+                    ancestors,
+                )
+            }
             None => (
                 self.fetch_moved_page(page_id)
                     .await
@@ -3094,6 +3148,7 @@ impl ConfluenceApi {
                 Ok(key) => {
                     return Ok(ConfluenceContentSpaceResponse {
                         content_type: Some(content_type.to_string()),
+                        title: state.title,
                         status: Some(state.status),
                         space: Some(ConfluenceContentSpace { key }),
                     })
@@ -4617,22 +4672,37 @@ impl ConfluenceApi {
     /// current content is listed.
     ///
     /// `content_id` may name any of those types. A page is assumed, and the
-    /// others are tried when there is no such page.
+    /// others are tried when there is no such page. A type an OAuth login is
+    /// then refused the listing of, as it may be for slides, whose endpoint
+    /// Atlassian does not publish, does not replace the page's "not found".
     pub async fn get_children(&self, content_id: &str) -> Result<Vec<ChildPage>> {
         if self.client.is_confluence_server_dc() {
             return self.v1_children(content_id).await;
         }
         let mut not_found = None;
-        for (_, collection) in TREE_COLLECTIONS {
+        let mut refused = None;
+        for (content_type, collection) in TREE_COLLECTIONS {
             match self.list_direct_children(collection, content_id).await {
                 Err(error) if is_not_found(&error) => {
                     // The first error is the one about the page.
                     not_found.get_or_insert(error);
                 }
+                // The login lists a page's children, so this refusal is of
+                // one other type alone.
+                Err(error) if not_found.is_some() && is_scope_mismatch(&error) => {
+                    refused.get_or_insert(content_type);
+                }
                 result => return result,
             }
         }
-        Err(not_found.unwrap_or_else(|| anyhow::anyhow!("Content {content_id} not found")))
+        let error = not_found.unwrap_or_else(|| anyhow::anyhow!("Content {content_id} not found"));
+        Err(match refused {
+            Some(content_type) => error.context(format!(
+                "No content {content_id} was found, and whether it is a {content_type} could not \
+                 be told: Atlassian refused this OAuth login that listing"
+            )),
+            None => error,
+        })
     }
 
     /// [`Self::get_children`] for content whose type is already known, as it is
@@ -4695,7 +4765,18 @@ impl ConfluenceApi {
 
     /// The folder, whiteboard, database or other container of pages called
     /// `content_id`, for an ID that `not_a_page` says is no page's. `None` if
-    /// that error is not "not found", or nothing has the ID.
+    /// that error is not "not found", or nothing current has the ID.
+    ///
+    /// Each type has its own read, and an OAuth login can be refused one for
+    /// lack of its scope: the default login is, for whiteboards, databases and
+    /// embeds. The other types are still asked. When none of those has the ID,
+    /// the v1 content read, which needs none of those scopes, says what it is.
+    ///
+    /// # Errors
+    ///
+    /// [`AtlassianError::OAuthScopeMismatch`], naming the scopes, when the ID
+    /// is of a type whose read was refused, or may be because the v1 read does
+    /// not say. Any other failure of a read.
     pub async fn find_container(
         &self,
         content_id: &str,
@@ -4705,28 +4786,27 @@ impl ConfluenceApi {
         if !is_not_found(not_a_page) {
             return Ok(None);
         }
+        let mut unread = Vec::new();
         for (content_type, collection) in TREE_COLLECTIONS {
             if content_type == PAGE_CONTENT_TYPE {
                 continue;
             }
-            let url = format!(
-                "{}/wiki/api/v2/{collection}/{}",
-                self.client.instance_url(),
-                path_segment("content ID", content_id)?
-            );
-            let response = self
-                .client
-                .get_json(&url)
+            let found = match self
+                .read_container(content_type, collection, content_id)
                 .await
-                .with_context(|| format!("Failed to fetch Confluence {content_type}"))?;
-            let response = match AtlassianClient::ensure_success(response).await {
-                Err(error) if is_not_found(&error) => continue,
-                response => response?,
+            {
+                Ok(Some(found)) => found,
+                Ok(None) => continue,
+                Err(refusal) if is_scope_mismatch(&refusal) => {
+                    unread.push(UnreadContainer {
+                        content_type,
+                        collection,
+                        refusal,
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
-            let found: ConfluenceChildEntry = response
-                .json()
-                .await
-                .with_context(|| format!("Failed to parse the {content_type} response"))?;
             // A trashed or archived container is not downloaded.
             if !is_current(found.status.as_deref()) {
                 return Ok(None);
@@ -4740,7 +4820,94 @@ impl ConfluenceApi {
                 space_key: None,
             }));
         }
+        self.check_unread_containers(content_id, unread, not_a_page)
+            .await?;
         Ok(None)
+    }
+
+    /// Reads `content_id` as `content_type` content through its v2
+    /// `collection`, or `None` when there is no such content.
+    async fn read_container(
+        &self,
+        content_type: &str,
+        collection: &str,
+        content_id: &str,
+    ) -> Result<Option<ConfluenceChildEntry>> {
+        let url = self.container_url(collection, content_id)?;
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .with_context(|| format!("Failed to fetch Confluence {content_type}"))?;
+        let response = match AtlassianClient::ensure_success(response).await {
+            Err(error) if is_not_found(&error) => return Ok(None),
+            response => response?,
+        };
+        response
+            .json()
+            .await
+            .map(Some)
+            .with_context(|| format!("Failed to parse the {content_type} response"))
+    }
+
+    /// Fails when `content_id`, which no type that could be read has, is or
+    /// may be one of the `unread` types: see [`Self::find_container`].
+    async fn check_unread_containers(
+        &self,
+        content_id: &str,
+        mut unread: Vec<UnreadContainer>,
+        not_a_page: &anyhow::Error,
+    ) -> Result<()> {
+        if unread.is_empty() {
+            return Ok(());
+        }
+        let content = self.read_v1_content(content_id).await.ok();
+        if let Some((content, content_type)) = content
+            .as_ref()
+            .and_then(|content| Some((content, content.content_type.as_deref()?)))
+        {
+            let Some(at) = unread
+                .iter()
+                .position(|unread| unread.content_type == content_type)
+            else {
+                return Ok(());
+            };
+            if !is_current(content.status.as_deref()) {
+                return Ok(());
+            }
+            let what =
+                OtherContent::from_type(content_type).map_or("content", OtherContent::described);
+            return Err(unread.swap_remove(at).refusal.context(format!(
+                "{content_id} is {what}, which this OAuth login could not read"
+            )));
+        }
+        // What it is could not be told. A type with no known scope, as a slide
+        // is, leaves nothing to add.
+        let mut types = Vec::new();
+        let mut scopes = Vec::new();
+        for unread in &unread {
+            let path = format!("/wiki/api/v2/{}/{{id}}", unread.collection);
+            let needed = oauth_scopes::scopes_of("GET", &path);
+            if let Some(what) = OtherContent::from_type(unread.content_type) {
+                if !needed.is_empty() {
+                    types.push(what.described().to_string());
+                    scopes.extend(needed.iter().map(|scope| format!("`{scope}`")));
+                }
+            }
+        }
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        Err(AtlassianError::OAuthScopeMismatch(format!(
+            "No page or folder {content_id} was found, and whether it is {} could not be told: \
+             Atlassian refused this OAuth login those reads, which need {}. Add the scopes to the \
+             app under Permissions in the Atlassian developer console, then run \
+             `jiraiya login --scope` naming them with every other scope wanted (see \
+             docs/oauth.md). The read of the page said: {not_a_page:#}",
+            sentence_list(&types, "or"),
+            sentence_list(&scopes, "and"),
+        ))
+        .into())
     }
 
     /// Lists the top of a space's content tree: the pages with no parent, and
@@ -15332,7 +15499,7 @@ mod tests {
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "results": [],
-                    "_links": {"next": "/wiki/api/v2/pages/12345/loop?cursor=same"}
+                    "_links": {"next": "/wiki/api/v2/pages/12345/direct-children?cursor=same"}
                 })),
             )
             .mount(&server)
@@ -24394,5 +24561,326 @@ mod tests {
             ConfluenceContentType::BlogPost.other(),
             ConfluenceContentType::Page
         );
+    }
+}
+
+/// Finding and reading back whiteboards, databases and Smart Links with an
+/// OAuth login that lacks their scopes, as the default one does
+/// (rust-works/jiraiya#758).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod oauth_container_tests {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    use super::*;
+    use crate::test_support::oauth_site::{gateway_path, OAuthSite};
+
+    async fn site() -> (OAuthSite, ConfluenceApi) {
+        let (site, client) = OAuthSite::start(3600).await;
+        (site, ConfluenceApi::new(client))
+    }
+
+    async fn mount(site: &OAuthSite, verb: &str, wiki_path: &str, answer: ResponseTemplate) {
+        Mock::given(method(verb))
+            .and(path(gateway_path("confluence", wiki_path)))
+            .respond_with(answer)
+            .mount(&site.server)
+            .await;
+    }
+
+    async fn get(site: &OAuthSite, wiki_path: &str, answer: ResponseTemplate) {
+        mount(site, "GET", wiki_path, answer).await;
+    }
+
+    fn json(body: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    /// The gateway's answer to a token without the operation's scope.
+    fn refused() -> ResponseTemplate {
+        ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "code": 401,
+            "message": "Unauthorized; scope does not match",
+        }))
+    }
+
+    async fn refuse(site: &OAuthSite, collections: &[&str]) {
+        for collection in collections {
+            get(site, &format!("/wiki/api/v2/{collection}/123"), refused()).await;
+        }
+    }
+
+    /// What reading ID 123 as a page answers.
+    fn not_a_page() -> anyhow::Error {
+        AtlassianError::ApiRequestFailed {
+            status: 404,
+            body: "no page here".to_string(),
+        }
+        .into()
+    }
+
+    async fn find(api: &ConfluenceApi) -> Result<Option<ChildPage>> {
+        api.find_container("123", &not_a_page()).await
+    }
+
+    /// The default login's refusals. Every other read answers 404.
+    const DEFAULT_LOGIN: [&str; 3] = ["whiteboards", "databases", "embeds"];
+
+    fn v1_content(content_type: &str, status: &str) -> ResponseTemplate {
+        json(serde_json::json!({"type": content_type, "status": status, "title": "Board"}))
+    }
+
+    #[tokio::test]
+    async fn a_refused_type_does_not_stop_the_others_being_asked() {
+        let (site, api) = site().await;
+        refuse(&site, &["whiteboards"]).await;
+        get(
+            &site,
+            "/wiki/api/v2/databases/123",
+            json(serde_json::json!({"id": "123", "title": "Data", "status": "current"})),
+        )
+        .await;
+
+        let found = find(&api).await.unwrap().unwrap();
+
+        assert_eq!(found.content_type, "database");
+        assert_eq!(found.title, "Data");
+    }
+
+    #[tokio::test]
+    async fn an_id_of_a_refused_type_is_named_with_its_scope() {
+        let (site, api) = site().await;
+        refuse(&site, &DEFAULT_LOGIN).await;
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            v1_content("whiteboard", "current"),
+        )
+        .await;
+
+        let error = find(&api).await.unwrap_err();
+
+        assert!(is_scope_mismatch(&error), "{error:#}");
+        let text = format!("{error:#}");
+        for part in [
+            "123 is a whiteboard, which this OAuth login could not read",
+            "read:whiteboard:confluence",
+            "only when `--scope` names it",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("read:database:confluence"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_id_nothing_can_tell_of_names_every_scope_that_was_refused() {
+        let (site, api) = site().await;
+        refuse(&site, &DEFAULT_LOGIN).await;
+        refuse(&site, &["slides"]).await;
+
+        let error = find(&api).await.unwrap_err();
+
+        assert!(is_scope_mismatch(&error), "{error:#}");
+        let text = format!("{error:#}");
+        for part in [
+            "No page or folder 123 was found, and whether it is a whiteboard, a database or an \
+             embed could not be told",
+            "`read:whiteboard:confluence`, `read:database:confluence` and \
+             `read:embed:confluence`",
+            "`jiraiya login --scope`",
+            "no page here",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        // Atlassian publishes no scope for a slide.
+        assert!(!text.contains("slide"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn one_refused_type_is_named_alone() {
+        let (site, api) = site().await;
+        refuse(&site, &["embeds"]).await;
+        // A v1 answer without a type tells nothing.
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            json(serde_json::json!({})),
+        )
+        .await;
+
+        let text = format!("{:#}", find(&api).await.unwrap_err());
+
+        assert!(
+            text.contains("whether it is an embed could not be told"),
+            "{text}"
+        );
+        assert!(
+            text.contains("which need `read:embed:confluence`."),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_id_the_v1_read_shows_to_be_something_else_is_left_to_the_caller() {
+        for (content_type, status) in [
+            ("blogpost", "current"),
+            ("attachment", "current"),
+            // Not downloaded whatever the login may read.
+            ("whiteboard", "trashed"),
+        ] {
+            let (site, api) = site().await;
+            refuse(&site, &DEFAULT_LOGIN).await;
+            get(
+                &site,
+                "/wiki/rest/api/content/123",
+                v1_content(content_type, status),
+            )
+            .await;
+
+            let found = find(&api).await.unwrap();
+
+            assert!(found.is_none(), "{content_type} {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_slide_read_names_no_scope() {
+        // Nothing says what it is, so it is as for any ID nothing has.
+        let (site, api) = site().await;
+        refuse(&site, &["slides"]).await;
+        assert!(find(&api).await.unwrap().is_none());
+
+        // The v1 read says it is a slide.
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            v1_content("slide", "current"),
+        )
+        .await;
+        let text = format!("{:#}", find(&api).await.unwrap_err());
+        assert!(text.contains("123 is a slide"), "{text}");
+        assert!(text.contains("does not know which scope"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn another_failure_after_a_refusal_is_reported() {
+        let (site, api) = site().await;
+        refuse(&site, &["whiteboards"]).await;
+        get(
+            &site,
+            "/wiki/api/v2/databases/123",
+            ResponseTemplate::new(403),
+        )
+        .await;
+
+        let text = format!("{:#}", find(&api).await.unwrap_err());
+
+        assert!(text.contains("403"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_slide_listing_does_not_replace_the_pages_not_found() {
+        let (site, api) = site().await;
+        get(&site, "/wiki/api/v2/slides/123/direct-children", refused()).await;
+
+        let error = api.get_children("123").await.unwrap_err();
+
+        assert!(is_not_found(&error), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(text.contains("whether it is a slide"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_page_listing_is_reported_as_it_is() {
+        let (site, api) = site().await;
+        get(&site, "/wiki/api/v2/pages/123/direct-children", refused()).await;
+
+        let error = api.get_children("123").await.unwrap_err();
+
+        assert!(is_scope_mismatch(&error), "{error:#}");
+    }
+
+    /// A move of whiteboard 123 under 9, whose v2 read is refused. The v1
+    /// read answers `content`.
+    async fn moved_whiteboard(content: serde_json::Value) -> MovedPage {
+        let (site, api) = site().await;
+        get(&site, "/wiki/rest/api/content/123", json(content)).await;
+        mount(
+            &site,
+            "PUT",
+            "/wiki/rest/api/content/123/move/append/9",
+            json(serde_json::json!({"pageId": "123"})),
+        )
+        .await;
+        refuse(&site, &["whiteboards"]).await;
+        get(
+            &site,
+            "/wiki/api/v2/whiteboards/123/ancestors",
+            json(serde_json::json!({"results": [
+                {"id": "1", "type": "page"},
+                {"id": "9", "type": "folder"},
+            ]})),
+        )
+        .await;
+        api.move_page("123", "9", MovePosition::Append, CrossSpaceMove::Allow)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_moved_whiteboard_is_read_back_without_its_scope() {
+        let moved = moved_whiteboard(serde_json::json!({
+            "type": "whiteboard", "status": "current", "title": "Board",
+            "space": {"key": "ENG"},
+        }))
+        .await;
+
+        assert_eq!(moved.title.as_deref(), Some("Board"));
+        assert_eq!(moved.parent_id.as_deref(), Some("9"));
+        assert_eq!(moved.space_key.as_deref(), Some("ENG"));
+        assert_eq!(moved.warning, None);
+    }
+
+    #[tokio::test]
+    async fn a_moved_whiteboard_whose_title_stays_unknown_is_warned_of_with_the_scope() {
+        let moved = moved_whiteboard(serde_json::json!({
+            "type": "whiteboard", "status": "current", "space": {"key": "ENG"},
+        }))
+        .await;
+
+        assert_eq!(moved.title, None);
+        assert_eq!(
+            moved.ancestors,
+            Some(vec!["1".to_string(), "9".to_string()])
+        );
+        let warning = moved.warning.unwrap();
+        assert!(warning.contains("read:whiteboard:confluence"), "{warning}");
+    }
+
+    /// The paths built in loops over the collections have rows, whether or not
+    /// a test sends each.
+    #[test]
+    fn every_operation_of_the_collections_has_a_row() {
+        let mut paths = Vec::new();
+        for (content_type, collection) in TREE_COLLECTIONS {
+            let item = format!("/wiki/api/v2/{collection}/1");
+            // No scope is published for a slide: its read has no row.
+            if content_type != "slide" {
+                paths.push(item.clone());
+            }
+            paths.push(format!("{item}/ancestors"));
+            paths.push(format!("{item}/direct-children"));
+        }
+        for collection in ATTACHMENT_COLLECTIONS {
+            paths.push(format!("/wiki/api/v2/{collection}/1/attachments"));
+        }
+        for collection in ["footer-comments", "inline-comments"] {
+            paths.push(format!("/wiki/api/v2/{collection}/1/children"));
+            paths.push(format!("/wiki/api/v2/{collection}/1/versions/1"));
+        }
+        for path in paths {
+            assert!(!oauth_scopes::scopes_of("GET", &path).is_empty(), "{path}");
+        }
     }
 }

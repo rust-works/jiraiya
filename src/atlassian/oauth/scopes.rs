@@ -12,6 +12,9 @@
 //!   "scope does not match" is answered with ([`scope_mismatch_hint`]): the
 //!   scopes that very operation needs.
 //!
+//! In test builds the client asks `require_listed` of every request it sends,
+//! so a Cloud operation without a row fails the test that sends it.
+//!
 //! The classic scopes (`read:jira-work`) work for Jira platform REST v3 and
 //! Confluence REST v1. Confluence v2 and Jira Software's agile API are
 //! documented with granular scopes only (`read:space:confluence`,
@@ -32,16 +35,30 @@ use std::sync::LazyLock;
 pub(crate) const OFFLINE_ACCESS: &str = "offline_access";
 
 /// Scopes of the table that `jiraiya login` asks for only when `--scope` names
-/// them:
+/// them. An app has to have every scope a login asks for under its
+/// Permissions, so the default set is not widened under the apps users have
+/// already registered.
 ///
-/// - global-settings administration, which one read uses (the site's time
-///   zone, for a blog post's title check) and the command goes on without;
-/// - the Jira Service Management scope of an internal comment: an app must
-///   have that API added to it, and a login that asked for a scope the app
-///   does not have would change for every app registered without it
+/// - `manage:confluence-configuration`: global-settings administration, which
+///   one read uses (the site's time zone, for a blog post's title check) and
+///   the command goes on without.
+/// - `read:whiteboard:confluence`, `read:database:confluence` and
+///   `read:embed:confluence`: each reads one type of content jiraiya has no
+///   command for, as it looks up what an ID is
+///   ([`crate::atlassian::confluence_api::ConfluenceApi::find_container`]) and
+///   reads one back after a move, which both cope without it.
+/// - `readonly:content.attachment:confluence`: the published scope of the REST
+///   download link of a Confluence attachment, which a login with the default
+///   set followed on a real site without it.
+/// - `write:servicedesk-request`: the Jira Service Management scope of an
+///   internal comment. An app must have that API added to it as well
 ///   (rust-works/jiraiya#757).
-const NOT_REQUESTED_BY_DEFAULT: [&str; 2] = [
+const NOT_REQUESTED_BY_DEFAULT: [&str; 6] = [
     "manage:confluence-configuration",
+    "read:database:confluence",
+    "read:embed:confluence",
+    "read:whiteboard:confluence",
+    "readonly:content.attachment:confluence",
     "write:servicedesk-request",
 ];
 
@@ -170,6 +187,60 @@ pub(crate) fn default_scopes() -> Vec<String> {
         .collect()
 }
 
+/// How the paths of the Cloud REST APIs jiraiya calls begin: a request under
+/// one is an operation the table has to list. Server and Data Center's own
+/// paths (`/rest/api/2/`, `/rest/api/content/`) and the site's
+/// `/wiki/download/` links, which take no OAuth token, are not among them.
+#[cfg(test)]
+const LISTED_PREFIXES: [&str; 6] = [
+    "/rest/api/3/",
+    "/rest/agile/",
+    "/rest/software/",
+    "/rest/dev-status/",
+    "/wiki/api/v2/",
+    "/wiki/rest/api/",
+];
+
+/// The operations jiraiya calls that have no row on purpose: no published scope
+/// covers them, so there is none to give.
+#[cfg(test)]
+pub(crate) const WITHOUT_ROW: [(&str, &str); 1] = [
+    // An unpublished endpoint, and Atlassian publishes no scope for slides.
+    ("GET", "/wiki/api/v2/slides/"),
+];
+
+/// Fails the test that sends `method url` when that is a Cloud operation
+/// without a row. The client's one send path asks this in every test build, so
+/// a new call fails the first test that exercises it until it is listed.
+///
+/// Only operations some test sends are seen, and a new literal path can be
+/// taken for a row's `{placeholder}`.
+#[cfg(test)]
+#[allow(clippy::panic)]
+pub(crate) fn require_listed(method: &str, url: &str) {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return;
+    };
+    let path = url.path();
+    if !LISTED_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+    {
+        return;
+    }
+    let exempt = WITHOUT_ROW.iter().any(|(exempt, under)| {
+        *exempt == method
+            && path
+                .strip_prefix(under)
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    });
+    assert!(
+        exempt || find_operation(method, path).is_some(),
+        "{method} {path} has no row in src/atlassian/oauth/scopes.tsv: add one with the scopes \
+         Atlassian's OpenAPI description gives the operation"
+    );
+}
+
 /// Whether Atlassian publishes `scope` (or it is [`OFFLINE_ACCESS`]).
 pub(crate) fn is_published(scope: &str) -> bool {
     scope == OFFLINE_ACCESS || PUBLISHED.contains(scope)
@@ -196,6 +267,11 @@ fn strip_gateway(path: &str) -> &str {
         (Some(_product), Some(_cloud), Some(tail)) => &path[path.len() - tail.len() - 1..],
         _ => path,
     }
+}
+
+/// The scopes the table gives `method path`, none when it has no row.
+pub(crate) fn scopes_of(method: &str, path: &str) -> &'static [String] {
+    find_operation(method, path).map_or(&[], |op| op.scopes.as_slice())
 }
 
 /// The scopes in `wanted` that `granted` lacks.
@@ -596,6 +672,92 @@ mod tests {
         }
     }
 
+    /// Users register their own app with the permissions `docs/oauth.md`
+    /// lists, and an app has to have every scope a login asks for: whiteboards,
+    /// databases and Smart Links are read only by a login that names theirs.
+    #[test]
+    fn the_container_scopes_are_listed_and_not_asked_for_by_default() {
+        for (collection, one) in [
+            ("whiteboards", "whiteboard"),
+            ("databases", "database"),
+            ("embeds", "embed"),
+        ] {
+            let scope = format!("read:{one}:confluence");
+            let path = format!("/wiki/api/v2/{collection}/1");
+            assert_eq!(scopes_of("GET", &path), [scope.as_str()]);
+            assert!(is_published(&scope), "{scope}");
+            assert!(!default_scopes().contains(&scope), "{scope}");
+            let hint = scope_mismatch_hint("GET", &path, &[]);
+            for part in [&scope, "only when `--scope` names it"] {
+                assert!(hint.contains(part), "{part}: {hint}");
+            }
+        }
+        assert!(scopes_of("GET", "/wiki/api/v2/slides/1").is_empty());
+    }
+
+    /// The published scope of an attachment's download link, which the default
+    /// login was not refused without.
+    #[test]
+    fn the_attachment_download_scope_is_listed_and_not_asked_for_by_default() {
+        const SCOPE: &str = "readonly:content.attachment:confluence";
+        let path = "/wiki/rest/api/content/1/child/attachment/att2/download";
+        assert_eq!(scopes_of("GET", path), [SCOPE]);
+        assert!(!default_scopes().iter().any(|scope| scope == SCOPE));
+        let hint = scope_mismatch_hint("GET", path, &[]);
+        assert!(hint.contains("only when `--scope` names it"), "{hint}");
+    }
+
+    #[test]
+    #[should_panic(expected = "has no row in src/atlassian/oauth/scopes.tsv")]
+    fn a_cloud_operation_without_a_row_is_refused_in_tests() {
+        require_listed("PATCH", "https://x.example/rest/api/3/issue/PROJ-1");
+    }
+
+    #[test]
+    fn listed_exempt_and_other_paths_pass_the_guard() {
+        for url in [
+            "https://x.example/rest/api/3/issue/PROJ-1?fields=summary",
+            "https://x.example/wiki/api/v2/slides/1",
+            // Server and Data Center's paths, a download link and no URL.
+            "https://x.example/rest/api/2/anything",
+            "https://x.example/rest/api/content/1",
+            "https://x.example/wiki/download/attachments/1/a.png",
+            "not a URL",
+        ] {
+            require_listed("GET", url);
+        }
+    }
+
+    #[test]
+    fn the_exemption_covers_one_slide_and_nothing_under_or_beside_it() {
+        for (method, path) in [
+            ("DELETE", "/wiki/api/v2/slides/1"),
+            ("GET", "/wiki/api/v2/slides/"),
+            ("GET", "/wiki/api/v2/slides/1/versions"),
+        ] {
+            let url = format!("https://x.example{path}");
+            assert!(
+                std::panic::catch_unwind(|| require_listed(method, &url)).is_err(),
+                "{method} {path}"
+            );
+        }
+    }
+
+    /// The client's one send path asks the guard.
+    #[tokio::test]
+    #[should_panic(expected = "GET /rest/api/3/unlisted has no row")]
+    async fn a_client_request_without_a_row_fails_the_test() {
+        let client = crate::atlassian::client::AtlassianClient::new(
+            "http://127.0.0.1:9",
+            "user@example.com",
+            "token",
+        )
+        .unwrap();
+        let _ = client
+            .get_json(&format!("{}/rest/api/3/unlisted", client.instance_url()))
+            .await;
+    }
+
     /// `docs/oauth.md` lists the scopes by product and states how many there
     /// are: when the table changes, the page has to be read again.
     #[test]
@@ -616,7 +778,9 @@ mod tests {
             defaults.len()
         );
         // Not asked for by default, and still explained.
-        assert!(page.contains("`manage:confluence-configuration`"));
+        for scope in NOT_REQUESTED_BY_DEFAULT {
+            assert!(page.contains(&format!("`{scope}`")), "{scope}");
+        }
         for scope in NOT_SCOPES {
             // Named only to say they are not used.
             assert!(page.matches(&format!("`{scope}`")).count() <= 1, "{scope}");

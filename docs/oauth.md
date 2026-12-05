@@ -257,15 +257,15 @@ the new login, or others of the same grant, along with it.
 ## Scopes
 
 `jiraiya login` asks for the union of the scopes the Jira and Confluence
-operations jiraiya makes need, but for one [global-settings
-scope](#admin-level-scopes) and the [Jira Service Management
-one](#jira-service-management-internal-comments), plus `offline_access`,
-42 in all. One table,
-`src/atlassian/oauth/scopes.tsv`, lists each operation by API, method and path with
-the scopes Atlassian's OpenAPI description of that API gives it. The default set,
+operations jiraiya makes need, but for [six it leaves
+out](#scopes-the-default-set-leaves-out), plus `offline_access`, 42 in all. One
+table, `src/atlassian/oauth/scopes.tsv`, lists each operation by API, method and
+path with the scopes Atlassian's OpenAPI description of that API gives it. The default set,
 the list below and the hint printed on a refusal all come from it, and a test
 checks that every scope in it is a scope Atlassian publishes
-(`scope_catalogue.tsv`), so a typo cannot ship.
+(`scope_catalogue.tsv`), so a typo cannot ship. In test builds, a request for a
+Cloud operation with no row fails the test that sends it; only the read of a
+slide has none, as Atlassian publishes no scope for slides.
 
 `--scope` replaces the default set. Everything outside it is refused by Atlassian
 with `401`, which jiraiya turns into an error naming the scopes *that
@@ -298,7 +298,8 @@ platform's granular set that the agile API also lists, `read:project:jira`,
 `read:confluence-content.summary`, `write:confluence-content`,
 `write:confluence-file`, `read:confluence-user`, `read:confluence-groups`,
 `read:confluence-space.summary`, `read:content-details:confluence`. Not asked
-for by default: `manage:confluence-configuration`.
+for by default: `manage:confluence-configuration`,
+`readonly:content.attachment:confluence`.
 
 ### Confluence REST v2: granular scopes
 
@@ -308,7 +309,9 @@ for by default: `manage:confluence-configuration`.
 `delete:folder:confluence`, `read:space:confluence`,
 `read:attachment:confluence`, `delete:attachment:confluence`,
 `read:hierarchical-content:confluence`, `read:content.metadata:confluence`,
-`read:task:confluence`, `write:task:confluence`.
+`read:task:confluence`, `write:task:confluence`. Not asked for by default:
+`read:whiteboard:confluence`, `read:database:confluence`,
+`read:embed:confluence`.
 
 ### Jira Service Management: internal comments
 
@@ -355,7 +358,11 @@ the least is your choice.
 jiraiya login --scope "read:jira-work write:jira-work read:jira-user offline_access"
 ```
 
-The default set leaves one out:
+### Scopes the default set leaves out
+
+An app needs under **Permissions** every scope a login asks for, so these six
+are asked for only when `--scope` names them, and an app set up with the default
+set need not have them:
 
 - `manage:confluence-configuration`, a global-settings administrator scope, used
   only by `GET /wiki/rest/api/settings/systemInfo`. jiraiya reads the site's time
@@ -364,19 +371,39 @@ The default set leaves one out:
   `blog publish` and a `--dry-run` say and a plain `blog create` does not;
   Confluence itself refuses a new post whose title is taken. Renaming or
   restoring a blog post does not need it.
+- `read:whiteboard:confluence`, `read:database:confluence` and
+  `read:embed:confluence`, used only to read one whiteboard, database or Smart
+  Link (embed) by its ID. Without them `confluence download` (MCP:
+  `confluence_download`) cannot take one as its root. It says what the ID is and
+  names the scope, or, where it cannot tell what the ID is (one that is no
+  content's, say), names the scopes of the types it could not ask about. A
+  folder is still found. `confluence children` of one, a download of a page,
+  folder or space that holds one, and moving one are not meant to need these
+  scopes: a move that is refused this read takes the title and parent from its
+  other reads, and warns if it cannot.
+- `readonly:content.attachment:confluence`, the scope Atlassian's description
+  gives `GET /wiki/rest/api/content/{id}/child/attachment/{attachmentId}/download`,
+  which attachment downloads follow when Confluence gives that link. A login with
+  the default set, which lacks it, [downloaded from a real
+  site](#what-oauth-cannot-do), so it is not asked for. If a download is refused
+  naming it, add it.
+- `write:servicedesk-request`, used only by `jira comment add --internal`. It
+  also needs the Jira Service Management API added to the app: see [Jira Service
+  Management: internal comments](#jira-service-management-internal-comments).
 
-To have the check, add the scope to the app under **Permissions** and name it
-with `--scope`, along with every other scope you want. `jiraiya auth status`
-shows the current ones after `Scopes:`:
+To have any of them, add it to the app under **Permissions** and name it with
+`--scope`, along with every other scope you want. `jiraiya auth status` shows
+the current ones after `Scopes:`:
 
 ```bash
-jiraiya login --scope "<the scopes auth status shows> manage:confluence-configuration"
+jiraiya login --scope "<the scopes auth status shows> read:whiteboard:confluence read:database:confluence read:embed:confluence"
 ```
 
 ### Where the table comes from
 
-The scopes were read on 2026-12-03 from the `security` entry of each operation in
-Atlassian's published descriptions:
+The scopes were read on 2026-12-03, and those of rows added since on 2026-12-05,
+from the `security` entry of each operation in Atlassian's published
+descriptions:
 
 | API                  | Description                                                                |
 |----------------------|----------------------------------------------------------------------------|
@@ -396,8 +423,10 @@ content reads and writes (`GET`, `PUT` and `DELETE /wiki/rest/api/content/{id}` 
 the comment listing), which are given the content scopes of the operations next to
 them, and the `dev-status` endpoints of Jira are not described at all (listed
 with `read:jira-work`, though [they refuse an OAuth
-token](#what-oauth-cannot-do)). When jiraiya still calls the content endpoints,
-and why, is in [Endpoints Atlassian does not
+token](#what-oauth-cannot-do)). Nor are the endpoints of slides: their
+`ancestors` and `direct-children` listings are given the scopes of the same
+listings of other containers, and the read of a slide has no row. When jiraiya
+still calls the content endpoints, and why, is in [Endpoints Atlassian does not
 publish](user-guide.md#endpoints-atlassian-does-not-publish). Nothing compares the
 table with the published descriptions automatically.
 
@@ -416,6 +445,9 @@ Not settled:
 
 - Whether the published descriptions **match what the live gateway enforces** for
   the operations that were not tried, including the assumed rows above.
+- What Atlassian answers for **whiteboards, databases, Smart Links and slides**:
+  no OAuth login has tried them. That includes whether the v1 content read, which
+  jiraiya uses to say what an ID is after such a read is refused, serves them.
 - The form of `_links.next` in **Confluence REST v2** listings. jiraiya keeps
   only the path of a next-page link, drops any `/ex/<product>/<cloud ID>` prefix
   and appends the rest to the site, which the client maps to the gateway again as
@@ -465,6 +497,7 @@ With an app registered as above and a test site:
 | `the login reaches several sites`                                    | Pass `--site <url or name>`.                                                                                                    |
 | `the token was not granted ...` at login                              | The app lacks those scopes under **Permissions**; add them and log in again.                                                    |
 | `401 ... the token's scopes do not match`                             | Same, for the operation named: add the scopes, then log in again.                                                               |
+| `... is a whiteboard, which this OAuth login could not read`          | The [default set leaves the scope out](#scopes-the-default-set-leaves-out): add it, and name it with `--scope`.                 |
 | `` `jira dev` ... is not supported with an OAuth login ``              | Use an API token for it ([what OAuth cannot do](#what-oauth-cannot-do)).                                                        |
 | Page says `Request too large`                                         | Delete the browser's cookies for `localhost` and reload.                                                                        |
 | `the OAuth login in settings.json changed`                            | `jiraiya login` chose another site while this client ran. Run the command again.                                                |
