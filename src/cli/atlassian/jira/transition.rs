@@ -17,6 +17,7 @@ use crate::atlassian::jira_types::{
     JiraAuthoredComment, JiraComment, JiraTransition, JiraVisibility,
 };
 use crate::atlassian::transition_fields::resolve_transition_fields;
+use crate::atlassian::unconfirmed_create::is_unconfirmed;
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::comment::comment_added_message;
@@ -404,10 +405,17 @@ impl TransitionComment {
             let created = client
                 .add_comment(key, &comment.adf, Some(requested))
                 .await
-                .context(
-                    "the transition's comment, added first, failed, so the issue was not \
-                     transitioned",
-                )?;
+                .map_err(|error| {
+                    let outcome = if is_unconfirmed(&error) {
+                        "may or may not have been added"
+                    } else {
+                        "failed"
+                    };
+                    error.context(format!(
+                        "the transition's comment, added first, {outcome}, so the issue was not \
+                         transitioned"
+                    ))
+                })?;
             // The comment exists now, just not restricted as asked.
             let report = comment_added_message(key, &created, Some(requested), comment.caller)
                 .with_context(|| {
@@ -1906,6 +1914,31 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("Invalid role level specified"), "{err}");
+    }
+
+    /// A separate restricted comment whose response is lost may exist, and
+    /// the transition is still not run.
+    #[tokio::test]
+    async fn a_lost_separate_comment_is_not_said_to_have_failed() {
+        let server = wiremock::MockServer::start().await;
+        mount_screenless_transitions(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with_err(|_: &wiremock::Request| {
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        refuse_transition_post(&server).await;
+        let err = format!("{:#}", run_restricted(&server, "note").await.unwrap_err());
+        assert!(
+            err.starts_with(
+                "the transition's comment, added first, may or may not have been added, so the \
+                 issue was not transitioned: The comment may have been added to PROJ-1: "
+            ),
+            "{err}"
+        );
     }
 
     /// A transition that fails after its restricted comment was posted says

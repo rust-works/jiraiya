@@ -281,11 +281,11 @@ fn new_content_create(
     let check = match content_type {
         ConfluenceContentType::Page => format!(
             "with `confluence space pages {space_key} --sort=-created-date` (MCP: \
-             `confluence_space_pages`)"
+             `confluence_space_pages` with `sort: -created-date`)"
         ),
         ConfluenceContentType::BlogPost => format!(
             "with `confluence blog list --space {space_key} --sort=-created-date` (MCP: \
-             `confluence_blog_list`)"
+             `confluence_blog_list` with `space: {space_key}` and `sort: -created-date`)"
         ),
     };
     Create::new(
@@ -298,13 +298,13 @@ fn new_content_create(
 fn new_comment_create(content_type: ConfluenceContentType, id: &str, kind: CommentKind) -> Create {
     let (blog_flag, blog_param) = match content_type {
         ConfluenceContentType::Page => ("", ""),
-        ConfluenceContentType::BlogPost => (" --blog", " with `blog: true`"),
+        ConfluenceContentType::BlogPost => (" --blog", "`blog: true`, "),
     };
     Create::new(
         format!("The {kind} comment may have been added to {content_type} {id}"),
         format!(
             "with `confluence comment list {id}{blog_flag} --kind {kind} --limit 0` (MCP: \
-             `confluence_comment_list`{blog_param})"
+             `confluence_comment_list` with {blog_param}`kind: {kind}` and `limit: 0`)"
         ),
     )
 }
@@ -3313,7 +3313,7 @@ impl ConfluenceApi {
             }
             CopyDestination::Space(key) => format!(
                 "with `confluence space pages {key} --sort=-created-date` (MCP: \
-                 `confluence_space_pages`)"
+                 `confluence_space_pages` with `sort: -created-date`)"
             ),
         };
         let create = Create::new(
@@ -5568,7 +5568,7 @@ impl ConfluenceApi {
             format!("The reply to comment {parent_id} may have been added"),
             format!(
                 "with `confluence comment replies {thread} --kind {kind} --limit 0` (MCP: \
-                 `confluence_comment_replies`)"
+                 `confluence_comment_replies` with `kind: {kind}` and `limit: 0`)"
             ),
         );
         let response = self
@@ -6457,7 +6457,7 @@ impl ConfluenceApi {
             format!("The attachment {name:?} may have been uploaded to content {page_id}"),
             format!(
                 "with `confluence attachment list {page_id} --limit 0` (MCP: \
-                 `confluence_attachment_list`)"
+                 `confluence_attachment_list` with `limit: 0`)"
             ),
         );
         let response = self
@@ -6587,7 +6587,7 @@ impl ConfluenceApi {
             ),
             format!(
                 "its version with `confluence attachment list {page_id} --limit 0 -o yaml` (MCP: \
-                 `confluence_attachment_list`)"
+                 `confluence_attachment_list` with `limit: 0`)"
             ),
         );
         let response = self

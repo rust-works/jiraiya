@@ -2096,10 +2096,11 @@ impl JiraiyaServer {
                        key) else treated as an existing issue key, so you can link issues this \
                        same call just created. Default is continue-on-error: every record is \
                        attempted and a YAML report lists per-issue {alias, ok, key, self_url | \
-                       error}, per-link {ok | error}, and a summary. Set `fail_fast` to stop at \
+                       error, may_exist}, per-link {ok | error}, and a summary. Set `fail_fast` to stop at \
                        the first failure. NOTE: JIRA has no transaction — nothing is rolled \
-                       back; the report always shows exactly what succeeded so you can retry \
-                       only the remainder. To link existing issues only, pass an empty `issues` \
+                       back; the report shows what succeeded so you can retry only the \
+                       remainder. An issue with `may_exist: true` may have been created although \
+                       its response was lost: look for it before creating it again. To link existing issues only, pass an empty `issues` \
                        array and reference real keys in `links`.",
         annotations(
             title = "Bulk-create Jira issues",
@@ -8249,7 +8250,7 @@ mod tests {
     }
 
     /// Jira added the comment but its answer cannot be read: the error says to
-    /// check before adding it again, naming the MCP tool (#358).
+    /// check before trying again, naming the MCP tool (#358).
     #[tokio::test]
     async fn run_jira_comment_add_unreadable_answer_names_the_mcp_list() {
         let server = MockServer::start().await;
@@ -8275,7 +8276,7 @@ mod tests {
         .unwrap_err();
         assert!(
             err.to_string()
-                .contains("(MCP: `jira_comment` with `action: list`) before adding it again"),
+                .contains("(MCP: `jira_comment` with `action: list`)"),
             "{err:#}"
         );
     }
