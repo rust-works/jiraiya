@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
-use crate::atlassian::comment_body::check_comment_body;
+use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
 use crate::atlassian::confluence_api::{ConfluenceApi, OnReplies, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_media::{
@@ -16,7 +16,6 @@ use crate::atlassian::confluence_media::{
 use crate::atlassian::confluence_types::{
     CommentKind, CommentReply, ConfluenceComment, ConfluenceContentType, InlineAnchor,
 };
-use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::{
     audit_inline_comments, reanchor_inline_comment, CommentDrift, DriftStatus, ReanchorOutcome,
@@ -1228,6 +1227,7 @@ fn comments_listing(comments: &[ConfluenceComment]) -> Listing {
         "RESOLUTION",
         "UPDATED",
         "REPLY TO",
+        "ANCHOR",
         "BODY",
     ];
     let rows = comments.iter().map(|comment| {
@@ -1239,6 +1239,12 @@ fn comments_listing(comments: &[ConfluenceComment]) -> Listing {
             Cell::new(comment.resolution_status.clone().unwrap_or_default()),
             Cell::new(comment.updated.clone().unwrap_or_default()),
             Cell::new(comment.parent_comment_id.clone().unwrap_or_default()),
+            Cell::new(
+                comment
+                    .inline_original_selection
+                    .clone()
+                    .unwrap_or_default(),
+            ),
             Cell::new(format_comment_body(&comment.body_adf)),
         ]
     });
@@ -1247,7 +1253,8 @@ fn comments_listing(comments: &[ConfluenceComment]) -> Listing {
 
 /// Renders comments for display. Each header leads with the comment ID, which
 /// the edit, delete, resolve and replies commands take, and a reply's ends
-/// with the comment it answers.
+/// with the comment it answers. Inline comments show their anchored text
+/// (`inline_original_selection`) beneath the header when present.
 fn render_comments(comments: &[ConfluenceComment]) -> String {
     if comments.is_empty() {
         return "No comments.\n".to_string();
@@ -1272,8 +1279,14 @@ fn render_comments(comments: &[ConfluenceComment]) -> String {
             if let Some(parent) = &comment.parent_comment_id {
                 header = format!("{header} | reply to {parent}");
             }
+            let anchor_line = comment
+                .inline_original_selection
+                .as_deref()
+                .filter(|anchor| !anchor.is_empty())
+                .map(|anchor| format!("Anchor: \"{}\"\n", terminal::line(anchor)))
+                .unwrap_or_default();
             format!(
-                "--- {} ---\n{}\n",
+                "--- {} ---\n{anchor_line}{}\n",
                 terminal::line(&header),
                 format_comment_body(&comment.body_adf)
             )
@@ -1284,23 +1297,10 @@ fn render_comments(comments: &[ConfluenceComment]) -> String {
 
 /// Formats a comment body for display.
 fn format_comment_body(body_adf: &Option<serde_json::Value>) -> String {
-    let Some(adf_value) = body_adf else {
-        return "[empty]".to_string();
-    };
-
-    let Ok(adf) = serde_json::from_value::<AdfDocument>(adf_value.clone()) else {
-        return "[ADF content]".to_string();
-    };
-
-    let Ok(md) = adf_to_markdown(&adf) else {
-        return "[ADF content]".to_string();
-    };
-
-    let trimmed = md.trim();
-    if trimmed.is_empty() {
-        "[empty]".to_string()
-    } else {
-        trimmed.to_string()
+    match render_comment_body_jfm(body_adf.as_ref()) {
+        Ok(Some(md)) => md,
+        Ok(None) => "[empty]".to_string(),
+        Err(_) => "[ADF content]".to_string(),
     }
 }
 
@@ -1367,7 +1367,7 @@ mod tests {
         assert_eq!(listing.table_view(), "No comments.\n");
         assert_eq!(
             listing.csv_view(),
-            "\"ID\",AUTHOR,CREATED,KIND,RESOLUTION,UPDATED,REPLY TO,BODY\r\n"
+            "\"ID\",AUTHOR,CREATED,KIND,RESOLUTION,UPDATED,REPLY TO,ANCHOR,BODY\r\n"
         );
     }
 
@@ -1381,7 +1381,7 @@ mod tests {
         let comments = vec![sample_comment("1", "Alice", Some(adf))];
         assert_eq!(
             comments_listing(&comments).plain_view(),
-            "1\tAlice\t2026-04-01T10:30:00.000Z\tfooter\t\t\t\tHello world\n"
+            "1\tAlice\t2026-04-01T10:30:00.000Z\tfooter\t\t\t\t\tHello world\n"
         );
     }
 
@@ -1417,9 +1417,9 @@ mod tests {
         let comments = vec![sample_comment("1", "Alice", Some(adf)), reply];
         assert_eq!(
             comments_listing(&comments).csv_view(),
-            "\"ID\",AUTHOR,CREATED,KIND,RESOLUTION,UPDATED,REPLY TO,BODY\r\n\
-             1,Alice,2026-04-01T10:30:00.000Z,footer,,,,\"First, quoted\n\nSecond\"\r\n\
-             2,Bob,2026-04-02T10:30:00.000Z,inline,resolved,2026-04-03T10:30:00.000Z,1,[empty]\r\n"
+            "\"ID\",AUTHOR,CREATED,KIND,RESOLUTION,UPDATED,REPLY TO,ANCHOR,BODY\r\n\
+             1,Alice,2026-04-01T10:30:00.000Z,footer,,,,,\"First, quoted\n\nSecond\"\r\n\
+             2,Bob,2026-04-02T10:30:00.000Z,inline,resolved,2026-04-03T10:30:00.000Z,1,original highlighted text,[empty]\r\n"
         );
     }
 
@@ -1432,9 +1432,28 @@ mod tests {
         assert_eq!(
             render_comments(&comments),
             "--- ID 10001 | Alice | 2026-04-01T10:30:00 | footer ---\n[empty]\n\n\
-             --- ID 10002 | Bob | 2026-04-02T10:30:00 | inline ---\n[empty]\n"
+             --- ID 10002 | Bob | 2026-04-02T10:30:00 | inline ---\n\
+             Anchor: \"original highlighted text\"\n[empty]\n"
         );
         assert_eq!(render_comments(&[]), "No comments.\n");
+    }
+
+    #[test]
+    fn rendered_comments_sanitize_and_omit_empty_inline_anchor() {
+        let mut multiline = sample_inline_comment("1", "Alice", None);
+        multiline.inline_original_selection = Some("first\nsecond\x1b[31m".to_string());
+        let mut empty_anchor = sample_inline_comment("2", "Bob", None);
+        empty_anchor.inline_original_selection = Some(String::new());
+        let mut unanchored = sample_inline_comment("3", "Carol", None);
+        unanchored.inline_original_selection = None;
+
+        assert_eq!(
+            render_comments(&[multiline, empty_anchor, unanchored]),
+            "--- ID 1 | Alice | 2026-04-02T10:30:00 | inline ---\n\
+             Anchor: \"first second[31m\"\n[empty]\n\n\
+             --- ID 2 | Bob | 2026-04-02T10:30:00 | inline ---\n[empty]\n\n\
+             --- ID 3 | Carol | 2026-04-02T10:30:00 | inline ---\n[empty]\n"
+        );
     }
 
     // ── format_comment_body ─────────────────────────────────────────
