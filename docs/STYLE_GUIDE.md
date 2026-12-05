@@ -1198,7 +1198,9 @@ calls `omni-dev git commit message view` to analyse the commit, then
 
 Claude Code also enforces this rule at turn-end through the
 [commit-message Stop hook](../.claude/hooks/check-commit-messages.sh), registered
-alongside the snapshot hook in `.claude/settings.json`. It checks every commit
+alongside the snapshot hook in `.claude/settings.json`; Antigravity runs the same
+hooks via [`.agents/hooks.json`](../.agents/hooks.json) and the thin adapters
+under [`.agents/hooks/`](../.agents/hooks/). It checks every commit
 ahead of the default base with `omni-dev git commit message check --strict --quiet
 -o json` and feeds validation findings back to the model to fix with this skill.
 Successful checks (including empty ranges) cache HEAD in the AI scratch directory,
