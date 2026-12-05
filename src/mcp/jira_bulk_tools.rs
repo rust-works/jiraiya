@@ -42,7 +42,7 @@ use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edit
 use crate::atlassian::jira_bulk_move::{resolve_move_mappings, status_pair};
 use crate::atlassian::jira_marks::check_documents;
 use crate::atlassian::jira_move_subtasks::{plan_move_subtasks, MoveDestination, SubtaskChoices};
-use crate::atlassian::jira_named_ids::{check_bulk_ids, warn_of_bulk_kept_versions};
+use crate::atlassian::jira_named_ids::{check_bulk_held_versions, check_bulk_ids};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::comment_audience::check_bulk_comment;
 use crate::cli::atlassian::jira::visibility::Caller;
@@ -593,7 +593,7 @@ pub(crate) async fn bulk_edit_yaml(
     ]);
     let explicit_actions = params.actions.as_ref().filter(|a| !a.is_empty());
     let reads = async {
-        let (keys, edits, actions) = match (&params.edits, field_edits.is_empty()) {
+        let (keys, edits, actions, removals) = match (&params.edits, field_edits.is_empty()) {
             (Some(_), false) => {
                 bail!("Pass `edits` or `set_fields`/`add_fields`/`remove_fields`, not both")
             }
@@ -609,8 +609,8 @@ pub(crate) async fn bulk_edit_yaml(
                 };
                 let keys =
                     resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
-                check_bulk_ids(client, &keys, edits, &actions).await?;
-                (keys, edits.clone(), actions)
+                let removals = check_bulk_ids(client, &keys, edits, &actions).await?;
+                (keys, edits.clone(), actions, removals)
             }
             (None, false) => {
                 if explicit_actions.is_some() {
@@ -619,10 +619,10 @@ pub(crate) async fn bulk_edit_yaml(
                 let keys =
                     resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
                 let (edits, actions) = resolve_field_edits(client, &keys, &field_edits).await?;
-                (keys, edits, actions)
+                (keys, edits, actions, Vec::new())
             }
         };
-        warn_of_bulk_kept_versions(client, &keys, &edits, &actions).await;
+        check_bulk_held_versions(client, &keys, &edits, &actions, &removals).await?;
         check_bulk_comment(client, &keys, &edits, &actions, Caller::Mcp).await?;
         let body = edit_request_body(
             &keys,

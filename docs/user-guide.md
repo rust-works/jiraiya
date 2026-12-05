@@ -1494,9 +1494,9 @@ jiraiya jira bulk create batch.yaml
   is given an ID that is none of the project's; Jira takes such an entry for
   some fields that are no version picker, so nothing else is judged. The
   `multipleVersionPickerFields` rows were seen on a picker of one version; a
-  picker of several is treated alike but has not been tried. For an archived
-  version that is removed, the selected issues are read (one request for every
-  100). Jira takes an unknown component ID with `REMOVE_ALL`, so components are
+  picker of several is treated alike but has not been tried. An archived version
+  that is removed is judged by the same read of the selected issues that warns
+  of what they keep (above). Jira takes an unknown component ID with `REMOVE_ALL`, so components are
   not checked there. A version value that is neither a whole number nor has a
   letter in it (a blank, `1.0`, `-1`) is left to Jira, which takes some (`-1`
   is read as no version in Fix versions) and refuses others. When
