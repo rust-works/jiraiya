@@ -3736,7 +3736,7 @@ impl JiraiyaServer {
                        a name is looked up, and must match exactly one group. Revoking can \
                        widen who sees or edits the content: requires `confirm: true`. Reads \
                        what the content is and whether the restriction is in place first, and \
-                       fails for trashed content, whose restrictions Confluence does not give. \
+                       fails for content in the trash, whose restrictions Confluence does not give. \
                        Returns YAML `{status: ok}`, plus `group: {id, name}` for a group; when \
                        the restriction is not in place nothing is sent, and the result adds \
                        `changed: false` and a `message`. \

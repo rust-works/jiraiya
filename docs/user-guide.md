@@ -3344,9 +3344,11 @@ names and IDs, and `restriction get` shows each group's ID next to its name.
 Without `--force`, and with `--dry-run`, `restriction revoke` first reads what
 the content is and whether the restriction is in place on it. Its question and
 result name the content by that type (`folder 23456789`), and a restriction that
-is not in place is said so, with nothing revoked. Content in the trash is
-refused: Confluence keeps its restrictions but does not give them, so restore it
-first. `grant` and `revoke --force` read neither, and call it `content`.
+is not in place is said so, with nothing revoked. A page, blog post or folder in
+the trash is refused as such: Confluence keeps its restrictions but does not
+give them, so restore it first. Other content in the trash is answered as
+content that does not exist or that you cannot see. `grant` and `revoke --force`
+read neither the content nor the restriction, and call it `content`.
 
 `restriction get` lists the users and groups a page's restrictions name, one per
 row, all of them however long the list. `read` restricts viewing and `update`
