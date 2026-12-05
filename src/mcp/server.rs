@@ -1257,6 +1257,7 @@ mod tests {
             "confluence_patch",
             "confluence_delete",
             "confluence_publish",
+            "confluence_set_owner",
             "confluence_restore",
             "confluence_move",
             "confluence_download",

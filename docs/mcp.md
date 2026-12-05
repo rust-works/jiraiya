@@ -328,7 +328,7 @@ Every tool is in at least one toolset.
 | `jira-admin`              | 14    | Project versions and components                                                                                        |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
-| `confluence-pages`        | 22    | Read, search, create, write, move, copy, publish, archive, restore and delete pages, their statuses and their versions |
+| `confluence-pages`        | 23    | Read, search, create, write, move, copy, publish, archive, restore and delete pages, their statuses and their versions |
 | `confluence-blogs`        | 9     | Blog posts                                                                                                             |
 | `confluence-comments`     | 11    | Footer and inline comments                                                                                             |
 | `confluence-labels`       | 3     | Page and blog post labels                                                                                              |
@@ -458,11 +458,11 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (73 tools)
+### Confluence (74 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                                              |
 |--------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Pages        | `confluence_read`, `confluence_search` (CQL, or `space`/`title`/`text`/`type`), `confluence_create`, `confluence_write`, `confluence_patch` (one section), `confluence_delete`, `confluence_publish`, `confluence_restore`, `confluence_move`, `confluence_copy`, `confluence_long_task_status`, `confluence_children`, `confluence_download` (recursive, to disk) |
+| Pages        | `confluence_read`, `confluence_search` (CQL, or `space`/`title`/`text`/`type`), `confluence_create`, `confluence_write`, `confluence_patch` (one section), `confluence_delete`, `confluence_publish`, `confluence_restore`, `confluence_set_owner` (change a page's owner), `confluence_move`, `confluence_copy`, `confluence_long_task_status`, `confluence_children`, `confluence_download` (recursive, to disk) |
 | Blog posts   | `confluence_blog_list`, `confluence_blog_read`, `confluence_blog_create`, `confluence_blog_write`, `confluence_blog_patch`, `confluence_blog_delete`, `confluence_blog_publish`, `confluence_blog_restore`                                                                                                                                                         |
 | To file      | `confluence_read_to_file`, `confluence_blog_read_to_file` (a read into a local file; see [`*_to_file` tools](#_to_file-tools))                                                                                                                                                                                                                                     |
 | Versions     | `confluence_history`, `confluence_compare` (structural diff; `detail`: `summary`, `outline` or `full`; returns drill-in cursors), `confluence_compare_section` (one section via a cursor; `format`: `unified`, `side_by_side` or `markdown_inline`)                                                                                                                |
@@ -1197,6 +1197,20 @@ These behave as the CLI does:
   even when the task or the wait failed, so a retry does not copy the tree
   twice; `wait: false` returns only `task_id`, and
   `confluence_long_task_status` reads the task later.
+- `confluence_create` takes `private` (only you can view and edit the page;
+  it needs a Confluence plan with page restrictions), `root_level` (at the root
+  level of the space, with no parent: `parent_id` is refused with it, and a
+  `document`'s `parent_id` is not applied, with a warning) and `live` (a live
+  doc, which cannot be a draft: a `document` with `status: draft` is then
+  refused), with a body or a `template_id`. `confluence_blog_create` takes none
+  of them. See [the CLI's account](user-guide.md#private-pages-the-space-root-and-live-docs).
+- `confluence_set_owner` gives the published page `id` to the account
+  `account_id`, sending its stored title and body back with the new owner. It
+  requires `confirm: true`. A page the account already owns is not written, and
+  the result says so, unless `allow_unchanged: true`. It refuses a page whose
+  editor draft differs from it unless `overwrite_editor_draft: true`, and one
+  holding media Confluence cannot find. A blog post's owner cannot be changed.
+  See [changing a page's owner](user-guide.md#changing-a-pages-owner).
 - `confluence_move` moves a page or a folder, with everything under it, under
   or beside a page or folder (`page_id` takes either). It refuses a target in
   another space, and moves nothing, unless `allow_cross_space` is true; it also
@@ -1226,7 +1240,8 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `jira_worklog_delete`, `jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
 `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`,
 `jira_bulk_unwatch`, `jira_patch`, `confluence_create`, `confluence_write`,
-`confluence_patch`, `confluence_delete`, `confluence_publish`,
+`confluence_patch`, `confluence_delete`, `confluence_set_owner`,
+`confluence_publish`,
 `confluence_restore`, `confluence_blog_create`, `confluence_blog_write`,
 `confluence_blog_patch`, `confluence_blog_delete`, `confluence_blog_publish`,
 `confluence_blog_restore`, `confluence_comment_delete`,
@@ -1364,6 +1379,7 @@ where that call would fail before writing. These read from the site:
 | `confluence_write`              | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles)); the inline comments, when a commented span changes; the editor's draft                                               |
 | `confluence_delete`             | the page's status                                                                                                                                                                                                 |
 | `confluence_publish`            | the page                                                                                                                                                                                                          |
+| `confluence_set_owner`          | the page; the editor's draft                                                                                                                                                                                      |
 | `confluence_restore`            | the page; with `version`, that version's body, when the page has inline-comment spans, and the inline comments, when the restore changes one, and the editor's draft                                              |
 | `confluence_blog_create`        | the space                                                                                                                                                                                                         |
 | `confluence_blog_write`         | the blog post; the inline comments, when a commented span changes; the editor's draft                                                                                                                             |
@@ -1412,6 +1428,9 @@ which needs none:
   `confluence_status_clear`
 
 `confluence_archive` requires it too, as jiraiya cannot unarchive a page.
+
+`confluence_set_owner` requires it too: once a page is another account's, only
+that account or an administrator can change its owner back.
 
 The bulk changes `jira_move`, `jira_bulk_transition`, `jira_bulk_edit` and
 `jira_bulk_delete`, which act on up to 1,000 issues, require it too, except for
@@ -1783,6 +1802,7 @@ than the cap by that much:
 | Tool                                                                                                              | Always whole                                                                                              |
 |-------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
 | `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`          | what was done, such as the new ID or `Updated …`; the `warning:` lines before it can be cut               |
+| `confluence_set_owner`                                                                                            | what was done; the `warning:` lines before it can be cut                                                  |
 | the same five `confluence_blog_*` tools                                                                           | as above                                                                                                  |
 | `confluence_status_set`, `confluence_status_clear`                                                                | what was done; the `warning:` lines before it can be cut                                                  |
 | `confluence_patch`, `confluence_blog_patch`, `jira_patch`                                                         | `id` to `version`; the `warnings` before and `edit`, `target`, `matches` and `diff` after can be cut      |

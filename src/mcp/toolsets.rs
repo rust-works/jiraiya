@@ -235,6 +235,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "confluence_delete",
             "confluence_publish",
             "confluence_restore",
+            "confluence_set_owner",
             "confluence_move",
             "confluence_copy",
             "confluence_long_task_status",

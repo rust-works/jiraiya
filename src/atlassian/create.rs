@@ -1100,6 +1100,24 @@ pub struct ResolvedConfluenceCreate {
     pub site: DocumentSite,
 }
 
+impl ResolvedConfluenceCreate {
+    /// For a page created at the root level of its space, which has no
+    /// parent: drops the parent the document names, and returns the warning,
+    /// without a `warning: ` prefix, that says so. A parent given as an
+    /// argument is to be refused before this, as
+    /// [`NewContentOptions::check`] does.
+    ///
+    /// [`NewContentOptions::check`]: crate::atlassian::confluence_types::NewContentOptions::check
+    pub fn drop_parent_for_root_level(&mut self) -> Option<String> {
+        self.site.parent = None;
+        let parent = self.parent_id.take().filter(|id| !id.trim().is_empty())?;
+        Some(format!(
+            "frontmatter `parent_id` (\"{parent}\") was not applied: the page is created at the \
+             root level of the space"
+        ))
+    }
+}
+
 /// What a document's frontmatter says about the site it came from.
 ///
 /// The document is resolved before a client is built, so this is kept for the

@@ -26,7 +26,9 @@ use crate::atlassian::confluence_template::{
     fill_variables, render_template, ConfluenceTemplate, ConfluenceTemplatePage, TemplateBody,
     TemplateEntry, TemplateFormat, TemplateKind,
 };
-use crate::atlassian::confluence_types::{ConfluenceContentType, ConfluenceListing, PageStatus};
+use crate::atlassian::confluence_types::{
+    ConfluenceContentType, ConfluenceListing, NewContentOptions, PageStatus,
+};
 use crate::atlassian::interrupt;
 use crate::atlassian::request_url::{path_segment, query_value};
 use crate::atlassian::warnings;
@@ -233,6 +235,8 @@ impl ConfluenceApi {
     /// `parent_id`, when given) with `page`'s body, then adds the template's
     /// labels to it. Returns the new page's ID. A cancel does not stop the
     /// labels, which would leave the new page without them.
+    /// [`Self::create_from_template_with`] creates a private page, a page at
+    /// the root level of its space, or a live doc.
     ///
     /// # Errors
     ///
@@ -245,14 +249,38 @@ impl ConfluenceApi {
         title: &str,
         parent_id: Option<&str>,
     ) -> Result<String> {
+        self.create_from_template_with(
+            page,
+            space_key,
+            title,
+            parent_id,
+            NewContentOptions::default(),
+        )
+        .await
+    }
+
+    /// [`Self::create_from_template`] for a page created with `options`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_from_template`].
+    pub async fn create_from_template_with(
+        &self,
+        page: &TemplatePage,
+        space_key: &str,
+        title: &str,
+        parent_id: Option<&str>,
+        options: NewContentOptions,
+    ) -> Result<String> {
         let id = self
-            .create_content(
+            .create_content_with(
                 ConfluenceContentType::Page,
                 space_key,
                 title,
                 &page.adf,
                 parent_id,
                 PageStatus::Current,
+                options,
             )
             .await?;
         if !page.labels.is_empty() {

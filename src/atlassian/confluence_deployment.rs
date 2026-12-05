@@ -146,6 +146,7 @@ mod tests {
         InlineAnchor, MovePosition, NewFolder, PageStatus, PageUpdate, SearchExcerpt, SinceFilter,
         TitleOptions, VersionRestore, WatchTarget,
     };
+    use crate::atlassian::editor_draft::OnEditorDraft;
 
     use ConfluenceContentType::{BlogPost, Page};
     use ConfluenceServerDcGap::{AccountIds, CloudOnly, ResponseShape, RichText, V1Form};
@@ -211,6 +212,7 @@ mod tests {
                     number: 2,
                     message: None,
                 },
+                owner_id: None,
             },
         }
     }
@@ -587,6 +589,17 @@ mod tests {
             RichText
         );
         refused!(s, |c| c.send_page_update(&page_update()), RichText);
+        refused!(
+            s,
+            |c| c.plan_owner_change(
+                "12345",
+                "0123456789abcdef01234567",
+                false,
+                OnEditorDraft::Overwrite,
+                None
+            ),
+            AccountIds
+        );
         refused!(
             s,
             |c| c.plan_version_restore_of(Page, "12345", 1, None, false, None),

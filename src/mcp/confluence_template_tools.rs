@@ -16,13 +16,15 @@ use serde::Deserialize;
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite};
 use crate::atlassian::confluence_template::{variable_values, TemplateFormat, TemplateKind};
-use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
+use crate::atlassian::confluence_types::{
+    check_page_title, ConfluenceContentType, NewContentOptions, PageStatus,
+};
 use crate::atlassian::warnings;
 use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
 
 use super::confluence_tools::{
-    confluence_create_dry_run_preview, on_unknown_media, run_confluence_create,
+    confluence_create_dry_run_preview, create_content_with, on_unknown_media,
     ConfluenceCreateParams,
 };
 use super::error::tool_error;
@@ -37,6 +39,22 @@ pub struct ConfluenceCreateToolParams {
     /// The page to create, as for a create without a template.
     #[serde(flatten)]
     pub create: ConfluenceCreateParams,
+    /// Creates a private page, which only you can view and edit. This is made
+    /// of page restrictions, which Confluence's Free plan does not have.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub private: bool,
+    /// Creates the page at the root level of the space, outside the tree of
+    /// its home page. Such a page has no parent: `parent_id` is refused with
+    /// it, and a `document`'s `parent_id` is not applied, with a warning.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub root_level: bool,
+    /// Creates a live doc, whose edits Confluence publishes by itself,
+    /// instead of a page. A live doc cannot be a draft, so a `document` with
+    /// `status: draft` is then refused. Defaults to `false`.
+    #[serde(default)]
+    pub live: bool,
     /// ID of a template to create the page from (see
     /// `confluence_template_list`), instead of `document` or `content`. Needs
     /// `space_key` and `title`; the page is published and given the
@@ -55,8 +73,22 @@ impl From<ConfluenceCreateParams> for ConfluenceCreateToolParams {
     fn from(create: ConfluenceCreateParams) -> Self {
         Self {
             create,
+            private: false,
+            root_level: false,
+            live: false,
             template_id: None,
             variables: None,
+        }
+    }
+}
+
+impl ConfluenceCreateToolParams {
+    /// What the page is to be created as.
+    fn options(&self) -> NewContentOptions {
+        NewContentOptions {
+            private: self.private,
+            root_level: self.root_level,
+            live_doc: self.live,
         }
     }
 }
@@ -69,7 +101,14 @@ pub(super) async fn run_create_tool(params: &ConfluenceCreateToolParams) -> Resu
         None if params.variables.is_some() => anyhow::bail!(
             "`variables` fills the variables of a template: pass `template_id` with it"
         ),
-        None => run_confluence_create(&params.create).await,
+        None => {
+            create_content_with(
+                ConfluenceContentType::Page,
+                &params.create,
+                params.options(),
+            )
+            .await
+        }
     }
 }
 
@@ -102,6 +141,8 @@ async fn create_from_template(
     check_page_title(title)?;
     let values = variable_values(params.variables.clone().unwrap_or_default())?;
     let parent_id = create.parent_id.as_deref();
+    let options = params.options();
+    options.check(ConfluenceContentType::Page, parent_id, PageStatus::Current)?;
 
     let (client, _url) = create_client()?;
     let api = ConfluenceApi::new(client);
@@ -117,7 +158,7 @@ async fn create_from_template(
     if !create.dry_run {
         media_warnings.into_iter().for_each(warnings::report);
         return api
-            .create_from_template(&page, space_key, title, parent_id)
+            .create_from_template_with(&page, space_key, title, parent_id, options)
             .await;
     }
     let check = api
@@ -135,6 +176,7 @@ async fn create_from_template(
         title,
         parent_id,
         PageStatus::Current,
+        options,
         &page.adf,
     )?;
     if !page.labels.is_empty() {
@@ -450,6 +492,9 @@ mod tests {
                 unlink_media: false,
                 dry_run: false,
             },
+            private: false,
+            root_level: false,
+            live: false,
             template_id: Some("77".to_string()),
             variables: variables.map(|pairs| {
                 pairs
@@ -695,5 +740,129 @@ mod tests {
         ] {
             assert!(schema["properties"].get(name).is_some(), "{name}: {schema}");
         }
+    }
+
+    // ── private, root_level and live (rust-works/jiraiya#764) ──────
+
+    /// A create from `document`, as a private live doc at the root level.
+    fn create_as_everything(document: &str) -> ConfluenceCreateToolParams {
+        let mut params = template_create(None);
+        params.template_id = None;
+        params.create.title = None;
+        params.create.document = Some(document.to_string());
+        params.private = true;
+        params.root_level = true;
+        params.live = true;
+        params
+    }
+
+    const CHILD: &str = "---\ntype: confluence\ntitle: T\nparent_id: '11111'\n---\n\nBody\n";
+
+    const NOT_APPLIED: &str = "frontmatter `parent_id` (\"11111\") was not applied: the page is \
+         created at the root level of the space";
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_tool_creates_a_page_as_its_parameters_say() {
+        let server = template_site().await;
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+
+        let mut params = create_as_everything(CHILD);
+        params.create.dry_run = true;
+        let yaml = run_create_tool(&params).await.unwrap();
+        assert!(
+            yaml.contains("path: /wiki/api/v2/pages?private=true&root-level=true\n"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("subtype: live"), "{yaml}");
+        assert!(yaml.contains("was not applied"), "{yaml}");
+        assert!(!yaml.contains("parentId"), "{yaml}");
+
+        params.create.dry_run = false;
+        let (id, warnings) = crate::atlassian::warnings::collect(run_create_tool(&params)).await;
+        assert_eq!(id.unwrap(), "54321");
+        assert_eq!(warnings, [NOT_APPLIED]);
+
+        // From `content`, and from a template.
+        let mut from_content = template_create(None);
+        from_content.template_id = None;
+        from_content.create.content = Some("Body".to_string());
+        from_content.private = true;
+        run_create_tool(&from_content).await.unwrap();
+        let mut from_template = template_create(Some(&[("who", "Ann")]));
+        from_template.live = true;
+        run_create_tool(&from_template).await.unwrap();
+        from_template.create.dry_run = true;
+        let yaml = run_create_tool(&from_template).await.unwrap();
+        assert!(yaml.contains("subtype: live"), "{yaml}");
+
+        let posts: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/wiki/api/v2/pages")
+            .map(|r| {
+                let body: serde_json::Value = r.body_json().unwrap();
+                (
+                    r.url.query().map(str::to_string),
+                    body["subtype"].as_str().map(str::to_string),
+                )
+            })
+            .collect();
+        let live = Some("live".to_string());
+        assert_eq!(
+            posts,
+            [
+                (
+                    Some("private=true&root-level=true".to_string()),
+                    live.clone()
+                ),
+                (Some("private=true".to_string()), None),
+                (None, live),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_tool_refuses_a_draft_live_doc() {
+        const DRAFT: &str =
+            "---\ntype: confluence\ntitle: T\nspace_key: ENG\nstatus: draft\n---\n\nBody\n";
+        for dry_run in [false, true] {
+            let mut params = create_as_everything(DRAFT);
+            params.create.space_key = None;
+            params.create.dry_run = dry_run;
+            let error = run_create_tool(&params).await.unwrap_err().to_string();
+            assert!(error.contains("cannot be created as a draft"), "{error}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_tool_refuses_a_parent_at_the_root_level() {
+        for template_id in [None, Some("77".to_string())] {
+            let mut params = template_create(None);
+            params.template_id = template_id;
+            params.create.parent_id = Some("11111".to_string());
+            params.root_level = true;
+            let error = run_create_tool(&params).await.unwrap_err().to_string();
+            assert!(error.contains("has no parent"), "{error}");
+        }
+    }
+
+    #[test]
+    fn create_tool_reads_the_new_parameters() {
+        let params: ConfluenceCreateToolParams = serde_json::from_value(json!({
+            "space_key": "ENG", "title": "T", "content": "Body",
+            "private": true, "root_level": true, "live": true
+        }))
+        .unwrap();
+        assert_eq!(
+            params.options(),
+            NewContentOptions {
+                private: true,
+                root_level: true,
+                live_doc: true,
+            }
+        );
     }
 }

@@ -12,7 +12,9 @@ use crate::atlassian::confluence_api::{ConfluenceApi, TemplatePage};
 use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_template::parse_variables;
-use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
+use crate::atlassian::confluence_types::{
+    check_page_title, ConfluenceContentType, NewContentOptions, PageStatus,
+};
 use crate::atlassian::create::{resolve_confluence_create, DocumentSite};
 use crate::atlassian::pasted_url::offline_reason;
 use crate::atlassian::section_view::refuse_view;
@@ -63,6 +65,23 @@ pub struct CreateCommand {
     #[arg(long, value_parser = pasted_url::page_id)]
     pub parent: Option<String>,
 
+    /// Creates a private page, which only you can view and edit. This is made
+    /// of page restrictions, which Confluence's Free plan does not have.
+    #[arg(long)]
+    pub private: bool,
+
+    /// Creates the page at the root level of the space, outside the tree of
+    /// its home page, with no parent. A document's `parent_id` is not applied,
+    /// with a warning.
+    #[arg(long, conflicts_with = "parent")]
+    pub root_level: bool,
+
+    /// Creates a live doc, whose edits Confluence publishes by itself, instead
+    /// of a page. It cannot be a draft: a document with `status: draft` is
+    /// refused.
+    #[arg(long)]
+    pub live: bool,
+
     /// Creates from a body, or a template, holding media the new page would
     /// not show: media of a stored file, such as another page's attachment,
     /// which Confluence keeps by file name alone (a file of that name
@@ -88,6 +107,7 @@ struct TemplateCreate<'a> {
     parent_id: Option<&'a str>,
     values: BTreeMap<String, String>,
     on_unknown_media: OnUnknownMedia,
+    options: NewContentOptions,
 }
 
 /// Parameters extracted for page or blog post creation.
@@ -99,6 +119,7 @@ struct CreateParams {
     parent_id: Option<String>,
     status: PageStatus,
     adf: ValidatedAdfDocument,
+    options: NewContentOptions,
     /// What the document says about its site, checked once the client is
     /// built.
     site: DocumentSite,
@@ -167,7 +188,18 @@ impl CreateCommand {
             parent_id: self.parent.as_deref(),
             values: parse_variables(&self.vars)?,
             on_unknown_media: self.on_unknown_media(),
+            options: self.options(),
         })
+    }
+
+    /// What the page is to be created as, as `--private`, `--root-level` and
+    /// `--live` say.
+    fn options(&self) -> NewContentOptions {
+        NewContentOptions {
+            private: self.private,
+            root_level: self.root_level,
+            live_doc: self.live,
+        }
     }
 
     /// What to do with media the new content would not show, as
@@ -197,6 +229,9 @@ impl CreateCommand {
             ContentFormat::Adf => self.resolve_from_adf(content_type),
         }?;
         check_page_title(&params.title)?;
+        params
+            .options
+            .check(content_type, params.parent_id.as_deref(), params.status)?;
         report_unknown_media(
             &params.adf,
             BodyWrite::Create,
@@ -210,7 +245,7 @@ impl CreateCommand {
     /// Resolves parameters from JFM input, with CLI flags as overrides.
     fn resolve_from_jfm(&self, content_type: ConfluenceContentType) -> Result<CreateParams> {
         let input = read_input(self.file.as_deref())?;
-        let resolved = resolve_confluence_create(
+        let mut resolved = resolve_confluence_create(
             content_type,
             &input,
             self.space.as_deref(),
@@ -220,6 +255,13 @@ impl CreateCommand {
         for shadowed in &resolved.shadowed {
             safe_eprintln!("{}", shadowed.warning_line());
         }
+        // `--root-level` conflicts with `--parent`, so the parent is the
+        // document's.
+        if self.root_level {
+            if let Some(warning) = resolved.drop_parent_for_root_level() {
+                warnings::report(warning);
+            }
+        }
 
         Ok(CreateParams {
             content_type,
@@ -228,6 +270,7 @@ impl CreateCommand {
             parent_id: resolved.parent_id,
             status: resolved.status,
             adf: resolved.adf,
+            options: self.options(),
             site: resolved.site,
         })
     }
@@ -258,6 +301,7 @@ impl CreateCommand {
             parent_id: self.parent.clone(),
             status: PageStatus::Current,
             adf,
+            options: self.options(),
             site: DocumentSite::default(),
         })
     }
@@ -288,13 +332,14 @@ fn report_unknown_media(
 /// Creates a Confluence page or blog post from resolved parameters.
 async fn run_create(api: &ConfluenceApi, params: &CreateParams) -> Result<()> {
     let page_id = api
-        .create_content(
+        .create_content_with(
             params.content_type,
             &params.space,
             &params.title,
             &params.adf,
             params.parent_id.as_deref(),
             params.status,
+            params.options,
         )
         .await?;
 
@@ -335,7 +380,13 @@ async fn run_template_create(
         print_template_dry_run(create, &page, &check.space_id)
     } else {
         let id = api
-            .create_from_template(&page, create.space, create.title, create.parent_id)
+            .create_from_template_with(
+                &page,
+                create.space,
+                create.title,
+                create.parent_id,
+                create.options,
+            )
             .await?;
         safe_println!("{id}");
         Ok(())
@@ -359,6 +410,7 @@ fn print_template_dry_run(
         safe_println!("  Parent ID:  {parent}");
     }
     safe_println!("  Status:     {}", PageStatus::Current.as_str());
+    print_options(create.options);
     if !page.labels.is_empty() {
         safe_println!("  Labels:     {}", terminal::line(&page.labels.join(", ")));
     }
@@ -400,6 +452,20 @@ where
     print_create_dry_run(params, space_id.as_deref())
 }
 
+/// The lines a dry run adds for what a page is created as, besides an ordinary
+/// page.
+fn print_options(options: NewContentOptions) {
+    if options.private {
+        safe_println!("  Private:    yes");
+    }
+    if options.root_level {
+        safe_println!("  Root level: yes");
+    }
+    if options.live_doc {
+        safe_println!("  Live doc:   yes");
+    }
+}
+
 /// Prints a dry-run summary for page or blog post creation. `space_id` is
 /// `None` when the space was not read.
 fn print_create_dry_run(params: &CreateParams, space_id: Option<&str>) -> Result<()> {
@@ -413,6 +479,7 @@ fn print_create_dry_run(params: &CreateParams, space_id: Option<&str>) -> Result
         safe_println!("  Parent ID:  {parent}");
     }
     safe_println!("  Status:     {}", params.status.as_str());
+    print_options(params.options);
     let json = serde_json::to_string_pretty(&params.adf).context("Failed to serialize ADF")?;
     safe_println!("\nADF body:\n{}", terminal::json(&json));
     Ok(())
@@ -439,6 +506,9 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -464,6 +534,9 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -490,6 +563,9 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -514,6 +590,9 @@ mod tests {
             space: Some("NEW".to_string()),
             title: Some("New Title".to_string()),
             parent: Some("99999".to_string()),
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -539,6 +618,9 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -562,6 +644,9 @@ mod tests {
             space: Some("ENG".to_string()),
             title: Some("New Page".to_string()),
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -589,6 +674,9 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -624,6 +712,9 @@ mod tests {
                 space: Some("ENG".to_string()),
                 title: Some("New Page".to_string()),
                 parent: None,
+                private: false,
+                root_level: false,
+                live: false,
                 unlink_media: false,
                 dry_run: false,
                 template: None,
@@ -662,6 +753,9 @@ mod tests {
                 space: Some("ENG".to_string()),
                 title: Some("New Page".to_string()),
                 parent: None,
+                private: false,
+                root_level: false,
+                live: false,
                 unlink_media: false,
                 dry_run: false,
                 template: None,
@@ -691,6 +785,9 @@ mod tests {
             space: None,
             title: Some("Title".to_string()),
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -713,6 +810,9 @@ mod tests {
             space: Some("ENG".to_string()),
             title: None,
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -738,6 +838,9 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: true,
             template: None,
@@ -762,6 +865,9 @@ mod tests {
             space: Some("ENG".to_string()),
             title: Some("Test".to_string()),
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: true,
             template: None,
@@ -814,6 +920,9 @@ mod tests {
             space: Some("ENG".to_string()),
             title: Some("Test".to_string()),
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: true,
             template: None,
@@ -862,6 +971,9 @@ mod tests {
             space: Some("ENG".to_string()),
             title: Some("Test".to_string()),
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: true,
             template: None,
@@ -992,6 +1104,7 @@ mod tests {
             parent_id: Some("11111".to_string()),
             status: PageStatus::Draft,
             adf: ValidatedAdfDocument::empty(),
+            options: NewContentOptions::default(),
             site: DocumentSite::default(),
         };
         assert!(print_create_dry_run(&params, None).is_ok());
@@ -1006,6 +1119,7 @@ mod tests {
             parent_id: None,
             status: PageStatus::Current,
             adf: ValidatedAdfDocument::empty(),
+            options: NewContentOptions::default(),
             site: DocumentSite::default(),
         };
         assert!(print_create_dry_run(&params, None).is_ok());
@@ -1021,6 +1135,9 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -1041,6 +1158,7 @@ mod tests {
             parent_id: None,
             status: PageStatus::Current,
             adf: ValidatedAdfDocument::empty(),
+            options: NewContentOptions::default(),
             site: DocumentSite::default(),
         }
     }
@@ -1107,6 +1225,9 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -1203,6 +1324,9 @@ mod tests {
             space: None,
             title: None,
             parent: None,
+            private: false,
+            root_level: false,
+            live: false,
             unlink_media: false,
             dry_run: false,
             template: None,
@@ -1503,6 +1627,7 @@ mod tests {
             parent_id: None,
             status: PageStatus::Current,
             adf: ValidatedAdfDocument::empty(),
+            options: NewContentOptions::default(),
             site: DocumentSite::default(),
         };
         assert!(print_create_dry_run(&params, Some("98765")).is_ok());
@@ -1749,6 +1874,7 @@ mod tests {
             parent_id: None,
             values: BTreeMap::new(),
             on_unknown_media: OnUnknownMedia::Refuse(None),
+            options: NewContentOptions::default(),
         };
         let mut unlabelled = page;
         unlabelled.labels.clear();
@@ -2150,5 +2276,128 @@ mod tests {
                 assert_eq!(unknown_media_in(body), 2, "{body}");
             }
         }
+    }
+
+    // ── --private, --root-level, --live (rust-works/jiraiya#764) ──
+
+    #[test]
+    fn root_level_takes_no_parent() {
+        assert!(
+            CreateCommand::try_parse_from(["create", "--root-level", "--parent", "11111"]).is_err()
+        );
+        let cmd = CreateCommand::try_parse_from(["create", "--private", "--root-level", "--live"])
+            .unwrap();
+        assert_eq!(
+            cmd.options(),
+            NewContentOptions {
+                private: true,
+                root_level: true,
+                live_doc: true,
+            }
+        );
+    }
+
+    #[test]
+    fn live_refuses_a_draft_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("page.md");
+        fs::write(
+            &file,
+            "---\ntype: confluence\ntitle: T\nspace_key: ENG\nstatus: draft\n---\n\nBody\n",
+        )
+        .unwrap();
+        let cmd = template_command(&[file.to_str().unwrap(), "--live"]);
+        let error = cmd.resolve_params().err().unwrap().to_string();
+        assert!(error.contains("cannot be created as a draft"), "{error}");
+    }
+
+    #[test]
+    fn root_level_does_not_apply_the_documents_parent_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("page.md");
+        fs::write(
+            &file,
+            "---\ntype: confluence\ninstance: https://other.atlassian.net\ntitle: T\n\
+             space_key: ENG\nparent_id: '11111'\n---\n\nBody\n",
+        )
+        .unwrap();
+        let cmd = template_command(&[file.to_str().unwrap(), "--root-level"]);
+        let (params, warnings) = crate::atlassian::warnings::collect_sync(|| cmd.resolve_params());
+        let params = params.unwrap();
+        assert_eq!(params.parent_id, None);
+        assert_eq!(
+            warnings,
+            [
+                "frontmatter `parent_id` (\"11111\") was not applied: the page is created at the \
+              root level of the space"
+            ]
+        );
+        // The dropped parent no longer makes another site's document refused.
+        let (checked, _) = crate::atlassian::warnings::collect_sync(|| {
+            params.site.check("https://org.atlassian.net")
+        });
+        checked.unwrap();
+        print_create_dry_run(&params, None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_page_is_created_as_the_flags_say() {
+        let server = template_site().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("page.md");
+        fs::write(&file, "Body\n").unwrap();
+        let api = ConfluenceApi::new(
+            AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap(),
+        );
+
+        let from_file = template_command(&[
+            file.to_str().unwrap(),
+            "--space",
+            "ENG",
+            "--title",
+            "T",
+            "--private",
+            "--live",
+        ]);
+        let params = from_file.resolve_params().unwrap();
+        run_create(&api, &params).await.unwrap();
+        print_create_dry_run(&params, Some("98765")).unwrap();
+
+        let from_template = template_command(&[
+            "--template",
+            "77",
+            "--space",
+            "ENG",
+            "--title",
+            "T",
+            "--private",
+            "--root-level",
+        ]);
+        let create = from_template.resolve_template("77").unwrap();
+        run_template_create(&api, &create, true).await.unwrap();
+        run_template_create(&api, &create, false).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let posts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/wiki/api/v2/pages")
+            .map(|r| {
+                let body: serde_json::Value = r.body_json().unwrap();
+                (
+                    r.url.query().map(str::to_string),
+                    body.get("subtype").cloned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            posts,
+            [
+                (
+                    Some("private=true".to_string()),
+                    Some(serde_json::json!("live"))
+                ),
+                (Some("private=true&root-level=true".to_string()), None),
+            ]
+        );
     }
 }

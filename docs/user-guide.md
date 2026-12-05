@@ -2344,6 +2344,9 @@ jiraiya confluence create page.md                    # space and title from fron
 jiraiya confluence create page.md --space ENG --title "New page"
 jiraiya confluence create body.md --space ENG --title "New page"     # markdown without frontmatter
 jiraiya confluence create page.md --space ENG --title "Child" --parent 12345678
+jiraiya confluence create page.md --private                          # only you can see it
+jiraiya confluence create page.md --root-level                       # outside the home page's tree
+jiraiya confluence create page.md --live                             # a live doc
 jiraiya confluence create page.md --dry-run
 
 jiraiya confluence move 12345678 --target 87654321                     # make it a child
@@ -2406,6 +2409,54 @@ jiraiya confluence attachment upload 23456789 diagram.png
 External images (`![alt](https://…)`) are not affected, and neither are `write`
 and comments. See
 [media on a new page or blog post](specs/jfm.md#media-on-a-new-page-or-blog-post).
+
+#### Private pages, the space root and live docs
+
+`confluence create` makes an ordinary page unless told otherwise. These can be
+combined, work with `--template` and show in `--dry-run`; `confluence blog
+create` has none of them.
+
+- `--private` creates a page that only you can view and edit. Confluence makes
+  it with page restrictions, so `confluence restriction get` shows them and
+  `confluence restriction grant` lets others in. Page restrictions need a
+  Confluence plan that has them (Standard or higher; the Free plan has none).
+- `--root-level` creates the page at the root level of the space, outside the
+  tree of its home page, with no parent. `--parent` is refused with it, and a
+  document's `parent_id`, such as a read of a child page carries, is not
+  applied, with a warning.
+- `--live` creates a [live doc](specs/jfm.md#live-docs), whose edits Confluence
+  publishes by itself. A read of it carries a `digest`. It cannot be a draft: a
+  document with `status: draft` is refused, as Confluence would publish it.
+
+#### Changing a page's owner
+
+```bash
+jiraiya confluence set-owner 12345678 --account-id 0123456789abcdef01234567            # asks first
+jiraiya confluence set-owner 12345678 --account-id 0123456789abcdef01234567 --dry-run  # names the current owner
+```
+
+`set-owner` gives a published page to another account (find its account ID with
+`confluence user search`). Confluence's API changes an owner only with an
+update of the page, so jiraiya reads the page and sends its stored title and body
+back with the new owner.
+
+- Once the page is another account's, only that account or an administrator of
+  the space or of Confluence can change its owner again, so the command asks
+  first unless `--force`. It reads the page again after a yes, and changes
+  nothing if the owner has changed meanwhile.
+- Only the owner or such an administrator may change it, and the new owner needs
+  access to the space and permission to edit the page. Confluence keeps the
+  owner of a space's home page, and the API has no way to change a blog post's.
+  A draft, trashed or archived page is refused.
+- A page the account already owns is not written; `--allow-unchanged` sends the
+  change anyway, for which Confluence makes no new version.
+- As with a write, a page whose draft in the Confluence editor differs from it
+  is refused unless `--overwrite-editor-draft` is given (see
+  [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
+  A page holding [media Confluence cannot find](specs/jfm.md#media-confluence-cannot-find)
+  is refused too, since sending the body back would unlink it.
+
+#### Moving and copying
 
 `move` moves a page or a [folder](#folders), with everything under it. The
 target is a page or a folder too: the new parent with `append`, and a sibling
@@ -3640,7 +3691,7 @@ These are refused until each gets its Server/Data Center form:
   `restriction get/grant/revoke`, `group search`, `user search`, and
   `watcher` on a label.
 - **A different request or response**: `search` and `long-task status`.
-- **Account IDs**: `user get`, and `watcher` with `--account-id`.
+- **Account IDs**: `user get`, `set-owner`, and `watcher` with `--account-id`.
 
 ## Offline conversion
 

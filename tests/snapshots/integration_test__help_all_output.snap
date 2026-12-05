@@ -118,6 +118,7 @@ Commands:
   delete       Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool)
   publish      Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool)
   restore      Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool)
+  set-owner    Changes the owner of a Confluence page (mirrors the `confluence_set_owner` MCP tool)
   move         Moves or reparents a Confluence page or folder (mirrors the `confluence_move` MCP tool)
   copy         Copies a Confluence page, alone or with its descendants, under a parent or to the top of a space (mirrors the `confluence_copy` MCP tool)
   archive      Archives Confluence pages (mirrors the `confluence_archive` MCP tool)
@@ -850,6 +851,9 @@ Options:
       --space <SPACE>     Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`. Also takes a URL in the space
       --title <TITLE>     Page title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
       --parent <PARENT>   ID of the page or folder to create the page under (e.g., 12345678). Also takes its URL
+      --private           Creates a private page, which only you can view and edit. This is made of page restrictions, which Confluence's Free plan does not have
+      --root-level        Creates the page at the root level of the space, outside the tree of its home page, with no parent. A document's `parent_id` is not applied, with a warning
+      --live              Creates a live doc, whose edits Confluence publishes by itself, instead of a page. It cannot be a draft: a document with `status: draft` is refused
       --unlink-media      Creates from a body, or a template, holding media the new page would not show: media of a stored file, such as another page's attachment, which Confluence keeps by file name alone (a file of that name uploaded to the new page then shows), and media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as `UNKNOWN_ATTACHMENT`. Without it such a create is refused
       --dry-run           Shows what would be sent without creating. Makes the create's checks: reads the space, looks up the title in it, and reads the parent (and reads the template, with `--template`)
   -h, --help              Print help (see more with '--help')
@@ -1374,6 +1378,26 @@ Options:
       --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
       --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence set-owner - Changes the owner of a Confluence page (mirrors the `confluence_set_owner` MCP tool)
+
+Changes the owner of a Confluence page (mirrors the `confluence_set_owner` MCP tool)
+
+Usage: set-owner [OPTIONS] --account-id <ACCOUNT_ID> <ID>
+
+Arguments:
+  <ID>  Confluence page ID (e.g., 12345678). Also takes its URL
+
+Options:
+      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the new owner (see `confluence user search`)
+      --allow-unchanged          Sends the change even when the account already owns the page. Without it nothing is sent
+      --overwrite-editor-draft   Changes the owner even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such a change is refused
+      --force                    Skips the confirmation prompt
+      --dry-run                  Prints what would be changed without changing it. Reads the page and its editor draft
+  -h, --help                     Print help (see more with '--help')
 
 
 ================================================================================
