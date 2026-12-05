@@ -22,7 +22,7 @@ use crate::atlassian::jira_bulk::{
 };
 use crate::atlassian::jira_bulk_edit::{parse_field_edits, resolve_field_edits};
 use crate::atlassian::jira_marks::check_documents;
-use crate::atlassian::jira_named_ids::warn_of_bulk_kept_versions;
+use crate::atlassian::jira_named_ids::{refuse_bulk_archived, warn_of_bulk_kept_versions};
 use crate::cli::atlassian::format::{
     write_listing, write_scalar_jsonl, Cell, Column, JsonlSerialize, Listing, OutputFormat, Table,
 };
@@ -55,9 +55,15 @@ pub enum BulkSubcommands {
     /// pass the API's `editedFieldsInput` object as `--edits FILE` (JSON or YAML);
     /// `jira bulk fields` lists the fields, their IDs and options.
     ///
-    /// Jira keeps an archived version in Fix versions or Affects versions when an
-    /// edit sets, clears or removes it. Such an edit reads the selected issues,
-    /// in a dry run too, and warns of each archived version they would keep.
+    /// Jira takes no archived version in Fix versions or Affects versions: an
+    /// edit that sets or adds one is refused, in a dry run too, and so is one
+    /// that removes one by name. With `--edits`, an edit that sets or adds a
+    /// version in either field reads the first issue's project and its versions
+    /// to tell.
+    ///
+    /// Jira keeps an archived version the issues hold when an edit sets, clears
+    /// or removes either field. Such an edit reads the selected issues, in a dry
+    /// run too, and warns of each archived version they would keep.
     ///
     /// For example, to add a label with `--edits`:
     ///
@@ -641,7 +647,9 @@ impl EditCommand {
             } else {
                 self.actions.clone()
             };
-            (self.selection.resolve(client).await?, edits, actions)
+            let keys = self.selection.resolve(client).await?;
+            refuse_bulk_archived(client, &keys, &edits, &actions).await?;
+            (keys, edits, actions)
         } else {
             let field_edits =
                 parse_field_edits(&self.set_fields, &self.add_fields, &self.remove_fields)?;
@@ -3188,5 +3196,48 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn edit_refuses_edits_that_add_an_archived_version() {
+        // rust-works/jiraiya#760: Jira refuses the edit, which the dry run passed.
+        let server = MockServer::start().await;
+        crate::test_support::mount_bulk_archived_holder(&server).await;
+        crate::test_support::mount_bulk_project_versions(&server).await;
+        let client = mock_client(&server.uri());
+        let edits = serde_json::json!({"multipleVersionPickerFields": [
+            {"fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": "ADD",
+                "versions": [{"versionId": "10"}]}
+        ]})
+        .to_string();
+
+        for dry_run in [true, false] {
+            let write = BulkWriteArgs {
+                dry_run,
+                ..forced()
+            };
+            let mut cmd = set_field_cmd(&[], &[], write);
+            cmd.selection = selection(&["P-1"]);
+            cmd.edits = Some("-".to_string());
+
+            let (result, out) =
+                run_out(async |r, w| cmd.run_with_io(&client, Some(&edits), FAST, r, w).await)
+                    .await;
+
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.starts_with("Cannot add to field \"Fix versions\" (fixVersions)"),
+                "{err}"
+            );
+            assert!(out.is_empty(), "{out}");
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() != "/rest/api/3/bulk/issues/fields"),
+            "{requests:?}"
+        );
     }
 }

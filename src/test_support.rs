@@ -1341,6 +1341,33 @@ pub(crate) async fn mount_bulk_archived_holder(server: &wiremock::MockServer) {
         .await;
 }
 
+/// Mocks the reads of the project of issue `P-1` and of that project's
+/// versions, `10` (`0.9`) archived, for a bulk edit written by hand
+/// (rust-works/jiraiya#760).
+pub(crate) async fn mount_bulk_project_versions(server: &wiremock::MockServer) {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/P-1"))
+        .and(query_param("fields", "project"))
+        .respond_with(ok(serde_json::json!({
+            "id": "1", "key": "P-1", "fields": {"project": {"key": "P"}}
+        })))
+        .with_priority(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/project/P/versions"))
+        .respond_with(ok(serde_json::json!([
+            {"id": "10", "name": "0.9", "released": true, "archived": true},
+            {"id": "11", "name": "1.0", "released": false, "archived": false}
+        ])))
+        .mount(server)
+        .await;
+}
+
 /// Mocks the read of issue `PROJ-1`, which has two components, a fix version
 /// and an archived affected version, each as Jira gives one (issue #525).
 pub(crate) async fn mount_issue_with_named_lists(server: &wiremock::MockServer) {

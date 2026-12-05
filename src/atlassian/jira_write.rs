@@ -40,7 +40,9 @@ use crate::atlassian::document::{
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_hierarchy::{check_parent_text, TypeChange};
 use crate::atlassian::jira_label::check_labels;
-use crate::atlassian::jira_named_ids::{check_unlisted_ids, offering_held, WriteTarget};
+use crate::atlassian::jira_named_ids::{
+    check_unlisted_ids, offering_held, saying_archived, WriteTarget,
+};
 use crate::atlassian::jira_types::{
     AssignableScope, EditMeta, EditMetaField, FieldSelection, JiraField, JiraIssue,
     JiraUserSearchResult,
@@ -1318,12 +1320,13 @@ async fn plan_custom_fields(
                 warnings::observe(|| resolve_custom_fields(&one, &[], editmeta));
             // An archived version the issue holds can be named too, though
             // the screen leaves it out.
+            let mut wider = None;
             let resolved = resolved.or_else(|refused| {
-                let wider = ids
+                wider = ids
                     .first()
                     .and_then(|id| offering_held(editmeta, id, &current_values(current, id)));
-                match wider {
-                    Some(wider) => resolve_custom_fields(&one, &[], &wider),
+                match &wider {
+                    Some(wider) => resolve_custom_fields(&one, &[], wider),
                     None => Err(refused),
                 }
             });
@@ -1337,7 +1340,12 @@ async fn plan_custom_fields(
                     plan.decline(user_without_account_id_warning(name));
                     continue;
                 }
-                Err(err) => return Err(on_edit_screen(err)),
+                Err(err) => {
+                    let screen = wider.as_ref().unwrap_or(editmeta);
+                    let target = WriteTarget::Issue(key);
+                    let err = saying_archived(client, target, &one, screen, err).await;
+                    return Err(on_edit_screen(err));
+                }
             }
         };
         // The components or versions the issue holds, written another way (in
@@ -2826,6 +2834,45 @@ mod tests {
             .expect(reads)
             .mount(server)
             .await;
+    }
+
+    #[tokio::test]
+    async fn a_document_naming_an_archived_version_the_issue_lacks_is_told_so() {
+        // rust-works/jiraiya#760: with and without a held one offered besides.
+        for screen_reads in [
+            "  Fix versions:\n  - '0.8'\n",
+            "  Components:\n  - Web\n  Fix versions:\n  - '0.9'\n  - '0.8'\n",
+        ] {
+            let server = MockServer::start().await;
+            mount_component_editmeta(&server, 1).await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/PROJ-1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "1", "key": "PROJ-1", "fields": {"project": {"key": "PROJ"}}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/PROJ/versions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"id": "9", "name": "0.8", "released": true, "archived": true},
+                    {"id": "10", "name": "0.9", "released": true, "archived": true}
+                ])))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let err = plan_components(&server, screen_reads).await.unwrap_err();
+
+            let err = format!("{err:#}");
+            assert!(
+                err.starts_with(
+                    "Field 'Fix versions' (fixVersions): the version \"0.8\" (ID 9) is archived"
+                ),
+                "{err}"
+            );
+        }
     }
 
     /// Plans `custom_fields` (YAML, indented) written to
